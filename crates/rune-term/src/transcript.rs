@@ -141,23 +141,22 @@ pub fn accessible_lines(entries: &[Entry]) -> Vec<String> {
     entries
         .iter()
         .flat_map(|entry| {
-            let label = match entry.speaker {
-                Speaker::User => "User",
-                Speaker::Reasoning => "Reasoning",
-                Speaker::Assistant => "Assistant",
-                Speaker::Tool => "Tool",
-                Speaker::Notice => "Notice",
-            };
-            let warning = if entry.severity == Severity::Warning {
-                "warning: "
-            } else {
-                ""
+            // A warning or an error is labelled as one, so a listener hears
+            // how serious a line is before its text.
+            let label = match (entry.severity, entry.speaker) {
+                (Severity::Warning, _) => "Warning",
+                (Severity::Error, _) => "Error",
+                (Severity::Info, Speaker::User) => "User",
+                (Severity::Info, Speaker::Reasoning) => "Reasoning",
+                (Severity::Info, Speaker::Assistant) => "Assistant",
+                (Severity::Info, Speaker::Tool) => "Tool",
+                (Severity::Info, Speaker::Notice) => "Notice",
             };
             let hint = entry.hint.as_deref().map(sanitize).unwrap_or_default();
             sanitize(&entry.text)
                 .lines()
-                .map(|line| format!("{label}: {warning}{line}"))
-                .chain(hint.lines().map(|line| format!("{label}: {line}")))
+                .map(|line| format!("{label}: {line}"))
+                .chain(hint.lines().map(|line| format!("Hint: {line}")))
                 .collect::<Vec<_>>()
         })
         .collect()
@@ -1853,6 +1852,27 @@ mod tests {
     }
 
     #[test]
+    fn accessible_warnings_errors_and_hints_are_labelled() {
+        let lines = accessible_lines(&[
+            Entry::warning("the cache is cold"),
+            Entry::error(
+                "the provider refused the key",
+                Some("run rune connect".to_owned()),
+            ),
+            Entry::notice("plain news"),
+        ]);
+        assert_eq!(
+            lines,
+            [
+                "Warning: the cache is cold",
+                "Error: the provider refused the key",
+                "Hint: run rune connect",
+                "Notice: plain news",
+            ]
+        );
+    }
+
+    #[test]
     fn accessible_output_labels_every_line_and_preserves_content_without_controls() {
         let long = "W".repeat(300);
         let entries = [
@@ -2646,8 +2666,8 @@ mod tests {
         assert_eq!(
             accessible_lines(&[entry]),
             [
-                "Notice: the turn failed: the endpoint returned HTTP 401",
-                "Notice: run `rune connect` to store a new key",
+                "Error: the turn failed: the endpoint returned HTTP 401",
+                "Hint: run `rune connect` to store a new key",
             ]
         );
     }

@@ -775,8 +775,8 @@ fn run_interactive(
     };
     let mut config = session::prepare(&settings, paths, workspace, resume)?;
     config.accessible = launch.accessible;
-    let stdin = std::io::stdin();
-    let input = std::io::BufReader::new(stdin.lock());
+    // Unlocked, so an accessible session can read it on a thread of its own.
+    let input = std::io::BufReader::new(std::io::stdin());
     let code = session::run(config, input, rune_term::inline::TerminalOutput)?;
     // With `auto_upgrade = "install"`, a newer release found by the session's
     // check is installed once the terminal is back to normal. A failure is

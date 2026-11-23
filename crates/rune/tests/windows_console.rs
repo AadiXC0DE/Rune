@@ -278,3 +278,61 @@ fn ctrl_d_exits_cleanly() {
     assert_eq!(value("probe-after "), before, "{transcript:?}");
     assert_eq!(console.wait_exit(WAIT), Some(0));
 }
+
+#[test]
+fn an_accessible_turn_stops_on_slash_cancel() {
+    // The turn runs a command that sleeps far longer than the test waits, so
+    // only a cancel ends it in time. The command is PowerShell, which the
+    // session picks here because its environment names no other shell.
+    let fixture = Fixture::new(vec![
+        Turn::call(
+            "sleep-1",
+            "shell",
+            r#"{"action":"run","command":"Start-Sleep -Seconds 120","yield_time_ms":120000}"#,
+        ),
+        Turn::text("too late"),
+    ]);
+    let mut console = fixture.spawn(
+        &[
+            "--accessible",
+            "--permission-mode",
+            "full-access",
+            "--allow-unsandboxed",
+        ],
+        100,
+        30,
+    );
+    expect_screen(&mut console, "/cancel stops a running turn; /exit quits");
+    console.write(b"/cancel\r").expect("cancel at idle");
+    expect_screen(&mut console, "Notice: no turn is running");
+    console.write(b"wait for it\r").expect("prompt");
+    // Accessible mode prints a call when it finishes, so the command is
+    // known to be running once the model has asked for it and a moment has
+    // passed for PowerShell to start.
+    let started = std::time::Instant::now();
+    while fixture.provider.request_count() == 0 {
+        assert!(
+            started.elapsed() < WAIT,
+            "the prompt never reached the model"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_secs(2));
+    console.write(b"/cancel\r").expect("cancel");
+    expect_screen(&mut console, "Notice: cancelling the turn");
+    let screen = console
+        .wait_until("the input prompt again", WAIT, |screen| {
+            screen
+                .matches("Input: enter a prompt or slash command")
+                .count()
+                >= 3
+        })
+        .unwrap_or_else(|message| panic!("{message}"));
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "the turn ran on"
+    );
+    assert!(!screen.contains("too late"), "{screen}");
+    // The model was never asked again after the cancel.
+    assert_eq!(fixture.provider.request_count(), 1);
+}

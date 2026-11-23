@@ -4441,7 +4441,7 @@ fn unapproved_project_rules(settings: &Settings) -> Option<String> {
 /// Runs an interactive session.
 ///
 /// Returns the exit code the process should use.
-pub fn run<R: BufRead, W: std::io::Write + Send + 'static>(
+pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     mut config: SessionConfig,
     input: R,
     output: W,
@@ -4960,7 +4960,7 @@ pub fn run<R: BufRead, W: std::io::Write + Send + 'static>(
             let mut entries = vec![Entry::notice(banner)];
             entries.extend(about.map(Entry::notice));
             entries.push(Entry::notice(
-                "accessible mode: enter one line per prompt; /exit quits",
+                "accessible mode: enter one line per prompt; /cancel stops a running turn; /exit quits",
             ));
             transcript::accessible_lines(&entries)
         } else {
@@ -5082,7 +5082,13 @@ pub fn run<R: BufRead, W: std::io::Write + Send + 'static>(
     // Every recorded prompt, for a history search across workspaces.
     let mut everywhere = all_prompts(history_file.as_ref());
 
-    let mut source = rune_term::shell::StdinSource::new(input);
+    // An accessible session reads its lines on a thread of their own, so a
+    // running turn can notice `/cancel` without waiting for a whole line.
+    let mut source: Box<dyn InputSource> = if config.accessible {
+        Box::new(rune_term::shell::LineChannel::spawn(input))
+    } else {
+        Box::new(rune_term::shell::StdinSource::new(input))
+    };
 
     // One handler for both input paths, so a keystroke and a piped line mean
     // exactly the same thing.
@@ -6258,6 +6264,12 @@ pub fn run<R: BufRead, W: std::io::Write + Send + 'static>(
                 let Some(line) = source.next_line()? else {
                     break ExitReason::EndOfInput;
                 };
+                if line.trim() == "/cancel" {
+                    host.show(&transcript::append_lines(&transcript::accessible_lines(&[
+                        Entry::notice("no turn is running"),
+                    ])));
+                    continue;
+                }
                 Input::parse(&line)
             };
             let mut sink = LockedSink {
@@ -6269,7 +6281,7 @@ pub fn run<R: BufRead, W: std::io::Write + Send + 'static>(
                 &mut history_file,
                 &mut reader,
                 &mut cancellation_gesture,
-                Some(&mut source),
+                Some(&mut *source),
             )? {
                 Step::Exit => break ExitReason::Requested,
                 Step::Restore(ask) => report_undo(&host, &mut sink, ask)?,
@@ -6304,7 +6316,7 @@ pub fn run<R: BufRead, W: std::io::Write + Send + 'static>(
             }
         }
     } else {
-        let mut shell = Shell::new(&mut source);
+        let mut shell = Shell::new(&mut *source);
         // A pipe has no keystrokes to drive a picker, so a model change is
         // reported instead of silently doing nothing.
         shell.run(|input| {
@@ -6452,8 +6464,20 @@ fn run_accessible<T: Send>(
         } else if let Ok(request) = pending_questions.try_recv() {
             let answer = collect_accessible_questions(&request.questions, host, input);
             let _ = request.answer.send(answer);
-        } else {
-            std::thread::sleep(rune_term::shell::POLL_INTERVAL);
+        } else if let Ok(rune_term::shell::Polled::Line(line)) =
+            input.poll_line(rune_term::shell::POLL_INTERVAL)
+        {
+            if line.trim() == "/cancel" {
+                host.interrupt();
+                host.show(&transcript::append_lines(&transcript::accessible_lines(&[
+                    Entry::notice("cancelling the turn"),
+                ])));
+            } else {
+                // Anything else typed during a turn waits for the turn to end,
+                // as it did before lines were read while a turn ran: a prompt
+                // typed ahead stays the next prompt.
+                input.put_back(line);
+            }
         }
     });
     *host

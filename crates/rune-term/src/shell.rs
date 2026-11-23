@@ -215,6 +215,120 @@ impl Interrupts {
 pub trait InputSource {
     /// Returns the next line, or `None` at end of input.
     fn next_line(&mut self) -> Result<Option<String>>;
+
+    /// Returns a line if one arrives within `timeout`, without waiting longer.
+    ///
+    /// A source that can only block reports `Nothing` after sleeping, so a
+    /// caller polling it while a turn runs keeps its cadence.
+    fn poll_line(&mut self, timeout: Duration) -> Result<Polled> {
+        std::thread::sleep(timeout);
+        Ok(Polled::Nothing)
+    }
+
+    /// Returns a polled line to the source, to be read again before any
+    /// later input. Lines put back come out in the order they were put back.
+    ///
+    /// The default keeps nothing, which is right for a source whose
+    /// `poll_line` never returns a line.
+    fn put_back(&mut self, _line: String) {}
+}
+
+/// What a poll for a line found.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Polled {
+    /// A line arrived.
+    Line(String),
+    /// The input has ended.
+    End,
+    /// Nothing arrived in time.
+    Nothing,
+}
+
+/// Lines read on a thread of their own, so a caller can wait for one with a
+/// timeout while it does other work.
+///
+/// Standard input cannot be read with a timeout, and an accessible session
+/// has to notice `/cancel` while a turn runs. The thread reads until the input
+/// ends; an ended input is remembered, so later reads report the end at once.
+#[derive(Debug)]
+pub struct LineChannel {
+    lines: std::sync::mpsc::Receiver<std::io::Result<String>>,
+    /// Lines put back, read before anything newer.
+    held: std::collections::VecDeque<String>,
+    ended: bool,
+}
+
+impl LineChannel {
+    /// Starts reading `reader` on its own thread.
+    pub fn spawn<R: BufRead + Send + 'static>(mut reader: R) -> Self {
+        let (send, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if send.send(Ok(line)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = send.send(Err(err));
+                        break;
+                    }
+                }
+            }
+        });
+        Self {
+            lines,
+            held: std::collections::VecDeque::new(),
+            ended: false,
+        }
+    }
+}
+
+impl InputSource for LineChannel {
+    fn next_line(&mut self) -> Result<Option<String>> {
+        if let Some(line) = self.held.pop_front() {
+            return Ok(Some(line));
+        }
+        if self.ended {
+            return Ok(None);
+        }
+        match self.lines.recv() {
+            Ok(Ok(line)) => Ok(Some(line)),
+            Ok(Err(err)) => {
+                self.ended = true;
+                Err(err.into())
+            }
+            Err(_) => {
+                self.ended = true;
+                Ok(None)
+            }
+        }
+    }
+
+    fn poll_line(&mut self, timeout: Duration) -> Result<Polled> {
+        if self.ended {
+            return Ok(Polled::End);
+        }
+        match self.lines.recv_timeout(timeout) {
+            Ok(Ok(line)) => Ok(Polled::Line(line)),
+            Ok(Err(err)) => {
+                self.ended = true;
+                Err(err.into())
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(Polled::Nothing),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                self.ended = true;
+                Ok(Polled::End)
+            }
+        }
+    }
+
+    fn put_back(&mut self, line: String) {
+        self.held.push_back(line);
+    }
 }
 
 /// Reads lines from a buffered reader.
@@ -245,6 +359,8 @@ impl<R: BufRead> InputSource for StdinSource<R> {
 #[derive(Debug, Default)]
 pub struct ScriptedSource {
     lines: std::collections::VecDeque<String>,
+    /// Lines put back, read before the rest.
+    held: std::collections::VecDeque<String>,
 }
 
 impl ScriptedSource {
@@ -257,13 +373,22 @@ impl ScriptedSource {
     {
         Self {
             lines: lines.into_iter().map(Into::into).collect(),
+            held: std::collections::VecDeque::new(),
         }
     }
 }
 
 impl InputSource for ScriptedSource {
     fn next_line(&mut self) -> Result<Option<String>> {
-        Ok(self.lines.pop_front())
+        Ok(self.held.pop_front().or_else(|| self.lines.pop_front()))
+    }
+
+    fn poll_line(&mut self, _timeout: Duration) -> Result<Polled> {
+        Ok(self.lines.pop_front().map_or(Polled::End, Polled::Line))
+    }
+
+    fn put_back(&mut self, line: String) {
+        self.held.push_back(line);
     }
 }
 
@@ -378,6 +503,51 @@ pub fn interrupt_notice(remaining: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn line_channel_polls_without_blocking_and_remembers_the_end() {
+        // A pipe the test writes to, read by the channel's thread.
+        let (reader, mut writer) = std::io::pipe().expect("pipe");
+        let mut channel = LineChannel::spawn(std::io::BufReader::new(reader));
+        let started = std::time::Instant::now();
+        assert_eq!(
+            channel.poll_line(Duration::from_millis(50)).expect("poll"),
+            Polled::Nothing
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        std::io::Write::write_all(&mut writer, b"/cancel\nnext\n").expect("write");
+        assert_eq!(
+            channel.poll_line(Duration::from_secs(5)).expect("poll"),
+            Polled::Line("/cancel\n".to_owned())
+        );
+        assert_eq!(
+            channel.next_line().expect("read"),
+            Some("next\n".to_owned())
+        );
+        drop(writer);
+        assert_eq!(
+            channel.poll_line(Duration::from_secs(5)).expect("poll"),
+            Polled::End
+        );
+        // A line put back is read again before anything newer, in order, and
+        // a poll never hands it out again.
+        channel.put_back("held one\n".to_owned());
+        channel.put_back("held two\n".to_owned());
+        assert_eq!(
+            channel.next_line().expect("read"),
+            Some("held one\n".to_owned())
+        );
+        assert_eq!(
+            channel.next_line().expect("read"),
+            Some("held two\n".to_owned())
+        );
+        // Once ended, every read reports it at once.
+        assert_eq!(channel.next_line().expect("read"), None);
+        assert_eq!(
+            channel.poll_line(Duration::from_secs(60)).expect("poll"),
+            Polled::End
+        );
+    }
 
     #[test]
     fn a_plain_line_is_a_prompt() {
@@ -583,6 +753,11 @@ mod tests {
 
     #[test]
     fn the_shell_processes_every_line_in_order() {
+        let mut source = ScriptedSource::new(["first", "second", "third"]);
+        assert_eq!(
+            source.poll_line(Duration::ZERO).expect("poll"),
+            Polled::Line("first".to_owned())
+        );
         let mut source = ScriptedSource::new(["first", "second", "third"]);
         let mut shell = Shell::new(&mut source);
         let mut seen = Vec::new();
