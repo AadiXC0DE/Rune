@@ -3310,6 +3310,45 @@ fn doctor_offline_contacts_nothing() {
     );
 }
 
+#[test]
+fn a_piped_session_writes_plain_lines() {
+    use rune_testkit::scripted::{ScriptedProvider, Turn};
+    use std::io::Write as _;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path();
+    let provider = ScriptedProvider::start(vec![Turn::text("piped answer")]);
+    let mut child = Command::new(binary())
+        .isolated_env()
+        .env("HOME", dir.join("home"))
+        .env("RUNE_HOME", dir.join("state"))
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("XDG_DATA_HOME", dir.join("data"))
+        .env("RUNE_PROVIDER", "chat_completions")
+        .env("RUNE_BASE_URL", provider.base_url())
+        .env("RUNE_MODEL", "scripted")
+        .env("RUNE_API_KEY_ENV", "RUNE_FIXTURE_KEY")
+        .env("RUNE_FIXTURE_KEY", "fixture-key")
+        .current_dir(dir)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("rune");
+    let mut input = child.stdin.take().expect("stdin");
+    writeln!(input, "say something\n/exit").expect("prompt");
+    drop(input);
+    let output = child.wait_with_output().expect("output");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(stdout.contains("piped answer"), "{stdout}");
+    assert!(!stdout.contains('\u{1b}'), "{stdout:?}");
+}
+
 /// Runs `rune` against a scripted chat completions provider in `dir`.
 fn run_scripted(dir: &std::path::Path, base_url: &str, args: &[&str]) -> Output {
     let output = Command::new(binary())
