@@ -30,6 +30,11 @@ fn os_environment() -> BTreeMap<&'static str, OsString> {
     BTreeMap::new()
 }
 
+/// A release lookup address that fails before any connection, for a debug
+/// build's `RUNE_RELEASES_API`, so `rune doctor` in a test never reaches GitHub.
+#[allow(dead_code)]
+pub const NO_RELEASE_LOOKUP: &str = "file:///no-release-lookup-in-tests";
+
 pub trait CommandExt {
     /// Deliberately strip the environment to test Rune in isolation, restoring
     /// only Windows' OS requirements. On Unix this remains an empty environment.
@@ -43,7 +48,11 @@ pub trait CommandExt {
 
 impl CommandExt for Command {
     fn isolated_env(&mut self) -> &mut Self {
-        self.env_clear().envs(os_environment())
+        // A debug build reads the release lookup's address from here, and an
+        // address that is not http fails before any connection is attempted.
+        self.env_clear()
+            .envs(os_environment())
+            .env("RUNE_RELEASES_API", NO_RELEASE_LOOKUP)
     }
 
     fn with_external_programs(&mut self) -> &mut Self {

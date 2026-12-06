@@ -167,19 +167,29 @@ const PROVIDER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15)
 
 /// Runs every check, in a stable order.
 ///
-/// Only `update`, `clock`, `provider`, `reviewer` and `mcp` contact anything,
+/// Only `update`, `provider`, `reviewer` and `mcp` contact anything,
 /// each with its own timeout; with `--offline` they are skipped and no
 /// connection is opened.
 #[must_use]
 pub fn run(settings: &Settings, paths: &Paths, workspace: &Utf8Path) -> Report {
+    run_with(settings, paths, workspace, &|| {
+        crate::upgrade::latest_release(UPDATE_TIMEOUT).map(|release| release.version)
+    })
+}
+
+/// [`run`] with the release lookup supplied, so a test never reaches the network.
+fn run_with(
+    settings: &Settings,
+    paths: &Paths,
+    workspace: &Utf8Path,
+    latest: &dyn Fn() -> rune_core::error::Result<String>,
+) -> Report {
     let mut checks = vec![
         Check::ok("version", crate::version::version_line()),
         check_workspace(workspace),
         check_state_root(paths),
         check_legacy_layout(),
-        // The release lookup these read lands with the upgrade command.
-        Check::skipped("update", "not checked: the release lookup is not built yet"),
-        Check::skipped("clock", "not checked: the release lookup is not built yet"),
+        update_check(settings.offline, latest),
         check_terminal(),
         windows_configuration(
             check_config_layers(settings),
@@ -209,8 +219,10 @@ pub fn run(settings: &Settings, paths: &Paths, workspace: &Utf8Path) -> Report {
     checks.push(listing_check(settings, listed.as_ref()));
     checks.push(check_limits(settings));
     checks.extend(reviewer_check(settings, ids.as_deref()));
-    checks.push(check_sandbox(settings));
-    checks.push(network_check(settings));
+    let sandbox = check_sandbox(settings);
+    let sandboxed = sandbox.outcome == Outcome::Ok;
+    checks.push(sandbox);
+    checks.push(network_check(settings, sandboxed));
     checks.push(git_check());
     checks.push(checkpoints_check(crate::checkpoint::store_size(
         paths, workspace,
@@ -266,11 +278,6 @@ pub fn catalogue() -> Vec<(&'static str, &'static str, &'static str)> {
             "update",
             "whether a newer release exists",
             "run rune upgrade",
-        ),
-        (
-            "clock",
-            "the system clock against the network",
-            "correct the system clock",
         ),
         (
             "terminal",
@@ -444,8 +451,44 @@ fn reviewer_check(settings: &Settings, listed: Option<&[String]>) -> Option<Chec
     ))
 }
 
+/// How long the release lookup may take.
+const UPDATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether a newer release exists, from the same lookup `rune upgrade` uses.
+///
+/// A lookup that fails says why and is not a problem with this install.
+fn update_check(offline: bool, latest: &dyn Fn() -> rune_core::error::Result<String>) -> Check {
+    if offline {
+        return Check::skipped("update", "not checked: offline mode");
+    }
+    let current = crate::version::VERSION;
+    match latest() {
+        Ok(version) if crate::upgrade::is_newer(&version, current) => Check::warn(
+            "update",
+            format!("rune {version} is available; this is {current}"),
+        )
+        .with_hint("run rune upgrade"),
+        Ok(version) => Check::ok("update", format!("up to date (latest release {version})")),
+        Err(err) => Check::skipped("update", format!("not checked: {}", err.message())),
+    }
+}
+
 /// Whether commands may use the network.
-fn network_check(settings: &Settings) -> Check {
+///
+/// Only a sandbox restricts a command's network, so without one the answer is
+/// that nothing does, whatever the setting says.
+fn network_check(settings: &Settings, sandboxed: bool) -> Check {
+    if !sandboxed {
+        let detail = match (settings.allow_unsandboxed, settings.offline) {
+            (true, false) => "commands run without a sandbox, so their network is not restricted",
+            (true, true) => {
+                "commands run without a sandbox, so their network is not restricted, even in \
+                 offline mode"
+            }
+            (false, _) => "commands are refused here, since no sandbox can restrict them",
+        };
+        return Check::ok("network", detail);
+    }
     let mut detail = if settings.shell_network {
         format!(
             "commands have network access ({})",
@@ -718,10 +761,31 @@ fn check_workspace(workspace: &Utf8Path) -> Check {
 
 /// Verifies the state root can be created with the expected permissions.
 fn check_state_root(paths: &Paths) -> Check {
-    match paths.ensure_roots() {
-        Ok(()) => Check::ok("state root", paths.state_root.as_str()),
-        Err(err) => Check::fail("state root", err.code(), err.message().to_owned())
-            .with_hint(err.detail().hint.clone().unwrap_or_default()),
+    // A check changes nothing, so a root that does not exist yet is reported
+    // rather than created.
+    let root = paths.state_root.as_str();
+    match std::fs::metadata(root) {
+        Ok(meta) if meta.is_dir() && meta.permissions().readonly() => Check::fail(
+            "state root",
+            ErrorCode::PermissionDenied,
+            format!("{root} is read-only"),
+        )
+        .with_hint("make the state root writable, or set RUNE_HOME"),
+        Ok(meta) if meta.is_dir() => Check::ok("state root", root),
+        Ok(_) => Check::fail(
+            "state root",
+            ErrorCode::InvalidConfiguration,
+            format!("{root} is not a directory"),
+        )
+        .with_hint("move it aside, or set RUNE_HOME"),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Check::ok("state root", format!("{root} (created on first use)"))
+        }
+        Err(err) => Check::fail(
+            "state root",
+            ErrorCode::PermissionDenied,
+            format!("{root} cannot be read: {err}"),
+        ),
     }
 }
 
@@ -917,6 +981,11 @@ mod tests {
     use rune_core::config::EnvironmentOverrides;
     use tempfile::TempDir;
 
+    /// A release lookup that answers without the network.
+    fn no_lookup() -> rune_core::error::Result<String> {
+        Ok(crate::version::VERSION.to_owned())
+    }
+
     fn paths_for(dir: &TempDir) -> Paths {
         Paths::resolve(
             Some(dir.path().to_str().unwrap_or("/tmp")),
@@ -925,6 +994,82 @@ mod tests {
             None,
             None,
         )
+    }
+
+    #[test]
+    fn the_update_row_reads_the_release_lookup() {
+        let current = crate::version::VERSION;
+        let offline = update_check(true, &|| panic!("offline contacts nothing"));
+        assert_eq!(offline.outcome, Outcome::Unknown);
+        assert_eq!(offline.detail, "not checked: offline mode");
+
+        let newer = update_check(false, &|| Ok("999.0.0".to_owned()));
+        assert_eq!(newer.outcome, Outcome::Warn);
+        assert_eq!(
+            newer.detail,
+            format!("rune 999.0.0 is available; this is {current}")
+        );
+        assert_eq!(newer.hint.as_deref(), Some("run rune upgrade"));
+
+        let same = update_check(false, &|| Ok(current.to_owned()));
+        assert_eq!(same.outcome, Outcome::Ok);
+        assert_eq!(
+            same.detail,
+            format!("up to date (latest release {current})")
+        );
+
+        let failed = update_check(false, &|| {
+            Err(rune_core::error::RuneError::new(
+                ErrorCode::RateLimited,
+                "GitHub rate limit",
+            ))
+        });
+        assert_eq!(failed.outcome, Outcome::Unknown);
+        assert_eq!(failed.detail, "not checked: GitHub rate limit");
+    }
+
+    #[test]
+    fn the_network_row_says_nothing_restricts_an_unsandboxed_command() {
+        let mut settings = Settings {
+            allow_unsandboxed: true,
+            ..Settings::default()
+        };
+        assert_eq!(
+            network_check(&settings, false).detail,
+            "commands run without a sandbox, so their network is not restricted"
+        );
+        settings.offline = true;
+        assert_eq!(
+            network_check(&settings, false).detail,
+            "commands run without a sandbox, so their network is not restricted, even in \
+             offline mode"
+        );
+        settings.offline = false;
+        settings.allow_unsandboxed = false;
+        assert_eq!(
+            network_check(&settings, false).detail,
+            "commands are refused here, since no sandbox can restrict them"
+        );
+        assert_eq!(
+            network_check(&settings, true).detail,
+            "commands have no network access (default)"
+        );
+    }
+
+    #[test]
+    fn the_state_root_row_creates_nothing() {
+        let dir = TempDir::new().expect("tempdir");
+        let paths = paths_for(&dir);
+        let missing = paths.state_root.clone();
+        assert!(!missing.exists());
+        let check = check_state_root(&paths);
+        assert_eq!(check.outcome, Outcome::Ok);
+        assert!(
+            check.detail.ends_with("(created on first use)"),
+            "{}",
+            check.detail
+        );
+        assert!(!missing.exists(), "the check created the state root");
     }
 
     #[test]
@@ -975,7 +1120,7 @@ mod tests {
         let workspace = Utf8Path::from_path(dir.path()).expect("utf8");
         let paths = paths_for(&dir);
         let settings = config::load(None, None, &EnvironmentOverrides::default());
-        let report = run(&settings, &paths, workspace);
+        let report = run_with(&settings, &paths, workspace, &no_lookup);
         // Only the missing provider, and a missing sandbox helper on a host
         // without one, are problems on a clean setup.
         for check in &report.checks {
@@ -1014,7 +1159,7 @@ mod tests {
             .join("does-not-exist");
         let paths = paths_for(&dir);
         let settings = config::load(None, None, &EnvironmentOverrides::default());
-        let report = run(&settings, &paths, &missing);
+        let report = run_with(&settings, &paths, &missing, &no_lookup);
         assert_eq!(report.exit_code(), 1);
         let check = report
             .checks
@@ -1219,7 +1364,7 @@ mod tests {
         let workspace = Utf8Path::from_path(dir.path()).expect("utf8");
         let paths = paths_for(&dir);
         let settings = config::load(None, None, &EnvironmentOverrides::default());
-        let report = run(&settings, &paths, workspace);
+        let report = run_with(&settings, &paths, workspace, &no_lookup);
         let names: Vec<&str> = catalogue().iter().map(|(name, _, _)| *name).collect();
         for check in &report.checks {
             assert!(

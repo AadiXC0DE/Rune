@@ -854,7 +854,6 @@ The keys each action has when the key file does not name it. `rune keys` lists t
 | state root | where sessions and settings are kept | make the directory writable |
 | legacy state | an older state layout | move what you need into the state root |
 | update | whether a newer release exists | run rune upgrade |
-| clock | the system clock against the network | correct the system clock |
 | terminal | colours, keys and clipboard of this terminal | use a terminal with the missing feature |
 | configuration | every configuration layer | fix or remove the named key |
 | provider | the endpoint, the key and the model | run rune connect |

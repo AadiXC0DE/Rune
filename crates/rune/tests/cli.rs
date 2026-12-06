@@ -33,6 +33,7 @@ fn run(args: &[&str]) -> Output {
     let dir = tempfile::TempDir::new().expect("tempdir");
     let output = Command::new(binary())
         .args(args)
+        .env("RUNE_RELEASES_API", support::NO_RELEASE_LOOKUP)
         .env("RUNE_HOME", dir.path().join("state"))
         .env("XDG_CONFIG_HOME", dir.path().join("config"))
         .env("XDG_DATA_HOME", dir.path().join("data"))
@@ -1575,6 +1576,7 @@ fn config_mutation_command(root: &camino::Utf8Path) -> Command {
     }
     command
         .current_dir(root)
+        .env("RUNE_RELEASES_API", support::NO_RELEASE_LOOKUP)
         .env("RUNE_HOME", root.join("state"))
         .env("XDG_CONFIG_HOME", root.join("config"))
         .env("XDG_DATA_HOME", root.join("data"));
@@ -1893,6 +1895,7 @@ fn benchmark_short_circuits_before_configuration() {
 
     let output = Command::new(binary())
         .args(["doctor"])
+        .env("RUNE_RELEASES_API", support::NO_RELEASE_LOOKUP)
         .env("RUNE_HOME", dir.path().join("state"))
         .env("XDG_CONFIG_HOME", dir.path().join("config"))
         .env("RUNE_BENCH", "1")
@@ -3216,6 +3219,7 @@ fn doctor_against(base: &str, extra: &[&str]) -> (Option<i32>, serde_json::Value
     let output = Command::new(binary())
         .args(["doctor", "--json"])
         .args(extra)
+        .env("RUNE_RELEASES_API", support::NO_RELEASE_LOOKUP)
         .env("RUNE_HOME", dir.path().join("state"))
         .env("XDG_CONFIG_HOME", dir.path().join("config"))
         .env("XDG_DATA_HOME", dir.path().join("data"))
@@ -3295,7 +3299,7 @@ fn doctor_offline_contacts_nothing() {
         listener.accept().is_err(),
         "the doctor opened a connection offline"
     );
-    for name in ["update", "clock", "provider"] {
+    for name in ["update", "provider"] {
         assert_eq!(
             check_named(&report, name)["outcome"],
             "unknown",
