@@ -1382,6 +1382,37 @@ Add Rune to Zed's `settings.json`:
 Run `rune connect` once in a terminal first: the server uses the provider and
 key that stored.
 
+### Tools your program runs
+
+`rune rpc` is the same server under the name an embedding program looks for. A
+program that drives a session over it can give the model tools of its own:
+list them under `_meta.rune.tools` in `session/new`, `session/load` or
+`session/resume`, and Rune sends each call back as the request
+`_rune/tool/call`. `initialize` reports the extension under `_meta.rune`.
+
+```json
+{"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {
+  "cwd": "/work/app", "mcpServers": [],
+  "_meta": {"rune": {"tools": [{
+    "name": "lookup_ticket",
+    "description": "Look a ticket up in the tracker.",
+    "readOnly": true,
+    "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}},
+                    "required": ["id"]}
+  }]}}
+}}
+```
+
+A call arrives as `{"sessionId", "name", "arguments"}` and is answered with
+`{"content": [{"type": "text", "text": "..."}], "isError": false}`; an error
+answer, `isError: true`, or no answer within 300 seconds reaches the model as a
+failed call, and cancelling the turn stops the wait. A name must be 1 to 64
+letters, digits, `_` or `-` and may not repeat a built-in or MCP tool; a session
+takes at most 64 tools. The program defined the tool, so a call needs no
+approval unless the tool sets `requiresApproval: true`, which sends each call
+through `session/request_permission` first. A `readOnly` tool runs in `plan`
+mode and beside other reads; any other one is refused in `plan` mode.
+
 `rune-acp` serves the Agent Client Protocol over stdin and stdout, so an editor
 can drive a session. `rune-sdk` is the library an embedder links against: the
 host supplies the credential, the tools, and the network path.

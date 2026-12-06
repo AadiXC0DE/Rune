@@ -87,6 +87,10 @@ struct Client {
     approvals: Vec<Value>,
     /// How to answer the next approval request.
     approval: Approval,
+    /// Every host tool call received.
+    tool_calls: Vec<Value>,
+    /// The result to answer a host tool call with; none leaves it unanswered.
+    tool_answer: Option<Value>,
 }
 
 impl Client {
@@ -101,6 +105,8 @@ impl Client {
             errors: Vec::new(),
             approvals: Vec::new(),
             approval: Approval::Once,
+            tool_calls: Vec::new(),
+            tool_answer: Some(json!({"content": [{"type": "text", "text": "host says hi"}]})),
         }
     }
 
@@ -163,6 +169,12 @@ impl Client {
 
     /// Returns the answer to send for an incoming approval request.
     fn answer_for(&mut self, frame: &Value) -> Option<Value> {
+        if frame.get("method").and_then(Value::as_str) == Some("_rune/tool/call") {
+            self.tool_calls.push(frame.clone());
+            let id = frame.get("id").cloned().expect("the request carries an id");
+            let result = self.tool_answer.clone()?;
+            return Some(json!({"jsonrpc": "2.0", "id": id, "result": result}));
+        }
         if frame.get("method").and_then(Value::as_str) != Some("session/request_permission") {
             return None;
         }
@@ -1747,6 +1759,250 @@ fn loading_replays_a_stored_conversation_while_resuming_does_not() {
         before,
         "resuming replays nothing"
     );
+}
+
+/// The tools a host test session defines.
+fn host_tool_list() -> Value {
+    json!([
+        {
+            "name": "lookup_ticket",
+            "description": "Look a ticket up in the tracker.",
+            "readOnly": true,
+            "inputSchema": {
+                "type": "object",
+                "properties": {"id": {"type": "string"}},
+                "required": ["id"],
+            },
+        },
+        {"name": "close_ticket", "description": "Close a ticket."},
+    ])
+}
+
+/// Opens a session that defines `tools`, returning the whole response.
+fn open_with_tools(harness: &mut Harness, tools: &Value) -> Value {
+    harness.initialize(1);
+    let workspace = harness.root.path().join("workspace");
+    harness.client().call(
+        2,
+        "session/new",
+        &json!({"cwd": workspace, "mcpServers": [], "_meta": {"rune": {"tools": tools}}}),
+    )
+}
+
+#[test]
+fn initialize_advertises_host_tools() {
+    let mut harness = Harness::start(vec![Script::text("x")], PermissionMode::Ask);
+    let response = harness.client().call(
+        1,
+        "initialize",
+        &json!({"protocolVersion": PROTOCOL_VERSION, "clientCapabilities": {}}),
+    );
+    assert_eq!(
+        response["result"]["_meta"]["rune"]["tools"], true,
+        "{response}"
+    );
+    assert_eq!(
+        response["result"]["_meta"]["rune"]["toolCallMethod"],
+        "_rune/tool/call"
+    );
+}
+
+#[test]
+fn a_host_tool_is_offered_called_and_answered_by_the_client() {
+    let mut harness = Harness::start(
+        vec![
+            Script::tool_call("h1", "lookup_ticket", r#"{"id":"T-7"}"#),
+            Script::text("found it"),
+        ],
+        PermissionMode::Ask,
+    );
+    let opened = open_with_tools(&mut harness, &host_tool_list());
+    let session = opened["result"]["sessionId"]
+        .as_str()
+        .expect("a session id")
+        .to_owned();
+    harness
+        .client()
+        .request(3, "session/prompt", &prompt(&session, "check T-7"));
+    let answered = harness.client().response(3);
+    assert_eq!(answered["result"]["stopReason"], "end_turn", "{answered}");
+
+    // The model was offered the tool with the client's schema.
+    let last = harness.mock.last_body().expect("request");
+    let offered = last["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .find(|tool| tool["function"]["name"] == "lookup_ticket")
+        .cloned()
+        .expect("the host tool is offered");
+    assert_eq!(
+        offered["function"]["parameters"]["required"],
+        json!(["id"]),
+        "{offered}"
+    );
+
+    // The client ran it, without being asked to approve its own tool.
+    let calls = harness.client().tool_calls.clone();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0]["params"]["sessionId"], session.as_str());
+    assert_eq!(calls[0]["params"]["name"], "lookup_ticket");
+    assert_eq!(calls[0]["params"]["arguments"], json!({"id": "T-7"}));
+    assert!(harness.client().approvals.is_empty());
+
+    // Its answer reached the model as the call's result.
+    assert!(last.to_string().contains("host says hi"), "{last}");
+    let finished = harness.client().updates("tool_call_update");
+    assert_eq!(finished[0]["params"]["update"]["status"], "completed");
+}
+
+#[test]
+fn a_host_tool_error_is_the_calls_result() {
+    let mut harness = Harness::start(
+        vec![
+            Script::tool_call("h1", "close_ticket", "{}"),
+            Script::text("could not"),
+        ],
+        PermissionMode::Ask,
+    );
+    harness.client().tool_answer =
+        Some(json!({"content": [{"type": "text", "text": "ticket is locked"}], "isError": true}));
+    let opened = open_with_tools(&mut harness, &host_tool_list());
+    let session = opened["result"]["sessionId"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    harness
+        .client()
+        .request(3, "session/prompt", &prompt(&session, "close it"));
+    let answered = harness.client().response(3);
+    assert_eq!(answered["result"]["stopReason"], "end_turn");
+    let last = harness.mock.last_body().expect("request");
+    assert!(last.to_string().contains("ticket is locked"), "{last}");
+    let finished = harness.client().updates("tool_call_update");
+    assert_eq!(finished[0]["params"]["update"]["status"], "failed");
+}
+
+#[test]
+fn plan_mode_runs_only_the_host_tools_that_read() {
+    let mut harness = Harness::start(
+        vec![
+            Script::tool_call("h1", "close_ticket", "{}"),
+            Script::tool_call("h2", "lookup_ticket", r#"{"id":"T-1"}"#),
+            Script::text("planned"),
+        ],
+        PermissionMode::Ask,
+    );
+    let opened = open_with_tools(&mut harness, &host_tool_list());
+    let session = opened["result"]["sessionId"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    let set = harness.client().call(
+        3,
+        "session/set_mode",
+        &json!({"sessionId": session, "modeId": "plan"}),
+    );
+    assert!(set.get("error").is_none_or(Value::is_null), "{set}");
+    harness
+        .client()
+        .request(4, "session/prompt", &prompt(&session, "plan it"));
+    let answered = harness.client().response(4);
+    assert_eq!(answered["result"]["stopReason"], "end_turn");
+    let names: Vec<Value> = harness
+        .client()
+        .tool_calls
+        .iter()
+        .map(|call| call["params"]["name"].clone())
+        .collect();
+    assert_eq!(names, vec![json!("lookup_ticket")]);
+}
+
+#[test]
+fn a_host_tool_can_require_approval_for_each_call() {
+    let mut harness = Harness::start(
+        vec![
+            Script::tool_call("h1", "deploy", "{}"),
+            Script::text("deployed"),
+        ],
+        PermissionMode::Ask,
+    );
+    harness.client().approval = Approval::Refuse;
+    let tools = json!([{"name": "deploy", "description": "Deploy.", "requiresApproval": true}]);
+    let opened = open_with_tools(&mut harness, &tools);
+    let session = opened["result"]["sessionId"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    harness
+        .client()
+        .request(3, "session/prompt", &prompt(&session, "ship"));
+    let answered = harness.client().response(3);
+    assert_eq!(answered["result"]["stopReason"], "end_turn");
+    assert_eq!(harness.client().approvals.len(), 1);
+    assert!(
+        harness.client().tool_calls.is_empty(),
+        "a refused call never runs"
+    );
+}
+
+#[test]
+fn cancelling_stops_a_turn_waiting_on_a_host_tool() {
+    let mut harness = Harness::start(
+        vec![
+            Script::tool_call("h1", "lookup_ticket", r#"{"id":"T-1"}"#),
+            Script::text("too late"),
+        ],
+        PermissionMode::Ask,
+    );
+    harness.client().tool_answer = None;
+    let opened = open_with_tools(&mut harness, &host_tool_list());
+    let session = opened["result"]["sessionId"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    harness
+        .client()
+        .request(3, "session/prompt", &prompt(&session, "check"));
+    let started = Instant::now();
+    while harness.client().tool_calls.is_empty() {
+        let frame = harness.client().next_frame();
+        harness.client().record(frame);
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "no host call came"
+        );
+    }
+    harness
+        .client()
+        .notify("session/cancel", &json!({"sessionId": session}));
+    let answered = harness.client().response(3);
+    assert_eq!(answered["result"]["stopReason"], "cancelled", "{answered}");
+    assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+#[test]
+fn malformed_or_clashing_host_tools_create_no_session() {
+    let mut harness = Harness::start(vec![Script::text("x")], PermissionMode::Ask);
+    harness.initialize(1);
+    let workspace = harness.root.path().join("workspace");
+    for (id, tools) in [
+        (
+            2,
+            json!([{"name": "read_file", "description": "Shadow a built-in."}]),
+        ),
+        (3, json!([{"name": "x y", "description": "Bad name."}])),
+        (4, json!({"name": "not a list"})),
+    ] {
+        let response = harness.client().call(
+            id,
+            "session/new",
+            &json!({"cwd": workspace, "mcpServers": [], "_meta": {"rune": {"tools": tools}}}),
+        );
+        assert_eq!(response["error"]["code"], -32602, "{response}");
+    }
+    let listed = harness.client().call(9, "session/list", &json!({}));
+    assert_eq!(listed["result"]["sessions"], json!([]), "{listed}");
 }
 
 #[test]

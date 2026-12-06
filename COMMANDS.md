@@ -66,6 +66,10 @@ Exit status:
 
 Serve the Agent Client Protocol over standard input and output
 
+Aliases:
+
+- `rpc`: Same as `rune acp`; the protocol an embedding program drives a session with.
+
 | Flag | Description |
 |---|---|
 | `--log-file <path>` | Write diagnostics to this file. |

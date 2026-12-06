@@ -252,7 +252,10 @@ pub const RUN: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "acp",
-        aliases: &[],
+        aliases: &[alias(
+            "rpc",
+            "Same as `rune acp`; the protocol an embedding program drives a session with.",
+        )],
         summary: "Serve the Agent Client Protocol over standard input and output",
         usage: "rune acp [--log-file <path>]",
         flags: &[option(

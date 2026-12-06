@@ -95,6 +95,23 @@ pub struct SessionSummary {
     pub updated_at: Option<String>,
 }
 
+/// A tool the client defines and runs, offered to the model beside the built-in ones.
+#[derive(Clone, PartialEq, Debug)]
+pub struct HostTool {
+    /// The name the model calls it by.
+    pub name: String,
+    /// What it does, as the model reads it.
+    pub description: String,
+    /// The JSON schema of its arguments.
+    pub input_schema: Value,
+    /// Whether it only reads: it then runs in plan mode and beside other reads.
+    pub read_only: bool,
+    /// Whether each call needs the client's approval through
+    /// `session/request_permission`; without it the client's own definition
+    /// stands as its approval.
+    pub requires_approval: bool,
+}
+
 /// One active session.
 #[derive(Debug)]
 pub struct Session {
@@ -108,6 +125,8 @@ pub struct Session {
     additional_roots: Vec<Utf8PathBuf>,
     /// Connections owned by this session, retained by an in-flight turn.
     mcp: Option<Arc<Client>>,
+    /// Tools the client runs for this session.
+    host_tools: Arc<Vec<HostTool>>,
     store: SessionStore,
 }
 
@@ -151,6 +170,8 @@ pub struct Snapshot {
     pub steering: SteeringQueue,
     /// Session-local MCP connections, kept alive for this turn.
     pub mcp: Option<Arc<Client>>,
+    /// Tools the client runs for this session.
+    pub host_tools: Arc<Vec<HostTool>>,
 }
 
 /// The sessions held by one connection.
@@ -248,6 +269,7 @@ impl Sessions {
                             grants: RuleSet::new(),
                             additional_roots,
                             mcp: None,
+                            host_tools: Arc::default(),
                             store,
                         },
                     );
@@ -360,6 +382,7 @@ impl Sessions {
                 grants: RuleSet::new(),
                 additional_roots,
                 mcp: None,
+                host_tools: Arc::default(),
                 store,
             },
         );
@@ -512,7 +535,18 @@ impl Sessions {
             context,
             steering: SteeringQueue::from_limits(&self.limits),
             mcp: session.mcp.clone(),
+            host_tools: Arc::clone(&session.host_tools),
         })
+    }
+
+    /// Replaces the tools the client runs for a session.
+    pub(crate) fn set_host_tools(&mut self, id: &str, tools: Vec<HostTool>) -> Result<()> {
+        let session = self
+            .entries
+            .get_mut(id)
+            .ok_or_else(|| unknown_session(id))?;
+        session.host_tools = Arc::new(tools);
+        Ok(())
     }
 
     /// Attaches the connections supplied by the current lifecycle request.

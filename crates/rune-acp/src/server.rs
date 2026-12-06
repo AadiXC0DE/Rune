@@ -49,9 +49,9 @@ use serde_json::{Value, json};
 use crate::jsonrpc::{FrameError, Id, Message, Request, Response, RpcError, Writer};
 use crate::prompt::Prompt;
 use crate::session::{
-    SessionConfig, Sessions, available_commands_update, config_options, current_mode_update,
-    kind_for_name, message_chunk, modes, plan_update, tool_call, tool_call_update, tool_title,
-    usage_update,
+    HostTool, SessionConfig, Sessions, available_commands_update, config_options,
+    current_mode_update, kind_for_name, message_chunk, modes, plan_update, tool_call,
+    tool_call_update, tool_title, usage_update,
 };
 
 /// Protocol version this server speaks.
@@ -62,6 +62,21 @@ pub const PROTOCOL_VERSION: i64 = 1;
 /// A cancel has to take effect within an interactive pause, and a client that
 /// never answers a permission request must not hang the turn for good.
 const POLL: Duration = Duration::from_millis(25);
+
+/// Longest wait for the client to run one of its own tools.
+const HOST_TOOL_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// How a request to the client ended.
+enum ClientAnswer {
+    /// The client answered with a result.
+    Result(Value),
+    /// The client answered with an error.
+    Error(RpcError),
+    /// No answer came within the wait.
+    TimedOut,
+    /// The turn was cancelled, or the connection went away, first.
+    Cancelled,
+}
 
 /// Time an in-flight turn is given to stop once input ends.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
@@ -694,6 +709,14 @@ impl<W: Write + Send + 'static> Server<W> {
                 "title": "Rune",
             },
             "authMethods": [],
+            // Extensions beyond ACP, named under the leading underscore the
+            // protocol reserves for them.
+            "_meta": {
+                "rune": {
+                    "tools": true,
+                    "toolCallMethod": crate::host_tools::CALL_METHOD,
+                },
+            },
         }))
     }
 
@@ -704,12 +727,16 @@ impl<W: Write + Send + 'static> Server<W> {
             .map_or_else(|| self.config.workspace.clone(), Utf8PathBuf::from);
         require_absolute(&workspace, "cwd")?;
         let mcp = crate::mcp::connect(params, &self.config.limits)?;
+        let host_tools = self.host_tools(params, mcp.as_deref())?;
         let mut sessions = self.lock_sessions()?;
         let id = sessions
             .create_in(workspace, roots)
             .map_err(|err| RpcError::from_rune(&err))?;
         sessions
             .set_mcp(&id, mcp)
+            .map_err(|err| RpcError::from_rune(&err))?;
+        sessions
+            .set_host_tools(&id, host_tools)
             .map_err(|err| RpcError::from_rune(&err))?;
         let session = sessions.get(&id).map_err(|err| RpcError::from_rune(&err))?;
         Ok(json!({
@@ -724,6 +751,7 @@ impl<W: Write + Send + 'static> Server<W> {
         let id = string_field(params, "sessionId")?;
         let roots = additional_roots(params)?;
         let mcp = crate::mcp::connect(params, &self.config.limits)?;
+        let host_tools = self.host_tools(params, mcp.as_deref())?;
         let updates = {
             let mut sessions = self.lock_sessions()?;
             let updates = sessions
@@ -731,6 +759,9 @@ impl<W: Write + Send + 'static> Server<W> {
                 .map_err(|err| RpcError::from_rune(&err))?;
             sessions
                 .set_mcp(&id, mcp)
+                .map_err(|err| RpcError::from_rune(&err))?;
+            sessions
+                .set_host_tools(&id, host_tools)
                 .map_err(|err| RpcError::from_rune(&err))?;
             updates
         };
@@ -745,6 +776,7 @@ impl<W: Write + Send + 'static> Server<W> {
         let id = string_field(params, "sessionId")?;
         let roots = additional_roots(params)?;
         let mcp = crate::mcp::connect(params, &self.config.limits)?;
+        let host_tools = self.host_tools(params, mcp.as_deref())?;
         let mut sessions = self.lock_sessions()?;
         sessions
             .resume_with_roots(&id, roots)
@@ -752,8 +784,79 @@ impl<W: Write + Send + 'static> Server<W> {
         sessions
             .set_mcp(&id, mcp)
             .map_err(|err| RpcError::from_rune(&err))?;
+        sessions
+            .set_host_tools(&id, host_tools)
+            .map_err(|err| RpcError::from_rune(&err))?;
         drop(sessions);
         self.session_state(&id)
+    }
+
+    /// Reads the tools a session request defines, which may not take the name
+    /// of a built-in tool or of one of the session's MCP tools.
+    fn host_tools(
+        &self,
+        params: &Value,
+        mcp: Option<&Client>,
+    ) -> std::result::Result<Vec<HostTool>, RpcError> {
+        let mut reserved: Vec<String> = self
+            .config
+            .registry
+            .all_schemas()
+            .into_iter()
+            .map(|spec| spec.name)
+            .collect();
+        if let Some(client) = mcp {
+            reserved.extend(client.tools().into_iter().map(|tool| tool.name));
+        }
+        crate::host_tools::parse(params, &reserved)
+    }
+
+    /// Issues a request to the client and waits up to `timeout` for its answer,
+    /// keeping an error answer rather than discarding it.
+    fn call_client(
+        &self,
+        method: &str,
+        params: Value,
+        cancellation: &Cancellation,
+        timeout: Duration,
+    ) -> ClientAnswer {
+        let started = Instant::now();
+        let id = self.next_request.fetch_add(1, Ordering::SeqCst);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        if let Ok(mut guard) = self.pending.lock() {
+            guard.insert(id, sender);
+        }
+        self.send(&Message::Request(Request::new(
+            Id::Number(id),
+            method,
+            params,
+        )));
+        let answer = loop {
+            if cancellation.is_cancelled() {
+                break ClientAnswer::Cancelled;
+            }
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                break ClientAnswer::TimedOut;
+            }
+            match receiver.recv_timeout(POLL.min(remaining)) {
+                Ok(response) => {
+                    break match response.into_outcome() {
+                        Some(Ok(value)) => ClientAnswer::Result(value),
+                        Some(Err(error)) => ClientAnswer::Error(error),
+                        None => ClientAnswer::Error(RpcError::internal(
+                            "the client answered with neither a result nor an error",
+                        )),
+                    };
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break ClientAnswer::Cancelled,
+            }
+        };
+        if let Ok(mut guard) = self.pending.lock() {
+            guard.remove(&id);
+        }
+        answer
     }
 
     /// Renders the modes and configuration options of an open session.
@@ -1108,6 +1211,11 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) {
             input_schema: tool.input_schema,
         }));
     }
+    tools.extend(snapshot.host_tools.iter().map(|tool| ToolSpec {
+        name: tool.name.clone(),
+        description: tool.description.clone(),
+        input_schema: tool.input_schema.clone(),
+    }));
     let mut history = snapshot.history;
     let text = if snapshot.config.planning {
         format!("{PLAN_MODE_NOTE}\n\n{expanded}")
@@ -1135,6 +1243,7 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) {
         steering: snapshot.steering,
         tools,
         mcp: snapshot.mcp,
+        host_tools: snapshot.host_tools,
         answer: Mutex::default(),
         thought: Mutex::default(),
         permission_timeout: OnceLock::new(),
@@ -1297,6 +1406,8 @@ struct TurnHost<W: Write + Send + 'static> {
     steering: SteeringQueue,
     tools: Vec<ToolSpec>,
     mcp: Option<Arc<Client>>,
+    /// Tools the client runs for this session.
+    host_tools: Arc<Vec<HostTool>>,
     /// Answer text of the running step, as the client has been sent it.
     answer: Mutex<StreamedStep>,
     /// Reasoning of the running step, as the client has been sent it.
@@ -1309,6 +1420,11 @@ struct TurnHost<W: Write + Send + 'static> {
 }
 
 impl<W: Write + Send + 'static> TurnHost<W> {
+    /// Returns the client's tool of this name, when it defined one.
+    fn host_tool(&self, name: &str) -> Option<&HostTool> {
+        self.host_tools.iter().find(|tool| tool.name == name)
+    }
+
     /// Sends a streamed delta, leaving out what a restarted step repeats.
     fn stream(&self, text: &Mutex<StreamedStep>, kind: &str, delta: &str) {
         let chunk = match text.lock() {
@@ -1508,6 +1624,13 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
     }
 
     fn tool_activity(&self, name: &str) -> Option<rune_tools::Activity> {
+        if let Some(tool) = self.host_tool(name) {
+            return Some(if tool.read_only {
+                rune_tools::Activity::Read
+            } else {
+                rune_tools::Activity::Execute
+            });
+        }
         self.server.config.registry.activity(name)
     }
 
@@ -1517,6 +1640,9 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
 
     #[cfg(not(target_family = "wasm"))]
     fn concurrent_tool_host(&self, name: &str) -> Option<&(dyn Host + Sync)> {
+        if let Some(tool) = self.host_tool(name) {
+            return tool.read_only.then_some(self);
+        }
         self.server
             .config
             .registry
@@ -1597,6 +1723,32 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
     }
 
     fn execute(&self, name: &str, arguments: &Value) -> Result<ToolOutput> {
+        if self.host_tool(name).is_some() {
+            self.context.check_cancelled()?;
+            let params = crate::host_tools::call_params(&self.session, name, arguments);
+            let output = match self.server.call_client(
+                crate::host_tools::CALL_METHOD,
+                params,
+                &self.cancellation,
+                HOST_TOOL_TIMEOUT,
+            ) {
+                ClientAnswer::Result(answer) => crate::host_tools::output(&answer),
+                ClientAnswer::Error(error) => ToolOutput::failure(format!(
+                    "the client could not run `{name}`: {}",
+                    error.message
+                )),
+                ClientAnswer::TimedOut => ToolOutput::failure(format!(
+                    "the client did not answer `{name}` within {} s",
+                    HOST_TOOL_TIMEOUT.as_secs()
+                )),
+                ClientAnswer::Cancelled => {
+                    self.context.check_cancelled()?;
+                    ToolOutput::failure(format!("the call to `{name}` was cancelled"))
+                }
+            };
+            self.context.check_cancelled()?;
+            return Ok(output);
+        }
         if let Some(client) = &self.mcp
             && client.tools().iter().any(|tool| tool.name == name)
         {
@@ -1646,8 +1798,10 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
     fn decide(&self, name: &str, target: Option<&str>) -> (Outcome, String) {
         // Plan mode is enforced before any rule or mode, so no rule, mode or
         // approval lets a change through while the session is planning.
+        let host_tool = self.host_tool(name);
         if self.config.planning
             && name != "update_plan"
+            && !host_tool.is_some_and(|tool| tool.read_only)
             && !self
                 .server
                 .config
@@ -1661,6 +1815,11 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
                 "plan mode",
             );
             return (decision.outcome, decision.explain());
+        }
+        // The client defined the tool and runs it, so its definition is its
+        // approval unless it asked to approve each call.
+        if host_tool.is_some_and(|tool| !tool.requires_approval) {
+            return (Outcome::Allow, "a tool the client defined".to_owned());
         }
         let rules = self
             .rules
