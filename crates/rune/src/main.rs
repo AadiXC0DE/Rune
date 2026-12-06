@@ -788,10 +788,7 @@ fn run_interactive(
         None => None,
     };
     let mut config = session::prepare(&settings, paths, workspace, resume)?;
-    // A session whose input or output is not a terminal can neither read keys
-    // nor draw, so it runs in line mode: one prompt per line in, plain labelled
-    // lines out, and no terminal sequences in a file or a pipe.
-    config.accessible = launch.accessible || !picker_terminal();
+    config.accessible = launch.accessible;
     // Unlocked, so an accessible session can read it on a thread of its own.
     let input = std::io::BufReader::new(std::io::stdin());
     let code = session::run(config, input, rune_term::inline::TerminalOutput)?;

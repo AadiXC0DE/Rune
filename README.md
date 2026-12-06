@@ -558,9 +558,7 @@ labels. Output is append-only, without cursor controls, colours, live status
 rows, or menus. Permission prompts accept `yes` to run once and deny any other
 answer. Questions accept a numbered option or `/cancel`. `/model <id>` changes
 models; `/copy` points to terminal scrollback. Composer shortcuts and steering
-while a turn runs belong to the default interactive mode. A session whose input
-or output is not a terminal, such as `rune < prompts.txt > transcript.txt`, runs
-in this mode on its own, so a file or a pipe never receives terminal sequences.
+while a turn runs belong to the default interactive mode.
 
 Select `rune --ascii`, set `RUNE_ASCII=true`, or set `ascii = true` in profile
 configuration to use ASCII decorations. Status fields use `|`, selections use

@@ -3315,13 +3315,21 @@ fn doctor_offline_contacts_nothing() {
 }
 
 #[test]
-fn a_piped_session_writes_plain_lines() {
+fn a_piped_session_refuses_what_needs_approval_instead_of_reading_an_answer() {
     use rune_testkit::scripted::{ScriptedProvider, Turn};
     use std::io::Write as _;
 
     let temp = tempfile::tempdir().expect("tempdir");
     let dir = temp.path();
-    let provider = ScriptedProvider::start(vec![Turn::text("piped answer")]);
+    let provider = ScriptedProvider::start(vec![
+        Turn::call(
+            "c1",
+            "shell",
+            r#"{"action":"run","command":"echo piped > ran.txt"}"#,
+        ),
+        Turn::text("carried on"),
+        Turn::text("second answer"),
+    ]);
     let mut child = Command::new(binary())
         .isolated_env()
         .env("HOME", dir.join("home"))
@@ -3334,23 +3342,30 @@ fn a_piped_session_writes_plain_lines() {
         .env("RUNE_API_KEY_ENV", "RUNE_FIXTURE_KEY")
         .env("RUNE_FIXTURE_KEY", "fixture-key")
         .current_dir(dir)
+        .args(["--permission-mode", "ask", "--allow-unsandboxed"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .expect("rune");
     let mut input = child.stdin.take().expect("stdin");
-    writeln!(input, "say something\n/exit").expect("prompt");
+    // The second line is the script's next prompt; it must not be taken as an
+    // answer to the approval the first prompt needs.
+    writeln!(input, "write the file\ny\n/exit").expect("prompts");
     drop(input);
     let output = child.wait_with_output().expect("output");
     let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    assert!(!dir.join("ran.txt").exists(), "the command ran: {stdout}");
+    let requests = provider.requests();
     assert!(
-        output.status.success(),
-        "{stdout}\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        requests[1].body.contains("no way to ask for approval"),
+        "{}",
+        requests[1].body
     );
-    assert!(stdout.contains("piped answer"), "{stdout}");
-    assert!(!stdout.contains('\u{1b}'), "{stdout:?}");
+    // `y` reached the model as a prompt of its own.
+    assert_eq!(requests.len(), 3, "{stdout}");
+    assert!(requests[2].body.contains("\"y\""), "{}", requests[2].body);
 }
 
 /// Runs `rune` against a scripted chat completions provider in `dir`.
