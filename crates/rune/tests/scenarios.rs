@@ -14,6 +14,9 @@ const SCENARIOS: &[&str] = &[
     "unknown_tool",
     "malformed_arguments",
     "shell_without_action",
+    "auto_review_clears",
+    "auto_review_holds",
+    "auto_review_skips_destructive",
     "rate_limited_then_ok",
     "cut_stream_then_ok",
     "step_cap_graceful",
@@ -205,6 +208,21 @@ fn shell_without_action() {
     let result = report.result.expect("a result");
     assert_eq!(result["repaired_calls"], 1, "{result}");
     assert_eq!(result["tool_calls"][0]["status"], "success", "{result}");
+}
+
+#[test]
+fn auto_review_clears() {
+    run_scenario("auto_review_clears");
+}
+
+#[test]
+fn auto_review_holds() {
+    run_scenario("auto_review_holds");
+}
+
+#[test]
+fn auto_review_skips_destructive() {
+    run_scenario("auto_review_skips_destructive");
 }
 
 #[test]

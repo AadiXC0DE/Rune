@@ -1,0 +1,42 @@
+{
+  "prompt": "Show whether this repository is bare.",
+  "workspace": "workspaces/readme_only.json",
+  "global_args": ["--permission-mode", "auto"],
+  "turns": [
+    {
+      "tool_calls": [
+        {
+          "id": "r1",
+          "name": "shell",
+          "arguments": {
+            "action": "run",
+            "command": "git config --get core.bare"
+          }
+        }
+      ]
+    },
+    {
+      "text": "clear"
+    },
+    {
+      "text": "Checked."
+    }
+  ],
+  "expect": {
+    "exit_code": 0,
+    "stop_reason": "end_turn",
+    "requests": 3,
+    "request_contains": [
+      {
+        "request": 2,
+        "text": "git config --get core.bare"
+      }
+    ],
+    "request_absent": [
+      {
+        "request": 3,
+        "text": "was not run"
+      }
+    ]
+  }
+}

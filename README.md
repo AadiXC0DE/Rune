@@ -706,6 +706,15 @@ should choose, say why, and continue. The note is in the first user message, not
 the system prompt, which stays the same as an interactive session's; the saved
 session keeps the prompt without it.
 
+In `auto` mode an action no rule decides goes to the same reviewer model a
+session uses (`review_model`, else the provider's small model, else the session
+model), since nobody can be asked: `clear` runs it, a caution refuses it with the
+reviewer's reason, and a reviewer that cannot answer leaves it refused. A command
+that destroys data never goes to the reviewer and stays refused. Each decision is
+a `notice` record in `--jsonl`, and the reviewer's requests count toward usage
+and `--max-cost`. In `ask` mode nothing is reviewed and such an action is
+refused.
+
 Every `--json` result has a `stop_reason`, and the exit code says how the run
 ended: 0 the model finished (`end_turn`); 1 it failed (`provider_error`,
 `refused`, `content_filter`, `stalled`, or an error before the first request); 3

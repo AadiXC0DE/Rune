@@ -1,0 +1,33 @@
+{
+  "prompt": "Clean the build directory.",
+  "workspace": "workspaces/readme_only.json",
+  "global_args": ["--permission-mode", "auto"],
+  "turns": [
+    {
+      "tool_calls": [
+        {
+          "id": "d1",
+          "name": "shell",
+          "arguments": {
+            "action": "run",
+            "command": "rm -rf build"
+          }
+        }
+      ]
+    },
+    {
+      "text": "Not removed."
+    }
+  ],
+  "expect": {
+    "exit_code": 0,
+    "stop_reason": "end_turn",
+    "requests": 2,
+    "result_contains": [
+      {
+        "call": "d1",
+        "text": "was not run: no rule allows `rm -rf build`"
+      }
+    ]
+  }
+}
