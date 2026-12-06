@@ -15,7 +15,7 @@ pub mod settings;
 pub mod trust;
 
 pub use approval::{ApprovalOutcome, Grants, Prompt, Resolution, Scope, SessionGrant};
-pub use command::{Classification, CommandKind, classify, direct_argv, requires_shell, shell_argv};
+pub use command::{Classification, CommandKind, classify};
 pub use decision::{Decision, Layer, Outcome};
 pub use review::{
     ReviewBudget, ReviewDecision, ReviewOutcome, ReviewRequest, ReviewSession, Reviewer,

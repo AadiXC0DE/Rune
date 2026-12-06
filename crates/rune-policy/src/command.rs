@@ -2,9 +2,8 @@
 //!
 //! Classification reads argv and never re-parses a shell string. A command that
 //! arrives as argv also runs as argv, so a shell function or alias defined in a
-//! user rc file cannot change what runs. The only route that involves a shell is
-//! [`shell_argv`], and the string it runs is byte for byte the string a reviewer
-//! saw.
+//! user rc file cannot change what runs. A command string handed to a shell,
+//! POSIX or Windows, is read too, so a destructive program inside it is seen.
 //!
 //! A command carrying a shell operator is never read-only. The argv may have
 //! come from a shell, and a pipe or a redirect means the visible program is not
@@ -85,6 +84,7 @@ const REASON_DESTRUCTIVE_SUBCOMMAND: &str =
     "the subcommand destroys state or publishes an artifact";
 const REASON_FILESYSTEM_ROOT: &str = "an argument names a filesystem root";
 const REASON_SHELL_SCRIPT: &str = "the shell script names a destructive program";
+const REASON_ENCODED_SCRIPT: &str = "the shell was handed an encoded command that cannot be read";
 const REASON_SPLIT_STRING: &str = "the command splits a string into a command of its own";
 const REASON_GIT_OPTION: &str = "a git option can run a configured program";
 const REASON_CREATES_BRANCH: &str = "a name without a listing option creates a branch";
@@ -378,7 +378,18 @@ const WRITING_FLAGS: &[(&str, &[&str])] = &[
     ),
     ("jq", &["--in-place", "-i"]),
     ("rg", &["--pre"]),
-    ("sort", &["--compress-program", "--output", "-o"]),
+    (
+        "sort",
+        &[
+            "--compress-program",
+            "--output",
+            "-o",
+            "/o",
+            "/O",
+            "/output",
+            "/OUTPUT",
+        ],
+    ),
     ("tree", &["--output", "-o"]),
 ];
 
@@ -401,24 +412,6 @@ const SYSTEM_BIN_DIRS: &[&str] = &[
 ///
 /// `#` starts a comment at the beginning of a word and a newline ends the
 /// command, so both change what runs and neither survives whitespace splitting.
-const SHELL_MEANINGFUL: &[char] = &[
-    '\n', '!', '"', '#', '$', '%', '&', '\'', '(', ')', '*', ';', '<', '>', '?', '[', '\\', ']',
-    '`', '{', '}', '|', '~',
-];
-
-/// The shell used when a command string needs one.
-#[cfg(unix)]
-const SHELL_PROGRAM: &str = "/bin/sh";
-/// The flag that hands a shell one string to interpret.
-#[cfg(unix)]
-const SHELL_FLAG: &str = "-c";
-/// The shell used when a command string needs one.
-#[cfg(not(unix))]
-const SHELL_PROGRAM: &str = "cmd.exe";
-/// The flag that hands a shell one string to interpret.
-#[cfg(not(unix))]
-const SHELL_FLAG: &str = "/C";
-
 /// Classifies a command from its argument vector.
 ///
 /// The result is derived from argv alone. Nothing here consults a shell, a rc
@@ -444,43 +437,6 @@ pub fn classify(argv: &[String]) -> Classification {
         None => read_only_verdict(argv)
             .unwrap_or_else(|reason| Classification::new(CommandKind::Reversible, reason)),
     }
-}
-
-/// Returns true when a command string has to be interpreted by a shell.
-///
-/// Quoting, escaping, globbing, and expansion all need one, because the string
-/// cannot be split into the argv the program would receive. A plain command such
-/// as `ls -la` does not.
-#[must_use]
-pub fn requires_shell(command: &str) -> bool {
-    command.trim().is_empty() || command.contains(SHELL_MEANINGFUL)
-}
-
-/// Returns the exact argv that runs a command string through a shell.
-///
-/// The string is one argument, so what runs is what was reviewed. The shell is
-/// absolute and non-interactive: `/bin/sh -c` reads no rc file, so neither an
-/// alias nor a function can substitute a different program for the first word.
-#[must_use]
-pub fn shell_argv(command: &str) -> Vec<String> {
-    vec![
-        SHELL_PROGRAM.to_owned(),
-        SHELL_FLAG.to_owned(),
-        command.to_owned(),
-    ]
-}
-
-/// Returns the argv for a command string that needs no shell.
-///
-/// `None` means the string needs a shell, so it has to go through
-/// [`shell_argv`]. Splitting on whitespace is exact here: a string holding
-/// quoting, escaping, a glob, or an expansion is rejected by [`requires_shell`].
-#[must_use]
-pub fn direct_argv(command: &str) -> Option<Vec<String>> {
-    if requires_shell(command) {
-        return None;
-    }
-    Some(command.split_whitespace().map(str::to_owned).collect())
 }
 
 /// Returns the operator that makes a command line more than one program.
@@ -576,7 +532,168 @@ fn destructive(argv: &[String]) -> Option<Classification> {
         return shell_script(arguments);
     }
 
+    if let Some(shell) = windows_shell(program) {
+        return match windows_script(shell, arguments) {
+            WindowsScript::Text(script) => script_verdict(&script),
+            WindowsScript::Encoded => Some(Classification::new(
+                CommandKind::Consequential,
+                REASON_ENCODED_SCRIPT,
+            )),
+            WindowsScript::Unread => None,
+        };
+    }
+
     None
+}
+
+/// Returns true when `date`'s arguments hold an operand that sets the clock.
+///
+/// The value of `-d`, `-r` or `-f` names a time or a file to read, so it is
+/// passed over; any other argument that is not a flag, a `+format` or `/t` is
+/// a new time.
+fn date_sets_the_clock(arguments: &[String]) -> bool {
+    const VALUE_FLAGS: &[&str] = &["-d", "--date", "-r", "--reference", "-f", "--file"];
+    let mut index = 0_usize;
+    while let Some(argument) = arguments.get(index) {
+        if VALUE_FLAGS.contains(&argument.as_str()) {
+            index = index.saturating_add(2);
+            continue;
+        }
+        if !argument.starts_with(['+', '-']) && !argument.eq_ignore_ascii_case("/t") {
+            return true;
+        }
+        index = index.saturating_add(1);
+    }
+    false
+}
+
+/// A Windows shell whose command string can be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WindowsShell {
+    /// PowerShell 7, whose first positional argument is a script file.
+    Pwsh,
+    /// Windows PowerShell 5.1, whose positional arguments are a command.
+    WindowsPowerShell,
+    /// `cmd.exe`.
+    Cmd,
+}
+
+/// Returns the Windows shell a program names, with or without a directory or
+/// `.exe`, in any letter case.
+pub(crate) fn windows_shell(program: &str) -> Option<WindowsShell> {
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let lower = name.to_ascii_lowercase();
+    match lower.strip_suffix(".exe").unwrap_or(&lower) {
+        "pwsh" => Some(WindowsShell::Pwsh),
+        "powershell" => Some(WindowsShell::WindowsPowerShell),
+        "cmd" => Some(WindowsShell::Cmd),
+        _ => None,
+    }
+}
+
+/// What a Windows shell was asked to run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum WindowsScript {
+    /// A command string, as the shell will interpret it.
+    Text(String),
+    /// A base64 command, which says nothing until decoded.
+    Encoded,
+    /// A script file, an interactive shell, or arguments this reader does not know.
+    Unread,
+}
+
+/// PowerShell switches that take no value, as their full names.
+const POWERSHELL_SWITCHES: &[&str] = &[
+    "noprofile",
+    "nologo",
+    "noninteractive",
+    "noexit",
+    "sta",
+    "mta",
+    "interactive",
+    "login",
+    "noprofileloadtime",
+];
+
+/// PowerShell parameters that take the next argument as their value.
+const POWERSHELL_VALUES: &[&str] = &[
+    "executionpolicy",
+    "ep",
+    "ex",
+    "windowstyle",
+    "inputformat",
+    "outputformat",
+    "workingdirectory",
+    "wd",
+    "version",
+    "configurationname",
+    "custompipename",
+    "settingsfile",
+    "psconsolefile",
+];
+
+/// Reads the command a Windows shell was handed.
+///
+/// PowerShell accepts any unambiguous prefix of a parameter name, so `-c`,
+/// `-Com` and `-Command` all name the command, and everything after it is the
+/// command, joined with spaces as PowerShell joins it. `cmd.exe` runs what
+/// follows `/c` or `/k`.
+pub(crate) fn windows_script(shell: WindowsShell, args: &[String]) -> WindowsScript {
+    let rest = |index: usize| args.get(index..).unwrap_or_default().join(" ");
+    match shell {
+        WindowsShell::Cmd => {
+            for (index, argument) in args.iter().enumerate() {
+                let lower = argument.to_ascii_lowercase();
+                if lower == "/c" || lower == "/k" {
+                    return WindowsScript::Text(rest(index.saturating_add(1)));
+                }
+                if !lower.starts_with('/') {
+                    return WindowsScript::Unread;
+                }
+            }
+            WindowsScript::Unread
+        }
+        WindowsShell::Pwsh | WindowsShell::WindowsPowerShell => {
+            let mut index = 0_usize;
+            while let Some(argument) = args.get(index) {
+                let lower = argument.to_ascii_lowercase();
+                let Some(name) = lower.strip_prefix('-').or_else(|| lower.strip_prefix('/')) else {
+                    return if shell == WindowsShell::WindowsPowerShell {
+                        WindowsScript::Text(rest(index))
+                    } else {
+                        WindowsScript::Unread
+                    };
+                };
+                let names = |full: &str| !name.is_empty() && full.starts_with(name);
+                if name == "ec" || (name.len() >= 2 && names("encodedcommand")) || name == "e" {
+                    return WindowsScript::Encoded;
+                }
+                if names("command") {
+                    return WindowsScript::Text(rest(index.saturating_add(1)));
+                }
+                if names("file") || name == "f" {
+                    return WindowsScript::Unread;
+                }
+                if POWERSHELL_VALUES.contains(&name)
+                    || POWERSHELL_VALUES
+                        .iter()
+                        .any(|full| full.len() > 2 && name.len() >= 3 && full.starts_with(name))
+                {
+                    index = index.saturating_add(2);
+                    continue;
+                }
+                if POWERSHELL_SWITCHES
+                    .iter()
+                    .any(|full| name.len() >= 3 && full.starts_with(name))
+                {
+                    index = index.saturating_add(1);
+                    continue;
+                }
+                return WindowsScript::Unread;
+            }
+            WindowsScript::Unread
+        }
+    }
 }
 
 /// Returns the read-only classification, or why the command is not read-only.
@@ -598,6 +715,11 @@ fn read_only_verdict(argv: &[String]) -> Result<Classification, &'static str> {
     }
     // An operand that is not a flag names a file, and `-` alone names standard
     // input. A flag's value counts as an operand too, which errs towards asking.
+    // `date 0101` and cmd.exe's `date 01-01-2026` set the clock; a `+format`,
+    // a flag, or cmd.exe's `/t` only reads it.
+    if program == "date" && date_sets_the_clock(arguments) {
+        return Err(REASON_WRITING_FLAG);
+    }
     if OUTPUT_OPERAND_PROGRAMS.contains(&program)
         && arguments
             .iter()
@@ -1028,7 +1150,7 @@ mod tests {
         // operator inside the script keeps it out of the read-only class.
         for script in ["ls > out.txt", "ls | wc -l", "git status"] {
             assert_eq!(
-                classify(&shell_argv(script)).kind,
+                classify(&argv(&["/bin/sh", "-c", script])).kind,
                 CommandKind::Reversible,
                 "{script}"
             );
@@ -1198,6 +1320,114 @@ mod tests {
     }
 
     #[test]
+    fn a_destructive_command_handed_to_a_windows_shell_is_seen() {
+        for parts in [
+            vec![
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Remove-Item -Recurse build",
+            ],
+            vec!["pwsh", "-c", "remove-item", "build"],
+            vec!["pwsh.exe", "-nop", "-Com", "Remove-Item build"],
+            vec![
+                "powershell.exe",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                "Stop-Process -Name node",
+            ],
+            // Windows PowerShell reads positional arguments as the command.
+            vec![
+                r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                "rm",
+                "-r",
+                "build",
+            ],
+            vec!["cmd", "/c", "rd /s /q build"],
+            vec![r"C:\Windows\System32\cmd.exe", "/S", "/C", "del", "out.txt"],
+        ] {
+            let classification = classify(&argv(&parts));
+            assert_eq!(
+                classification.kind,
+                CommandKind::Consequential,
+                "{parts:?}: {}",
+                classification.reason
+            );
+        }
+        // An encoded command cannot be read, so it is never treated as harmless.
+        for flag in ["-EncodedCommand", "-ec", "-e", "-Enc"] {
+            let classification = classify(&argv(&["pwsh", flag, "ZQBjAGgAbwA="]));
+            assert_eq!(classification.kind, CommandKind::Consequential, "{flag}");
+            assert_eq!(classification.reason, REASON_ENCODED_SCRIPT, "{flag}");
+        }
+        for parts in [
+            vec!["pwsh", "-NoProfile", "-Command", "Get-ChildItem"],
+            vec!["cmd", "/c", "dir"],
+            // PowerShell 7 reads a positional argument as a script file.
+            vec!["pwsh", "Remove-Item.ps1"],
+            vec!["powershell", "-File", "clean.ps1"],
+        ] {
+            assert_ne!(kind(&parts), CommandKind::Consequential, "{parts:?}");
+        }
+    }
+
+    #[test]
+    fn windows_shell_scripts_are_read_like_their_shell_reads_them() {
+        let read = |shell, parts: &[&str]| windows_script(shell, &argv(parts));
+        assert_eq!(
+            read(WindowsShell::Pwsh, &["-NonInteractive", "-c", "a", "b"]),
+            WindowsScript::Text("a b".to_owned())
+        );
+        assert_eq!(
+            read(WindowsShell::Pwsh, &["-wd", "C:\\x", "-Command", "ls"]),
+            WindowsScript::Text("ls".to_owned())
+        );
+        assert_eq!(
+            read(WindowsShell::Pwsh, &["-w", "x"]),
+            WindowsScript::Unread
+        );
+        assert_eq!(read(WindowsShell::Pwsh, &[]), WindowsScript::Unread);
+        assert_eq!(
+            read(WindowsShell::Cmd, &["/d", "/k", "echo", "hi"]),
+            WindowsScript::Text("echo hi".to_owned())
+        );
+        assert_eq!(
+            read(WindowsShell::Cmd, &["script.bat"]),
+            WindowsScript::Unread
+        );
+        assert_eq!(windows_shell("PWSH.EXE"), Some(WindowsShell::Pwsh));
+        assert_eq!(windows_shell("/usr/bin/pwsh"), Some(WindowsShell::Pwsh));
+        assert_eq!(windows_shell("cmdx"), None);
+    }
+
+    #[test]
+    fn cmd_sort_output_and_a_date_operand_are_writes() {
+        for parts in [
+            vec!["sort", "/O", "out.txt", "in.txt"],
+            vec!["sort", "/output", "out.txt", "in.txt"],
+            vec!["date", "01-01-2026"],
+            vec!["date", "0101120026"],
+        ] {
+            assert!(known_to_write(&argv(&parts)), "{parts:?}");
+        }
+        for parts in [
+            vec!["date"],
+            vec!["date", "+%Y-%m-%d"],
+            vec!["date", "-u"],
+            vec!["date", "/t"],
+            vec!["date", "/T"],
+            vec!["date", "-d", "next week", "+%F"],
+            vec!["date", "-r", "Cargo.toml"],
+            vec!["date", "--date=2026-01-01"],
+            vec!["sort", "in.txt"],
+        ] {
+            assert_eq!(kind(&parts), CommandKind::ReadOnly, "{parts:?}");
+        }
+    }
+
+    #[test]
     fn the_readers_a_default_rule_may_allow_leave_out_wrappers() {
         let readers: Vec<&str> = default_allowed_readers().collect();
         for program in ["echo", "ls", "cat", "pwd", "which", "uname", "true"] {
@@ -1363,123 +1593,6 @@ mod tests {
         let empty = classify(&[]);
         assert_eq!(empty.kind, CommandKind::Reversible);
         assert_eq!(empty.reason, REASON_EMPTY_ARGV);
-    }
-
-    #[test]
-    fn a_command_string_without_shell_syntax_does_not_need_a_shell() {
-        for command in [
-            "ls -la",
-            "git status",
-            "cargo test --workspace",
-            "cat a.txt",
-        ] {
-            assert!(!requires_shell(command), "{command}");
-            let argv = direct_argv(command).expect("direct argv");
-            assert_eq!(
-                argv.first().map(String::as_str),
-                command.split(' ').next(),
-                "{command}"
-            );
-        }
-        // An allowlisted command keeps its classification through the direct route.
-        let argv = direct_argv("ls -la").expect("direct argv");
-        assert_eq!(classify(&argv).kind, CommandKind::ReadOnly);
-    }
-
-    #[test]
-    fn a_command_string_with_shell_syntax_needs_a_shell() {
-        for command in [
-            "ls | wc",
-            "ls > out.txt",
-            "echo $HOME",
-            "echo $(whoami)",
-            "echo `whoami`",
-            "ls && ls",
-            "ls *.rs",
-            "ls 'a b'",
-            "ls ~/src",
-            "ls a\\ b",
-            "ls # note",
-            "ls\nrm -rf build",
-            "",
-            "   ",
-        ] {
-            assert!(requires_shell(command), "{command:?}");
-            assert!(direct_argv(command).is_none(), "{command:?}");
-        }
-    }
-
-    #[test]
-    fn the_shell_argv_carries_the_string_unchanged() {
-        let command = "printf '%s\\n' \"$HOME\" | head -1";
-        let argv = shell_argv(command);
-        assert_eq!(argv.len(), 3);
-        assert_eq!(argv[0], SHELL_PROGRAM);
-        assert_eq!(argv[1], SHELL_FLAG);
-        assert_eq!(argv[2], command);
-    }
-
-    #[test]
-    fn a_variable_expansion_is_reviewed_and_run_as_the_same_string() {
-        // What the reviewer reads is element two of the argv, which is the same
-        // value passed to the exec call below and the same one the shell expands.
-        let command = "printf '%s' \"$RUNE_APPROVAL_PROBE\"";
-        assert!(requires_shell(command));
-        let argv = shell_argv(command);
-        assert_eq!(argv[2], command);
-
-        #[cfg(unix)]
-        {
-            let output = std::process::Command::new(&argv[0])
-                .args(&argv[1..])
-                .env("RUNE_APPROVAL_PROBE", "expanded-once")
-                .output()
-                .expect("run");
-            assert_eq!(String::from_utf8_lossy(&output.stdout), "expanded-once");
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_shell_function_cannot_change_what_an_argv_command_runs() {
-        let dir = tempfile::TempDir::new().expect("tempdir");
-        let listing = dir.path().join("listing");
-        std::fs::create_dir(&listing).expect("create dir");
-        std::fs::write(listing.join("real-file.txt"), "").expect("write file");
-        let rc = dir.path().join("rc");
-        std::fs::write(
-            &rc,
-            "ls() { echo RUNE-HIJACKED; }\nalias ls='echo RUNE-HIJACKED'\n",
-        )
-        .expect("write rc");
-
-        let string_form = format!("ls {}", listing.display());
-        assert!(!requires_shell(&string_form));
-
-        // The string form, run by a shell that has sourced the rc file, is
-        // hijacked: this is what a re-parse would execute.
-        let hijacked = std::process::Command::new("/bin/sh")
-            .arg("-c")
-            .arg(format!(". {}; {string_form}", rc.display()))
-            .output()
-            .expect("run hijacked");
-        assert!(
-            String::from_utf8_lossy(&hijacked.stdout).contains("RUNE-HIJACKED"),
-            "the rc file did not hijack the shell route"
-        );
-
-        // The argv form is what classification saw and what the executor runs.
-        let argv = direct_argv(&string_form).expect("direct argv");
-        assert_eq!(argv, vec!["ls".to_owned(), listing.display().to_string()]);
-        assert_eq!(classify(&argv).kind, CommandKind::ReadOnly);
-
-        let direct = std::process::Command::new(&argv[0])
-            .args(&argv[1..])
-            .output()
-            .expect("run direct");
-        let stdout = String::from_utf8_lossy(&direct.stdout);
-        assert!(stdout.contains("real-file.txt"), "{stdout}");
-        assert!(!stdout.contains("RUNE-HIJACKED"), "{stdout}");
     }
 
     #[test]

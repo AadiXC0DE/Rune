@@ -2556,6 +2556,47 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_function_cannot_change_what_a_plain_command_runs() {
+        let dir = TempDir::new().expect("tempdir");
+        let listing = dir.path().join("listing");
+        std::fs::create_dir(&listing).expect("create dir");
+        std::fs::write(listing.join("real-file.txt"), "").expect("write file");
+        let rc = dir.path().join("rc");
+        std::fs::write(
+            &rc,
+            "ls() { echo RUNE-HIJACKED; }\nalias ls='echo RUNE-HIJACKED'\n",
+        )
+        .expect("write rc");
+
+        let string_form = format!("ls {}", listing.display());
+        assert!(!requires_shell(&string_form));
+
+        // The string form, run by a shell that has sourced the rc file, is
+        // hijacked: this is what a re-parse would execute.
+        let hijacked = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!(". {}; {string_form}", rc.display()))
+            .output()
+            .expect("run hijacked");
+        assert!(
+            String::from_utf8_lossy(&hijacked.stdout).contains("RUNE-HIJACKED"),
+            "the rc file did not hijack the shell route"
+        );
+
+        // A plain command routes to argv, which is what runs.
+        let argv = route(&string_form, "/bin/sh");
+        assert_eq!(argv, vec!["ls".to_owned(), listing.display().to_string()]);
+        let direct = Command::new(&argv[0])
+            .args(&argv[1..])
+            .output()
+            .expect("run direct");
+        let stdout = String::from_utf8_lossy(&direct.stdout);
+        assert!(stdout.contains("real-file.txt"), "{stdout}");
+        assert!(!stdout.contains("RUNE-HIJACKED"), "{stdout}");
+    }
+
     /// Runs `shell_from` with a fixed set of files that exist.
     fn shell_with(
         variable: Option<&str>,
