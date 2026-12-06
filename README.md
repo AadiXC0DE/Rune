@@ -1263,8 +1263,15 @@ match = "migrations/*"
 decision = "ask"
 ```
 
-The most specific matching rule wins, so a `deny` for `rm *` refuses `rm -rf x`
-and leaves every other built-in allow in place. A user rule with
+A rule you, a project, a prompt or a session wrote outranks every built-in rule,
+so a `deny` for `git*` refuses `git status` although a built-in rule allows it.
+Among the written rules the most specific match wins, so a `deny` for `rm *`
+refuses `rm -rf x` and leaves every other allow in place. The built-in set allows,
+in `auto` mode, commands that only read (`ls`, `cat`, `echo`, `which`, `git
+status`, `git rev-parse`, `cd`, a toolchain's `--version` and their PowerShell
+spellings), the project's own test, build and lint commands, and file edits inside
+the workspace; a built-in rule never covers a command that writes through a flag,
+an output operand or a redirection. A user rule with
 `workspace = "/abs/path"` applies only in that workspace. A project file may add
 `deny` and `ask` rules freely; its `allow` rules apply only after
 `rune projects approve`, and a change to them needs approval again. A project

@@ -304,6 +304,33 @@ fn source_text(source: Option<&RuleSource>) -> String {
     }
 }
 
+/// Programs whose `--version` output a built-in rule allows.
+const TOOLCHAINS: &[&str] = &[
+    "node", "npm", "npx", "pnpm", "yarn", "bun", "deno", "python", "python3", "pip", "pip3", "uv",
+    "poetry", "cargo", "rustc", "rustup", "go", "java", "javac", "mvn", "gradle", "dotnet", "ruby",
+    "gem", "bundle", "php", "composer", "git", "make", "cmake", "gcc", "g++", "clang", "cc", "tsc",
+    "docker", "kubectl", "swift", "zig", "elixir", "mix", "perl",
+];
+
+/// Read-only commands as Windows PowerShell and cmd.exe spell them, as patterns.
+const WINDOWS_READERS: &[&str] = &[
+    "Get-ChildItem",
+    "Get-ChildItem *",
+    "Get-Content *",
+    "Get-Item *",
+    "Get-Location",
+    "Get-Command *",
+    "Resolve-Path *",
+    "Select-String *",
+    "Test-Path *",
+    "Write-Output *",
+    "Write-Host *",
+    "dir",
+    "dir *",
+    "where *",
+    "findstr *",
+];
+
 /// Returns the rules that ship with the harness.
 ///
 /// These name the actions that are always safe and the ones that are never
@@ -362,6 +389,48 @@ pub fn builtin_rules(mode: &PermissionMode) -> RuleSet {
         "git show*",
     ] {
         rules.push(Rule::allow("shell", pattern, Layer::Default));
+    }
+
+    // Every program the classifier knows only reads, by name. A built-in allow
+    // never vouches for a command the classifier knows writes, so `sort -o
+    // out`, `find -delete` and `uniq in out` still ask, and redirection,
+    // substitution and chained commands are judged on their own.
+    for program in rune_policy::command::default_allowed_readers() {
+        rules.push(Rule::allow("shell", program, Layer::Default));
+        rules.push(Rule::allow("shell", format!("{program} *"), Layer::Default));
+    }
+    for subcommand in rune_policy::command::git_read_only_subcommands() {
+        rules.push(Rule::allow(
+            "shell",
+            format!("git {subcommand}"),
+            Layer::Default,
+        ));
+        rules.push(Rule::allow(
+            "shell",
+            format!("git {subcommand} *"),
+            Layer::Default,
+        ));
+    }
+    // `env` alone prints the environment; with arguments it runs a program.
+    // `cd` changes only the directory of the shell running the line.
+    for pattern in ["env", "cd", "cd *"] {
+        rules.push(Rule::allow("shell", pattern, Layer::Default));
+    }
+    // Asking a toolchain for its version runs nothing of the project's. Exact
+    // two-word forms only: `node --version script.js` is not covered.
+    for program in TOOLCHAINS {
+        rules.push(Rule::allow(
+            "shell",
+            format!("{program} --version"),
+            Layer::Default,
+        ));
+    }
+    for pattern in ["python -V", "python3 -V", "go version", "dotnet --info"] {
+        rules.push(Rule::allow("shell", pattern, Layer::Default));
+    }
+    // The same readers as Windows PowerShell and cmd.exe spell them.
+    for pattern in WINDOWS_READERS {
+        rules.push(Rule::allow("shell", *pattern, Layer::Default));
     }
 
     // The routine ways a project tests, builds and checks itself. They run the
@@ -807,6 +876,63 @@ mod tests {
         let rules = builtin_rules(&PermissionMode::Auto);
         let decision = rules.evaluate("read_file", "src/main.rs", Outcome::Ask);
         assert_eq!(decision.outcome, Outcome::Allow);
+    }
+
+    #[test]
+    fn routine_read_only_commands_run_without_asking_in_auto_mode() {
+        let rules = builtin_rules(&PermissionMode::Auto);
+        let settings = default_settings();
+        let decide =
+            |command: &str| explain(&rules, &settings, PermissionMode::Auto, "shell", command);
+        for command in [
+            "echo",
+            "echo ---",
+            "printf '%s\\n' done",
+            "pwd",
+            "env",
+            "which node",
+            "uname -a",
+            "node --version",
+            "git --version",
+            "python -V",
+            "go version",
+            "git rev-parse HEAD",
+            "git branch",
+            "cd src && npm test",
+            "node --test test/a.test.js 2>&1 | tail -20; echo ---; node --version",
+            "Get-ChildItem -Force",
+            "Get-Content package.json",
+            "dir /b",
+        ] {
+            assert!(decide(command).contains(": allowed"), "{}", decide(command));
+        }
+        for command in [
+            "echo x > out.txt",
+            "Write-Output x > out.txt",
+            "echo $(rm -rf build)",
+            "sort -o out.txt in.txt",
+            "uniq in.txt out.txt",
+            "find . -delete",
+            "date -s 2026-01-01",
+            "env FOO=1 python build.py",
+            "node --version build.js",
+            "git branch -D main",
+            "git push",
+            "cd src && rm -rf build",
+            "python script.py",
+        ] {
+            assert!(
+                !decide(command).contains(": allowed"),
+                "{}",
+                decide(command)
+            );
+        }
+        // Ask mode still asks about every command.
+        let ask = builtin_rules(&PermissionMode::Ask);
+        assert!(
+            !explain(&ask, &settings, PermissionMode::Ask, "shell", "echo hi")
+                .contains(": allowed")
+        );
     }
 
     #[test]

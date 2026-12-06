@@ -18717,15 +18717,15 @@ mod tests {
         *host.approval_requests.lock().expect("lock") = Some(requests);
         std::thread::scope(|scope| {
             let worker = scope.spawn(|| {
-                let first = host.decide("shell", Some("printf AUDIT_SHELL_OK"));
-                let second = host.decide("shell", Some("printf AUDIT_SHELL_OK"));
+                let first = host.decide("shell", Some("touch AUDIT_SHELL_OK"));
+                let second = host.decide("shell", Some("touch AUDIT_SHELL_OK"));
                 (first, second)
             });
             let first = pending
                 .recv_timeout(std::time::Duration::from_secs(2))
                 .expect("first approval request");
             assert_eq!(first.tool, "shell");
-            assert_eq!(first.target, "printf AUDIT_SHELL_OK");
+            assert_eq!(first.target, "touch AUDIT_SHELL_OK");
             assert!(
                 approval_lines(&first, 80)
                     .join("\n")
@@ -18782,7 +18782,7 @@ mod tests {
         let (requests, pending) = mpsc::channel();
         *host.approval_requests.lock().expect("lock") = Some(requests);
         std::thread::scope(|scope| {
-            let worker = scope.spawn(|| host.decide("shell", Some("printf AUDIT_SHELL_OK")));
+            let worker = scope.spawn(|| host.decide("shell", Some("touch AUDIT_SHELL_OK")));
             let _request = pending
                 .recv_timeout(std::time::Duration::from_secs(2))
                 .expect("approval request");
@@ -18807,7 +18807,7 @@ mod tests {
         let (requests, pending) = mpsc::channel();
         *host.approval_requests.lock().expect("lock") = Some(requests);
         std::thread::scope(|scope| {
-            let worker = scope.spawn(|| host.decide("shell", Some("printf AUDIT_SHELL_OK")));
+            let worker = scope.spawn(|| host.decide("shell", Some("touch AUDIT_SHELL_OK")));
             let request = pending
                 .recv_timeout(std::time::Duration::from_secs(2))
                 .expect("approval request");
@@ -18818,7 +18818,7 @@ mod tests {
         });
         drop(pending);
         assert_eq!(
-            host.decide("shell", Some("printf AUDIT_SHELL_OK")).0,
+            host.decide("shell", Some("touch AUDIT_SHELL_OK")).0,
             Outcome::Deny
         );
     }
@@ -18843,7 +18843,7 @@ mod tests {
                 rune_policy::decision::Layer::User,
             ));
         assert_eq!(
-            host.decide("shell", Some("printf AUDIT_SHELL_OK")).0,
+            host.decide("shell", Some("touch AUDIT_SHELL_OK")).0,
             Outcome::Ask
         );
         let (requests, pending) = mpsc::channel();
@@ -19424,7 +19424,7 @@ mod tests {
         let (answer, _response) = mpsc::sync_channel(1);
         let request = ApprovalRequest {
             tool: "shell".to_owned(),
-            target: "printf AUDIT_SHELL_OK".to_owned(),
+            target: "touch AUDIT_SHELL_OK".to_owned(),
             reason: "no rule allows it".to_owned(),
             rememberable: true,
             project_pattern: None,

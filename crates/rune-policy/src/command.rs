@@ -79,6 +79,7 @@ const REASON_SEPARATOR: &str = "argv carries a command separator";
 const REASON_READ_ONLY_PROGRAM: &str = "the program only reads";
 const REASON_READ_ONLY_GIT: &str = "the git subcommand only reads";
 const REASON_WRITING_FLAG: &str = "a flag makes the program write";
+const REASON_OUTPUT_OPERAND: &str = "a second operand names a file the program writes";
 const REASON_DESTRUCTIVE_PROGRAM: &str = "the program destroys data or the machine";
 const REASON_DESTRUCTIVE_SUBCOMMAND: &str =
     "the subcommand destroys state or publishes an artifact";
@@ -151,6 +152,26 @@ const READ_ONLY_PROGRAMS: &[&str] = &[
     "whoami",
     "xxd",
 ];
+
+/// Read-only programs that write their output to a second operand when one is
+/// given: `uniq in out` and `xxd in out` both create `out`.
+const OUTPUT_OPERAND_PROGRAMS: &[&str] = &["uniq", "xxd"];
+
+/// Returns the programs a built-in rule may allow by name: every program the
+/// classifier knows only reads, except wrappers such as `env`, which run the
+/// rest of their line.
+pub fn default_allowed_readers() -> impl Iterator<Item = &'static str> {
+    READ_ONLY_PROGRAMS
+        .iter()
+        .copied()
+        .filter(|program| !WRAPPERS.contains(program))
+}
+
+/// Returns the git subcommands the classifier knows only read.
+#[must_use]
+pub const fn git_read_only_subcommands() -> &'static [&'static str] {
+    GIT_READ_ONLY
+}
 
 /// Programs that destroy data or change the machine itself.
 const DESTRUCTIVE_PROGRAMS: &[&str] = &[
@@ -496,7 +517,10 @@ pub fn known_to_write(argv: &[String]) -> bool {
     }
     matches!(
         read_only_verdict(argv),
-        Err(REASON_WRITING_FLAG | REASON_GIT_OPTION | REASON_CREATES_BRANCH)
+        Err(REASON_WRITING_FLAG
+            | REASON_OUTPUT_OPERAND
+            | REASON_GIT_OPTION
+            | REASON_CREATES_BRANCH)
     )
 }
 
@@ -571,6 +595,17 @@ fn read_only_verdict(argv: &[String]) -> Result<Classification, &'static str> {
         .any(|argument| is_writing_flag(program, argument))
     {
         return Err(REASON_WRITING_FLAG);
+    }
+    // An operand that is not a flag names a file, and `-` alone names standard
+    // input. A flag's value counts as an operand too, which errs towards asking.
+    if OUTPUT_OPERAND_PROGRAMS.contains(&program)
+        && arguments
+            .iter()
+            .filter(|argument| *argument == "-" || !argument.starts_with('-'))
+            .count()
+            >= 2
+    {
+        return Err(REASON_OUTPUT_OPERAND);
     }
     Ok(Classification::new(
         CommandKind::ReadOnly,
@@ -1141,6 +1176,38 @@ mod tests {
         assert_eq!(kind(&["git", "branch", "--list"]), CommandKind::ReadOnly);
         // A file argument that merely starts with the same letters is not a flag.
         assert_eq!(kind(&["cat", "-output.txt"]), CommandKind::ReadOnly);
+    }
+
+    #[test]
+    fn a_second_operand_that_names_an_output_file_is_a_write() {
+        for parts in [
+            vec!["uniq", "in.txt", "out.txt"],
+            vec!["uniq", "-c", "in.txt", "out.txt"],
+            vec!["uniq", "-", "out.txt"],
+            vec!["xxd", "-r", "dump.hex", "binary"],
+            vec!["xxd", "in.bin", "out.hex"],
+        ] {
+            let classification = classify(&argv(&parts));
+            assert_ne!(classification.kind, CommandKind::ReadOnly, "{parts:?}");
+            assert_eq!(classification.reason, REASON_OUTPUT_OPERAND, "{parts:?}");
+            assert!(known_to_write(&argv(&parts)), "{parts:?}");
+        }
+        assert_eq!(kind(&["uniq", "-c", "in.txt"]), CommandKind::ReadOnly);
+        assert_eq!(kind(&["uniq"]), CommandKind::ReadOnly);
+        assert_eq!(kind(&["xxd", "in.bin"]), CommandKind::ReadOnly);
+    }
+
+    #[test]
+    fn the_readers_a_default_rule_may_allow_leave_out_wrappers() {
+        let readers: Vec<&str> = default_allowed_readers().collect();
+        for program in ["echo", "ls", "cat", "pwd", "which", "uname", "true"] {
+            assert!(readers.contains(&program), "{program}");
+        }
+        for wrapper in WRAPPERS {
+            assert!(!readers.contains(wrapper), "{wrapper}");
+        }
+        assert!(git_read_only_subcommands().contains(&"rev-parse"));
+        assert!(!git_read_only_subcommands().contains(&"push"));
     }
 
     #[test]

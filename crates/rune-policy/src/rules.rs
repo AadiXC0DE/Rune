@@ -543,6 +543,23 @@ impl RuleSet {
             best = match best {
                 None => Some((rule, specificity)),
                 Some((current, current_specificity)) => {
+                    // A rule this build shipped is a default: any rule a user,
+                    // a project, a session or an approval wrote outranks it,
+                    // however specific the shipped one is. Otherwise the
+                    // shipped `git status` would overrule a written `git
+                    // status*` refusal.
+                    let shipped = (
+                        rule.layer == Layer::Default,
+                        current.layer == Layer::Default,
+                    );
+                    if shipped == (false, true) {
+                        best = Some((rule, specificity));
+                        continue;
+                    }
+                    if shipped == (true, false) {
+                        best = Some((current, current_specificity));
+                        continue;
+                    }
                     // More specific wins. A tie is settled by layer first, then
                     // by deny, which is what makes "deny everything, then allow
                     // this" mean the written allow rather than the default one:
@@ -650,6 +667,47 @@ mod tests {
     fn a_star_matches_anything() {
         assert!(glob_match("*", "anything at all"));
         assert!(glob_match("*", ""));
+    }
+
+    #[test]
+    fn a_written_rule_outranks_a_shipped_one_however_specific() {
+        let mut rules = RuleSet::new();
+        rules.push(Rule::allow("shell", "git status", Layer::Default));
+        rules.push(Rule::allow(
+            "shell",
+            "git status --porcelain*",
+            Layer::Default,
+        ));
+        rules.push(Rule::allow("shell", "pwd", Layer::Default));
+        rules.push(Rule::deny("web_fetch", "*", Layer::Default));
+        rules.push(Rule::deny("shell", "git*", Layer::User));
+        rules.push(Rule::deny("shell", "pwd*", Layer::Project));
+        rules.push(Rule::allow("web_fetch", "https://docs.rs/*", Layer::User));
+        let decide = |tool: &str, target: &str| rules.evaluate(tool, target, Outcome::Ask);
+
+        assert_eq!(decide("shell", "git status").outcome, Outcome::Deny);
+        assert_eq!(
+            decide("shell", "git status --porcelain").outcome,
+            Outcome::Deny
+        );
+        assert_eq!(decide("shell", "pwd").outcome, Outcome::Deny);
+        assert_eq!(
+            decide("web_fetch", "https://docs.rs/serde").outcome,
+            Outcome::Allow
+        );
+        // Where nothing was written, the shipped rule still decides.
+        assert_eq!(
+            decide("web_fetch", "https://example.com").outcome,
+            Outcome::Deny
+        );
+        let mut shipped = RuleSet::new();
+        shipped.push(Rule::allow("shell", "git status", Layer::Default));
+        assert_eq!(
+            shipped
+                .evaluate("shell", "git status", Outcome::Ask)
+                .outcome,
+            Outcome::Allow
+        );
     }
 
     #[test]
