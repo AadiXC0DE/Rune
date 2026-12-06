@@ -56,7 +56,7 @@
 <tr><td><code>edit_tool</code></td><td>one of auto, replace, patch</td><td>auto</td><td><code>RUNE_EDIT_TOOL</code></td><td>File-edit tool offered to the model: auto, replace or patch.</td></tr>
 <tr><td><code>mcp_tools</code></td><td>one of auto, eager, deferred</td><td>auto</td><td>none</td><td>How MCP tools are offered: auto, eager or deferred.</td></tr>
 <tr><td><code>shell_network</code></td><td>boolean</td><td>false</td><td>none</td><td>Let sandboxed shell commands use the network.</td></tr>
-<tr><td><code>allow_unsandboxed</code></td><td>boolean</td><td>true</td><td><code>RUNE_ALLOW_UNSANDBOXED</code></td><td>Run commands unsandboxed when no sandbox works on this machine.</td></tr>
+<tr><td><code>allow_unsandboxed</code></td><td>boolean</td><td>false (true on Windows)</td><td><code>RUNE_ALLOW_UNSANDBOXED</code></td><td>Run commands unsandboxed when no sandbox works on this machine.</td></tr>
 <tr><td><code>sandbox_cache_roots</code></td><td>list of strings</td><td>default</td><td>none</td><td>Directories commands may write besides the workspace.</td></tr>
 <tr><td><code>post_tool_hook</code></td><td>table</td><td>disabled</td><td>none</td><td>Command that observes each completed tool result.</td></tr>
 <tr><td><code>pre_tool_hook</code></td><td>table</td><td>disabled</td><td>none</td><td>Command that may veto a tool call before it runs.</td></tr>

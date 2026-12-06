@@ -343,6 +343,10 @@ fn flags_json(json: &mut Json, flags: &[FlagSpec]) {
     json.close(']');
 }
 
+/// Settings whose default depends on the platform, stated for every platform,
+/// so the reference reads the same whichever machine generated it.
+const PLATFORM_DEFAULTS: &[(&str, &str)] = &[("allow_unsandboxed", "false (true on Windows)")];
+
 /// Writes every setting with its type, default, help line and the variable
 /// that overrides it.
 ///
@@ -373,10 +377,16 @@ fn settings_json(json: &mut Json) {
         json.text("type", &kind);
         json.optional(
             "default",
-            defaults
+            PLATFORM_DEFAULTS
                 .iter()
-                .find(|row| row.key == *key)
-                .map(|row| row.value.as_str()),
+                .find(|(name, _)| name == key)
+                .map(|(_, stated)| *stated)
+                .or_else(|| {
+                    defaults
+                        .iter()
+                        .find(|row| row.key == *key)
+                        .map(|row| row.value.as_str())
+                }),
         );
         json.text("help", help);
         json.optional("env", read.contains(&variable).then_some(variable.as_str()));
@@ -554,6 +564,22 @@ mod tests {
                 "e": ["x", "y"],
             })
         );
+    }
+
+    #[test]
+    fn a_platform_dependent_default_reads_the_same_on_every_platform() {
+        let json: serde_json::Value = serde_json::from_str(&render_json()).expect("valid JSON");
+        let settings = json["settings"].as_array().expect("settings");
+        let row = settings
+            .iter()
+            .find(|setting| setting["key"] == "allow_unsandboxed")
+            .expect("allow_unsandboxed");
+        assert_eq!(row["default"], "false (true on Windows)");
+        // Every other default is the same on every platform.
+        let local = rune_core::config::Settings::default().explain();
+        for (key, _) in PLATFORM_DEFAULTS {
+            assert!(local.iter().any(|row| row.key == *key), "{key}");
+        }
     }
 
     #[test]

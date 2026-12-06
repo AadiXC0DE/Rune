@@ -386,7 +386,7 @@ Settings are read from the user configuration file, the project's file, the envi
 | `edit_tool` | one of auto, replace, patch | auto | `RUNE_EDIT_TOOL` | File-edit tool offered to the model: auto, replace or patch. |
 | `mcp_tools` | one of auto, eager, deferred | auto | none | How MCP tools are offered: auto, eager or deferred. |
 | `shell_network` | boolean | false | none | Let sandboxed shell commands use the network. |
-| `allow_unsandboxed` | boolean | true | `RUNE_ALLOW_UNSANDBOXED` | Run commands unsandboxed when no sandbox works on this machine. |
+| `allow_unsandboxed` | boolean | false (true on Windows) | `RUNE_ALLOW_UNSANDBOXED` | Run commands unsandboxed when no sandbox works on this machine. |
 | `sandbox_cache_roots` | list of strings | default | none | Directories commands may write besides the workspace. |
 | `post_tool_hook` | table | disabled | none | Command that observes each completed tool result. |
 | `pre_tool_hook` | table | disabled | none | Command that may veto a tool call before it runs. |
