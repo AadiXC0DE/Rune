@@ -1531,8 +1531,6 @@ fn read_bounded_text(body: Box<dyn Read + Send>, limit: u64) -> String {
     String::from_utf8_lossy(&buffer).into_owned()
 }
 
-/// Maps a transport failure onto the taxonomy.
-#[cfg(not(target_family = "wasm"))]
 /// The error for a refused connection to a server on this machine.
 ///
 /// Nothing listens at the address, and a local server does not start by being
@@ -1559,6 +1557,8 @@ fn refused_locally(err: &ureq::Error, url: &str) -> Option<NetError> {
     )
 }
 
+/// Maps a transport failure onto the taxonomy.
+#[cfg(not(target_family = "wasm"))]
 fn classify_transport_error(err: &ureq::Error) -> NetError {
     let message = redact::redact(&err.to_string());
     let kind = match err {
