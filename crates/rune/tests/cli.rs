@@ -2910,6 +2910,24 @@ fn projects_approve_lists_and_approves_project_allow_rules() {
 }
 
 #[test]
+fn projects_show_the_workspace_as_a_person_writes_it() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let approved = projects(dir.path(), &["approve", "--yes"]);
+    assert_eq!(approved.status, Some(0), "{}", approved.stderr);
+    let status = projects(dir.path(), &["status"]);
+    assert_eq!(status.status, Some(0), "{}", status.stderr);
+    for output in [&approved.stdout, &status.stdout] {
+        assert!(!output.contains("\\\\?\\"), "{output}");
+    }
+    let name = dir
+        .path()
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("name");
+    assert!(status.stdout.contains(name), "{}", status.stdout);
+}
+
+#[test]
 fn projects_status_lists_project_hook_commands() {
     let dir = tempfile::TempDir::new().expect("tempdir");
     let none = projects(dir.path(), &["status"]);

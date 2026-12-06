@@ -326,6 +326,16 @@ impl fmt::Display for Paths {
     }
 }
 
+/// Returns a path as a person or a model should read it: the plain spelling of
+/// a Windows `\\?\` path when it names the same file, else the path unchanged.
+///
+/// A canonical path on Windows carries the prefix, and it stays the stored
+/// identity of a workspace; this is only the form that is shown.
+#[must_use]
+pub fn display_path(path: &str) -> String {
+    plain_spelling(path).unwrap_or_else(|| path.to_owned())
+}
+
 /// The plain spelling of a Windows `\\?\` path, when it names the same file:
 /// `\\?\C:\a` is `C:\a` and `\\?\UNC\host\share\a` is `\\host\share\a`.
 ///
@@ -764,6 +774,19 @@ fn set_open_mode(_options: &mut std::fs::OpenOptions, _mode: u32) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_displayed_path_drops_the_verbatim_prefix_only_when_safe() {
+        assert_eq!(display_path("\\\\?\\C:\\work\\app"), "C:\\work\\app");
+        assert_eq!(
+            display_path("\\\\?\\UNC\\host\\share\\app"),
+            "\\\\host\\share\\app"
+        );
+        assert_eq!(display_path("/home/ada/app"), "/home/ada/app");
+        assert_eq!(display_path("C:\\work"), "C:\\work");
+        // A name Windows would rewrite without the prefix keeps it.
+        assert_eq!(display_path("\\\\?\\C:\\work\\nul"), "\\\\?\\C:\\work\\nul");
+    }
 
     #[test]
     fn verbatim_paths_have_a_plain_spelling_when_it_means_the_same() {

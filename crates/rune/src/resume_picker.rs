@@ -191,11 +191,14 @@ fn styled(open: &str, text: &str) -> String {
 fn refuse_elsewhere(summary: &Summary, workspace: &Utf8Path) -> Result<()> {
     let here = rune_policy::trust::canonical_workspace(workspace);
     match summary.workspace.as_deref() {
-        Some(there) if there != here.as_str() => Err(RuneError::new(
-            ErrorCode::InvalidConfiguration,
-            format!("session {} ran in {there}", summary.id),
-        )
-        .with_hint(format!("run `cd {there} && rune --resume {}`", summary.id))),
+        Some(there) if there != here.as_str() => {
+            let there = rune_core::paths::display_path(there);
+            Err(RuneError::new(
+                ErrorCode::InvalidConfiguration,
+                format!("session {} ran in {there}", summary.id),
+            )
+            .with_hint(format!("run `cd {there} && rune --resume {}`", summary.id)))
+        }
         _ => Ok(()),
     }
 }

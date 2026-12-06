@@ -786,7 +786,7 @@ impl<W: Write + Send + 'static> Server<W> {
             .map(|summary| {
                 json!({
                     "sessionId": summary.id,
-                    "cwd": summary.cwd,
+                    "cwd": rune_core::paths::display_path(&summary.cwd),
                     "title": summary.title,
                     "updatedAt": summary.updated_at,
                 })

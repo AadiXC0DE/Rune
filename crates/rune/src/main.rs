@@ -1495,7 +1495,10 @@ fn run_session_restore(
     {
         return Err(RuneError::new(
             ErrorCode::InvalidState,
-            format!("session {id} ran in {recorded}; run this command there"),
+            format!(
+                "session {id} ran in {}; run this command there",
+                rune_core::paths::display_path(recorded)
+            ),
         ));
     }
     let shadow = Shadow::open(paths, &here)?.ok_or_else(|| {
@@ -1700,6 +1703,7 @@ fn run_projects(
     output: &OutputFlags,
 ) -> Result<ExitCode> {
     let canonical = trust::canonical_workspace(workspace);
+    let shown = rune_core::paths::display_path(canonical.as_str());
     let mut store = trust::TrustStore::load(&paths.trust_file())?;
     let action = launch.args.first().map_or("status", String::as_str);
     let project_hooks = project_trust::ProjectHooks::read(workspace);
@@ -1720,7 +1724,7 @@ fn run_projects(
             store.approve(&canonical);
             store.save(&paths.trust_file())?;
             if !output.json {
-                println!("approved {canonical}");
+                println!("approved {shown}");
             }
             approve_project_hooks(paths, &canonical, &project_hooks, launch, output)?;
             approve_project_rules(paths, &canonical, &project, launch, output)?;
@@ -1729,7 +1733,7 @@ fn run_projects(
             store.reject(&canonical);
             store.save(&paths.trust_file())?;
             if !output.json {
-                println!("refused {canonical}");
+                println!("refused {shown}");
             }
         }
         "reset" => {
@@ -1741,7 +1745,7 @@ fn run_projects(
             approvals.reset(&canonical);
             approvals.save(paths)?;
             if !output.json {
-                println!("cleared the recorded decision for {canonical}");
+                println!("cleared the recorded decision for {shown}");
             }
         }
         other => {
@@ -1756,14 +1760,14 @@ fn run_projects(
     let decision = store.decision(&canonical);
     if output.json {
         let value = serde_json::json!({
-            "workspace": canonical.to_string(),
+            "workspace": shown,
             "decision": decision.map(trust::WorkspaceTrust::as_str),
         });
         println!("{}", serde_json::to_string_pretty(&value)?);
     } else if action == "status" || action == "list" {
         match decision {
-            Some(t) => println!("{canonical}: {}", t.as_str()),
-            None => println!("{canonical}: no decision recorded"),
+            Some(t) => println!("{shown}: {}", t.as_str()),
+            None => println!("{shown}: no decision recorded"),
         }
         print_project_hooks(paths, &canonical, &project_hooks)?;
         print_project_rules(paths, &canonical, &project)?;
@@ -1773,7 +1777,7 @@ fn run_projects(
         } else {
             println!("\nrecorded decisions:");
             for (path, decision) in known {
-                println!("  {decision:?}  {path}");
+                println!("  {decision:?}  {}", rune_core::paths::display_path(path));
             }
         }
     }
