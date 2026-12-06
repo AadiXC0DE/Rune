@@ -344,6 +344,8 @@ struct Active {
     tools: Option<rune_tools::contract::Cancellation>,
     /// Session the running turn belongs to.
     session: Option<String>,
+    /// The running turn's steering queue, registered with its tool handle.
+    steering: Option<Arc<SteeringQueue>>,
     /// Prompts admitted while the turn runs, in arrival order.
     queue: VecDeque<Queued>,
 }
@@ -636,6 +638,9 @@ impl<W: Write + Send + 'static> Server<W> {
             | "session/set_mode"
             | "session/cancel"
             | "session/prompt"
+            | "_rune/session/steer"
+            | "_rune/session/state"
+            | "_rune/session/fork"
                 if !self.initialized.load(Ordering::SeqCst) =>
             {
                 Err(RpcError::invalid_request(
@@ -655,6 +660,9 @@ impl<W: Write + Send + 'static> Server<W> {
             "session/set_mode" => self.set_mode(params).map(Some),
             "session/cancel" => self.cancel(params).map(Some),
             "session/prompt" => self.prompt(params, id),
+            "_rune/session/steer" => self.steer(params).map(Some),
+            "_rune/session/state" => self.session_report(params).map(Some),
+            "_rune/session/fork" => self.fork_session(params).map(Some),
             other => Err(RpcError::method_not_found(other)),
         }
     }
@@ -715,6 +723,9 @@ impl<W: Write + Send + 'static> Server<W> {
                 "rune": {
                     "tools": true,
                     "toolCallMethod": crate::host_tools::CALL_METHOD,
+                    "steer": true,
+                    "state": true,
+                    "fork": true,
                 },
             },
         }))
@@ -959,6 +970,87 @@ impl<W: Write + Send + 'static> Server<W> {
         Ok(json!({}))
     }
 
+    /// Answers `_rune/session/steer`: the text reaches the running turn at its
+    /// next model boundary, where `session/prompt` would wait for the turn to
+    /// end. With no turn running for the session it is refused, so a client
+    /// knows to send a prompt instead.
+    fn steer(&self, params: &Value) -> std::result::Result<Value, RpcError> {
+        let id = string_field(params, "sessionId")?;
+        let text = string_field(params, "text")?;
+        if text.trim().is_empty() {
+            return Err(RpcError::invalid_params("text must not be empty")
+                .with_data(json!({"code": "invalid_field", "field": "text"})));
+        }
+        let steering = {
+            let active = self
+                .active
+                .lock()
+                .map_err(|_| RpcError::internal("the turn state is unavailable"))?;
+            (active.session.as_deref() == Some(id.as_str()))
+                .then(|| active.steering.clone())
+                .flatten()
+        };
+        let Some(steering) = steering else {
+            return Err(RpcError::invalid_request(format!(
+                "no turn is running in session `{id}`; send session/prompt instead"
+            ))
+            .with_data(json!({"code": "no_turn"})));
+        };
+        steering
+            .submit(text)
+            .map_err(|err| RpcError::from_rune(&err))?;
+        Ok(json!({}))
+    }
+
+    /// Answers `_rune/session/state` with what a client shows about a session.
+    fn session_report(&self, params: &Value) -> std::result::Result<Value, RpcError> {
+        let id = string_field(params, "sessionId")?;
+        let running = self
+            .active
+            .lock()
+            .is_ok_and(|active| active.session.as_deref() == Some(id.as_str()));
+        let sessions = self.lock_sessions()?;
+        let session = sessions.get(&id).map_err(|err| RpcError::from_rune(&err))?;
+        let config = session.config();
+        Ok(json!({
+            "sessionId": id,
+            "cwd": rune_core::paths::display_path(session.workspace().as_str()),
+            "model": config.model,
+            "mode": config.mode_id(),
+            "running": running,
+            "messages": session.message_count(),
+            "usage": session.usage_report(),
+        }))
+    }
+
+    /// Answers `_rune/session/fork`: a new session that starts from a copy of
+    /// this one's conversation, which the original keeps unchanged.
+    fn fork_session(&self, params: &Value) -> std::result::Result<Value, RpcError> {
+        let id = string_field(params, "sessionId")?;
+        let running = self
+            .active
+            .lock()
+            .map_or(true, |active| active.session.as_deref() == Some(id.as_str()));
+        if running {
+            return Err(RpcError::invalid_request(format!(
+                "session `{id}` has a turn running; fork it once the turn ends"
+            ))
+            .with_data(json!({"code": "turn_running"})));
+        }
+        let mut sessions = self.lock_sessions()?;
+        let forked = sessions
+            .fork(&id)
+            .map_err(|err| RpcError::from_rune(&err))?;
+        let session = sessions
+            .get(&forked)
+            .map_err(|err| RpcError::from_rune(&err))?;
+        Ok(json!({
+            "sessionId": forked,
+            "modes": modes(session.config()),
+            "configOptions": config_options(session.config()),
+        }))
+    }
+
     /// Requests cancellation for the active turn of one session.
     fn cancel_session(&self, id: &str) {
         let Ok(active) = self.active.lock() else {
@@ -1136,11 +1228,13 @@ fn run_queued<W: Write + Send + 'static>(server: &Arc<Server<W>>, first: Queued)
             if let Some(following) = active.queue.pop_front() {
                 active.cancellation = Some(Cancellation::new());
                 active.tools = None;
+                active.steering = None;
                 active.session = Some(following.session.clone());
                 Some(following)
             } else {
                 active.cancellation = None;
                 active.tools = None;
+                active.steering = None;
                 active.session = None;
                 server.settled.notify_all();
                 None
@@ -1183,6 +1277,7 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) {
                     }
                 }
                 active.tools = Some(tools);
+                active.steering = Some(Arc::clone(&snapshot.steering));
                 active.cancellation.clone().unwrap_or_default()
             })
             .unwrap_or_default()
@@ -1403,7 +1498,7 @@ struct TurnHost<W: Write + Send + 'static> {
     rules: Mutex<RuleSet>,
     context: ExecutionContext,
     cancellation: Cancellation,
-    steering: SteeringQueue,
+    steering: Arc<SteeringQueue>,
     tools: Vec<ToolSpec>,
     mcp: Option<Arc<Client>>,
     /// Tools the client runs for this session.
@@ -1866,7 +1961,7 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
     }
 
     fn steering(&self) -> &SteeringQueue {
-        &self.steering
+        self.steering.as_ref()
     }
 }
 

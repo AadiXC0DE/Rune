@@ -1982,6 +1982,114 @@ fn cancelling_stops_a_turn_waiting_on_a_host_tool() {
 }
 
 #[test]
+fn steering_reaches_the_running_turn_at_its_next_step() {
+    let mut harness = Harness::start(
+        vec![
+            Script::tool_call("h1", "lookup_ticket", r#"{"id":"T-1"}"#),
+            Script::text("steered"),
+        ],
+        PermissionMode::Ask,
+    );
+    harness.client().tool_answer = None;
+    let opened = open_with_tools(&mut harness, &host_tool_list());
+    let session = opened["result"]["sessionId"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+
+    // With no turn running, steering is refused so the client sends a prompt.
+    let idle = harness.client().call(
+        3,
+        "_rune/session/steer",
+        &json!({"sessionId": session, "text": "too early"}),
+    );
+    assert_eq!(idle["error"]["data"]["code"], "no_turn", "{idle}");
+
+    harness
+        .client()
+        .request(4, "session/prompt", &prompt(&session, "check"));
+    let started = Instant::now();
+    while harness.client().tool_calls.is_empty() {
+        let frame = harness.client().next_frame();
+        harness.client().record(frame);
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "no host call came"
+        );
+    }
+    let steered = harness.client().call(
+        5,
+        "_rune/session/steer",
+        &json!({"sessionId": session, "text": "also check T-2"}),
+    );
+    assert_eq!(steered["result"], json!({}), "{steered}");
+    let pending = harness.client().tool_calls[0]["id"].clone();
+    harness.client().send(&json!({
+        "jsonrpc": "2.0",
+        "id": pending,
+        "result": {"content": [{"type": "text", "text": "T-1 is open"}]},
+    }));
+    let answered = harness.client().response(4);
+    assert_eq!(answered["result"]["stopReason"], "end_turn", "{answered}");
+    let last = harness.mock.last_body().expect("request").to_string();
+    assert!(last.contains("also check T-2"), "{last}");
+}
+
+#[test]
+fn state_reports_the_session_and_fork_copies_its_conversation() {
+    let mut harness = Harness::start(
+        vec![Script::text("first answer"), Script::text("fork answer")],
+        PermissionMode::Ask,
+    );
+    let session = harness.open_session();
+    harness
+        .client()
+        .request(3, "session/prompt", &prompt(&session, "hello"));
+    let answered = harness.client().response(3);
+    assert_eq!(answered["result"]["stopReason"], "end_turn");
+
+    let state = harness
+        .client()
+        .call(4, "_rune/session/state", &json!({"sessionId": session}));
+    let report = &state["result"];
+    assert_eq!(report["sessionId"], session.as_str(), "{state}");
+    assert_eq!(report["running"], false);
+    assert_eq!(report["mode"], "ask");
+    assert_eq!(report["messages"], 2, "{state}");
+    assert!(report["usage"]["inputTokens"].as_u64().is_some(), "{state}");
+
+    let forked = harness
+        .client()
+        .call(5, "_rune/session/fork", &json!({"sessionId": session}));
+    let copy = forked["result"]["sessionId"]
+        .as_str()
+        .expect("a forked session")
+        .to_owned();
+    assert_ne!(copy, session);
+    let copied = harness
+        .client()
+        .call(6, "_rune/session/state", &json!({"sessionId": copy}));
+    assert_eq!(copied["result"]["messages"], 2, "{copied}");
+
+    // The fork continues on its own; the original keeps its two messages.
+    harness
+        .client()
+        .request(7, "session/prompt", &prompt(&copy, "go on"));
+    let continued = harness.client().response(7);
+    assert_eq!(continued["result"]["stopReason"], "end_turn");
+    let original = harness
+        .client()
+        .call(8, "_rune/session/state", &json!({"sessionId": session}));
+    assert_eq!(original["result"]["messages"], 2, "{original}");
+    let listed = harness.client().call(9, "session/list", &json!({}));
+    assert_eq!(
+        listed["result"]["sessions"].as_array().map(Vec::len),
+        Some(2),
+        "{listed}"
+    );
+}
+
+#[test]
 fn malformed_or_clashing_host_tools_create_no_session() {
     let mut harness = Harness::start(vec![Script::text("x")], PermissionMode::Ask);
     harness.initialize(1);

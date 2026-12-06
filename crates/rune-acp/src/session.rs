@@ -149,6 +149,24 @@ impl Session {
     pub fn additional_roots(&self) -> &[Utf8PathBuf] {
         &self.additional_roots
     }
+
+    /// Returns how many messages the conversation holds.
+    #[must_use]
+    pub fn message_count(&self) -> usize {
+        self.history.len()
+    }
+
+    /// Returns the tokens the session has used, from its saved record.
+    #[must_use]
+    pub fn usage_report(&self) -> Value {
+        match self.store.read() {
+            Ok(state) => serde_json::json!({
+                "inputTokens": state.usage.input_tokens,
+                "outputTokens": state.usage.output_tokens,
+            }),
+            Err(_) => Value::Null,
+        }
+    }
 }
 
 /// Everything a turn needs, taken before the turn starts.
@@ -166,8 +184,9 @@ pub struct Snapshot {
     pub rules: RuleSet,
     /// Execution context for the turn's tool calls.
     pub context: ExecutionContext,
-    /// Steering queue for the turn.
-    pub steering: SteeringQueue,
+    /// Steering queue for the turn, shared so a request can reach it while
+    /// the turn runs.
+    pub steering: Arc<SteeringQueue>,
     /// Session-local MCP connections, kept alive for this turn.
     pub mcp: Option<Arc<Client>>,
     /// Tools the client runs for this session.
@@ -289,6 +308,47 @@ impl Sessions {
             .with_hint("remove stale session directories")
             .with_observed(attempts.join("; "))
         }))
+    }
+
+    /// Copies a session's saved conversation, through its latest event, into a
+    /// new session and opens it with the same roots and client tools. The
+    /// original is left as it is.
+    pub fn fork(&mut self, id: &str) -> Result<String> {
+        let key = Self::key(id)?;
+        let session = self.entries.get(&key).ok_or_else(|| unknown_session(id))?;
+        if self.entries.len() >= self.cap {
+            return Err(RuneError::new(
+                ErrorCode::LimitExceeded,
+                format!(
+                    "this connection holds {} sessions, the limit is {}",
+                    self.entries.len(),
+                    self.cap
+                ),
+            )
+            .with_hint("close a session before forking another"));
+        }
+        let last = session
+            .store
+            .read()?
+            .events
+            .last()
+            .map(|frame| frame.seq)
+            .ok_or_else(|| {
+                RuneError::new(ErrorCode::NotFound, "the session has nothing to fork yet")
+            })?;
+        let roots = session.additional_roots.clone();
+        let host_tools = Arc::clone(&session.host_tools);
+        let mcp = session.mcp.clone();
+        let source = session.store.id();
+        let destination = SessionId::generate();
+        rune_session::fork::fork(&self.paths, &source, &destination, last)?;
+        let name = destination.to_string();
+        self.open(&name, roots)?;
+        if let Some(forked) = self.entries.get_mut(&name) {
+            forked.host_tools = host_tools;
+            forked.mcp = mcp;
+        }
+        Ok(name)
     }
 
     /// Loads a saved session, returning the updates that replay its history.
@@ -533,7 +593,7 @@ impl Sessions {
             config: session.config.clone(),
             rules: session.grants.clone(),
             context,
-            steering: SteeringQueue::from_limits(&self.limits),
+            steering: Arc::new(SteeringQueue::from_limits(&self.limits)),
             mcp: session.mcp.clone(),
             host_tools: Arc::clone(&session.host_tools),
         })
