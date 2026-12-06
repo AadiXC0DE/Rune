@@ -567,9 +567,22 @@ fn container_hint() -> String {
 
 /// Builds the error for a restriction that cannot be applied.
 fn unavailable(backend: &str, support: &Support) -> RuneError {
-    let error = unavailable_with(backend, support, in_container());
-    match guidance(support) {
-        Some(guidance) => error.with_hint(guidance),
+    with_guidance(
+        unavailable_with(backend, support, in_container()),
+        guidance(support),
+    )
+}
+
+/// Puts the way to get a working backend first in a refusal's hint, keeping
+/// the override beside it, so a host that cannot have a backend still learns
+/// how to run anyway.
+fn with_guidance(error: RuneError, guidance: Option<String>) -> RuneError {
+    match guidance {
+        Some(guidance) if guidance.contains(UNSANDBOXED_OVERRIDE) => error.with_hint(guidance),
+        Some(guidance) => {
+            let fallback = error.hint().map(str::to_owned).unwrap_or_default();
+            error.with_hint(format!("{guidance}; or {fallback}"))
+        }
         None => error,
     }
 }
@@ -1916,6 +1929,28 @@ mod tests {
             .expect_err("an unresolvable workspace");
         assert_eq!(error.code(), ErrorCode::NotFound);
         assert!(error.to_string().contains("rune-exec/absent"), "{error}");
+    }
+
+    #[test]
+    fn guidance_keeps_the_override_in_the_hint() {
+        let refusal =
+            || unavailable_with("bwrap", &Support::Unsupported { reason: "x".into() }, false);
+        let combined = with_guidance(refusal(), Some("sudo apt-get install bubblewrap".into()));
+        assert_eq!(
+            combined.hint(),
+            Some(
+                "sudo apt-get install bubblewrap; or pass --allow-unsandboxed to run the command \
+                 with no sandbox"
+            )
+        );
+        let named = with_guidance(refusal(), Some("pass --allow-unsandboxed here".into()));
+        assert_eq!(named.hint(), Some("pass --allow-unsandboxed here"));
+        let plain = with_guidance(refusal(), None);
+        assert!(
+            plain
+                .hint()
+                .is_some_and(|hint| hint.contains(UNSANDBOXED_OVERRIDE))
+        );
     }
 
     #[test]
