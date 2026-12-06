@@ -3315,6 +3315,77 @@ fn doctor_offline_contacts_nothing() {
 }
 
 #[test]
+fn connect_json_without_a_name_lists_the_providers() {
+    let out = run(&["connect", "--json"]);
+    assert_eq!(out.status, Some(0), "{}", out.stderr);
+    let listed: serde_json::Value = serde_json::from_str(&out.stdout).expect("JSON");
+    let providers = listed["providers"].as_array().expect("providers");
+    let named = |name: &str| {
+        providers
+            .iter()
+            .find(|entry| entry["name"] == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("{name} missing: {listed}"))
+    };
+    assert_eq!(named("anthropic")["key_variable"], "ANTHROPIC_API_KEY");
+    assert_eq!(named("ollama")["group"], "Local servers");
+    assert_eq!(named("opencode-go")["implemented"], true);
+}
+
+#[test]
+fn models_refresh_lists_the_configured_providers_models() {
+    use rune_testkit::scripted::{ScriptedProvider, Turn};
+    use std::io::{Read as _, Write as _};
+
+    // A one-request catalog server: two providers, one of them this setup's.
+    let catalog = r#"{"chat_completions":{"models":{"scripted":{"limit":{"context":64000,"output":4000}}}},"other":{"models":{}}}"#;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let address = listener.local_addr().expect("address");
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut head = [0_u8; 4096];
+        let _ = stream.read(&mut head);
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{catalog}",
+            catalog.len()
+        );
+        stream.write_all(reply.as_bytes()).expect("reply");
+    });
+    let provider = ScriptedProvider::start(vec![Turn::text("unused")]);
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path();
+    let output = Command::new(binary())
+        .isolated_env()
+        .env("HOME", dir.join("home"))
+        .env("RUNE_HOME", dir.join("state"))
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("XDG_DATA_HOME", dir.join("data"))
+        .env("RUNE_PROVIDER", "chat_completions")
+        .env("RUNE_BASE_URL", provider.base_url())
+        .env("RUNE_MODEL", "scripted")
+        .env("RUNE_API_KEY_ENV", "RUNE_FIXTURE_KEY")
+        .env("RUNE_FIXTURE_KEY", "fixture-key")
+        .env("RUNE_MODELS_DEV_URL", format!("http://{address}/api.json"))
+        .current_dir(dir)
+        .args(["models", "--refresh"])
+        .output()
+        .expect("rune");
+    server.join().expect("server");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.starts_with("catalog refreshed: 2 providers"),
+        "{stdout}"
+    );
+    // The list that follows names the endpoint's model.
+    assert!(stdout.contains("scripted"), "{stdout}");
+}
+
+#[test]
 fn a_piped_session_refuses_what_needs_approval_instead_of_reading_an_answer() {
     use rune_testkit::scripted::{ScriptedProvider, Turn};
     use std::io::Write as _;

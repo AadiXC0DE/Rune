@@ -554,6 +554,19 @@ pub fn enrich_with_capacity(settings: &Settings, paths: &Paths, catalog: &mut Ca
 /// URL the published catalog is served from.
 const MODELS_DEV_URL: &str = "https://models.dev/api.json";
 
+/// The published catalog's address. Debug builds read `RUNE_MODELS_DEV_URL`, so
+/// a test can serve a catalog of its own.
+fn models_dev_url() -> String {
+    #[cfg(debug_assertions)]
+    if let Some(url) = std::env::var("RUNE_MODELS_DEV_URL")
+        .ok()
+        .filter(|url| !url.is_empty())
+    {
+        return url;
+    }
+    MODELS_DEV_URL.to_owned()
+}
+
 /// How long the catalog fetch waits.
 const MODELS_DEV_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
@@ -579,7 +592,7 @@ fn fetch_provider_limits(
     }
 
     let fetched =
-        rune_net::transport::fetch_url(MODELS_DEV_URL, "application/json", MODELS_DEV_TIMEOUT)
+        rune_net::transport::fetch_url(&models_dev_url(), "application/json", MODELS_DEV_TIMEOUT)
             .ok()?;
     if fetched.status != 200 {
         return None;
@@ -745,7 +758,7 @@ const REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Fetches the catalog, checks it parses, and writes it to the cache.
 fn download_catalog(paths: &Paths, timeout: std::time::Duration) -> Result<RefreshedCatalog> {
-    let fetched = rune_net::transport::fetch_url(MODELS_DEV_URL, "application/json", timeout)
+    let fetched = rune_net::transport::fetch_url(&models_dev_url(), "application/json", timeout)
         .map_err(|err| err.to_rune_error())?;
     if fetched.status != 200 {
         return Err(RuneError::new(

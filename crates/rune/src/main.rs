@@ -987,6 +987,28 @@ fn run_connect(
     }
 
     let name = named.unwrap_or_else(|| settings.provider.to_string());
+    // A machine caller that names nothing gets the list it would choose from.
+    if (name.is_empty() || name == "unconfigured") && output.json {
+        let providers: Vec<serde_json::Value> = rune_net::providers::KNOWN_PROVIDERS
+            .iter()
+            .map(|entry| {
+                serde_json::json!({
+                    "name": entry.name,
+                    "summary": entry.summary,
+                    "group": entry.group.heading(),
+                    "base_url": entry.base_url,
+                    "key_variable": entry.key_variable,
+                    "credential": entry.credential_label(),
+                    "implemented": entry.implemented,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({ "providers": providers }))?
+        );
+        return Ok(ExitCode::from(EXIT_OK));
+    }
     if name.is_empty() || name == "unconfigured" {
         return Err(
             RuneError::new(ErrorCode::InvalidConfiguration, "no provider was named")
@@ -1085,12 +1107,30 @@ fn run_models(
 ) -> Result<ExitCode> {
     if launch.has_flag("--refresh") {
         let refreshed = provider_setup::refresh_catalog(settings, paths)?;
+        // What the refresh means for this setup: the configured provider's
+        // models, listed as `rune models` lists them, with the fresh capacity.
+        let listed = settings.provider.is_configured().then(|| {
+            if settings.offline {
+                Ok(provider_setup::catalog_for(settings))
+            } else {
+                provider_setup::fetch_catalog(settings, paths, MODELS_TIMEOUT)
+            }
+        });
+        let catalog = match listed {
+            Some(Ok(catalog)) => Some(catalog),
+            Some(Err(err)) => {
+                eprintln!("rune: the models were not listed: {}", err.message());
+                None
+            }
+            None => None,
+        };
         if output.json {
             let value = serde_json::json!({
                 "refreshed": true,
                 "providers": refreshed.providers,
                 "bytes": refreshed.bytes,
                 "path": refreshed.path.as_str(),
+                "catalog": catalog.as_ref().map(rune_net::Catalog::to_json),
             });
             println!("{}", serde_json::to_string_pretty(&value)?);
         } else {
@@ -1098,6 +1138,9 @@ fn run_models(
                 "catalog refreshed: {} providers, {} bytes written to {}",
                 refreshed.providers, refreshed.bytes, refreshed.path
             );
+            if let Some(catalog) = &catalog {
+                println!("{}", provider_setup::render_catalog(catalog));
+            }
         }
         return Ok(ExitCode::from(EXIT_OK));
     }
