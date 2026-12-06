@@ -1320,6 +1320,23 @@ impl Host for AskHost<'_> {
         {
             eprintln!("rune: {text}");
         }
+        // Without this a run that waits on a failing provider prints nothing
+        // for as long as it retries, and looks hung.
+        if let Event::ProviderRetry {
+            next_attempt,
+            max_attempts,
+            delay,
+            kind,
+            ..
+        } = &event
+            && !self.jsonl
+        {
+            eprintln!(
+                "rune: provider request failed ({}); retrying in {:.1} s (attempt {next_attempt} of {max_attempts})",
+                kind.replace('_', " "),
+                delay.as_secs_f64()
+            );
+        }
         let step = self.step.load(std::sync::atomic::Ordering::Relaxed);
         self.record(|out| match &event {
             Event::TurnStarted { step } => write_jsonl(

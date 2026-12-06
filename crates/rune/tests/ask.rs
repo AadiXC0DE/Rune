@@ -848,7 +848,12 @@ fn ask_retries_a_rate_limit_after_the_requested_delay_within_the_configured_dead
     );
     let elapsed = started.elapsed();
     assert!(output.status.success(), "{output:?}");
-    assert!(output.stderr.is_empty(), "{output:?}");
+    // The wait is announced, so a run held by the provider does not look hung.
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "rune: provider request failed (rate limited); retrying in 1.0 s (attempt 2 of 2)\n",
+        "{output:?}"
+    );
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0], requests[1]);
     assert!(elapsed >= Duration::from_secs(1), "{elapsed:?}");

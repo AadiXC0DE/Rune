@@ -602,7 +602,9 @@ fn send_over(
         )
         .send(&request.body),
     }
-    .map_err(|err| classify_transport_error(&err))?;
+    .map_err(|err| {
+        refused_locally(&err, &request.url).unwrap_or_else(|| classify_transport_error(&err))
+    })?;
 
     let status = response.status().as_u16();
     let header = |name: &str| {
@@ -1531,6 +1533,32 @@ fn read_bounded_text(body: Box<dyn Read + Send>, limit: u64) -> String {
 
 /// Maps a transport failure onto the taxonomy.
 #[cfg(not(target_family = "wasm"))]
+/// The error for a refused connection to a server on this machine.
+///
+/// Nothing listens at the address, and a local server does not start by being
+/// waited for, so the request is not retried and the hint says what to start.
+/// A remote host that refuses may be restarting, so it is left to the retry
+/// policy.
+#[cfg(not(target_family = "wasm"))]
+fn refused_locally(err: &ureq::Error, url: &str) -> Option<NetError> {
+    let ureq::Error::Io(io) = err else {
+        return None;
+    };
+    if io.kind() != std::io::ErrorKind::ConnectionRefused || !is_loopback_url(url) {
+        return None;
+    }
+    let after_scheme = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let address = after_scheme.split('/').next().unwrap_or(after_scheme);
+    Some(
+        classify_transport_error(err)
+            .with_should_retry(false)
+            .with_hint(format!(
+                "nothing is listening at {address}; start the local model server, or check \
+                 base_url"
+            )),
+    )
+}
+
 fn classify_transport_error(err: &ureq::Error) -> NetError {
     let message = redact::redact(&err.to_string());
     let kind = match err {
@@ -2344,6 +2372,40 @@ mod tests {
         let err = result.expect_err("cancelled");
         assert_eq!(err.kind(), FailureKind::Cancelled, "{err}");
         assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_refused_local_connection_is_not_retried_and_says_what_to_start() {
+        // Bind and release a port, so nothing listens on it.
+        let address = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("bind")
+            .local_addr()
+            .expect("address");
+        let err = stream_completion(
+            &UreqFetch::new(),
+            &Endpoint::new(format!("http://{address}/v1"), "k"),
+            &crate::chat_completions::ChatCompletions,
+            &RequestPlan::new("m"),
+            DEFAULT_HEAD_TIMEOUT,
+            &|| false,
+        )
+        .expect_err("refused");
+        assert_eq!(err.should_retry(), Some(false), "{err}");
+        assert_eq!(
+            err.hint(),
+            Some(
+                format!(
+                    "nothing is listening at {address}; start the local model server, or check \
+                     base_url"
+                )
+                .as_str()
+            ),
+            "{err}"
+        );
+        // A remote refusal is left to the retry policy.
+        let remote = ureq::Error::Io(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
+        assert!(refused_locally(&remote, "https://api.example.com/v1").is_none());
     }
 
     #[cfg(not(target_family = "wasm"))]
