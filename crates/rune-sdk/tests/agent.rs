@@ -476,6 +476,79 @@ fn a_host_tool_runs_and_its_result_reaches_the_model() {
 }
 
 #[test]
+fn read_only_host_tools_of_one_step_run_at_the_same_time() {
+    // Different arguments: identical calls run in order, so a repeat sees the
+    // earlier result.
+    let call = |index: usize, id: &str| {
+        format!(
+            r#"{{"choices":[{{"index":0,"delta":{{"tool_calls":[{{"index":{index},"id":"{id}","function":{{"name":"probe","arguments":"{{\"n\":{index}}}"}}}}]}}}}]}}"#
+        )
+    };
+    let endpoint = MockEndpoint::start(vec![
+        Script::Frames(vec![
+            call(0, "call_1"),
+            call(1, "call_2"),
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#.to_owned(),
+            "[DONE]".to_owned(),
+        ]),
+        Script::text("probed"),
+    ]);
+    let running = Arc::new(AtomicUsize::new(0));
+    let most = Arc::new(AtomicUsize::new(0));
+    let build = |read_only: bool| {
+        let (running, most) = (Arc::clone(&running), Arc::clone(&most));
+        let tool = HostTool::new(
+            "probe",
+            "Probes.",
+            json!({"type": "object", "properties": {}}),
+            move |_arguments, _context| {
+                let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                most.fetch_max(now, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(200));
+                running.fetch_sub(1, Ordering::SeqCst);
+                Ok(rune_sdk::agent::HostToolResult::text("probed"))
+            },
+        );
+        if read_only { tool.read_only() } else { tool }
+    };
+    let mut agent_options = options(&endpoint.base_url(), Arc::new(CountingFetch::new()));
+    agent_options.tools.push(build(true));
+    let mut agent = Agent::new(agent_options).expect("agent");
+    let result = agent
+        .prompt("probe twice", PromptOptions::default())
+        .expect("turn")
+        .result()
+        .expect("result");
+    assert_eq!(result.calls.len(), 2);
+    assert_eq!(
+        most.load(Ordering::SeqCst),
+        2,
+        "the reads ran one at a time"
+    );
+
+    // Without the mark the same calls run one at a time.
+    let endpoint = MockEndpoint::start(vec![
+        Script::Frames(vec![
+            call(0, "call_1"),
+            call(1, "call_2"),
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#.to_owned(),
+            "[DONE]".to_owned(),
+        ]),
+        Script::text("probed"),
+    ]);
+    most.store(0, Ordering::SeqCst);
+    let mut agent_options = options(&endpoint.base_url(), Arc::new(CountingFetch::new()));
+    agent_options.tools.push(build(false));
+    let mut agent = Agent::new(agent_options).expect("agent");
+    agent
+        .prompt("probe twice", PromptOptions::default())
+        .expect("turn")
+        .result()
+        .expect("result");
+    assert_eq!(most.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn steering_reaches_the_running_turn_at_its_next_step() {
     let endpoint = MockEndpoint::start(vec![
         Script::tool_call("call_1", "wait", "{}"),

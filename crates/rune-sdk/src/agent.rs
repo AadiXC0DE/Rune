@@ -515,6 +515,9 @@ pub struct HostTool {
     pub input_schema: serde_json::Value,
     /// The implementation.
     pub execute: Arc<HostToolBody>,
+    /// Whether a call only reads, so it may run beside other reading calls of
+    /// the same step instead of one at a time.
+    pub read_only: bool,
 }
 
 impl HostTool {
@@ -534,7 +537,17 @@ impl HostTool {
             description: description.into(),
             input_schema,
             execute: Arc::new(execute),
+            read_only: false,
         }
+    }
+
+    /// Marks the tool as one that only reads: the calls of one step that only
+    /// read run at the same time. The implementation must then be safe to run
+    /// on several threads at once.
+    #[must_use]
+    pub const fn read_only(mut self) -> Self {
+        self.read_only = true;
+        self
     }
 
     /// Projects the tool for a model request.
@@ -553,6 +566,7 @@ impl fmt::Debug for HostTool {
         f.debug_struct("HostTool")
             .field("name", &self.name)
             .field("description", &self.description)
+            .field("read_only", &self.read_only)
             .finish_non_exhaustive()
     }
 }
@@ -1567,6 +1581,14 @@ struct SdkHost<'a> {
 }
 
 impl<'a> SdkHost<'a> {
+    /// Returns true for a host tool marked read-only.
+    fn is_read_only(&self, name: &str) -> bool {
+        self.context
+            .tools
+            .iter()
+            .any(|tool| tool.name == name && tool.read_only)
+    }
+
     fn new(context: &'a TurnContext) -> Result<Self> {
         let mut limits = context.limits.clone();
         // Zero means unlimited steps, which is the documented default.
@@ -1626,8 +1648,17 @@ impl rune_agent::turn::Host for SdkHost<'_> {
     }
 
     // Host tools are opaque, so none is treated as a read the loop may skip.
-    fn tool_activity(&self, _name: &str) -> Option<Activity> {
-        Some(Activity::Execute)
+    fn tool_activity(&self, name: &str) -> Option<Activity> {
+        Some(if self.is_read_only(name) {
+            Activity::Read
+        } else {
+            Activity::Execute
+        })
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn concurrent_tool_host(&self, name: &str) -> Option<&(dyn rune_agent::turn::Host + Sync)> {
+        self.is_read_only(name).then_some(self)
     }
 
     fn fetch(&self) -> Box<dyn rune_net::fetch::Fetch> {
