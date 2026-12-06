@@ -11,6 +11,7 @@ import { accessSync, constants, readFileSync, statSync } from "node:fs";
 import { delimiter, extname, isAbsolute, join, resolve } from "node:path";
 
 import { ensureBinary, targetFor } from "./download.js";
+import { RuneError } from "./errors.js";
 
 /** This package's version, which is the release a download fetches. */
 const VERSION = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8")).version;
@@ -34,14 +35,7 @@ const MAX_TIMEOUT_MS = 2 ** 31 - 1;
 const DEFAULT_MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
 const MAX_JSONL_EVENT_BYTES = 1024 * 1024;
 
-/** Base class for every failure this module reports. */
-export class RuneError extends Error {
-  constructor(code, message, options) {
-    super(message, options);
-    this.name = "RuneError";
-    this.code = code;
-  }
-}
+export { RuneError };
 
 /** No executable was found through the option, `RUNE_BIN`, or `PATH`. */
 export class RuneBinaryNotFoundError extends RuneError {
@@ -833,3 +827,7 @@ function describe(text) {
   const trimmed = text.trim();
   return trimmed === "" ? "empty" : JSON.stringify(trimmed);
 }
+
+// Sessions over `rune rpc`, after everything above so the cycle with
+// session.js resolves: it needs `resolveBinary` only when a session starts.
+export { createRune, tool, RuneRequestError } from "./session.js";

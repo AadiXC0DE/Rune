@@ -259,3 +259,103 @@ export function ask(prompt: string, options?: AskOptions): Promise<AskResult>;
  * by maxEventBytes. Early return or a for-await loop break kills the child.
  */
 export function askStream(prompt: string, options?: AskStreamOptions): AsyncGenerator<AskEvent, void, unknown>;
+
+/** An error Rune answered a session request with; `data.code` names it when known. */
+export class RuneRequestError extends RuneError {
+  readonly rpcCode: number | undefined;
+  readonly data: { code?: string; [key: string]: unknown } | undefined;
+}
+
+/** A tool the model may call, run by this program. */
+export interface ToolDefinition {
+  /** 1 to 64 letters, digits, `_` or `-`; not a built-in or MCP tool name. */
+  name: string;
+  description: string;
+  /** A JSON schema of type object; defaults to no arguments. */
+  parameters?: { type: "object"; [key: string]: unknown };
+  /** Runs in plan mode and beside other reads. */
+  readOnly?: boolean;
+  /** Sends each call through `approve` first. */
+  requiresApproval?: boolean;
+  /** Returns the result; a non-string is sent as JSON, and a throw is a failed call. */
+  execute(args: Record<string, unknown>): unknown | Promise<unknown>;
+}
+
+/** Checks a tool definition and returns it. @throws {TypeError} When it is malformed. */
+export function tool(definition: ToolDefinition): Required<Omit<ToolDefinition, "execute">> & Pick<ToolDefinition, "execute">;
+
+/** A call the model wants to make that needs this program's approval. */
+export interface PermissionRequest {
+  sessionId: string;
+  tool: string;
+  title: string;
+  arguments: Record<string, unknown>;
+}
+
+/** `true` or `"once"` allows the call, `"always"` for the session, `false` or `"reject"` refuses it. */
+export type Approval = boolean | "once" | "always" | "reject";
+
+/** One thing that happened during a turn, with the update as Rune sent it. */
+export interface SessionEvent {
+  kind: "text" | "thought" | "tool_call" | "tool_update" | "plan" | "usage" | "mode" | "other";
+  data: Record<string, unknown>;
+}
+
+/** How a prompt ended. */
+export interface TurnResult {
+  stopReason: string;
+  text: string;
+  events: SessionEvent[];
+  toolCalls: Record<string, unknown>[];
+}
+
+export interface SessionState {
+  sessionId: string;
+  cwd: string;
+  model: string;
+  mode: string;
+  running: boolean;
+  messages: number;
+  usage: { inputTokens: number; outputTokens: number } | null;
+}
+
+/** A conversation in one workspace. */
+export interface Session {
+  readonly id: string;
+  prompt(text: string, options?: { onEvent?: (event: SessionEvent) => void }): Promise<TurnResult>;
+  /** Yields each event, then the TurnResult. One turn runs at a time. */
+  stream(text: string): AsyncGenerator<SessionEvent | TurnResult, void, unknown>;
+  /** Rejects with `data.code` `no_turn` when no turn is running. */
+  steer(text: string): Promise<Record<string, never>>;
+  cancel(): void;
+  state(): Promise<SessionState>;
+  fork(): Promise<Session>;
+  setMode(mode: "ask" | "auto" | "full_access" | "plan"): Promise<unknown>;
+  close(): Promise<void>;
+}
+
+export interface SessionOptions {
+  cwd?: string;
+  tools?: ToolDefinition[];
+  /** Answers each call that needs approval; without it every such call is refused. */
+  approve?: (request: PermissionRequest) => Approval | Promise<Approval>;
+  mcpServers?: Record<string, unknown>[];
+}
+
+/** One `rune rpc` process, which can hold several sessions. */
+export interface RuneProcess {
+  /** The `initialize` result; `_meta.rune` lists the extensions this binary has. */
+  readonly info: Record<string, unknown>;
+  readonly stderr: string;
+  session(options?: SessionOptions): Promise<Session>;
+  close(): Promise<void>;
+}
+
+/** Starts `rune rpc` and initializes it. */
+export function createRune(options?: {
+  bin?: string;
+  cwd?: string;
+  env?: Record<string, string>;
+  args?: string[];
+  timeoutMs?: number;
+}): Promise<RuneProcess>;

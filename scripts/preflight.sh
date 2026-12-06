@@ -50,6 +50,13 @@ if [[ "${1:-}" != "--quick" ]]; then
 
     step "python package tests (against the debug binary the suite built)"
     "$python" -m unittest discover -s bindings/python/tests -p 'test_*.py'
+
+    if command -v node >/dev/null 2>&1; then
+        step "node session tests (against the same debug binary)"
+        node --test bindings/node/session.test.mjs
+    else
+        step "node session tests skipped: node is not installed"
+    fi
 fi
 
 step "preflight passed"
