@@ -1382,6 +1382,13 @@ Add Rune to Zed's `settings.json`:
 Run `rune connect` once in a terminal first: the server uses the provider and
 key that stored.
 
+### Python
+
+`bindings/python` is a Python package, `rune_agent`, with no dependencies
+outside the standard library. It drives `rune rpc`: sessions, streamed events,
+steering, cancel, fork, approvals answered by a callback, and tools written as
+plain Python functions whose signatures become their schemas. See its README.
+
 ### Tools your program runs
 
 `rune rpc` is the same server under the name an embedding program looks for. A

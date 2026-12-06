@@ -47,6 +47,9 @@ fi
 if [[ "${1:-}" != "--quick" ]]; then
     step "workspace tests"
     cargo test --workspace --no-fail-fast
+
+    step "python package tests (against the debug binary the suite built)"
+    "$python" -m unittest discover -s bindings/python/tests -p 'test_*.py'
 fi
 
 step "preflight passed"
