@@ -99,7 +99,10 @@ pub fn resolve(name: &str, arguments: &str, offered: &[ToolSpec]) -> Result<Reso
     if let Some(spec) = direct {
         let (value, mut repairs) = parse(arguments).map_err(Unresolved::InvalidJson)?;
         let value = coerce(&spec.input_schema, value, &mut repairs);
-        let value = if spec.name == "shell" {
+        // Only a shell whose schema has the field: another host's shell may
+        // take a bare command.
+        let has_action = spec.input_schema.pointer("/properties/action").is_some();
+        let value = if spec.name == "shell" && has_action {
             fill_shell_action(value, &mut repairs)
         } else {
             value
@@ -820,6 +823,19 @@ mod tests {
         }
         let call = resolved("shell", r#"{"action":"stop","command":"ls"}"#);
         assert_eq!(call.arguments["action"], "stop");
+        assert!(call.repairs.is_empty());
+        // A shell whose schema takes a bare command is left as it was sent.
+        let bare = spec(
+            "shell",
+            json!({
+                "type": "object",
+                "properties": { "command": { "type": "string" } },
+                "required": ["command"],
+                "additionalProperties": false,
+            }),
+        );
+        let call = resolve("shell", r#"{"command":"ls"}"#, &[bare]).expect("resolved");
+        assert_eq!(call.arguments, json!({ "command": "ls" }));
         assert!(call.repairs.is_empty());
     }
 
