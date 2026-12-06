@@ -1413,6 +1413,14 @@ approval unless the tool sets `requiresApproval: true`, which sends each call
 through `session/request_permission` first. A `readOnly` tool runs in `plan`
 mode and beside other reads; any other one is refused in `plan` mode.
 
+Three more requests round out a session for an embedding program:
+
+| Request | Parameters | Result |
+| --- | --- | --- |
+| `_rune/session/steer` | `sessionId`, `text` | `{}`; the text reaches the running turn at its next model step. With no turn running it fails with `data.code` `no_turn`, and `session/prompt` is the request to send. |
+| `_rune/session/state` | `sessionId` | `cwd`, `model`, `mode`, `running`, `messages`, `usage` (`inputTokens`, `outputTokens`) |
+| `_rune/session/fork` | `sessionId` | A new `sessionId` with its `modes` and `configOptions`, opened from a copy of the saved conversation with the same roots and tools; refused with `data.code` `turn_running` while a turn runs. |
+
 `rune-acp` serves the Agent Client Protocol over stdin and stdout, so an editor
 can drive a session. `rune-sdk` is the library an embedder links against: the
 host supplies the credential, the tools, and the network path.
