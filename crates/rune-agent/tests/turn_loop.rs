@@ -2178,7 +2178,7 @@ fn an_unresolved_call_is_refused_rather_than_run() {
     );
     let told = &outcome.calls[0].output.text;
     assert!(told.contains("no rule allows"), "{told}");
-    assert!(told.contains("Do not retry"), "{told}");
+    assert!(told.contains("Do not send it again"), "{told}");
 }
 
 #[test]

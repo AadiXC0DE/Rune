@@ -3324,6 +3324,29 @@ fn heredoc_patch(resolved: &Resolved) -> Option<String> {
 }
 
 /// Appends a repaired call's note to the end of its result text.
+/// The result for a call that needed an approval nothing in the session could give.
+///
+/// When a line ran several commands it names the one no rule covers, so the
+/// model knows which part held the call. It also says what to do instead,
+/// including not editing project files, such as a test script, to get a
+/// command past the rules.
+fn unapproved_text(tool: &str, action: &str, reason: &str) -> String {
+    let uncovered = reason
+        .split_once("no rule matched `")
+        .and_then(|(_, rest)| rest.split_once('`'))
+        .map(|(part, _)| part)
+        .filter(|part| *part != action.trim());
+    let part = uncovered.map_or_else(String::new, |part| {
+        format!(" (the part no rule covers is `{part}`)")
+    });
+    format!(
+        "`{tool}` was not run: no rule allows `{action}`{part}, and this session has no way \
+         to ask for approval. Do not send it again in another form. Continue with the tools \
+         and commands this session allows, or tell the user what to run or which rule to add. \
+         Do not change project files to get a command through."
+    )
+}
+
 fn with_note(mut result: CallResult, note: Option<&str>) -> CallResult {
     if let Some(note) = note {
         let text = &mut result.output.text;
@@ -3422,12 +3445,7 @@ fn authorize(
             });
             return Err(CallResult {
                 call: call.clone(),
-                output: ToolOutput::failure(format!(
-                    "`{}` was not run: no rule allows `{action}`, and this session has no \
-                     way to ask for approval. Do not retry it or a variation of it. Continue \
-                     without it, or tell the user what to run or which rule to add.",
-                    call.name
-                )),
+                output: ToolOutput::failure(unapproved_text(&call.name, action, &reason)),
                 executed: false,
             });
         }
@@ -4074,6 +4092,39 @@ pub fn step_limit_notice(limit: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unapproved_call_names_the_part_no_rule_covers() {
+        let line = "npm test 2>&1 | tail -5; make deploy";
+        let text = unapproved_text(
+            "shell",
+            line,
+            "ask: no rule matched `make deploy`, so the mode's default applies",
+        );
+        assert!(
+            text.starts_with(&format!("`shell` was not run: no rule allows `{line}`")),
+            "{text}"
+        );
+        assert!(
+            text.contains("(the part no rule covers is `make deploy`)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Do not change project files to get a command through."),
+            "{text}"
+        );
+        // A single command is not named twice.
+        let text = unapproved_text(
+            "shell",
+            "make deploy",
+            "ask: no rule matched `make deploy`, so the mode's default applies",
+        );
+        assert!(!text.contains("the part no rule covers"), "{text}");
+        // A reason in another form is left out rather than guessed at.
+        let text = unapproved_text("web_fetch", "https://example.com", "ask: a rule asks");
+        assert!(text.starts_with("`web_fetch` was not run"), "{text}");
+        assert!(!text.contains("the part no rule covers"), "{text}");
+    }
 
     #[test]
     fn the_judge_keeps_the_session_effort_on_anthropic() {
