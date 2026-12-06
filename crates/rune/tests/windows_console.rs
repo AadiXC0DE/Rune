@@ -71,6 +71,9 @@ impl Fixture {
             ("RUNE_CONSOLE_TEST_KEY", String::from("fixture-key")),
             ("NO_COLOR", String::from("1")),
             ("TERM", String::from("xterm-256color")),
+            // The commands these tests run are PowerShell, which a machine with
+            // Git for Windows would otherwise not choose.
+            ("RUNE_SHELL", String::from("powershell")),
         ];
         let env: Vec<(&str, &str)> = owned
             .iter()
@@ -283,7 +286,7 @@ fn ctrl_d_exits_cleanly() {
 fn an_accessible_turn_stops_on_slash_cancel() {
     // The turn runs a command that sleeps far longer than the test waits, so
     // only a cancel ends it in time. The command is PowerShell, which the
-    // session picks here because its environment names no other shell.
+    // fixture's `shell` setting chooses.
     let fixture = Fixture::new(vec![
         Turn::call(
             "sleep-1",

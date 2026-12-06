@@ -3,7 +3,8 @@
   "workspace": "workspaces/readme_only.json",
   "env": {
     "PYTHONPATH": "/opt/scenario",
-    "TERM": "xterm-256color"
+    "TERM": "xterm-256color",
+    "RUNE_SHELL": "powershell"
   },
   "turns": [
     {

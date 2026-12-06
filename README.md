@@ -485,6 +485,18 @@ sudo systemctl reload apparmor
 `rune sandbox explain` and `rune doctor` show the backend in use and what to
 change when there is none.
 
+### The shell on Windows
+
+Models write POSIX shell, so on Windows commands run in the bash Git for Windows
+installs when it is present: the one `SHELL` names, else `Git\bin\bash.exe`
+under `Program Files` or `%LOCALAPPDATA%\Programs`, else the one beside a
+`git.exe` on `PATH` (as a Scoop install has). Without it they run in PowerShell
+7, then Windows PowerShell, then `cmd.exe`. The bash that starts WSL is never
+used. Set `shell` in the user configuration (or `RUNE_SHELL`) to `powershell`,
+`cmd` or an absolute path to choose another; a project file cannot set it. The
+environment line in the prompt names the shell, and `rune doctor` shows which
+one was found.
+
 ## Running in a container
 
 Containers usually cannot create the namespaces Rune's Linux sandbox needs, so

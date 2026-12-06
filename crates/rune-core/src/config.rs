@@ -853,6 +853,10 @@ pub struct UserConfig {
     /// Extra variables passed to shell commands: exact names, PREFIX_* patterns, or * for the whole environment. Names containing KEY, TOKEN, SECRET, PASSWORD, PASSWD or CREDENTIAL pass only when listed exactly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell_env: Option<Vec<String>>,
+
+    /// The shell commands run in on Windows: auto (bash when Git for Windows is installed, else PowerShell), powershell, cmd, or an absolute path to a shell program.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<String>,
 }
 
 /// Longest MCP server name, in bytes.
@@ -1118,6 +1122,8 @@ pub struct Settings {
     pub provider_strict: bool,
     /// Extra variables passed to shell commands, by name or pattern.
     pub shell_env: Vec<String>,
+    /// The shell commands run in on Windows, as the `shell` setting names it.
+    pub shell: String,
     /// Image analysis model on the active provider and endpoint.
     pub vision_model: Option<String>,
     /// Model used for automatic permission review.
@@ -1194,6 +1200,7 @@ impl Default for Settings {
             provider_order: Vec::new(),
             provider_strict: false,
             shell_env: Vec::new(),
+            shell: "auto".to_owned(),
             vision_model: None,
             review_model: None,
             compaction_model: None,
@@ -1440,6 +1447,7 @@ impl Settings {
             ("provider_order", listed(&self.provider_order)),
             ("provider_strict", self.provider_strict.to_string()),
             ("shell_env", listed(&self.shell_env)),
+            ("shell", self.shell.clone()),
         ];
 
         let mut out: Vec<Explained> = rows
@@ -1523,6 +1531,8 @@ pub struct EnvironmentOverrides {
     pub provider_strict: Option<bool>,
     /// `RUNE_SHELL_ENV`: variables passed to shell commands, comma separated.
     pub shell_env: Option<String>,
+    /// `RUNE_SHELL`: the shell commands run in on Windows.
+    pub shell: Option<String>,
     /// Review model.
     pub review_model: Option<String>,
     /// `RUNE_COMPACTION_MODEL`: model for a standalone summary.
@@ -1610,6 +1620,7 @@ impl EnvironmentOverrides {
             provider_order: lookup("RUNE_PROVIDER_ORDER"),
             provider_strict: boolean(&mut lookup, "RUNE_PROVIDER_STRICT"),
             shell_env: lookup("RUNE_SHELL_ENV"),
+            shell: lookup("RUNE_SHELL"),
             review_model: lookup("RUNE_REVIEW_MODEL"),
             compaction_model: lookup("RUNE_COMPACTION_MODEL"),
             offline: boolean(&mut lookup, "RUNE_OFFLINE"),
@@ -1855,6 +1866,7 @@ pub const USER_KEYS: &[&str] = &[
     "provider_order",
     "provider_strict",
     "shell_env",
+    "shell",
 ];
 
 /// Top-level `UserConfig` keys that hold one value, which `rune config set` can write.
@@ -1893,6 +1905,7 @@ pub const SCALAR_KEYS: &[&str] = &[
     "compaction_model",
     "cache_warming",
     "provider_strict",
+    "shell",
 ];
 
 /// The type of a value `rune config set` writes.
@@ -2161,6 +2174,10 @@ pub const SETTING_HELP: &[(&str, &str)] = &[
     (
         "shell_env",
         "Extra environment variables passed to shell commands.",
+    ),
+    (
+        "shell",
+        "Shell for commands on Windows: auto, powershell, cmd, or a path.",
     ),
 ];
 
@@ -2941,6 +2958,10 @@ fn apply_user(settings: &mut Settings, user: &UserConfig, layer: Layer) {
         settings.shell_env.clone_from(names);
         settings.sources.record("shell_env", layer);
     }
+    if let Some(shell) = &user.shell {
+        settings.shell.clone_from(shell);
+        settings.sources.record("shell", layer);
+    }
     if let Some(strict) = user.provider_strict {
         settings.provider_strict = strict;
         settings.sources.record("provider_strict", layer);
@@ -3362,6 +3383,10 @@ fn apply_environment(settings: &mut Settings, env: &EnvironmentOverrides) {
             .collect();
         settings.sources.record("shell_env", layer);
     }
+    if let Some(shell) = &env.shell {
+        settings.shell.clone_from(shell);
+        settings.sources.record("shell", layer);
+    }
     if let Some(strict) = env.provider_strict {
         settings.provider_strict = strict;
         settings.sources.record("provider_strict", layer);
@@ -3583,6 +3608,7 @@ pub fn to_status_json(settings: &Settings, workspace: &Utf8Path) -> serde_json::
         "provider_order": settings.provider_order,
         "provider_strict": settings.provider_strict,
         "shell_env": settings.shell_env,
+        "shell": settings.shell,
         "review_model": settings.review_model,
         "compaction_model": settings.compaction_model,
         "cache_warming": settings.cache_warming,

@@ -31,6 +31,7 @@ const SCENARIOS: &[&str] = &[
     "parallel_reads",
     "env_passthrough",
     "env_passthrough_windows",
+    "shell_windows_bash",
     "overwrite_guard",
     "unknown_window_no_compaction",
     "cut_text_continues",
@@ -805,7 +806,15 @@ fn env_passthrough() {
     run_scenario("env_passthrough");
 }
 
-// A Windows command runs in PowerShell, which every supported Windows has.
+// With Git for Windows installed, as every machine that builds this
+// repository has, a POSIX pipeline runs as written.
+#[cfg(windows)]
+#[test]
+fn shell_windows_bash() {
+    run_scenario("shell_windows_bash");
+}
+
+// The fixture chooses PowerShell, which every supported Windows has.
 #[cfg(windows)]
 #[test]
 fn env_passthrough_windows() {

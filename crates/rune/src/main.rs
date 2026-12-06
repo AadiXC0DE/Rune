@@ -230,6 +230,20 @@ fn run(launch: &Launch) -> Result<ExitCode> {
         settings.sources.record("offline", Layer::CommandLine);
     }
 
+    // Before anything asks which shell commands run in, so the prompt, the
+    // checks and every command agree on it.
+    match rune_exec::command::ShellPreference::parse(&settings.shell) {
+        Ok(preference) => {
+            rune_exec::command::prefer_shell(preference);
+        }
+        Err(reason) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "warning: setting `shell`: {reason}; using auto"
+            );
+        }
+    }
+
     match launch.command {
         Command::Doctor => run_doctor(&settings, &paths, &workspace, launch, &output_flags),
         Command::Status => run_status(&settings, &paths, &workspace, &output_flags),

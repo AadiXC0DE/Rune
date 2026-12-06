@@ -112,22 +112,77 @@ fn file_name(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
+/// Which shell a Windows host should prefer, from the `shell` setting.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShellPreference {
+    /// bash when one is installed, then PowerShell, then `cmd.exe`.
+    Auto,
+    /// PowerShell 7, then Windows PowerShell, then `cmd.exe`; never bash.
+    PowerShell,
+    /// `cmd.exe`.
+    Cmd,
+    /// The program at this absolute path, its kind read from its file name.
+    Program(String),
+}
+
+impl ShellPreference {
+    /// Reads the setting's value: `auto`, `bash`, `powershell`, `cmd`, or an
+    /// absolute path to a shell program.
+    ///
+    /// # Errors
+    /// Returns the reason when the value is none of these.
+    pub fn parse(value: &str) -> std::result::Result<Self, String> {
+        let value = value.trim();
+        match value.to_ascii_lowercase().as_str() {
+            "" | "auto" | "bash" => Ok(Self::Auto),
+            "powershell" | "pwsh" => Ok(Self::PowerShell),
+            "cmd" | "cmd.exe" => Ok(Self::Cmd),
+            _ if windows_absolute(value) || value.starts_with('/') => {
+                Ok(Self::Program(value.to_owned()))
+            }
+            _ => Err(format!(
+                "`{value}` is not a shell: use auto, bash, powershell, cmd, or an absolute path"
+            )),
+        }
+    }
+}
+
+static PREFERENCE: std::sync::OnceLock<ShellPreference> = std::sync::OnceLock::new();
+
+/// Records which shell to prefer, before the first command asks for one.
+///
+/// Returns false when the shell was already chosen or a preference recorded,
+/// in which case the first answer stands for the whole process.
+pub fn prefer_shell(preference: ShellPreference) -> bool {
+    PREFERENCE.set(preference).is_ok()
+}
+
 /// Returns the shell and its kind for this host.
 ///
-/// On Windows the first of these that exists wins: `SHELL` naming an absolute
-/// `bash.exe` (Git Bash exports it to the programs it starts), `pwsh.exe` in a
-/// `PATH` directory, Windows PowerShell under the system directory, then
-/// `cmd.exe`. A Unix host always has `/bin/sh`. The answer is computed once, so
-/// every command in a run goes to the shell the prompt names.
+/// On Windows, with the default preference, the first of these that exists
+/// wins: `SHELL` naming an absolute `bash.exe` (Git Bash exports it to the
+/// programs it starts); Git for Windows' bash, found under the program
+/// directories or beside a `git.exe` on `PATH`; `pwsh.exe` in a `PATH`
+/// directory; Windows PowerShell under the system directory; then `cmd.exe`.
+/// Models write POSIX shell, so a bash that is installed is the better host
+/// for their commands. A Unix host always has `/bin/sh`. The answer is
+/// computed once, so every command in a run goes to the shell the prompt
+/// names.
 #[must_use]
 pub fn shell() -> (String, ShellKind) {
     static SHELL: std::sync::OnceLock<(String, ShellKind)> = std::sync::OnceLock::new();
-    SHELL.get_or_init(detect_shell).clone()
+    SHELL
+        .get_or_init(|| {
+            // Whatever was not recorded by now can no longer change the answer.
+            let preference = PREFERENCE.get_or_init(|| ShellPreference::Auto);
+            detect_shell(preference)
+        })
+        .clone()
 }
 
 /// Looks for this host's shell.
 #[cfg(windows)]
-fn detect_shell() -> (String, ShellKind) {
+fn detect_shell(preference: &ShellPreference) -> (String, ShellKind) {
     let variable = std::env::var("SHELL").ok();
     let directories: Vec<String> = std::env::var_os("PATH")
         .map(|path| {
@@ -139,39 +194,69 @@ fn detect_shell() -> (String, ShellKind) {
     let root = std::env::var("SystemRoot")
         .ok()
         .or_else(|| std::env::var("windir").ok());
+    let program_roots: Vec<String> = ["ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"]
+        .iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .chain(
+            std::env::var("LOCALAPPDATA")
+                .ok()
+                .map(|local| windows_join(&local, "Programs")),
+        )
+        .collect();
     shell_from(
-        variable.as_deref(),
-        &directories,
-        root.as_deref(),
+        &Hints {
+            preference,
+            variable: variable.as_deref(),
+            directories: &directories,
+            program_roots: &program_roots,
+            system_root: root.as_deref(),
+        },
         &|path| std::path::Path::new(path).is_file(),
     )
 }
 
 /// Looks for this host's shell.
 #[cfg(not(windows))]
-fn detect_shell() -> (String, ShellKind) {
+fn detect_shell(_preference: &ShellPreference) -> (String, ShellKind) {
     (DEFAULT_SHELL.to_owned(), ShellKind::Posix)
+}
+
+/// What decides the Windows shell.
+#[cfg(any(windows, test))]
+struct Hints<'a> {
+    preference: &'a ShellPreference,
+    /// `SHELL`, which Git Bash sets for the programs it starts.
+    variable: Option<&'a str>,
+    /// The `PATH` directories, in order.
+    directories: &'a [String],
+    /// Directories programs are installed under, such as `C:\Program Files`.
+    program_roots: &'a [String],
+    /// `SystemRoot`.
+    system_root: Option<&'a str>,
 }
 
 /// Chooses the Windows shell from the inputs that decide it.
 ///
 /// Only absolute candidates are taken. A relative `PATH` entry resolves against
 /// the directory Rune started in, which is the workspace, so a `pwsh.exe`
-/// checked into a repository would otherwise run every command.
+/// checked into a repository would otherwise run every command. The bash under
+/// the system directory starts WSL, a different machine, and is never taken.
 #[cfg(any(windows, test))]
-fn shell_from(
-    variable: Option<&str>,
-    directories: &[String],
-    system_root: Option<&str>,
-    exists: &dyn Fn(&str) -> bool,
-) -> (String, ShellKind) {
-    if let Some(bash) = variable
-        && windows_absolute(bash)
-        && file_name(bash).eq_ignore_ascii_case("bash.exe")
-        && exists(bash)
-    {
-        return (bash.to_owned(), ShellKind::Bash);
+fn shell_from(hints: &Hints<'_>, exists: &dyn Fn(&str) -> bool) -> (String, ShellKind) {
+    match hints.preference {
+        ShellPreference::Program(program) if windows_absolute(program) && exists(program) => {
+            return (program.clone(), ShellKind::of_on(program, true));
+        }
+        ShellPreference::Cmd => return system_cmd(hints.system_root, exists),
+        ShellPreference::Auto => {
+            if let Some(bash) = git_bash(hints, exists) {
+                return (bash, ShellKind::Bash);
+            }
+        }
+        ShellPreference::PowerShell | ShellPreference::Program(_) => {}
     }
+    let directories = hints.directories;
+    let system_root = hints.system_root;
     if let Some(pwsh) = directories
         .iter()
         .filter(|directory| windows_absolute(directory))
@@ -186,7 +271,15 @@ fn shell_from(
         if exists(&powershell) {
             return (powershell, ShellKind::WindowsPowerShell);
         }
-        let cmd = windows_join(&system, "cmd.exe");
+    }
+    system_cmd(system_root, exists)
+}
+
+/// Returns `cmd.exe` under the system directory.
+#[cfg(any(windows, test))]
+fn system_cmd(system_root: Option<&str>, exists: &dyn Fn(&str) -> bool) -> (String, ShellKind) {
+    if let Some(root) = system_root.filter(|root| windows_absolute(root)) {
+        let cmd = windows_join(&windows_join(root, "System32"), "cmd.exe");
         if exists(&cmd) {
             return (cmd, ShellKind::Cmd);
         }
@@ -196,9 +289,50 @@ fn shell_from(
     (String::from("cmd.exe"), ShellKind::Cmd)
 }
 
+/// Finds Git for Windows' bash: the one `SHELL` names, else one under a
+/// program directory, else the one beside a `git.exe` on `PATH` (Git keeps
+/// `git.exe` in `cmd` and bash in `bin`, also in Scoop's layout).
+#[cfg(any(windows, test))]
+fn git_bash(hints: &Hints<'_>, exists: &dyn Fn(&str) -> bool) -> Option<String> {
+    let system = hints
+        .system_root
+        .map(|root| windows_join(root, "System32").to_ascii_lowercase());
+    let usable = |path: &str| {
+        windows_absolute(path)
+            && file_name(path).eq_ignore_ascii_case("bash.exe")
+            && !system
+                .as_deref()
+                .is_some_and(|system| path.to_ascii_lowercase().starts_with(system))
+            && exists(path)
+    };
+    if let Some(bash) = hints.variable.filter(|bash| usable(bash)) {
+        return Some(bash.to_owned());
+    }
+    let installed = hints
+        .program_roots
+        .iter()
+        .filter(|root| windows_absolute(root))
+        .map(|root| windows_join(root, r"Git\bin\bash.exe"));
+    let beside_git = hints
+        .directories
+        .iter()
+        .filter(|directory| windows_absolute(directory))
+        .filter(|directory| exists(&windows_join(directory, "git.exe")))
+        .filter_map(|directory| {
+            let trimmed = directory.trim_end_matches(['\\', '/']);
+            let (parent, last) = trimmed.rsplit_once(['\\', '/'])?;
+            ["cmd", "bin"]
+                .iter()
+                .any(|name| last.eq_ignore_ascii_case(name))
+                .then(|| windows_join(parent, r"bin\bash.exe"))
+        });
+    installed
+        .chain(beside_git)
+        .find(|candidate| usable(candidate))
+}
+
 /// Returns true for a path that names a drive or a share, as `C:\x` and
 /// `\\server\share` do; `\x` is relative to the current drive.
-#[cfg(any(windows, test))]
 fn windows_absolute(path: &str) -> bool {
     matches!(path.as_bytes(), [letter, b':', b'\\' | b'/', ..] if letter.is_ascii_alphabetic())
         || path.starts_with(r"\\")
@@ -2429,13 +2563,178 @@ mod tests {
         system_root: Option<&str>,
         files: &[&str],
     ) -> (String, ShellKind) {
-        let directories: Vec<String> = directories
-            .iter()
-            .map(|directory| (*directory).to_owned())
-            .collect();
-        shell_from(variable, &directories, system_root, &|path| {
-            files.iter().any(|file| file.eq_ignore_ascii_case(path))
-        })
+        choose(
+            &ShellPreference::Auto,
+            variable,
+            directories,
+            &[],
+            system_root,
+            files,
+        )
+    }
+
+    /// Runs `shell_from` with every input chosen.
+    fn choose(
+        preference: &ShellPreference,
+        variable: Option<&str>,
+        directories: &[&str],
+        program_roots: &[&str],
+        system_root: Option<&str>,
+        files: &[&str],
+    ) -> (String, ShellKind) {
+        let owned = |items: &[&str]| -> Vec<String> {
+            items.iter().map(|item| (*item).to_owned()).collect()
+        };
+        shell_from(
+            &Hints {
+                preference,
+                variable,
+                directories: &owned(directories),
+                program_roots: &owned(program_roots),
+                system_root,
+            },
+            &|path| files.iter().any(|file| file.eq_ignore_ascii_case(path)),
+        )
+    }
+
+    #[test]
+    fn an_installed_git_bash_is_found_without_shell_set() {
+        let roots = [r"C:\Program Files", r"C:\Program Files (x86)"];
+        let system = Some(r"C:\Windows");
+        let all = [GIT_BASH, PWSH, WINDOWS_POWERSHELL, CMD];
+        let auto = ShellPreference::Auto;
+        assert_eq!(
+            choose(&auto, None, &[], &roots, system, &all),
+            (GIT_BASH.to_owned(), ShellKind::Bash)
+        );
+        // Found beside a `git.exe` on PATH, as a Scoop or portable install is.
+        let scoop = r"C:\Users\a\scoop\apps\git\current";
+        let scoop_bash = format!(r"{scoop}\bin\bash.exe");
+        let scoop_git = format!(r"{scoop}\cmd\git.exe");
+        let scoop_cmd = format!(r"{scoop}\cmd");
+        assert_eq!(
+            choose(
+                &auto,
+                None,
+                &[&scoop_cmd],
+                &[],
+                system,
+                &[&scoop_bash, &scoop_git, WINDOWS_POWERSHELL]
+            ),
+            (scoop_bash.clone(), ShellKind::Bash)
+        );
+        // A bash with no git.exe beside it is not taken from PATH alone.
+        assert_eq!(
+            choose(
+                &auto,
+                None,
+                &[&scoop_cmd],
+                &[],
+                system,
+                &[&scoop_bash, WINDOWS_POWERSHELL]
+            )
+            .1,
+            ShellKind::WindowsPowerShell
+        );
+        // The bash under the system directory starts WSL and is never taken.
+        let wsl = r"C:\Windows\System32\bash.exe";
+        assert_eq!(
+            choose(
+                &auto,
+                Some(wsl),
+                &[r"C:\Windows\System32"],
+                &[],
+                system,
+                &[wsl, r"C:\Windows\System32\git.exe", WINDOWS_POWERSHELL]
+            )
+            .1,
+            ShellKind::WindowsPowerShell
+        );
+    }
+
+    #[test]
+    fn the_shell_setting_overrides_the_search() {
+        let roots = [r"C:\Program Files"];
+        let system = Some(r"C:\Windows");
+        let all = [GIT_BASH, PWSH, WINDOWS_POWERSHELL, CMD];
+        let dirs = [r"C:\Program Files\PowerShell\7"];
+        assert_eq!(
+            choose(
+                &ShellPreference::PowerShell,
+                Some(GIT_BASH),
+                &dirs,
+                &roots,
+                system,
+                &all
+            ),
+            (PWSH.to_owned(), ShellKind::PowerShell7)
+        );
+        assert_eq!(
+            choose(
+                &ShellPreference::PowerShell,
+                None,
+                &[],
+                &roots,
+                system,
+                &all
+            ),
+            (WINDOWS_POWERSHELL.to_owned(), ShellKind::WindowsPowerShell)
+        );
+        assert_eq!(
+            choose(
+                &ShellPreference::Cmd,
+                Some(GIT_BASH),
+                &dirs,
+                &roots,
+                system,
+                &all
+            ),
+            (CMD.to_owned(), ShellKind::Cmd)
+        );
+        let nu = r"C:\tools\pwsh.exe";
+        assert_eq!(
+            choose(
+                &ShellPreference::Program(nu.to_owned()),
+                None,
+                &[],
+                &roots,
+                system,
+                &[nu, GIT_BASH]
+            ),
+            (nu.to_owned(), ShellKind::PowerShell7)
+        );
+        // A named program that is missing falls back to the PowerShell order.
+        assert_eq!(
+            choose(
+                &ShellPreference::Program(r"C:\missing\bash.exe".to_owned()),
+                None,
+                &[],
+                &roots,
+                system,
+                &all
+            ),
+            (WINDOWS_POWERSHELL.to_owned(), ShellKind::WindowsPowerShell)
+        );
+    }
+
+    #[test]
+    fn the_shell_setting_parses_names_and_paths() {
+        for (value, expected) in [
+            ("", ShellPreference::Auto),
+            ("auto", ShellPreference::Auto),
+            ("Bash", ShellPreference::Auto),
+            ("powershell", ShellPreference::PowerShell),
+            ("pwsh", ShellPreference::PowerShell),
+            ("cmd", ShellPreference::Cmd),
+            (
+                r"C:\Git\bin\bash.exe",
+                ShellPreference::Program(r"C:\Git\bin\bash.exe".to_owned()),
+            ),
+        ] {
+            assert_eq!(ShellPreference::parse(value), Ok(expected), "{value}");
+        }
+        assert!(ShellPreference::parse("fish").is_err());
+        assert!(ShellPreference::parse(r"bin\bash.exe").is_err());
     }
 
     const GIT_BASH: &str = r"C:\Program Files\Git\bin\bash.exe";

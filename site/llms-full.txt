@@ -407,6 +407,7 @@ Settings are read from the user configuration file, the project's file, the envi
 | `provider_order` | list of strings | none | `RUNE_PROVIDER_ORDER` | Upstream providers to prefer, in order. |
 | `provider_strict` | boolean | false | `RUNE_PROVIDER_STRICT` | Send requests only to the listed upstream providers. |
 | `shell_env` | list of strings | none | `RUNE_SHELL_ENV` | Extra environment variables passed to shell commands. |
+| `shell` | string | auto | `RUNE_SHELL` | Shell for commands on Windows: auto, powershell, cmd, or a path. |
 
 ## Limits
 
