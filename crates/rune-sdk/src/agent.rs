@@ -701,6 +701,11 @@ impl Completion {
         self.ready.notify_all();
     }
 
+    /// Returns true once the product is recorded.
+    fn is_done(&self) -> bool {
+        lock(&self.product).is_some()
+    }
+
     /// Publishes a failure when the worker ended without recording one.
     fn publish_missing(&self) {
         self.publish(Err(RuneError::new(
@@ -767,9 +772,26 @@ pub struct Turn {
     events: Receiver<Event>,
     worker: Option<JoinHandle<()>>,
     cancel: Cancellation,
+    steering: Arc<SteeringQueue>,
 }
 
 impl Turn {
+    /// Hands text to the running turn, which the model reads at its next step,
+    /// after the tool calls in flight finish.
+    ///
+    /// # Errors
+    /// Returns `LimitExceeded` when the turn's queue is full, and
+    /// `InvalidState` once the turn has ended.
+    pub fn steer(&self, text: impl Into<String>) -> Result<()> {
+        if self.completion.is_done() {
+            return Err(RuneError::new(
+                ErrorCode::InvalidState,
+                "the turn has ended; send another prompt instead",
+            ));
+        }
+        self.steering.submit(text)
+    }
+
     /// Returns the next event, waiting for one when the turn is still running.
     ///
     /// Returns `None` once the turn has ended. A caller that only needs the
@@ -1212,9 +1234,11 @@ impl Agent {
         lock(&self.conversation.history).push_user(input.into());
 
         let (events, receiver) = mpsc::sync_channel(EVENT_QUEUE_CAPACITY);
+        let steering = Arc::new(SteeringQueue::from_limits(&self.limits));
         let context = TurnContext {
             conversation: Arc::clone(&self.conversation),
             cancel: self.cancel.clone(),
+            steering: Arc::clone(&steering),
             events,
             backpressured: AtomicBool::new(false),
             model: self.model.clone(),
@@ -1282,6 +1306,7 @@ impl Agent {
             events: receiver,
             worker: Some(worker),
             cancel: self.cancel.clone(),
+            steering,
         })
     }
 
@@ -1410,6 +1435,8 @@ fn highest_image(history: &History) -> u64 {
 struct TurnContext {
     conversation: Arc<Conversation>,
     cancel: Cancellation,
+    /// What the host hands the running turn through [`Turn::steer`].
+    steering: Arc<SteeringQueue>,
     events: SyncSender<Event>,
     backpressured: AtomicBool,
     model: String,
@@ -1529,7 +1556,6 @@ struct SdkHost<'a> {
     context: &'a TurnContext,
     provider: Box<dyn Provider>,
     limits: BudgetSet,
-    steering: SteeringQueue,
     /// Stop flags of the attempts in flight, set once the loop is done with
     /// each, so a host reader blocked on its body is released.
     attempts: Arc<Mutex<Vec<CancelFlag>>>,
@@ -1554,8 +1580,6 @@ impl<'a> SdkHost<'a> {
             context,
             provider: context.dialect.provider(),
             limits,
-            // Nothing steers an embedded turn; the queue stays empty.
-            steering: SteeringQueue::new(1),
             attempts: Arc::new(Mutex::new(Vec::new())),
             pending_images: Mutex::new(std::collections::VecDeque::new()),
             images: Mutex::new(Vec::new()),
@@ -1734,7 +1758,7 @@ impl rune_agent::turn::Host for SdkHost<'_> {
     }
 
     fn steering(&self) -> &SteeringQueue {
-        &self.steering
+        self.context.steering.as_ref()
     }
 
     fn settles_cancellation(&self) -> bool {

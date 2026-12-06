@@ -16,7 +16,7 @@
 
 use std::io::{Cursor, Read};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use rune_agent::turn::{CallResult, Event, StopReason};
@@ -473,6 +473,53 @@ fn a_host_tool_runs_and_its_result_reaches_the_model() {
     assert_eq!(result.calls[0].output.text, "value for alpha");
     let body = endpoint.last_body().expect("a request body");
     assert!(body.to_string().contains("value for alpha"), "{body}");
+}
+
+#[test]
+fn steering_reaches_the_running_turn_at_its_next_step() {
+    let endpoint = MockEndpoint::start(vec![
+        Script::tool_call("call_1", "wait", "{}"),
+        Script::text("steered"),
+    ]);
+    let fetch = Arc::new(CountingFetch::new());
+    let mut agent_options = options(&endpoint.base_url(), fetch);
+    let started = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    let (tool_started, tool_release) = (Arc::clone(&started), Arc::clone(&release));
+    agent_options.tools.push(HostTool::new(
+        "wait",
+        "Waits for the test.",
+        json!({"type": "object", "properties": {}}),
+        move |_arguments, _context| {
+            tool_started.store(true, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !tool_release.load(Ordering::SeqCst) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(rune_sdk::agent::HostToolResult::text("waited"))
+        },
+    ));
+    let mut agent = Agent::new(agent_options).expect("agent");
+    let mut turn = agent
+        .prompt("start", PromptOptions::default())
+        .expect("turn");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !started.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "the tool never ran");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    turn.steer("also report the waiting time").expect("steer");
+    release.store(true, Ordering::SeqCst);
+    let result = turn.result().expect("result");
+    assert_eq!(result.text, "steered");
+    let body = endpoint.last_body().expect("a request body");
+    assert!(
+        body.to_string().contains("also report the waiting time"),
+        "{body}"
+    );
+    // A finished turn takes no more steering.
+    let err = turn.steer("too late").expect_err("refused");
+    assert_eq!(err.code(), ErrorCode::InvalidState);
 }
 
 #[test]

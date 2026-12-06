@@ -1438,7 +1438,9 @@ checked by policy again, and a turn is continued at most three times), and
 `with_snapshots`, which records the workspace's tree at the start and end of
 each prompt in a private git store, leaving the workspace's repository alone.
 A turn that fails after producing text or calls returns them, with the failure
-in `TurnResult::error`.
+in `TurnResult::error`. `Turn::steer` hands the running turn more text, which
+the model reads at its next step; every tool in an embedded agent is the host's
+own, so the host decides in its tool what a call may do.
 
 Rust hosts can call `Agent::diagnostics()` before the first turn, without a
 network request, and serialize the snapshot with `serde_json::to_string`.
