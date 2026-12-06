@@ -32,6 +32,7 @@ const SCENARIOS: &[&str] = &[
     "env_passthrough",
     "env_passthrough_windows",
     "shell_windows_bash",
+    "shell_windows_dialect",
     "overwrite_guard",
     "unknown_window_no_compaction",
     "cut_text_continues",
@@ -812,6 +813,13 @@ fn env_passthrough() {
 #[test]
 fn shell_windows_bash() {
     run_scenario("shell_windows_bash");
+}
+
+// A POSIX command that PowerShell cannot parse is answered with its syntax.
+#[cfg(windows)]
+#[test]
+fn shell_windows_dialect() {
+    run_scenario("shell_windows_dialect");
 }
 
 // The fixture chooses PowerShell, which every supported Windows has.

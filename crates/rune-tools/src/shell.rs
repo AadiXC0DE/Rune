@@ -507,6 +507,14 @@ impl Shell {
                 Some(&self.runs),
             );
             self.keep_leftovers(Leftover::Run(process), &mut text);
+            if !exit.is_success()
+                && let Some(note) = dialect_note(rune_exec::command::shell().1, &text)
+            {
+                if !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str(&note);
+            }
             let mut output = finish(text, exit, network_denied);
             output.full_text = full_text;
             output.check = check.map(|check| with_exit(check, exit));
@@ -1344,6 +1352,42 @@ fn finish(mut text: String, exit: Exit, network_denied: bool) -> ToolOutput {
     ToolOutput::failure(text)
 }
 
+/// What PowerShell and `cmd.exe` print when a command was written for a POSIX
+/// shell, in lower case.
+const DIALECT_FAILURES: &[&str] = &[
+    "a parameter cannot be found that matches parameter name",
+    "is not recognized as the name of a cmdlet",
+    "is not a valid statement separator in this version",
+    "is not recognized as an internal or external command",
+];
+
+/// Returns a note for a command that failed because it was written for a POSIX
+/// shell and ran in PowerShell or `cmd.exe`, so the model changes its syntax
+/// rather than reading the parse error as a fault in the project.
+fn dialect_note(kind: rune_exec::command::ShellKind, output: &str) -> Option<String> {
+    use rune_exec::command::ShellKind;
+    let examples = match kind {
+        ShellKind::PowerShell7 | ShellKind::WindowsPowerShell => {
+            "`Get-ChildItem -Force` for `ls -la`, `Remove-Item -Recurse -Force` for `rm -rf`, \
+             `Select-Object -First 5` for `head -5`, `;` or `if ($?) { ... }` for `&&` in \
+             Windows PowerShell 5.1"
+        }
+        ShellKind::Cmd => "`dir /a` for `ls -la`, `rmdir /s /q` for `rm -rf`, `findstr` for `grep`",
+        ShellKind::Posix | ShellKind::Bash => return None,
+    };
+    let lower = output.to_ascii_lowercase();
+    DIALECT_FAILURES
+        .iter()
+        .any(|failure| lower.contains(failure))
+        .then(|| {
+            format!(
+                "[note: this shell is {}, not a POSIX shell. Write the command in its syntax \
+                 ({examples}), or use the file tools.]",
+                kind.label()
+            )
+        })
+}
+
 /// Resolves the yield window from the arguments.
 fn yield_window(arguments: &serde_json::Value, default: u64) -> Result<Duration> {
     let Some(raw) = usize_arg(arguments, "yield_time_ms")? else {
@@ -1498,6 +1542,58 @@ mod tests {
     use super::*;
     use camino::Utf8PathBuf;
     use rune_core::budget::Budget;
+
+    #[test]
+    fn a_posix_command_that_fails_in_powershell_or_cmd_gets_a_note() {
+        use rune_exec::command::ShellKind;
+        // Captured from Windows PowerShell 5.1 and cmd.exe.
+        let cases = [
+            (
+                ShellKind::WindowsPowerShell,
+                "Get-ChildItem : A parameter cannot be found that matches parameter name 'la'.",
+                "`Get-ChildItem -Force` for `ls -la`",
+            ),
+            (
+                ShellKind::WindowsPowerShell,
+                "The token '&&' is not a valid statement separator in this version.",
+                "for `&&` in Windows PowerShell 5.1",
+            ),
+            (
+                ShellKind::PowerShell7,
+                "head : The term 'head' is not recognized as the name of a cmdlet, function, \
+                 script file, or operable program.",
+                "`Select-Object -First 5` for `head -5`",
+            ),
+            (
+                ShellKind::Cmd,
+                "'grep' is not recognized as an internal or external command,\noperable \
+                 program or batch file.",
+                "`findstr` for `grep`",
+            ),
+        ];
+        for (kind, output, example) in cases {
+            let note = dialect_note(kind, output).expect("a note");
+            assert!(
+                note.starts_with(&format!(
+                    "[note: this shell is {}, not a POSIX shell.",
+                    kind.label()
+                )),
+                "{note}"
+            );
+            assert!(note.contains(example), "{note}");
+        }
+        // A POSIX shell, or a failure of another kind, gets nothing.
+        for kind in [ShellKind::Posix, ShellKind::Bash] {
+            assert_eq!(
+                dialect_note(kind, "is not recognized as the name of a cmdlet"),
+                None
+            );
+        }
+        assert_eq!(
+            dialect_note(ShellKind::WindowsPowerShell, "error: 3 tests failed"),
+            None
+        );
+    }
     use rune_core::config::Layer;
     #[cfg(unix)]
     use std::process::{Command, Stdio};

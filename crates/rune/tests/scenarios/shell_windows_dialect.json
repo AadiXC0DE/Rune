@@ -1,0 +1,35 @@
+{
+  "prompt": "List the files.",
+  "workspace": "workspaces/readme_only.json",
+  "env": {
+    "RUNE_SHELL": "powershell"
+  },
+  "turns": [
+    {
+      "tool_calls": [
+        {
+          "id": "p1",
+          "name": "shell",
+          "arguments": {
+            "action": "run",
+            "command": "ls -la"
+          }
+        }
+      ]
+    },
+    {
+      "text": "Listed."
+    }
+  ],
+  "expect": {
+    "exit_code": 0,
+    "stop_reason": "end_turn",
+    "requests": 2,
+    "result_contains": [
+      {
+        "call": "p1",
+        "text": "not a POSIX shell. Write the command in its syntax (`Get-ChildItem -Force` for `ls -la`"
+      }
+    ]
+  }
+}
