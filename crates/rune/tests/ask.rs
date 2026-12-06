@@ -1300,7 +1300,9 @@ fn ask_returns_denied_unknown_and_malformed_calls_to_the_model_without_running_t
     for (name, arguments, expected) in [
         (
             "shell",
-            r#"{"action":"run","command":"printf SHOULD_NOT_RUN > forbidden.txt"}"#,
+            // The removal keeps the line away from the auto-mode reviewer,
+            // which never clears a command that destroys data.
+            r#"{"action":"run","command":"printf SHOULD_NOT_RUN > forbidden.txt; rm -rf build"}"#,
             "no rule allows",
         ),
         ("read_file", r#"{"path":"../outside.txt"}"#, "outside"),
