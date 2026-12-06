@@ -890,9 +890,12 @@ impl Tool for Shell {
     ) -> Result<ToolOutput> {
         context.check_cancelled()?;
         validate_closed_arguments(arguments, &self.input_schema())?;
-        let action = Action::parse(
-            string_arg(arguments, "action")?.ok_or_else(|| RuneError::missing_field("action"))?,
-        )?;
+        let action = Action::parse(string_arg(arguments, "action")?.ok_or_else(|| {
+            RuneError::missing_field("action").with_hint(
+                "send `action`: `run` to start `command`, or `interact` to read from or \
+                     write to `session_id`",
+            )
+        })?)?;
         if action != Action::Run && arguments.get("timeout_ms").is_some() {
             return Err(RuneError::invalid_field(
                 "timeout_ms",

@@ -1,0 +1,35 @@
+{
+  "prompt": "Say hello from the shell.",
+  "workspace": "workspaces/readme_only.json",
+  "turns": [
+    {
+      "tool_calls": [
+        {
+          "id": "s1",
+          "name": "shell",
+          "arguments": {
+            "command": "echo repaired-ok"
+          }
+        }
+      ]
+    },
+    {
+      "text": "Said hello."
+    }
+  ],
+  "expect": {
+    "exit_code": 0,
+    "stop_reason": "end_turn",
+    "requests": 2,
+    "result_contains": [
+      {
+        "call": "s1",
+        "text": "repaired-ok"
+      },
+      {
+        "call": "s1",
+        "text": "Repaired: `action` was missing; `run` was assumed."
+      }
+    ]
+  }
+}

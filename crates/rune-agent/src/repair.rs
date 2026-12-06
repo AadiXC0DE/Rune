@@ -99,6 +99,11 @@ pub fn resolve(name: &str, arguments: &str, offered: &[ToolSpec]) -> Result<Reso
     if let Some(spec) = direct {
         let (value, mut repairs) = parse(arguments).map_err(Unresolved::InvalidJson)?;
         let value = coerce(&spec.input_schema, value, &mut repairs);
+        let value = if spec.name == "shell" {
+            fill_shell_action(value, &mut repairs)
+        } else {
+            value
+        };
         return Ok(Resolved {
             name: spec.name.clone(),
             arguments: value,
@@ -267,6 +272,30 @@ fn map_alias(alias: &str, value: Value) -> Value {
         }
         _ => {}
     }
+    Value::Object(object)
+}
+
+/// Supplies the `shell` action a call left out when its other arguments name it.
+///
+/// A command alone can only mean `run`, and a session id alone can only mean
+/// `interact`, which reads or writes without ending anything. A call with both
+/// is ambiguous and is left for the tool to refuse.
+fn fill_shell_action(value: Value, repairs: &mut Vec<String>) -> Value {
+    let Value::Object(mut object) = value else {
+        return value;
+    };
+    if object.contains_key("action") {
+        return Value::Object(object);
+    }
+    let command = object.get("command").is_some_and(Value::is_string);
+    let session = object.get("session_id").is_some_and(Value::is_string);
+    let action = match (command, session) {
+        (true, false) => "run",
+        (false, true) => "interact",
+        _ => return Value::Object(object),
+    };
+    object.insert("action".to_owned(), Value::from(action));
+    repairs.push(format!("`action` was missing; `{action}` was assumed"));
     Value::Object(object)
 }
 
@@ -750,6 +779,48 @@ mod tests {
         );
         let call = resolved("shell", r#"{"action":"run","cmd":"ls"}"#);
         assert_eq!(call.arguments, json!({ "action": "run", "command": "ls" }));
+    }
+
+    #[test]
+    fn a_shell_call_without_an_action_gets_the_one_its_arguments_name() {
+        let call = resolved("shell", r#"{"command":"ls -la"}"#);
+        assert_eq!(
+            call.arguments,
+            json!({ "command": "ls -la", "action": "run" })
+        );
+        assert_eq!(call.repairs, ["`action` was missing; `run` was assumed"]);
+        assert_eq!(
+            note(&call).as_deref(),
+            Some("[note: Repaired: `action` was missing; `run` was assumed.]")
+        );
+
+        let call = resolved("shell", r#"{"cmd":"pwd"}"#);
+        assert_eq!(call.arguments, json!({ "command": "pwd", "action": "run" }));
+
+        let call = resolved("shell", r#"{"session_id":"s1","chars":"q\n"}"#);
+        assert_eq!(
+            call.arguments,
+            json!({ "session_id": "s1", "chars": "q\n", "action": "interact" })
+        );
+        assert_eq!(
+            call.repairs,
+            ["`action` was missing; `interact` was assumed"]
+        );
+    }
+
+    #[test]
+    fn an_ambiguous_shell_call_keeps_its_missing_action() {
+        for arguments in [
+            r#"{"command":"ls","session_id":"s1"}"#,
+            r#"{"timeout_ms":5}"#,
+            r#"{"command":7}"#,
+        ] {
+            let call = resolved("shell", arguments);
+            assert!(call.arguments.get("action").is_none(), "{arguments}");
+        }
+        let call = resolved("shell", r#"{"action":"stop","command":"ls"}"#);
+        assert_eq!(call.arguments["action"], "stop");
+        assert!(call.repairs.is_empty());
     }
 
     #[test]

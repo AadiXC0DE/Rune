@@ -13,6 +13,7 @@ const SCENARIOS: &[&str] = &[
     "repeat_read",
     "unknown_tool",
     "malformed_arguments",
+    "shell_without_action",
     "rate_limited_then_ok",
     "cut_stream_then_ok",
     "step_cap_graceful",
@@ -196,6 +197,14 @@ fn unknown_tool() {
 #[test]
 fn malformed_arguments() {
     run_scenario("malformed_arguments");
+}
+
+#[test]
+fn shell_without_action() {
+    let report = run_scenario("shell_without_action");
+    let result = report.result.expect("a result");
+    assert_eq!(result["repaired_calls"], 1, "{result}");
+    assert_eq!(result["tool_calls"][0]["status"], "success", "{result}");
 }
 
 #[test]
