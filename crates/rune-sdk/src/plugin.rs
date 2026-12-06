@@ -157,6 +157,8 @@ struct Session {
     child: Child,
     stdin: Option<ChildStdin>,
     incoming: Receiver<Incoming>,
+    /// Ends the plugin's whole tree if this process ends without closing it.
+    _tree: Option<rune_exec::TreeGuard>,
 }
 
 impl Session {
@@ -613,6 +615,7 @@ impl PluginHost {
             .spawn()
             .map_err(|err| spawn_error(&self.name, &program.display().to_string(), &err))?;
 
+        let tree = rune_exec::TreeGuard::tie(&child).ok();
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().ok_or_else(|| {
             RuneError::new(
@@ -635,6 +638,7 @@ impl PluginHost {
             child,
             stdin,
             incoming,
+            _tree: tree,
         })
     }
 

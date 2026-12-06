@@ -31,6 +31,41 @@ pub mod disk;
 pub mod sandbox;
 pub mod session;
 
+/// Ties a started process tree to this process, so the tree ends when the
+/// guard is dropped or when this process ends in any way, a crash included.
+///
+/// On Windows the child goes into a job that ends its processes when its last
+/// handle closes, and the guard holds that handle; a process the child starts
+/// later joins the job. On Unix the child already leads its own process group
+/// ([`own_group`]) and is ended through it, so the guard holds nothing.
+#[derive(Debug)]
+pub struct TreeGuard {
+    #[cfg(windows)]
+    _job: job::Job,
+}
+
+impl TreeGuard {
+    /// Ties `child`'s tree to this process.
+    ///
+    /// # Errors
+    /// Returns the operating system's error when the job cannot be created
+    /// or the child cannot be placed in it, for example because it already
+    /// exited.
+    pub fn tie(child: &std::process::Child) -> std::io::Result<Self> {
+        #[cfg(windows)]
+        {
+            let job = job::Job::new()?;
+            job.assign(child)?;
+            Ok(Self { _job: job })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = child;
+            Ok(Self {})
+        }
+    }
+}
+
 pub use command::{
     CommandOutcome, DEFAULT_ADDRESS_SPACE_BYTES, DEFAULT_CPU_SECONDS, DEFAULT_FILE_BYTES,
     DEFAULT_PROCESSES, DEFAULT_SHELL, EnvironmentPolicy, Exit, PreparedCommand, QUIET_DEFAULTS,

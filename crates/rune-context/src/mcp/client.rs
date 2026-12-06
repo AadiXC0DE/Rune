@@ -1060,6 +1060,8 @@ struct StdioSession {
     frames: Receiver<Event>,
     /// The child, kept so it can be terminated.
     child: Child,
+    /// Ends the server's whole tree if this process ends without closing it.
+    _tree: Option<rune_exec::TreeGuard>,
     /// Counter behind request identifiers.
     next_id: u64,
 }
@@ -1096,6 +1098,9 @@ impl StdioSession {
                 format!("could not start server `{server}`: {err}"),
             )
         })?;
+        // A server that cannot be tied is still usable; a clean exit ends its
+        // tree either way, and only a crash of this process would leave it.
+        let tree = rune_exec::TreeGuard::tie(&child).ok();
         let stdin = child.stdin.take().ok_or_else(|| {
             RuneError::new(ErrorCode::Internal, "the child has no standard input")
         })?;
@@ -1112,6 +1117,7 @@ impl StdioSession {
             stdin: Some(stdin),
             frames,
             child,
+            _tree: tree,
             next_id: 1,
         })
     }
