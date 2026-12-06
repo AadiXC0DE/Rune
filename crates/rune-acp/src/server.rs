@@ -1027,10 +1027,9 @@ impl<W: Write + Send + 'static> Server<W> {
     /// this one's conversation, which the original keeps unchanged.
     fn fork_session(&self, params: &Value) -> std::result::Result<Value, RpcError> {
         let id = string_field(params, "sessionId")?;
-        let running = self
-            .active
-            .lock()
-            .map_or(true, |active| active.session.as_deref() == Some(id.as_str()));
+        let running = self.active.lock().map_or(true, |active| {
+            active.session.as_deref() == Some(id.as_str())
+        });
         if running {
             return Err(RpcError::invalid_request(format!(
                 "session `{id}` has a turn running; fork it once the turn ends"
