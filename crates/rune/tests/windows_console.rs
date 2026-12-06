@@ -336,3 +336,51 @@ fn an_accessible_turn_stops_on_slash_cancel() {
     // The model was never asked again after the cancel.
     assert_eq!(fixture.provider.request_count(), 1);
 }
+
+#[test]
+fn slash_cancel_stops_a_request_still_waiting_for_its_response() {
+    // The endpoint holds the response head for a minute, as an overloaded
+    // provider does, so the cancel has to reach the request itself rather
+    // than wait for the head timeout.
+    let mut held = Turn::text("too late");
+    held.delay_ms = 60_000;
+    let fixture = Fixture::new(vec![held]);
+    let mut console = fixture.spawn(
+        &[
+            "--accessible",
+            "--permission-mode",
+            "full-access",
+            "--allow-unsandboxed",
+        ],
+        100,
+        30,
+    );
+    expect_screen(&mut console, "/cancel stops a running turn; /exit quits");
+    console.write(b"answer slowly\r").expect("prompt");
+    let started = std::time::Instant::now();
+    while fixture.provider.request_count() == 0 {
+        assert!(
+            started.elapsed() < WAIT,
+            "the prompt never reached the model"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let cancelled = std::time::Instant::now();
+    console.write(b"/cancel\r").expect("cancel");
+    expect_screen(&mut console, "Notice: cancelling the turn");
+    let screen = console
+        .wait_until("the input prompt again", WAIT, |screen| {
+            screen
+                .matches("Input: enter a prompt or slash command")
+                .count()
+                >= 2
+        })
+        .unwrap_or_else(|message| panic!("{message}"));
+    assert!(
+        cancelled.elapsed() < Duration::from_secs(10),
+        "the cancel waited for the held response: {:?}",
+        cancelled.elapsed()
+    );
+    assert!(!screen.contains("too late"), "{screen}");
+}

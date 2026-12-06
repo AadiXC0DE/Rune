@@ -790,6 +790,9 @@ pub fn stream_completion_encoded(
 
     let mut trace = begin_trace(endpoint, &request);
     let started = Instant::now();
+    #[cfg(not(target_family = "wasm"))]
+    let response = interrupt::send_cancellable(client, request, cancel)?;
+    #[cfg(target_family = "wasm")]
     let response = client.send(request)?;
     if let Some(entry) = trace.as_mut() {
         entry.status(response.status);
@@ -2314,6 +2317,63 @@ mod tests {
             .expect_err("the total deadline bounds the HTTP client");
         assert_eq!(err.kind(), FailureKind::Timeout, "{err}");
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_request_waiting_for_response_headers_can_be_cancelled() {
+        // An overloaded endpoint can hold a request for minutes before it
+        // answers, and stopping the turn must not wait for the head timeout.
+        let (base, hold) = mute_endpoint();
+        let (report, reported) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let result = stream_completion(
+                &UreqFetch::new(),
+                &Endpoint::new(base, "k"),
+                &crate::chat_completions::ChatCompletions,
+                &RequestPlan::new("m"),
+                DEFAULT_HEAD_TIMEOUT,
+                &|| started.elapsed() > Duration::from_millis(200),
+            );
+            let _ = report.send((result, started.elapsed()));
+        });
+        let result = reported.recv_timeout(Duration::from_secs(5));
+        drop(hold);
+        let (result, elapsed) = result.expect("the cancelled request returned");
+        let err = result.expect_err("cancelled");
+        assert_eq!(err.kind(), FailureKind::Cancelled, "{err}");
+        assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_request_cancelled_before_it_is_sent_never_reaches_the_endpoint() {
+        let fetch = CountingFetch::default();
+        let err = stream_completion(
+            &fetch,
+            &Endpoint::new("http://127.0.0.1:9", "k"),
+            &crate::chat_completions::ChatCompletions,
+            &RequestPlan::new("m"),
+            DEFAULT_HEAD_TIMEOUT,
+            &|| true,
+        )
+        .expect_err("cancelled");
+        assert_eq!(err.kind(), FailureKind::Cancelled, "{err}");
+        assert_eq!(fetch.sent.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// A client that counts the requests it was asked to send and fails each.
+    #[derive(Default)]
+    struct CountingFetch {
+        sent: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Fetch for CountingFetch {
+        fn send(&self, _request: FetchRequest) -> NetResult<crate::fetch::FetchResponse> {
+            self.sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(NetError::new(FailureKind::Network, "counted"))
+        }
     }
 
     /// A client that answers every request with one canned status.
