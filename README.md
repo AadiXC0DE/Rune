@@ -21,6 +21,51 @@ Rune is model and provider agnostic. No hosted service, no background daemon, no
 telemetry, and no account. You connect the endpoint you want to use and it works
 with that.
 
+## What Rune is for
+
+Each use below links to an example in [`examples/`](examples/). Every example
+runs in the test suite against a scripted endpoint, so they stay correct.
+
+**Fixing failing tests in CI.** A workflow runs the tests and, when they fail,
+runs `rune ask --json --max-cost 0.50 --timeout 900` with the instruction to make
+them pass without editing them, then uploads the JSON result and the
+`rune session export` record. See
+[`examples/ci/fix-failing-tests.yml`](examples/ci/fix-failing-tests.yml).
+
+**Reviewing changes before a commit.** A git `pre-commit` hook runs
+`rune review` on the pending changes with a spending limit and prints the
+review. It is advisory: the review is prose with no machine-readable severity,
+so the hook never blocks a commit. See [`examples/hooks/pre-commit`](examples/hooks/pre-commit).
+
+**Batch changes across repositories.** A shell loop runs one bounded
+`rune ask --json` in each repository and saves each result, exiting 1 if
+any run did not end with `end_turn`. See [`examples/batch/each-repo.sh`](examples/batch/each-repo.sh).
+
+**A chat or ticket bot with Python or Node tools.** A Python function or a
+JavaScript object becomes a tool the model calls, running in your process. See
+[`examples/python/ticket_bot.py`](examples/python/ticket_bot.py) (a ticket
+lookup backed by a dict), [`examples/python/fix_tests.py`](examples/python/fix_tests.py)
+(a session that streams its answer) and
+[`examples/node/review-bot.mjs`](examples/node/review-bot.mjs) (review comments
+collected through a tool and printed as JSON).
+
+**Embedding in a desktop or web app.** `rune rpc` holds sessions over JSON-RPC
+on standard input and output, with streamed events, steering, approvals and
+tools your program runs; the Python and Node examples above drive it through
+`bindings/python` and `bindings/node`. A Rust program can embed the agent in
+process instead: [`crates/rune-sdk/examples/host_tool.rs`](crates/rune-sdk/examples/host_tool.rs)
+builds an `Agent` with one `HostTool` (`cargo run -p rune-sdk --example host_tool`).
+
+**Editor integration through ACP.** `rune acp` serves the Agent Client
+Protocol, so an editor or terminal that runs ACP agents can use Rune. See
+[`examples/acp/`](examples/acp/) for a Zed `settings.json` entry and a generic
+client entry.
+
+**Offline use with a local model server.** `--offline` refuses provider
+requests except to a server on this machine, so a local chat completions server
+keeps working (see [Offline enforcement boundary](#offline-enforcement-boundary)).
+The Rust example defaults to `http://127.0.0.1:11434/v1` and needs no key there.
+
 ## Install
 
 On Linux and macOS, one line installs the latest release after checking it

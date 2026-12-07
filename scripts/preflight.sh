@@ -57,6 +57,14 @@ if [[ "${1:-}" != "--quick" ]]; then
     else
         step "node session tests skipped: node is not installed"
     fi
+
+    step "examples (the suite built the binary and the rune-sdk examples)"
+    "$python" -m unittest discover -s examples -p 'test_*.py'
+    if command -v node >/dev/null 2>&1; then
+        node --test examples/node/review-bot.test.mjs
+    else
+        step "node example test skipped: node is not installed"
+    fi
 fi
 
 step "preflight passed"
