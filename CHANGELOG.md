@@ -11,6 +11,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
   ending the turn: a `<tool_call>` object or a `<function=...>` block, with
   JSON arguments or `<parameter=...>` pairs, naming an offered tool. Prose
   that only mentions a tool stays text.
+- A Network page in the documentation lists every host Rune can contact, when,
+  what it sends and the setting that turns it off, and a check fails when the
+  source names a host the page does not.
 - `rune ask --json` reports `counters`: the first request's input tokens,
   tool-result bytes, failed edits, refusals, polls of running commands,
   subagents, compactions and cleared results, so two configurations can be

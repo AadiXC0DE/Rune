@@ -1195,6 +1195,19 @@ failure within the available output budget.
   described below.
 - **Local.** Sessions, usage, and credentials stay on the machine.
 
+## What leaves this machine
+
+No telemetry and no analytics. Rune contacts only: the model provider you
+configured; `lite.duckduckgo.com` with the query when the model searches
+(`web_tools = false` turns the web tools off); a URL the model fetches, after
+you approve its domain; `api.github.com` once a day in interactive sessions to
+look for a newer release (`auto_upgrade = "off"`); `models.dev` for the public
+model catalog when its cache is missing or a day old; and the MCP servers you
+configured. `--offline` stops all of these except a loopback provider and local
+MCP servers. [`site/pages/network.md`](site/pages/network.md) lists every host,
+what is sent, and the setting that turns it off; `scripts/check_network_hosts.py`
+fails when the source names a host the page does not.
+
 ## Offline enforcement boundary
 
 Enable offline mode with `--offline`, `RUNE_OFFLINE=true`, or `offline = true`
