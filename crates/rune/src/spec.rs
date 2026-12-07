@@ -528,6 +528,27 @@ pub const ACCOUNT: &[CommandSpec] = &[
         supports_json: true,
     },
     CommandSpec {
+        name: "skills",
+        aliases: &[],
+        summary: "List skills, add them from a git repository, or remove added ones",
+        usage: "rune skills list | add <git-url-or-path> [--ref <branch-or-tag>] [--project] [--force] | remove <name> [--project]",
+        flags: &[
+            option(
+                "--ref",
+                "ref",
+                "Add from this branch or tag instead of the default branch.",
+            ),
+            flag(
+                "--project",
+                "Use the workspace's skills folder, shared through the repository, instead of yours.",
+            ),
+            flag("--force", "Replace a skill of the same name."),
+            flag("--json", "Emit JSON."),
+        ],
+        requirements: Requirements::CONFIG,
+        supports_json: true,
+    },
+    CommandSpec {
         name: "permissions",
         aliases: &[],
         summary: "Show the permission mode and rules",

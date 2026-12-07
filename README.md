@@ -1480,6 +1480,30 @@ the call or blocks the prompt when `on_error` is `deny`, the default for
 `pre_tool` and `user_prompt`; for every other event the default is `allow`,
 and a failure only shows a warning.
 
+## Skills
+
+A skill is a folder with a `SKILL.md` file: frontmatter with a `name` and a
+`description`, then instructions the model loads when the description fits the
+task. Rune reads skills from the workspace's `skills` folder and its parents,
+from `skills` in the configuration directory, and from the skill folders other
+agents use in the workspace and the home directory, so an existing collection
+works as it is.
+
+```sh
+rune skills list                                   # every skill a session sees
+rune skills add https://example.com/team/skills.git
+rune skills add ../skills-repo --ref v2 --project  # into the workspace, from a tag
+rune skills remove pdf-tools
+```
+
+`add` clones the repository shallowly with git, with hooks, filters and the
+`ext` transport turned off so nothing in it runs, and copies every skill it
+finds: the repository itself, its folders, or folders one level down such as
+`skills/<name>`. Symbolic links and the repository's metadata are left behind,
+and `.rune-source.json` beside each skill records the source and commit, which
+`list` shows. A skill of the same name is replaced only with `--force`.
+`--project` uses the workspace's `skills` folder, which the repository shares.
+
 ## Command tools
 
 A command tool is a tool you add by naming a program. Rune writes the call's

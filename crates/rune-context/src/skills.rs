@@ -158,6 +158,24 @@ pub fn scan(
     Ok(out)
 }
 
+/// Scans one directory whose subdirectories are skills, such as a folder a
+/// skill set was copied into.
+#[must_use]
+pub fn scan_dir(root: &Utf8Path) -> Discovery {
+    let mut out = Discovery::default();
+    scan_root(root, &mut out);
+    out
+}
+
+/// Reads the skill in `directory`, which must stay inside `root`.
+///
+/// # Errors
+///
+/// Returns the warning a scan would report for this directory.
+pub fn read_skill(directory: &Utf8Path, root: &Utf8Path) -> std::result::Result<Skill, Warning> {
+    load(directory, root)
+}
+
 /// Returns the workspace and its ancestors, stopping below the home directory.
 fn walked_up(workspace: &Utf8Path, home: Option<&Utf8Path>) -> Vec<Utf8PathBuf> {
     let mut out = vec![workspace.to_owned()];

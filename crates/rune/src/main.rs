@@ -50,6 +50,7 @@ mod session;
 mod session_log;
 mod session_prefix;
 mod shutdown;
+mod skills_cmd;
 mod spec;
 mod spend;
 mod subagent;
@@ -345,6 +346,7 @@ fn run(launch: &Launch) -> Result<ExitCode> {
             Ok(ExitCode::from(EXIT_OK))
         }
         Command::Projects => run_projects(&paths, launch, &workspace, &output_flags),
+        Command::Skills => run_skills(&paths, launch, &workspace, &output_flags),
         Command::Workspace => run_workspace(&settings, &paths, launch, &output_flags),
         Command::Ask => run_ask(&settings, &paths, launch, &output_flags),
         Command::Acp => run_acp(&settings, &paths, &workspace, launch),
@@ -1833,6 +1835,77 @@ fn run_usage(paths: &Paths, launch: &Launch, output: &OutputFlags) -> Result<Exi
 /// until the user approves them. What is approved is recorded against the
 /// canonical workspace path in user state, so a clone of the repository carries
 /// no approval and a second copy is a separate decision.
+/// `rune skills list | add <source> | remove <name>`.
+fn run_skills(
+    paths: &Paths,
+    launch: &Launch,
+    workspace: &Utf8Path,
+    output: &OutputFlags,
+) -> Result<ExitCode> {
+    let scope = if launch.has_flag("--project") {
+        skills_cmd::Scope::Project
+    } else {
+        skills_cmd::Scope::User
+    };
+    let action = launch.args.first().map_or("list", String::as_str);
+    let operand = || {
+        launch.args.get(1).cloned().ok_or_else(|| {
+            RuneError::missing_field(if action == "add" { "source" } else { "name" }).with_hint(
+                format!(
+                    "usage: rune skills {action} <{}>",
+                    if action == "add" {
+                        "git-url-or-path"
+                    } else {
+                        "name"
+                    }
+                ),
+            )
+        })
+    };
+    match action {
+        "list" => {
+            let listed = skills_cmd::list(paths, workspace)?;
+            if output.json {
+                println!("{}", serde_json::to_string_pretty(&listed)?);
+            } else {
+                print!("{}", skills_cmd::render_list(&listed));
+            }
+        }
+        "add" => {
+            let request = skills_cmd::AddRequest {
+                source: operand()?,
+                reference: launch.flag("--ref").map(ToOwned::to_owned),
+                scope,
+                force: launch.has_flag("--force"),
+            };
+            let added = skills_cmd::add(paths, workspace, &request)?;
+            if output.json {
+                println!("{}", serde_json::to_string_pretty(&added)?);
+            } else {
+                for skill in &added {
+                    println!("added {} to {}", skill.name, skill.path);
+                }
+            }
+        }
+        "remove" => {
+            let removed = skills_cmd::remove(paths, workspace, &operand()?, scope)?;
+            if output.json {
+                println!("{}", serde_json::json!({ "removed": removed }));
+            } else {
+                println!("removed {removed}");
+            }
+        }
+        other => {
+            return Err(RuneError::new(
+                ErrorCode::InvalidField,
+                format!("`{other}` is not a skills action"),
+            )
+            .with_hint("use list, add, or remove"));
+        }
+    }
+    Ok(ExitCode::from(EXIT_OK))
+}
+
 fn run_projects(
     paths: &Paths,
     launch: &Launch,

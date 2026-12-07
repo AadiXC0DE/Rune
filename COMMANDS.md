@@ -206,6 +206,16 @@ Exit status of mcp call:
   1    the tool reported an error (isError), or the server could not be reached, approved or found
   2    the arguments are wrong: a missing server or tool name, or arguments that are not one JSON object
 ```
+### `rune skills list | add <git-url-or-path> [--ref <branch-or-tag>] [--project] [--force] | remove <name> [--project]`
+
+List skills, add them from a git repository, or remove added ones
+
+| Flag | Description |
+|---|---|
+| `--ref <ref>` | Add from this branch or tag instead of the default branch. |
+| `--project` | Use the workspace's skills folder, shared through the repository, instead of yours. |
+| `--force` | Replace a skill of the same name. |
+| `--json` | Emit JSON. |
 ### `rune permissions [--explain <target> | --simulate <file>] [--json]`
 
 Show the permission mode and rules

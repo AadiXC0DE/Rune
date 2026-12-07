@@ -224,6 +224,17 @@
   0    the tool ran and did not report an error
   1    the tool reported an error (isError), or the server could not be reached, approved or found
   2    the arguments are wrong: a missing server or tool name, or arguments that are not one JSON object</pre>
+<h3><code>rune skills list | add &lt;git-url-or-path&gt; [--ref &lt;branch-or-tag&gt;] [--project] [--force] | remove &lt;name&gt; [--project]</code></h3>
+<p>List skills, add them from a git repository, or remove added ones</p>
+<div class="table"><table>
+<thead><tr><th>Flag</th><th>Description</th></tr></thead>
+<tbody>
+<tr><td><code>--ref &lt;ref&gt;</code></td><td>Add from this branch or tag instead of the default branch.</td></tr>
+<tr><td><code>--project</code></td><td>Use the workspace&#39;s skills folder, shared through the repository, instead of yours.</td></tr>
+<tr><td><code>--force</code></td><td>Replace a skill of the same name.</td></tr>
+<tr><td><code>--json</code></td><td>Emit JSON.</td></tr>
+</tbody>
+</table></div>
 <h3><code>rune permissions [--explain &lt;target&gt; | --simulate &lt;file&gt;] [--json]</code></h3>
 <p>Show the permission mode and rules</p>
 <div class="table"><table>

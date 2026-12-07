@@ -43,6 +43,8 @@ pub enum Command {
     Capabilities,
     /// List, check, or import project MCP servers without an agent turn.
     Mcp,
+    /// List, add from git, and remove skills.
+    Skills,
     /// Show permission state.
     Permissions,
     /// Explain a command's sandbox policy without running it.
@@ -99,6 +101,7 @@ impl Command {
             Self::Models => "models",
             Self::Capabilities => "capabilities",
             Self::Mcp => "mcp",
+            Self::Skills => "skills",
             Self::Permissions => "permissions",
             Self::Sandbox => "sandbox",
             Self::Projects => "projects",
@@ -349,6 +352,7 @@ pub fn parse(args: Vec<OsString>, benchmark: bool) -> Result<Launch> {
                 "models" => Command::Models,
                 "capabilities" => Command::Capabilities,
                 "mcp" => Command::Mcp,
+                "skills" => Command::Skills,
                 "permissions" => Command::Permissions,
                 "sandbox" => Command::Sandbox,
                 "projects" => Command::Projects,
