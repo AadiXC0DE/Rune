@@ -12,6 +12,7 @@ const KEYS: &[&str] = &[
     "question_nudge",
     "run_note",
     "snapshot",
+    "test_guard",
 ];
 
 /// Which system prompt text is sent.
@@ -83,6 +84,9 @@ pub struct Experiments {
     /// `meter=on|off`: a line after each step's tool results with the step, the context, the
     /// tokens, the cost and the time so far.
     pub meter: bool,
+    /// `test_guard=on|off`: a turn that changed lines of existing tests is asked once to put
+    /// them back unless the task asked for the change.
+    pub test_guard: bool,
 }
 
 impl Default for Experiments {
@@ -96,6 +100,7 @@ impl Default for Experiments {
             prompt: PromptVariant::V1,
             overlay: OverlaySwitch::Default,
             meter: false,
+            test_guard: false,
         }
     }
 }
@@ -179,6 +184,7 @@ impl Experiments {
                 "question_nudge" => experiments.question_nudge = on,
                 "snapshot" => experiments.snapshot = on,
                 "meter" => experiments.meter = on,
+                "test_guard" => experiments.test_guard = on,
                 _ => experiments.map = Some(on),
             }
         }
@@ -216,6 +222,9 @@ impl Experiments {
         }
         if self.meter != default.meter {
             parts.push(format!("meter={}", spelling(self.meter)));
+        }
+        if self.test_guard != default.test_guard {
+            parts.push(format!("test_guard={}", spelling(self.test_guard)));
         }
         if self.goal_judge != default.goal_judge {
             parts.push("goal=judge".to_owned());
@@ -273,7 +282,7 @@ mod tests {
             error.hint(),
             Some(
                 "known keys are goal, map, meter, overlay, prompt, question_nudge, run_note, \
-                 snapshot"
+                 snapshot, test_guard"
             )
         );
         assert_eq!(error.field(), Some("RUNE_EXPERIMENT"));

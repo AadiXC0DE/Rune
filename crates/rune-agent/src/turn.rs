@@ -526,9 +526,15 @@ pub trait Host {
     /// Called once for each note the harness adds to a turn, by kind:
     /// `last_step`, `interrupted`, `output_limit`, `continue`,
     /// `question_nudge`, `check_failed`, `verification`, `hook_continue`,
-    /// `judge_continue`, `stall` or `repeat`. Lets a run count what it was
-    /// told.
+    /// `judge_continue`, `tests_changed`, `stall` or `repeat`. Lets a run
+    /// count what it was told.
     fn note_added(&self, _kind: &'static str) {}
+
+    /// Whether a turn that changed lines of existing tests is asked, once,
+    /// to put them back unless the task asked for the change.
+    fn guards_tests(&self) -> bool {
+        false
+    }
 
     /// Whether each step's tool results end with the run's meter line.
     fn meters_steps(&self) -> bool {
@@ -1083,6 +1089,30 @@ const NOTE_COMMAND_BYTES: usize = 200;
 /// Most failing test names the failed-check note lists.
 const NOTE_FAILING_NAMES: usize = 5;
 
+/// Most test files the changed-tests note names.
+const NOTE_TEST_FILES: usize = 5;
+
+/// The note for a turn that changed lines of existing tests.
+fn tests_changed_note(paths: &[String]) -> String {
+    let mut named: Vec<String> = paths
+        .iter()
+        .take(NOTE_TEST_FILES)
+        .map(|path| format!("`{path}`"))
+        .collect();
+    if paths.len() > NOTE_TEST_FILES {
+        named.push(format!(
+            "{} more",
+            paths.len().saturating_sub(NOTE_TEST_FILES)
+        ));
+    }
+    format!(
+        "<harness_check>You changed lines of existing tests: {}. Unless the task asked you to \
+         change those tests, put them back as they were and change the code so the tests pass \
+         as written. If it did ask, say so in your answer.</harness_check>",
+        named.join(", ")
+    )
+}
+
 /// Fills the failed-check note for one check.
 fn check_failed_note(record: &verify::CheckRecord) -> String {
     let mut command =
@@ -1214,6 +1244,8 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
         .unwrap_or(0);
     // A failing last check is pointed out once; the harness does not insist.
     let mut failure_noted = false;
+    // Changed existing tests are pointed out once per turn.
+    let mut tests_noted = false;
     // A stall is pointed out once per turn.
     let mut stall_noted = false;
     // A headless question is answered with the nudge once per turn.
@@ -1535,6 +1567,19 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                 && finish == FinishReason::Stop
                 && host.objective_tokens_remaining() != Some(0)
             {
+                if !tests_noted && host.guards_tests() {
+                    let rewritten = verify::rewritten_tests(&calls);
+                    if !rewritten.is_empty() {
+                        tests_noted = true;
+                        push_note(
+                            history,
+                            host,
+                            "tests_changed",
+                            &tests_changed_note(&rewritten),
+                        );
+                        continue;
+                    }
+                }
                 let verdict = Verification::of(&calls);
                 if verdict == Verification::Failed
                     && !failure_noted

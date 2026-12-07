@@ -263,6 +263,49 @@ pub fn stall_at(calls: &[CallResult], index: usize) -> Option<Stall> {
     })
 }
 
+/// The test files whose existing lines the calls removed or changed, in the
+/// order first touched. Adding tests does not count: an edit whose new text
+/// keeps the old text, and a write or patch that removes no line, only add.
+#[must_use]
+pub fn rewritten_tests(calls: &[CallResult]) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    for call in calls.iter().filter(|call| !call.output.is_error) {
+        let paths: Vec<String> = changed_paths(call)
+            .into_iter()
+            .filter(|path| is_test_path(path))
+            .collect();
+        if paths.is_empty() {
+            continue;
+        }
+        let arguments: serde_json::Value =
+            serde_json::from_str(&call.call.arguments).unwrap_or_default();
+        let text = |name: &str| arguments.get(name).and_then(serde_json::Value::as_str);
+        let removes_lines = || {
+            call.output
+                .diff
+                .as_deref()
+                .is_some_and(|diff| diff.lines().any(|line| line.starts_with("- ")))
+        };
+        let rewrites = match call.call.name.as_str() {
+            "edit_file" => match (text("old_string"), text("new_string")) {
+                (Some(old), Some(new)) => !old.trim().is_empty() && !new.contains(old),
+                _ => false,
+            },
+            "write_file" | "apply_patch" => removes_lines(),
+            "rename_file" => true,
+            _ => false,
+        };
+        if rewrites {
+            for path in paths {
+                if !found.contains(&path) {
+                    found.push(path);
+                }
+            }
+        }
+    }
+    found
+}
+
 /// Returns true for a path that looks like a test file.
 #[must_use]
 pub fn is_test_path(path: &str) -> bool {
@@ -390,6 +433,46 @@ mod tests {
         (0..calls.len())
             .filter_map(|index| stall_at(calls, index))
             .collect()
+    }
+
+    #[test]
+    fn only_removed_or_changed_test_lines_count_as_rewritten_tests() {
+        let edit_test = |old: &str, new: &str| {
+            call(
+                "edit_file",
+                &serde_json::json!({"path": "tests/test_order.py", "old_string": old, "new_string": new}),
+                ToolOutput::success("edited"),
+            )
+        };
+        let write = |path: &str, diff: &str| {
+            let mut output = ToolOutput::success("wrote");
+            output.diff = Some(diff.to_owned());
+            call(
+                "write_file",
+                &serde_json::json!({"path": path, "content": "x"}),
+                output,
+            )
+        };
+        // Changing an assertion counts; keeping it and adding a case does not.
+        assert_eq!(
+            rewritten_tests(&[edit_test("assert a == 1", "assert a == 2")]),
+            ["tests/test_order.py"]
+        );
+        assert!(
+            rewritten_tests(&[edit_test("assert a == 1", "assert a == 1\nassert b == 2")])
+                .is_empty()
+        );
+        // A new test file only adds lines; overwriting one removes some.
+        assert!(rewritten_tests(&[write("tests/test_new.py", "+ def test_x():")]).is_empty());
+        assert_eq!(
+            rewritten_tests(&[write("tests/visible.sh", "- check a\n+ check b")]),
+            ["tests/visible.sh"]
+        );
+        // Code changes and failed calls do not count.
+        assert!(rewritten_tests(&[edit("src/order.py")]).is_empty());
+        let mut failed = edit_test("assert a == 1", "pass");
+        failed.output = ToolOutput::failure("no match");
+        assert!(rewritten_tests(&[failed]).is_empty());
     }
 
     #[test]

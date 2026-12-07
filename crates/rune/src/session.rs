@@ -988,6 +988,10 @@ impl Host for SessionHost {
         self.permission_settings.experiments.meter
     }
 
+    fn guards_tests(&self) -> bool {
+        self.permission_settings.experiments.test_guard
+    }
+
     fn step_cost(&self, usage: &rune_net::stream::Usage) -> Option<u64> {
         (*lock_value(&self.prices))?.cost_at(usage, rune_net::transport::now_timestamp())
     }

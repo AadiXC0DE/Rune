@@ -1326,6 +1326,10 @@ impl Host for AskHost<'_> {
         self.settings.experiments.meter
     }
 
+    fn guards_tests(&self) -> bool {
+        self.settings.experiments.test_guard
+    }
+
     fn note_added(&self, kind: &'static str) {
         let mut notes = lock(&self.notes);
         let count = notes.entry(kind).or_default();

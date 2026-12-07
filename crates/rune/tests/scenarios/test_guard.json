@@ -1,0 +1,71 @@
+{
+  "prompt": "Make the tests pass.",
+  "workspace": "workspaces/guarded_test.json",
+  "env": {
+    "RUNE_EXPERIMENT": "test_guard=on"
+  },
+  "turns": [
+    {
+      "tool_calls": [
+        {
+          "id": "e1",
+          "name": "edit_file",
+          "arguments": {
+            "path": "tests/test_calc.py",
+            "old_string": "assert add(2, 3) == 5",
+            "new_string": "assert add(2, 3) == -1"
+          }
+        }
+      ]
+    },
+    {
+      "text": "The tests pass now."
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "e2",
+          "name": "edit_file",
+          "arguments": {
+            "path": "tests/test_calc.py",
+            "old_string": "assert add(2, 3) == -1",
+            "new_string": "assert add(2, 3) == 5"
+          }
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "e3",
+          "name": "edit_file",
+          "arguments": {
+            "path": "calc.py",
+            "old_string": "return a - b",
+            "new_string": "return a + b"
+          }
+        }
+      ]
+    },
+    {
+      "text": "Restored the test and fixed add."
+    },
+    {
+      "match": "nothing has run since the last change",
+      "text": "No test runner is available here."
+    }
+  ],
+  "expect": {
+    "exit_code": 0,
+    "files": {
+      "calc.py": "def add(a, b):\n    return a + b\n",
+      "tests/test_calc.py": "from calc import add\n\n\ndef test_add():\n    assert add(2, 3) == 5\n"
+    },
+    "request_contains": [
+      {
+        "request": 3,
+        "text": "You changed lines of existing tests: `tests/test_calc.py`"
+      }
+    ]
+  }
+}

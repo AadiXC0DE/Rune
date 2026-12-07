@@ -48,6 +48,8 @@ const SCENARIOS: &[&str] = &[
     "question_nudge_off",
     "meter_on",
     "meter_off",
+    "test_guard",
+    "test_guard_off",
     "deepseek_thinking_tools",
     "kimi_thinking_tools",
     "glm_thinking_tools",
@@ -163,6 +165,21 @@ fn cache_edited_agents() {
 #[test]
 fn cache_one_checkpoint() {
     run_scenario("cache_one_checkpoint");
+}
+
+#[test]
+fn test_guard() {
+    // A turn that rewrote an existing test is asked once to put it back.
+    let report = run_scenario("test_guard");
+    let result = report.result.expect("a result");
+    assert_eq!(result["notes"]["tests_changed"], 1, "{result}");
+}
+
+#[test]
+fn test_guard_off() {
+    let report = run_scenario("test_guard_off");
+    let result = report.result.expect("a result");
+    assert_eq!(result["tests_modified"], true, "{result}");
 }
 
 #[test]
