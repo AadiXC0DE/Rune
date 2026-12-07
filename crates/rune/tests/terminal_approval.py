@@ -279,7 +279,7 @@ with tempfile.TemporaryDirectory(prefix="rune-r003-") as directory:
         time.sleep(0.4)
         send(b"p")
         wait_for("save this rule to your user configuration?", start)
-        wait_for('allow shell "git status*" in ', start)
+        wait_for('allow shell "git status *" in ', start)
         assert "git status" not in config_file.read_text(), "rule saved before yes"
         # No goes back to the menu and saves nothing.
         back = len(transcript)
@@ -291,7 +291,7 @@ with tempfile.TemporaryDirectory(prefix="rune-r003-") as directory:
         send(b"y")
         settled_reply("FIXTURE_REPLY_7", start)
         saved = config_file.read_text()
-        assert 'match = "git status*"' in saved, saved
+        assert 'match = "git status *"' in saved, saved
         assert "refused by policy" not in results[-1], results
 
         send(b"/quit\r")

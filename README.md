@@ -1510,7 +1510,7 @@ for file tools; `decision` is `allow`, `ask` or `deny`:
 ```toml
 [[permission.rules]]
 tool = "shell"
-match = "make lint*"
+match = "make lint *"
 decision = "allow"
 
 [[permission.rules]]
@@ -1518,6 +1518,12 @@ tool = "write_file"
 match = "migrations/*"
 decision = "ask"
 ```
+
+In a pattern, `*` matches any run of characters and `?` one character. A pattern
+that ends in a space and `*` also matches its words alone: `make lint *` covers
+`make lint` and `make lint --fix` but not `make lintall`, while `make lint*`
+covers all three. Rules Rune saves when you choose to always allow a command, and
+its built-in check rules, use the spaced form.
 
 A rule you, a project, a prompt or a session wrote outranks every built-in rule,
 so a `deny` for `git*` refuses `git status` although a built-in rule allows it.

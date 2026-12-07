@@ -2184,7 +2184,7 @@ impl SessionHost {
     /// Saves an approval as a rule in the user file that allows the same action
     /// in this workspace from now on, and applies it to this session.
     ///
-    /// Returns the rule as shown: `allow shell "cargo test*" in {workspace}`.
+    /// Returns the rule as shown: `allow shell "cargo test *" in {workspace}`.
     /// The rule is never written into the repository.
     fn save_project_rule(&self, tool: &str, target: &str) -> Result<String> {
         let pattern = rune_policy::approval::project_pattern(tool, target).ok_or_else(|| {
@@ -7825,7 +7825,7 @@ fn denial_row(message: Option<&str>) -> String {
     )
 }
 
-/// A saved rule as the user is shown it: `allow shell "cargo test*" in /w`.
+/// A saved rule as the user is shown it: `allow shell "cargo test *" in /w`.
 fn project_rule_text(tool: &str, pattern: &str, workspace: &Utf8Path) -> String {
     format!("allow {tool} \"{pattern}\" in {workspace}")
 }
@@ -12443,7 +12443,7 @@ fn set_permissions(host: &SessionHost, requested: Option<&str>) -> String {
     )
 }
 
-/// A configured rule as `/permissions` lists it: `allow shell "git status*"`.
+/// A configured rule as `/permissions` lists it: `allow shell "git status *"`.
 fn rule_text(rule: &rune_policy::rules::Rule) -> String {
     format!(
         "{} {} {:?}",
@@ -20179,7 +20179,7 @@ mod tests {
         let shown = host
             .save_project_rule("shell", "docker ps -a")
             .expect("saved");
-        assert_eq!(shown, "allow shell \"docker ps*\" in /work/app");
+        assert_eq!(shown, "allow shell \"docker ps *\" in /work/app");
         let after = std::fs::read_to_string(&config).expect("read");
         let (kept, appended) = after.split_at(before.len());
         assert_eq!(kept, before);
@@ -20187,7 +20187,7 @@ mod tests {
         assert_eq!(
             appended,
             format!(
-                "\n[[permission.rules]]\ntool = \"shell\"\nmatch = \"docker ps*\"\n\
+                "\n[[permission.rules]]\ntool = \"shell\"\nmatch = \"docker ps *\"\n\
                  decision = \"allow\"\nworkspace = \"/work/app\"\nsaved = \"{today}\"\n"
             )
         );
@@ -20205,7 +20205,7 @@ mod tests {
         host.save_project_rule("shell", "cargo fmt --check")
             .expect("saved");
         let text = std::fs::read_to_string(&fresh).expect("created");
-        assert!(text.contains("match = \"cargo fmt*\""), "{text}");
+        assert!(text.contains("match = \"cargo fmt *\""), "{text}");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -20681,7 +20681,7 @@ mod tests {
             hint.starts_with("[[permission.rules]]\ntool = \"shell\""),
             "{hint}"
         );
-        assert!(hint.contains("match = \"docker ps*\""), "{hint}");
+        assert!(hint.contains("match = \"docker ps *\""), "{hint}");
         assert_eq!(std::fs::read_to_string(&config).expect("read"), before);
         assert_eq!(host.decide("shell", Some("docker ps")).0, Outcome::Ask);
     }

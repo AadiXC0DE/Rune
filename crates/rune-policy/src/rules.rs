@@ -187,11 +187,23 @@ impl Spellings {
 /// smaller than a full glob implementation: a permission rule is read by a human
 /// deciding whether it is safe, so the pattern language must be obvious.
 ///
+/// A pattern ending in a space and a star also matches the words before it on
+/// their own, so `cargo test *` covers `cargo test` and `cargo test --lib` but
+/// not `cargo testsuite`: the space keeps a rule to the words it names.
+///
 /// Uses a single-pass greedy algorithm with one backtrack point, which is linear
 /// in the input size. A recursive matcher is easy to write and easy to make
 /// non-terminating, which for a permission check would mean a hung agent.
 #[must_use]
 pub fn glob_match(pattern: &str, target: &str) -> bool {
+    match_glob(pattern, target)
+        || pattern
+            .strip_suffix(" *")
+            .is_some_and(|words| match_glob(words, target))
+}
+
+/// [`glob_match`] without the bare-words form.
+fn match_glob(pattern: &str, target: &str) -> bool {
     let pattern: Vec<char> = pattern.chars().collect();
     let target: Vec<char> = target.chars().collect();
 
@@ -720,8 +732,13 @@ mod tests {
     fn a_prefix_star_matches_a_command_family() {
         assert!(glob_match("git *", "git status"));
         assert!(glob_match("git *", "git push origin main"));
-        assert!(!glob_match("git *", "git"));
+        // The words alone are covered too, but never a longer program name.
+        assert!(glob_match("git *", "git"));
+        assert!(!glob_match("git *", "gitk"));
+        assert!(!glob_match("git *", "github status"));
         assert!(!glob_match("git *", "hg status"));
+        // A star glued to a word still matches a longer word, as written.
+        assert!(glob_match("git*", "gitk"));
     }
 
     #[test]

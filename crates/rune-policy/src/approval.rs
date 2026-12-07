@@ -439,7 +439,7 @@ mod tests {
             [
                 "Run once",
                 "Remember for this session",
-                "Always allow in this project: git status*",
+                "Always allow in this project: git status *",
                 "Deny"
             ]
         );

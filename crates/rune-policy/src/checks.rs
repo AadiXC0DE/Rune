@@ -157,12 +157,35 @@ pub fn is_repeatable_check(line: &str) -> bool {
         })
 }
 
-/// The allow patterns for the default rules, `"{words joined by spaces}*"`, in table order.
+/// Checks that still count as verification but are not allowed by default.
+///
+/// Without a local TypeScript install, the package runners fetch the npm
+/// package named `tsc`, which is not TypeScript, and run it.
+const NOT_ALLOWED_BY_DEFAULT: &[&[&str]] = &[&["npx", "tsc"], &["pnpx", "tsc"], &["bunx", "tsc"]];
+
+/// Package managers whose `run` entries name project scripts.
+const SCRIPT_RUNNERS: &[&str] = &["npm", "pnpm", "yarn", "bun"];
+
+/// The allow patterns for the default rules, `"{words joined by spaces} *"`, in
+/// table order. The space keeps a pattern to its words: `npx jest *` covers
+/// `npx jest --ci`, never a package named `jestx` that the runner would fetch.
 #[must_use]
 pub fn allow_patterns() -> Vec<String> {
     CHECK_COMMANDS
         .iter()
-        .map(|words| format!("{}*", words.join(" ")))
+        .filter(|words| !NOT_ALLOWED_BY_DEFAULT.contains(words))
+        .map(|words| format!("{} *", words.join(" ")))
+        .collect()
+}
+
+/// Extra allow patterns for the scripts the package managers run, which are
+/// often named in parts: `npm run test:*` covers `npm run test:unit`.
+#[must_use]
+pub fn script_patterns() -> Vec<String> {
+    CHECK_COMMANDS
+        .iter()
+        .filter(|words| words.len() == 3 && SCRIPT_RUNNERS.contains(&words[0]) && words[1] == "run")
+        .map(|words| format!("{}:*", words.join(" ")))
         .collect()
 }
 
@@ -206,11 +229,17 @@ mod tests {
             assert!(is_repeatable_check(&line), "{line}");
             assert!(runs_check(&format!("{line} --verbose")), "{line}");
         }
-        assert_eq!(allow_patterns().len(), CHECK_COMMANDS.len());
+        assert_eq!(
+            allow_patterns().len(),
+            CHECK_COMMANDS.len() - NOT_ALLOWED_BY_DEFAULT.len()
+        );
         assert_eq!(
             allow_patterns().first().map(String::as_str),
-            Some("cargo test*")
+            Some("cargo test *")
         );
+        assert!(script_patterns().contains(&"npm run test:*".to_owned()));
+        assert!(!allow_patterns().contains(&"npx tsc *".to_owned()));
+        assert!(allow_patterns().contains(&"tsc *".to_owned()));
     }
 
     #[test]

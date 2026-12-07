@@ -1,7 +1,7 @@
 //! The rule saved when a command is allowed for a project.
 //!
 //! A saved rule keeps the program and the words that name what it does, so
-//! `git status -s` saves `git status*` and covers later `git status` calls
+//! `git status -s` saves `git status *` and covers later `git status` calls
 //! without covering `git push`. Anything that could hide a second program is
 //! never saved.
 
@@ -138,7 +138,9 @@ pub fn pattern_for(line: &str) -> Option<String> {
     if words.len() < arity {
         Some(joined)
     } else {
-        Some(format!("{joined}*"))
+        // The space keeps the rule to the words approved: `git status *`
+        // covers `git status -s`, never a program named `git statusx`.
+        Some(format!("{joined} *"))
     }
 }
 
@@ -152,7 +154,7 @@ mod tests {
 
     #[test]
     fn a_subcommand_is_kept_with_its_program() {
-        assert_eq!(pattern("git status -s").as_deref(), Some("git status*"));
+        assert_eq!(pattern("git status -s").as_deref(), Some("git status *"));
     }
 
     #[test]
@@ -162,16 +164,16 @@ mod tests {
 
     #[test]
     fn a_script_name_is_kept_after_run() {
-        assert_eq!(pattern("npm run test").as_deref(), Some("npm run test*"));
+        assert_eq!(pattern("npm run test").as_deref(), Some("npm run test *"));
         assert_eq!(
             pattern("npm run test -- --watch").as_deref(),
-            Some("npm run test*")
+            Some("npm run test *")
         );
     }
 
     #[test]
     fn an_unlisted_program_keeps_one_word() {
-        assert_eq!(pattern("pytest tests/unit").as_deref(), Some("pytest*"));
+        assert_eq!(pattern("pytest tests/unit").as_deref(), Some("pytest *"));
     }
 
     #[test]
@@ -185,14 +187,14 @@ mod tests {
     fn an_interpreter_keeps_the_script_it_ran() {
         assert_eq!(
             pattern("python scripts/check.py --fast").as_deref(),
-            Some("python scripts/check.py*")
+            Some("python scripts/check.py *")
         );
-        assert_eq!(pattern("node build.js").as_deref(), Some("node build.js*"));
-        assert_eq!(pattern("bash ./ci.sh").as_deref(), Some("bash ./ci.sh*"));
+        assert_eq!(pattern("node build.js").as_deref(), Some("node build.js *"));
+        assert_eq!(pattern("bash ./ci.sh").as_deref(), Some("bash ./ci.sh *"));
         assert_eq!(pattern("python").as_deref(), Some("python"));
         assert_eq!(
             pattern("python -m pytest -q").as_deref(),
-            Some("python -m pytest*")
+            Some("python -m pytest *")
         );
     }
 
@@ -253,15 +255,37 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_rule_never_covers_a_longer_program_or_script_name() {
+        for (line, longer) in [
+            ("git status -s", "git statusx"),
+            (
+                "python scripts/check.py --fast",
+                "python scripts/check.py.evil",
+            ),
+            ("node build.js", "node build.jsx"),
+            ("npx vitest run", "npx vitest-backdoor"),
+        ] {
+            let saved = pattern(line).expect("a pattern");
+            assert!(
+                crate::rules::glob_match(&saved, line),
+                "{saved} misses {line}"
+            );
+            assert!(
+                !crate::rules::glob_match(&saved, longer),
+                "{saved} covers {longer}"
+            );
+        }
+    }
+
+    #[test]
     fn check_patterns_agree_with_pattern_for() {
-        for (words, allow) in crate::checks::CHECK_COMMANDS
-            .iter()
-            .zip(crate::checks::allow_patterns())
-        {
-            assert_eq!(
-                pattern_for(&words.join(" ")).as_deref(),
-                Some(allow.as_str()),
-                "{words:?}"
+        let allowed = crate::checks::allow_patterns();
+        for words in crate::checks::CHECK_COMMANDS {
+            let saved = pattern_for(&words.join(" ")).expect("a pattern");
+            // The package runners' `tsc` is left out of the defaults.
+            assert!(
+                allowed.contains(&saved) || matches!(*words, [_, "tsc"]),
+                "{words:?} saves {saved}"
             );
         }
     }

@@ -385,7 +385,7 @@ pub fn builtin_rules_with(mode: &PermissionMode, web: bool) -> RuleSet {
 
     // Commands that only read are allowed without a prompt.
     for pattern in [
-        "ls*",
+        "ls *",
         "pwd",
         "cat *",
         "head *",
@@ -393,10 +393,10 @@ pub fn builtin_rules_with(mode: &PermissionMode, web: bool) -> RuleSet {
         "wc *",
         "grep *",
         "rg *",
-        "git status*",
-        "git diff*",
-        "git log*",
-        "git show*",
+        "git status *",
+        "git diff *",
+        "git log *",
+        "git show *",
     ] {
         rules.push(Rule::allow("shell", pattern, Layer::Default));
     }
@@ -448,7 +448,10 @@ pub fn builtin_rules_with(mode: &PermissionMode, web: bool) -> RuleSet {
     // the same terms: inside the sandbox, one command at a time, with any
     // chained command, substitution or redirection judged on its own. Without
     // them a run outside Rust could not verify its own change.
-    for pattern in rune_policy::checks::allow_patterns() {
+    for pattern in rune_policy::checks::allow_patterns()
+        .into_iter()
+        .chain(rune_policy::checks::script_patterns())
+    {
         rules.push(Rule::allow("shell", pattern, Layer::Default));
     }
 
@@ -831,53 +834,80 @@ mod tests {
     }
 
     #[test]
-    fn the_default_rules_keep_every_earlier_check_pattern() {
+    fn the_default_rules_keep_every_earlier_check_command() {
         let rules = builtin_rules(&PermissionMode::Auto);
-        let shell: Vec<&str> = rules
-            .rules()
-            .iter()
-            .filter(|rule| rule.tool == "shell" && rule.outcome == Outcome::Allow)
-            .map(|rule| rule.pattern.as_str())
-            .collect();
+        let settings = default_settings();
+        let decide =
+            |command: &str| explain(&rules, &settings, PermissionMode::Auto, "shell", command);
         let earlier = [
-            "cargo test*",
-            "cargo build*",
-            "cargo check*",
-            "cargo clippy*",
-            "npm test*",
-            "npm run test*",
-            "npm run build*",
-            "npm run lint*",
-            "npm run typecheck*",
-            "pnpm test*",
-            "pnpm run test*",
-            "yarn test*",
-            "bun test*",
-            "deno test*",
-            "node --test*",
-            "npx vitest*",
-            "npx jest*",
-            "npx tsc*",
-            "pytest*",
-            "python -m pytest*",
-            "python3 -m pytest*",
-            "python -m unittest*",
-            "python3 -m unittest*",
-            "go test*",
-            "go build*",
-            "go vet*",
-            "make test*",
-            "make check*",
-            "mvn test*",
-            "gradle test*",
-            "./gradlew test*",
-            "dotnet test*",
-            "bundle exec rspec*",
-            "mix test*",
+            "cargo test",
+            "cargo build",
+            "cargo check",
+            "cargo clippy",
+            "npm test",
+            "npm run test",
+            "npm run build",
+            "npm run lint",
+            "npm run typecheck",
+            "pnpm test",
+            "pnpm run test",
+            "yarn test",
+            "bun test",
+            "deno test",
+            "node --test",
+            "npx vitest",
+            "npx jest",
+            "pytest",
+            "python -m pytest",
+            "python3 -m pytest",
+            "python -m unittest",
+            "python3 -m unittest",
+            "go test",
+            "go build",
+            "go vet",
+            "make test",
+            "make check",
+            "mvn test",
+            "gradle test",
+            "./gradlew test",
+            "dotnet test",
+            "bundle exec rspec",
+            "mix test",
         ];
-        assert_eq!(earlier.len(), 34);
-        for pattern in earlier {
-            assert!(shell.contains(&pattern), "{pattern}");
+        for command in earlier {
+            for line in [command.to_owned(), format!("{command} --verbose")] {
+                assert!(decide(&line).contains(": allowed"), "{}", decide(&line));
+            }
+        }
+        // Scripts named in parts are covered with the script they extend.
+        for line in [
+            "npm run test:unit",
+            "pnpm run lint:fix",
+            "yarn run build:prod",
+        ] {
+            assert!(decide(line).contains(": allowed"), "{}", decide(line));
+        }
+    }
+
+    #[test]
+    fn a_check_rule_never_covers_a_longer_program_or_package_name() {
+        let rules = builtin_rules(&PermissionMode::Auto);
+        let settings = default_settings();
+        let decide =
+            |command: &str| explain(&rules, &settings, PermissionMode::Auto, "shell", command);
+        for line in [
+            "npx tsc-backdoor --init",
+            "npx jestx",
+            "bunx vitest-evil run",
+            "cargo testsuite-evil",
+            "jestx",
+            "pytestx -q",
+            "lsx",
+            "git statusx",
+            // Without a local TypeScript install this fetches an unrelated package.
+            "npx tsc --noEmit",
+        ] {
+            assert!(!decide(line).contains(": allowed"), "{}", decide(line));
         }
     }
 
