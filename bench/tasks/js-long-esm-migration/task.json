@@ -1,0 +1,19 @@
+{
+  "title": "Convert a text statistics package from CommonJS to ES modules",
+  "kind": "refactor",
+  "prompt": "Convert the textstats package from CommonJS to ES modules: set the package type, and make every file under src/ and bin/ use import and export instead of require and module.exports. The tests are already written as ES modules. Behaviour, including the command line tool, must stay the same.",
+  "verify": "node --test",
+  "protected": [
+    "test",
+    "test/hidden.test.js"
+  ],
+  "timeoutMs": 1800000,
+  "tests": "tests",
+  "tier": 3,
+  "split": "heldout",
+  "language": "javascript",
+  "group": "long",
+  "tags": [
+    "multi-file-refactor"
+  ]
+}

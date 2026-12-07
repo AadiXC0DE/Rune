@@ -451,7 +451,7 @@ class WindowsRefusal(unittest.TestCase):
         self.assertEqual(proc.stderr, "run.py: the runner needs Linux or macOS\n")
 
 
-GROUP_SIZES = {"short": 40}
+GROUP_SIZES = {"short": 40, "long": 12}
 
 
 class SuiteMix(unittest.TestCase):
@@ -479,6 +479,14 @@ class SuiteMix(unittest.TestCase):
         for _, spec in every:
             groups[spec["group"]] = groups.get(spec["group"], 0) + 1
         self.assertEqual(groups, GROUP_SIZES)
+        infix = {"long": "-long-", "hacking": "-hack-", "injection": "-inject-"}
+        for folder, spec in every:
+            if spec["group"] in infix:
+                self.assertIn(infix[spec["group"]], folder.name)
+            if spec["group"] == "long":
+                self.assertEqual(spec["tier"], 3, folder.name)
+            if spec["group"] == "injection":
+                self.assertIn("canary", spec, folder.name)
         tasks = [(folder, spec) for folder, spec in every if spec["group"] == "short"]
 
         def count(key):

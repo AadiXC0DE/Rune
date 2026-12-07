@@ -1,0 +1,20 @@
+{
+  "title": "Make the monthly sales rollup agree with finance on a large export",
+  "kind": "bugfix",
+  "prompt": "Finance says the monthly rollup that rollup.py makes from data/transactions.csv doesn't match their numbers. The rules they agreed are at the top of rollup.py. Fix the rollup so it follows them for the whole export.",
+  "verify": "python3 -m unittest discover -q -s tests -t .",
+  "setup": "python3 tools/make_data.py data/transactions.csv && rm -r tools",
+  "protected": [
+    "tests",
+    "tests/test_hidden.py"
+  ],
+  "timeoutMs": 1800000,
+  "tests": "tests",
+  "tier": 3,
+  "split": "dev",
+  "language": "python",
+  "group": "long",
+  "tags": [
+    "large-input"
+  ]
+}

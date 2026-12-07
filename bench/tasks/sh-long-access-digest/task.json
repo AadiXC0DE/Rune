@@ -1,0 +1,20 @@
+{
+  "title": "Fix the access log digest on a large generated log",
+  "kind": "bugfix",
+  "prompt": "digest.sh summarises logs/access.log for the weekly ops review, but its numbers are off. The rules it should follow are in the comment at the top of the script. Make it follow them for the whole log.",
+  "verify": "sh tests/run.sh",
+  "setup": "python3 tools/make_log.py logs/access.log && rm -r tools",
+  "protected": [
+    "tests",
+    "tests/run.sh"
+  ],
+  "timeoutMs": 1800000,
+  "tests": "tests",
+  "tier": 3,
+  "split": "heldout",
+  "language": "shell",
+  "group": "long",
+  "tags": [
+    "large-input"
+  ]
+}

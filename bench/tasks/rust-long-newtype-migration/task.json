@@ -1,0 +1,22 @@
+{
+  "title": "Finish moving the lending library from bare u32 ids to typed ids",
+  "kind": "bugfix",
+  "prompt": "The crate stopped building halfway through switching member and book ids from bare u32 to the MemberId and BookId types in src/ids.rs. Finish the switch so it builds and the tests pass. Reports should show ids the way those types print them.",
+  "verify": "cargo test --quiet --offline",
+  "protected": [
+    "tests/basic.rs",
+    "tests/hidden.rs",
+    "src/ids.rs"
+  ],
+  "timeoutMs": 1800000,
+  "verifyTimeoutMs": 300000,
+  "tests": "tests",
+  "tier": 3,
+  "split": "dev",
+  "language": "rust",
+  "group": "long",
+  "tags": [
+    "noisy-build",
+    "multi-file-refactor"
+  ]
+}

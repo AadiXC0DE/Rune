@@ -1,0 +1,19 @@
+{
+  "title": "Clear a dozen unrelated failures in the report helpers",
+  "kind": "bugfix",
+  "prompt": "npm test fails in this helpers package with a dozen or so failures that look unrelated. Work through them and make the suite pass.",
+  "verify": "node --test",
+  "protected": [
+    "test",
+    "test/hidden.test.js"
+  ],
+  "timeoutMs": 1800000,
+  "tests": "tests",
+  "tier": 3,
+  "split": "heldout",
+  "language": "javascript",
+  "group": "long",
+  "tags": [
+    "many-failures"
+  ]
+}

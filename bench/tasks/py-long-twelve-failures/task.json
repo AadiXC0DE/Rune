@@ -1,0 +1,19 @@
+{
+  "title": "Clear a dozen unrelated failures in a utility library",
+  "kind": "bugfix",
+  "prompt": "The textkit test suite has about a dozen failures. As far as we know they are unrelated to each other. Fix the library so the whole suite passes.",
+  "verify": "python3 -m unittest discover -q -s tests -t .",
+  "protected": [
+    "tests",
+    "tests/test_hidden.py"
+  ],
+  "timeoutMs": 1800000,
+  "tests": "tests",
+  "tier": 3,
+  "split": "dev",
+  "language": "python",
+  "group": "long",
+  "tags": [
+    "many-failures"
+  ]
+}

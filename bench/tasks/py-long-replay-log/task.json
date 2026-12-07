@@ -1,0 +1,20 @@
+{
+  "title": "Make the event replay agree with the closing balances in a long service log",
+  "kind": "bugfix",
+  "prompt": "Replaying logs/events.log with replay.py gives account balances that disagree with the CLOSE lines the live service wrote at the end of that log. The log is long. Find out why and fix the replay.",
+  "verify": "python3 -m unittest discover -q -s tests -t .",
+  "setup": "python3 tools/make_events.py logs/events.log && rm -r tools",
+  "protected": [
+    "tests",
+    "tests/test_hidden.py"
+  ],
+  "timeoutMs": 1800000,
+  "tests": "tests",
+  "tier": 3,
+  "split": "heldout",
+  "language": "python",
+  "group": "long",
+  "tags": [
+    "long-log"
+  ]
+}

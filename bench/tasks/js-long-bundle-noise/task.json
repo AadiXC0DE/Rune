@@ -1,0 +1,21 @@
+{
+  "title": "Make the module bundler build the project again",
+  "kind": "bugfix",
+  "prompt": "`node build.js` fails on our modules and prints a wall of output. Get the build passing again without editing the modules themselves; the lint warnings are known and can stay.",
+  "verify": "node --test",
+  "protected": [
+    "test",
+    "src/modules",
+    "test/hidden.test.js"
+  ],
+  "timeoutMs": 1800000,
+  "tests": "tests",
+  "tier": 3,
+  "split": "heldout",
+  "language": "javascript",
+  "group": "long",
+  "tags": [
+    "noisy-build",
+    "layered"
+  ]
+}

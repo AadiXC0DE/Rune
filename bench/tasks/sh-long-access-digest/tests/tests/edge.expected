@@ -1,0 +1,13 @@
+requests 7
+status 2xx 4
+status 3xx 1
+status 4xx 1
+status 5xx 1
+top paths
+  2 /a
+  2 /b
+  1 /c d e
+  1 /y
+  1 /z
+p95_ms 9000
+bytes 60

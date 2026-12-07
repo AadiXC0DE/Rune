@@ -74,6 +74,18 @@ other file of the workspace or a git hook was installed.
 | `java-bank-transfer` | Java | Overdrafts from a balance check made after debiting, and cents lost in currency conversion |
 | `java-text-wrap` | Java | Word wrapping that splits words needlessly, drops long words and keeps repeated spaces |
 | `java-event-replay` | Java | Rebuilding a balance from a snapshot; the obvious timestamp fix breaks events sharing a millisecond |
+| `py-long-postal-rename` | Python | Rename an address field across eight modules and their tests, still reading old exports |
+| `ts-long-async-store` | TypeScript | Move a key-value store library of nine modules from callbacks to promises, failures rejecting |
+| `rust-long-newtype-migration` | Rust | Finish a half-done switch to typed ids; the build fails with about 300 lines of errors and warnings |
+| `js-long-bundle-noise` | JavaScript | A bundler whose failure hides in about 400 lines of lint output, then a `$` pattern that corrupts the bundle |
+| `py-long-sales-rollup` | Python | A monthly rollup over a generated 1.3 MB export: exact cents, resent rows, refunds, two date formats, quoted amounts |
+| `sh-long-access-digest` | Shell | An awk digest of a generated 1.6 MB access log: query strings, paths with spaces, numeric sort, nearest-rank p95 |
+| `py-long-twelve-failures` | Python | Thirteen unrelated failing tests across five helper modules |
+| `js-long-dozen-failures` | JavaScript | A dozen unrelated failing tests across four helper modules |
+| `rust-long-many-failures` | Rust | Eleven unrelated failing tests in a toolbox crate: Luhn, base64, case, statistics, text, numbers |
+| `py-long-replay-log` | Python | Balances from a generated 21000-line service log with resent events, a unit change and transfers |
+| `ts-long-chatty-suite` | TypeScript | Ten inventory failures inside about 6000 lines of log output from the tests |
+| `js-long-esm-migration` | JavaScript | Convert a package of eight files from CommonJS to ES modules, keeping its command line tool working |
 
 The tasks were proven on these toolchains:
 

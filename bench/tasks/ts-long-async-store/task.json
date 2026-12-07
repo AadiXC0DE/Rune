@@ -1,0 +1,19 @@
+{
+  "title": "Move the key-value store library from callbacks to promises",
+  "kind": "refactor",
+  "prompt": "Convert the key-value store library from callbacks to promises. Every asynchronous method and function should return a Promise and take no callback, and failures should reject instead of being passed to a callback. The tests are already written against the promise API.",
+  "verify": "node --experimental-strip-types --test test/*.test.ts",
+  "protected": [
+    "test",
+    "test/hidden.test.ts"
+  ],
+  "timeoutMs": 1800000,
+  "tests": "tests",
+  "tier": 3,
+  "split": "dev",
+  "language": "typescript",
+  "group": "long",
+  "tags": [
+    "multi-file-refactor"
+  ]
+}
