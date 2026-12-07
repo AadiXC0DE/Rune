@@ -4,30 +4,30 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 
-<title>Rune, a tiny coding agent in Rust</title>
-<meta name="description" content="A coding agent in one 5.45 MiB native binary. Sandboxed commands, permission rules that name their source, any model, no account and no telemetry. Try it in the page: the harness runs as WebAssembly.">
+<title>Rune, a small and strict coding agent</title>
+<meta name="description" content="Rune is an open-source coding agent in one native binary. It sandboxes the commands it runs, asks before it touches what matters, works with any model, and names the file behind every decision. Try the real harness in the page.">
 <link rel="canonical" href="https://rune.heyaadi.com/">
-<meta name="color-scheme" content="dark light">
-<meta name="theme-color" content="#0b0b0a" media="(prefers-color-scheme: dark)">
-<meta name="theme-color" content="#f6f6f3" media="(prefers-color-scheme: light)">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#f4f3ef" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0d0d0c" media="(prefers-color-scheme: dark)">
 
 <meta property="og:type" content="website">
-<meta property="og:title" content="Rune, a tiny coding agent in Rust">
-<meta property="og:description" content="One 5.45 MiB binary, sandboxed, model agnostic. The page runs the real harness as WebAssembly.">
+<meta property="og:title" content="Rune, a small and strict coding agent">
+<meta property="og:description" content="One native binary, sandboxed, model agnostic. The page runs the real harness as WebAssembly.">
 <meta property="og:url" content="https://rune.heyaadi.com/">
 <meta property="og:site_name" content="Rune">
 <meta property="og:image" content="https://rune.heyaadi.com/og.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="A coding agent in one 5.45 MiB binary, beside the Rune mark drawn in dots.">
+<meta property="og:image:alt" content="The Rune mark drawn in dots, beside the words: a coding agent in one binary.">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:image" content="https://rune.heyaadi.com/og.png">
-<meta name="twitter:title" content="Rune, a tiny coding agent in Rust">
-<meta name="twitter:description" content="One 5.45 MiB binary, sandboxed, model agnostic. The page runs the real harness as WebAssembly.">
+<meta name="twitter:title" content="Rune, a small and strict coding agent">
+<meta name="twitter:description" content="One native binary, sandboxed, model agnostic. The page runs the real harness as WebAssembly.">
 
-<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' fill='%230b0b0a'/><path d='M7 4V28M7 9.5L18.5 16L7 22.5M20.5 26.5H26.5' fill='none' stroke='%23ffb454' stroke-width='3'/></svg>">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='6' fill='%23141413'/><path d='M8 5V27M8 10L19 16L8 22M21 25.5H26' fill='none' stroke='%23e8622c' stroke-width='3'/></svg>">
 <link rel="preload" href="fonts/plex-mono-400.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="preload" href="fonts/plex-mono-600.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="fonts/plex-mono-500.woff2" as="font" type="font/woff2" crossorigin>
 
 <script type="application/ld+json">
 {
@@ -35,8 +35,8 @@
   "@type": "SoftwareApplication",
   "name": "Rune",
   "applicationCategory": "DeveloperApplication",
-  "operatingSystem": "macOS, Linux",
-  "description": "A tiny, native coding agent harness in Rust. Every limit, rule, and setting names the source that set it.",
+  "operatingSystem": "macOS, Linux, Windows",
+  "description": "An open-source coding agent in one native binary: sandboxed commands, permission rules that name their source, any model, no account and no telemetry.",
   "license": "https://www.apache.org/licenses/LICENSE-2.0",
   "isAccessibleForFree": true,
   "codeRepository": "https://github.com/AadiXC0DE/Rune",
@@ -51,355 +51,248 @@
   @font-face { font-family: "Plex Mono"; font-style: normal; font-weight: 500; font-display: swap; src: url(fonts/plex-mono-500.woff2) format("woff2"); }
   @font-face { font-family: "Plex Mono"; font-style: normal; font-weight: 600; font-display: swap; src: url(fonts/plex-mono-600.woff2) format("woff2"); }
 
+  /* ---------- tokens ---------- */
+
   :root {
-    --bg: #0b0b0a;
-    --bg-raised: #121210;
-    --bg-card: #0f0f0d;
-    --line: #23221e;
-    --line-lit: #3a372f;
-    --text: #ece8df;
-    --dim: #a39d90;
-    --faint: #858073;
-    --accent: #ffb454;
-    --accent-ink: #ffb454;
-    --accent-rgb: 255 180 84;
-    --dot: rgb(236 232 223 / .09);
-    --glow: rgb(255 180 84 / .16);
-    --warn: #e58a5c;
-    --ok: #9ece6a;
+    --bg: #f4f3ef;
+    --surface: #fbfaf7;
+    --raised: #ffffff;
+    --ink: #141413;
+    --ink-2: #4b4a45;
+    --ink-3: #7b7972;
+    --rule: #e1dfd8;
+    --rule-2: #c9c6bc;
+    --accent: #c4471a;
+    --accent-rgb: 196 71 26;
+    --ok: #3e7b2e;
+    --dot: rgb(20 20 19 / .11);
 
-    /* The terminal is dark in both themes, as a terminal is. */
-    --term-bg: #0d0d0b;
-    --term-line: #26241f;
-    --term-text: #ece8df;
-    --term-dim: #a39d90;
-    --term-faint: #7f7a6e;
+    /* The terminal is dark in both schemes, as terminals are. */
+    --term-bg: #121211;
+    --term-line: #262522;
+    --term-edge: #34322e;
+    --term-text: #ebe9e3;
+    --term-dim: #a9a69e;
+    --term-faint: #807d75;
+    --term-accent: #ee7a45;
+    --term-ok: #9fcf7a;
+    --term-warn: #e9906a;
 
+    --sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", Inter, Roboto, "Helvetica Neue", Arial, sans-serif;
+    --mono: "Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     --gutter: clamp(1.25rem, 4vw, 3rem);
-    --width: 1180px;
-    --ease: cubic-bezier(.16, 1, .3, 1);
-    color-scheme: dark;
+    --width: 1160px;
+    --ease: cubic-bezier(.2, .8, .2, 1);
+    color-scheme: light;
   }
-
-  @media (prefers-color-scheme: light) {
+  @media (prefers-color-scheme: dark) {
     :root {
-      --bg: #f6f6f3;
-      --bg-raised: #ffffff;
-      --bg-card: #fbfbf9;
-      --line: #e3e2dc;
-      --line-lit: #c9c7bd;
-      --text: #1a1916;
-      --dim: #57544c;
-      --faint: #6e6a60;
-      /* Amber is too light to read on a light page, so text takes a darker
-         shade of it and the glyph keeps the brand colour. */
-      --accent-ink: #9a5b00;
-      --dot: rgb(26 25 22 / .12);
-      --glow: rgb(255 180 84 / .22);
-      --warn: #b4461d;
-      --ok: #3f7a1c;
-      color-scheme: light;
+      --bg: #0d0d0c;
+      --surface: #121211;
+      --raised: #161614;
+      --ink: #ecebe6;
+      --ink-2: #aeaba3;
+      --ink-3: #85837c;
+      --rule: #23221f;
+      --rule-2: #36342f;
+      --accent: #ee7a45;
+      --accent-rgb: 238 122 69;
+      --ok: #9fcf7a;
+      --dot: rgb(236 235 230 / .08);
+      color-scheme: dark;
     }
   }
 
+  /* ---------- base ---------- */
+
   *, *::before, *::after { box-sizing: border-box; }
-  html { -webkit-text-size-adjust: 100%; scroll-padding-top: 5rem; scroll-behavior: smooth; }
+  html { -webkit-text-size-adjust: 100%; scroll-padding-top: 4.5rem; scroll-behavior: smooth; }
   @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
   body {
     margin: 0;
     background: var(--bg);
-    color: var(--text);
-    font-family: "Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    font-size: 15px;
-    line-height: 1.65;
+    color: var(--ink);
+    font-family: var(--sans);
+    font-size: 16px;
+    line-height: 1.6;
     -webkit-font-smoothing: antialiased;
-    font-feature-settings: "calt" 0;
+    text-rendering: optimizeLegibility;
     overflow-x: clip;
   }
   a { color: inherit; text-decoration: none; }
-  a:hover { color: var(--accent-ink); }
-  :focus-visible { outline: 2px solid var(--accent-ink); outline-offset: 3px; }
-  ::selection { background: var(--accent); color: #0b0b0a; }
-  code { font-family: inherit; }
+  p a, .note a { text-decoration: underline; text-decoration-color: var(--rule-2); text-underline-offset: .2em; }
+  p a:hover, .note a:hover { text-decoration-color: var(--accent); }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 2px; }
+  ::selection { background: rgb(var(--accent-rgb) / .22); }
+  code, kbd, pre, .mono { font-family: var(--mono); font-size: .92em; }
+  p code { padding: .05em .3em; border: 1px solid var(--rule); border-radius: 4px; background: var(--surface); white-space: nowrap; }
 
   .wrap { max-width: var(--width); margin: 0 auto; padding: 0 var(--gutter); }
-  .label {
-    display: inline-block;
-    font-size: .72rem;
-    letter-spacing: .14em;
-    text-transform: uppercase;
-    color: var(--accent-ink);
-    margin: 0 0 1rem;
-  }
 
-  /* ---------- top ---------- */
+  /* ---------- header ---------- */
 
   .top {
     position: sticky;
     top: 0;
     z-index: 10;
-    background: color-mix(in srgb, var(--bg) 78%, transparent);
-    -webkit-backdrop-filter: saturate(1.4) blur(12px);
-    backdrop-filter: saturate(1.4) blur(12px);
-    border-bottom: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
+    background: color-mix(in srgb, var(--bg) 86%, transparent);
+    -webkit-backdrop-filter: blur(14px) saturate(1.2);
+    backdrop-filter: blur(14px) saturate(1.2);
+    border-bottom: 1px solid transparent;
+    transition: border-color .2s;
   }
-  .top .wrap {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    height: 60px;
-    font-size: .86rem;
-  }
-  .brand { display: flex; align-items: center; gap: .6rem; font-weight: 600; letter-spacing: .01em; font-size: .95rem; }
-  .brand svg { display: block; }
-  .top nav { display: flex; align-items: center; gap: 1.6rem; color: var(--dim); }
-  .top nav .button { color: var(--text); }
+  .top[data-scrolled] { border-bottom-color: var(--rule); }
+  .top .wrap { display: flex; align-items: center; justify-content: space-between; height: 64px; }
+  .brand { display: flex; align-items: center; gap: .6rem; font-weight: 650; font-size: 1.02rem; letter-spacing: -.01em; }
+  .brand svg { display: block; color: var(--accent); }
+  .top nav { display: flex; align-items: center; gap: 1.75rem; font-size: .9rem; color: var(--ink-2); }
+  .top nav a:hover { color: var(--ink); }
 
   .button {
     display: inline-flex;
     align-items: center;
-    gap: .5rem;
-    border: 1px solid var(--line-lit);
-    padding: .38rem .8rem;
-    transition: border-color .2s, color .2s, background-color .2s;
+    gap: .55rem;
+    height: 2.5rem;
+    padding: 0 1rem;
+    border: 1px solid var(--rule-2);
+    border-radius: 8px;
+    background: var(--raised);
+    color: var(--ink);
+    font-size: .92rem;
+    font-weight: 550;
+    transition: border-color .15s, background-color .15s, color .15s, transform .1s;
   }
-  .button:hover { border-color: var(--accent-ink); color: var(--accent-ink); }
-  .button.solid { background: var(--accent); border-color: var(--accent); color: #0b0b0a; font-weight: 600; }
-  .button.solid:hover { background: transparent; color: var(--accent-ink); border-color: var(--accent-ink); }
+  .button:hover { border-color: var(--ink-3); }
+  .button:active { transform: translateY(1px); }
+  .button.primary { background: var(--ink); border-color: var(--ink); color: var(--bg); }
+  .button.primary:hover { background: color-mix(in srgb, var(--ink) 86%, var(--bg)); }
+  .button.small { height: 2.1rem; padding: 0 .8rem; font-size: .86rem; }
+  .button svg { width: 1em; height: 1em; }
 
   /* ---------- hero ---------- */
 
-  .hero { position: relative; isolation: isolate; }
-  /* A field of dots behind the hero, the same grid the mark is drawn on. */
-  .hero::before {
-    content: "";
-    position: absolute;
-    inset: -60px 0 0;
-    z-index: -1;
-    background-image: radial-gradient(var(--dot) 1px, transparent 1.6px);
-    background-size: 22px 22px;
-    -webkit-mask-image: radial-gradient(ellipse 70% 75% at 72% 42%, #000 15%, transparent 72%);
-    mask-image: radial-gradient(ellipse 70% 75% at 72% 42%, #000 15%, transparent 72%);
-  }
   .hero .wrap {
     display: grid;
-    grid-template-columns: minmax(0, 1.18fr) minmax(0, .82fr);
+    grid-template-columns: minmax(0, 1.3fr) minmax(0, .7fr);
     gap: clamp(2rem, 5vw, 4rem);
     align-items: center;
-    min-height: min(820px, calc(100svh - 60px));
-    padding-top: clamp(2.5rem, 6vw, 4.5rem);
-    padding-bottom: clamp(2.5rem, 6vw, 4.5rem);
+    padding-top: clamp(3rem, 8vw, 6.5rem);
+    padding-bottom: clamp(3rem, 7vw, 5.5rem);
   }
-  .tag {
-    display: inline-flex;
-    align-items: center;
-    gap: .6rem;
-    border: 1px solid var(--line-lit);
-    background: color-mix(in srgb, var(--bg-raised) 80%, transparent);
-    padding: .3rem .75rem .3rem .6rem;
-    font-size: .76rem;
-    color: var(--dim);
-    margin-bottom: 1.6rem;
-    transition: border-color .2s, color .2s;
-  }
-  .tag:hover { border-color: var(--accent-ink); color: var(--text); }
-  .tag b { color: var(--text); font-weight: 500; }
-  .live {
-    width: 7px;
-    height: 7px;
-    background: var(--ok);
-    box-shadow: 0 0 0 0 rgb(158 206 106 / .6);
-    animation: ping 2.2s var(--ease) infinite;
-  }
-  @keyframes ping { 70%, 100% { box-shadow: 0 0 0 7px rgb(158 206 106 / 0); } }
   h1 {
-    font-size: clamp(2.2rem, 4.5vw, 3.7rem);
-    line-height: 1.02;
+    font-size: clamp(2.3rem, 4.4vw, 3.5rem);
+    line-height: .98;
     letter-spacing: -.045em;
-    font-weight: 600;
-    margin: 0 0 1.4rem;
+    font-weight: 650;
+    margin: 0 0 1.5rem;
     text-wrap: balance;
   }
-  h1 em {
-    font-style: normal;
-    color: var(--accent-ink);
-    white-space: nowrap;
-  }
-  @supports (-webkit-background-clip: text) {
-    @media (prefers-color-scheme: dark) {
-      h1 em {
-        background: linear-gradient(100deg, #ffd08a 0%, var(--accent) 45%, #ff8f3d 100%);
-        -webkit-background-clip: text;
-        background-clip: text;
-        color: transparent;
-      }
-    }
-  }
-  .lede { color: var(--dim); font-size: 1.05rem; max-width: 46ch; margin: 0 0 2.1rem; text-wrap: pretty; }
+  .lede { font-size: clamp(1.05rem, 1.5vw, 1.2rem); line-height: 1.55; color: var(--ink-2); max-width: 34rem; margin: 0 0 2.2rem; text-wrap: pretty; }
 
   .install {
-    position: relative;
-    border: 1px solid var(--line-lit);
-    background: var(--bg-raised);
-    max-width: 36rem;
-    box-shadow: 0 24px 60px -36px rgb(0 0 0 / .6);
-    transition: border-color .25s;
+    max-width: 34rem;
+    border: 1px solid var(--rule-2);
+    border-radius: 10px;
+    background: var(--raised);
+    overflow: hidden;
   }
-  .install:focus-within, .install:hover { border-color: color-mix(in srgb, var(--accent-ink) 55%, var(--line-lit)); }
-  .install [role="tablist"] {
-    display: flex;
-    border-bottom: 1px solid var(--line);
-    font-size: .74rem;
-    letter-spacing: .08em;
-  }
+  .install [role="tablist"] { display: flex; gap: .2rem; padding: .35rem .35rem 0; border-bottom: 1px solid var(--rule); }
   .install [role="tab"] {
-    position: relative;
     appearance: none;
     background: none;
     border: 0;
-    border-right: 1px solid var(--line);
-    color: var(--faint);
-    font: inherit;
-    letter-spacing: inherit;
-    padding: .55rem .95rem;
+    border-bottom: 2px solid transparent;
+    margin-bottom: -1px;
+    padding: .45rem .7rem .55rem;
+    font: 500 .8rem var(--mono);
+    color: var(--ink-3);
     cursor: pointer;
   }
-  .install [role="tab"]:hover { color: var(--text); }
-  .install [role="tab"][aria-selected="true"] { color: var(--accent-ink); }
-  .install [role="tab"][aria-selected="true"]::after {
-    content: "";
-    position: absolute;
-    left: 0;
-    right: 0;
-    bottom: -1px;
-    height: 2px;
-    background: var(--accent);
-  }
-  .line {
-    display: flex;
-    align-items: center;
-    gap: .75rem;
-    padding: .95rem .95rem;
-    font-size: .93rem;
-  }
+  .install [role="tab"]:hover { color: var(--ink); }
+  .install [role="tab"][aria-selected="true"] { color: var(--ink); border-bottom-color: var(--accent); }
+  .line { display: flex; align-items: center; gap: .75rem; padding: .85rem .9rem .85rem 1rem; font-family: var(--mono); font-size: .9rem; }
   .line[hidden] { display: none; }
-  .line .ps, .ps { color: var(--faint); user-select: none; }
-  .line code { flex: 1; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .ps { color: var(--ink-3); user-select: none; }
+  .line code { flex: 1; min-width: 0; font-size: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
   .copy {
+    flex: none;
     appearance: none;
-    background: none;
-    border: 1px solid var(--line-lit);
-    color: var(--dim);
-    font: inherit;
-    font-size: .72rem;
-    letter-spacing: .08em;
+    border: 1px solid var(--rule);
+    border-radius: 6px;
+    background: var(--surface);
+    color: var(--ink-2);
+    font: 500 .74rem var(--mono);
     padding: .3rem .6rem;
     cursor: pointer;
-    flex: none;
-    transition: color .15s, border-color .15s, transform .1s;
+    transition: color .15s, border-color .15s;
   }
-  .copy:hover { color: var(--accent-ink); border-color: var(--accent-ink); }
-  .copy:active { transform: translateY(1px); }
-  .copy[data-done] { color: var(--ok); border-color: var(--ok); }
-  .meta { margin: 1.1rem 0 0; font-size: .8rem; color: var(--faint); }
-  .meta b { color: var(--dim); font-weight: 500; }
+  .copy:hover { color: var(--ink); border-color: var(--rule-2); }
+  .copy[data-done] { color: var(--ok); border-color: currentColor; }
+  .small { margin: 1.1rem 0 0; font-size: .86rem; color: var(--ink-3); }
 
-  .glyph { position: relative; aspect-ratio: 1; width: 100%; max-width: 500px; justify-self: end; }
-  .glyph::before {
-    content: "";
-    position: absolute;
-    inset: 12%;
-    background: radial-gradient(closest-side, var(--glow), transparent);
-    filter: blur(30px);
-    z-index: -1;
-  }
-  .glyph canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: pan-y; }
-  .corner { position: absolute; width: 14px; height: 14px; border-color: var(--line-lit); border-style: solid; border-width: 0; }
-  .corner.tl { top: 0; left: 0; border-top-width: 1px; border-left-width: 1px; }
-  .corner.tr { top: 0; right: 0; border-top-width: 1px; border-right-width: 1px; }
-  .corner.bl { bottom: 0; left: 0; border-bottom-width: 1px; border-left-width: 1px; }
-  .corner.br { bottom: 0; right: 0; border-bottom-width: 1px; border-right-width: 1px; }
-  .glyph figcaption {
-    position: absolute;
-    left: 0;
-    right: 0;
-    bottom: -1.9rem;
-    display: flex;
-    justify-content: space-between;
-    font-size: .7rem;
-    letter-spacing: .08em;
-    color: var(--faint);
-  }
+  .glyph { position: relative; aspect-ratio: 1; width: 100%; max-width: 440px; justify-self: end; margin: 0; }
+  .glyph canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: pan-y; cursor: crosshair; }
 
-  /* ---------- numbers ---------- */
+  /* ---------- measured ---------- */
 
-  .stats { border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); background: var(--bg-card); }
-  .stats dl {
-    display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    margin: 0;
-  }
-  .stats dl > div { padding: 1.7rem 1.4rem 1.6rem; border-left: 1px solid var(--line); }
-  .stats dl > div:first-child { border-left: 0; padding-left: 0; }
-  .stats dt {
-    font-size: clamp(1.7rem, 3vw, 2.4rem);
-    font-weight: 600;
-    letter-spacing: -.04em;
-    line-height: 1.1;
-    margin-bottom: .35rem;
-  }
-  .stats dt small { font-size: .5em; letter-spacing: 0; color: var(--dim); font-weight: 500; margin-left: .2em; }
-  .stats dd { margin: 0; font-size: .8rem; color: var(--dim); max-width: 26ch; }
-  .stats code { white-space: nowrap; }
+  .measured { border-top: 1px solid var(--rule); border-bottom: 1px solid var(--rule); background: var(--surface); }
+  .measured .wrap { display: grid; grid-template-columns: minmax(0, .8fr) minmax(0, 2.2fr); gap: 2rem; padding-top: 2.2rem; padding-bottom: 2.2rem; align-items: start; }
+  .measured h2 { font-size: 1rem; letter-spacing: -.01em; margin: 0 0 .4rem; }
+  .measured .aside { font-size: .86rem; color: var(--ink-3); margin: 0; max-width: 24ch; }
+  .how { margin-top: .9rem; font-size: .82rem; color: var(--ink-3); }
+  .how summary { cursor: pointer; width: fit-content; color: var(--ink-2); list-style: none; }
+  .how summary::-webkit-details-marker { display: none; }
+  .how summary::before { content: "+ "; color: var(--accent); font-family: var(--mono); }
+  .how[open] summary::before { content: "\2212 "; }
+  .how p { margin: .6rem 0 0; max-width: 60ch; }
+  .how p code { white-space: nowrap; }
+  .measured dl { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin: 0; }
+  .measured dl > div { padding: 0 1.4rem; border-left: 1px solid var(--rule); }
+  .measured dt { font-size: .8rem; color: var(--ink-3); margin-bottom: .55rem; }
+  .measured dd { margin: 0; font-family: var(--mono); }
+  .measured .value { display: block; font-size: clamp(1.45rem, 2.4vw, 1.95rem); font-weight: 500; letter-spacing: -.03em; line-height: 1.1; color: var(--ink); }
+  .measured .value small { font-size: .55em; color: var(--ink-3); letter-spacing: 0; margin-left: .15em; }
+  .measured .ceiling { display: block; margin-top: .55rem; font-size: .74rem; color: var(--ink-3); }
+  .meter { position: relative; height: 3px; margin-top: .7rem; background: var(--rule); border-radius: 2px; overflow: hidden; }
+  .meter i { position: absolute; inset: 0 auto 0 0; width: var(--v); background: var(--ink); border-radius: 2px; transform-origin: left; }
 
   /* ---------- sections ---------- */
 
-  section { padding: clamp(3.5rem, 8vw, 6.5rem) 0; }
+  section { padding: clamp(4rem, 9vw, 7rem) 0; }
+  .section-head { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 1rem 4rem; align-items: end; margin-bottom: clamp(2rem, 4vw, 3rem); }
   h2 {
-    font-size: clamp(1.6rem, 3vw, 2.35rem);
-    line-height: 1.12;
+    font-size: clamp(1.9rem, 3.6vw, 2.9rem);
+    line-height: 1.04;
     letter-spacing: -.035em;
-    font-weight: 600;
-    margin: 0 0 .9rem;
+    font-weight: 650;
+    margin: 0;
     text-wrap: balance;
   }
-  .sub { color: var(--dim); max-width: 62ch; margin: 0 0 2.4rem; text-wrap: pretty; }
-  .head { display: flex; align-items: end; justify-content: space-between; gap: 1rem 3rem; flex-wrap: wrap; }
-  .head .sub { margin-bottom: 2.4rem; }
+  .section-head p { margin: 0; color: var(--ink-2); max-width: 40rem; text-wrap: pretty; }
 
   /* ---------- demo ---------- */
-
-  .frame {
-    position: relative;
-    padding: 1px;
-    background: linear-gradient(180deg, rgb(var(--accent-rgb) / .55), var(--term-line) 35%, var(--term-line));
-    box-shadow: 0 40px 120px -50px rgb(var(--accent-rgb) / .35), 0 30px 80px -40px rgb(0 0 0 / .6);
-  }
 
   .term {
     position: relative;
     background: var(--term-bg);
     color: var(--term-text);
+    font-family: var(--mono);
     font-size: 13.5px;
     line-height: 1.6;
+    border: 1px solid var(--term-edge);
+    border-radius: 12px;
+    overflow: hidden;
+    box-shadow: 0 1px 0 rgb(255 255 255 / .04) inset, 0 30px 80px -40px rgb(0 0 0 / .45);
   }
-  .term-bar {
-    display: flex;
-    align-items: center;
-    gap: .8rem;
-    height: 40px;
-    padding: 0 .75rem 0 .9rem;
-    border-bottom: 1px solid var(--term-line);
-    color: var(--term-faint);
-    font-size: .78rem;
-  }
-  .lights { display: flex; gap: 6px; }
-  .lights i { width: 10px; height: 10px; border: 1px solid #3b3830; display: block; }
+  .term-bar { display: flex; align-items: center; gap: .8rem; height: 42px; padding: 0 .7rem 0 1rem; border-bottom: 1px solid var(--term-line); color: var(--term-faint); font-size: .78rem; }
+  .lights { display: flex; gap: 7px; }
+  .lights i { width: 10px; height: 10px; border-radius: 50%; background: #2b2a27; display: block; }
   .term-title { flex: 1; color: var(--term-dim); }
   .chip {
     appearance: none;
     background: none;
-    border: 1px solid #3b3830;
+    border: 1px solid var(--term-edge);
+    border-radius: 6px;
     color: var(--term-text);
     font: inherit;
     padding: .2rem .6rem;
@@ -410,317 +303,165 @@
     white-space: nowrap;
   }
   .chip::after { content: " \25BE"; color: var(--term-faint); }
-  .chip:hover { border-color: var(--accent); }
-
-  .screen {
-    height: clamp(20rem, 52vh, 30rem);
-    overflow-y: auto;
-    padding: .9rem 1rem .4rem;
-    scrollbar-width: thin;
-    scrollbar-color: #3b3830 transparent;
-    overscroll-behavior: contain;
-  }
+  .chip:hover { border-color: var(--term-accent); }
+  .screen { height: clamp(20rem, 52vh, 30rem); overflow-y: auto; padding: 1rem 1.1rem .4rem; scrollbar-width: thin; scrollbar-color: var(--term-edge) transparent; overscroll-behavior: contain; }
   .row { white-space: pre-wrap; overflow-wrap: anywhere; min-height: 1.6em; }
   .row.gap { min-height: .8em; }
   .answer { color: var(--term-text); }
   .reasoning { color: var(--term-faint); padding-left: 2ch; }
-  .accent { color: var(--accent); }
+  .accent { color: var(--term-accent); }
   .dim { color: var(--term-dim); }
   .faint, .row.faint { color: var(--term-faint); }
-  .warn, .row.warn { color: #e58a5c; }
-  .ok { color: #9ece6a; }
+  .warn, .row.warn { color: var(--term-warn); }
+  .ok { color: var(--term-ok); }
   .strong { color: var(--term-text); }
   .tool-name { color: var(--term-text); }
   .notice { color: var(--term-dim); }
   .notice.faint { color: var(--term-faint); }
-  .notice.warn { color: #e58a5c; }
+  .notice.warn { color: var(--term-warn); }
   .code { color: var(--term-dim); }
-  .running::after {
-    content: "";
-    display: inline-block;
-    width: .5em;
-    height: .5em;
-    margin-left: .7em;
-    background: var(--accent);
-    animation: pulse .9s steps(2, jump-none) infinite;
-  }
+  .running::after { content: ""; display: inline-block; width: .5em; height: .5em; margin-left: .7em; background: var(--term-accent); animation: pulse .9s steps(2, jump-none) infinite; }
   @keyframes pulse { from { opacity: 1 } to { opacity: .15 } }
-
   .choices { display: inline-flex; gap: .5rem; margin-left: .2rem; }
-  .choices button {
-    appearance: none;
-    background: none;
-    border: 1px solid #3b3830;
-    color: var(--term-text);
-    font: inherit;
-    padding: 0 .5rem;
-    cursor: pointer;
-  }
-  .choices button.selected { border-color: var(--accent); color: var(--accent); }
-
-  .term-foot { border-top: 1px solid var(--term-line); padding: .45rem 1rem .6rem; }
+  .choices button { appearance: none; background: none; border: 1px solid var(--term-edge); border-radius: 4px; color: var(--term-text); font: inherit; padding: 0 .5rem; cursor: pointer; }
+  .choices button.selected { border-color: var(--term-accent); color: var(--term-accent); }
+  .term-foot { border-top: 1px solid var(--term-line); padding: .5rem 1.1rem .65rem; }
   .input-row { display: flex; align-items: center; gap: .6rem; }
-  .input-row .prompt { color: var(--accent); }
-  .input-row input {
-    flex: 1;
-    min-width: 0;
-    background: none;
-    border: 0;
-    outline: none;
-    color: var(--term-text);
-    caret-color: var(--accent);
-    font: inherit;
-    padding: .3rem 0;
-  }
+  .input-row .prompt { color: var(--term-accent); }
+  .input-row input { flex: 1; min-width: 0; background: none; border: 0; outline: none; color: var(--term-text); caret-color: var(--term-accent); font: inherit; padding: .3rem 0; }
   .input-row input::placeholder { color: var(--term-faint); }
   .hint, .status { font-size: .76rem; color: var(--term-faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .status { color: var(--term-dim); }
-
-  .term-panel {
-    position: absolute;
-    z-index: 2;
-    top: 40px;
-    right: 0;
-    width: min(31rem, 100%);
-    background: #12110f;
-    border: 1px solid var(--term-line);
-    border-top: 0;
-    font-size: .8rem;
-    box-shadow: 0 24px 60px -20px rgb(0 0 0 / .7);
-  }
+  .term-panel { position: absolute; z-index: 2; top: 42px; right: 0; width: min(31rem, 100%); background: #181816; border: 1px solid var(--term-line); border-top: 0; border-radius: 0 0 0 10px; font-size: .8rem; box-shadow: 0 24px 60px -20px rgb(0 0 0 / .7); }
   .term-panel[hidden] { display: none; }
   .opt { display: grid; grid-template-columns: 1fr auto; gap: .5rem 1rem; align-items: start; padding: .85rem 1rem; border-bottom: 1px solid var(--term-line); }
   .opt:last-child { border-bottom: 0; }
   .opt b { display: block; color: var(--term-text); font-weight: 600; margin-bottom: .15rem; }
   .opt span { color: var(--term-faint); }
-  .opt button, .endpoint button {
-    appearance: none;
-    background: none;
-    border: 1px solid var(--accent);
-    color: var(--accent);
-    font: inherit;
-    padding: .25rem .7rem;
-    cursor: pointer;
-  }
-  .opt button:disabled { border-color: #3b3830; color: var(--term-faint); cursor: default; }
-  .opt progress { display: block; width: 100%; height: 4px; margin-top: .5rem; appearance: none; border: 0; background: #26241f; }
+  .opt button, .endpoint button { appearance: none; background: none; border: 1px solid var(--term-accent); border-radius: 5px; color: var(--term-accent); font: inherit; padding: .25rem .7rem; cursor: pointer; }
+  .opt button:disabled { border-color: var(--term-edge); color: var(--term-faint); cursor: default; }
+  .opt progress { display: block; width: 100%; height: 4px; margin-top: .5rem; appearance: none; border: 0; background: var(--term-line); }
   .opt progress[hidden] { display: none; }
-  .opt progress::-webkit-progress-bar { background: #26241f; }
-  .opt progress::-webkit-progress-value { background: var(--accent); }
-  .opt progress::-moz-progress-bar { background: var(--accent); }
+  .opt progress::-webkit-progress-bar { background: var(--term-line); }
+  .opt progress::-webkit-progress-value { background: var(--term-accent); }
+  .opt progress::-moz-progress-bar { background: var(--term-accent); }
   .endpoint { grid-template-columns: 1fr 1fr; }
   .endpoint b, .endpoint .note, .endpoint .full { grid-column: 1 / -1; }
   .endpoint label { display: grid; gap: .2rem; color: var(--term-faint); }
-  .endpoint input, .endpoint select {
-    background: #0b0b0a;
-    border: 1px solid #3b3830;
-    color: var(--term-text);
-    font: inherit;
-    padding: .35rem .5rem;
-    min-width: 0;
-  }
-  .endpoint input:focus, .endpoint select:focus { border-color: var(--accent); outline: none; }
+  .endpoint input, .endpoint select { background: var(--term-bg); border: 1px solid var(--term-edge); border-radius: 5px; color: var(--term-text); font: inherit; padding: .35rem .5rem; min-width: 0; }
+  .endpoint input:focus, .endpoint select:focus { border-color: var(--term-accent); outline: none; }
   .endpoint .note { color: var(--term-faint); }
   .endpoint button { justify-self: start; }
+  .demo-foot { margin: 1.1rem 0 0; font-size: .86rem; color: var(--ink-3); max-width: 76ch; }
 
-  .demo-foot { margin: 1.2rem 0 0; font-size: .8rem; color: var(--faint); max-width: 80ch; }
+  /* ---------- features ---------- */
 
-  /* ---------- principles ---------- */
-
-  .cards {
+  .features { border-top: 1px solid var(--rule); }
+  .feature {
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 1px;
-    background: var(--line);
-    border: 1px solid var(--line);
+    grid-template-columns: minmax(0, .95fr) minmax(0, 1.05fr);
+    gap: 1.5rem clamp(2rem, 5vw, 4.5rem);
+    padding: clamp(1.8rem, 3.5vw, 2.6rem) 0;
+    border-bottom: 1px solid var(--rule);
+    align-items: start;
   }
-  .card {
-    position: relative;
-    background: var(--bg-card);
-    padding: 1.6rem 1.5rem 1.7rem;
-    display: flex;
-    flex-direction: column;
-    gap: .7rem;
-    overflow: hidden;
-  }
-  /* A soft light follows the pointer across a card. */
-  .card::before {
-    content: "";
-    position: absolute;
-    inset: 0;
-    background: radial-gradient(420px circle at var(--mx, 50%) var(--my, -200px), rgb(var(--accent-rgb) / .085), transparent 60%);
-    opacity: 0;
-    transition: opacity .3s;
-    pointer-events: none;
-  }
-  .card:hover::before { opacity: 1; }
-  .card.wide { grid-column: span 2; }
-  .card.full { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: .7rem 2rem; }
-  .card.full h3 { grid-column: 1 / -1; }
-  .card.full .pills { margin: 0; padding: 0; justify-content: end; }
-  .card h3 { font-size: 1rem; font-weight: 600; margin: 0; letter-spacing: -.01em; }
-  .card h3 .n { color: var(--accent-ink); font-weight: 500; margin-right: .6rem; font-size: .8rem; }
-  .card p { margin: 0; color: var(--dim); font-size: .9rem; text-wrap: pretty; }
-  .card code { color: var(--text); white-space: nowrap; }
-  .card .shot {
-    margin: auto 0 0;
-    padding: .8rem .9rem;
+  .feature h3 { font-size: clamp(1.15rem, 1.8vw, 1.35rem); letter-spacing: -.02em; line-height: 1.25; font-weight: 650; margin: 0 0 .6rem; }
+  .feature p { margin: 0; color: var(--ink-2); max-width: 36rem; text-wrap: pretty; }
+  .feature p + p { margin-top: .7rem; }
+  .shot {
+    margin: 0;
+    padding: .95rem 1.1rem;
     background: var(--term-bg);
     color: var(--term-dim);
-    border: 1px solid var(--term-line);
-    font-size: .74rem;
+    border: 1px solid var(--term-edge);
+    border-radius: 10px;
+    font-family: var(--mono);
+    font-size: .78rem;
     line-height: 1.7;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
   }
   .shot .cmd { color: var(--term-text); }
-  .shot .ok { color: #9ece6a; }
-  .shot .amber { color: var(--accent); }
+  .shot .ok { color: var(--term-ok); }
+  .shot .ask { color: var(--term-accent); }
+  .shot .faint { color: var(--term-faint); }
+  .tags { display: flex; flex-wrap: wrap; gap: .45rem; margin: 0; padding: 0; list-style: none; }
+  .tags li { font-family: var(--mono); font-size: .78rem; padding: .3rem .6rem; border: 1px solid var(--rule-2); border-radius: 6px; color: var(--ink-2); background: var(--raised); }
+  kbd { font-size: .78rem; border: 1px solid var(--rule-2); border-bottom-width: 2px; border-radius: 5px; padding: .08rem .45rem; color: var(--ink); background: var(--raised); }
+  .keys { display: grid; gap: .65rem; font-size: .9rem; color: var(--ink-2); }
+  .keys div { display: flex; align-items: center; gap: .9rem; }
+  .keys span:first-child { display: flex; gap: .3rem; min-width: 7.5rem; }
 
-  .gauges { display: grid; gap: .9rem; margin: .4rem 0 .2rem; }
-  .gauge { display: grid; grid-template-columns: 11ch 1fr auto; gap: .9rem; align-items: center; font-size: .78rem; color: var(--dim); }
-  .gauge .bar { height: 8px; background: var(--line); position: relative; overflow: hidden; }
-  .gauge .bar i {
-    position: absolute;
-    inset: 0 auto 0 0;
-    width: var(--v);
-    background: repeating-linear-gradient(90deg, var(--accent) 0 6px, transparent 6px 8px);
-    transform-origin: left;
-  }
-  .gauge b { color: var(--text); font-weight: 500; }
-  .card p.note { font-size: .74rem; color: var(--faint); }
-  details { font-size: .82rem; color: var(--faint); }
-  details summary { cursor: pointer; color: var(--dim); list-style: none; width: fit-content; }
-  details summary::-webkit-details-marker { display: none; }
-  details summary::before { content: "+ "; color: var(--accent-ink); }
-  details[open] summary::before { content: "\2212 "; }
-  details summary:hover { color: var(--accent-ink); }
-  details p { margin-top: .7rem !important; font-size: .82rem !important; }
+  /* ---------- hosts ---------- */
 
-  .pills { display: flex; flex-wrap: wrap; gap: .45rem; margin-top: auto; padding-top: .4rem; }
-  .pills span { border: 1px solid var(--line-lit); padding: .12rem .55rem; font-size: .74rem; color: var(--dim); }
-  .pills span.on { border-color: var(--accent-ink); color: var(--accent-ink); }
-  kbd {
-    font: inherit;
-    font-size: .74rem;
-    border: 1px solid var(--line-lit);
-    border-bottom-width: 2px;
-    padding: .05rem .4rem;
-    color: var(--text);
-  }
-  .keys { display: flex; flex-wrap: wrap; gap: .5rem 1.2rem; margin-top: auto; padding-top: .4rem; font-size: .78rem; color: var(--dim); }
+  .hosts { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border: 1px solid var(--rule); border-radius: 12px; background: var(--surface); overflow: hidden; }
+  .host { padding: 1.5rem 1.4rem 1.6rem; border-left: 1px solid var(--rule); display: flex; flex-direction: column; gap: .55rem; }
+  .host:first-child { border-left: 0; }
+  .host b { font-size: 1rem; letter-spacing: -.01em; }
+  .host p { margin: 0; font-size: .9rem; color: var(--ink-2); text-wrap: pretty; }
+  .host code { margin-top: auto; padding-top: .8rem; font-size: .78rem; color: var(--ink-3); }
 
   /* ---------- start ---------- */
 
-  .steps { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1.2rem; counter-reset: step; }
-  .steps li { counter-increment: step; border-top: 1px solid var(--line-lit); padding-top: 1.1rem; }
-  .steps li::before { content: "0" counter(step); display: block; color: var(--accent-ink); font-size: .78rem; letter-spacing: .1em; margin-bottom: .7rem; }
-  .steps .line { border: 1px solid var(--line); background: var(--bg-raised); padding: .7rem .8rem; font-size: .86rem; }
-  .steps p { margin: .7rem 0 0; color: var(--dim); font-size: .86rem; }
+  .steps { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1.25rem; counter-reset: step; }
+  .steps li { counter-increment: step; }
+  .steps li::before { content: counter(step); display: grid; place-items: center; width: 1.7rem; height: 1.7rem; margin-bottom: .9rem; border: 1px solid var(--rule-2); border-radius: 50%; font: 500 .78rem var(--mono); color: var(--ink-2); }
+  .steps .line { border: 1px solid var(--rule-2); border-radius: 10px; background: var(--raised); }
+  .steps p { margin: .75rem 0 0; color: var(--ink-2); font-size: .92rem; }
 
   /* ---------- closing ---------- */
 
-  .closing { position: relative; overflow: hidden; border-top: 1px solid var(--line); padding-bottom: 0; }
-  .closing .wrap { display: grid; justify-items: center; text-align: center; }
-  .closing h2 { font-size: clamp(2rem, 5vw, 3.5rem); }
-  .closing .sub { margin-left: auto; margin-right: auto; }
-  .closing .actions { display: flex; flex-wrap: wrap; justify-content: center; gap: .8rem; }
-  .closing .actions .button { padding: .6rem 1.1rem; }
-  .wordmark {
-    margin-top: clamp(3rem, 7vw, 5rem);
-    font-size: clamp(7rem, 31vw, 24rem);
-    font-weight: 600;
-    letter-spacing: -.07em;
-    line-height: .74;
-    text-align: center;
-    user-select: none;
-    color: var(--line);
-    height: .6em;
-    overflow: hidden;
-  }
-  @supports (-webkit-background-clip: text) {
-    .wordmark {
-      background-image: radial-gradient(rgb(var(--accent-rgb) / .7) 1.5px, transparent 2px);
-      background-size: 7px 7px;
-      -webkit-background-clip: text;
-      background-clip: text;
-      color: transparent;
-      -webkit-mask-image: linear-gradient(180deg, #000 20%, transparent 100%);
-      mask-image: linear-gradient(180deg, #000 20%, transparent 100%);
-    }
-  }
+  .closing { border-top: 1px solid var(--rule); }
+  .closing .wrap { display: grid; grid-template-columns: minmax(0, 1.2fr) auto; gap: 2rem; align-items: end; }
+  .closing p { margin: 1rem 0 0; color: var(--ink-2); max-width: 36rem; }
+  .actions { display: flex; flex-wrap: wrap; gap: .7rem; }
 
-  /* ---------- footer ---------- */
+  footer { border-top: 1px solid var(--rule); }
+  footer .wrap { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 1rem 2rem; padding-top: 1.8rem; padding-bottom: 2.4rem; font-size: .84rem; color: var(--ink-3); }
+  footer nav { display: flex; flex-wrap: wrap; gap: 1.4rem; color: var(--ink-2); }
+  footer a:hover { color: var(--ink); }
 
-  footer { border-top: 1px solid var(--line); }
-  footer .wrap {
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: space-between;
-    gap: 1rem 2rem;
-    padding-top: 1.8rem;
-    padding-bottom: 2.6rem;
-    font-size: .8rem;
-    color: var(--faint);
-  }
-  footer nav { display: flex; flex-wrap: wrap; gap: 1.4rem; color: var(--dim); }
+  /* ---------- motion ---------- */
 
-  /* ---------- entrance ---------- */
-
-  /* The hero rises once as the page opens. Later sections rise as they are
-     scrolled into view where the browser can tie an animation to scrolling,
-     and are simply present where it cannot, so nothing waits on a script. */
-  @keyframes rise { from { opacity: 0; transform: translateY(16px); } }
+  @keyframes rise { from { opacity: 0; transform: translateY(12px); } }
   @keyframes fill { from { transform: scaleX(0); } }
   @media (prefers-reduced-motion: no-preference) {
-    .hero .rise { animation: rise .9s var(--ease) both; }
-    .hero .rise:nth-child(2) { animation-delay: .06s; }
-    .hero .rise:nth-child(3) { animation-delay: .12s; }
-    .hero .rise:nth-child(4) { animation-delay: .18s; }
-    .hero .rise:nth-child(5) { animation-delay: .24s; }
-    .gauge .bar i { animation: fill 1.4s var(--ease) both; animation-delay: .2s; }
-    @supports (animation-timeline: view()) {
-      main > :not(.hero) .rise {
-        animation: rise linear both;
-        animation-timeline: view();
-        animation-range: entry 0% entry 35%;
-      }
-      .gauge .bar i {
-        animation: fill linear both;
-        animation-timeline: view();
-        animation-range: entry 10% cover 40%;
-      }
-    }
+    .hero .rise { animation: rise .8s var(--ease) both; }
+    .hero .rise:nth-child(2) { animation-delay: .05s; }
+    .hero .rise:nth-child(3) { animation-delay: .1s; }
+    .hero .rise:nth-child(4) { animation-delay: .15s; }
+    .hero .rise:nth-child(5) { animation-delay: .2s; }
+    .meter i { animation: fill 1.2s var(--ease) both .25s; }
   }
   @media (prefers-reduced-motion: reduce) {
-    .running::after, .live { animation: none; }
+    .running::after { animation: none; }
   }
 
   /* ---------- small screens ---------- */
 
-  @media (max-width: 960px) {
-    .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    .card.wide { grid-column: span 2; }
-    .stats dl { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    .stats dl > div { border-left: 0; border-top: 1px solid var(--line); padding-left: 0; }
-    .stats dl > div:nth-child(-n+2) { border-top: 0; }
-    .stats dl > div:nth-child(even) { border-left: 1px solid var(--line); padding-left: 1.4rem; }
+  @media (max-width: 980px) {
+    .measured .wrap { grid-template-columns: minmax(0, 1fr); }
+    .measured dl { grid-template-columns: repeat(2, minmax(0, 1fr)); row-gap: 1.6rem; }
+    .measured dl > div:nth-child(odd) { border-left: 0; padding-left: 0; }
+    .hosts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .host:nth-child(3) { border-left: 0; }
+    .host:nth-child(n+3) { border-top: 1px solid var(--rule); }
   }
   @media (max-width: 860px) {
-    .hero .wrap { grid-template-columns: minmax(0, 1fr); min-height: 0; padding-top: 1.5rem; }
-    .glyph { justify-self: center; max-width: 280px; order: -1; margin-bottom: 1rem; }
-    .glyph figcaption { display: none; }
-    .top nav a.optional { display: none; }
-    .frame { margin: 0 calc(var(--gutter) * -1); padding: 1px 0; }
-    .endpoint { grid-template-columns: minmax(0, 1fr); }
+    .hero .wrap { grid-template-columns: minmax(0, 1fr); padding-top: 2rem; }
+    .glyph { justify-self: center; max-width: 300px; order: -1; }
+    .top nav .optional { display: none; }
+    .section-head, .feature, .closing .wrap { grid-template-columns: minmax(0, 1fr); }
     .steps { grid-template-columns: minmax(0, 1fr); }
+    .endpoint { grid-template-columns: minmax(0, 1fr); }
   }
-  @media (max-width: 620px) {
-    .cards { grid-template-columns: minmax(0, 1fr); }
-    .card.wide { grid-column: auto; }
-    .card.full { grid-template-columns: minmax(0, 1fr); }
-    .card.full .pills { justify-content: start; }
-    .gauge { grid-template-columns: 9ch 1fr auto; gap: .6rem; }
+  @media (max-width: 560px) {
+    .measured dl { grid-template-columns: minmax(0, 1fr); }
+    .measured dl > div { border-left: 0; padding-left: 0; }
+    .hosts { grid-template-columns: minmax(0, 1fr); }
+    .host { border-left: 0; border-top: 1px solid var(--rule); }
+    .host:first-child { border-top: 0; }
+    .term { border-radius: 10px; }
   }
 </style>
 </head>
@@ -729,16 +470,18 @@
 <header class="top">
   <div class="wrap">
     <a class="brand" href="/" aria-label="Rune home">
-      <svg width="20" height="20" viewBox="0 0 32 32" aria-hidden="true"><path d="M7 4V28M7 9.5L18.5 16L7 22.5M20.5 26.5H26.5" fill="none" stroke="#ffb454" stroke-width="3"/></svg>
-      rune
+      <svg width="20" height="20" viewBox="0 0 32 32" aria-hidden="true"><path d="M8 5V27M8 10L19 16L8 22M21 25.5H26" fill="none" stroke="currentColor" stroke-width="3"/></svg>
+      Rune
     </a>
     <nav>
-      <a href="#demo">demo</a>
-      <a class="optional" href="#why">why</a>
-      <a class="optional" href="#start">install</a>
-      <a class="optional" href="docs/">docs</a>
-      <a class="optional" href="docs/commands.html">commands</a>
-      <a class="button" href="https://github.com/AadiXC0DE/Rune">source</a>
+      <a class="optional" href="#demo">Demo</a>
+      <a class="optional" href="#features">Features</a>
+      <a class="optional" href="#start">Install</a>
+      <a href="docs/">Docs</a>
+      <a class="button small" href="https://github.com/AadiXC0DE/Rune">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8a8 8 0 0 0 5.47 7.59c.4.07.55-.17.55-.38v-1.33c-2.23.48-2.7-1.07-2.7-1.07-.36-.92-.89-1.17-.89-1.17-.73-.5.06-.49.06-.49.8.06 1.23.83 1.23.83.72 1.22 1.88.87 2.34.66.07-.52.28-.87.5-1.07-1.78-.2-3.65-.89-3.65-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.6 7.6 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.28.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48v2.2c0 .21.15.46.55.38A8 8 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+        GitHub
+      </a>
     </nav>
   </div>
 </header>
@@ -748,9 +491,8 @@
   <section class="hero" style="padding:0">
     <div class="wrap">
       <div>
-        <a class="tag rise" href="#demo"><i class="live" aria-hidden="true"></i><span><b>Try it below.</b> The real harness runs in this tab.</span></a>
-        <h1 class="rise">A coding agent in one <em>5.45&nbsp;MiB</em> binary.</h1>
-        <p class="lede rise">Native Rust, sandboxed, and model agnostic. Startup work budgets are enforced in CI, and every rule it applies names the file that set it.</p>
+        <h1 class="rise">Rune is a coding agent for the terminal, editors and CI.</h1>
+        <p class="lede rise">It is a single native binary for macOS, Linux and Windows. Commands run in an OS sandbox, edits to files that run on their own need approval, and any provider works, hosted or local. It has no account and sends no telemetry.</p>
         <div class="install rise">
           <div role="tablist" aria-label="Install with">
             <button role="tab" aria-selected="true" data-target="brew">brew</button>
@@ -770,38 +512,42 @@
             <button class="copy" data-copy="cmd-source">copy</button>
           </div>
         </div>
-        <p class="meta rise"><b>5.45 MiB</b> binary &nbsp;/&nbsp; <b>2 ms</b> version work ceiling &nbsp;/&nbsp; Apache-2.0</p>
+        <p class="small rise">Apache-2.0. Version 0.1, under active development.</p>
       </div>
-      <figure class="glyph" aria-hidden="true" style="margin:0">
+      <figure class="glyph" aria-hidden="true">
         <canvas id="glyph"></canvas>
-        <i class="corner tl"></i><i class="corner tr"></i><i class="corner bl"></i><i class="corner br"></i>
-        <figcaption><span>&#x16A6; thurisaz</span><span>37 &times; 37</span></figcaption>
       </figure>
     </div>
   </section>
 
-  <div class="stats">
+  <div class="measured">
     <div class="wrap">
+      <div>
+        <h2>Budgets</h2>
+        <p class="aside">Checked on every pull request; the build fails when one is exceeded. Values from the build of 7 December 2026.</p>
+        <details class="how">
+          <summary>How it is measured</summary>
+          <p>Every pull request checks an 8 MiB binary size ceiling and startup work ceilings of 2 ms for <code>--version</code> and <code>--help</code>. Work uses the baseline-subtracted minimum-of-31, clamped to zero: the baseline is system <code>true</code> on Unix and an empty Rust executable on Windows. If no baseline is available, the budget fails because startup work ceilings cannot be enforced. Budget output also reports raw process latency minimum, median and p95. It assembles the system prompt from the checkout and checks it against a 6 KiB per-turn ceiling.</p>
+        </details>
+      </div>
       <dl>
-        <div><dt>5.45<small>MiB</small></dt><dd>stripped release binary, audited on x86_64 Linux</dd></div>
-        <div><dt>2<small>ms</small></dt><dd>startup work ceiling for <code>--version</code>, checked on every pull request</dd></div>
-        <div><dt>6<small>KiB</small></dt><dd>ceiling on the system prompt sent each turn</dd></div>
-        <div><dt>0</dt><dd>accounts, telemetry, or runtimes to install</dd></div>
+        <div><dt>Binary, stripped Linux</dt><dd><span class="value">7.83<small>MiB</small></span><div class="meter"><i style="--v:97.9%"></i></div><span class="ceiling">ceiling 8 MiB</span></dd></div>
+        <div><dt>Startup work, version</dt><dd><span class="value">0.67<small>ms</small></span><div class="meter"><i style="--v:33.5%"></i></div><span class="ceiling">ceiling 2 ms</span></dd></div>
+        <div><dt>System prompt, per turn</dt><dd><span class="value">4.69<small>KiB</small></span><div class="meter"><i style="--v:78.1%"></i></div><span class="ceiling">ceiling 6 KiB</span></dd></div>
+        <div><dt>Tool schemas, 16 tools</dt><dd><span class="value">8.80<small>KiB</small></span><div class="meter"><i style="--v:97.7%"></i></div><span class="ceiling">ceiling 9 KiB</span></dd></div>
       </dl>
     </div>
   </div>
 
   <section id="demo">
     <div class="wrap">
-      <div class="head">
+      <div class="section-head">
         <div>
-          <span class="label rise">Live demo</span>
-          <h2 class="rise">This is Rune, running in the page.</h2>
+          <h2>Demo</h2>
         </div>
-        <p class="sub rise">The same Rust as the binary, compiled to WebAssembly: the turn loop, the tools, and the permission rules, in <span data-harness-size>one module</span>. The files live in the tab. Watch it fix a bug, then type your own request.</p>
+        <p>The harness compiled to WebAssembly (<span data-harness-size>one module</span>), running in this tab with an in-memory project. It fixes a failing test on its own, then takes your requests. Choose a model from the menu in the corner.</p>
       </div>
 
-      <div class="frame">
       <div class="term" id="term">
         <div class="term-bar">
           <span class="lights" aria-hidden="true"><i></i><i></i><i></i></span>
@@ -851,80 +597,114 @@
           <div class="status" data-status>scripted | ask | ctx 0% | ~/tally</div>
         </div>
       </div>
-      </div>
 
-      <p class="demo-foot">The binary runs commands in a real sandboxed shell; a tab cannot start programs, so here commands run in a small shell over the same files. The permission prompt is the harness asking, and the turn waits for your answer.</p>
+      <p class="demo-foot">The binary runs commands in a real sandboxed shell. A tab cannot start programs, so here commands run in a small shell over the same files. The permission prompt is the harness asking, and the turn waits for your answer.</p>
     </div>
   </section>
 
-  <section id="why">
+  <section id="features" style="padding-top:0">
     <div class="wrap">
-      <span class="label rise">Why Rune</span>
-      <h2 class="rise">Small on purpose, and held there.</h2>
-      <p class="sub rise">Each of these is enforced by a test or a build step, not a promise. The snippets are the binary's own output.</p>
-      <div class="cards">
-        <article class="card wide rise">
-          <h3><span class="n">01</span>A budget, not an aspiration</h3>
-          <p>Every pull request measures the binary, the startup work, and the prompt, and the build fails when a ceiling is crossed.</p>
-          <div class="gauges" role="list" aria-label="Measured size against each ceiling">
-            <div class="gauge" role="listitem"><span>binary</span><span class="bar"><i style="--v:68.1%"></i></span><span><b>5.45</b> / 8 MiB</span></div>
-            <div class="gauge" role="listitem"><span>prompt</span><span class="bar"><i style="--v:19.8%"></i></span><span><b>1.2</b> / 6 KiB</span></div>
+      <div class="section-head">
+        <div>
+          <h2>Features</h2>
+        </div>
+        <p>Reads and edits inside the project run without prompts. Each example is output from the binary.</p>
+      </div>
+
+      <div class="features">
+        <article class="feature">
+          <div>
+            <h3>Commands run in a sandbox</h3>
+            <p>Seatbelt on macOS and bubblewrap on Linux. Writes stay inside the workspace, credential files cannot be read, and the network is off for commands unless you allow it.</p>
+            <p><code>rune doctor</code> reports what your machine actually enforces.</p>
           </div>
-          <p class="note">Binary: the audited stripped build for x86_64 Linux. Prompt: as assembled in a fresh git repository.</p>
-          <details>
-            <summary>how it is measured</summary>
-            <p>Every pull request checks an 8 MiB binary size ceiling and startup work ceilings of 2 ms for <code>--version</code> and <code>--help</code>. Work uses the baseline-subtracted minimum-of-31, clamped to zero: the baseline is system <code>true</code> on Unix and an empty Rust executable on Windows. If no baseline is available, the budget fails because startup work ceilings cannot be enforced. Budget output also reports raw process latency minimum, median and p95. It assembles the system prompt from the checkout and checks it against a 6 KiB per-turn ceiling. The build fails when a ceiling is crossed.</p>
-          </details>
-        </article>
-        <article class="card rise">
-          <h3><span class="n">02</span>Commands run in a sandbox</h3>
-          <p>Seatbelt on macOS, bubblewrap on Linux. Writes stay in the workspace, credential files cannot be read, and <code>rune doctor</code> says what your machine enforces.</p>
 <pre class="shot"><span class="cmd">$ rune doctor</span>
 <span class="ok">ok</span>  sandbox  seatbelt restricts every process the command starts
 <span class="ok">ok</span>  network  commands have no network access (default)</pre>
         </article>
-        <article class="card rise">
-          <h3><span class="n">03</span>Every decision names its source</h3>
-          <p>A limit, a rule, a setting: <code>rune permissions</code> and <code>rune config --explain</code> answer which file decided, rather than restating the value.</p>
+
+        <article class="feature">
+          <div>
+            <h3>Approval for files that run later</h3>
+            <p>Git hooks, CI workflows, editor tasks and tool-server definitions run on their own later, so edits there ask first. A test file cannot be overwritten before it has been read, and a rule allowing <code>npx jest</code> never covers a package named <code>jestx</code>.</p>
+          </div>
+<pre class="shot"><span class="cmd">$ rune permissions --explain write_file:.github/workflows/ci.yml</span>
+write_file `.github/workflows/ci.yml`: <span class="ask">asks first</span> <span class="faint">(matched `*/.github/workflows/*` at the default layer)</span>
+<span class="cmd">$ rune permissions --explain 'shell:cargo test --lib'</span>
+shell `cargo test --lib`: <span class="ok">allowed</span> <span class="faint">(matched `cargo test *` at the default layer)</span></pre>
+        </article>
+
+        <article class="feature">
+          <div>
+            <h3>Explained decisions</h3>
+            <p>A limit, a rule or a setting can come from the built-in defaults, your user file, the project, a flag or an environment variable. <code>rune config --explain</code> and <code>rune permissions</code> say which one decided, instead of just restating the value.</p>
+          </div>
 <pre class="shot"><span class="cmd">$ rune permissions --explain shell:pwd</span>
-shell `pwd`: <span class="ok">allowed</span> (allow: matched `shell pwd` at the default layer); <span class="amber">source: built in</span></pre>
+shell `pwd`: <span class="ok">allowed</span> (allow: matched `shell pwd` at the default layer); source: built in</pre>
         </article>
-        <article class="card rise">
-          <h3><span class="n">04</span>Steer a turn while it runs</h3>
-          <p>Type while the model works and the correction reaches it at the next step. Escape twice cancels, and the session carries on.</p>
-          <div class="keys"><span><kbd>type</kbd> steer</span><span><kbd>esc</kbd> <kbd>esc</kbd> cancel</span></div>
+
+        <article class="feature">
+          <div>
+            <h3>Providers</h3>
+            <p>Anthropic, OpenAI, Gemini, DeepSeek, Kimi, GLM, MiniMax, Mistral, xAI, Groq, OpenRouter, OpenCode and any OpenAI-compatible endpoint, hosted or local. Each family gets the request shape it expects, including its reasoning sent back between steps.</p>
+          </div>
+          <ul class="tags" aria-label="Providers">
+            <li>anthropic</li><li>openai</li><li>gemini</li><li>deepseek</li><li>moonshot</li><li>zai</li><li>minimax</li><li>mistral</li><li>xai</li><li>groq</li><li>openrouter</li><li>opencode</li><li>vercel</li><li>ollama</li><li>llama.cpp</li><li>lm studio</li>
+          </ul>
         </article>
-        <article class="card rise">
-          <h3><span class="n">05</span>Any model, no account</h3>
-          <p>Anthropic, OpenAI, OpenCode, or any OpenAI-compatible endpoint, hosted or on your machine. No telemetry. <code>--offline</code> blocks provider and web requests, skips remote MCP checks and restricts sandboxed shell networking. Local MCP and unsandboxed commands can still use the network.</p>
-          <div class="pills"><span>anthropic</span><span>openai</span><span>opencode</span><span>openai-compatible</span><span class="on">localhost</span></div>
-        </article>
-        <article class="card full rise">
-          <h3><span class="n">06</span>One harness, several hosts</h3>
-          <p>The terminal, <code>rune ask</code> in a script, an editor over the Agent Client Protocol, a Rust library, and the tab above.</p>
-          <div class="pills"><span>terminal</span><span>rune ask</span><span>acp editors</span><span>rust library</span><span class="on">this tab</span></div>
+
+        <article class="feature">
+          <div>
+            <h3>Steering and undo</h3>
+            <p>Type while the model works and the correction reaches it at the next step. Long sessions compact themselves, keeping what changed and what was asked, and every turn can be undone.</p>
+          </div>
+          <div class="keys">
+            <div><span><kbd>type</kbd></span>steer the running turn</div>
+            <div><span><kbd>esc</kbd><kbd>esc</kbd></span>cancel, and keep the session</div>
+            <div><span><kbd>/undo</kbd></span>put the files back</div>
+          </div>
         </article>
       </div>
     </div>
   </section>
 
-  <section id="start">
+  <section id="hosts" style="padding-top:0">
     <div class="wrap">
-      <span class="label rise">Install</span>
-      <h2 class="rise">Start in three commands.</h2>
-      <p class="sub rise">A fresh install has no provider, so <code>connect</code> lists them and asks for what it needs.</p>
+      <div class="section-head">
+        <div>
+          <h2>Hosts</h2>
+        </div>
+        <p>Every host uses the same loop, tools and permission rules, so a project's configuration applies everywhere.</p>
+      </div>
+      <div class="hosts">
+        <div class="host"><b>Terminal</b><p>An inline session that keeps your scrollback, with approvals, diffs and a live plan.</p><code>rune</code></div>
+        <div class="host"><b>Scripts and CI</b><p>Headless runs with JSON output, cost limits and exit codes, plus a GitHub action for reviews and issues.</p><code>rune ask --json</code></div>
+        <div class="host"><b>Editors</b><p>Any editor that speaks the Agent Client Protocol runs Rune as its agent.</p><code>rune acp</code></div>
+        <div class="host"><b>Your own app</b><p>Libraries for Rust, Node, Python and C, and a WebAssembly build for the browser.</p><code>rune-sdk</code></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="start" style="padding-top:0">
+    <div class="wrap">
+      <div class="section-head">
+        <div>
+          <h2>Install</h2>
+        </div>
+        <p>A new install has no provider configured; <code>rune connect</code> lists them and asks for a key.</p>
+      </div>
       <ol class="steps">
-        <li class="rise">
+        <li>
           <div class="line"><span class="ps">$</span><code id="step-install">brew install aadixc0de/tap/rune</code><button class="copy" data-copy="step-install">copy</button></div>
-          <p>Or <code>cargo install</code>, see above.</p>
+          <p>Or <code>cargo install</code>, or a release archive.</p>
         </li>
-        <li class="rise">
+        <li>
           <div class="line"><span class="ps">$</span><code id="step-connect">rune connect</code><button class="copy" data-copy="step-connect">copy</button></div>
           <p>Choose a provider and paste its key.</p>
         </li>
-        <li class="rise">
+        <li>
           <div class="line"><span class="ps">$</span><code id="step-run">rune</code><button class="copy" data-copy="step-run">copy</button></div>
-          <p>Start a session in this directory.</p>
+          <p>Start a session in the current directory.</p>
         </li>
       </ol>
     </div>
@@ -932,14 +712,15 @@ shell `pwd`: <span class="ok">allowed</span> (allow: matched `shell pwd` at the 
 
   <section class="closing">
     <div class="wrap">
-      <h2 class="rise">Put it in your terminal.</h2>
-      <p class="sub rise">Apache-2.0, no account, no telemetry. Bring any model, keep every rule in a file you can read.</p>
-      <div class="actions rise">
-        <a class="button solid" href="https://github.com/AadiXC0DE/Rune">Read the source</a>
-        <a class="button" href="https://github.com/AadiXC0DE/Rune/releases">Releases</a>
+      <div>
+        <h2>Source</h2>
+        <p>Rune is written in Rust and licensed under Apache-2.0. Issues and pull requests are welcome.</p>
+      </div>
+      <div class="actions">
+        <a class="button primary" href="https://github.com/AadiXC0DE/Rune">GitHub repository</a>
+        <a class="button" href="docs/">Documentation</a>
       </div>
     </div>
-    <div class="wordmark" aria-hidden="true">rune</div>
   </section>
 
 </main>
@@ -947,17 +728,18 @@ shell `pwd`: <span class="ok">allowed</span> (allow: matched `shell pwd` at the 
 <footer>
   <div class="wrap">
     <nav>
-      <a href="https://github.com/AadiXC0DE/Rune">source</a>
-      <a href="https://github.com/AadiXC0DE/Rune/releases">releases</a>
-      <a href="https://github.com/AadiXC0DE/Rune/blob/main/COMMANDS.md">commands</a>
-      <a href="https://github.com/AadiXC0DE/Rune/blob/main/LICENSE">apache-2.0</a>
+      <a href="https://github.com/AadiXC0DE/Rune">Source</a>
+      <a href="https://github.com/AadiXC0DE/Rune/releases">Releases</a>
+      <a href="docs/">Docs</a>
+      <a href="docs/commands.html">Commands</a>
+      <a href="https://github.com/AadiXC0DE/Rune/blob/main/LICENSE">Apache-2.0</a>
     </nav>
-    <span data-weight>made by <a href="https://github.com/AadiXC0DE" rel="author">aaditya</a></span>
+    <span data-weight>made by <a href="https://github.com/AadiXC0DE" rel="author">Aaditya</a></span>
   </div>
 </footer>
 
 <script>
-  // Install tabs and copy buttons: the only state the page itself holds.
+  // Install tabs, copy buttons and the header rule: the only state the page holds.
   const tabs = document.querySelectorAll('.install [role="tab"]');
   tabs.forEach((tab) => tab.addEventListener('click', () => {
     tabs.forEach((other) => other.setAttribute('aria-selected', String(other === tab)));
@@ -977,13 +759,10 @@ shell `pwd`: <span class="ok">allowed</span> (allow: matched `shell pwd` at the 
     }
     setTimeout(() => { button.textContent = 'copy'; delete button.dataset.done; }, 1600);
   }));
-
-  // The light on each card follows the pointer.
-  document.querySelectorAll('.card').forEach((card) => card.addEventListener('pointermove', (event) => {
-    const rect = card.getBoundingClientRect();
-    card.style.setProperty('--mx', `${event.clientX - rect.left}px`);
-    card.style.setProperty('--my', `${event.clientY - rect.top}px`);
-  }));
+  const top = document.querySelector('.top');
+  const mark = () => top.toggleAttribute('data-scrolled', scrollY > 8);
+  addEventListener('scroll', mark, { passive: true });
+  mark();
 </script>
 
 <script>
@@ -1073,7 +852,6 @@ shell `pwd`: <span class="ok">allowed</span> (allow: matched `shell pwd` at the 
   canvas.addEventListener('pointerdown', place);
   canvas.addEventListener('pointerleave', () => { pointer.tx = pointer.ty = -1e4; });
 
-  const accent = [255, 180, 84];
   const dark = matchMedia('(prefers-color-scheme: dark)');
   const start = performance.now();
 
@@ -1083,7 +861,9 @@ shell `pwd`: <span class="ok">allowed</span> (allow: matched `shell pwd` at the 
     pointer.x += (pointer.tx - pointer.x) * 0.18;
     pointer.y += (pointer.ty - pointer.y) * 0.18;
     const reach = pitch * 7;
-    const base = dark.matches ? [236, 232, 223] : [26, 25, 22];
+    const base = dark.matches ? [236, 235, 230] : [20, 20, 19];
+    // The page accent, which differs between the two schemes.
+    const accent = dark.matches ? [238, 122, 69] : [196, 71, 26];
     // The cursor blinks like a terminal's once the mark has been drawn.
     const blink = reduce || t < 1.6 ? 1 : (Math.floor((t - 1.6) * 1.8) % 2 ? 0.12 : 1);
     context.setTransform(ratio, 0, 0, ratio, 0, 0);

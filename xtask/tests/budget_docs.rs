@@ -6,7 +6,7 @@ fn assert_size_claims(text: &str) {
     let text = text.replace('`', "");
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(text.contains("audited stripped release build"), "{text}");
-    assert!(text.contains("measured 5.45 MiB"), "{text}");
+    assert!(text.contains("measured 7.83 MiB"), "{text}");
     assert!(text.contains("x86_64-unknown-linux-gnu"), "{text}");
     assert!(text.contains("8 MiB ceiling"), "{text}");
     assert!(!text.contains("About 3 MiB"), "{text}");
@@ -65,20 +65,14 @@ fn readme_distinguishes_the_measured_gnu_build_from_the_ceiling() {
 #[test]
 fn landing_page_size_claims_and_work_ceilings_match_the_audit() {
     let page = include_str!("../../site/index.html").replace("&nbsp;", " ");
-    for surface in [
-        "<meta name=\"description\"",
-        "<meta property=\"og:description\"",
-        "<meta property=\"og:image:alt\"",
-        "<meta name=\"twitter:description\"",
-        "<h1 ",
-        "<p class=\"meta ",
-    ] {
-        let claim = page
-            .lines()
-            .find(|line| line.trim_start().starts_with(surface))
-            .expect("landing page claim");
-        assert!(claim.contains("5.45 MiB"), "{claim}");
-    }
+    // The size shown is the audited one, and no earlier figure survives.
+    let claim = page
+        .lines()
+        .find(|line| line.contains("<dt>Binary, stripped Linux</dt>"))
+        .expect("landing page size claim");
+    assert!(claim.contains("7.83<small>MiB</small>"), "{claim}");
+    assert!(claim.contains("ceiling 8 MiB"), "{claim}");
+    assert!(!page.contains("5.45"), "a stale size claim remains");
     assert!(page.contains("8 MiB binary size ceiling"));
     assert!(page.contains("2 ms for <code>--version</code> and <code>--help</code>"));
     assert!(page.contains("baseline-subtracted minimum-of-31"));
