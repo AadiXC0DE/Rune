@@ -673,6 +673,13 @@ input after the editor exits and removes the private scratch file. A failed
 editor leaves the draft and caret intact. The binding also edits steering
 drafts while a turn runs.
 
+At the idle prompt, Alt-E steps the effort through the levels the current model
+accepts, and Ctrl-P switches to the next model in the `model_cycle` setting
+(`model_cycle = ["glm-4.6", "deepseek-v4.1-flash"]`). Without that setting,
+Ctrl-P goes back to the model used before the current one, so it toggles
+between the two newest. The footer names the new effort or model for two
+seconds. Both keys can be rebound in `keys.toml` (`rune keys` lists them).
+
 Ctrl-_ (Ctrl-Shift-minus) undoes the last draft
 edit and restores its caret. Repeated presses undo earlier edits, including
 Unicode grapheme deletion and pasted text. Alt-R reapplies an undone edit and

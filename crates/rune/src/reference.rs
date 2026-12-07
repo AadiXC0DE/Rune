@@ -424,7 +424,8 @@ fn structured_type(key: &str) -> Option<&'static str> {
         | "sandbox_cache_roots"
         | "additional_directories"
         | "provider_order"
-        | "shell_env" => "list of strings",
+        | "shell_env"
+        | "model_cycle" => "list of strings",
         "pre_tool_hook" | "post_tool_hook" => "table",
         "hooks" => "list of tables",
         "mcp_servers" => "table of tables, one per server",

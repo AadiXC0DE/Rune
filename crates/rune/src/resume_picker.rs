@@ -303,6 +303,8 @@ pub fn pick_styled(
             | KeyAction::CycleReasoning
             | KeyAction::ModeCycle
             | KeyAction::TogglePlan
+            | KeyAction::EffortCycle
+            | KeyAction::ModelCycle
             | KeyAction::Help
             | KeyAction::PasteImage
             | KeyAction::ExpandChip

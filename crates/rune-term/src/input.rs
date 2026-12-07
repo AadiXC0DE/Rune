@@ -315,6 +315,10 @@ pub enum KeyAction {
     Queue,
     /// Show or hide the plan pinned above the prompt.
     TogglePlan,
+    /// Move the effort to the next level the model accepts.
+    EffortCycle,
+    /// Switch to the next model in the cycle list.
+    ModelCycle,
     /// Show the key overlay.
     Help,
     /// Attach the image on the clipboard.
@@ -1108,6 +1112,9 @@ impl KeyReader {
             "mode_cycle" if self.menu_open => KeyAction::Ignored,
             "mode_cycle" => KeyAction::ModeCycle,
             "toggle_plan" => KeyAction::TogglePlan,
+            "effort_cycle" | "model_cycle" if self.menu_open => KeyAction::Ignored,
+            "effort_cycle" => KeyAction::EffortCycle,
+            "model_cycle" => KeyAction::ModelCycle,
             "line_start" => {
                 if !self.composer.move_line_start() {
                     self.composer.move_home();
@@ -2401,6 +2408,20 @@ mod tests {
         } else {
             assert_eq!(action, KeyAction::Ignored);
         }
+        assert_eq!(reader.line(), "draft");
+    }
+
+    #[test]
+    fn the_effort_and_model_keys_are_actions_except_over_a_menu() {
+        let mut reader = reader();
+        reader.replace("draft");
+        let alt_e = KeyEvent::new(KeyCode::Char('e'), KeyModifiers::ALT);
+        assert_eq!(reader.apply(alt_e), KeyAction::EffortCycle);
+        assert_eq!(reader.apply(control('p')), KeyAction::ModelCycle);
+        assert_eq!(reader.line(), "draft");
+        reader.set_menu_open(true);
+        assert_eq!(reader.apply(alt_e), KeyAction::Ignored);
+        assert_eq!(reader.apply(control('p')), KeyAction::Ignored);
         assert_eq!(reader.line(), "draft");
     }
 

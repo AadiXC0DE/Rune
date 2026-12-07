@@ -244,6 +244,18 @@ pub const ACTIONS: &[ActionInfo] = &[
         "show or hide the plan above the prompt",
     ),
     action(
+        "effort_cycle",
+        Context::Editor,
+        &["alt+e"],
+        "step through the efforts the model accepts",
+    ),
+    action(
+        "model_cycle",
+        Context::Editor,
+        &["ctrl+p"],
+        "switch to the next model in model_cycle, else the one used before",
+    ),
+    action(
         "word_left",
         Context::Editor,
         &["alt+b", "ctrl+b", "alt+left"],

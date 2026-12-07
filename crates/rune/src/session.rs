@@ -483,6 +483,9 @@ struct SessionHost {
     /// The model ids of the newest catalog the session saw, for `/model`'s
     /// value menu.
     model_ids: Mutex<Vec<String>>,
+    /// The models this session has used, newest first, which the model key
+    /// steps through when the `model_cycle` setting names none.
+    recent_models: Mutex<Vec<String>>,
     /// The message of the last failed or interrupted turn and how it can be
     /// recovered, for `/retry` and Enter on an empty draft.
     last_failed: Mutex<Option<(String, Recovery)>>,
@@ -2172,6 +2175,12 @@ impl SessionHost {
         {
             let mut current = lock_model(&self.model);
             model.clone_into(&mut current);
+        }
+        {
+            let mut recent = lock_value(&self.recent_models);
+            recent.retain(|used| used != model);
+            recent.insert(0, model.to_owned());
+            recent.truncate(RECENT_MODELS);
         }
         // Another family's notes change the prefix; the same family keeps it.
         let switch = self.permission_settings.experiments.overlay;
@@ -4750,6 +4759,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         steering: SteeringQueue::from_limits(&limits),
         queued: Mutex::new(std::collections::VecDeque::new()),
         model_ids: Mutex::new(Vec::new()),
+        recent_models: Mutex::new(vec![config.settings.model.clone()]),
         last_failed: Mutex::new(interrupted.map(|text| (text, Recovery::None))),
         plan: Mutex::new(None),
         plan_visible: std::sync::atomic::AtomicBool::new(terminal_height() >= PLAN_PIN_MIN_HEIGHT),
@@ -6995,8 +7005,8 @@ fn run_steerable<T: Send>(
                 host.toggle_plan();
                 host.draw_stream_with(reader.line(), reader.column());
             }
-            // The mode is changed only at the idle prompt.
-            KeyAction::ModeCycle => {}
+            // The mode, effort and model change only at the idle prompt.
+            KeyAction::ModeCycle | KeyAction::EffortCycle | KeyAction::ModelCycle => {}
             // Anything else is an edit, so a half-finished cancel gesture
             // is abandoned rather than left armed, and the line is redrawn
             // with the text that has been typed so far.
@@ -7623,6 +7633,8 @@ fn question_key(
         | KeyAction::CycleReasoning
         | KeyAction::ModeCycle
         | KeyAction::TogglePlan
+        | KeyAction::EffortCycle
+        | KeyAction::ModelCycle
         | KeyAction::Help
         | KeyAction::PasteImage
         | KeyAction::ExpandChip
@@ -8780,6 +8792,17 @@ fn await_submission(
                 .map(|until| (line, until));
             continue;
         }
+        if matches!(key, KeyAction::EffortCycle | KeyAction::ModelCycle) {
+            let line = if key == KeyAction::EffortCycle {
+                cycle_effort(host)
+            } else {
+                cycle_model(host)
+            };
+            flash = std::time::Instant::now()
+                .checked_add(std::time::Duration::from_secs(2))
+                .map(|until| (line, until));
+            continue;
+        }
         // Resize and other non-edit events still redraw the prompt, but must
         // not reset its completion selection or dismiss an open path menu.
         if key == KeyAction::Ignored && reader.line() == draft && reader.cursor_byte() == caret {
@@ -9376,6 +9399,8 @@ fn idle_key(
         | KeyAction::CycleReasoning
         | KeyAction::ModeCycle
         | KeyAction::TogglePlan
+        | KeyAction::EffortCycle
+        | KeyAction::ModelCycle
         | KeyAction::Help
         | KeyAction::PasteImage
         | KeyAction::ExpandChip
@@ -9607,6 +9632,8 @@ fn confirm_choice(
                 | KeyAction::CycleReasoning
                 | KeyAction::ModeCycle
                 | KeyAction::TogglePlan
+                | KeyAction::EffortCycle
+                | KeyAction::ModelCycle
                 | KeyAction::Help
                 | KeyAction::PasteImage
                 | KeyAction::ExpandChip
@@ -9702,6 +9729,8 @@ fn run_picker(
             | KeyAction::CycleReasoning
             | KeyAction::ModeCycle
             | KeyAction::TogglePlan
+            | KeyAction::EffortCycle
+            | KeyAction::ModelCycle
             | KeyAction::Help
             | KeyAction::PasteImage
             | KeyAction::ExpandChip
@@ -9773,6 +9802,8 @@ fn search_prompt_history(
                 | KeyAction::CycleReasoning
                 | KeyAction::ModeCycle
                 | KeyAction::TogglePlan
+                | KeyAction::EffortCycle
+                | KeyAction::ModelCycle
                 | KeyAction::Help
                 | KeyAction::PasteImage
                 | KeyAction::ExpandChip
@@ -12013,6 +12044,68 @@ fn accepted_efforts(host: &SessionHost) -> &'static [Effort] {
     }
 }
 
+/// Moves the effort to the next level the current model accepts, wrapping
+/// after the last, and names the level now in force.
+fn cycle_effort(host: &SessionHost) -> String {
+    let accepted = accepted_efforts(host);
+    let Some(&first) = accepted.first() else {
+        return format!("{} takes no effort setting", host.model_name());
+    };
+    let (_, current) = host.effective_effort();
+    let next = accepted
+        .iter()
+        .position(|effort| *effort == current)
+        .and_then(|at| accepted.get(at.saturating_add(1)))
+        .copied()
+        .unwrap_or(first);
+    set_effort(host, Some(next.as_str()));
+    format!("effort: {next}")
+}
+
+/// The models the model key steps through: the `model_cycle` setting, or the
+/// models this session has used, newest first.
+fn model_cycle_list(host: &SessionHost) -> Vec<String> {
+    let configured = &host.permission_settings.model_cycle;
+    if configured.is_empty() {
+        lock_value(&host.recent_models).clone()
+    } else {
+        configured.clone()
+    }
+}
+
+/// Switches to the model after the current one in the cycle list, wrapping
+/// after the last, and names it. With the recent models as the list, the one
+/// after the current is the model used before it, so the key toggles between
+/// the two newest.
+fn cycle_model(host: &SessionHost) -> String {
+    let list = model_cycle_list(host);
+    let current = host.model_name();
+    let next = list
+        .iter()
+        .position(|model| *model == current)
+        .and_then(|at| at.saturating_add(1).checked_rem(list.len()))
+        .unwrap_or(0);
+    let Some(chosen) = list.get(next).filter(|model| **model != current).cloned() else {
+        return NO_MODEL_TO_CYCLE.to_owned();
+    };
+    let resolved = host
+        .usage_paths
+        .as_ref()
+        .map(|paths| crate::model_limits::resolve(&host.permission_settings, paths, &chosen, None));
+    host.set_model(
+        &chosen,
+        resolved.as_ref().and_then(|limits| limits.context_window),
+        resolved.as_ref().and_then(|limits| limits.max_output),
+        None,
+    );
+    lock_value(&host.model_vision).take();
+    format!("model: {chosen}")
+}
+
+/// Shown when the model key has nothing to switch to.
+const NO_MODEL_TO_CYCLE: &str =
+    "no other model to switch to; pick one with /model, or list some in model_cycle";
+
 fn set_effort(host: &SessionHost, requested: Option<&str>) -> String {
     let model = host.model_name();
     let accepted = accepted_efforts(host);
@@ -12137,6 +12230,9 @@ const CONTEXT_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 ///
 /// Shorter than the command line's wait, because a user is watching a list
 /// that has not appeared yet and configuration already offers a usable entry.
+/// Models the session remembers for the model key when no list is configured.
+const RECENT_MODELS: usize = 3;
+
 const MODEL_PICKER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Resolves the theme for a session.
@@ -12255,6 +12351,8 @@ fn choose_theme(
             | KeyAction::CycleReasoning
             | KeyAction::ModeCycle
             | KeyAction::TogglePlan
+            | KeyAction::EffortCycle
+            | KeyAction::ModelCycle
             | KeyAction::Help
             | KeyAction::PasteImage
             | KeyAction::ExpandChip
@@ -12583,6 +12681,8 @@ fn pick_index(
             | KeyAction::CycleReasoning
             | KeyAction::ModeCycle
             | KeyAction::TogglePlan
+            | KeyAction::EffortCycle
+            | KeyAction::ModelCycle
             | KeyAction::Help
             | KeyAction::PasteImage
             | KeyAction::ExpandChip
@@ -24530,6 +24630,67 @@ mod tests {
     }
 
     #[test]
+    fn the_effort_key_steps_through_the_models_levels_and_wraps() {
+        let host = test_host();
+        "claude-sonnet-4-6".clone_into(&mut lock_model(&host.model));
+        let mut seen = Vec::new();
+        for _ in 0..8 {
+            seen.push(cycle_effort(&host));
+        }
+        assert_eq!(
+            seen,
+            [
+                "effort: none",
+                "effort: minimal",
+                "effort: low",
+                "effort: medium",
+                "effort: high",
+                "effort: max",
+                "effort: auto",
+                "effort: none",
+            ]
+        );
+        assert_eq!(Host::effort(&host), Effort::None);
+    }
+
+    #[test]
+    fn the_model_key_toggles_between_the_two_newest_models() {
+        let host = test_host();
+        assert_eq!(cycle_model(&host), NO_MODEL_TO_CYCLE);
+        assert_eq!(host.model_name(), "test");
+        host.set_model("deepseek-v4.1-flash", None, None, None);
+        host.set_model("glm-4.6", None, None, None);
+        // Newest first: glm-4.6, deepseek-v4.1-flash, test.
+        assert_eq!(cycle_model(&host), "model: deepseek-v4.1-flash");
+        // Switching made it the newest, so the key goes back.
+        assert_eq!(cycle_model(&host), "model: glm-4.6");
+        assert_eq!(
+            *lock_value(&host.recent_models),
+            ["glm-4.6", "deepseek-v4.1-flash", "test"]
+        );
+        host.set_model("a", None, None, None);
+        assert_eq!(
+            lock_value(&host.recent_models).len(),
+            RECENT_MODELS,
+            "the list stays short"
+        );
+    }
+
+    #[test]
+    fn the_model_key_follows_the_configured_list_in_order() {
+        let mut host = test_host();
+        host.permission_settings.model_cycle =
+            vec!["small".to_owned(), "medium".to_owned(), "large".to_owned()];
+        // The current model is not listed, so the key starts at the top.
+        assert_eq!(cycle_model(&host), "model: small");
+        assert_eq!(cycle_model(&host), "model: medium");
+        assert_eq!(cycle_model(&host), "model: large");
+        assert_eq!(cycle_model(&host), "model: small");
+        host.permission_settings.model_cycle = vec!["small".to_owned()];
+        assert_eq!(cycle_model(&host), NO_MODEL_TO_CYCLE);
+    }
+
+    #[test]
     fn effort_is_shown_and_set_only_to_a_level_the_dialect_accepts() {
         let host = test_host();
         assert!(set_effort(&host, None).starts_with("effort is auto"));
@@ -26181,6 +26342,7 @@ mod tests {
             steering: SteeringQueue::new(4),
             queued: Mutex::new(std::collections::VecDeque::new()),
             model_ids: Mutex::new(Vec::new()),
+            recent_models: Mutex::new(vec!["test".to_owned()]),
             last_failed: Mutex::new(None),
             plan: Mutex::new(None),
             plan_visible: std::sync::atomic::AtomicBool::new(true),

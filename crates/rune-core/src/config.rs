@@ -857,6 +857,10 @@ pub struct UserConfig {
     /// The shell commands run in on Windows: auto (bash when Git for Windows is installed, else PowerShell), powershell, cmd, or an absolute path to a shell program.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell: Option<String>,
+
+    /// Models the model key steps through in a session, in order. Empty means the models used most recently.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_cycle: Option<Vec<String>>,
 }
 
 /// Longest MCP server name, in bytes.
@@ -1124,6 +1128,8 @@ pub struct Settings {
     pub shell_env: Vec<String>,
     /// The shell commands run in on Windows, as the `shell` setting names it.
     pub shell: String,
+    /// Models the model key steps through; empty means the recent ones.
+    pub model_cycle: Vec<String>,
     /// Image analysis model on the active provider and endpoint.
     pub vision_model: Option<String>,
     /// Model used for automatic permission review.
@@ -1201,6 +1207,7 @@ impl Default for Settings {
             provider_strict: false,
             shell_env: Vec::new(),
             shell: "auto".to_owned(),
+            model_cycle: Vec::new(),
             vision_model: None,
             review_model: None,
             compaction_model: None,
@@ -1448,6 +1455,7 @@ impl Settings {
             ("provider_strict", self.provider_strict.to_string()),
             ("shell_env", listed(&self.shell_env)),
             ("shell", self.shell.clone()),
+            ("model_cycle", listed(&self.model_cycle)),
         ];
 
         let mut out: Vec<Explained> = rows
@@ -1867,6 +1875,7 @@ pub const USER_KEYS: &[&str] = &[
     "provider_strict",
     "shell_env",
     "shell",
+    "model_cycle",
 ];
 
 /// Top-level `UserConfig` keys that hold one value, which `rune config set` can write.
@@ -2178,6 +2187,10 @@ pub const SETTING_HELP: &[(&str, &str)] = &[
     (
         "shell",
         "Shell for commands on Windows: auto, powershell, cmd, or a path.",
+    ),
+    (
+        "model_cycle",
+        "Models the model key steps through; empty means the recent ones.",
     ),
 ];
 
@@ -2962,6 +2975,14 @@ fn apply_user(settings: &mut Settings, user: &UserConfig, layer: Layer) {
         settings.shell.clone_from(shell);
         settings.sources.record("shell", layer);
     }
+    if let Some(models) = &user.model_cycle {
+        settings.model_cycle = models
+            .iter()
+            .map(|model| model.trim().to_owned())
+            .filter(|model| !model.is_empty())
+            .collect();
+        settings.sources.record("model_cycle", layer);
+    }
     if let Some(strict) = user.provider_strict {
         settings.provider_strict = strict;
         settings.sources.record("provider_strict", layer);
@@ -3645,6 +3666,20 @@ mod tests {
 
     fn empty_env() -> EnvironmentOverrides {
         EnvironmentOverrides::default()
+    }
+
+    #[test]
+    fn model_cycle_comes_from_the_user_file_trimmed() {
+        let dir = TempDir::new().expect("tempdir");
+        let user = write(
+            &dir,
+            "config.toml",
+            "model_cycle = [\" small \", \"\", \"large\"]
+",
+        );
+        let settings = load(None, Some(&user), &empty_env());
+        assert_eq!(settings.model_cycle, ["small", "large"]);
+        assert!(load(None, None, &empty_env()).model_cycle.is_empty());
     }
 
     #[test]

@@ -411,6 +411,7 @@ Settings are read from the user configuration file, the project's file, the envi
 | `provider_strict` | boolean | false | `RUNE_PROVIDER_STRICT` | Send requests only to the listed upstream providers. |
 | `shell_env` | list of strings | none | `RUNE_SHELL_ENV` | Extra environment variables passed to shell commands. |
 | `shell` | string | auto | `RUNE_SHELL` | Shell for commands on Windows: auto, powershell, cmd, or a path. |
+| `model_cycle` | list of strings | none | none | Models the model key steps through; empty means the recent ones. |
 
 ## Limits
 
@@ -819,6 +820,8 @@ The keys each action has when the key file does not name it. `rune keys` lists t
 | `paste_image` | editor | `ctrl+v`, `alt+v` | attach the image on the clipboard |
 | `help` | editor | `?` | show every key, on an empty draft |
 | `toggle_plan` | editor | `ctrl+t` | show or hide the plan above the prompt |
+| `effort_cycle` | editor | `alt+e` | step through the efforts the model accepts |
+| `model_cycle` | editor | `ctrl+p` | switch to the next model in model_cycle, else the one used before |
 | `word_left` | editor | `alt+b`, `ctrl+b`, `alt+left` | move one word left |
 | `word_right` | editor | `alt+f`, `ctrl+f`, `alt+right` | move one word right |
 | `kill_word_back` | editor | `ctrl+w`, `alt+backspace` | cut the word before the caret |
