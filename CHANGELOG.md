@@ -67,6 +67,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
   latency and the time between steps from those stamps.
 - `RUNE_EXPERIMENT=meter=on` adds a line after each step's tool results with
   the step, context, tokens, cost and time so far.
+- `RUNE_EXPERIMENT=test_guard=on` asks a turn that removed or changed lines of
+  an existing test file, once, to put them back unless the task asked for it.
 - Accessible mode prints the plan as one line with every step, an edit's
   changed lines, and a `Summary:` line per turn, and offers only the hints that
   apply to typed lines.
