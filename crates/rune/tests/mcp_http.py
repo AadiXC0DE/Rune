@@ -211,6 +211,9 @@ def run_fixture(scenario, terminal=False):
                 wait_for(b"/ commands")
                 os.write(master, b"echo through HTTP MCP\r")
                 wait_for(b"HTTP_MCP_PASSED")
+                # The answer streams before the turn closes; /quit typed then is
+                # refused and kept as a draft, so wait until the session is idle.
+                assert idle_wait(master, 10, transcript), transcript.decode(errors="replace")
                 os.write(master, b"/quit\r")
                 assert drain_wait(child, master, 30, transcript) == 0, transcript
                 stdout, stderr = bytes(transcript), b""

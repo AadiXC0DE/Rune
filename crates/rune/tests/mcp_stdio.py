@@ -291,6 +291,9 @@ def run_fixture(scenario, terminal=False):
                     assert time.monotonic() - cancelled < 2, transcript
                 else:
                     wait_for(b"MCP_FIXTURE_PASSED")
+                # The answer streams before the turn closes; /quit typed then is
+                # refused and kept as a draft, so wait until the session is idle.
+                assert idle_wait(master, 10, transcript), transcript.decode(errors="replace")
                 os.write(master, b"/quit\r")
                 assert drain_wait(child, master, 5, transcript) == 0, transcript
                 stdout, stderr = bytes(transcript), b""
