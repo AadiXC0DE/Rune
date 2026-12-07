@@ -142,7 +142,7 @@
 <tr><td><code>--json</code></td><td>Emit JSON.</td></tr>
 </tbody>
 </table></div>
-<h3><code>rune session &lt;last|id&gt; [--search &lt;text&gt; | --record &lt;id|all&gt;] [--json] | rune session --id &lt;id&gt; [--search &lt;text&gt; | --record &lt;id|all&gt;] [--json] | rune session export &lt;last|id&gt; | rune session export --id &lt;id&gt; | rune session fork &lt;last|id&gt; --at &lt;seq&gt; [--json] | rune session fork --id &lt;id&gt; --at &lt;seq&gt; [--json] | rune session migrate &lt;id&gt; | rune session recover &lt;id&gt; | rune session restore &lt;last|id&gt; --turn &lt;n&gt; [--dry-run] [--force] [--json]</code></h3>
+<h3><code>rune session &lt;last|id&gt; [--search &lt;text&gt; | --record &lt;id|all&gt;] [--json] | rune session --id &lt;id&gt; [--search &lt;text&gt; | --record &lt;id|all&gt;] [--json] | rune session export &lt;last|id&gt; [--html [path]] | rune session export --id &lt;id&gt; [--html [path]] | rune session fork &lt;last|id&gt; --at &lt;seq&gt; [--json] | rune session fork --id &lt;id&gt; --at &lt;seq&gt; [--json] | rune session migrate &lt;id&gt; | rune session recover &lt;id&gt; | rune session restore &lt;last|id&gt; --turn &lt;n&gt; [--dry-run] [--force] [--json]</code></h3>
 <p>Inspect, search, export, fork, migrate, or recover one session</p>
 <div class="table"><table>
 <thead><tr><th>Flag</th><th>Description</th></tr></thead>
@@ -155,6 +155,7 @@
 <tr><td><code>--dry-run</code></td><td>List the files a restore would change and change nothing.</td></tr>
 <tr><td><code>--force</code></td><td>Restore even when files changed outside the session since its last checkpoint.</td></tr>
 <tr><td><code>--record &lt;id|all&gt;</code></td><td>Retrieve exact original messages archived by manual compaction. IDs are stable within the session; all lists every archived record.</td></tr>
+<tr><td><code>--html</code></td><td>Export as one self-contained HTML page with secrets redacted, written to the path after the selector or to stdout.</td></tr>
 <tr><td><code>--json</code></td><td>Emit JSON. Export always emits ordered JSONL event records.</td></tr>
 </tbody>
 </table></div>

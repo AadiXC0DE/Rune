@@ -378,7 +378,7 @@ pub const SESSIONS: &[CommandSpec] = &[
         name: "session",
         aliases: &[],
         summary: "Inspect, search, export, fork, migrate, or recover one session",
-        usage: "rune session <last|id> [--search <text> | --record <id|all>] [--json] | rune session --id <id> [--search <text> | --record <id|all>] [--json] | rune session export <last|id> | rune session export --id <id> | rune session fork <last|id> --at <seq> [--json] | rune session fork --id <id> --at <seq> [--json] | rune session migrate <id> | rune session recover <id> | rune session restore <last|id> --turn <n> [--dry-run] [--force] [--json]",
+        usage: "rune session <last|id> [--search <text> | --record <id|all>] [--json] | rune session --id <id> [--search <text> | --record <id|all>] [--json] | rune session export <last|id> [--html [path]] | rune session export --id <id> [--html [path]] | rune session fork <last|id> --at <seq> [--json] | rune session fork --id <id> --at <seq> [--json] | rune session migrate <id> | rune session recover <id> | rune session restore <last|id> --turn <n> [--dry-run] [--force] [--json]",
         flags: &[
             option(
                 "--id",
@@ -413,6 +413,10 @@ pub const SESSIONS: &[CommandSpec] = &[
                 "--record",
                 "id|all",
                 "Retrieve exact original messages archived by manual compaction. IDs are stable within the session; all lists every archived record.",
+            ),
+            flag(
+                "--html",
+                "Export as one self-contained HTML page with secrets redacted, written to the path after the selector or to stdout.",
             ),
             flag(
                 "--json",

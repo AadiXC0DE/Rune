@@ -818,6 +818,15 @@ Credentials, metadata, and transport headers are excluded. Recorded message
 and tool content is preserved verbatim. An incomplete final frame is omitted
 with a warning on stderr; other log corruption fails the export.
 
+`rune session export <last|id> --html [path]` writes the session as one HTML page
+to share or attach to an issue: each turn with its messages, every tool call in
+a collapsible block with its arguments and result (long results are cut with a
+note), diffs coloured, and the usage at the end. The page loads nothing (inline
+style, no script), follows the reader's light or dark setting, escapes all
+recorded text, and passes it through the credential redactor first. Without a
+path it goes to stdout; an existing file is never overwritten. In a session,
+`/export html [path]` does the same.
+
 `rune usage export` writes the global usage ledger to stdout as versioned JSONL,
 one retained record per line in ledger order. `--period <24h|7d|30d>` selects
 the same inclusive time window as the usage report; without it all retained

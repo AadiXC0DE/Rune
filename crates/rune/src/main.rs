@@ -31,6 +31,7 @@ mod help;
 mod helper_usage;
 mod hints;
 mod hooks;
+mod html_export;
 mod install;
 mod keys_file;
 mod mcp;
@@ -1411,6 +1412,32 @@ fn run_session(
         )
         .with_hint("run `rune session <last|id> --search <text>`"));
     }
+    let html = launch.has_flag("--html");
+    if html && !exporting {
+        return Err(
+            RuneError::invalid_field("html", "--html requires session export")
+                .with_hint("run `rune session export <last|id> --html [path]`"),
+        );
+    }
+    if html && output.json {
+        return Err(RuneError::invalid_field(
+            "html",
+            "--html cannot be combined with --json",
+        ));
+    }
+    // After `export` come a selector, which --id makes optional, and then,
+    // with --html, a path.
+    if exporting && launch.args.len() > 2_usize.saturating_add(usize::from(html)) {
+        let hint = if html {
+            "run `rune session export <last|id> --html [path]`"
+        } else {
+            "add --html to write an HTML file, or redirect the JSONL output"
+        };
+        return Err(
+            RuneError::invalid_field("session", "too many arguments for session export")
+                .with_hint(hint),
+        );
+    }
     let id = if let Some(raw) = launch.flag("--id") {
         raw.parse()?
     } else {
@@ -1485,7 +1512,24 @@ fn run_session(
         if let Some(offset) = state.truncated_at {
             eprintln!("warning: omitted incomplete session tail at byte {offset}");
         }
-        state.export_jsonl(std::io::stdout().lock())?;
+        if html {
+            let page = html_export::render(&state);
+            let target = launch
+                .args
+                .get(2)
+                .or_else(|| launch.args.get(1).filter(|_| launch.flag("--id").is_some()))
+                .map(Utf8PathBuf::from);
+            if let Some(path) = target {
+                write_new_file(&path, page.as_bytes())?;
+                println!("wrote {path} ({} bytes)", page.len());
+            } else {
+                let mut stdout = std::io::stdout().lock();
+                stdout.write_all(page.as_bytes())?;
+                stdout.flush()?;
+            }
+        } else {
+            state.export_jsonl(std::io::stdout().lock())?;
+        }
     } else if output.json {
         println!(
             "{}",
@@ -1498,6 +1542,27 @@ fn run_session(
         );
     }
     Ok(ExitCode::from(EXIT_OK))
+}
+
+/// Writes `bytes` to a file that must not exist yet.
+fn write_new_file(path: &Utf8Path, bytes: &[u8]) -> Result<()> {
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path);
+    let mut file = match file {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(
+                RuneError::new(ErrorCode::InvalidField, format!("{path} already exists"))
+                    .with_hint("name another file, or remove this one first"),
+            );
+        }
+        Err(err) => return Err(err.into()),
+    };
+    file.write_all(bytes)?;
+    file.flush()?;
+    Ok(())
 }
 
 /// Restores the workspace to its state before one turn of a session.

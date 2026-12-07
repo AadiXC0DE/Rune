@@ -149,7 +149,7 @@ pub const BUILTINS: &[Builtin] = &[
     },
     Builtin {
         name: "export",
-        arguments: "[path] [--json]",
+        arguments: "[html] [path] [--json | --html]",
         summary: "write this conversation to a file",
     },
     Builtin {

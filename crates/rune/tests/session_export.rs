@@ -393,3 +393,78 @@ fn a_killed_ask_run_keeps_its_completed_steps() {
     }
     assert!(!text.contains("turn_failed"), "{text}");
 }
+
+#[test]
+fn html_export_writes_one_escaped_redacted_page() {
+    let fixture = Fixture::new();
+    let events = [
+        SessionEvent::WorkspaceSet {
+            workspace: fixture.root.to_string(),
+        },
+        SessionEvent::TitleSet {
+            title: "html fixture".into(),
+        },
+        SessionEvent::TurnStarted { turn: 1 },
+        SessionEvent::UserMessage {
+            text: "<script>alert(1)</script>".into(),
+        },
+        SessionEvent::ToolCall {
+            call_id: "call_1".into(),
+            name: "run_command".into(),
+            arguments: r#"{"command":"env"}"#.into(),
+        },
+        SessionEvent::ToolResult {
+            call_id: "call_1".into(),
+            ok: true,
+            output: "key sk-clifixture0123456789abcdef".into(),
+        },
+        SessionEvent::AssistantMessage {
+            turn: 1,
+            text: "done".into(),
+        },
+        SessionEvent::TurnFinished { turn: 1 },
+    ];
+    let frames: Vec<_> = events
+        .into_iter()
+        .zip(1_u64..)
+        .map(|(event, seq)| EventFrame::new(EventSeq(seq), seq, event))
+        .collect();
+    rune_session::write_log_atomic(&fixture.paths.session_dir(&fixture.id), &frames)
+        .expect("fixture log");
+
+    let out = fixture.export(&["last", "--html", "out.html"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).starts_with("wrote out.html ("),
+        "{out:?}"
+    );
+    let page = std::fs::read_to_string(fixture.root.join("out.html")).expect("page");
+    assert!(page.starts_with("<!doctype html>\n"));
+    assert!(page.trim_end().ends_with("</html>"));
+    assert!(page.contains("<title>html fixture</title>"));
+    assert!(page.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert!(!page.contains("<script"));
+    assert!(!page.contains("sk-clifixture"));
+
+    let stdout = fixture.export(&["--id", fixture.id.as_str(), "--html"]);
+    assert!(stdout.status.success(), "{stdout:?}");
+    assert_eq!(stdout.stdout, page.as_bytes());
+
+    let again = fixture.export(&["last", "--html", "out.html"]);
+    assert!(!again.status.success(), "{again:?}");
+    assert!(String::from_utf8_lossy(&again.stderr).contains("already exists"));
+    assert_eq!(
+        std::fs::read_to_string(fixture.root.join("out.html")).expect("page"),
+        page
+    );
+
+    for args in [
+        vec!["last", "--html", "--json"],
+        vec!["last", "a.html", "b.html", "--html"],
+        vec!["last", "out2.jsonl"],
+    ] {
+        let out = fixture.export(&args);
+        assert!(!out.status.success(), "{args:?}: {out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+    }
+}

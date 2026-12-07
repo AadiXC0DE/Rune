@@ -1,3 +1,6 @@
 # Prompt snapshots are compared byte for byte, so they keep LF line endings on
 # every checkout, Windows included.
 crates/rune-context/src/snapshots/*.txt text eol=lf
+
+# The expected HTML export page is compared byte for byte.
+crates/rune/tests/fixtures/session_export.html text eol=lf

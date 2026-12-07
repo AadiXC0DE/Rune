@@ -5203,7 +5203,14 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                             &host.session_id_name(),
                             recorder.title().as_deref(),
                             history.turns(),
-                            |out| recorder.export_jsonl(out),
+                            |format| {
+                                if format == ExportFormat::Html {
+                                    return recorder.export_html().map(String::into_bytes);
+                                }
+                                let mut bytes = Vec::new();
+                                recorder.export_jsonl(&mut bytes)?;
+                                Ok(bytes)
+                            },
                         ));
                     }
                     Handled::Retry => match lock_value(&host.last_failed).clone() {
@@ -10179,7 +10186,7 @@ fn copy_command(
 }
 
 /// The part of a call's arguments a one-line summary names.
-fn call_subject(arguments: &str) -> String {
+pub(crate) fn call_subject(arguments: &str) -> String {
     let value: serde_json::Value = serde_json::from_str(arguments).unwrap_or_default();
     ["path", "command", "pattern", "url", "query", "source"]
         .iter()
@@ -10262,28 +10269,62 @@ fn export_markdown(
     out
 }
 
-/// Runs `/export [path] [--json]`: writes the conversation as Markdown, or the
-/// event log as JSON lines, to a new file in the workspace.
+/// What `/export` writes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ExportFormat {
+    /// The conversation as Markdown.
+    Markdown,
+    /// The event log as JSON lines.
+    Jsonl,
+    /// The session as one self-contained HTML page.
+    Html,
+}
+
+/// Runs `/export [html] [path] [--json | --html]`: writes the conversation as
+/// Markdown, the event log as JSON lines, or the session as one HTML page, to
+/// a new file in the workspace. A path ending in `.html` also picks HTML.
 fn export_command(
     arguments: &str,
     workspace: &Utf8Path,
     session_id: &str,
     title: Option<&str>,
     turns: &[rune_agent::history::Turn],
-    events: impl FnOnce(&mut Vec<u8>) -> Result<()>,
+    saved: impl FnOnce(ExportFormat) -> Result<Vec<u8>>,
 ) -> String {
-    let mut json = false;
+    const USAGE: &str = "usage: /export [html] [path] [--json | --html]";
+    let mut format = None;
     let mut named = None;
-    for word in arguments.split_whitespace() {
-        if word == "--json" {
-            json = true;
-        } else if named.is_none() {
-            named = Some(word);
-        } else {
-            return "usage: /export [path] [--json]".to_owned();
+    for (index, word) in arguments.split_whitespace().enumerate() {
+        let chosen = match word {
+            "--json" => Some(ExportFormat::Jsonl),
+            "--html" => Some(ExportFormat::Html),
+            "html" if index == 0 => Some(ExportFormat::Html),
+            _ => None,
+        };
+        match chosen {
+            Some(chosen) if format.is_none_or(|format| format == chosen) => format = Some(chosen),
+            Some(_) => return USAGE.to_owned(),
+            None if named.is_none() => named = Some(word),
+            None => return USAGE.to_owned(),
         }
     }
-    let extension = if json { "jsonl" } else { "md" };
+    let format = format.unwrap_or_else(|| {
+        let html = named.is_some_and(|name| {
+            Utf8Path::new(name)
+                .extension()
+                .is_some_and(|extension| matches!(extension, "html" | "htm"))
+        });
+        if html {
+            ExportFormat::Html
+        } else {
+            ExportFormat::Markdown
+        }
+    });
+    let extension = match format {
+        ExportFormat::Markdown => "md",
+        ExportFormat::Jsonl => "jsonl",
+        ExportFormat::Html => "html",
+    };
     let path = named.map_or_else(
         || workspace.join(format!("rune-session-{session_id}.{extension}")),
         |name| {
@@ -10302,14 +10343,12 @@ fn export_command(
     if path.exists() {
         return format!("{shown} exists; name another file");
     }
-    let bytes = if json {
-        let mut bytes = Vec::new();
-        if let Err(err) = events(&mut bytes) {
-            return error_note(&err);
-        }
-        bytes
-    } else {
-        export_markdown(title, session_id, turns).into_bytes()
+    let bytes = match format {
+        ExportFormat::Markdown => export_markdown(title, session_id, turns).into_bytes(),
+        ExportFormat::Jsonl | ExportFormat::Html => match saved(format) {
+            Ok(bytes) => bytes,
+            Err(err) => return error_note(&err),
+        },
     };
     let written = std::fs::OpenOptions::new()
         .write(true)
@@ -13091,7 +13130,7 @@ enum Handled {
     Copy(String),
     /// Show the changes this session made, under a path when one is given.
     Diff(Option<String>),
-    /// Write the conversation to a file, as Markdown or as the event log.
+    /// Write the conversation to a file, as Markdown, the event log, or HTML.
     Export(String),
     /// Start a fresh conversation in this terminal.
     NewSession,

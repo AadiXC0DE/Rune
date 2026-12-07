@@ -638,6 +638,17 @@ impl Recorder {
         load_read_only(self.store.dir())?.export_jsonl(out)
     }
 
+    /// The session as one HTML page, as `rune session export --html` writes it.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the log cannot be read.
+    pub fn export_html(&self) -> Result<String> {
+        Ok(crate::html_export::render(&load_read_only(
+            self.store.dir(),
+        )?))
+    }
+
     /// Returns true when the session has no title yet.
     #[must_use]
     pub fn title_is_unset(&self) -> bool {
