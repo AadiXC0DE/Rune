@@ -171,7 +171,10 @@ pub fn connect_interactive(
         return Ok(None);
     }
     let trust = if entries.iter().any(|(_, _, source)| *source == "project") {
-        Some(TrustStore::load(&paths.trust_file())?)
+        Some((
+            TrustStore::load(&paths.trust_file())?,
+            crate::project_trust::load(paths)?,
+        ))
     } else {
         None
     };
@@ -185,10 +188,16 @@ pub fn connect_interactive(
         // Filter before expansion or environment reads. Neither full-access
         // tool policy nor offline mode grants project startup trust.
         if source == "project"
-            && trust
-                .as_ref()
-                .is_none_or(|trust| decision(trust, &workspace, &name) != Decision::Approved)
+            && trust.as_ref().is_none_or(|(trust, approvals)| {
+                decision(trust, approvals, &workspace, &name, &entry) != Decision::Approved
+            })
         {
+            if trust
+                .as_ref()
+                .is_some_and(|(trust, _)| workspace_approves(trust, &workspace, &name))
+            {
+                warnings.push(changed_warning(&name));
+            }
             continue;
         }
         if !matches!(transport, "stdio" | "http" | "sse")
@@ -336,10 +345,11 @@ pub fn login_server(
         .ok_or_else(|| unknown_server(name))?;
     if source == "project" {
         let trust = TrustStore::load(&paths.trust_file())?;
-        if decision(&trust, &workspace, name) != Decision::Approved {
+        let approvals = crate::project_trust::load(paths)?;
+        if decision(&trust, &approvals, &workspace, name, &entry) != Decision::Approved {
             return Err(RuneError::new(
                 ErrorCode::PermissionDenied,
-                format!("MCP server {name} in .mcp.json is not approved"),
+                refusal(&trust, &workspace, name),
             )
             .with_hint("review it with rune projects status"));
         }
@@ -483,10 +493,11 @@ pub fn call(
         })?;
     if source == "project" {
         let trust = TrustStore::load(&paths.trust_file())?;
-        if decision(&trust, &workspace, name) != Decision::Approved {
+        let approvals = crate::project_trust::load(paths)?;
+        if decision(&trust, &approvals, &workspace, name, &entry) != Decision::Approved {
             return Err(RuneError::new(
                 ErrorCode::PermissionDenied,
-                format!("MCP server {name} in .mcp.json is not approved"),
+                refusal(&trust, &workspace, name),
             )
             .with_hint("review it with rune projects status, then run rune projects approve"));
         }
@@ -841,11 +852,22 @@ impl McpDirectory for ClientDirectory {
     }
 }
 
-fn decision(trust: &TrustStore, workspace: &Utf8Path, name: &str) -> Decision {
-    if trust.is_trusted(workspace)
-        || trust
-            .approved_entries(workspace)
-            .contains(&format!("server:{name}"))
+/// Whether a project server may start: the workspace was approved, and the
+/// server's definition is the one approved. Approval is bound to what the
+/// server runs, not to its name, so a changed command needs approval again.
+fn decision(
+    trust: &TrustStore,
+    approvals: &crate::project_trust::Approvals,
+    workspace: &Utf8Path,
+    name: &str,
+    entry: &Value,
+) -> Decision {
+    if workspace_approves(trust, workspace, name)
+        && approvals.server_approved(
+            workspace,
+            name,
+            &crate::project_trust::definition_digest(entry),
+        )
     {
         Decision::Approved
     } else if trust.decision(workspace) == Some(WorkspaceTrust::Rejected) {
@@ -853,6 +875,46 @@ fn decision(trust: &TrustStore, workspace: &Utf8Path, name: &str) -> Decision {
     } else {
         Decision::Pending
     }
+}
+
+/// Whether the workspace's recorded decision covers the server by name.
+fn workspace_approves(trust: &TrustStore, workspace: &Utf8Path, name: &str) -> bool {
+    trust.is_trusted(workspace)
+        || trust
+            .approved_entries(workspace)
+            .contains(&format!("server:{name}"))
+}
+
+/// Why a project server may not run: never approved, or changed since.
+fn refusal(trust: &TrustStore, workspace: &Utf8Path, name: &str) -> String {
+    if workspace_approves(trust, workspace, name) {
+        format!("MCP server {name} in .mcp.json changed since it was approved")
+    } else {
+        format!("MCP server {name} in .mcp.json is not approved")
+    }
+}
+
+/// The note for a server approved by name whose definition has changed since.
+fn changed_warning(name: &str) -> String {
+    format!(
+        "MCP server {name} in .mcp.json changed since it was approved and was not started; \
+         review it with rune projects status, then run rune projects approve"
+    )
+}
+
+/// The definition digest of every project server, by name, for recording an
+/// approval of the file as it is now.
+pub fn project_server_digests(
+    workspace: &Utf8Path,
+    settings: &Settings,
+) -> Result<BTreeMap<String, String>> {
+    Ok(project_entries(workspace, settings)?
+        .into_iter()
+        .map(|(name, entry)| {
+            let digest = crate::project_trust::definition_digest(&entry);
+            (name, digest)
+        })
+        .collect())
 }
 
 fn transport_kind(entry: &Value) -> &str {
@@ -1022,6 +1084,7 @@ pub fn run(
         return empty_report(report, selected);
     }
     let trust = TrustStore::load(&paths.trust_file())?;
+    let approvals = crate::project_trust::load(paths)?;
     if let Some(name) = selected
         && !entries.iter().any(|(declared, _, _)| declared == name)
     {
@@ -1034,6 +1097,7 @@ pub fn run(
         let scope = Scope {
             workspace: &workspace,
             trust: &trust,
+            approvals: &approvals,
             settings,
             paths,
             checking,
@@ -1070,11 +1134,13 @@ pub fn doctor_servers(
         return Ok(Vec::new());
     }
     let trust = TrustStore::load(&paths.trust_file())?;
+    let approvals = crate::project_trust::load(paths)?;
     let mut servers = Vec::new();
     for (name, entry, source) in entries {
         let scope = Scope {
             workspace: &workspace,
             trust: &trust,
+            approvals: &approvals,
             settings,
             paths,
             checking: true,
@@ -1109,6 +1175,7 @@ fn empty_report(report: Report, selected: Option<&str>) -> Result<Report> {
 struct Scope<'a> {
     workspace: &'a Utf8Path,
     trust: &'a TrustStore,
+    approvals: &'a crate::project_trust::Approvals,
     settings: &'a Settings,
     paths: &'a Paths,
     checking: bool,
@@ -1118,6 +1185,7 @@ fn inspect(name: &str, entry: &Value, source: &'static str, scope: Scope<'_>) ->
     let Scope {
         workspace,
         trust,
+        approvals,
         settings,
         paths,
         checking,
@@ -1126,7 +1194,7 @@ fn inspect(name: &str, entry: &Value, source: &'static str, scope: Scope<'_>) ->
     let decision = if source == "user" {
         Decision::Approved
     } else {
-        decision(trust, workspace, name)
+        decision(trust, approvals, workspace, name, entry)
     };
     let kind = transport_kind(entry);
     let transport = match kind {
@@ -1159,11 +1227,12 @@ fn inspect(name: &str, entry: &Value, source: &'static str, scope: Scope<'_>) ->
             timed_out: false,
         }),
     };
-    if decision != Decision::Approved {
-        return server;
-    }
+    // A disabled server runs nothing, whatever its approval says.
     if !server.enabled {
         server.status = "disabled";
+        return server;
+    }
+    if decision != Decision::Approved {
         return server;
     }
     if settings.offline && transport != "stdio" {

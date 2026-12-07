@@ -323,7 +323,11 @@ order with transport, trust, enabled/required flags, startup status and errors.
 It attempts each approved, enabled server independently, then closes it; no
 provider or agent turn is needed. Pending and rejected servers stay blocked,
 and `--offline` skips remote servers. Approve a workspace with
-`rune projects approve`. Listing succeeds even when individual servers fail.
+`rune projects approve`. The approval covers each server as defined at that
+moment: a later change to what a server runs (its command, arguments,
+environment or URL) leaves it pending until the workspace is approved again,
+and the session says so instead of starting it. Reordering a definition's keys
+changes nothing. Listing succeeds even when individual servers fail.
 Headers, environment values, commands and URLs are omitted from the report,
 and configured secrets are redacted from startup messages. Startup and operation
 waits use `mcp_startup_timeout_ms` and `mcp_operation_timeout_ms`.

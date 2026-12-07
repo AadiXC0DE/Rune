@@ -25,6 +25,9 @@ struct Record {
     hooks: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rules: Option<String>,
+    /// The digest of each approved MCP server definition, by server name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    servers: BTreeMap<String, String>,
 }
 
 /// Approved digests, keyed by canonical workspace.
@@ -62,6 +65,31 @@ pub fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+/// The digest of a JSON definition with its object keys in sorted order, so
+/// reordering a definition's keys keeps its approval while any change to a
+/// value, such as the command a server runs, needs approval again.
+#[must_use]
+pub fn definition_digest(value: &serde_json::Value) -> String {
+    fn sorted(value: &serde_json::Value) -> serde_json::Value {
+        match value {
+            serde_json::Value::Object(map) => {
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                serde_json::Value::Object(
+                    keys.into_iter()
+                        .filter_map(|key| map.get(key).map(|item| (key.clone(), sorted(item))))
+                        .collect(),
+                )
+            }
+            serde_json::Value::Array(items) => {
+                serde_json::Value::Array(items.iter().map(sorted).collect())
+            }
+            other => other.clone(),
+        }
+    }
+    digest(sorted(value).to_string().as_bytes())
+}
+
 fn key(workspace: &Utf8Path) -> String {
     canonical_workspace(workspace).into_string()
 }
@@ -91,6 +119,22 @@ impl Approvals {
     /// Approves the rules file with this digest for the workspace.
     pub fn approve_rules(&mut self, workspace: &Utf8Path, digest: &str) {
         self.workspaces.entry(key(workspace)).or_default().rules = Some(digest.to_owned());
+    }
+
+    /// Whether the MCP server `name` is approved for the workspace with the
+    /// definition this digest names.
+    pub fn server_approved(&self, workspace: &Utf8Path, name: &str, digest: &str) -> bool {
+        self.workspaces
+            .get(&key(workspace))
+            .and_then(|record| record.servers.get(name))
+            .map(String::as_str)
+            == Some(digest)
+    }
+
+    /// Records the approved MCP server definitions for the workspace,
+    /// replacing any earlier set: an approval covers the file as it is now.
+    pub fn approve_servers(&mut self, workspace: &Utf8Path, servers: BTreeMap<String, String>) {
+        self.workspaces.entry(key(workspace)).or_default().servers = servers;
     }
 
     /// Clears every approval of the workspace.
@@ -238,6 +282,28 @@ mod tests {
             ProjectHooks::Present { digest, hooks } => (digest, hooks),
             _ => panic!("expected a usable hooks file"),
         }
+    }
+
+    #[test]
+    fn a_server_definition_digest_ignores_key_order_but_not_values() {
+        let one =
+            serde_json::json!({"command": "node", "args": ["a.js"], "env": {"B": "1", "A": "2"}});
+        let reordered =
+            serde_json::json!({"env": {"A": "2", "B": "1"}, "args": ["a.js"], "command": "node"});
+        let changed =
+            serde_json::json!({"command": "node", "args": ["b.js"], "env": {"A": "2", "B": "1"}});
+        assert_eq!(definition_digest(&one), definition_digest(&reordered));
+        assert_ne!(definition_digest(&one), definition_digest(&changed));
+
+        let (_dir, _paths, workspace) = fixture();
+        let mut approvals = Approvals::default();
+        approvals.approve_servers(
+            &workspace,
+            BTreeMap::from([("db".to_owned(), definition_digest(&one))]),
+        );
+        assert!(approvals.server_approved(&workspace, "db", &definition_digest(&reordered)));
+        assert!(!approvals.server_approved(&workspace, "db", &definition_digest(&changed)));
+        assert!(!approvals.server_approved(&workspace, "other", &definition_digest(&one)));
     }
 
     #[test]

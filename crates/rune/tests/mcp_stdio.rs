@@ -210,6 +210,22 @@ fn mcp_call_refuses_an_unapproved_project_server() {
     assert!(approve.status.success(), "{approve:?}");
     let (code, stdout, stderr) = outcome(&workspace.output(&["mcp", "call", "project", "search"]));
     assert_eq!((code, stdout.as_str()), (0, "found {}\n"), "{stderr}");
+    // Reordering the definition keeps the approval.
+    workspace.project(&serde_json::json!({
+        "mcpServers": {"project": {"args": [script], "command": "python3"}}
+    }));
+    let (code, _, stderr) = outcome(&workspace.output(&["mcp", "call", "project", "search"]));
+    assert_eq!(code, 0, "{stderr}");
+    // Changing what it runs does not: the approval named the old definition.
+    workspace.project(&serde_json::json!({
+        "mcpServers": {"project": {"command": "python3", "args": [script, "--other"]}}
+    }));
+    let (code, _, stderr) = outcome(&workspace.output(&["mcp", "call", "project", "search"]));
+    assert_eq!(code, 1, "{stderr}");
+    assert!(
+        stderr.contains("MCP server project in .mcp.json changed since it was approved"),
+        "{stderr}"
+    );
 }
 
 #[test]

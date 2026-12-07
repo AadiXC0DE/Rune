@@ -17,7 +17,6 @@ use std::time::{Duration, Instant};
 
 use camino::Utf8Path;
 use rune_core::paths::Paths;
-use rune_policy::trust::TrustStore;
 use serde_json::{Value, json};
 
 struct Workspace {
@@ -46,18 +45,11 @@ impl Workspace {
     }
 
     fn approve(&self, names: &[&str]) {
-        let mut store = TrustStore::new();
-        store.approve_entries(
-            &Utf8Path::from_path(self.dir.path())
-                .expect("utf8")
-                .canonicalize_utf8()
-                .expect("canonical"),
-            &names
-                .iter()
-                .map(|name| format!("server:{name}"))
-                .collect::<Vec<_>>(),
+        support::approve_project_servers(
+            &self.paths.state_root,
+            Utf8Path::from_path(self.dir.path()).expect("utf8"),
+            names,
         );
-        store.save(&self.paths.trust_file()).expect("save trust");
     }
 
     fn run(&self, args: &[&str]) -> Output {
@@ -582,8 +574,10 @@ fn check_respects_trust_disabled_and_offline_states_without_contact_or_expansion
     assert_state(&[], "blocked", "rejected");
     workspace.approve(&["remote"]);
     assert_state(&["--offline"], "offline", "approved");
+    // The approval named the old definition, so the edited one is pending
+    // again; disabled, it is still never contacted.
     workspace.configure(&json!({"remote": {"command": "${MISSING}", "enabled": false}}));
-    assert_state(&[], "disabled", "approved");
+    assert_state(&[], "disabled", "pending");
     assert_eq!(
         listener.accept().expect_err("no contact").kind(),
         std::io::ErrorKind::WouldBlock

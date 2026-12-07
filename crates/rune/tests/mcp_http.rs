@@ -111,12 +111,7 @@ fn sse_only_servers_get_a_clear_message() {
         config_root: root.join("config/rune"),
         data_root: root.join("data/rune"),
     };
-    let mut store = rune_policy::trust::TrustStore::new();
-    store.approve_entries(
-        &root.join("repo").canonicalize_utf8().expect("canonical"),
-        &["server:old".to_owned()],
-    );
-    store.save(&paths.trust_file()).expect("save trust");
+    support::approve_project_servers(&paths.state_root, &root.join("repo"), &["old"]);
     let output = rune_with_user_file(dir.path(), "")
         .args(["mcp", "check", "old", "--json"])
         .output()

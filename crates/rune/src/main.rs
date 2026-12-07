@@ -2006,6 +2006,14 @@ fn run_projects(
             }
             approve_project_hooks(paths, &canonical, &project_hooks, launch, output)?;
             approve_project_rules(paths, &canonical, &project, launch, output)?;
+            // The servers are approved as defined now; a changed definition
+            // needs this command again before it starts.
+            let mut approvals = project_trust::load(paths)?;
+            approvals.approve_servers(
+                &canonical,
+                mcp::project_server_digests(&canonical, &project)?,
+            );
+            approvals.save(paths)?;
         }
         "reject" => {
             store.reject(&canonical);

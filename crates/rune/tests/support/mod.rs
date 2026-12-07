@@ -137,3 +137,69 @@ pub fn python_script(script: &str) -> String {
         "def child_environment(environment):\n    environment.update({environment})\n    return environment\n\n{DRAIN_WAIT}\n{script}"
     )
 }
+
+/// Approves some of a workspace's project MCP servers the way `rune projects
+/// approve` records an approval: the server names in the trust records, and
+/// the digest of each definition in `.mcp.json` as it is now, so a later
+/// change to a definition needs approval again.
+pub fn approve_project_servers(
+    state_root: &camino::Utf8Path,
+    workspace: &camino::Utf8Path,
+    names: &[&str],
+) {
+    use sha2::Digest as _;
+
+    fn sorted(value: &serde_json::Value) -> serde_json::Value {
+        match value {
+            serde_json::Value::Object(map) => {
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                serde_json::Value::Object(
+                    keys.into_iter()
+                        .map(|key| (key.clone(), sorted(&map[key])))
+                        .collect(),
+                )
+            }
+            serde_json::Value::Array(items) => {
+                serde_json::Value::Array(items.iter().map(sorted).collect())
+            }
+            other => other.clone(),
+        }
+    }
+
+    let workspace = workspace.canonicalize_utf8().expect("canonical workspace");
+    let paths = rune_core::paths::Paths {
+        state_root: state_root.to_owned(),
+        config_root: state_root.join("unused-config"),
+        data_root: state_root.join("unused-data"),
+    };
+    let mut store = rune_policy::trust::TrustStore::new();
+    store.approve_entries(
+        &workspace,
+        &names
+            .iter()
+            .map(|name| format!("server:{name}"))
+            .collect::<Vec<_>>(),
+    );
+    store.save(&paths.trust_file()).expect("save trust");
+
+    let document: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(workspace.join(".mcp.json")).expect("read .mcp.json"),
+    )
+    .expect("parse .mcp.json");
+    let servers: serde_json::Map<String, serde_json::Value> = names
+        .iter()
+        .filter_map(|name| {
+            let definition = document["mcpServers"].get(*name)?;
+            let digest = format!("{:x}", sha2::Sha256::digest(sorted(definition).to_string()));
+            Some(((*name).to_owned(), serde_json::Value::String(digest)))
+        })
+        .collect();
+    let approvals = serde_json::json!({ workspace.as_str(): { "servers": servers } });
+    std::fs::create_dir_all(state_root).expect("state root");
+    std::fs::write(
+        state_root.join("project-approvals.json"),
+        approvals.to_string(),
+    )
+    .expect("write approvals");
+}
