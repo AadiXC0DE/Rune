@@ -196,10 +196,11 @@ pub fn approve_project_servers(
         })
         .collect();
     let approvals = serde_json::json!({ workspace.as_str(): { "servers": servers } });
-    std::fs::create_dir_all(state_root).expect("state root");
-    std::fs::write(
-        state_root.join("project-approvals.json"),
-        approvals.to_string(),
+    // Written as Rune writes it: private, which Rune checks on Unix.
+    rune_core::paths::create_dir_private(state_root).expect("state root");
+    rune_core::paths::write_private(
+        &state_root.join("project-approvals.json"),
+        &approvals.to_string(),
     )
     .expect("write approvals");
 }
