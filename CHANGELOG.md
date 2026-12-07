@@ -286,6 +286,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Fixed
 
+- On Linux, the sandbox helper (`bwrap`) is looked up only in the system
+  directories and absolute `PATH` entries outside the workspace. A repository
+  that shipped its own `bwrap`, with `.` or a relative directory on `PATH`,
+  could otherwise have had it run outside the sandbox for every command.
 - An editor or SDK connected over ACP now sees what a built-in tool returned
   (a command's output, a file's text) on the call's completed update, as a
   replayed session already showed, rather than only that the call completed.

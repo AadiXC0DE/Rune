@@ -1224,11 +1224,9 @@ impl Sandbox for LinuxSandbox {
             }
             return Err(unavailable(self.name(), &self.support));
         }
-        let Some(helper) = self
-            .helper
-            .clone()
-            .or_else(|| find_on_path(NAMESPACE_HELPER))
-        else {
+        // The helper found at detection is the only one run: looking it up
+        // again here could find a different program than the one probed.
+        let Some(helper) = self.helper.clone() else {
             return Err(unavailable(self.name(), &self.support));
         };
         Ok(PreparedCommand {
@@ -1238,13 +1236,37 @@ impl Sandbox for LinuxSandbox {
     }
 }
 
-/// Looks a program up on `PATH`.
+/// Directories a system's own copy of the namespace helper is installed in,
+/// tried before `PATH`.
+const SYSTEM_HELPER_DIRS: &[&str] = &["/usr/bin", "/bin", "/usr/local/bin"];
+
+/// Looks the sandbox helper up, refusing any copy a repository could supply.
+///
+/// The helper runs outside the sandbox it builds, so a program named `bwrap`
+/// in the workspace would run with the user's full authority the moment a
+/// command is wrapped. Only absolute directories outside the current directory
+/// are searched, and the system directories come first.
 fn find_on_path(program: &str) -> Option<Utf8PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).find_map(|dir| {
-        let candidate = Utf8PathBuf::from_path_buf(dir.join(program)).ok()?;
-        candidate.is_file().then_some(candidate)
-    })
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let cwd = std::env::current_dir().ok();
+    find_helper(program, &path, cwd.as_deref())
+}
+
+/// [`find_on_path`] with the search path and current directory given.
+fn find_helper(
+    program: &str,
+    path: &std::ffi::OsStr,
+    cwd: Option<&std::path::Path>,
+) -> Option<Utf8PathBuf> {
+    let system = SYSTEM_HELPER_DIRS.iter().map(std::path::PathBuf::from);
+    system
+        .chain(std::env::split_paths(path))
+        .filter(|dir| dir.is_absolute())
+        .filter(|dir| cwd.is_none_or(|cwd| !dir.starts_with(cwd)))
+        .find_map(|dir| {
+            let candidate = Utf8PathBuf::from_path_buf(dir.join(program)).ok()?;
+            candidate.is_file().then_some(candidate)
+        })
 }
 
 /// Reports what the namespace helper can do on this host.
@@ -1283,6 +1305,32 @@ fn probe_namespaces(helper: Option<&Utf8Path>) -> Support {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_helper_in_the_workspace_or_a_relative_directory_is_never_found() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("work");
+        let elsewhere = dir.path().join("tools");
+        for place in [&workspace, &elsewhere] {
+            std::fs::create_dir_all(place.join("bin")).expect("dir");
+            std::fs::write(place.join("bin").join("fake-helper"), "#!/bin/sh\n").expect("helper");
+        }
+        // A relative entry and one inside the workspace are both skipped.
+        let path = std::env::join_paths([
+            std::path::PathBuf::from("bin"),
+            workspace.join("bin"),
+            elsewhere.join("bin"),
+        ])
+        .expect("path");
+        let found = find_helper("fake-helper", &path, Some(&workspace)).expect("found");
+        assert_eq!(
+            found.as_std_path(),
+            elsewhere.join("bin").join("fake-helper")
+        );
+        // With only workspace copies on offer, nothing is found.
+        let only_workspace = std::env::join_paths([workspace.join("bin")]).expect("path");
+        assert!(find_helper("fake-helper", &only_workspace, Some(&workspace)).is_none());
+    }
     use std::collections::BTreeMap;
 
     /// A temporary home with the given directories created under it.
