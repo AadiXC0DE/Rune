@@ -12497,7 +12497,7 @@ fn theme_named(name: Option<&str>, light: bool, paths: &Paths) -> Result<Theme> 
 }
 
 /// What `/theme` says where no picker can be drawn.
-const THEME_USAGE: &str = "use /theme <name>: auto, dark, light, high-contrast, colorblind, ansi, or a file in the themes folder";
+const THEME_USAGE: &str = "use /theme <name>: auto, dark, light, high-contrast, colorblind, ansi, ember, fjord, moss, dusk, or a file in the themes folder";
 
 /// Lets the user pick a theme, previewing each highlighted one live.
 ///
@@ -13145,13 +13145,17 @@ fn choose_task(
 }
 
 /// The built-in theme names the picker offers, before the user's own files.
-const BUILTIN_THEME_NAMES: [&str; 6] = [
+const BUILTIN_THEME_NAMES: [&str; 10] = [
     "auto",
     "dark",
     "light",
     "high-contrast",
     "colorblind",
     "ansi",
+    "ember",
+    "fjord",
+    "moss",
+    "dusk",
 ];
 
 /// Returns the names `/theme` offers: the built-ins, then the stems of the

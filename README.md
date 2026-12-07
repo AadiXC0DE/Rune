@@ -674,6 +674,13 @@ uses terminal defaults, and terminal palette customization can affect indexed
 colors. `NO_COLOR`, including an empty value, suppresses colors even when
 high-contrast is selected. Accessible mode continues to produce colorless output.
 
+Four more palettes ship with Rune: `ember` (warm), `fjord` (cool), `moss`
+(green) and `dusk` (violet). Each has a dark and a light variant; the bare name
+follows the terminal's background and `-dark` or `-light` pins one, as in
+`theme = "fjord-light"`. Every text colour in them reads at 4.5:1 or better on
+the palette's own background, secondary text at 3:1, and a test keeps it so.
+`/theme` with no name opens a picker that previews each theme as it moves.
+
 Run `/help` to list commands and the active input bindings, including menu and
 transcript controls, cancellation precedence, and bracketed paste behavior.
 Line-input sessions report their input mode instead of composer shortcuts.

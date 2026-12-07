@@ -406,6 +406,49 @@ pub enum Base {
     Mono,
 }
 
+/// Named palettes shipped with Rune, each with a dark and a light variant, in
+/// the theme file format. A bare name follows the terminal's polarity;
+/// `<name>-dark` and `<name>-light` pin one variant.
+const PALETTES: &[(&str, &str, &str)] = &[
+    (
+        "ember",
+        include_str!("../themes/ember-dark.toml"),
+        include_str!("../themes/ember-light.toml"),
+    ),
+    (
+        "fjord",
+        include_str!("../themes/fjord-dark.toml"),
+        include_str!("../themes/fjord-light.toml"),
+    ),
+    (
+        "moss",
+        include_str!("../themes/moss-dark.toml"),
+        include_str!("../themes/moss-light.toml"),
+    ),
+    (
+        "dusk",
+        include_str!("../themes/dusk-dark.toml"),
+        include_str!("../themes/dusk-light.toml"),
+    ),
+];
+
+/// The names of the shipped palettes, in the order a picker lists them.
+pub const PALETTE_NAMES: [&str; 4] = ["ember", "fjord", "moss", "dusk"];
+
+/// The theme file text of a shipped palette, when `name` is one: a bare name
+/// takes the variant for `light`, a `-dark` or `-light` suffix pins it.
+fn palette_text(name: &str, light: bool) -> Option<&'static str> {
+    let (family, light) = match name.rsplit_once('-') {
+        Some((family, "dark")) => (family, false),
+        Some((family, "light")) => (family, true),
+        _ => (name, light),
+    };
+    PALETTES
+        .iter()
+        .find(|(known, _, _)| *known == family)
+        .map(|(_, dark, light_text)| if light { *light_text } else { *dark })
+}
+
 /// A palette of slot colors.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Theme {
@@ -611,6 +654,8 @@ impl Theme {
     /// Empty or `auto` follows the terminal polarity. `dark`, `light`,
     /// `high-contrast`, `colorblind`, `ansi`, `none`, `no-color` and `mono` are
     /// built in; the first three and the colourless names ignore the polarity.
+    /// The shipped palettes (`ember`, `fjord`, `moss`, `dusk`) follow it unless
+    /// suffixed `-dark` or `-light`.
     /// Any other name is `<name>.toml` in `config_themes`, then a theme file in
     /// `data_themes`, optionally suffixed `.json`. A name that does not exist
     /// falls back to the built-in theme, but a name that exists and cannot be
@@ -631,7 +676,11 @@ impl Theme {
             "colorblind" => return Ok(Self::builtin(Base::Colorblind { light })),
             "ansi" => return Ok(Self::builtin(Base::Ansi { light })),
             "none" | "no-color" | "mono" => return Ok(Self::no_color()),
-            _ => {}
+            lowered => {
+                if let Some(text) = palette_text(lowered, light) {
+                    return Self::parse_toml(text);
+                }
+            }
         }
         if let Some(theme) = load_toml(trimmed, config_themes)? {
             return Ok(theme);
@@ -1260,6 +1309,92 @@ mod tests {
                 assert_eq!(theme, Theme::high_contrast());
             }
         }
+    }
+
+    #[test]
+    fn every_shipped_palette_meets_the_text_contrast_rules() {
+        // Text reads at 4.5:1 or better on the palette's own page and code
+        // backgrounds, secondary text at 3:1, and the primary text on every
+        // diff background at 4.5:1.
+        let text = [
+            Slot::Fg,
+            Slot::Accent,
+            Slot::Error,
+            Slot::Success,
+            Slot::Link,
+            Slot::UserRail,
+            Slot::Keyword,
+            Slot::String,
+            Slot::Number,
+            Slot::Function,
+            Slot::Variable,
+            Slot::Operator,
+            Slot::Warning,
+            Slot::Heading,
+        ];
+        let syntax = [
+            Slot::Fg,
+            Slot::Keyword,
+            Slot::String,
+            Slot::Number,
+            Slot::Function,
+            Slot::Variable,
+            Slot::Operator,
+        ];
+        let rgb_of = |theme: &Theme, slot: Slot| match theme.get(slot) {
+            Color::Rgb(r, g, b) => (r, g, b),
+            other => panic!("{} is {other:?}, not a colour", slot.name()),
+        };
+        for name in PALETTE_NAMES {
+            for light in [false, true] {
+                let theme =
+                    Theme::parse_toml(palette_text(name, light).expect("shipped")).expect("parses");
+                assert_eq!(theme.base(), if light { Base::Light } else { Base::Dark });
+                let label = format!("{name} {}", if light { "light" } else { "dark" });
+                let check = |slot: Slot, on: Slot, least: f64| {
+                    let ratio = contrast(rgb_of(&theme, slot), rgb_of(&theme, on));
+                    assert!(
+                        ratio >= least,
+                        "{label}: {} on {} is {ratio:.2}:1, under {least}:1",
+                        slot.name(),
+                        on.name()
+                    );
+                };
+                for slot in text {
+                    check(slot, Slot::Bg, 4.5);
+                }
+                for slot in syntax {
+                    check(slot, Slot::CodeBg, 4.5);
+                }
+                for slot in [Slot::Dim, Slot::Comment] {
+                    check(slot, Slot::Bg, 3.0);
+                    check(slot, Slot::CodeBg, 3.0);
+                }
+                for surface in [
+                    Slot::DiffAddedBg,
+                    Slot::DiffRemovedBg,
+                    Slot::DiffAddedWord,
+                    Slot::DiffRemovedWord,
+                ] {
+                    check(Slot::Fg, surface, 4.5);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_shipped_palette_follows_the_terminal_unless_pinned() {
+        let dir = tempfile::tempdir().expect("dir");
+        let root = Utf8Path::from_path(dir.path()).expect("utf8");
+        let resolve = |name: &str, light: bool| {
+            Theme::try_resolve(Some(name), light, root, root).expect("theme")
+        };
+        assert_eq!(resolve("fjord", false).base(), Base::Dark);
+        assert_eq!(resolve("fjord", true).base(), Base::Light);
+        assert_eq!(resolve("FJORD-light", false).base(), Base::Light);
+        assert_eq!(resolve("fjord-dark", true).base(), Base::Dark);
+        assert_ne!(resolve("fjord", false), Theme::dark());
+        assert_eq!(palette_text("glacier", false), None);
     }
 
     #[test]
