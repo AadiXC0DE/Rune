@@ -1069,15 +1069,47 @@ fn start(
     // terminal is told so, and pagers and prompts are off.
     let environment =
         rune_exec::command_environment(&context.environment, matches!(input, Input::Pty { .. }));
-    let prepared =
-        rune_exec::command::prepare_shell(command, workspace, None, environment.clone())?;
+    let prepared = rune_exec::command::prepare_shell(command, workspace, None, environment)?;
+    spawn(
+        &prepared,
+        cap,
+        context,
+        input,
+        SpawnOptions {
+            streams: Streams::Merged,
+            leftovers: Leftovers::Keep,
+        },
+    )
+    .map_err(|err| {
+        let hint = match cwd {
+            Some(cwd) => format!("the command starts in `{cwd}`"),
+            None => String::from("the command starts in the workspace root"),
+        };
+        err.with_hint(hint)
+    })
+}
+
+/// Starts a prepared command in `prepared.cwd`, under the host sandbox, with
+/// exactly the prepared environment.
+///
+/// Every command a tool runs goes through here, so a command tool is confined
+/// by the same sandbox and sees the same environment as a shell command.
+/// Returns the process and whether the sandbox keeps it off the network.
+pub(crate) fn spawn(
+    prepared: &rune_exec::PreparedCommand,
+    cap: usize,
+    context: &ExecutionContext,
+    input: Input,
+    options: SpawnOptions,
+) -> Result<(Process, bool)> {
+    let workspace = &prepared.cwd;
     let policy = sandbox_policy(context);
     // Reaching outside the workspace and skipping the sandbox are different
     // questions, so the second is read from its own field rather than borrowed
     // from the first. A context that is not unconfined still goes through the
     // host backend, which is the path production takes.
     let backend = rune_exec::detect();
-    let wrapped = confined(&prepared, &policy, context, input, &*backend)?;
+    let wrapped = confined(prepared, &policy, context, input, &*backend)?;
     // Only a command the sandbox actually confines without network can blame
     // a failed connection on it; the unsandboxed fallback had network.
     let network_denied = context.sandboxed && !policy.network && backend.support().is_full();
@@ -1104,20 +1136,11 @@ fn start(
         &wrapped.argv,
         Some(start_in.as_std_path()),
         cap,
-        &environment,
+        &prepared.environment,
         input,
-        SpawnOptions {
-            streams: Streams::Merged,
-            leftovers: Leftovers::Keep,
-        },
+        options,
     )
-    .map_err(|err| {
-        let hint = match cwd {
-            Some(cwd) => format!("the command starts in `{cwd}`"),
-            None => String::from("the command starts in the workspace root"),
-        };
-        RuneError::from(err).with_hint(hint)
-    })
+    .map_err(RuneError::from)
     .map(|process| (process, network_denied))
 }
 
@@ -1255,7 +1278,7 @@ fn with_exit(check: CheckRun, exit: Exit) -> CheckRun {
 }
 
 /// Appends a stream's newest bytes past its retained head, with the gap.
-fn push_tail(body: &mut String, stream: &rune_exec::Buffer) {
+pub(crate) fn push_tail(body: &mut String, stream: &rune_exec::Buffer) {
     let (tail, skipped) = stream.tail();
     if tail.is_empty() {
         return;
@@ -1352,7 +1375,7 @@ fn render(
 const MIN_NOTE_BODY_BYTES: usize = 256;
 
 /// Returns the marker that states how much of an output survived the cut.
-fn marker(kept: usize, total: usize, cap: usize) -> String {
+pub(crate) fn marker(kept: usize, total: usize, cap: usize) -> String {
     format!("\n[output truncated: {kept} of {total} bytes retained, the cap is {cap} bytes]\n")
 }
 
@@ -1482,7 +1505,7 @@ fn seconds(ms: u64) -> String {
 }
 
 /// Waits for a process to end, or for the window to elapse.
-fn wait_for_exit(
+pub(crate) fn wait_for_exit(
     process: &Process,
     window: Duration,
     context: &ExecutionContext,

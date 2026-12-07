@@ -540,10 +540,10 @@ pub struct BackgroundTask {
 /// return an output, and they decide nothing about whether they may run.
 pub trait Tool: Send + Sync {
     /// Tool name, as advertised to the model.
-    fn name(&self) -> &'static str;
+    fn name(&self) -> &str;
 
     /// Description, bounded to 1024 bytes.
-    fn description(&self) -> &'static str;
+    fn description(&self) -> &str;
 
     /// JSON Schema for the arguments object.
     fn input_schema(&self) -> serde_json::Value;

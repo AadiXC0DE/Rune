@@ -548,7 +548,7 @@ mod tests {
         struct Renamed(Box<dyn Tool>);
 
         impl Tool for Renamed {
-            fn name(&self) -> &'static str {
+            fn name(&self) -> &str {
                 self.0.name()
             }
             fn description(&self) -> &'static str {
