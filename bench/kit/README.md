@@ -18,6 +18,10 @@ python3 bench/kit/meter.py --upstream URL --log FILE [...]
 python3 -m unittest discover -s bench/kit -p 'test_*.py'
 ```
 
+`--upstream` is the API's origin and any path before the version, without `/v1`: the meter
+forwards each request's own path, so `https://opencode.ai/zen/go` reaches
+`https://opencode.ai/zen/go/v1/chat/completions`.
+
 The runner needs Linux or macOS: task setup and verify commands are POSIX shell, and a run that
 times out is ended with its whole process group.
 
