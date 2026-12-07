@@ -457,6 +457,11 @@ impl Process {
             .as_ref()
             .map(std::fs::File::try_clone)
             .transpose()?;
+        // Linux ties the sandbox's parent-death signal to the spawning thread,
+        // and a session's command outlives the turn that started it.
+        #[cfg(target_os = "linux")]
+        let mut child = crate::keeper::spawn(spec)?;
+        #[cfg(not(target_os = "linux"))]
         let mut child = spec.spawn()?;
         // Assigned straight after the spawn, so what the child starts is in the
         // job too. A process started before this returns can escape it, which
@@ -466,7 +471,9 @@ impl Process {
             .and_then(|job| job.assign(&child).map(|()| job))
             .ok();
         // Command holds the parent's slave descriptors until dropped. Keeping
-        // them open would prevent EOF when the child's terminal closes.
+        // them open would prevent EOF when the child's terminal closes. On
+        // Linux the keeper has already dropped it.
+        #[cfg(not(target_os = "linux"))]
         drop(spec);
         let group = child.id();
         let stdout = child.stdout.take();

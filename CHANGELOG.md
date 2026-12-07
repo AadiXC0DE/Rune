@@ -247,6 +247,11 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Fixed
 
+- On Linux, a command a turn left running, such as a dev server or a watcher,
+  is no longer killed when the turn ends in the terminal. The sandbox asks for
+  the command to die with its parent, and Linux counts the thread that started
+  it as that parent; commands are now started from one thread that lives as
+  long as Rune.
 - Interrupting a turn while the provider has not answered yet stops it at
   once.
 - A shell call that names a command but no `action` runs it, where the tool
