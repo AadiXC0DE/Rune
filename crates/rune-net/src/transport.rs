@@ -2037,7 +2037,6 @@ mod tests {
     fn a_stream_that_goes_silent_after_starting_is_cut_and_keeps_its_text() {
         // One event, then nothing: the request fails as an incomplete stream
         // well before any total deadline, with the delivered text kept.
-        let (_release, released) = std::sync::mpsc::channel::<()>();
         struct StartedThenSilent {
             sent: bool,
             wait: std::sync::mpsc::Receiver<()>,
@@ -2056,6 +2055,7 @@ mod tests {
                 Ok(0)
             }
         }
+        let (_release, released) = std::sync::mpsc::channel::<()>();
         let started = Instant::now();
         let err = read_stream(
             Box::new(StartedThenSilent {
