@@ -1494,11 +1494,13 @@ impl StdioSession {
                     self.stdin = Some(stdin);
                     // A frame the pipe refused never reached the server whole.
                     self.unsent = result.is_err();
+                    // A server that exited before reading says why on its
+                    // diagnostics stream, which the error quotes.
                     return result.map_err(|err| {
-                        RuneError::new(
+                        self.with_stderr(RuneError::new(
                             ErrorCode::TransportFailure,
                             format!("could not write to server `{}`: {err}", self.server),
-                        )
+                        ))
                     });
                 }
                 Err(RecvTimeoutError::Timeout) => {}
