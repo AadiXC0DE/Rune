@@ -523,6 +523,13 @@ pub trait Host {
 
     /// Returns what to append to this step's last tool result. Called once per step after
     /// every result is final. The default appends nothing.
+    /// Called once for each note the harness adds to a turn, by kind:
+    /// `last_step`, `interrupted`, `output_limit`, `continue`,
+    /// `question_nudge`, `check_failed`, `verification`, `hook_continue`,
+    /// `judge_continue`, `stall` or `repeat`. Lets a run count what it was
+    /// told.
+    fn note_added(&self, _kind: &'static str) {}
+
     /// Whether each step's tool results end with the run's meter line.
     fn meters_steps(&self) -> bool {
         false
@@ -1336,7 +1343,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
             && u64::from(steps).saturating_add(1) == step_limit
             && !host.tools().is_empty();
         if last_step {
-            push_note(history, host, LAST_STEP_NOTE);
+            push_note(history, host, "last_step", LAST_STEP_NOTE);
         }
 
         steps = steps.saturating_add(1);
@@ -1449,7 +1456,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
             // step's text is joined to it.
             if outcome.interrupted && !last_step && host.objective_tokens_remaining() != Some(0) {
                 carried = text.clone();
-                push_user_note(history, host, INTERRUPTED_CONTINUE);
+                push_user_note(history, host, "interrupted", INTERRUPTED_CONTINUE);
                 continue;
             }
             // Steering that arrived while the last request was streaming gets a
@@ -1484,7 +1491,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                         text: NO_REPLY.to_owned(),
                     }]);
                 }
-                push_user_note(history, host, OUTPUT_LIMIT_RETRY);
+                push_user_note(history, host, "output_limit", OUTPUT_LIMIT_RETRY);
                 continue;
             }
             // A reply cut off after it said something is continued where it
@@ -1497,7 +1504,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
             {
                 continuations = continuations.saturating_add(1);
                 carried = text.clone();
-                push_note(history, host, CONTINUE_NOTE);
+                push_note(history, host, "continue", CONTINUE_NOTE);
                 continue;
             }
             // A turn that changed files and stopped of its own accord is told
@@ -1514,7 +1521,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                 && host.objective_tokens_remaining() != Some(0)
             {
                 question_nudged = true;
-                push_note(history, host, QUESTION_NUDGE);
+                push_note(history, host, "question_nudge", QUESTION_NUDGE);
                 continue;
             }
             if !last_step
@@ -1527,13 +1534,13 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                     && let Some(record) = verify::summarize(&calls, stall_noted).last_check
                 {
                     failure_noted = true;
-                    push_note(history, host, &check_failed_note(&record));
+                    push_note(history, host, "check_failed", &check_failed_note(&record));
                     host.emit(Event::VerificationRequested);
                     continue;
                 }
                 if verdict == Verification::Unverified && reminders > 0 {
                     reminders = reminders.saturating_sub(1);
-                    push_user_note(history, host, VERIFICATION_REMINDER);
+                    push_user_note(history, host, "verification", VERIFICATION_REMINDER);
                     host.emit(Event::VerificationRequested);
                     continue;
                 }
@@ -1541,7 +1548,12 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                     && let Some((name, message)) = host.turn_end(&text, hook_continues)
                 {
                     hook_continues = hook_continues.saturating_add(1);
-                    push_user_note(history, host, &hook_continue_note(&name, &message));
+                    push_user_note(
+                        history,
+                        host,
+                        "hook_continue",
+                        &hook_continue_note(&name, &message),
+                    );
                     continue;
                 }
             }
@@ -1618,6 +1630,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                     push_note(
                         history,
                         host,
+                        "judge_continue",
                         &judge_continue_note(&verdict.reason, &verdict.next),
                     );
                     continue;
@@ -1726,6 +1739,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
         if !stall_noted && let Some(appended) = note_stall(&mut calls, &mut results) {
             result_bytes = result_bytes.saturating_add(appended);
             stall_noted = true;
+            host.note_added("stall");
         }
 
         for result in &mut results {
@@ -2777,6 +2791,7 @@ fn repeat_pointer(
          result still holds. Call it once more only if you have reason to think it changed.",
         call.name
     ));
+    host.note_added("repeat");
     host.emit(Event::ToolStarted {
         call: call.clone(),
         activity,
@@ -4018,7 +4033,8 @@ fn position(len: usize) -> u64 {
 }
 
 /// Adds a harness note as [`History::push_harness_note`] does and journals it.
-fn push_note(history: &mut History, host: &dyn Host, text: &str) {
+fn push_note(history: &mut History, host: &dyn Host, kind: &'static str, text: &str) {
+    host.note_added(kind);
     let len = position(history.len());
     let joins = history
         .last()
@@ -4036,7 +4052,8 @@ fn push_note(history: &mut History, host: &dyn Host, text: &str) {
 }
 
 /// Adds a harness note as its own user turn and journals it.
-fn push_user_note(history: &mut History, host: &dyn Host, text: &str) {
+fn push_user_note(history: &mut History, host: &dyn Host, kind: &'static str, text: &str) {
+    host.note_added(kind);
     host.journal(&JournalEntry::Note {
         at: position(history.len()),
         placement: NotePlacement::UserTurn,

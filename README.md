@@ -796,7 +796,9 @@ Reaching the cap exits 3 with `limit_exceeded`; the last step's answer is the
 `final_output`. JSON reports the steps, summed usage, and each tool's
 `success` or `error` status, with its `action` for a tool that takes one
 (`run`, `interact` or `stop` for `shell`), so the polls of a running command
-can be counted. Usage includes `cache_read_tokens` and
+can be counted, and `notes` counts the notes the harness added by kind
+(`verification`, `question_nudge`, `check_failed`, `stall`, `repeat`,
+`continue`, `last_step` and others). Usage includes `cache_read_tokens` and
 `cache_write_tokens` when the provider reports them; both are parts of
 `input_tokens`.
 

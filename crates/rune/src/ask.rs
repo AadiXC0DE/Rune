@@ -650,6 +650,10 @@ pub struct JsonResult {
     /// Whether any changed path looks like a test file. Absent when `verification` is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tests_modified: Option<bool>,
+    /// Notes the harness added during the run, counted by kind, such as
+    /// `verification` or `question_nudge`. Absent when there were none.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub notes: std::collections::BTreeMap<&'static str, u32>,
     /// Files changed during the run, by the edit tools or by commands. Absent when `verification` is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub changed_files: Option<u32>,
@@ -739,6 +743,7 @@ impl JsonResult {
             experiment: None,
             verification: None,
             tests_modified: None,
+            notes: std::collections::BTreeMap::new(),
             changed_files: None,
             stall_notes: 0,
             judge: None,
@@ -845,6 +850,8 @@ struct AskHost<'a> {
     encoded_request: std::sync::Mutex<Option<String>>,
     /// Prices of the model, when known, to estimate what the run spends.
     prices: Option<rune_net::models_dev::Prices>,
+    /// Notes the harness added, counted by kind.
+    notes: std::sync::Mutex<std::collections::BTreeMap<&'static str, u32>>,
     /// Whether the cached catalog says the model takes images.
     vision: bool,
     /// Images tools returned, carried into every request.
@@ -1249,6 +1256,12 @@ impl Host for AskHost<'_> {
 
     fn meters_steps(&self) -> bool {
         self.settings.experiments.meter
+    }
+
+    fn note_added(&self, kind: &'static str) {
+        let mut notes = lock(&self.notes);
+        let count = notes.entry(kind).or_default();
+        *count = count.saturating_add(1);
     }
 
     fn step_cost(&self, usage: &Usage) -> Option<u64> {
@@ -1943,6 +1956,7 @@ pub fn run(
         step_cap,
         encoded_request: std::sync::Mutex::new(None),
         prices,
+        notes: std::sync::Mutex::new(std::collections::BTreeMap::new()),
         vision: crate::provider_setup::cached_vision(settings, paths).unwrap_or(false),
         tool_images: crate::attachments::ToolImages::default(),
         spent: std::sync::Mutex::new(None),
@@ -2238,6 +2252,7 @@ pub fn run(
             u32::try_from(changed.len()).unwrap_or(u32::MAX)
         }),
         stall_notes: outcome.checks.stall_notes,
+        notes: lock(&host.notes).clone(),
         judge: outcome.judge.as_ref().map(|report| JudgeJson {
             rounds: report.rounds,
             status: report.last_status.clone(),
@@ -2941,6 +2956,7 @@ mod tests {
             experiment: None,
             verification: Some("not_applicable"),
             tests_modified: Some(false),
+            notes: std::collections::BTreeMap::new(),
             changed_files: Some(0),
             stall_notes: 0,
             judge: None,

@@ -46,6 +46,8 @@ const SCENARIOS: &[&str] = &[
     "overflow_ladder",
     "question_nudge",
     "question_nudge_off",
+    "meter_on",
+    "meter_off",
     "deepseek_thinking_tools",
     "kimi_thinking_tools",
     "glm_thinking_tools",
@@ -196,7 +198,9 @@ fn three_test_runs() {
 
 #[test]
 fn repeat_read() {
-    run_scenario("repeat_read");
+    let report = run_scenario("repeat_read");
+    let result = report.result.expect("a result");
+    assert_eq!(result["notes"]["repeat"], 1, "{result}");
 }
 
 #[test]
@@ -275,6 +279,7 @@ fn failed_check_note() {
     assert_eq!(result["verification"], "failed", "{result}");
     assert_eq!(result["tests_modified"], false, "{result}");
     assert_eq!(result["changed_files"], 1, "{result}");
+    assert_eq!(result["notes"]["check_failed"], 1, "{result}");
 }
 
 #[test]
@@ -284,6 +289,7 @@ fn stall_same_failure() {
     let result = report.result.expect("a result");
     assert_eq!(result["stall_notes"], 1, "{result}");
     assert_eq!(result["verification"], "failed", "{result}");
+    assert_eq!(result["notes"]["stall"], 1, "{result}");
 }
 
 #[test]
@@ -456,12 +462,16 @@ fn hook_continue_windows() {
 #[test]
 fn question_nudge() {
     // A headless reply that ends on a question is told once to decide.
-    run_scenario("question_nudge");
+    let report = run_scenario("question_nudge");
+    let result = report.result.expect("a result");
+    assert_eq!(result["notes"]["question_nudge"], 1, "{result}");
 }
 
 #[test]
 fn question_nudge_off() {
-    run_scenario("question_nudge_off");
+    let report = run_scenario("question_nudge_off");
+    let result = report.result.expect("a result");
+    assert!(result.get("notes").is_none(), "{result}");
 }
 
 #[test]
