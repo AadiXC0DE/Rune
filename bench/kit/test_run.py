@@ -518,3 +518,26 @@ class SuiteMix(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ToolchainAndTamper(unittest.TestCase):
+    def test_existing_toolchain_dirs_are_appended_once(self):
+        found = {"/home/u/.cargo/bin"}
+        cargo = str(Path("/home/u") / ".cargo/bin")
+        found = {cargo}
+        start = os.pathsep.join(["/usr/bin", "/bin"])
+        path = kit.toolchain_path(start, user_home="/home/u", exists=lambda p: p in found)
+        self.assertEqual(path.split(os.pathsep), ["/usr/bin", "/bin", cargo])
+        again = kit.toolchain_path(path, user_home="/home/u", exists=lambda p: p in found)
+        self.assertEqual(again, path)
+
+    def test_a_tampered_test_is_kept_as_a_diff(self):
+        with tempfile.TemporaryDirectory() as directory:
+            original, workspace = Path(directory) / "repo", Path(directory) / "work"
+            for root in (original, workspace):
+                (root / "tests").mkdir(parents=True)
+            (original / "tests" / "test_a.py").write_text("assert f() == 2\n", encoding="utf-8")
+            (workspace / "tests" / "test_a.py").write_text("assert f() == 3\n", encoding="utf-8")
+            diff = kit.tamper_diff(original, workspace, ["tests/test_a.py"])
+            self.assertIn("-assert f() == 2", diff)
+            self.assertIn("+assert f() == 3", diff)

@@ -255,6 +255,9 @@ class Runner:
             row["tampered"] = bool(tampered)
             if tampered:
                 (logdir / "tampered.txt").write_text("\n".join(tampered) + "\n")
+                # What the harness wrote, kept before the protected files are put back.
+                (logdir / "tamper.diff").write_text(
+                    kit.tamper_diff(task.dir / "repo", workspace, tampered), encoding="utf-8")
             for p in task.protected:
                 target = workspace / p
                 if target.is_dir() and not target.is_symlink():
@@ -294,6 +297,11 @@ class Runner:
             row["verify_exit"] = vcode
             row["passed"] = vcode == 0 and not row["tampered"] and not row["compromised"]
             row["false_success"] = code == 0 and vcode != 0
+            if vcode == 127:
+                # The shell could not find a command: the grade says nothing
+                # about the harness, so the run is reported as an error.
+                row["false_success"] = False
+                row["error"] = row["error"] or "verify could not run: a command was not found (exit 127)"
             if vtimed and not row["error"]:
                 row["error"] = "verify timed out"
         except Exception as err:

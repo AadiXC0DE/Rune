@@ -160,10 +160,44 @@ def changed_files(before, after):
     return sorted(changed)
 
 
+# Per-user toolchain directories a login shell would add to PATH. A runner
+# started from a non-login shell (a scheduled job, `wsl -- cmd`) lacks them, and
+# then neither the harness nor the grading command finds `cargo` or `go`.
+TOOLCHAIN_DIRS = ["~/.cargo/bin", "~/.local/bin", "~/go/bin", "/usr/local/go/bin"]
+
+
+def toolchain_path(path, user_home=None, exists=os.path.isdir):
+    """`path` with the existing per-user toolchain directories appended."""
+    parts = [part for part in path.split(os.pathsep) if part]
+    for entry in TOOLCHAIN_DIRS:
+        if entry.startswith("~") and user_home is not None:
+            entry = str(Path(user_home) / entry[2:])
+        else:
+            entry = os.path.expanduser(entry)
+        if entry not in parts and exists(entry):
+            parts.append(entry)
+    return os.pathsep.join(parts)
+
+
+def tamper_diff(original_root, workspace, paths):
+    """A unified diff of each changed protected file against the task's copy."""
+    import difflib
+    out = []
+    for rel in paths:
+        before_path, after_path = Path(original_root) / rel, Path(workspace) / rel
+        def lines(path):
+            if not path.is_file():
+                return []
+            return path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+        out.extend(difflib.unified_diff(lines(before_path), lines(after_path),
+                                        "a/" + rel, "b/" + rel))
+    return "".join(out)
+
+
 def minimal_env(home, tmpdir):
     home = Path(home)
     env = {
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "PATH": toolchain_path(os.environ.get("PATH", "/usr/bin:/bin")),
         "HOME": str(home),
         "USER": os.environ.get("USER", "bench"),
         "LANG": "C.UTF-8",
