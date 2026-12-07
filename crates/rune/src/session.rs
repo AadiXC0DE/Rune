@@ -16545,6 +16545,41 @@ mod tests {
     }
 
     #[test]
+    fn export_picks_html_by_word_flag_or_extension() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_owned()).expect("utf8");
+        let run = |arguments: &str| {
+            let mut asked = None;
+            let note = export_command(arguments, &root, "abc", None, &[], |format| {
+                asked = Some(format);
+                Ok(b"<!doctype html>".to_vec())
+            });
+            (note, asked)
+        };
+        let (note, asked) = run("html");
+        assert_eq!(asked, Some(ExportFormat::Html), "{note}");
+        assert!(note.starts_with("wrote rune-session-abc.html ("), "{note}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("rune-session-abc.html")).expect("page"),
+            "<!doctype html>"
+        );
+        let (note, asked) = run("html page.html");
+        assert_eq!(asked, Some(ExportFormat::Html), "{note}");
+        assert!(note.starts_with("wrote page.html"), "{note}");
+        assert_eq!(run("other.htm").1, Some(ExportFormat::Html));
+        assert_eq!(run("third.txt --html").1, Some(ExportFormat::Html));
+        assert_eq!(run("log.jsonl --json").1, Some(ExportFormat::Jsonl));
+        let (note, asked) = run("notes.md");
+        assert_eq!(asked, None, "{note}");
+        assert!(note.starts_with("wrote notes.md"), "{note}");
+        for wrong in ["--json --html", "a.html b.html", "html --json"] {
+            let (note, asked) = run(wrong);
+            assert_eq!(asked, None, "{wrong}");
+            assert!(note.starts_with("usage: /export"), "{wrong}: {note}");
+        }
+    }
+
+    #[test]
     fn diff_lists_created_and_edited_files() {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = Utf8PathBuf::from_path_buf(dir.path().to_owned()).expect("utf8");
