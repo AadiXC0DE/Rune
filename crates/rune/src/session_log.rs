@@ -1246,7 +1246,10 @@ pub fn message_events(message: &rune_agent::history::Turn, turn: u64) -> Result<
                 origin: message.origin.clone(),
             })?,
         });
-        let text = message.text();
+        // The content above keeps the reply as the provider wrote it, for the
+        // model; the message is the text the terminal showed, without
+        // escape sequences or other control characters.
+        let text = rune_term::transcript::sanitize(&message.text());
         if !text.is_empty() {
             events.push(SessionEvent::AssistantMessage { turn, text });
         }
