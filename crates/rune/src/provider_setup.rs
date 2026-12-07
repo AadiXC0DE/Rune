@@ -924,7 +924,12 @@ pub fn endpoint(
             .iter()
             .any(|(own, _)| own.eq_ignore_ascii_case(header))
         {
-            endpoint = endpoint.with_header(*header, *value);
+            let value = if *value == providers::CONVERSATION {
+                providers::conversation_id()
+            } else {
+                value
+            };
+            endpoint = endpoint.with_header(*header, value);
         }
     }
     for (header, value) in configured {
@@ -1159,8 +1164,14 @@ mod tests {
             head.contains("\r\nauthorization: bearer gateway-secret\r\n"),
             "{detail}"
         );
+        // The session header names this conversation, never a constant.
+        let session = format!(
+            "\r\nx-opencode-session: {}\r\n",
+            providers::conversation_id().to_lowercase()
+        );
+        assert!(head.contains(&session), "{detail}");
         assert!(
-            head.contains("\r\nx-opencode-session: rune\r\n"),
+            !head.contains("\r\nx-opencode-session: rune\r\n"),
             "{detail}"
         );
         assert!(head.contains("\r\nuser-agent: my-tool/1\r\n"), "{detail}");

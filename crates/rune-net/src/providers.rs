@@ -86,6 +86,21 @@ impl ProviderGroup {
     }
 }
 
+/// A required header value that stands for this conversation: the endpoint
+/// builder replaces it with [`conversation_id`], so a gateway that routes and
+/// caches by conversation sees a stable value per conversation and a different
+/// one for each.
+pub const CONVERSATION: &str = "{conversation}";
+
+/// A random identifier for this process's conversation, the same on every
+/// request it makes. Not derived from anything about the user or the
+/// workspace.
+#[must_use]
+pub fn conversation_id() -> &'static str {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| format!("rune-{}", rune_core::id::SessionId::generate().as_str()))
+}
+
 impl KnownProvider {
     /// Returns the provider identity this entry selects.
     #[must_use]
@@ -276,7 +291,10 @@ pub const KNOWN_PROVIDERS: &[KnownProvider] = &[
         // Go routes by conversation and refuses a request without this rather
         // than degrading, so it is sent with every request rather than on the
         // ones that happen to carry a session.
-        required_headers: &[("user-agent", USER_AGENT), ("x-opencode-session", "rune")],
+        required_headers: &[
+            ("user-agent", USER_AGENT),
+            ("x-opencode-session", CONVERSATION),
+        ],
         review_model: None,
         models_dev_key: Some("opencode-go"),
         group: ProviderGroup::Gateway,
@@ -550,6 +568,15 @@ mod tests {
                 .any(|(name, _)| *name == "x-opencode-session"),
             "the subscription tier refuses a request without a session header"
         );
+    }
+
+    #[test]
+    fn the_conversation_value_is_random_per_process_and_stable_within_it() {
+        let first = conversation_id();
+        assert!(first.starts_with("rune-"), "{first}");
+        assert!(first.len() > "rune-".len() + 8, "{first}");
+        assert_eq!(conversation_id(), first);
+        assert_ne!(first, CONVERSATION);
     }
 
     #[test]

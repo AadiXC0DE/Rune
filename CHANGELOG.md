@@ -328,6 +328,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Fixed
 
+- The OpenCode Go preset sent the same session header, `rune`, for every
+  conversation of every user, although the gateway routes and caches by it. Each
+  Rune process now sends its own random value.
 - An MCP server that stopped during startup or a call was reported without
   its reason. The error now ends with the last of what the server printed, such
   as a missing token, with configured secrets redacted as before.
