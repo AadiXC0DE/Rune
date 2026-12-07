@@ -8,6 +8,17 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { createAgent, supported } from './index.js';
+import { readFileSync } from 'node:fs';
+
+test('the package is @rune-sh/web and shares the workspace version', () => {
+  const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
+  const cargo = readFileSync(new URL('../../Cargo.toml', import.meta.url), 'utf8');
+  const workspace = cargo.match(/^\[workspace\.package\][^[]*?^version\s*=\s*"([^"]+)"/ms);
+  assert.ok(workspace, 'Cargo.toml must declare workspace.package.version');
+  assert.equal(pkg.name, '@rune-sh/web');
+  assert.equal(pkg.version, workspace[1], 'the browser package follows the workspace version');
+  assert.equal(pkg.repository.directory, 'packaging/wasm');
+});
 
 const WASM = new URL('../../site/demo/rune.wasm', import.meta.url);
 const BASE_URL = 'https://model.invalid/v1';

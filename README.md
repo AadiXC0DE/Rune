@@ -1682,7 +1682,7 @@ cargo build --release -p rune-capi
 
 ### In the browser
 
-`packaging/wasm` is a package that runs the turn loop, compiled to WebAssembly
+`@rune-sh/web`, in `packaging/wasm`, is a package that runs the turn loop, compiled to WebAssembly
 (2.20 MiB), in a browser tab or in Node with no binary. `createAgent({ fetch,
 files, tools, model, instructions })` mounts `files` as an in-memory workspace,
 sends every model request through the `fetch` you pass, and offers your tools,

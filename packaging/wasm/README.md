@@ -1,4 +1,4 @@
-# rune in the browser
+# @rune-sh/web
 
 Rune's turn loop, compiled to WebAssembly, in a browser tab or in Node. The
 loop, the file tools, the permission rules and the provider dialects are the
@@ -7,7 +7,7 @@ sends model requests through a `fetch` you pass, and offers your own tools
 beside the built-in ones. The module is about 2.2 MiB.
 
 ```js
-import { createAgent } from './index.js';
+import { createAgent } from '@rune-sh/web';
 
 const agent = await createAgent({
   fetch,

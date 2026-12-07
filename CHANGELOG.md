@@ -6,7 +6,7 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Added
 
-- A browser and Node package in `packaging/wasm` that runs the turn loop as
+- `@rune-sh/web`, a browser and Node package in `packaging/wasm` that runs the turn loop as
   WebAssembly with no binary: `createAgent({ fetch, files, tools, model,
   instructions })` mounts an in-memory workspace, sends model requests through
   the given `fetch`, offers tools the caller runs (`name`, `description`,

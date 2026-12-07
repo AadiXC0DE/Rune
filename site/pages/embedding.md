@@ -12,7 +12,7 @@ what a person at the prompt gets.
 | Node session API | JavaScript programs with tools written in JavaScript | `rune rpc` underneath |
 | Rust crate `rune-sdk` | Rust programs, in process | Rust types |
 | C library `rune_capi` | C, C#, Swift, Go, Zig, Python `ctypes`, in process | The `rune rpc` messages, through a callback |
-| Browser package in `packaging/wasm` | Web pages and Node, with an in-memory workspace | JavaScript calls and events |
+| `@rune-sh/web`, the browser package in `packaging/wasm` | Web pages and Node, with an in-memory workspace | JavaScript calls and events |
 
 ## One command per job
 
@@ -90,7 +90,7 @@ pointer.
 
 ## In the browser
 
-`packaging/wasm` runs the same turn loop compiled to WebAssembly, about 2.2 MiB. `createAgent`
+`@rune-sh/web` (in `packaging/wasm`) runs the same turn loop compiled to WebAssembly, about 2.2 MiB. `createAgent`
 takes a `fetch` for the model endpoint, the workspace files, tools written in JavaScript and extra
 instructions, and returns an agent whose `prompt` streams events and whose `files()` returns the
 workspace after the edits. Node needs WebAssembly promise integration (Node 24 with
