@@ -1,4 +1,4 @@
-"""Writes the Scoop, winget and npm manifests of one release.
+"""Writes the Scoop, winget, npm and editor agent list manifests of one release.
 
     python3 packaging/render-manifests.py VERSION SHA256SUMS OUT_DIR
     python3 packaging/render-manifests.py --self-test
@@ -81,25 +81,81 @@ def winget(version, url, digest):
     }
 
 
+# The editor agent list names platforms its own way; each maps to the release
+# archive that runs there. The Linux archives are static, so the glibc and musl
+# entries share one.
+AGENT_TARGETS = [
+    ("darwin-aarch64", "aarch64-apple-darwin", "tar.gz", "./rune"),
+    ("darwin-x86_64", "x86_64-apple-darwin", "tar.gz", "./rune"),
+    ("linux-aarch64", "aarch64-unknown-linux-musl", "tar.gz", "./rune"),
+    ("linux-aarch64-musl", "aarch64-unknown-linux-musl", "tar.gz", "./rune"),
+    ("linux-x86_64", "x86_64-unknown-linux-musl", "tar.gz", "./rune"),
+    ("linux-x86_64-musl", "x86_64-unknown-linux-musl", "tar.gz", "./rune"),
+    ("windows-x86_64", WINDOWS_TARGET, "zip", "./rune.exe"),
+]
+
+
+def agent_entry(version, sums):
+    """The entry for the editor agent list: every platform the release built."""
+    binary = {}
+    for platform, target, extension, command in AGENT_TARGETS:
+        name = f"rune-{version}-{target}.{extension}"
+        if name not in sums:
+            continue
+        binary[platform] = {
+            "archive": f"{REPOSITORY}/releases/download/v{version}/{name}",
+            "cmd": command,
+            "args": ["acp"],
+            "sha256": sums[name],
+        }
+    if not binary:
+        raise SystemExit("render-manifests: SHA256SUMS names no archive for the agent list")
+    entry = {
+        "id": "rune",
+        "name": "Rune",
+        "version": version,
+        "description": DESCRIPTION,
+        "repository": REPOSITORY,
+        "website": REPOSITORY,
+        "authors": ["AadiXC0DE"],
+        "license": LICENSE,
+        "license_url": f"{REPOSITORY}/blob/main/LICENSE",
+        "distribution": {"binary": binary},
+    }
+    return json.dumps(entry, indent=2) + "\n"
+
+
+def write(path, text):
+    """Writes text with LF line ends on every platform, so output is byte-stable."""
+    path.write_text(text, encoding="utf-8", newline="\n")
+
+
 def npm(version, out):
-    package = json.loads((HERE / "npm" / "package.json").read_text())
+    package = json.loads((HERE / "npm" / "package.json").read_text(encoding="utf-8"))
     package["version"] = version
     (out / "bin").mkdir(parents=True)
-    (out / "package.json").write_text(json.dumps(package, indent=2) + "\n")
-    shutil.copyfile(HERE / "npm" / "bin" / "rune.js", out / "bin" / "rune.js")
+    write(out / "package.json", json.dumps(package, indent=2) + "\n")
+    # Every file the package lists is shipped, so the two cannot drift apart.
+    for listed in package.get("files", []):
+        source = HERE / "npm" / listed
+        (out / listed).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, out / listed)
     (out / "bin" / "rune.js").chmod(0o755)
-    shutil.copyfile(HERE / "npm" / "README.md", out / "README.md")
 
 
 def render(version, sums_text, out):
     version = version.lstrip("v")
     url, digest = windows_asset(version, digests(sums_text))
     (out / "scoop").mkdir(parents=True)
-    (out / "scoop" / "rune.json").write_text(scoop(version, url, digest))
+    write(out / "scoop" / "rune.json", scoop(version, url, digest))
     (out / "winget").mkdir()
     for name, text in winget(version, url, digest).items():
-        (out / "winget" / name).write_text(text)
+        write(out / "winget" / name, text)
     npm(version, out / "npm")
+    agent = out / "acp" / "rune"
+    agent.mkdir(parents=True)
+    write(agent / "agent.json", agent_entry(version, digests(sums_text)))
+    shutil.copyfile(HERE / "acp" / "icon.svg", agent / "icon.svg")
 
 
 def differing(left, right):

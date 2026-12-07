@@ -1,0 +1,49 @@
+{
+  "id": "rune",
+  "name": "Rune",
+  "version": "1.2.3",
+  "description": "A tiny, native coding agent harness.",
+  "repository": "https://github.com/AadiXC0DE/Rune",
+  "website": "https://github.com/AadiXC0DE/Rune",
+  "authors": [
+    "AadiXC0DE"
+  ],
+  "license": "Apache-2.0",
+  "license_url": "https://github.com/AadiXC0DE/Rune/blob/main/LICENSE",
+  "distribution": {
+    "binary": {
+      "darwin-aarch64": {
+        "archive": "https://github.com/AadiXC0DE/Rune/releases/download/v1.2.3/rune-1.2.3-aarch64-apple-darwin.tar.gz",
+        "cmd": "./rune",
+        "args": [
+          "acp"
+        ],
+        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "linux-x86_64": {
+        "archive": "https://github.com/AadiXC0DE/Rune/releases/download/v1.2.3/rune-1.2.3-x86_64-unknown-linux-musl.tar.gz",
+        "cmd": "./rune",
+        "args": [
+          "acp"
+        ],
+        "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "linux-x86_64-musl": {
+        "archive": "https://github.com/AadiXC0DE/Rune/releases/download/v1.2.3/rune-1.2.3-x86_64-unknown-linux-musl.tar.gz",
+        "cmd": "./rune",
+        "args": [
+          "acp"
+        ],
+        "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "windows-x86_64": {
+        "archive": "https://github.com/AadiXC0DE/Rune/releases/download/v1.2.3/rune-1.2.3-x86_64-pc-windows-msvc.zip",
+        "cmd": "./rune.exe",
+        "args": [
+          "acp"
+        ],
+        "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      }
+    }
+  }
+}

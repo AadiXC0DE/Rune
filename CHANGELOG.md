@@ -6,6 +6,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Added
 
+- Each release renders an entry for the editor agent list (`acp/rune/agent.json`
+  and a monochrome icon) from its checksums, naming the archive for every
+  platform, ready to submit.
 - `rune acp` answers an editor even before a provider is connected: the
   handshake offers a login the editor runs in a terminal (`rune acp --login`
   connects a provider and exits), and session requests are refused as needing
@@ -274,6 +277,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Fixed
 
+- The release's npm package now carries `bin/download.mjs`, which its
+  launcher loads; the rendered package listed the file but left it out, so the
+  package would have failed on its first run.
 - "Always allow in this project" for an interpreter running a script saves a
   rule that names the script, such as `python scripts/check.py*`, rather than
   `python*`, which would also have allowed `python -c` with any code. `cmd /c`,
