@@ -77,6 +77,13 @@ if [[ "${1:-}" != "--quick" ]]; then
         step "node session tests skipped: node is not installed"
     fi
 
+    if command -v node >/dev/null 2>&1; then
+        step "AI SDK harness adapter tests (against a scripted ACP server)"
+        node --test bindings/ai-sdk/*.test.mjs
+    else
+        step "AI SDK harness adapter tests skipped: node is not installed"
+    fi
+
     # The browser package needs JSPI: current Node has it, Node 24 behind a
     # flag that older versions reject, and older versions lack it.
     if command -v node >/dev/null 2>&1; then
