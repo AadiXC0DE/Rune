@@ -21225,6 +21225,17 @@ mod tests {
         let (theme, warning) = resolve_theme_for(&config, false, true);
         assert_eq!(theme, Theme::light());
         assert!(warning.is_none());
+        // A theme directory of its own: the shared fixture root is used by
+        // other tests running at the same time.
+        let dir = tempfile::tempdir().expect("temp");
+        let root = Utf8Path::from_path(dir.path()).expect("utf8");
+        config.paths = Paths::resolve(
+            Some(root.as_str()),
+            None,
+            None,
+            None,
+            Some(root.join("s").as_str()),
+        );
         let themes = config.paths.config_root.join("themes");
         std::fs::create_dir_all(&themes).expect("themes");
         std::fs::write(
