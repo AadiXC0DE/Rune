@@ -1706,6 +1706,35 @@ mod tests {
     }
 
     #[test]
+    fn a_grant_adds_one_exact_allow_and_leaves_every_written_rule_in_force() {
+        use rune_policy::decision::Outcome;
+        let mut rules = RuleSet::new();
+        rules.push(Rule::deny("shell", "rm *", Layer::User));
+        rules.push(Rule::ask("write_file", "migrations/*", Layer::Project));
+        let before: Vec<String> = rules.rules().iter().map(Rule::render).collect();
+        grant(&mut rules, "shell", Some("ls -la"));
+        let after: Vec<String> = rules.rules().iter().map(Rule::render).collect();
+        // The written rules keep their place and outcome; one rule is added.
+        assert_eq!(after.len(), before.len() + 1);
+        assert_eq!(after[..before.len()], before[..]);
+        let added = rules.rules().last().expect("the grant");
+        assert_eq!(added.layer, Layer::Session);
+        assert_eq!(added.outcome, Outcome::Allow);
+        assert_eq!(added.pattern, "ls -la");
+        assert_eq!(
+            rules
+                .evaluate("shell", "rm -rf build", Outcome::Ask)
+                .outcome,
+            Outcome::Deny
+        );
+        assert_eq!(
+            rules.evaluate("shell", "ls -la src", Outcome::Ask).outcome,
+            Outcome::Ask,
+            "the grant covers the exact command only"
+        );
+    }
+
+    #[test]
     fn model_changes_during_a_tool_batch_do_not_split_the_conversation() {
         let frames: Vec<_> = [
             SessionEvent::ToolCall {
