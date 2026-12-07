@@ -173,6 +173,9 @@ pub fn approve_project_servers(
         config_root: state_root.join("unused-config"),
         data_root: state_root.join("unused-data"),
     };
+    // The state directory is private, as Rune creates it, before anything
+    // is written into it.
+    rune_core::paths::create_dir_private(state_root).expect("state root");
     let mut store = rune_policy::trust::TrustStore::new();
     store.approve_entries(
         &workspace,
@@ -197,7 +200,6 @@ pub fn approve_project_servers(
         .collect();
     let approvals = serde_json::json!({ workspace.as_str(): { "servers": servers } });
     // Written as Rune writes it: private, which Rune checks on Unix.
-    rune_core::paths::create_dir_private(state_root).expect("state root");
     rune_core::paths::write_private(
         &state_root.join("project-approvals.json"),
         &approvals.to_string(),
