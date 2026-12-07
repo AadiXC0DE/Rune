@@ -42,7 +42,7 @@ rune-acp = { path = "crates/rune-acp", version = "0.1.17" }
 rune-sdk = { path = "crates/rune-sdk", version = "0.1.17" }
 # Never published: a path-only dependency is dropped from the published
 # manifests of the crates that test with it.
-rune-testkit = { path = "crates/rune-testkit" }
+rune-testkit = { path = "crates/rune-testkit", version = "0.1.17" }
 
 # Compression
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
