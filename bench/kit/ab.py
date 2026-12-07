@@ -126,6 +126,33 @@ def decide(diff, lo, hi, input_change, cost_change):
     return False, "not shown cheaper and not worse"
 
 
+COST_METRICS = ("cost", "input_tokens")
+
+
+def verdict_decision(metrics):
+    """(adopt, reason) from the paired verdicts of one comparison.
+
+    A candidate is adopted only on a tested result: a pass rate shown better,
+    or a cost or input-token saving shown better with the pass rate shown
+    non-inferior or equivalent. Anything short of that is unresolved, which
+    keeps the control and says that more tasks or trials are needed.
+    """
+    verdicts = {m["metric"]: m["verdict"] for m in metrics}
+    passing = verdicts.get("pass_rate")
+    if passing == "worse":
+        return False, "pass rate shown lower"
+    if passing == "better":
+        return True, "pass rate shown higher"
+    cheaper = [name for name in COST_METRICS if verdicts.get(name) == "better"]
+    dearer = [name for name in COST_METRICS if verdicts.get(name) == "worse"]
+    if cheaper and passing in ("non-inferior", "equivalent"):
+        return True, "%s shown lower, pass rate non-inferior" % " and ".join(
+            name.replace("_", " ") for name in cheaper)
+    if dearer:
+        return False, "%s shown higher" % " and ".join(name.replace("_", " ") for name in dearer)
+    return False, "unresolved: run more tasks or trials"
+
+
 def change(candidate, control):
     if candidate is None or not control:
         return None
@@ -160,7 +187,8 @@ def decision_block(control, candidate, stats, pair):
            fmt_change(input_change)),
         "  cost per solved %s -> %s (%s)"
         % (fmt_number(c["cost_per_solved"]), fmt_number(k["cost_per_solved"]), fmt_change(cost_change)),
-        "  decision        %s (%s)" % ("ADOPT" if adopt else "KEEP CONTROL", reason),
+        "  quick look      %s (%s); the paired verdicts below decide"
+        % ("adopt" if adopt else "keep control", reason),
     ])
     values = {"lo": lo, "hi": hi, "input_change": input_change, "cost_change": cost_change,
               "adopt": adopt, "reason": reason,
@@ -348,6 +376,9 @@ def render(data):
                 report.pvalue(m["p"]), m["verdict"],
             ])
         out += [report.table(head, body), ""]
+        if not comp["noise_check"]:
+            adopt, reason = verdict_decision(metrics)
+            out += ["Decision: %s (%s)." % ("ADOPT" if adopt else "KEEP CONTROL", reason), ""]
     return "\n".join(out)
 
 

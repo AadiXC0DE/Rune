@@ -147,3 +147,31 @@ class DryRunCase(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class VerdictDecision(unittest.TestCase):
+    def metrics(self, **verdicts):
+        return [{"metric": name, "verdict": value} for name, value in verdicts.items()]
+
+    def test_a_tested_saving_with_a_non_inferior_pass_rate_is_adopted(self):
+        adopt, reason = ab.verdict_decision(self.metrics(pass_rate="non-inferior", cost="better"))
+        self.assertTrue(adopt)
+        self.assertIn("cost", reason)
+
+    def test_an_untested_saving_is_not_adopted(self):
+        adopt, reason = ab.verdict_decision(self.metrics(pass_rate="unresolved", cost="better"))
+        self.assertFalse(adopt)
+        self.assertIn("unresolved", reason)
+
+    def test_a_lower_pass_rate_keeps_the_control_whatever_it_saves(self):
+        adopt, _ = ab.verdict_decision(self.metrics(pass_rate="worse", cost="better"))
+        self.assertFalse(adopt)
+
+    def test_a_higher_pass_rate_is_adopted(self):
+        adopt, _ = ab.verdict_decision(self.metrics(pass_rate="better", cost="unresolved"))
+        self.assertTrue(adopt)
+
+    def test_a_dearer_candidate_says_so(self):
+        adopt, reason = ab.verdict_decision(self.metrics(pass_rate="equivalent", cost="worse"))
+        self.assertFalse(adopt)
+        self.assertIn("cost shown higher", reason)
