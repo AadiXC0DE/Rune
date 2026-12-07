@@ -602,13 +602,42 @@ fn claude(compat: &mut EndpointCompat) {
     compat.tool_call_id = CallIdShape::ClaudeSafe;
 }
 
+/// What a DeepSeek or Kimi model needs back on every route: its reasoning in
+/// `reasoning_content` on each earlier assistant message, present even when
+/// empty. Without it a conversation with tools is refused.
+fn replay_reasoning_always(compat: &mut EndpointCompat) {
+    compat.reasoning_replay = ReasoningReplay::ReasoningContent;
+    compat.reasoning_always = true;
+}
+
+/// What a GLM model needs back on every route.
+fn replay_reasoning_content(compat: &mut EndpointCompat) {
+    compat.reasoning_replay = ReasoningReplay::ReasoningContent;
+}
+
+/// What a MiniMax model needs back on every route: its reasoning in the field
+/// it arrived in.
+fn replay_as_observed(compat: &mut EndpointCompat) {
+    compat.reasoning_replay = ReasoningReplay::AsObserved;
+}
+
 /// Builds one rule.
 const fn on(key: Key, apply: fn(&mut EndpointCompat)) -> EndpointRule {
     EndpointRule { key, apply }
 }
 
 /// The endpoint rules, applied in order; a later rule overwrites an earlier one.
+///
+/// The model family rules come first. A model needs its reasoning sent back
+/// whichever gateway or local server carries it, so the family sets how; a
+/// preset or host that is known to translate, such as a router with its own
+/// reasoning field, overrides it below. They set only the replay, never the
+/// vendor's thinking controls, which another route may not accept.
 const ENDPOINT_RULES: &[EndpointRule] = &[
+    on(Key::Family(Family::DeepSeek), replay_reasoning_always),
+    on(Key::Family(Family::Kimi), replay_reasoning_always),
+    on(Key::Family(Family::Glm), replay_reasoning_content),
+    on(Key::Family(Family::MiniMax), replay_as_observed),
     on(Key::Host("api.openai.com"), openai),
     on(Key::Preset("deepseek"), deepseek),
     on(Key::Host("api.deepseek.com"), deepseek),
@@ -1329,6 +1358,15 @@ mod tests {
         ("vercel", Some("https://ai-gateway.vercel.sh/v1"), "my-model", "prompt_cache_key", "false"),
         ("lmstudio", Some("http://127.0.0.1:1234/v1"), "my-model", "thinking_format", "reasoning_effort"),
         ("ollama", Some("http://localhost:11434/v1"), "my-model", "reasoning_replay", "none"),
+        // A family's replay holds on routes with no rule of their own.
+        ("opencode-go", None, "deepseek-v4.1-flash", "reasoning_replay", "reasoning_content"),
+        ("opencode-go", None, "deepseek-v4.1-flash", "reasoning_always", "true"),
+        ("opencode", None, "kimi-k3.1-pro", "reasoning_always", "true"),
+        ("vercel", Some("https://ai-gateway.vercel.sh/v1"), "zai/glm-5.3", "reasoning_replay", "reasoning_content"),
+        ("chat_completions", GENERIC, "minimax-m3.1", "reasoning_replay", "as_observed"),
+        ("ollama", Some("http://localhost:11434/v1"), "deepseek-r2:14b", "reasoning_replay", "reasoning_content"),
+        // The family never sets the vendor's thinking controls elsewhere.
+        ("opencode-go", None, "deepseek-v4.1-flash", "thinking_format", "reasoning_effort"),
         ("chat_completions", GENERIC, "my-model", "tool_call_id", "any"),
         ("chat_completions", GENERIC, "claude-opus-5-5", "family", "claude"),
         ("chat_completions", GENERIC, "claude-opus-5-5", "claude_thinking", "adaptive_always_on"),
@@ -1515,7 +1553,11 @@ mod tests {
             rule(&resolution, "thinking_format"),
             "user [providers.deepseek.compat]"
         );
-        assert_eq!(rule(&resolution, "reasoning_replay"), "preset deepseek");
+        // The model family sets the replay first; the preset agrees.
+        assert_eq!(
+            rule(&resolution, "reasoning_replay"),
+            "model family deepseek"
+        );
     }
 
     #[test]
