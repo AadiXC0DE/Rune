@@ -155,6 +155,26 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Changed
 
+- The `openai` preset speaks the Responses API, as documented, so GPT models
+  keep their reasoning between tool calls and fast mode is available. A model
+  or key stored for it by an earlier version is still found.
+  `chat_completions` remains the generic dialect for compatible endpoints.
+- Reasoning is sent back for DeepSeek, Kimi, GLM and MiniMax models on every
+  route, including gateways, generic endpoints and local servers, not only on
+  the vendor's own preset.
+- Command rules saved by "always allow", and the built-in check rules, end in a
+  space and `*`, and such a pattern also matches its words alone: `npx jest *`
+  covers `npx jest` and `npx jest --ci` but never `npx jestx`. `npx tsc` is no
+  longer allowed without asking.
+- File edits ask before changing files a program later runs on its own: git
+  hooks and configuration, CI workflows, editor and agent settings,
+  `.mcp.json`, `.envrc` and `.rune.toml`.
+- A project MCP server's approval covers its definition as it was approved; a
+  changed command, arguments, environment or URL leaves it pending until
+  `rune projects approve` runs again.
+- Windows up to 64,000 tokens hold back a quarter of the window for output, so
+  a 32,000-token window compacts at 24,000 tokens instead of 16,000, and the
+  compaction point never falls as the window grows.
 - Old tool results kept for `read_tool_result` use less memory. A saved
   session keeps about 8 MiB of them in memory and reads older ones back from
   their files; a run that saves nothing keeps up to 16 MiB instead of 64 MiB.
@@ -286,6 +306,24 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Fixed
 
+- `rune connect openai --model <id>` failed with "this provider has no default
+  endpoint".
+- A long turn stopped getting tool results once it had used its result budget,
+  even after compaction had freed it; the model then saw empty results. Long
+  runs of small tool calls also compacted again at every step.
+- On Anthropic, compaction re-read the whole conversation at the full input
+  price instead of from the cache.
+- An MCP server that sent a request during a call (`ping`, `roots/list`)
+  aborted or stalled the call; over HTTP, servers that keep a session rejected
+  every request after the first.
+- A response whose tool call had no identifier, or named the tool only in a
+  later chunk, failed; so did a reply of reasoning alone.
+- An empty 400 response to a small request was treated as a context overflow,
+  compacting the conversation for nothing and shrinking the window used for
+  every later request.
+- `rune uninstall` removed the binary it was started from even for a
+  development build, and with `--yes` would remove whatever directory
+  `RUNE_HOME` named; it now refuses both.
 - On Linux, the sandbox helper (`bwrap`) is looked up only in the system
   directories and absolute `PATH` entries outside the workspace. A repository
   that shipped its own `bwrap`, with `.` or a relative directory on `PATH`,
