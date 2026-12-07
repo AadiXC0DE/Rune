@@ -551,6 +551,12 @@ const WRITTEN: &[(&str, &str, &str, &str)] = &[
         "What Rune is used for, each with a working example.",
         "use-cases.md",
     ),
+    (
+        "network.html",
+        "Network",
+        "Every host Rune can contact, when, what it sends, and how to turn it off.",
+        "network.md",
+    ),
 ];
 
 /// Reads one hand-written page.
@@ -1082,6 +1088,7 @@ mod tests {
                 "# Embedding\n\nRun it `inside` programs.\n",
             ),
             ("site/pages/use-cases.md", "# Use cases\n\n- one\n- two\n"),
+            ("site/pages/network.md", "# Network\n\nNo telemetry.\n"),
             ("scripts/install.ps1", "Write-Output install\n"),
         ] {
             let path = dir.path().join(path);
@@ -1148,6 +1155,7 @@ mod tests {
         let index = file(&files, "site/docs/index.html");
         assert!(index.contains("embedding.html"), "{index}");
         assert!(index.contains("use-cases.html"), "{index}");
+        assert!(index.contains("network.html"), "{index}");
         let page = file(&files, "site/docs/embedding.html");
         assert!(page.contains("<code>inside</code>"), "{page}");
         assert!(file(&files, "site/sitemap.xml").contains("/docs/use-cases.html"));
@@ -1184,7 +1192,7 @@ mod tests {
             .iter()
             .filter(|file| file.path.to_ascii_lowercase().ends_with(".html"))
             .collect();
-        assert_eq!(pages.len(), 9);
+        assert_eq!(pages.len(), 10);
         for page in pages {
             let html = std::str::from_utf8(&page.bytes).expect("utf8");
             assert!(html.contains("<header class=\"top\">"), "{}", page.path);

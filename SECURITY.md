@@ -49,15 +49,20 @@ and a result returned by an MCP server begin with
 
 ## Data
 
-Rune has no telemetry and no account. What leaves the machine:
+Rune has no telemetry, no analytics and no account. What leaves the machine:
 
 - Requests to the model provider you configured, with your key.
 - The published model catalog from models.dev, read for context windows and
   prices.
-- Web requests, only when the web tools are enabled.
+- Web searches (the query) and the pages the model fetches after you approve
+  their domain. The web tools are on by default; `web_tools = false` turns
+  them off.
+- A daily check for a newer release on GitHub in interactive sessions, which
+  `auto_upgrade = "off"` turns off.
 - Requests to the MCP servers you configured.
 
-Rune does not check for updates.
+`site/pages/network.md` lists every host, when it is contacted, what is sent,
+and the setting that turns it off.
 
 Credentials are read from the variable you configure, the provider's usual
 variable, the platform keychain, or `credentials.json` in the state directory.
