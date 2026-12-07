@@ -6,6 +6,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Added
 
+- `rune ask --json` reports `counters`: the first request's input tokens,
+  tool-result bytes, failed edits, refusals, polls of running commands,
+  subagents, compactions and cleared results, so two configurations can be
+  compared on what the harness did as well as on the outcome.
 - `@rune-sh/web`, a browser and Node package in `packaging/wasm` that runs the turn loop as
   WebAssembly with no binary: `createAgent({ fetch, files, tools, model,
   instructions })` mounts an in-memory workspace, sends model requests through

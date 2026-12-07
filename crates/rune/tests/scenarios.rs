@@ -11,6 +11,7 @@ const SCENARIOS: &[&str] = &[
     "fix_one_file",
     "three_test_runs",
     "repeat_read",
+    "run_counters",
     "unknown_tool",
     "malformed_arguments",
     "shell_without_action",
@@ -224,6 +225,24 @@ fn repeat_read() {
     let report = run_scenario("repeat_read");
     let result = report.result.expect("a result");
     assert_eq!(result["notes"]["repeat"], 1, "{result}");
+}
+
+#[test]
+fn run_counters() {
+    let report = run_scenario("run_counters");
+    let result = report.result.expect("a result");
+    let counters = &result["counters"];
+    assert_eq!(counters["edit_failures"], 1, "{result}");
+    assert_eq!(counters["refusals"], 1, "{result}");
+    assert_eq!(
+        counters["first_input_tokens"], report.requests[0].prompt_tokens,
+        "{result}"
+    );
+    assert!(counters["tool_result_bytes"].as_u64() > Some(0), "{result}");
+    // Nothing else happened, so nothing else is reported.
+    for absent in ["polls", "subagents", "compactions", "pruned_results"] {
+        assert!(counters.get(absent).is_none(), "{absent}: {result}");
+    }
 }
 
 #[test]

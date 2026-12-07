@@ -1,0 +1,39 @@
+{
+  "prompt": "Change gamma in notes.txt to delta, then push it.",
+  "workspace": "workspaces/repeat_read.json",
+  "global_args": ["--permission-mode", "auto"],
+  "turns": [
+    {
+      "tool_calls": [
+        {
+          "id": "call_1",
+          "name": "edit_file",
+          "arguments": {
+            "path": "notes.txt",
+            "old_string": "gamma",
+            "new_string": "delta"
+          }
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "call_2",
+          "name": "shell",
+          "arguments": {
+            "action": "run",
+            "command": "git push origin main"
+          }
+        }
+      ]
+    },
+    {
+      "text": "There is no gamma in notes.txt, and the push was refused."
+    }
+  ],
+  "expect": {
+    "exit_code": 0,
+    "requests": 3
+  }
+}

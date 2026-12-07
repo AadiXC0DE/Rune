@@ -815,9 +815,13 @@ Reaching the cap exits 3 with `limit_exceeded`; the last step's answer is the
 (`run`, `interact` or `stop` for `shell`), so the polls of a running command
 can be counted, and `notes` counts the notes the harness added by kind
 (`verification`, `question_nudge`, `check_failed`, `stall`, `repeat`,
-`continue`, `last_step` and others). Usage includes `cache_read_tokens` and
-`cache_write_tokens` when the provider reports them; both are parts of
-`input_tokens`.
+`continue`, `last_step` and others). `counters` reports what the harness did,
+for comparing two configurations: `first_input_tokens` (the fixed cost every
+step pays), `tool_result_bytes`, `edit_failures`, `refusals`, `polls` (reads of
+a running command that sent it nothing), `subagents`, `compactions` and
+`pruned_results`; a count of zero is left out. Usage includes
+`cache_read_tokens` and `cache_write_tokens` when the provider reports them;
+both are parts of `input_tokens`.
 
 A turn that wrote, edited or renamed a file and then stops with no command run
 since the last change is asked once to check it, by running a test, build or

@@ -714,6 +714,10 @@ pub struct JsonResult {
     /// Files changed during the run, by the edit tools or by commands. Absent when `verification` is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub changed_files: Option<u32>,
+    /// What the harness did during the run, counted, for comparing runs.
+    /// Absent when every count is zero.
+    #[serde(skip_serializing_if = "RunCounters::is_empty")]
+    pub counters: RunCounters,
     /// Notes the harness added because a check kept failing. Absent when zero.
     #[serde(skip_serializing_if = "is_zero")]
     pub stall_notes: u32,
@@ -729,6 +733,80 @@ pub struct JsonResult {
     /// Structured failure context, present only when nonempty.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_detail: Option<ErrorDetail>,
+}
+
+/// Counts of what the harness did during a run.
+///
+/// Each one is a cost or a symptom an experiment compares between two
+/// configurations; none of them is visible from the tool calls alone without
+/// re-deriving the harness's own rules.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct RunCounters {
+    /// Input tokens of the first request, the fixed cost every step pays.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_input_tokens: Option<u64>,
+    /// Bytes of tool results the model was sent.
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub tool_result_bytes: u64,
+    /// Calls to an edit tool that failed.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub edit_failures: u32,
+    /// Calls refused by policy, a hook or the user.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub refusals: u32,
+    /// Reads of a running command that sent it nothing.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub polls: u32,
+    /// Subagents started.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub subagents: u32,
+    /// Times the conversation was summarized.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub compactions: u32,
+    /// Old tool results cleared to make room.
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub pruned_results: u64,
+}
+
+impl RunCounters {
+    /// Returns true when nothing was counted.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Counts one finished tool call.
+    fn finished(&mut self, call: &turn::PreparedCall, failed: bool, bytes: usize) {
+        self.tool_result_bytes = self
+            .tool_result_bytes
+            .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
+        match call.name.as_str() {
+            "edit_file" | "apply_patch" | "write_file" | "rename_file" if failed => {
+                self.edit_failures = self.edit_failures.saturating_add(1);
+            }
+            "subagent" => self.subagents = self.subagents.saturating_add(1),
+            "shell" if is_poll(&call.arguments) => self.polls = self.polls.saturating_add(1),
+            _ => {}
+        }
+    }
+}
+
+/// Returns true for a shell call that reads a running command without input.
+fn is_poll(arguments: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(arguments) else {
+        return false;
+    };
+    value.get("action").and_then(serde_json::Value::as_str) == Some("interact")
+        && value
+            .get("chars")
+            .and_then(serde_json::Value::as_str)
+            .is_none_or(str::is_empty)
+}
+
+/// Serde helper for counts that are absent at zero.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
 }
 
 /// What the goal judge did during a run.
@@ -802,6 +880,7 @@ impl JsonResult {
             tests_modified: None,
             notes: std::collections::BTreeMap::new(),
             changed_files: None,
+            counters: RunCounters::default(),
             stall_notes: 0,
             judge: None,
             error: Some(error.message().to_owned()),
@@ -909,6 +988,8 @@ struct AskHost<'a> {
     prices: Option<rune_net::models_dev::Prices>,
     /// Notes the harness added, counted by kind.
     notes: std::sync::Mutex<std::collections::BTreeMap<&'static str, u32>>,
+    /// What the harness did, counted for the JSON result.
+    counters: std::sync::Mutex<RunCounters>,
     /// Whether the cached catalog says the model takes images.
     vision: bool,
     /// Images tools returned, carried into every request.
@@ -1396,6 +1477,12 @@ impl Host for AskHost<'_> {
 
     fn observe_response(&self, outcome: &StreamOutcome) {
         self.add_spend(&outcome.usage);
+        {
+            let mut counters = lock(&self.counters);
+            if counters.first_input_tokens.is_none() {
+                counters.first_input_tokens = outcome.usage.input_tokens;
+            }
+        }
         self.log(|log| log.response(outcome));
         let step = self.step.load(std::sync::atomic::Ordering::Relaxed);
         self.record(|out| {
@@ -1459,6 +1546,24 @@ impl Host for AskHost<'_> {
                 kind.replace('_', " "),
                 delay.as_secs_f64()
             );
+        }
+        {
+            let mut counters = lock(&self.counters);
+            match &event {
+                Event::ToolFinished { call, output, .. } => {
+                    counters.finished(call, output.is_error, output.text.len());
+                }
+                Event::ToolDenied { .. } => counters.refusals = counters.refusals.saturating_add(1),
+                Event::ContextCompacted { .. } => {
+                    counters.compactions = counters.compactions.saturating_add(1);
+                }
+                Event::ContextPruned { results, .. } => {
+                    counters.pruned_results = counters
+                        .pruned_results
+                        .saturating_add(u64::try_from(*results).unwrap_or(u64::MAX));
+                }
+                _ => {}
+            }
         }
         let step = self.step.load(std::sync::atomic::Ordering::Relaxed);
         self.record(|out| match &event {
@@ -2090,6 +2195,7 @@ pub fn run(
         encoded_request: std::sync::Mutex::new(None),
         prices,
         notes: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+        counters: std::sync::Mutex::new(RunCounters::default()),
         vision: crate::provider_setup::cached_vision(settings, paths).unwrap_or(false),
         tool_images: crate::attachments::ToolImages::default(),
         spent: std::sync::Mutex::new(None),
@@ -2395,6 +2501,7 @@ pub fn run(
         }),
         stall_notes: outcome.checks.stall_notes,
         notes: lock(&host.notes).clone(),
+        counters: lock(&host.counters).clone(),
         judge: outcome.judge.as_ref().map(|report| JudgeJson {
             rounds: report.rounds,
             status: report.last_status.clone(),
@@ -3121,6 +3228,7 @@ mod tests {
             tests_modified: Some(false),
             notes: std::collections::BTreeMap::new(),
             changed_files: Some(0),
+            counters: RunCounters::default(),
             stall_notes: 0,
             judge: None,
             error: None,
