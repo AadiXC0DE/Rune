@@ -1188,6 +1188,30 @@ pub struct Settings {
     pub diagnostics: Vec<Diagnostic>,
 }
 
+/// Bytes of one tool result or command output kept under `output_cap=on`.
+pub const EXPERIMENT_OUTPUT_CAP_BYTES: u64 = 8 * 1024;
+
+impl Settings {
+    /// Applies the limit changes an experiment makes, below any limit that was
+    /// set explicitly, so a configured value always wins over the experiment.
+    pub fn apply_experiment_limits(&mut self) {
+        if !self.experiments.output_cap {
+            return;
+        }
+        for name in [LimitName::MaxToolResultBytes, LimitName::CommandOutputBytes] {
+            if self.limits.source(name).is_none() {
+                // The experiment comes from an environment variable, so that is
+                // the layer the value is reported under.
+                let _ = self.limits.set(
+                    name,
+                    Budget::Bounded(EXPERIMENT_OUTPUT_CAP_BYTES),
+                    Layer::Environment,
+                );
+            }
+        }
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -3786,6 +3810,39 @@ mod tests {
                 settings.diagnostics
             );
         }
+    }
+
+    #[test]
+    fn the_output_cap_experiment_lowers_only_limits_nobody_set() {
+        let dir = TempDir::new().expect("tempdir");
+        let user = write(
+            &dir,
+            "config.toml",
+            "[limits]
+command_output_bytes = 65536
+",
+        );
+        let mut settings = load(None, Some(&user), &empty_env());
+        settings.experiments =
+            crate::experiment::Experiments::parse("output_cap=on").expect("experiment");
+        settings.apply_experiment_limits();
+        assert_eq!(
+            settings.limits.get(LimitName::MaxToolResultBytes),
+            Budget::Bounded(EXPERIMENT_OUTPUT_CAP_BYTES)
+        );
+        assert_eq!(
+            settings.limits.source(LimitName::MaxToolResultBytes),
+            Some(Layer::Environment)
+        );
+        // The configured value wins over the experiment.
+        assert_eq!(
+            settings.limits.get(LimitName::CommandOutputBytes),
+            Budget::Bounded(65536)
+        );
+
+        let mut untouched = load(None, None, &empty_env());
+        untouched.apply_experiment_limits();
+        assert_eq!(untouched.limits.source(LimitName::MaxToolResultBytes), None);
     }
 
     #[test]

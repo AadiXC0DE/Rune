@@ -207,6 +207,7 @@ fn run(launch: &Launch) -> Result<ExitCode> {
         // A typo in a switch ends the run before any request.
         settings.experiments =
             rune_core::experiment::Experiments::from_lookup(|key| std::env::var(key).ok())?;
+        settings.apply_experiment_limits();
         apply_project_rule_approval(&paths, &workspace, &mut settings)?;
         settings
     } else {
@@ -867,6 +868,7 @@ fn run_interactive(
         );
         settings.experiments =
             rune_core::experiment::Experiments::from_lookup(|key| std::env::var(key).ok())?;
+        settings.apply_experiment_limits();
         apply_project_rule_approval(paths, workspace, &mut settings)?;
         cli::apply_to_settings(launch, &mut settings);
         agent_profiles::apply_launch(launch, paths, workspace, &mut settings)?;

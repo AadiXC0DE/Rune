@@ -7,6 +7,7 @@ const KEYS: &[&str] = &[
     "goal",
     "map",
     "meter",
+    "output_cap",
     "overlay",
     "prompt",
     "question_nudge",
@@ -87,6 +88,9 @@ pub struct Experiments {
     /// `test_guard=on|off`: a turn that changed lines of existing tests is asked once to put
     /// them back unless the task asked for the change.
     pub test_guard: bool,
+    /// `output_cap=on|off`: keeps 8 KiB of a tool result or a command's output in the
+    /// conversation instead of 32 KiB, unless a limit was set explicitly.
+    pub output_cap: bool,
 }
 
 impl Default for Experiments {
@@ -101,6 +105,7 @@ impl Default for Experiments {
             overlay: OverlaySwitch::Default,
             meter: false,
             test_guard: false,
+            output_cap: false,
         }
     }
 }
@@ -185,6 +190,7 @@ impl Experiments {
                 "snapshot" => experiments.snapshot = on,
                 "meter" => experiments.meter = on,
                 "test_guard" => experiments.test_guard = on,
+                "output_cap" => experiments.output_cap = on,
                 _ => experiments.map = Some(on),
             }
         }
@@ -226,6 +232,9 @@ impl Experiments {
         if self.test_guard != default.test_guard {
             parts.push(format!("test_guard={}", spelling(self.test_guard)));
         }
+        if self.output_cap != default.output_cap {
+            parts.push(format!("output_cap={}", spelling(self.output_cap)));
+        }
         if self.goal_judge != default.goal_judge {
             parts.push("goal=judge".to_owned());
         }
@@ -254,6 +263,14 @@ mod tests {
 
     fn message(raw: &str) -> String {
         Experiments::parse(raw).unwrap_err().message().to_owned()
+    }
+
+    #[test]
+    fn the_output_cap_switch_parses_and_renders() {
+        let parsed = Experiments::parse("output_cap=on").expect("valid");
+        assert!(parsed.output_cap);
+        assert_eq!(parsed.render(), "output_cap=on");
+        assert!(!Experiments::default().output_cap);
     }
 
     #[test]
