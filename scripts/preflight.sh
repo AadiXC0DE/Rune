@@ -48,6 +48,9 @@ step "every host in source is listed on the network page"
 "$python" -m unittest discover -s scripts -p 'test_check_network_hosts.py'
 "$python" scripts/check_network_hosts.py
 
+step "GitHub action tests"
+"$python" -m unittest discover -s packaging/github-action/tests -p 'test_*.py'
+
 if [[ "${1:-}" != "--quick" ]]; then
     step "workspace tests"
     cargo test --workspace --no-fail-fast
