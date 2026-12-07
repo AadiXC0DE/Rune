@@ -704,7 +704,7 @@ impl<W: Write + Send + 'static> Server<W> {
                     "audio": false,
                     "embeddedContext": true,
                 },
-                "mcpCapabilities": { "http": false, "sse": false },
+                "mcpCapabilities": { "http": true, "sse": true },
                 "sessionCapabilities": {
                     "close": {},
                     "list": {},

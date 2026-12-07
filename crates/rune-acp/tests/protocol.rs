@@ -1240,13 +1240,136 @@ fn initialize_advertises_this_protocol_version_and_capabilities() {
     );
     assert_eq!(
         response["result"]["agentCapabilities"]["mcpCapabilities"],
-        json!({"http": false, "sse": false})
+        json!({"http": true, "sse": true})
     );
     assert_eq!(response["result"]["agentInfo"]["title"], "Rune");
     assert_eq!(
         response["result"]["agentInfo"]["version"],
         env!("CARGO_PKG_VERSION")
     );
+}
+
+/// A streamable HTTP MCP server with one tool, recording each method it was
+/// asked and the `x-test` header of each request.
+/// Each request's method and `x-test` header, in arrival order.
+type SeenRequests = Arc<std::sync::Mutex<Vec<(String, String)>>>;
+
+fn http_mcp_server() -> (String, SeenRequests) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!("http://{}/mcp", listener.local_addr().expect("addr"));
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { break };
+            let log = Arc::clone(&log);
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                let mut writer = stream;
+                loop {
+                    let mut length = 0_usize;
+                    let mut header = String::new();
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let trimmed = line.trim_end();
+                        if trimmed.is_empty() {
+                            break;
+                        }
+                        let lower = trimmed.to_ascii_lowercase();
+                        if let Some(value) = lower.strip_prefix("content-length:") {
+                            length = value.trim().parse().unwrap_or(0);
+                        }
+                        if let Some(value) = lower.strip_prefix("x-test:") {
+                            value.trim().clone_into(&mut header);
+                        }
+                    }
+                    let mut body = vec![0_u8; length];
+                    if std::io::Read::read_exact(&mut reader, &mut body).is_err() {
+                        return;
+                    }
+                    let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let method = request["method"].as_str().unwrap_or_default().to_owned();
+                    log.lock().expect("log").push((method.clone(), header));
+                    let result = match method.as_str() {
+                        "initialize" => json!({
+                            "protocolVersion": "2025-06-18",
+                            "capabilities": {"tools": {}},
+                            "serverInfo": {"name": "remote", "version": "1"},
+                        }),
+                        "tools/list" => json!({"tools": [{
+                            "name": "lookup",
+                            "description": "Look something up.",
+                            "inputSchema": {"type": "object"},
+                        }]}),
+                        _ => {
+                            let _ = writer
+                                .write_all(b"HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\n\r\n");
+                            continue;
+                        }
+                    };
+                    let reply = json!({"jsonrpc": "2.0", "id": request["id"], "result": result})
+                        .to_string();
+                    let _ = write!(
+                        writer,
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                }
+            });
+        }
+    });
+    (url, seen)
+}
+
+#[test]
+fn a_session_connects_an_http_mcp_server_with_its_headers() {
+    let (url, seen) = http_mcp_server();
+    let mut harness = Harness::start(vec![Script::text("unused")], PermissionMode::Ask);
+    harness.initialize(1);
+    let workspace = harness.root.path().join("workspace");
+    let response = harness.client().call(
+        2,
+        "session/new",
+        &json!({"cwd": workspace, "mcpServers": [{
+            "type": "http",
+            "name": "remote",
+            "url": url,
+            "headers": [{"name": "X-Test", "value": "from-client"}],
+        }]}),
+    );
+    assert!(response["result"]["sessionId"].is_string(), "{response}");
+    let seen = seen.lock().expect("log").clone();
+    let methods: Vec<&str> = seen.iter().map(|(method, _)| method.as_str()).collect();
+    assert!(
+        methods.contains(&"initialize") && methods.contains(&"tools/list"),
+        "{seen:?}"
+    );
+    assert!(
+        seen.iter().all(|(_, header)| header == "from-client"),
+        "{seen:?}"
+    );
+
+    for (index, server) in [
+        json!({"type": "http", "name": "no-url"}),
+        json!({"type": "http", "name": "file", "url": "file:///etc/passwd"}),
+        json!({"type": "sse", "name": "s", "url": "http://127.0.0.1:9/sse",
+               "headers": [{"name": "a", "value": "b"}]}),
+        json!({"type": "websocket", "name": "w", "url": "ws://127.0.0.1:9"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let response = harness.client().call(
+            10 + i64::try_from(index).expect("index"),
+            "session/new",
+            &json!({"cwd": workspace, "mcpServers": [server]}),
+        );
+        assert_eq!(response["error"]["code"], -32602, "{response}");
+    }
 }
 
 #[test]

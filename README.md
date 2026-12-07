@@ -1762,7 +1762,7 @@ ACP clients must send an `initialize` request with an integer `protocolVersion`.
 Rune supports version 1 and returns `protocolVersion: 1`, its `agentInfo`,
 `agentCapabilities`, and an empty `authMethods` list. It advertises session
 loading, listing, resuming, and closing; text and embedded context prompts;
-and stdio MCP support. Image support follows the configured dialect's image
+and MCP servers over stdio, HTTP and SSE. Image support follows the configured dialect's image
 capability. Chat Completions, Responses, Anthropic, and Gemini accept inline
 image blocks with `data` containing standard base64 and `mimeType` set to
 `image/png`, `image/jpeg`, `image/gif`, or `image/webp`. Up to 16 images fit
@@ -1789,12 +1789,14 @@ initialization, further initialization requests return `-32600` with
 `data.code: "already_initialized"`, leaving the established connection usable.
 
 ACP session creation, loading, and resuming connect the client's requested
-stdio `mcpServers` using each server's absolute `command`, `args`, and `env`
-name/value pairs. Their tools are advertised as `mcp_<server>_<tool>` and use
-the session's normal permission checks. Connections belong to that session;
-clients supply them again when loading or resuming. Startup failures fail the
-request, and startup and calls use the configured MCP timeouts. HTTP and SSE
-MCP transports remain unsupported in ACP.
+`mcpServers`: a stdio server by its absolute `command`, `args`, and `env`
+name/value pairs, and an `http` or `sse` server by its `url` and, for `http`,
+its `headers` name/value pairs. A host that hands its own tools to the agent as
+an HTTP MCP server works this way. Their tools are advertised as
+`mcp_<server>_<tool>` and use the session's normal permission checks.
+Connections belong to that session; clients supply them again when loading or
+resuming. Startup failures fail the request, and startup and calls use the
+configured MCP timeouts.
 
 ACP permission requests wait up to `acp_permission_timeout_ms` in `[limits]`
 (120000 ms by default). An unanswered request ends its prompt with a `timeout`
