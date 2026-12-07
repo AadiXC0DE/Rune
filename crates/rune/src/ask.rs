@@ -1832,11 +1832,21 @@ pub fn run(
         hooks: &event_hooks,
         reason: "error",
     };
+    let mut prompt_text = options.prompt.clone();
     let hook_context = match event_hooks
         .events(&cancellation, &warn_on_stderr)
         .user_prompt(&options.prompt)
     {
         crate::hooks::PromptOutcome::Send(context) => context,
+        crate::hooks::PromptOutcome::Rewritten {
+            prompt,
+            by,
+            context,
+        } => {
+            eprintln!("rune: hook {by} rewrote the prompt");
+            prompt_text = prompt;
+            context
+        }
         crate::hooks::PromptOutcome::Blocked { hook, reason } => {
             session_end.reason = "exit";
             let error = RuneError::new(
@@ -1852,8 +1862,8 @@ pub fn run(
         }
     };
     let prompt = match &hook_context {
-        Some(context) => format!("{}\n\n{context}", options.prompt),
-        None => options.prompt.clone(),
+        Some(context) => format!("{prompt_text}\n\n{context}"),
+        None => prompt_text.clone(),
     };
     let mut history = History::new();
     let mut parts = vec![ContentPart::Text {
@@ -1924,7 +1934,7 @@ pub fn run(
     let (goal, judge) = match &options.goal {
         Some(goal) => (Some(goal.clone()), options.judge),
         None if settings.experiments.goal_judge && options.tool_loop && !options.read_only => {
-            (Some(options.prompt.clone()), true)
+            (Some(prompt_text.clone()), true)
         }
         None => (None, false),
     };
@@ -1934,7 +1944,7 @@ pub fn run(
         Some(std::sync::Arc::new(LiveLog::open(
             paths,
             session_id,
-            &options.prompt,
+            &prompt_text,
         )?))
     };
     let host = AskHost {
@@ -2042,7 +2052,7 @@ pub fn run(
         write_jsonl(
             out,
             &JsonlEvent::Prompt {
-                text: cut_at_boundary(&options.prompt, MAX_JSONL_PROMPT_BYTES),
+                text: cut_at_boundary(&prompt_text, MAX_JSONL_PROMPT_BYTES),
                 ts: jsonl_timestamp(),
             },
         )

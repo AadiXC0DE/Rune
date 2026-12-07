@@ -5811,10 +5811,20 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                     let _ = history.record(entry);
                 }
                 // A fresh token: the last turn's may still be cancelled.
-                let hook_context = match host
+                let (text, hook_context) = match host
                     .with_event_hooks(&Cancellation::new(), |hooks| hooks.user_prompt(&text))
                 {
-                    crate::hooks::PromptOutcome::Send(context) => context,
+                    crate::hooks::PromptOutcome::Send(context) => (text, context),
+                    crate::hooks::PromptOutcome::Rewritten {
+                        prompt,
+                        by,
+                        context,
+                    } => {
+                        // The model is sent the hook's text, so the user is
+                        // told it differs from what they typed.
+                        host.checkpoint_notice(format!("hook {by} rewrote the prompt"));
+                        (prompt, context)
+                    }
                     crate::hooks::PromptOutcome::Blocked { hook, reason } => {
                         return report(
                             &host,

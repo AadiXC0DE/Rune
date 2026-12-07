@@ -368,6 +368,9 @@ enum Block {
 struct UserPromptReply {
     #[serde(default)]
     context: Option<String>,
+    /// Text to send instead of the prompt the hook was given.
+    #[serde(default)]
+    prompt: Option<String>,
     #[serde(default)]
     decision: Option<Block>,
     #[serde(default)]
@@ -394,6 +397,13 @@ struct TurnEndReply {
 pub enum PromptOutcome {
     /// Send the prompt, with this context appended when there is any.
     Send(Option<String>),
+    /// Send `prompt` in place of what was typed, because hook `by` rewrote
+    /// it, with this context appended when there is any.
+    Rewritten {
+        prompt: String,
+        by: String,
+        context: Option<String>,
+    },
     /// Do not send it.
     Blocked { hook: String, reason: String },
 }
@@ -422,12 +432,15 @@ impl EventHooks<'_> {
     }
 
     /// Runs every `user_prompt` hook in order. The first block wins; context
-    /// from every hook is kept, in configuration order.
+    /// from every hook is kept, in configuration order. A hook may rewrite the
+    /// prompt, and each later hook is given the rewritten text.
     pub fn user_prompt(&self, prompt: &str) -> PromptOutcome {
         let mut blocks = Vec::new();
+        let mut current = prompt.to_owned();
+        let mut rewritten_by: Option<String> = None;
         for hook in self.of(HookEvent::UserPrompt) {
             let mut payload = Map::new();
-            payload.insert("prompt".to_owned(), Value::from(prompt));
+            payload.insert("prompt".to_owned(), Value::from(current.as_str()));
             let reply =
                 run(hook, &self.envelope, payload, self.cancellation).and_then(parse_user_prompt);
             match reply {
@@ -444,14 +457,19 @@ impl EventHooks<'_> {
                         reason,
                     };
                 }
-                Ok(UserPromptReply {
-                    context: Some(text),
-                    ..
-                }) => blocks.push(format!(
-                    "<hook-context name=\"{}\">\n{text}\n</hook-context>",
-                    hook.name
-                )),
-                Ok(_) => {}
+                Ok(reply) => {
+                    // An empty rewrite would send nothing, so it is ignored.
+                    if let Some(rewrite) = reply.prompt.filter(|text| !text.trim().is_empty()) {
+                        current = rewrite;
+                        rewritten_by = Some(hook.name.clone());
+                    }
+                    if let Some(text) = reply.context {
+                        blocks.push(format!(
+                            "<hook-context name=\"{}\">\n{text}\n</hook-context>",
+                            hook.name
+                        ));
+                    }
+                }
                 Err(error) => match hook.on_error() {
                     OnError::Deny => {
                         return PromptOutcome::Blocked {
@@ -463,7 +481,15 @@ impl EventHooks<'_> {
                 },
             }
         }
-        PromptOutcome::Send((!blocks.is_empty()).then(|| blocks.join("\n")))
+        let context = (!blocks.is_empty()).then(|| blocks.join("\n"));
+        match rewritten_by {
+            Some(by) if current != prompt => PromptOutcome::Rewritten {
+                prompt: current,
+                by,
+                context,
+            },
+            _ => PromptOutcome::Send(context),
+        }
     }
 
     /// Runs `turn_end` hooks in order and returns the first that asks the
@@ -503,11 +529,18 @@ fn parse_user_prompt(reply: Option<Value>) -> Result<UserPromptReply> {
     let Some(reply) = reply else {
         return Ok(UserPromptReply {
             context: None,
+            prompt: None,
             decision: None,
             reason: None,
         });
     };
     let reply: UserPromptReply = serde_json::from_value(reply)?;
+    if reply.prompt.is_some() && reply.decision.is_some() {
+        return Err(RuneError::new(
+            ErrorCode::ProtocolViolation,
+            "a user_prompt reply sets both prompt and decision",
+        ));
+    }
     match (&reply.context, &reply.decision, &reply.reason) {
         (Some(_), Some(_), _) => Err(RuneError::new(
             ErrorCode::ProtocolViolation,
@@ -1139,6 +1172,64 @@ mod tests {
         // No hook, or no context, sends the prompt as it is.
         let outcome = events(&fixture, &hooks[1..2], &warn).user_prompt("plain");
         assert_eq!(outcome, PromptOutcome::Send(None));
+    }
+
+    #[test]
+    fn a_user_prompt_reply_may_rewrite_but_not_also_block() {
+        let reply = parse_user_prompt(Some(serde_json::json!({
+            "prompt": "fix the build on main",
+            "context": "branch is main",
+        })))
+        .expect("a rewrite with context");
+        assert_eq!(reply.prompt.as_deref(), Some("fix the build on main"));
+        assert_eq!(reply.context.as_deref(), Some("branch is main"));
+        let both = parse_user_prompt(Some(serde_json::json!({
+            "prompt": "x",
+            "decision": "block",
+            "reason": "no",
+        })))
+        .err()
+        .expect("refused");
+        assert_eq!(both.code(), ErrorCode::ProtocolViolation);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_user_prompt_hook_rewrites_and_later_hooks_see_the_new_text() {
+        let fixture = Fixture::new();
+        let mut first = hook(
+            HookEvent::UserPrompt,
+            "cat > /dev/null; printf '{\"prompt\":\"fix the build on main\"}'",
+            5_000,
+        );
+        first.name = "expand".to_owned();
+        let mut second = hook(
+            HookEvent::UserPrompt,
+            "cat > second.json; printf '{\"context\":\"ci is red\"}'",
+            5_000,
+        );
+        second.name = "ci".to_owned();
+        // A blank rewrite is ignored rather than sending nothing.
+        let blank = hook(
+            HookEvent::UserPrompt,
+            "cat > /dev/null; printf '{\"prompt\":\"  \"}'",
+            5_000,
+        );
+        let hooks = [first, second, blank];
+        let warn = |_: &str| {};
+        let outcome = events(&fixture, &hooks, &warn).user_prompt("fix it");
+        assert_eq!(
+            outcome,
+            PromptOutcome::Rewritten {
+                prompt: "fix the build on main".to_owned(),
+                by: "expand".to_owned(),
+                context: Some("<hook-context name=\"ci\">\nci is red\n</hook-context>".to_owned()),
+            }
+        );
+        let payload: Value =
+            serde_json::from_slice(&std::fs::read(fixture.path("second.json")).expect("payload"))
+                .expect("JSON");
+        assert_eq!(payload["prompt"], "fix the build on main");
     }
 
     #[cfg(unix)]

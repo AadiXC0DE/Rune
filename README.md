@@ -1494,7 +1494,7 @@ working directory), `turn`, and the event's own fields:
 | Event | Fields | Accepted reply |
 | --- | --- | --- |
 | `session_start` | `resumed` | ignored |
-| `user_prompt` | `prompt` | `{}`, `{"context": "text"}` or `{"decision": "block", "reason": "..."}` |
+| `user_prompt` | `prompt` | `{}`, `{"context": "text"}`, `{"prompt": "text"}` (with or without `context`) or `{"decision": "block", "reason": "..."}` |
 | `pre_tool` | `id`, `name`, `arguments` | `{"decision": "allow"}`, `{"decision": "deny", "reason": "..."}` or `{"decision": "rewrite", "arguments": {...}}` |
 | `post_tool` | `id`, `name`, `arguments`, `output`, `output_truncated`, `is_error`, `executed` | `{}`, `{"append": "text"}` or `{"replace": "text"}` |
 | `turn_end` | `text`, `continues` | `{}` or `{"decision": "continue", "message": "..."}` |
@@ -1506,7 +1506,8 @@ An empty reply is the same as `{}`. A reply is at most 16 KiB; `context`,
 `append` and the `turn_end` message are at most 4 KiB each. `user_prompt`
 context from every hook is added to the prompt in a `<hook-context>` block
 named for the hook; a block stops the prompt, and `rune ask` then exits with
-status 2. A rewritten tool call is checked by policy again. `turn_end` runs
+status 2. A `prompt` reply replaces the text sent to the model, each later hook
+is given the new text, and the session says which hook rewrote it. A rewritten tool call is checked by policy again. `turn_end` runs
 when a turn is about to end by itself and can continue it at most three times
 in a row; a tool call resets the count. `turn_end` text and `post_tool` output
 are cut at 16 KiB and have credentials removed. Notification hooks run in the
