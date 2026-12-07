@@ -1388,14 +1388,21 @@ impl StdioSession {
                 }
             };
             match event {
-                Event::Frame(text) => {
-                    if let Incoming::Response { id: got, outcome } =
-                        protocol::parse_incoming(&text)?
-                        && got == id
-                    {
+                Event::Frame(text) => match protocol::parse_incoming(&text)? {
+                    Incoming::Response { id: got, outcome } if got == id => {
                         return outcome.map_err(response_error);
                     }
-                }
+                    // The server may ask something before it answers; the
+                    // reply goes out under the same deadline.
+                    Incoming::Request {
+                        id: asked,
+                        method: asked_for,
+                    } => {
+                        let reply = protocol::reply(&asked, protocol::answer(&asked_for));
+                        self.write(reply, &asked_for, timeout, deadline, cancelled)?;
+                    }
+                    _ => {}
+                },
                 Event::End => {
                     return Err(RuneError::new(
                         ErrorCode::TransportFailure,
@@ -1620,6 +1627,12 @@ struct HttpSession {
     next_id: u64,
     /// Whether the last request failed before the server took it.
     unsent: bool,
+    /// The session the server assigned at initialization, sent back with
+    /// every later request so a server that keeps state per session finds it.
+    session_id: Option<String>,
+    /// The revision negotiated at initialization, sent with every later
+    /// request as the transport requires.
+    protocol_version: Option<String>,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -1645,6 +1658,8 @@ impl HttpSession {
             authorizer,
             next_id: 1,
             unsent: false,
+            session_id: None,
+            protocol_version: None,
         })
     }
 
@@ -1657,12 +1672,21 @@ impl HttpSession {
     ) -> Result<Value> {
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
-        let body = self.post(
-            &encode(Some(id), method, params),
-            timeout,
-            method == INITIALIZE,
-        )?;
-        protocol::response_from_body(&body, id)
+        let initializing = method == INITIALIZE;
+        if initializing {
+            // A new initialization opens a new session.
+            self.session_id = None;
+            self.protocol_version = None;
+        }
+        let body = self.post(&encode(Some(id), method, params), timeout, initializing)?;
+        let result = protocol::response_from_body(&body, id)?;
+        if initializing {
+            self.protocol_version = result
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+        }
+        Ok(result)
     }
 
     /// Sends a notification and accepts any successful reply.
@@ -1706,6 +1730,12 @@ impl HttpSession {
                 .build()
                 .header("content-type", "application/json")
                 .header("accept", "application/json, text/event-stream");
+            if let Some(session) = &self.session_id {
+                request = request.header("mcp-session-id", session.as_str());
+            }
+            if let Some(version) = &self.protocol_version {
+                request = request.header("mcp-protocol-version", version.as_str());
+            }
             request = self.authorize(request)?;
             let response = match request.send(body) {
                 Ok(response) => response,
@@ -1727,6 +1757,16 @@ impl HttpSession {
         let status = response.status().as_u16();
         if initializing && matches!(status, 404 | 405) && self.offers_legacy_stream(timeout) {
             return Err(legacy_sse(&self.server));
+        }
+        if initializing
+            && status < 300
+            && let Some(session) = response
+                .headers()
+                .get("mcp-session-id")
+                .and_then(|value| value.to_str().ok())
+                .filter(|value| !value.is_empty())
+        {
+            self.session_id = Some(session.to_owned());
         }
         if status >= 400 {
             // A server answers 404 to a request on a session it no longer

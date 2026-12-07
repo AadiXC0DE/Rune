@@ -68,6 +68,49 @@ fn main() {
         let Some((id, request)) = describe(&frame) else {
             continue;
         };
+        // Asks the client three things before answering a call, as servers
+        // that need roots or a liveness check do, and reports what came back.
+        if scenario == "asks-back"
+            && request.get("method").and_then(Value::as_str) == Some("tools/call")
+        {
+            send(
+                &mut output,
+                &json!({ "jsonrpc": "2.0", "id": 900, "method": "ping" }),
+            );
+            send(
+                &mut output,
+                &json!({ "jsonrpc": "2.0", "id": "roots-1", "method": "roots/list" }),
+            );
+            send(
+                &mut output,
+                &json!({ "jsonrpc": "2.0", "id": 901, "method": "sampling/createMessage", "params": {} }),
+            );
+            let mut answers = Vec::new();
+            for _ in 0..3 {
+                let Some(answer) = read_frame(&mut input) else {
+                    return;
+                };
+                answers.push(serde_json::from_str::<Value>(&answer).unwrap_or(Value::Null));
+            }
+            let expected = answers[0]["id"] == 900
+                && answers[0]["result"] == json!({})
+                && answers[1]["id"] == "roots-1"
+                && answers[1]["result"]["roots"][0]["uri"]
+                    .as_str()
+                    .is_some_and(|uri| uri.starts_with("file:///"))
+                && answers[2]["id"] == 901
+                && answers[2]["error"]["code"] == -32601;
+            let text = if expected {
+                "answered".to_owned()
+            } else {
+                format!("unexpected answers: {answers:?}")
+            };
+            send(
+                &mut output,
+                &json!({ "jsonrpc": "2.0", "id": id, "result": { "content": [{ "type": "text", "text": text }] } }),
+            );
+            continue;
+        }
         match respond(&scenario, &request, marker.as_deref()) {
             Reply::Result(result) => {
                 send(
@@ -127,7 +170,7 @@ fn respond(scenario: &str, request: &Value, marker: Option<&str>) -> Reply {
             }
             standard(method)
         }
-        "grouped" => standard(method),
+        "grouped" | "asks-back" => standard(method),
         "paged" => paged(request, method),
         "mixed" => match method {
             "initialize" => Reply::Result(json!({ "protocolVersion": "2025-11-25" })),

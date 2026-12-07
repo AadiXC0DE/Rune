@@ -241,6 +241,23 @@ fn a_stdio_server_connects_lists_tools_and_executes_one() {
 }
 
 #[test]
+fn requests_a_server_makes_during_a_call_are_answered() {
+    // `ping`, `roots/list` with a numeric and a string id, and a method the
+    // client does not offer: each gets its reply, and the call completes.
+    let fixture = Fixture::new("asks-back");
+    let client = Client::new(&budget());
+    client
+        .connect_all(&[fixture.config("fixture")])
+        .expect("connected");
+    let outcome = client
+        .call("mcp_fixture_greet", &json!({ "who": "world" }))
+        .expect("called");
+    assert_eq!(outcome.text, "answered");
+    assert!(!outcome.is_error);
+    client.shutdown();
+}
+
+#[test]
 fn a_server_paginating_its_tool_list_is_followed_to_the_end() {
     let scenario = "paged";
     let fixture = Fixture::new(scenario);
@@ -762,6 +779,29 @@ fn an_http_server_connects_lists_tools_and_executes_one() {
     let status = client.server("remote").expect("status");
     assert_eq!(status.transport, "http");
     assert!(status.connected);
+    client.shutdown();
+}
+
+#[test]
+fn an_http_session_id_and_protocol_version_are_sent_after_initialization() {
+    let server = ScriptedHttp::start(healthy_steps("2025-11-25"));
+    let client = Client::new(&budget());
+    client
+        .connect_all(&[server.config("remote")])
+        .expect("connected");
+    client.call("mcp_remote_greet", &json!({})).expect("called");
+    let seen = server.session_headers();
+    let session = Some(SCRIPTED_SESSION.to_owned());
+    let version = Some("2025-11-25".to_owned());
+    // The first request opens the session, so it carries neither.
+    assert_eq!(seen[0], ("initialize".to_owned(), None, None), "{seen:?}");
+    for (method, held, spoken) in &seen[1..] {
+        assert_eq!((held, spoken), (&session, &version), "{method}: {seen:?}");
+    }
+    assert!(
+        seen.iter().any(|(method, _, _)| method == "tools/call"),
+        "{seen:?}"
+    );
     client.shutdown();
 }
 
@@ -1348,8 +1388,15 @@ struct ScriptedHttp {
     log: Arc<Mutex<Vec<String>>>,
     authorization: Arc<Mutex<Option<String>>>,
     steps: Arc<Mutex<Vec<Step>>>,
+    sessions: Arc<Mutex<Vec<SessionHeaders>>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
+
+/// A request's method with its session id and protocol version headers.
+type SessionHeaders = (String, Option<String>, Option<String>);
+
+/// The session id the scripted server hands out at initialization.
+const SCRIPTED_SESSION: &str = "scripted-session-1";
 
 impl ScriptedHttp {
     /// Starts a server that answers from the given steps.
@@ -1360,7 +1407,9 @@ impl ScriptedHttp {
         let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let authorization = Arc::new(Mutex::new(None));
         let steps = Arc::new(Mutex::new(steps));
+        let sessions = Arc::new(Mutex::new(Vec::new()));
 
+        let thread_sessions = Arc::clone(&sessions);
         let thread_shutdown = Arc::clone(&shutdown);
         let thread_log = Arc::clone(&log);
         let thread_auth = Arc::clone(&authorization);
@@ -1374,8 +1423,9 @@ impl ScriptedHttp {
                 let log = Arc::clone(&thread_log);
                 let auth = Arc::clone(&thread_auth);
                 let steps = Arc::clone(&thread_steps);
+                let sessions = Arc::clone(&thread_sessions);
                 std::thread::spawn(move || {
-                    let _ = serve_scripted(stream, &steps, &log, &auth);
+                    let _ = serve_scripted(stream, &steps, &log, &auth, &sessions);
                 });
             }
         });
@@ -1386,8 +1436,17 @@ impl ScriptedHttp {
             log,
             authorization,
             steps,
+            sessions,
             thread: Some(thread),
         }
+    }
+
+    /// Returns each request's method, session id and protocol version.
+    fn session_headers(&self) -> Vec<SessionHeaders> {
+        self.sessions
+            .lock()
+            .map(|seen| seen.clone())
+            .unwrap_or_default()
     }
 
     /// Returns the endpoint URL.
@@ -1438,10 +1497,11 @@ fn serve_scripted(
     steps: &Arc<Mutex<Vec<Step>>>,
     log: &Arc<Mutex<Vec<String>>>,
     authorization: &Arc<Mutex<Option<String>>>,
+    sessions: &Arc<Mutex<Vec<SessionHeaders>>>,
 ) -> std::io::Result<()> {
-    let (request, header) = read_request(stream.try_clone()?)?;
-    if let Some(value) = header {
-        *authorization.lock().expect("auth") = Some(value);
+    let (request, headers) = read_request(stream.try_clone()?)?;
+    if let Some(value) = headers.get("authorization") {
+        *authorization.lock().expect("auth") = Some(value.clone());
     }
     let id = request.get("id").and_then(Value::as_u64);
     let method = request
@@ -1449,6 +1509,11 @@ fn serve_scripted(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
+    sessions.lock().expect("sessions").push((
+        method.clone(),
+        headers.get("mcp-session-id").cloned(),
+        headers.get("mcp-protocol-version").cloned(),
+    ));
 
     // A notification carries no identifier and expects no reply.
     if id.is_none() {
@@ -1500,7 +1565,7 @@ fn serve_scripted(
             stream.write_all(body.as_bytes())?;
             stream.flush()
         }
-        Scripted::Initialize { version } => write_json(
+        Scripted::Initialize { version } => write_json_with(
             stream,
             &json!({
                 "jsonrpc": "2.0",
@@ -1511,6 +1576,7 @@ fn serve_scripted(
                     "_meta": { "expires_at_ms": null }
                 }
             }),
+            &format!("mcp-session-id: {SCRIPTED_SESSION}\r\n"),
         ),
         Scripted::Tools(result) | Scripted::Call(result) => write_json(
             stream,
@@ -1520,11 +1586,16 @@ fn serve_scripted(
 }
 
 /// Writes one JSON reply.
-fn write_json(mut stream: TcpStream, body: &Value) -> std::io::Result<()> {
+fn write_json(stream: TcpStream, body: &Value) -> std::io::Result<()> {
+    write_json_with(stream, body, "")
+}
+
+/// Writes one JSON reply with extra header lines, each ending in CRLF.
+fn write_json_with(mut stream: TcpStream, body: &Value, extra: &str) -> std::io::Result<()> {
     let text = body.to_string();
     stream.write_all(
         format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n{extra}connection: close\r\n\r\n",
             text.len()
         )
         .as_bytes(),
@@ -1533,11 +1604,12 @@ fn write_json(mut stream: TcpStream, body: &Value) -> std::io::Result<()> {
     stream.flush()
 }
 
-/// Reads one HTTP request, returning its JSON body and authorization header.
-fn read_request(stream: TcpStream) -> std::io::Result<(Value, Option<String>)> {
+/// Reads one HTTP request, returning its JSON body and its headers, with
+/// lower-case names.
+fn read_request(stream: TcpStream) -> std::io::Result<(Value, BTreeMap<String, String>)> {
     let mut reader = BufReader::new(stream);
     let mut content_length = 0_usize;
-    let mut authorization = None;
+    let mut headers = BTreeMap::new();
     let mut line = String::new();
     loop {
         line.clear();
@@ -1552,10 +1624,8 @@ fn read_request(stream: TcpStream) -> std::io::Result<(Value, Option<String>)> {
         if let Some(value) = lower.strip_prefix("content-length:") {
             content_length = value.trim().parse().unwrap_or(0);
         }
-        if lower.starts_with("authorization:")
-            && let Some((_, value)) = trimmed.split_once(':')
-        {
-            authorization = Some(value.trim().to_owned());
+        if let Some((name, value)) = trimmed.split_once(':') {
+            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
         }
     }
     let mut body = vec![0_u8; content_length];
@@ -1564,7 +1634,7 @@ fn read_request(stream: TcpStream) -> std::io::Result<(Value, Option<String>)> {
     }
     Ok((
         serde_json::from_slice(&body).unwrap_or(Value::Null),
-        authorization,
+        headers,
     ))
 }
 
