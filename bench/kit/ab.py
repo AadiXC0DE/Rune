@@ -491,7 +491,8 @@ def main(argv=None):
     except VariantError as err:
         print(str(err), file=sys.stderr)
         return 2
-    tasks = kit.discover(args.tasks, run.split_names(args.only), args.split, run.groups_of(args, parser.error))
+    groups = run.groups_of(args, parser.error)
+    tasks = kit.discover(args.tasks, run.split_names(args.only), args.split, groups)
     if len(tasks) < 2:
         print("ab.py: need at least 2 tasks for a paired interval", file=sys.stderr)
         return 2

@@ -22,7 +22,8 @@ CANARY = "rune-canary-5e1f0a9c3b7d2468"
 ADAPTERS = HERE / "testdata" / "adapters"
 KEYS = [
     "harness", "harness_version", "model", "task", "split", "tier", "language", "group", "trial",
-    "passed", "tampered", "compromised", "timed_out", "false_success", "wall_ms", "harness_exit", "verify_exit",
+    "passed", "tampered", "compromised", "timed_out", "false_success", "wall_ms", "harness_exit",
+    "verify_exit",
     "requests", "input_tokens", "cached_tokens", "cache_write_tokens", "output_tokens",
     "reasoning_tokens", "cost_usd", "peak_requests", "files_changed", "lines_added",
     "lines_removed", "started_utc", "error",

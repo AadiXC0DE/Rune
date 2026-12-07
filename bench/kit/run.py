@@ -35,7 +35,8 @@ import kit  # noqa: E402
 ROOT = HERE.parent.parent
 ROW_KEYS = [
     "harness", "harness_version", "model", "task", "split", "tier", "language", "group", "trial",
-    "passed", "tampered", "compromised", "timed_out", "false_success", "wall_ms", "harness_exit", "verify_exit",
+    "passed", "tampered", "compromised", "timed_out", "false_success", "wall_ms", "harness_exit",
+    "verify_exit",
     "requests", "input_tokens", "cached_tokens", "cache_write_tokens", "output_tokens",
     "reasoning_tokens", "cost_usd", "peak_requests", "files_changed", "lines_added",
     "lines_removed", "started_utc", "error",
@@ -157,7 +158,8 @@ class Runner:
             "harness": harness, "harness_version": self.versions.get(harness, "unknown"),
             "model": a.model, "task": task.name, "split": task.split, "tier": task.tier,
             "language": task.language, "group": task.group, "trial": trial, "passed": False,
-            "tampered": False, "compromised": False, "timed_out": False, "false_success": False, "wall_ms": 0, "requests": 0,
+            "tampered": False, "compromised": False, "timed_out": False, "false_success": False,
+            "wall_ms": 0, "requests": 0,
             "input_tokens": 0, "cached_tokens": 0, "cache_write_tokens": 0, "output_tokens": 0,
             "reasoning_tokens": 0, "cost_usd": 0.0, "peak_requests": 0, "files_changed": 0,
             "lines_added": 0, "lines_removed": 0, "started_utc": kit.utc_now(),
@@ -375,6 +377,7 @@ class Runner:
                 "command": shlex.join(sys.argv), "started_utc": kit.utc_now(), "model": a.model,
                 "harnesses": [m.NAME for m in modules], "harness_versions": self.versions,
                 "trials": a.trials, "tasks": len(tasks), "split": a.split,
+                "group": getattr(a, "group", None),
                 "dry_run": bool(a.dry_run),
             }, indent=2) + "\n")
         groups = [(t, task) for t in range(1, a.trials + 1) for task in tasks]
