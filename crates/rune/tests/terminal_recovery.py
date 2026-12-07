@@ -181,6 +181,7 @@ with tempfile.TemporaryDirectory(prefix="rune-recovery-") as directory:
             os.write(master, b"\r")
             time.sleep(0.5)
             assert len(requests) == count, requests
+        assert idle_wait(master, 10, transcript), transcript.decode(errors="replace")
         os.write(master, b"/quit\r")
         assert drain_wait(child, master, 10, transcript) == 0
         assert not errors, errors

@@ -82,6 +82,24 @@ def drain_wait(child, master, timeout, sink):
         sink.extend(data)
     return child.returncode
 
+# Reads until the newest window title says the session is idle, so a line
+# typed next reaches the prompt rather than a turn still closing. Returns
+# whether it did.
+def idle_wait(master, timeout, sink):
+    import os, select, time
+    deadline = time.monotonic() + timeout
+    idle = ' \\u00b7 idle'.encode()
+    working = ' \\u00b7 working'.encode()
+    while sink.rfind(idle) <= sink.rfind(working):
+        if time.monotonic() >= deadline:
+            return False
+        if select.select([master], [], [], 0.05)[0]:
+            try:
+                sink.extend(os.read(master, 65536))
+            except OSError:
+                time.sleep(0.01)
+    return True
+
 def event_wait(event, master, timeout, sink):
     import os, select, time
     deadline = time.monotonic() + timeout

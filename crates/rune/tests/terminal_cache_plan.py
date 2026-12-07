@@ -70,18 +70,22 @@ with tempfile.TemporaryDirectory(prefix="rune-cache-plan-") as directory:
         wait_for("/ commands")
         os.write(master, b"hello\r")
         wait_for("First.")
+        # The reply streams before the turn ends; /plan waits for the idle row.
+        wait_for("/ commands", transcript.index(b"First."))
         mark = len(transcript)
         os.write(master, b"/plan\r")
         wait_for("plan mode is on", mark)
         mark = len(transcript)
         os.write(master, b"look around\r")
         wait_for("Second.", mark)
+        wait_for("/ commands", transcript.index(b"Second.", mark))
         mark = len(transcript)
         os.write(master, b"/plan off\r")
         wait_for("plan mode is off", mark)
         mark = len(transcript)
         os.write(master, b"go ahead\r")
         wait_for("Third.", mark)
+        assert idle_wait(master, 10, transcript), transcript.decode(errors="replace")
         os.write(master, b"/quit\r")
         assert drain_wait(child, master, 15, transcript) == 0
     finally:

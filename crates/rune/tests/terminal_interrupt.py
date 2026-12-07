@@ -210,6 +210,7 @@ with tempfile.TemporaryDirectory(prefix="rune-interrupt-") as directory:
 
     def leave():
         release.set()
+        assert idle_wait(master, 10, transcript), transcript.decode(errors="replace")
         os.write(master, b"\x15/quit\r")
         assert drain_wait(child, master, 10, transcript) == 0
 

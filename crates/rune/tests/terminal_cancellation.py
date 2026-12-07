@@ -136,6 +136,7 @@ with tempfile.TemporaryDirectory(prefix="rune-r024-") as directory:
 
     def stop():
         global child, master
+        assert idle_wait(master, 10, transcript), transcript.decode(errors="replace")
         os.write(master, b"/quit\r")
         assert drain_wait(child, master, 10, transcript) == 0
         os.close(master)

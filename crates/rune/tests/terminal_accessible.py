@@ -21,6 +21,8 @@ requests = []
 tool_results = []
 first_delta = threading.Event()
 release_reply = threading.Event()
+hold_started = threading.Event()
+release_hold = threading.Event()
 LONG_PROMPT = "W" * 300 + "-PROMPT-END"
 
 
@@ -76,6 +78,12 @@ class Provider(http.server.BaseHTTPRequestHandler):
                         "function": {"name": name, "arguments": json.dumps(arguments)},
                     }]}]
                     finish = "tool_calls"
+                elif prompt == "hold":
+                    # Streams a first delta, then waits until the test lets it
+                    # go, so the turn is still running when /cancel arrives.
+                    slow = "hold"
+                    deltas = [{"content": "HELD-"}, {"content": "NEVER-SHOWN"}]
+                    finish = "stop"
                 elif prompt == LONG_PROMPT:
                     slow = True
                     deltas = [
@@ -103,9 +111,17 @@ class Provider(http.server.BaseHTTPRequestHandler):
             for index, chunk in enumerate(chunks):
                 self.wfile.write(chunk)
                 self.wfile.flush()
-                if slow and index == 1:
+                if slow is True and index == 1:
                     first_delta.set()
                     assert release_reply.wait(10), "stream was not released"
+                if slow == "hold" and index == 0:
+                    hold_started.set()
+                    release_hold.wait(15)
+        except (BrokenPipeError, ConnectionResetError):
+            # The held reply is abandoned by the cancel, which closes the
+            # connection; any other reply losing its connection is a failure.
+            if slow != "hold":
+                errors.append("a reply lost its connection")
         except Exception as error:
             errors.append(repr(error))
             self.send_error(500)
@@ -251,6 +267,17 @@ with tempfile.TemporaryDirectory(prefix="rune-r070-") as directory:
         terminal.wait_for("Answer: enter an option number", start)
         terminal.send("/cancel")
         terminal.wait_for("Notice: interrupted", start)
+
+        # A turn still streaming stops on a typed /cancel.
+        start = len(terminal.output)
+        terminal.send("hold")
+        assert hold_started.wait(10), "provider did not start the held reply"
+        terminal.send("/cancel")
+        terminal.wait_for("Notice: cancelling the turn", start)
+        terminal.wait_for("Input: enter a prompt", start)
+        release_hold.set()
+        terminal.drain(0.3)
+        assert b"NEVER-SHOWN" not in terminal.output[start:], "cancelled reply printed"
 
         start = len(terminal.output)
         terminal.send("fail")

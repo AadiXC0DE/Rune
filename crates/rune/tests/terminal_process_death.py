@@ -138,6 +138,7 @@ with tempfile.TemporaryDirectory(prefix="rune-r058-") as directory:
 
     def stop():
         global child, master
+        assert idle_wait(master, 10, transcript), transcript.decode(errors="replace")
         os.write(master, b"/quit\r")
         assert drain_wait(child, master, 10, transcript) == 0
         os.close(master)
@@ -187,8 +188,9 @@ with tempfile.TemporaryDirectory(prefix="rune-r058-") as directory:
             assert replay.count(line) == 1, replay
         assert replay.count("[interrupted]") == 1, replay
         assert "STREAM-04" not in replay, replay
-        # The last turn never finished, so the resumed session offers /retry.
-        assert "the last turn was interrupted before it finished; /retry runs it again" in replay, replay
+        # The last turn never finished, so the resumed session offers to
+        # continue it, naming where it stopped.
+        assert "the last turn stopped before it finished (while an answer was streaming)" in replay, replay
         start = len(transcript)
         os.write(master, b"/tree\r")
         wait_for("[interrupted]", start)
@@ -213,7 +215,7 @@ with tempfile.TemporaryDirectory(prefix="rune-r058-") as directory:
         for text in [*partial.splitlines(), "AFTER_RESUME_OK", "[interrupted]"]:
             assert replay.count(text) == 1, replay
         # A later turn finished, so nothing is offered again.
-        assert "the last turn was interrupted" not in replay, replay
+        assert "the last turn stopped before it finished" not in replay, replay
         start = len(transcript)
         os.write(master, b"after-resume\r")
         wait_for("AFTER_RESUME_OK", start)
