@@ -1264,6 +1264,8 @@ struct StdioSession {
     next_id: u64,
     /// Whether the last request failed before it was written.
     unsent: bool,
+    /// The end of what the server wrote to its diagnostics stream.
+    stderr_tail: StderrTail,
 }
 
 impl StdioSession {
@@ -1312,8 +1314,9 @@ impl StdioSession {
         let stdout = child.stdout.take().ok_or_else(|| {
             RuneError::new(ErrorCode::Internal, "the child has no standard output")
         })?;
+        let stderr_tail = StderrTail::default();
         if let Some(stderr) = child.stderr.take() {
-            drain(stderr);
+            drain(stderr, stderr_tail.clone());
         }
         let (sender, frames) = std::sync::mpsc::channel();
         std::thread::spawn(move || read_frames(stdout, &sender));
@@ -1325,7 +1328,27 @@ impl StdioSession {
             _tree: tree,
             next_id: 1,
             unsent: false,
+            stderr_tail,
         })
+    }
+
+    /// Adds the end of the server's diagnostics to an error, where a server
+    /// usually says why it stopped: a missing credential, a bad argument.
+    fn with_stderr(&self, error: RuneError) -> RuneError {
+        let Some(said) = self.stderr_tail.text() else {
+            return error;
+        };
+        let mut rebuilt = RuneError::new(
+            error.code(),
+            format!("{}; it wrote: {said}", error.message()),
+        );
+        if let Some(hint) = error.hint() {
+            rebuilt = rebuilt.with_hint(hint.to_owned());
+        }
+        if let Some(observed) = &error.detail().observed {
+            rebuilt = rebuilt.with_observed(observed.clone());
+        }
+        rebuilt
     }
 
     /// Whether the child has exited.
@@ -1378,13 +1401,13 @@ impl StdioSession {
                 Err(RecvTimeoutError::Timeout) if !remaining(deadline).is_zero() => continue,
                 Err(RecvTimeoutError::Timeout) => {
                     self.terminate();
-                    return Err(timeout_error(&self.server, method, timeout));
+                    return Err(self.with_stderr(timeout_error(&self.server, method, timeout)));
                 }
                 Err(RecvTimeoutError::Disconnected) => {
-                    return Err(RuneError::new(
+                    return Err(self.with_stderr(RuneError::new(
                         ErrorCode::TransportFailure,
                         format!("server `{}` closed its output", self.server),
-                    ));
+                    )));
                 }
             };
             match event {
@@ -1404,13 +1427,13 @@ impl StdioSession {
                     _ => {}
                 },
                 Event::End => {
-                    return Err(RuneError::new(
+                    return Err(self.with_stderr(RuneError::new(
                         ErrorCode::TransportFailure,
                         format!(
                             "server `{}` closed its output during `{method}`",
                             self.server
                         ),
-                    ));
+                    )));
                 }
                 Event::Failed(error) => return Err(error),
             }
@@ -1584,19 +1607,90 @@ fn read_frames(stdout: std::process::ChildStdout, sender: &Sender<Event>) {
     }
 }
 
-/// Reads a child's diagnostics and discards them.
+/// Bytes of a server's diagnostics kept for error messages.
+const STDERR_TAIL_BYTES: usize = 8 * 1024;
+
+/// Characters of those diagnostics an error message quotes.
+const STDERR_QUOTED_CHARS: usize = 800;
+
+/// The end of what a server wrote to its diagnostics stream, and whether the
+/// stream has ended.
+#[derive(Clone, Default, Debug)]
+struct StderrTail(
+    Arc<(
+        Mutex<std::collections::VecDeque<u8>>,
+        std::sync::atomic::AtomicBool,
+    )>,
+);
+
+impl StderrTail {
+    fn push(&self, bytes: &[u8]) {
+        let mut tail = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
+        tail.extend(bytes);
+        let excess = tail.len().saturating_sub(STDERR_TAIL_BYTES);
+        tail.drain(..excess);
+    }
+
+    fn close(&self) {
+        self.0.1.store(true, Ordering::SeqCst);
+    }
+
+    /// The last lines written, made printable, or `None` when there were none.
+    ///
+    /// A server that just exited may still have bytes in flight, so this waits
+    /// briefly for the stream to end before reading what it holds.
+    fn text(&self) -> Option<String> {
+        let waited = Instant::now();
+        while !self.0.1.load(Ordering::SeqCst) && waited.elapsed() < Duration::from_millis(200) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let bytes: Vec<u8> = self
+            .0
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .copied()
+            .collect();
+        let text = String::from_utf8_lossy(&bytes);
+        let printable: String = text
+            .trim()
+            .chars()
+            .map(|character| {
+                if character.is_control() && character != '\n' {
+                    ' '
+                } else {
+                    character
+                }
+            })
+            .collect();
+        if printable.is_empty() {
+            return None;
+        }
+        let skip = printable
+            .chars()
+            .count()
+            .saturating_sub(STDERR_QUOTED_CHARS);
+        let quoted: String = printable.chars().skip(skip).collect();
+        Some(quoted.replace('\n', " | "))
+    }
+}
+
+/// Reads a child's diagnostics, keeping the end of them for error messages.
 ///
 /// A server that writes more diagnostics than a pipe holds would block on that
-/// write and stop answering, so the pipe is drained even though nothing is kept.
-fn drain(stderr: std::process::ChildStderr) {
+/// write and stop answering, so the pipe is drained continuously.
+fn drain(stderr: std::process::ChildStderr, tail: StderrTail) {
     std::thread::spawn(move || {
         let mut reader = BufReader::new(stderr);
         let mut scratch = [0_u8; CHUNK_BYTES];
         while let Ok(read) = reader.read(&mut scratch) {
             if read == 0 {
-                return;
+                break;
             }
+            tail.push(scratch.get(..read).unwrap_or_default());
         }
+        tail.close();
     });
 }
 

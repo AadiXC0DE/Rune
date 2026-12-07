@@ -258,6 +258,22 @@ fn requests_a_server_makes_during_a_call_are_answered() {
 }
 
 #[test]
+fn a_server_that_exits_at_startup_is_reported_with_what_it_wrote() {
+    let fixture = Fixture::new("complains");
+    let client = Client::new(&budget());
+    let report = client
+        .connect_all(&[fixture.config("fixture")])
+        .expect("report");
+    assert_eq!(report.failed.len(), 1, "{report:?}");
+    let message = report.failed[0].error.message();
+    assert!(
+        message.contains("EXAMPLE_TOKEN is not set"),
+        "the server's own reason is missing: {message}"
+    );
+    client.shutdown();
+}
+
+#[test]
 fn a_server_paginating_its_tool_list_is_followed_to_the_end() {
     let scenario = "paged";
     let fixture = Fixture::new(scenario);

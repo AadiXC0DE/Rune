@@ -328,6 +328,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Fixed
 
+- An MCP server that stopped during startup or a call was reported without
+  its reason. The error now ends with the last of what the server printed, such
+  as a missing token, with configured secrets redacted as before.
 - A model response that started streaming and then went silent held the turn
   until the total deadline, ten minutes by default. It is now cut after
   `provider_idle_timeout_ms` (three minutes) without bytes, keeping what

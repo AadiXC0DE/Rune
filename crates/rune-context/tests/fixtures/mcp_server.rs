@@ -32,6 +32,12 @@ fn main() {
     let scenario = arguments.next().unwrap_or_default();
     let marker = arguments.next();
 
+    // Says why it cannot start, on its diagnostics stream, and exits.
+    if scenario == "complains" {
+        eprintln!("fixture: EXAMPLE_TOKEN is not set");
+        return;
+    }
+
     if scenario == "recover-startup"
         && marker
             .as_ref()
