@@ -423,16 +423,26 @@ not the remaining lifetime at load. Discovery, client registration, browser
 launch, and token refresh remain host responsibilities; the CLI does not yet
 offer OAuth login.
 
-The web tools are off until asked for. `rune doctor` reports what this machine
-supports, and turning them on is one setting:
+The web tools are on by default. `web_search` sends the query to a keyless
+search page and runs without asking. `web_fetch` asks before it reaches a domain
+the session has not approved, because a fetch can carry anything the turn has
+read to any host; `rune ask` refuses it unless a rule allows it or the safety
+reviewer clears it. To fetch freely, or to turn both off, write one of these in
+the user configuration:
 
 ```toml
-web_tools = true
+web_tools = false            # neither tool is offered
+
+[[permission.rules]]         # or: fetch without asking
+tool = "web_fetch"
+match = "*"
+decision = "allow"
 ```
 
-They are refused by default because they send your queries to a search engine,
-which is your call rather than a repository's, so a project file cannot enable
-them. Set `offline = true` in the user configuration to enable the
+Whether your queries go to a search engine is your call rather than a
+repository's, so a project file can neither enable nor disable them.
+`rune doctor` reports what this machine supports. Set `offline = true` in the
+user configuration to enable the
 [offline enforcement boundary](#offline-enforcement-boundary), including refusal
 of requests to the model.
 

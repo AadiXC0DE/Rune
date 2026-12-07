@@ -60,6 +60,23 @@ impl Fixture {
 }
 
 #[test]
+fn replay_refuses_a_fetch_when_the_web_tools_are_off() {
+    let fixture = Fixture::new();
+    std::fs::write(
+        fixture.temp.path().join("config.toml"),
+        "web_tools = false\n",
+    )
+    .expect("config");
+    let output = fixture.run(&["permissions", "--simulate=sequence.json"]);
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).expect("text");
+    assert!(
+        text.contains("7: web_fetch `https://example.invalid`: deny (deny: matched `web_fetch *` at the default layer)"),
+        "{text}"
+    );
+}
+
+#[test]
 fn replay_reports_every_call_without_execution_or_approval_writes() {
     for mode in ["auto", "ask", "full-access"] {
         // Verify both absent state roots and existing approval/session files.
@@ -96,7 +113,8 @@ fn replay_reports_every_call_without_execution_or_approval_writes() {
                 assert_eq!(call["target"], recorded["target"]);
                 let policy_outcome = match position {
                     4 | 5 if mode != "full-access" => "ask",
-                    6 => "deny",
+                    // The web tools are on by default and a fetch asks.
+                    6 => "ask",
                     3 if mode == "ask" => "ask",
                     _ => "allow",
                 };
@@ -150,7 +168,7 @@ fn text_replay_reports_rules_and_an_empty_recording_is_valid() {
     assert!(text.contains(
         "1: read_file `input.txt`: allow (allow: matched `read_file *` at the default layer)"
     ));
-    assert!(text.contains("7: web_fetch `https://example.invalid`: deny (deny: matched `web_fetch *` at the default layer)"));
+    assert!(text.contains("7: web_fetch `https://example.invalid`: ask (ask: matched `web_fetch *` at the default layer)"));
     assert!(text.contains("5: shell `printf executed > executed.txt`: ask"));
     assert_eq!(fixture.snapshot(), before);
     std::fs::write(fixture.temp.path().join("sequence.json"), "[]").expect("empty recording");

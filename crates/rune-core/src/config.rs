@@ -696,9 +696,10 @@ pub struct UserConfig {
 
     /// Whether the web tools may reach the network.
     ///
-    /// Off by default. Set `web_tools = true` or `RUNE_WEB_TOOLS=true` to enable
-    /// web fetch and search. `offline = true` disables both web backends and
-    /// overrules this setting.
+    /// On by default: `web_search` runs without asking and `web_fetch` asks
+    /// before it reaches a new domain. Set `web_tools = false` or
+    /// `RUNE_WEB_TOOLS=false` to withdraw both. `offline = true` disables both
+    /// web backends and overrules this setting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_tools: Option<bool>,
 
@@ -1197,7 +1198,7 @@ impl Default for Settings {
             pre_tool_hook: None,
             post_tool_hook: None,
             hooks: Vec::new(),
-            web_tools: false,
+            web_tools: true,
             edit_tool: EditToolSetting::Auto,
             mcp_tools: McpTools::Auto,
             mcp_servers: BTreeMap::new(),
@@ -3794,7 +3795,7 @@ mod tests {
         assert_eq!(settings.permission_mode, PermissionMode::Auto);
         assert_eq!(settings.source_of("permission_mode"), Layer::Default);
         assert!(settings.context);
-        assert!(!settings.web_tools);
+        assert!(settings.web_tools);
         assert_eq!(settings.source_of("web_tools"), Layer::Default);
     }
 

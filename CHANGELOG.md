@@ -119,6 +119,12 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Changed
 
+- The web tools are on by default. `web_search` runs without asking;
+  `web_fetch` asks before it reaches a domain the session has not approved,
+  since a fetch can carry what the turn has read to any host, and `rune ask`
+  refuses it unless a rule allows it. `web_tools = false` withdraws both, and a
+  written `web_fetch` allow rule restores fetching without a question. Both
+  descriptions are shorter, and the advertised schema ceiling is 9 KiB.
 - A command that changes things beyond undoing, such as a deletion or a push,
   runs only after `y` and then Enter, so a held key cannot approve it.
 - Permission rules someone wrote (user, project, session and remembered grants)

@@ -149,19 +149,8 @@ pub struct Row {
 /// considered after them; specificity decides the winner, not order.
 #[must_use]
 pub fn rules_for(settings: &Settings, extra: &RuleSet) -> RuleSet {
-    let mut rules = builtin_rules(&settings.permission_mode);
-    // The web tools are refused by the built-in set, because that set is built
-    // without the configuration and a refusal is the safe thing for it to say.
-    // Enabling them is the configuration's decision, so the allow is written
-    // here, at a layer above the default, which is what lets it overrule the
-    // built-in denial. `offline` disables web backends, so it wins over the
-    // setting: there is no point allowing a tool whose transport will refuse
-    // the request.
-    if settings.web_tools && !settings.offline {
-        for tool in ["web_fetch", "web_search"] {
-            rules.push(Rule::allow(tool, "*", Layer::User));
-        }
-    }
+    let web = settings.web_tools && !settings.offline;
+    let mut rules = builtin_rules_with(&settings.permission_mode, web);
     // A command tool its definition declares read-only is a reader like the
     // built-in ones, allowed at the same layer so any configured rule wins.
     for tool in &settings.read_only_tools {
@@ -341,8 +330,22 @@ const WINDOWS_READERS: &[&str] = &[
 /// These name the actions that are always safe and the ones that are never
 /// taken without asking, so a fresh install has a usable starting point without
 /// a configuration file.
+#[cfg(test)]
 #[must_use]
 pub fn builtin_rules(mode: &PermissionMode) -> RuleSet {
+    builtin_rules_with(mode, false)
+}
+
+/// Returns the shipped rules, with the web tools offered when `web` is set.
+///
+/// Without the configuration the web tools are refused, so a caller that
+/// never consults it cannot reach the network by omission. With them enabled,
+/// a search runs, since it sends only the query, and a fetch asks, since it can
+/// carry anything the turn has read to any host; an approval covers the domain
+/// for the session. Both stay shipped defaults, so any rule someone wrote
+/// outranks them.
+#[must_use]
+pub fn builtin_rules_with(mode: &PermissionMode, web: bool) -> RuleSet {
     let mut rules = RuleSet::new();
 
     // Reading is what an agent does constantly; asking each time would make the
@@ -366,11 +369,13 @@ pub fn builtin_rules(mode: &PermissionMode) -> RuleSet {
     rules.push(Rule::allow("rename_file", "*", Layer::Default));
     rules.push(Rule::allow("create_directory", "*", Layer::Default));
 
-    // Refused by default, so a caller that never consults the configuration
-    // cannot reach the network by omission. Whether the run may use them is
-    // settled in `rules_for`, which knows the settings.
-    rules.push(Rule::deny("web_fetch", "*", Layer::Default));
-    rules.push(Rule::deny("web_search", "*", Layer::Default));
+    if web {
+        rules.push(Rule::ask("web_fetch", "*", Layer::Default));
+        rules.push(Rule::allow("web_search", "*", Layer::Default));
+    } else {
+        rules.push(Rule::deny("web_fetch", "*", Layer::Default));
+        rules.push(Rule::deny("web_search", "*", Layer::Default));
+    }
 
     if matches!(mode, PermissionMode::Ask) {
         // In ask mode the shell is the thing being asked about, so it carries no
@@ -1265,40 +1270,76 @@ mod tests {
 
     #[test]
     fn the_validated_ruleset_carries_the_builtins_and_the_web_setting() {
-        // The built-in set refuses the web tools, because it is built without
-        // the configuration. Enabling them adds an allow above that refusal, so
-        // the reported set is the built-ins plus one rule per web tool.
+        // The bare built-in set refuses the web tools, because it is built
+        // without the configuration. Enabling them swaps that refusal for a
+        // search that runs and a fetch that asks, so the count is unchanged.
         let settings = Settings {
             web_tools: true,
             ..default_settings()
         };
         let rules = validated(&settings).expect("valid");
-        let builtins = builtin_rules(&settings.permission_mode).len();
-        let expected = builtins.saturating_add(2);
-        assert_eq!(rules.len(), expected);
-        for tool in ["web_fetch", "web_search"] {
-            assert_eq!(
-                rules
-                    .evaluate(tool, "domain:example.com", Outcome::Deny)
-                    .outcome,
-                Outcome::Allow
-            );
-        }
+        assert_eq!(rules.len(), builtin_rules(&settings.permission_mode).len());
+        assert_eq!(
+            rules
+                .evaluate("web_search", "rust 2024 edition", Outcome::Deny)
+                .outcome,
+            Outcome::Allow
+        );
+        assert_eq!(
+            rules
+                .evaluate("web_fetch", "domain:example.com", Outcome::Allow)
+                .outcome,
+            Outcome::Ask
+        );
     }
 
     #[test]
-    fn a_default_configuration_refuses_the_web_tools() {
+    fn a_default_configuration_offers_search_and_asks_before_a_fetch() {
         let settings = default_settings();
+        assert!(settings.web_tools);
         let rules = validated(&settings).expect("valid");
-        assert_eq!(rules.len(), builtin_rules(&settings.permission_mode).len());
-        for tool in ["web_fetch", "web_search"] {
-            assert_eq!(
-                rules
-                    .evaluate(tool, "domain:example.com", Outcome::Allow)
-                    .outcome,
-                Outcome::Deny
-            );
-        }
+        assert_eq!(
+            rules
+                .evaluate("web_search", "release notes", Outcome::Deny)
+                .outcome,
+            Outcome::Allow
+        );
+        assert_eq!(
+            rules
+                .evaluate("web_fetch", "domain:example.com", Outcome::Allow)
+                .outcome,
+            Outcome::Ask
+        );
+    }
+
+    #[test]
+    fn a_written_fetch_allow_outranks_the_default_question() {
+        let settings = Settings {
+            user_rules: vec![rule("web_fetch", "*", RuleDecision::Allow)],
+            ..default_settings()
+        };
+        let rules = validated(&settings).expect("valid");
+        assert_eq!(
+            rules
+                .evaluate("web_fetch", "domain:example.com", Outcome::Ask)
+                .outcome,
+            Outcome::Allow
+        );
+    }
+
+    #[test]
+    fn a_written_search_refusal_outranks_the_default_allow() {
+        let settings = Settings {
+            user_rules: vec![rule("web_search", "*", RuleDecision::Deny)],
+            ..default_settings()
+        };
+        let rules = validated(&settings).expect("valid");
+        assert_eq!(
+            rules
+                .evaluate("web_search", "anything", Outcome::Allow)
+                .outcome,
+            Outcome::Deny
+        );
     }
 
     #[test]

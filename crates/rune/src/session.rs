@@ -26355,30 +26355,40 @@ mod tests {
             Outcome::Allow,
             "a read tool would ask for approval it never gets"
         );
-        // A fresh session refuses web calls until the user enables them.
+        // A fresh session searches freely and asks before a fetch.
         assert_eq!(
             config
                 .rules
                 .evaluate("web_fetch", "https://example.com", Outcome::Allow)
                 .outcome,
-            Outcome::Deny,
-            "the web tools were allowed without an explicit opt-in"
+            Outcome::Ask,
+            "a fetch ran without a question"
         );
-        // Explicitly enabling web installs the allow above the built-in denial.
-        let on = Settings {
-            web_tools: true,
-            ..settings.clone()
-        };
-        let on_config =
-            prepare(&on, &paths, Utf8Path::new("/tmp"), None).expect("a session prepares");
         assert_eq!(
-            on_config
+            config
                 .rules
-                .evaluate("web_fetch", "https://example.com", Outcome::Deny)
+                .evaluate("web_search", "release notes", Outcome::Deny)
                 .outcome,
             Outcome::Allow,
-            "explicitly enabling the web tools did not allow them"
+            "a search was not offered by default"
         );
+        // Turning the web tools off refuses both.
+        let off = Settings {
+            web_tools: false,
+            ..settings.clone()
+        };
+        let off_config =
+            prepare(&off, &paths, Utf8Path::new("/tmp"), None).expect("a session prepares");
+        for tool in ["web_fetch", "web_search"] {
+            assert_eq!(
+                off_config
+                    .rules
+                    .evaluate(tool, "https://example.com", Outcome::Allow)
+                    .outcome,
+                Outcome::Deny,
+                "{tool} was allowed with the web tools off"
+            );
+        }
     }
 
     /// Builds an empty command set.

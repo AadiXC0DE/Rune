@@ -30,6 +30,11 @@ fn binary() -> std::path::PathBuf {
 
 /// Runs the binary with an isolated state directory.
 fn run(args: &[&str]) -> Output {
+    run_with_env(args, &[])
+}
+
+/// Runs the binary with an isolated state directory and extra variables.
+fn run_with_env(args: &[&str], env: &[(&str, &str)]) -> Output {
     let dir = tempfile::TempDir::new().expect("tempdir");
     let output = Command::new(binary())
         .args(args)
@@ -37,6 +42,7 @@ fn run(args: &[&str]) -> Output {
         .env("RUNE_HOME", dir.path().join("state"))
         .env("XDG_CONFIG_HOME", dir.path().join("config"))
         .env("XDG_DATA_HOME", dir.path().join("data"))
+        .envs(env.iter().copied())
         .output()
         .expect("run binary");
 
@@ -1189,12 +1195,14 @@ fn permissions_explain_rejects_malformed_actions() {
 
 #[test]
 fn permissions_explain_reports_mode_defaults_and_effective_outcomes() {
+    // The web tools are on by default: a fetch asks, and full access answers
+    // that question.
     for (mode, action, outcome, rule, from_rule) in [
         ("ask", "shell:pwd", "ask", "no rule matched `pwd`", false),
         (
             "auto",
             "web_fetch:https://example.com",
-            "deny",
+            "ask",
             "web_fetch *",
             true,
         ),
@@ -1219,8 +1227,25 @@ fn permissions_explain_reports_mode_defaults_and_effective_outcomes() {
         assert_eq!(value["outcome"], outcome, "{mode}: {value}");
         assert_eq!(value["rule"], rule, "{mode}: {value}");
         assert_eq!(value["from_rule"], from_rule, "{mode}: {value}");
-        assert_eq!(value["layer"], "default");
+        assert_eq!(value["layer"], "default", "{mode}: {value}");
     }
+}
+
+#[test]
+fn permissions_explain_refuses_the_web_tools_when_they_are_off() {
+    let out = run_with_env(
+        &[
+            "permissions",
+            "--explain",
+            "web_search:release notes",
+            "--json",
+        ],
+        &[("RUNE_WEB_TOOLS", "false")],
+    );
+    assert_eq!(out.status, Some(0), "{}", out.stderr);
+    let value: serde_json::Value = serde_json::from_str(&out.stdout).expect("one JSON object");
+    assert_eq!(value["outcome"], "deny", "{value}");
+    assert_eq!(value["layer"], "default", "{value}");
 }
 
 #[test]

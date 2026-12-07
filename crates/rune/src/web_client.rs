@@ -150,7 +150,7 @@ mod tests {
     }
 
     #[test]
-    fn a_fixture_fetch_requires_an_explicit_web_opt_in() {
+    fn a_fixture_fetch_is_refused_with_the_web_tools_off() {
         let dir = tempfile::tempdir().expect("tempdir");
         let workspace = Utf8Path::from_path(dir.path()).expect("utf8 path");
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fixture");
@@ -160,7 +160,9 @@ mod tests {
         // The web opt-in is still required independently.
         let arguments = serde_json::json!({ "url": url, "allow_private": true });
         let context = ExecutionContext::new(workspace.to_owned()).with_private_network_access(true);
-        let env = EnvironmentOverrides::default();
+        let env = EnvironmentOverrides::from_lookup(|key| {
+            (key == "RUNE_WEB_TOOLS").then(|| "false".to_owned())
+        });
         let settings = load(None, None, &env);
         let rules = crate::permissions::validated(&settings).expect("rules");
         assert_eq!(
@@ -200,7 +202,7 @@ mod tests {
             "web_tools = true\n[limits]\nweb_fetch_timeout_ms = 2000\n",
         )
         .expect("write opt-in");
-        let settings = load(None, Some(&user), &env);
+        let settings = load(None, Some(&user), &EnvironmentOverrides::default());
         assert!(
             settings.diagnostics.is_empty(),
             "{:?}",
@@ -211,7 +213,7 @@ mod tests {
             rules
                 .evaluate("web_fetch", "domain:127.0.0.1", Outcome::Deny)
                 .outcome,
-            Outcome::Allow
+            Outcome::Ask
         );
         let registry = rune_tools::inventory::builtin_with_web(
             &rune_tools::workspace::FileLimits::default(),
