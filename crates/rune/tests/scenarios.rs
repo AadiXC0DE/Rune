@@ -158,6 +158,16 @@ fn cache_one_checkpoint() {
 }
 
 #[test]
+fn meter_on() {
+    run_scenario("meter_on");
+}
+
+#[test]
+fn meter_off() {
+    run_scenario("meter_off");
+}
+
+#[test]
 fn nested_rules() {
     let report = run_scenario("nested_rules");
     let third = &report.requests[2].body;

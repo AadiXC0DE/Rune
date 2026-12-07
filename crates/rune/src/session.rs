@@ -945,6 +945,14 @@ impl Host for SessionHost {
         self.permission_settings.temperature
     }
 
+    fn meters_steps(&self) -> bool {
+        self.permission_settings.experiments.meter
+    }
+
+    fn step_cost(&self, usage: &rune_net::stream::Usage) -> Option<u64> {
+        (*lock_value(&self.prices))?.cost_at(usage, rune_net::transport::now_timestamp())
+    }
+
     fn cache_key(&self) -> Option<String> {
         Some(
             self.cache_key

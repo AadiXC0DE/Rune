@@ -1247,6 +1247,15 @@ impl Host for AskHost<'_> {
         self.settings.experiments.question_nudge
     }
 
+    fn meters_steps(&self) -> bool {
+        self.settings.experiments.meter
+    }
+
+    fn step_cost(&self, usage: &Usage) -> Option<u64> {
+        self.prices?
+            .cost_at(usage, rune_net::transport::now_timestamp())
+    }
+
     fn cache_key(&self) -> Option<String> {
         Some(
             self.cache_key

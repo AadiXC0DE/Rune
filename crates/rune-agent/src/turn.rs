@@ -523,6 +523,17 @@ pub trait Host {
 
     /// Returns what to append to this step's last tool result. Called once per step after
     /// every result is final. The default appends nothing.
+    /// Whether each step's tool results end with the run's meter line.
+    fn meters_steps(&self) -> bool {
+        false
+    }
+
+    /// The cost of `usage` in millionths of a dollar, when the model's prices
+    /// are known.
+    fn step_cost(&self, _usage: &Usage) -> Option<u64> {
+        None
+    }
+
     fn step_appendix(&self, _history: &History, _results: &[CallResult]) -> Option<Appendix> {
         None
     }
@@ -735,6 +746,64 @@ pub trait Host {
 }
 
 /// The lowest effort both the model and the dialect accept, or `Auto`.
+/// What the meter line reports after a step.
+struct Meter {
+    /// The step just taken, counting from one.
+    step: u32,
+    /// Input tokens of the latest request, which is how full the context is.
+    context: Option<u64>,
+    /// Tokens this turn has used so far.
+    usage: Usage,
+    /// What those tokens cost, in millionths of a dollar, when it is known.
+    cost: Option<u64>,
+    /// Time since the turn began.
+    elapsed: Duration,
+}
+
+/// One line telling the model where the run stands:
+/// `[run] step 3 | context 12.3k tokens | in 40.1k (cached 30.0k) out 2.1k | $0.0123 | 1.4 min`.
+/// A count the provider did not report is left out rather than guessed.
+fn meter_line(meter: &Meter) -> String {
+    let mut parts = vec![format!("[run] step {}", meter.step)];
+    if let Some(context) = meter.context {
+        parts.push(format!("context {} tokens", compact_count(context)));
+    }
+    let mut tokens = Vec::new();
+    if let Some(input) = meter.usage.input_tokens {
+        let mut text = format!("in {}", compact_count(input));
+        if let Some(cached) = meter.usage.cache_read_tokens.filter(|cached| *cached > 0) {
+            let _ = write!(text, " (cached {})", compact_count(cached));
+        }
+        tokens.push(text);
+    }
+    if let Some(output) = meter.usage.output_tokens {
+        tokens.push(format!("out {}", compact_count(output)));
+    }
+    if !tokens.is_empty() {
+        parts.push(tokens.join(" "));
+    }
+    if let Some(cost) = meter.cost {
+        parts.push(format!(
+            "${}.{:04}",
+            cost / 1_000_000,
+            (cost % 1_000_000) / 100
+        ));
+    }
+    let tenths = meter.elapsed.as_secs() / 6;
+    parts.push(format!("{}.{} min", tenths / 10, tenths % 10));
+    parts.join(" | ")
+}
+
+/// A count with one decimal past a thousand or a million: `950`, `12.3k`,
+/// `1.2M`.
+fn compact_count(count: u64) -> String {
+    match count {
+        0..=999 => count.to_string(),
+        1_000..=999_999 => format!("{}.{}k", count / 1_000, (count % 1_000) / 100),
+        _ => format!("{}.{}M", count / 1_000_000, (count % 1_000_000) / 100_000),
+    }
+}
+
 pub fn lowest_accepted_effort(host: &dyn Host) -> Effort {
     let (_, traits) = host.compat(&host.model());
     crate::compaction::lowest_effort(traits.efforts, host.dialect())
@@ -1147,6 +1216,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
     history.validate()?;
 
     let client = host.fetch();
+    let started = Instant::now();
     let mut usage = Usage::default();
     let mut last_request = Usage::default();
     let mut calls = Vec::new();
@@ -1671,6 +1741,20 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
         {
             last.output.text.push_str("\n\n");
             last.output.text.push_str(&appendix.text);
+        }
+        // After the appendix, so the newest result is the only text that
+        // changes and the cached prefix stays as it was.
+        if host.meters_steps()
+            && let Some(last) = results.last_mut()
+        {
+            last.output.text.push_str("\n\n");
+            last.output.text.push_str(&meter_line(&Meter {
+                step: steps,
+                context: last_request.input_tokens,
+                usage,
+                cost: host.step_cost(&usage),
+                elapsed: started.elapsed(),
+            }));
         }
         let mut result_parts = Vec::new();
         for result in &results {
@@ -4092,6 +4176,36 @@ pub fn step_limit_notice(limit: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_meter_line_reports_what_is_known_and_leaves_out_the_rest() {
+        let full = Meter {
+            step: 3,
+            context: Some(12_345),
+            usage: Usage {
+                input_tokens: Some(40_100),
+                output_tokens: Some(2_150),
+                cache_read_tokens: Some(30_000),
+                ..Usage::default()
+            },
+            cost: Some(12_345),
+            elapsed: Duration::from_secs(84),
+        };
+        assert_eq!(
+            meter_line(&full),
+            "[run] step 3 | context 12.3k tokens | in 40.1k (cached 30.0k) out 2.1k | $0.0123 | 1.4 min"
+        );
+        let bare = Meter {
+            step: 1,
+            context: None,
+            usage: Usage::default(),
+            cost: None,
+            elapsed: Duration::from_secs(5),
+        };
+        assert_eq!(meter_line(&bare), "[run] step 1 | 0.0 min");
+        assert_eq!(compact_count(999), "999");
+        assert_eq!(compact_count(1_250_000), "1.2M");
+    }
 
     #[test]
     fn an_unapproved_call_names_the_part_no_rule_covers() {

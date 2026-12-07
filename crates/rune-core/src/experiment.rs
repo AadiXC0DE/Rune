@@ -6,6 +6,7 @@ use crate::error::{Result, RuneError};
 const KEYS: &[&str] = &[
     "goal",
     "map",
+    "meter",
     "overlay",
     "prompt",
     "question_nudge",
@@ -79,6 +80,9 @@ pub struct Experiments {
     pub prompt: PromptVariant,
     /// `overlay=default|on|off`: the notes for the model's family after the tool guidance.
     pub overlay: OverlaySwitch,
+    /// `meter=on|off`: a line after each step's tool results with the step, the context, the
+    /// tokens, the cost and the time so far.
+    pub meter: bool,
 }
 
 impl Default for Experiments {
@@ -91,6 +95,7 @@ impl Default for Experiments {
             goal_judge: false,
             prompt: PromptVariant::V1,
             overlay: OverlaySwitch::Default,
+            meter: false,
         }
     }
 }
@@ -173,6 +178,7 @@ impl Experiments {
                 "run_note" => experiments.run_note = on,
                 "question_nudge" => experiments.question_nudge = on,
                 "snapshot" => experiments.snapshot = on,
+                "meter" => experiments.meter = on,
                 _ => experiments.map = Some(on),
             }
         }
@@ -207,6 +213,9 @@ impl Experiments {
         }
         if self.snapshot != default.snapshot {
             parts.push(format!("snapshot={}", spelling(self.snapshot)));
+        }
+        if self.meter != default.meter {
+            parts.push(format!("meter={}", spelling(self.meter)));
         }
         if self.goal_judge != default.goal_judge {
             parts.push("goal=judge".to_owned());
@@ -262,10 +271,21 @@ mod tests {
         assert_eq!(error.message(), "unknown experiment key `unknown`");
         assert_eq!(
             error.hint(),
-            Some("known keys are goal, map, overlay, prompt, question_nudge, run_note, snapshot")
+            Some(
+                "known keys are goal, map, meter, overlay, prompt, question_nudge, run_note, \
+                 snapshot"
+            )
         );
         assert_eq!(error.field(), Some("RUNE_EXPERIMENT"));
         assert_eq!(message("map"), "`map` is not in key=value form");
+    }
+
+    #[test]
+    fn meter_is_off_unless_switched_on() {
+        assert!(!Experiments::default().meter);
+        let on = Experiments::parse("meter=on").unwrap();
+        assert!(on.meter);
+        assert_eq!(on.render(), "meter=on");
     }
 
     #[test]
