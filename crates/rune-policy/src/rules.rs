@@ -100,12 +100,20 @@ impl Rule {
     /// the platform's own normalization spells a Windows path with `\`. Folding
     /// both sides to `/` on Windows keeps a rule's meaning, so `secrets/*`
     /// still covers `secrets\key` and an absolute rule still covers the target
-    /// it names. On Unix a backslash is an ordinary character, so the pattern
-    /// is matched as written.
+    /// it names. Windows and macOS paths ignore case, so the comparison does
+    /// too there. On Linux a backslash is an ordinary character and case
+    /// matters, so the pattern is matched as written.
     #[must_use]
     fn matches_path(&self, target: &str) -> bool {
         if cfg!(windows) {
-            glob_match(&self.pattern.replace('\\', "/"), &target.replace('\\', "/"))
+            // Windows paths ignore case, so `Secrets/k.pem` is `secrets/k.pem`.
+            glob_match(
+                &self.pattern.replace('\\', "/").to_lowercase(),
+                &target.replace('\\', "/").to_lowercase(),
+            )
+        } else if cfg!(target_os = "macos") {
+            // So do the paths of a default macOS volume.
+            glob_match(&self.pattern.to_lowercase(), &target.to_lowercase())
         } else {
             glob_match(&self.pattern, target)
         }
@@ -179,6 +187,32 @@ impl Spellings {
             known_to_write: known_to_write(command.argv()),
         }
     }
+}
+
+/// The deny or ask of two wildcard rules that disagree with an allow, if
+/// that is what they are.
+fn restrictive_of<'a>(one: &'a Rule, other: &'a Rule) -> Option<&'a Rule> {
+    if !one.is_pattern() || !other.is_pattern() {
+        return None;
+    }
+    match (one.outcome, other.outcome) {
+        (Outcome::Deny | Outcome::Ask, Outcome::Allow) => Some(one),
+        (Outcome::Allow, Outcome::Deny | Outcome::Ask) => Some(other),
+        _ => None,
+    }
+}
+
+/// Whether `allow` is a narrower exception to `restrictive`: everything up to
+/// its first wildcard is already inside what `restrictive` covers, so the
+/// allow carves a part out of it rather than reaching around it.
+fn narrows(allow: &Rule, restrictive: &Rule) -> bool {
+    let prefix = allow
+        .pattern
+        .split(['*', '?'])
+        .next()
+        .unwrap_or_default()
+        .trim_end();
+    !prefix.is_empty() && glob_match(&restrictive.pattern, prefix)
 }
 
 /// Matches a glob pattern against a target.
@@ -572,6 +606,24 @@ impl RuleSet {
                         best = Some((current, current_specificity));
                         continue;
                     }
+                    // Between two written patterns that disagree, a refusal or
+                    // a question outranks a longer allow unless the allow is a
+                    // narrower exception to it: `deny git push *--force*` holds
+                    // against `allow git push origin main*`, while `deny *` with
+                    // `allow git status*` still means the allow.
+                    if shipped == (false, false)
+                        && let Some(restrictive) = restrictive_of(rule, current)
+                    {
+                        let permissive = if std::ptr::eq(restrictive, rule) {
+                            current
+                        } else {
+                            rule
+                        };
+                        if !narrows(permissive, restrictive) {
+                            best = Some((restrictive, restrictive.specificity()));
+                            continue;
+                        }
+                    }
                     // More specific wins. A tie is settled by layer first, then
                     // by deny, which is what makes "deny everything, then allow
                     // this" mean the written allow rather than the default one:
@@ -870,6 +922,78 @@ mod tests {
         set.push(deny("git push *"));
         let decision = set.evaluate("bash", "git push origin main", Outcome::Allow);
         assert_eq!(decision.outcome, Outcome::Deny);
+    }
+
+    #[test]
+    fn a_written_deny_holds_against_a_longer_allow_that_reaches_around_it() {
+        // A user's refusal of force pushes against a project's allow for one
+        // branch: the allow is longer, but it is not an exception carved out
+        // of the deny, so the deny holds.
+        let mut set = RuleSet::new();
+        set.push(Rule::deny("shell", "git push *--force*", Layer::User));
+        set.push(Rule::allow(
+            "shell",
+            "git push origin main*",
+            Layer::Project,
+        ));
+        let decide = |line: &str| set.evaluate("shell", line, Outcome::Ask).outcome;
+        assert_eq!(decide("git push origin main --force"), Outcome::Deny);
+        assert_eq!(decide("git push origin main"), Outcome::Allow);
+        // An ask holds the same way.
+        let mut asked = RuleSet::new();
+        asked.push(Rule::ask("shell", "npm publish*", Layer::User));
+        asked.push(Rule::allow("shell", "npm *", Layer::User));
+        assert_eq!(
+            asked
+                .evaluate("shell", "npm publish --tag next", Outcome::Allow)
+                .outcome,
+            Outcome::Ask
+        );
+        // A narrower allow inside a broad deny is still the exception it says.
+        let mut carved = RuleSet::new();
+        carved.push(Rule::deny("shell", "rm *", Layer::User));
+        carved.push(Rule::allow("shell", "rm -rf build*", Layer::User));
+        assert_eq!(
+            carved
+                .evaluate("shell", "rm -rf build/out", Outcome::Ask)
+                .outcome,
+            Outcome::Allow
+        );
+        assert_eq!(
+            carved.evaluate("shell", "rm -rf src", Outcome::Ask).outcome,
+            Outcome::Deny
+        );
+        let mut everything = RuleSet::new();
+        everything.push(Rule::deny("shell", "*", Layer::User));
+        everything.push(Rule::allow("shell", "git status*", Layer::User));
+        assert_eq!(
+            everything
+                .evaluate("shell", "git status -s", Outcome::Ask)
+                .outcome,
+            Outcome::Allow
+        );
+    }
+
+    #[test]
+    fn a_file_rule_ignores_case_where_the_filesystem_does() {
+        let workspace = if cfg!(windows) {
+            Utf8Path::new(r"C:\work")
+        } else {
+            Utf8Path::new("/work")
+        };
+        let mut set = RuleSet::new();
+        set.push(Rule::allow("read_file", "*", Layer::User));
+        set.push(Rule::deny("read_file", "secrets/*", Layer::User));
+        let decided = set
+            .evaluate_in_workspace("read_file", "Secrets/k.pem", Outcome::Ask, workspace)
+            .outcome;
+        let folds = cfg!(windows) || cfg!(target_os = "macos");
+        assert_eq!(decided, if folds { Outcome::Deny } else { Outcome::Allow });
+        assert_eq!(
+            set.evaluate_in_workspace("read_file", "secrets/k.pem", Outcome::Ask, workspace)
+                .outcome,
+            Outcome::Deny
+        );
     }
 
     #[test]

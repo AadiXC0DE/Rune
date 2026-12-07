@@ -155,6 +155,11 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Changed
 
+- A deny or ask rule you wrote holds against a longer allow that is not an
+  exception carved out of it: `deny git push *--force*` now refuses
+  `git push origin main --force` even with `allow git push origin main*`, while
+  `deny *` with `allow git status*` still allows the status. File rules ignore
+  case on Windows and macOS, as their filesystems do.
 - Reading or writing credential locations in the home directory (`~/.ssh`,
   `~/.aws`, `~/.kube`, `.netrc`, `.npmrc` and others) asks first, from the file
   tools and from commands that name them. The file tools run outside any
