@@ -1216,7 +1216,10 @@ fn wait_for(
 fn run_queued<W: Write + Send + 'static>(server: &Arc<Server<W>>, first: Queued) {
     let mut next = Some(first);
     while let Some(queued) = next.take() {
-        run_one(server, queued);
+        let answer = run_one(server, queued);
+        // The turn's state is settled before its answer goes out, so a client
+        // that asks about the session as soon as the answer arrives finds the
+        // turn over rather than still running.
         next = {
             let Ok(mut active) = server.active.lock() else {
                 return;
@@ -1235,15 +1238,19 @@ fn run_queued<W: Write + Send + 'static>(server: &Arc<Server<W>>, first: Queued)
                 active.tools = None;
                 active.steering = None;
                 active.session = None;
-                server.settled.notify_all();
                 None
             }
         };
+        server.send(&answer);
+        if next.is_none() {
+            server.settled.notify_all();
+        }
     }
 }
 
-/// Runs one accepted prompt as a turn and reports its outcome.
-fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) {
+/// Runs one accepted prompt as a turn and returns the answer to its request,
+/// for the caller to send once the turn's state is settled.
+fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -> Message {
     let session = queued.session.clone();
     let snapshot = match server.sessions.lock() {
         Ok(sessions) => sessions.snapshot(&session),
@@ -1255,8 +1262,7 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) {
     let snapshot = match snapshot {
         Ok(snapshot) => snapshot,
         Err(err) => {
-            server.fail(Some(queued.id), RpcError::from_rune(&err));
-            return;
+            return Message::Response(Response::failed(Some(queued.id), RpcError::from_rune(&err)));
         }
     };
 
@@ -1372,20 +1378,19 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) {
             }
             server.absorb(&session, history, rules);
             if outcome.stop_reason == StopReason::ProviderFailure {
-                server.fail(
+                return Message::Response(Response::failed(
                     Some(queued.id),
                     RpcError::from_rune(&RuneError::new(
                         ErrorCode::TransportFailure,
                         "the provider failed before the turn finished",
                     )),
-                );
-                return;
+                ));
             }
             server.retire_tools();
-            server.respond(
+            Message::Response(Response::ok(
                 queued.id,
                 json!({ "stopReason": stop_reason(outcome.stop_reason) }),
-            );
+            ))
         }
         Err(err)
             if permission_timeout.is_none()
@@ -1393,13 +1398,16 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) {
         {
             server.absorb(&session, history, rules);
             server.retire_tools();
-            server.respond(queued.id, json!({ "stopReason": "cancelled" }));
+            Message::Response(Response::ok(
+                queued.id,
+                json!({ "stopReason": "cancelled" }),
+            ))
         }
         Err(err) => {
             server.absorb(&session, history, rules);
             server.retire_tools();
             server.note(format_args!("the turn failed: {err}"));
-            server.fail(Some(queued.id), RpcError::from_rune(&err));
+            Message::Response(Response::failed(Some(queued.id), RpcError::from_rune(&err)))
         }
     }
 }
