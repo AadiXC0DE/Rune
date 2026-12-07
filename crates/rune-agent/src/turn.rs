@@ -3027,7 +3027,14 @@ fn overwrite_guard(
     // sending the same call again is how a model that has decided to rewrite
     // a test gets past a one-time refusal, and rewriting tests is rarely the
     // task. Any other file is refused once.
-    let test_file = verify::is_test_path(&raw.replace('\\', "/"));
+    // Judged inside the workspace, so a workspace that itself sits under a
+    // directory named like a test folder does not make every file a test.
+    let context = host.context();
+    let inside = path.strip_prefix(context.workspace()).map_or_else(
+        |_| path.file_name().unwrap_or_default().to_owned(),
+        |relative| relative.as_str().replace('\\', "/"),
+    );
+    let test_file = verify::is_test_path(&inside);
     if !test_file {
         let mut hasher = Sha256::new();
         hasher.update(call.name.as_bytes());

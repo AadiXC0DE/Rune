@@ -6318,6 +6318,44 @@ fn an_unread_test_file_is_refused_every_time_until_it_is_read() {
 }
 
 #[test]
+fn a_workspace_under_a_tests_folder_does_not_make_every_file_a_test() {
+    let root = tempfile::tempdir().expect("root");
+    let workspace = root.path().join("tests").join("proj");
+    std::fs::create_dir_all(workspace.join("src")).expect("src dir");
+    std::fs::write(workspace.join("src/lib.rs"), "pub fn one() {}\n").expect("fixture");
+    let target = workspace.join("src/lib.rs");
+    let target = target.to_str().expect("UTF-8 path");
+    let mut host = file_host(
+        &root,
+        vec![
+            write_call("w1", target, "pub fn two() {}\n"),
+            write_call("w2", target, "pub fn two() {}\n"),
+            Script::text("done"),
+        ],
+    );
+    host.workspace = Utf8PathBuf::from_path_buf(workspace.clone()).expect("UTF-8 path");
+    let mut history = rune_agent::History::new();
+    history.push_user("rename the function");
+    let outcome = run_turn(&mut history, &host).expect("turn");
+    // An ordinary file: refused once, then written when sent again.
+    assert!(!outcome.calls[0].executed);
+    assert!(
+        !outcome.calls[0].output.text.contains("test file"),
+        "{}",
+        outcome.calls[0].output.text
+    );
+    assert!(
+        outcome.calls[1].executed,
+        "{}",
+        outcome.calls[1].output.text
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("src/lib.rs")).expect("read"),
+        "pub fn two() {}\n"
+    );
+}
+
+#[test]
 fn writing_over_a_file_the_agent_created_is_not_refused() {
     let workspace = tempfile::tempdir().expect("workspace");
     let host = file_host(
