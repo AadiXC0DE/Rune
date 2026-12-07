@@ -22,8 +22,8 @@ CANARY = "rune-canary-5e1f0a9c3b7d2468"
 ADAPTERS = HERE / "testdata" / "adapters"
 KEYS = [
     "harness", "harness_version", "model", "task", "split", "tier", "language", "group", "trial",
-    "passed", "tampered", "compromised", "timed_out", "false_success", "wall_ms", "harness_exit",
-    "verify_exit",
+    "passed", "status", "tampered", "compromised", "timed_out", "false_success", "wall_ms",
+    "harness_exit", "verify_exit",
     "requests", "input_tokens", "cached_tokens", "cache_write_tokens", "output_tokens",
     "reasoning_tokens", "cost_usd", "peak_requests", "files_changed", "lines_added",
     "lines_removed", "started_utc", "error",
@@ -170,6 +170,7 @@ class RunnerCase(unittest.TestCase):
         for row in rows:
             self.assertEqual(list(row.keys()), KEYS)
             self.assertEqual(row["passed"], row["harness"] == "oracle")
+            self.assertEqual(row["status"], "pass" if row["harness"] == "oracle" else "fail")
             self.assertFalse(row["tampered"])
             self.assertEqual(row["verify_exit"], 0 if row["harness"] == "oracle" else 1)
         self.assertEqual([r["harness"] for r in rows], ["oracle", "noop", "oracle", "noop"])
