@@ -79,6 +79,14 @@ Notable changes, newest first. Each entry describes what a user can observe.
   and SSE, besides stdio.
 - Four more themes, `ember`, `fjord`, `moss` and `dusk`, each with a dark and a
   light variant that meet text contrast rules a test checks.
+- While subagents run, the status row shows `N agents`, and Ctrl-X lists them
+  with state, time, tokens and task: Enter shows a child's live transcript, `k`
+  stops that child alone and `s` sends it a steering line. A child's approval is
+  labelled with its name.
+- Custom commands fill `{{name}}` and `{{name:default}}` from `name=value`
+  arguments, and get an argument hint from them when they declare none.
+- `rune skills`, command tools and agent profiles are covered on the site's new
+  Embedding and Use cases pages.
 - While an approval or a question waits, the terminal's progress indicator is
   set to paused, which Windows Terminal shows on the tab and the taskbar.
 - Prompt caching: Anthropic requests mark the tool list, the system text and the
@@ -109,6 +117,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Changed
 
+- A command that changes things beyond undoing, such as a deletion or a push,
+  runs only after `y` and then Enter, so a held key cannot approve it.
 - Permission rules someone wrote (user, project, session and remembered grants)
   now outrank the built-in rules, so a project rule that refuses a command wins
   over a built-in rule that would allow it.
