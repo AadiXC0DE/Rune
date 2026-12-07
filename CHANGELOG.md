@@ -283,6 +283,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Fixed
 
+- An editor or SDK connected over ACP now sees what a built-in tool returned
+  (a command's output, a file's text) on the call's completed update, as a
+  replayed session already showed, rather than only that the call completed.
 - In a small context window, a long turn no longer compacts at nearly every
   step. A compaction kept a fixed 20,000-token tail, which in a 32,000-token
   window left the conversation just under the trigger, so the next result

@@ -1776,11 +1776,14 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
                 } else {
                     "completed"
                 };
+                // The result as the model received it, so a client can show
+                // what a command printed or a read returned, as a replayed
+                // session already does.
                 self.server.send(&Message::Notification(tool_call_update(
                     &self.session,
                     &call.id,
                     status,
-                    None,
+                    Some(&output.text),
                 )));
             }
             Event::ToolDenied { call, reason } => {

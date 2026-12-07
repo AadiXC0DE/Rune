@@ -1977,6 +1977,13 @@ fn a_host_tool_is_offered_called_and_answered_by_the_client() {
     assert!(last.to_string().contains("host says hi"), "{last}");
     let finished = harness.client().updates("tool_call_update");
     assert_eq!(finished[0]["params"]["update"]["status"], "completed");
+    // The client sees the result itself, not only that the call completed.
+    assert!(
+        finished[0]["params"]["update"]["content"]
+            .to_string()
+            .contains("host says hi"),
+        "{finished:?}"
+    );
 }
 
 #[test]
