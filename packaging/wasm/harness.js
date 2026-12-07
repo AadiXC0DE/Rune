@@ -1,6 +1,10 @@
 // Loads the harness, compiled to WebAssembly, and gives it what a tab has in
 // place of a machine: an in-memory workspace mounted through WASI, requests
-// made with fetch, a small shell over the same files, and a person to ask.
+// made with fetch, a small shell over the same files, a person to ask, and
+// the tools the page defines.
+//
+// This is the low-level layer: the landing page's demo drives it directly,
+// and `index.js` builds the package's `createAgent` on top of it.
 //
 // The imports that wait are wrapped in WebAssembly.Suspending and the prompt
 // export in WebAssembly.promising, so the Rust loop reads as blocking code
@@ -228,15 +232,58 @@ export function makeShell(root) {
   };
 }
 
+// ---------- loading the module ----------
+
+// Compiles and instantiates the module from whatever the caller has: a
+// compiled module, its bytes, a Response, or a URL. A `file:` URL is read from
+// disk, which is what Node needs, since its fetch does not read files.
+async function instantiate(wasm, imports) {
+  if (wasm instanceof WebAssembly.Module) {
+    return { instance: await WebAssembly.instantiate(wasm, imports) };
+  }
+  if (wasm instanceof ArrayBuffer || ArrayBuffer.isView(wasm)) {
+    return WebAssembly.instantiate(wasm, imports);
+  }
+  if (typeof Response === 'function' && wasm instanceof Response) {
+    return instantiateResponse(wasm, imports);
+  }
+  if (typeof wasm === 'string' || wasm instanceof URL) {
+    const url = new URL(wasm, typeof location === 'object' ? location.href : undefined);
+    if (url.protocol === 'file:') {
+      // A variable specifier keeps bundlers from resolving a Node module for
+      // a browser build.
+      const fs = 'node:fs/promises';
+      const { readFile } = await import(fs);
+      return WebAssembly.instantiate(await readFile(url), imports);
+    }
+    return instantiateResponse(await fetch(url), imports);
+  }
+  throw new TypeError('wasm must be a URL, a string, a Response, bytes, or a WebAssembly.Module');
+}
+
+async function instantiateResponse(response, imports) {
+  if (!response.ok) throw new Error(`the module could not be fetched: HTTP ${response.status}`);
+  // Streaming compilation needs the application/wasm media type; a server
+  // that sends another one still serves the bytes.
+  if ((response.headers.get('content-type') || '').startsWith('application/wasm')) {
+    return WebAssembly.instantiateStreaming(response, imports);
+  }
+  return WebAssembly.instantiate(await response.arrayBuffer(), imports);
+}
+
 // ---------- the harness ----------
 
-export async function createHarness({ wasmUrl, files, transport, onEvent, onAsk, onTool }) {
+// Without `onAsk`, an action no rule allows is refused. `onTool(name, args)` answers a call to a tool the page defined, with
+// `{ text, is_error }`. `onLog(stream, line)` receives what the module writes
+// to standard output and standard error; the console by default.
+export async function createHarness({ wasm, files, transport, onEvent, onAsk, onTool, onLog }) {
   const root = tree(files);
   const original = { ...files };
+  const log = onLog || ((stream, line) => (stream === 'stderr' ? console.warn : console.log)('[rune]', line));
   const wasi = new WASI([], [], [
     new OpenFile(new File([])),
-    ConsoleStdout.lineBuffered((line) => console.log('[rune]', line)),
-    ConsoleStdout.lineBuffered((line) => console.warn('[rune]', line)),
+    ConsoleStdout.lineBuffered((line) => log('stdout', line)),
+    ConsoleStdout.lineBuffered((line) => log('stderr', line)),
     new PreopenDirectory(WORKSPACE_ROOT, root),
   ], { debug: false });
   const shell = makeShell(root);
@@ -270,7 +317,12 @@ export async function createHarness({ wasmUrl, files, transport, onEvent, onAsk,
           const response = await transport(request);
           const handle = nextHandle++;
           bodies.set(handle, { reader: response.body, pending: new Uint8Array(0), done: false });
-          return stage({ handle, status: response.status, content_type: response.contentType || '' });
+          return stage({
+            handle,
+            status: response.status,
+            content_type: response.contentType || '',
+            retry_after: response.retryAfter || null,
+          });
         } catch (err) {
           return stage({ error: err && err.message ? err.message : String(err) });
         }
@@ -299,7 +351,7 @@ export async function createHarness({ wasmUrl, files, transport, onEvent, onAsk,
         if (body && !body.done && body.reader.cancel) body.reader.cancel().catch(() => {});
       },
       ask: new WebAssembly.Suspending(async (pointer, length) => {
-        const allowed = await onAsk(JSON.parse(read(pointer, length)));
+        const allowed = onAsk ? await onAsk(JSON.parse(read(pointer, length))) : false;
         return allowed ? 1 : 0;
       }),
       run: new WebAssembly.Suspending(async (pointer, length) => {
@@ -307,8 +359,6 @@ export async function createHarness({ wasmUrl, files, transport, onEvent, onAsk,
         const [output, exit_code] = shell(command);
         return stage({ output, exit_code });
       }),
-      // A tool the page defined. `onTool(name, args)` answers with
-      // `{ text, is_error }`; a page that defines none answers that it has none.
       tool: new WebAssembly.Suspending(async (pointer, length) => {
         const { name, arguments: args } = JSON.parse(read(pointer, length));
         if (!onTool) return stage({ text: `this page defines no tool named ${name}`, is_error: true });
@@ -322,7 +372,7 @@ export async function createHarness({ wasmUrl, files, transport, onEvent, onAsk,
     },
   };
 
-  const { instance } = await WebAssembly.instantiateStreaming(fetch(wasmUrl), imports);
+  const { instance } = await instantiate(wasm, imports);
   memory = instance.exports.memory;
   wasi.initialize({ exports: { memory, _initialize: instance.exports._initialize } });
 

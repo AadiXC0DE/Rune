@@ -29,3 +29,6 @@ bench/results/
 /AUDIT.md
 /NEXT-PHASE.md
 target/dist/
+
+# The browser package's module, written by `cargo xtask web` and copied on pack
+/packaging/wasm/rune.wasm

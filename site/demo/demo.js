@@ -4,7 +4,7 @@
 // the turn loop, the tools, and the rules all run inside the WebAssembly
 // module.
 
-import { createHarness, supported, WORKSPACE_ROOT } from './harness.js';
+import { createHarness, supported, WORKSPACE_ROOT } from '../../packaging/wasm/harness.js';
 import { WORKSPACE } from './workspace.js';
 import { SCRIPTED_TASK, scriptedTransport, remoteTransport, ENDPOINTS } from './models.js';
 
@@ -215,7 +215,7 @@ export async function mount(root) {
     row('faint', 'loading the harness, compiled to WebAssembly...');
     const started = performance.now();
     try {
-      state.harness = await createHarness({ wasmUrl: WASM_URL, files: WORKSPACE, transport: route, onEvent, onAsk });
+      state.harness = await createHarness({ wasm: WASM_URL, files: WORKSPACE, transport: route, onEvent, onAsk });
     } catch (err) {
       row('warn', 'the harness could not load: ' + (err && err.message ? err.message : err));
       return false;

@@ -64,6 +64,23 @@ if [[ "${1:-}" != "--quick" ]]; then
         step "node session tests skipped: node is not installed"
     fi
 
+    # The browser package needs JSPI: current Node has it, Node 24 behind a
+    # flag that older versions reject, and older versions lack it.
+    if command -v node >/dev/null 2>&1; then
+        jspi='typeof WebAssembly.Suspending === "function" || process.exit(1)'
+        if node -e "$jspi" >/dev/null 2>&1; then
+            step "browser package tests (the committed module)"
+            node --test packaging/wasm/test.mjs
+        elif node --experimental-wasm-jspi -e "$jspi" >/dev/null 2>&1; then
+            step "browser package tests (the committed module, JSPI behind its flag)"
+            node --experimental-wasm-jspi --test packaging/wasm/test.mjs
+        else
+            step "browser package tests skipped: this node has no JSPI"
+        fi
+    else
+        step "browser package tests skipped: node is not installed"
+    fi
+
     step "examples (the suite built the binary and the rune-sdk examples)"
     "$python" -m unittest discover -s examples -p 'test_*.py'
     if command -v node >/dev/null 2>&1; then

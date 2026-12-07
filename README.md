@@ -1671,6 +1671,19 @@ each function and who owns each pointer.
 cargo build --release -p rune-capi
 ```
 
+### In the browser
+
+`packaging/wasm` is a package that runs the turn loop, compiled to WebAssembly
+(2.20 MiB), in a browser tab or in Node with no binary. `createAgent({ fetch,
+files, tools, model, instructions })` mounts `files` as an in-memory workspace,
+sends every model request through the `fetch` you pass, and offers your tools,
+defined with the `name`, `description`, `inputSchema` and `readOnly` fields of
+the session protocol and an async `handler`, beside the built-in ones;
+`prompt(text, onEvent)` streams the turn's events and resolves with its result.
+The module needs JavaScript Promise Integration, which current browsers ship
+and Node 24 has behind `--experimental-wasm-jspi`. The landing page's demo runs
+on the same modules. See its README.
+
 ### Tools your program runs
 
 `rune rpc` is the same server under the name an embedding program looks for. A

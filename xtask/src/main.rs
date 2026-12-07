@@ -153,7 +153,9 @@ fn print_help() {
     println!("  release  stage a release artifact, its checksum, and a manifest");
     println!("  benchmark  print raw size and startup JSON for an existing executable");
     println!("  verify-release  check a signed macOS archive against a trusted identity");
-    println!("  web      build the harness for the landing page into site/demo/rune.wasm");
+    println!(
+        "  web      build the harness for the landing page into site/demo/rune.wasm and packaging/wasm"
+    );
     println!(
         "  site     generate site/docs, llms.txt, llms-full.txt and the sitemap from the binary"
     );
@@ -260,10 +262,13 @@ fn cargo_with_env(args: &[&str], env: &[(&str, &str)]) -> Result<(), String> {
 /// The target the landing page's harness is built for.
 const WEB_TARGET: &str = "wasm32-wasip1";
 
-/// Builds the harness for the browser and places it where the page loads it.
+/// Builds the harness for the browser and places it where the page loads it,
+/// and beside the browser package's entry module.
 ///
 /// The page is served as static files with no build step of its own, so the
 /// module is committed beside it, and this is the one command that makes it.
+/// The package's copy is not committed; packing the package copies the
+/// committed module again, so a pack from a fresh checkout carries it too.
 fn web() -> Result<(), String> {
     let built = build_web()?;
     let placed = web_module_path()?;
@@ -282,12 +287,25 @@ fn web() -> Result<(), String> {
     };
     std::fs::write(web_record_path()?, record.render())
         .map_err(|err| format!("could not write the module record: {err}"))?;
+    let packaged = web_package_module_path()?;
+    std::fs::write(&packaged, &module)
+        .map_err(|err| format!("could not write {}: {err}", packaged.display()))?;
     println!(
-        "site/demo/rune.wasm: {} bytes, source {}",
+        "site/demo/rune.wasm: {} bytes ({:.2} MiB), source {}",
         module.len(),
+        module.len() as f64 / 1_048_576.0,
         record.source
     );
+    println!("packaging/wasm/rune.wasm: {} bytes", module.len());
     Ok(())
+}
+
+/// Returns the path of the module beside the browser package's entry module.
+fn web_package_module_path() -> Result<PathBuf, String> {
+    Ok(workspace_root()?
+        .join("packaging")
+        .join("wasm")
+        .join("rune.wasm"))
 }
 
 /// What a committed module was built from, and what it is.

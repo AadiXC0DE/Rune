@@ -6,6 +6,13 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Added
 
+- A browser and Node package in `packaging/wasm` that runs the turn loop as
+  WebAssembly with no binary: `createAgent({ fetch, files, tools, model,
+  instructions })` mounts an in-memory workspace, sends model requests through
+  the given `fetch`, offers tools the caller runs (`name`, `description`,
+  `inputSchema`, `readOnly` and an async `handler`) and streams each turn's
+  events. The landing page's demo runs on the same modules. `cargo xtask web`
+  writes the module into the package and prints its size.
 - `rune-capi`, a C library (`include/rune.h`) that runs the protocol server in
   process: JSON-RPC messages go in through `rune_send` and come back through a
   callback, so C, C#, Swift, Go, Zig and Python `ctypes` hosts embed Rune with
