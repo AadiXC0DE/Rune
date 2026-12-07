@@ -300,7 +300,14 @@ fn shared_prefix_request(
     request_plan
         .messages
         .push(Message::user(checkpoint_instruction(update)));
-    request_plan.tool_choice = rune_net::provider::ToolChoice::None;
+    // Anthropic discards cached messages when the tool choice changes, so
+    // there the request keeps the conversation's own and the instruction
+    // alone asks for text; a reply that calls a tool anyway is nudged like any
+    // other reply that is not a checkpoint. The other dialects cache a prefix
+    // the tool choice is not part of.
+    if host.dialect().name() != rune_net::anthropic::NAME {
+        request_plan.tool_choice = rune_net::provider::ToolChoice::None;
+    }
     request_plan.cache_markers = rune_net::provider::MarkerPolicy::SharedPrefix;
     request_plan.effort = summariser_effort(host, &request_plan);
     // A manual thinking budget is clamped below the output ceiling, and a
@@ -2385,6 +2392,7 @@ Copy file paths, symbols, commands, error messages and identifiers exactly. Leav
         compaction_model: Option<String>,
         abandoned: std::sync::Mutex<u32>,
         pre_compact: std::sync::Mutex<Vec<bool>>,
+        anthropic: bool,
     }
 
     impl SummaryHost {
@@ -2398,6 +2406,7 @@ Copy file paths, symbols, commands, error messages and identifiers exactly. Leav
                 compaction_model: None,
                 abandoned: std::sync::Mutex::new(0),
                 pre_compact: std::sync::Mutex::new(Vec::new()),
+                anthropic: false,
             }
         }
 
@@ -2436,7 +2445,11 @@ Copy file paths, symbols, commands, error messages and identifiers exactly. Leav
         }
 
         fn dialect(&self) -> &dyn Provider {
-            &rune_net::chat_completions::ChatCompletions
+            if self.anthropic {
+                &rune_net::anthropic::Anthropic
+            } else {
+                &rune_net::chat_completions::ChatCompletions
+            }
         }
 
         fn endpoint(&self) -> std::borrow::Cow<'_, transport::Endpoint> {
@@ -2775,6 +2788,26 @@ Copy file paths, symbols, commands, error messages and identifiers exactly. Leav
 
     fn user_text(history: &History) -> String {
         history.turns().first().expect("a turn").text()
+    }
+
+    #[test]
+    fn the_summary_request_keeps_a_tool_choice_change_off_anthropic_caches() {
+        for anthropic in [false, true] {
+            let mut host = SummaryHost::new();
+            host.window = Some(200_000);
+            host.anthropic = anthropic;
+            let mut history = long_history();
+            let normal = turn::request_plan(&host, &mut history).tool_choice;
+            let summary = shared_prefix_request(&mut history, &host, &host.limits())
+                .expect("request")
+                .expect("fits");
+            let expected = if anthropic {
+                normal
+            } else {
+                rune_net::provider::ToolChoice::None
+            };
+            assert_eq!(summary.tool_choice, expected, "anthropic: {anthropic}");
+        }
     }
 
     #[test]
