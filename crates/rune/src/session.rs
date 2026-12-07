@@ -1309,7 +1309,12 @@ impl Host for SessionHost {
                     let row = self.finished_row(call, output, *elapsed);
                     if self.accessible {
                         // Words for glyphs, and the plain separators with them.
-                        self.commit(&[Entry::tool(row.plain(true))]);
+                        let mut lines =
+                            transcript::accessible_lines(&[Entry::tool(row.plain(true))]);
+                        if !output.is_error {
+                            lines.extend(Self::accessible_changes(call, output));
+                        }
+                        self.commit_lines(&lines);
                     } else {
                         let mut lines = self.styled_tool_rows(&row, output.is_error);
                         if !output.is_error {
@@ -1329,7 +1334,7 @@ impl Host for SessionHost {
             Event::PlanUpdated { update } => {
                 *lock_value(&self.plan) = Some(update.clone());
                 if self.accessible {
-                    self.draw_notice(&plan_summary(update));
+                    self.draw_notice(&accessible_plan(update));
                 } else {
                     let sgr = |slot| self.theme().sgr(slot, self.depth);
                     let rows = plan_rows(
@@ -3957,10 +3962,19 @@ impl SessionHost {
         if self.hint_shown.load(Ordering::Relaxed) {
             return;
         }
+        // Line input has no Tab, Ctrl-O or Escape gestures, so only the hint
+        // about typed text applies there.
+        if self.accessible && hint != crate::hints::Hint::Mention {
+            return;
+        }
         let Some(text) = lock_value(&self.hints).offer(hint) else {
             return;
         };
         self.hint_shown.store(true, Ordering::Relaxed);
+        if self.accessible {
+            self.commit_lines(&[format!("Hint: {text}")]);
+            return;
+        }
         let dim = self.theme().sgr(Slot::Dim, self.depth);
         self.commit_lines(&[styled(&dim, &format!("hint: {text}"))]);
     }
@@ -4067,62 +4081,60 @@ impl SessionHost {
         }
     }
 
-    /// Draws the lines a write or an edit removed and added, cut to a few,
-    /// under its row. An edit is drawn from its arguments, numbered from the
-    /// line its result names; another write from the tool's own preview.
-    fn change_preview(&self, call: &turn::PreparedCall, output: &ToolOutput) -> Vec<String> {
-        use rune_term::diff::{DiffLine, Hunk, Op};
-        let pairs;
-        let mut cut = false;
-        let hunks: Vec<Hunk<'_>> = if call.name == "edit_file" {
-            let arguments: serde_json::Value =
-                serde_json::from_str(&call.arguments).unwrap_or_default();
-            pairs = rune_tools::preview::edit_pairs(&arguments);
-            edit_hunks(&pairs, first_changed_line(&output.text))
-        } else if let Some(diff) = &output.diff {
-            let lines = diff
-                .lines()
+    /// The lines a write or an edit changed, one labelled line each without
+    /// line numbers, at most [`EDIT_PREVIEW_LINES`], then how many more there
+    /// were.
+    fn accessible_changes(call: &turn::PreparedCall, output: &ToolOutput) -> Vec<String> {
+        use rune_term::diff::Op;
+        with_change_hunks(call, output, |hunks, _| {
+            let changed: Vec<String> = hunks
+                .iter()
+                .flat_map(|hunk| &hunk.lines)
                 .filter_map(|line| {
-                    if line == "..." {
-                        cut = true;
-                    }
-                    let (mark, text) = line.split_at_checked(2)?;
-                    let op = match mark {
-                        "- " => Op::Removed,
-                        "+ " => Op::Added,
-                        _ => return None,
+                    let sign = match line.op {
+                        Op::Added => '+',
+                        Op::Removed => '-',
+                        Op::Context => return None,
                     };
-                    Some(DiffLine {
-                        op,
-                        old: None,
-                        new: None,
-                        text,
-                    })
+                    Some(format!("Tool: {sign} {}", transcript::sanitize(line.text)))
                 })
-                .collect::<Vec<_>>();
-            vec![Hunk { lines }]
-        } else {
-            return Vec::new();
-        };
-        let style = self.diff_style();
-        let changed = hunks
-            .iter()
-            .flat_map(|hunk| &hunk.lines)
-            .filter(|line| line.op != Op::Context)
-            .count();
-        let mut shown = rune_term::diff::render(
-            &hunks,
-            &style,
-            Some(EDIT_PREVIEW_LINES),
-            usize::from(self.width()),
-            self.ascii,
-        );
-        // The tool cut its preview; say so unless the view already does.
-        if cut && changed <= EDIT_PREVIEW_LINES {
-            let ellipsis = if self.ascii { "..." } else { "\u{2026}" };
-            shown.push(format!("    {}{ellipsis}{}", style.dim, style.reset));
-        }
-        shown
+                .collect();
+            let more = changed.len().saturating_sub(EDIT_PREVIEW_LINES);
+            let mut lines: Vec<String> = changed.into_iter().take(EDIT_PREVIEW_LINES).collect();
+            if more > 0 {
+                lines.push(format!("Tool: {more} more changed lines"));
+            }
+            lines
+        })
+        .unwrap_or_default()
+    }
+
+    /// Draws the lines a write or an edit removed and added, cut to a few,
+    /// under its row.
+    fn change_preview(&self, call: &turn::PreparedCall, output: &ToolOutput) -> Vec<String> {
+        use rune_term::diff::Op;
+        with_change_hunks(call, output, |hunks, cut| {
+            let style = self.diff_style();
+            let changed = hunks
+                .iter()
+                .flat_map(|hunk| &hunk.lines)
+                .filter(|line| line.op != Op::Context)
+                .count();
+            let mut shown = rune_term::diff::render(
+                hunks,
+                &style,
+                Some(EDIT_PREVIEW_LINES),
+                usize::from(self.width()),
+                self.ascii,
+            );
+            // The tool cut its preview; say so unless the view already does.
+            if cut && changed <= EDIT_PREVIEW_LINES {
+                let ellipsis = if self.ascii { "..." } else { "\u{2026}" };
+                shown.push(format!("    {}{ellipsis}{}", style.dim, style.reset));
+            }
+            shown
+        })
+        .unwrap_or_default()
     }
 
     /// The diff colours of this session's theme: tinted rows where the terminal
@@ -6026,6 +6038,24 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                 host.set_title_state("idle");
                 host.notify_turn_end(reader.focus(), elapsed.unwrap_or_default(), "finished");
                 let mut lines = report_turn(&outcome, &host, &reasoning)?;
+                if host.accessible
+                    && let Some(segments) = summary_segments(
+                        &outcome,
+                        elapsed,
+                        cost,
+                        plan_progress(&history),
+                        usize::MAX,
+                        true,
+                    )
+                {
+                    // Every segment, since nothing has to fit a width.
+                    let text = segments
+                        .into_iter()
+                        .map(|segment| segment.text)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    lines.push(format!("Summary: {}", transcript::sanitize(&text)));
+                }
                 if !host.accessible
                     && let Some(segments) = summary_segments(
                         &outcome,
@@ -11536,7 +11566,7 @@ fn render_context(
 fn set_statusline(host: &SessionHost, requested: Option<&str>) -> String {
     let mut shown = lock_value(&host.statusline);
     let Some(name) = requested else {
-        return StatusField::ALL
+        let fields = StatusField::ALL
             .into_iter()
             .chain(shown.iter().copied())
             .fold(Vec::new(), |mut order: Vec<StatusField>, field| {
@@ -11550,8 +11580,13 @@ fn set_statusline(host: &SessionHost, requested: Option<&str>) -> String {
                 let state = if shown.contains(&field) { "on" } else { "off" };
                 format!("{} {state}", field.name())
             })
-            .collect::<Vec<_>>()
-            .join("\n");
+            .collect::<Vec<_>>();
+        // Accessible output is one line per event, so the list is one line.
+        return if host.accessible {
+            format!("status line: {}", fields.join(", "))
+        } else {
+            fields.join("\n")
+        };
     };
     let Some(field) = StatusField::from_name(name) else {
         let names: Vec<&str> = StatusField::ALL.iter().map(|field| field.name()).collect();
@@ -12488,6 +12523,13 @@ fn version_row(
     home: Option<&Utf8Path>,
     ascii: bool,
 ) -> String {
+    // A Windows path keeps its backslashes after the `~`, so the row never
+    // mixes the two separators.
+    let separator = if workspace.as_str().contains('\\') {
+        '\\'
+    } else {
+        '/'
+    };
     let place = home
         .and_then(|home| workspace.strip_prefix(home).ok())
         .map_or_else(
@@ -12496,7 +12538,7 @@ fn version_row(
                 if rest.as_str().is_empty() {
                     "~".to_owned()
                 } else {
-                    format!("~/{rest}")
+                    format!("~{separator}{rest}")
                 }
             },
         );
@@ -14074,18 +14116,73 @@ fn handle_command<W: std::io::Write>(
     }
 }
 
-/// Returns a human-readable headline for the current plan.
-fn plan_summary(update: &rune_tools::PlanUpdate) -> String {
+/// Builds the hunks a write or an edit changed and hands them to `render`,
+/// with whether the tool cut its own preview. An edit is read from its
+/// arguments, numbered from the line its result names; another write from the
+/// tool's preview. `None` for a call that changed no file.
+fn with_change_hunks<R>(
+    call: &turn::PreparedCall,
+    output: &ToolOutput,
+    render: impl FnOnce(&[rune_term::diff::Hunk<'_>], bool) -> R,
+) -> Option<R> {
+    use rune_term::diff::{DiffLine, Hunk, Op};
+    if call.name == "edit_file" {
+        let arguments: serde_json::Value =
+            serde_json::from_str(&call.arguments).unwrap_or_default();
+        let pairs = rune_tools::preview::edit_pairs(&arguments);
+        let hunks = edit_hunks(&pairs, first_changed_line(&output.text));
+        return Some(render(&hunks, false));
+    }
+    let diff = output.diff.as_ref()?;
+    let mut cut = false;
+    let lines = diff
+        .lines()
+        .filter_map(|line| {
+            if line == "..." {
+                cut = true;
+            }
+            let (mark, text) = line.split_at_checked(2)?;
+            let op = match mark {
+                "- " => Op::Removed,
+                "+ " => Op::Added,
+                _ => return None,
+            };
+            Some(DiffLine {
+                op,
+                old: None,
+                new: None,
+                text,
+            })
+        })
+        .collect::<Vec<_>>();
+    Some(render(&[Hunk { lines }], cut))
+}
+
+/// The whole plan as one line for accessible mode: progress, then every
+/// step with its state.
+fn accessible_plan(update: &rune_tools::PlanUpdate) -> String {
+    use rune_tools::update_plan::Status;
     let completed = update
         .plan
         .iter()
-        .filter(|step| step.status == rune_tools::update_plan::Status::Completed)
+        .filter(|step| step.status == Status::Completed)
         .count();
-    format!(
-        "plan version {}: {completed}/{} steps completed",
-        update.version,
-        update.plan.len()
-    )
+    let steps = update
+        .plan
+        .iter()
+        .map(|step| {
+            let mark = match step.status {
+                Status::Completed => "[x]",
+                Status::InProgress => "[~]",
+                Status::Pending => "[ ]",
+            };
+            // A step written over several lines still reads as one.
+            let words: Vec<&str> = step.step.split_whitespace().collect();
+            format!("{mark} {}", transcript::sanitize(&words.join(" ")))
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    format!("plan {completed}/{}: {steps}", update.plan.len())
 }
 
 /// Output bytes of a command the user ran that the next prompt carries.
@@ -16647,6 +16744,62 @@ mod tests {
         assert_eq!(rows[0], "session abc");
         assert!(rows[1].starts_with("rune 1.2.3"));
         assert_eq!(rows[2], "tip: a tip");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_workspace_under_home_keeps_its_backslashes() {
+        let row = version_row(
+            "1",
+            "m",
+            "ask",
+            Utf8Path::new(r"C:\Users\me\src\app"),
+            Some(Utf8Path::new(r"C:\Users\me")),
+            true,
+        );
+        assert_eq!(row, r"rune 1 - m - ask - ~\src\app");
+    }
+
+    #[test]
+    fn accessible_plan_is_one_line_with_every_step() {
+        use rune_tools::update_plan::{Status, Step};
+        let update = rune_tools::PlanUpdate {
+            version: 3,
+            explanation: None,
+            plan: vec![
+                Step {
+                    step: "read".to_owned(),
+                    status: Status::Completed,
+                },
+                Step {
+                    step: "fix\nit".to_owned(),
+                    status: Status::InProgress,
+                },
+                Step {
+                    step: "test".to_owned(),
+                    status: Status::Pending,
+                },
+            ],
+        };
+        assert_eq!(
+            accessible_plan(&update),
+            "plan 1/3: [x] read; [~] fix it; [ ] test"
+        );
+    }
+
+    #[test]
+    fn accessible_sessions_offer_only_hints_that_apply_to_line_input() {
+        let mut host = test_host();
+        host.accessible = true;
+        let dir = tempfile::tempdir().expect("state");
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_owned()).expect("utf8");
+        *lock_value(&host.hints) = crate::hints::Hints::load(&root);
+        let bytes = capture_output(&host);
+        host.offer_hint(crate::hints::Hint::Transcript);
+        host.offer_hint(crate::hints::Hint::Queue);
+        host.offer_hint(crate::hints::Hint::Mention);
+        let written = String::from_utf8_lossy(&bytes.lock().expect("bytes")).into_owned();
+        assert_eq!(written, "Hint: @ mentions a file\n");
     }
 
     #[test]
