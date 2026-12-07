@@ -552,7 +552,15 @@ impl Shell {
             .to_owned();
         let chars = string_arg(arguments, "chars")?;
         let dimensions = terminal_dimensions(arguments)?;
-        let window = yield_window(arguments, DEFAULT_INTERACT_MS)?;
+        let pattern = wait_pattern(arguments)?;
+        let window = yield_window(
+            arguments,
+            if pattern.is_some() {
+                DEFAULT_RUN_YIELD_MS
+            } else {
+                DEFAULT_INTERACT_MS
+            },
+        )?;
         let cap = self.limits.output_cap(context);
         let held = {
             let state = lock(&self.state);
@@ -567,6 +575,8 @@ impl Shell {
         // answers straight away satisfies the wait rather than being waited on
         // for the whole window.
         let baseline = produced(&session.process);
+        let unread = lock(&session.seen).0;
+        let mut matched = None;
         let interaction = (|| {
             if let Some((rows, cols)) = dimensions {
                 session.process.resize(rows, cols).map_err(|err| {
@@ -596,7 +606,15 @@ impl Shell {
                     })?;
             }
 
-            if session.process.exit().is_none() {
+            if let Some(pattern) = &pattern {
+                matched = Some(wait_for_match(
+                    &session.process,
+                    window,
+                    unread,
+                    pattern,
+                    context,
+                )?);
+            } else if session.process.exit().is_none() {
                 wait_for_progress(&session.process, window, baseline, context)?;
             }
             if matches!(session.input, Input::Pty { .. }) {
@@ -638,6 +656,22 @@ impl Shell {
             cap,
             None,
         );
+        if let Some(found) = matched {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            match (found, ended.is_some()) {
+                (true, _) => text.push_str(WAIT_MATCHED),
+                (false, true) => text.push_str(WAIT_ENDED),
+                (false, false) => {
+                    let _ = write!(
+                        text,
+                        "[wait_for: no match within {} s; the command is still running]",
+                        seconds(u64::try_from(window.as_millis()).unwrap_or(u64::MAX))
+                    );
+                }
+            }
+        }
         if let Some(exit) = ended {
             // A session that has ended is observed once more and then dropped,
             // so a later call cannot report output that was already returned.
@@ -851,6 +885,10 @@ impl Tool for Shell {
                     "maximum": MAX_TIMEOUT_MS,
                     "description": "Kill the command after this long.",
                 },
+                "wait_for": {
+                    "type": "string",
+                    "description": "Return once output matches this regex.",
+                },
                 "force": {
                     "type": "boolean",
                     "description": "Kill at once.",
@@ -908,6 +946,12 @@ impl Tool for Shell {
             return Err(RuneError::invalid_field(
                 "timeout_ms",
                 "applies only to `run`",
+            ));
+        }
+        if action != Action::Interact && arguments.get("wait_for").is_some() {
+            return Err(RuneError::invalid_field(
+                "wait_for",
+                "applies only to `interact`",
             ));
         }
         match action {
@@ -1463,6 +1507,90 @@ fn wait_for_exit(
 /// Waiting on output rather than on the clock is what makes an observation
 /// cheap: a command that has already answered returns at once, and one that has
 /// not returns when its window elapses.
+/// Reads `wait_for`, refusing an empty or invalid pattern.
+fn wait_pattern(arguments: &serde_json::Value) -> Result<Option<regex::Regex>> {
+    let Some(raw) = string_arg(arguments, "wait_for")? else {
+        return Ok(None);
+    };
+    if raw.is_empty() {
+        return Err(RuneError::invalid_field("wait_for", "the pattern is empty"));
+    }
+    regex::RegexBuilder::new(raw)
+        .size_limit(WAIT_PATTERN_SIZE)
+        .build()
+        .map(Some)
+        .map_err(|err| {
+            RuneError::invalid_field("wait_for", format!("not a valid regex: {err}"))
+                .with_hint("escape regex characters such as `.` or `(` to match them literally")
+        })
+}
+
+/// Compiled size allowed for a `wait_for` pattern.
+const WAIT_PATTERN_SIZE: usize = 1 << 20;
+
+/// Newest unread output bytes a `wait_for` pattern is matched against.
+const WAIT_SCAN_BYTES: usize = 256 * 1024;
+
+/// Added to an `interact` result whose `wait_for` pattern appeared.
+const WAIT_MATCHED: &str = "[wait_for: matched]";
+
+/// Added when the command ended before its `wait_for` pattern appeared.
+const WAIT_ENDED: &str = "[wait_for: the command ended without a match]";
+
+/// Waits until output the caller has not read matches `pattern`, the command
+/// ends, or `window` passes. Returns whether the pattern matched.
+///
+/// Output already written but not yet returned counts, so a line printed
+/// between two calls is not missed.
+fn wait_for_match(
+    process: &Process,
+    window: Duration,
+    unread: usize,
+    pattern: &regex::Regex,
+    context: &ExecutionContext,
+) -> Result<bool> {
+    let deadline = Instant::now().checked_add(window);
+    let mut tail = TailWriter::default();
+    let mut checked = None;
+    loop {
+        tail.store(process, context);
+        let ended = process.exit().is_some();
+        if ended {
+            process.drain_output(DRAIN_WINDOW);
+        }
+        let total = produced(process);
+        if checked != Some(total) {
+            checked = Some(total);
+            if pattern.is_match(&unread_text(process, unread)) {
+                return Ok(true);
+            }
+        }
+        if ended {
+            return Ok(false);
+        }
+        context.check_cancelled()?;
+        if deadline.is_none_or(|deadline| Instant::now() >= deadline) {
+            return Ok(false);
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    }
+}
+
+/// The newest output past `unread`: the retained head the caller has not
+/// read, then the newest bytes kept past the head, at most
+/// [`WAIT_SCAN_BYTES`] in all.
+fn unread_text(process: &Process, unread: usize) -> String {
+    let head = process.stdout().since(unread).bytes;
+    let (newest, _) = process.stdout().tail();
+    let mut bytes = head;
+    if !newest.is_empty() {
+        bytes.push(b'\n');
+        bytes.extend_from_slice(&newest);
+    }
+    let start = bytes.len().saturating_sub(WAIT_SCAN_BYTES);
+    String::from_utf8_lossy(bytes.get(start..).unwrap_or_default()).into_owned()
+}
+
 fn wait_for_progress(
     process: &Process,
     window: Duration,
@@ -2944,6 +3072,120 @@ mod tests {
         let stopped = stop(&tool, &context, &id);
         assert!(stopped.contains("ended"), "{stopped}");
         assert_eq!(tool.live_sessions(), 0);
+    }
+
+    #[test]
+    fn wait_for_returns_when_the_pattern_appears_and_says_when_it_did_not() {
+        let tool = Shell::default();
+        let (_dir, context) = workspace();
+        let command = spelled(
+            "printf 'booting\\n'; sleep 1; printf 'server listening on 8080\\n'; sleep 30",
+            "Write-Output booting; Start-Sleep -Seconds 1; \
+             Write-Output 'server listening on 8080'; Start-Sleep -Seconds 30",
+            "echo booting & ping -n 2 127.0.0.1 >nul & echo server listening on 8080 \
+             & ping -n 60 127.0.0.1 >nul",
+        );
+        let started = text(
+            &tool,
+            &context,
+            &serde_json::json!({ "action": "run", "command": command, "yield_time_ms": 0 }),
+        );
+        let (id, _group) = running(&started);
+        let begun = Instant::now();
+        let ready = text(
+            &tool,
+            &context,
+            &serde_json::json!({
+                "action": "interact",
+                "session_id": id,
+                "wait_for": r"listening on \d+",
+                "yield_time_ms": 20_000,
+            }),
+        );
+        assert!(ready.contains("server listening on 8080"), "{ready}");
+        assert!(
+            ready.contains("booting"),
+            "unread output is returned: {ready}"
+        );
+        assert!(ready.ends_with(WAIT_MATCHED), "{ready}");
+        assert!(ready.contains(" running"), "{ready}");
+        assert!(
+            begun.elapsed() < Duration::from_secs(15),
+            "returned at the match, not the window"
+        );
+
+        let missed = text(
+            &tool,
+            &context,
+            &serde_json::json!({
+                "action": "interact",
+                "session_id": id,
+                "wait_for": "never printed",
+                "yield_time_ms": 300,
+            }),
+        );
+        assert!(
+            missed.ends_with("[wait_for: no match within 0.3 s; the command is still running]"),
+            "{missed}"
+        );
+        let _ = stop(&tool, &context, &id);
+    }
+
+    #[test]
+    fn wait_for_reports_a_command_that_ended_without_the_pattern() {
+        let tool = Shell::default();
+        let (_dir, context) = workspace();
+        let command = spelled(
+            "sleep 1; printf 'done\\n'",
+            "Start-Sleep -Seconds 1; Write-Output done",
+            "ping -n 2 127.0.0.1 >nul & echo done",
+        );
+        let started = text(
+            &tool,
+            &context,
+            &serde_json::json!({ "action": "run", "command": command, "yield_time_ms": 0 }),
+        );
+        let (id, _group) = running(&started);
+        let ended = text(
+            &tool,
+            &context,
+            &serde_json::json!({
+                "action": "interact",
+                "session_id": id,
+                "wait_for": "listening",
+                "yield_time_ms": 20_000,
+            }),
+        );
+        assert!(ended.contains("done"), "{ended}");
+        assert!(ended.contains(WAIT_ENDED), "{ended}");
+        assert_eq!(tool.live_sessions(), 0);
+    }
+
+    #[test]
+    fn wait_for_is_refused_outside_interact_and_when_it_is_not_a_regex() {
+        let tool = Shell::default();
+        let (_dir, context) = workspace();
+        let err = tool
+            .call(
+                &serde_json::json!({ "action": "run", "command": "echo hi", "wait_for": "hi" }),
+                &context,
+            )
+            .expect_err("run takes no pattern");
+        assert!(
+            err.to_string().contains("applies only to `interact`"),
+            "{err}"
+        );
+        let err = tool
+            .call(
+                &serde_json::json!({
+                    "action": "interact",
+                    "session_id": "s1",
+                    "wait_for": "listening (",
+                }),
+                &context,
+            )
+            .expect_err("an unclosed group is not a regex");
+        assert!(err.to_string().contains("not a valid regex"), "{err}");
     }
 
     #[cfg(unix)]
