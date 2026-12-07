@@ -1419,3 +1419,10 @@ test("only published platforms have a release target", () => {
   assert.equal(targetFor("linux", "x64"), "x86_64-unknown-linux-musl");
   assert.equal(targetFor("win32", "x64"), "x86_64-pc-windows-msvc");
 });
+
+test("the downloader unpacks with the system tar rather than one found on PATH", () => {
+  assert.equal(tarProgram(false, (candidate) => candidate === "/bin/tar"), "/bin/tar");
+  assert.equal(tarProgram(false, (candidate) => candidate === "/usr/bin/tar" || candidate === "/bin/tar"), "/usr/bin/tar");
+  // With no system tar, PATH is the last resort.
+  assert.equal(tarProgram(false, () => false), "tar");
+});

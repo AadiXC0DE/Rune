@@ -47,9 +47,11 @@ export function cachedBinary(version) {
  * `tar.exe`, which reads zip archives; a GNU tar earlier on `PATH`, as Git Bash
  * puts there, reads `C:` as a remote host and cannot read a zip at all.
  */
-export function tarProgram(windows = process.platform === 'win32') {
+export function tarProgram(windows = process.platform === 'win32', exists = fs.existsSync) {
   if (!windows) {
-    return 'tar';
+    // The system's own tar, so neither a PATH without it nor a `tar` placed
+    // earlier on PATH decides what unpacks a downloaded binary.
+    return ['/usr/bin/tar', '/bin/tar', '/usr/local/bin/tar'].find((candidate) => exists(candidate)) ?? 'tar';
   }
   return path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
 }
