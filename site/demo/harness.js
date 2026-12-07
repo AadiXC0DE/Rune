@@ -230,7 +230,7 @@ export function makeShell(root) {
 
 // ---------- the harness ----------
 
-export async function createHarness({ wasmUrl, files, transport, onEvent, onAsk }) {
+export async function createHarness({ wasmUrl, files, transport, onEvent, onAsk, onTool }) {
   const root = tree(files);
   const original = { ...files };
   const wasi = new WASI([], [], [
@@ -306,6 +306,18 @@ export async function createHarness({ wasmUrl, files, transport, onEvent, onAsk 
         const { command } = JSON.parse(read(pointer, length));
         const [output, exit_code] = shell(command);
         return stage({ output, exit_code });
+      }),
+      // A tool the page defined. `onTool(name, args)` answers with
+      // `{ text, is_error }`; a page that defines none answers that it has none.
+      tool: new WebAssembly.Suspending(async (pointer, length) => {
+        const { name, arguments: args } = JSON.parse(read(pointer, length));
+        if (!onTool) return stage({ text: `this page defines no tool named ${name}`, is_error: true });
+        try {
+          const { text, is_error } = await onTool(name, args);
+          return stage({ text: String(text), is_error: Boolean(is_error) });
+        } catch (err) {
+          return stage({ text: err && err.message ? err.message : String(err), is_error: true });
+        }
       }),
     },
   };

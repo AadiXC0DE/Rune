@@ -5,7 +5,7 @@
 //! its length, this side checks the configured byte cap before allocating,
 //! and `take` copies it in.
 //!
-//! The imports that wait, `open`, `read`, `ask`, and `run`, are wrapped by the
+//! The imports that wait, `open`, `read`, `ask`, `run`, and `tool`, are wrapped by the
 //! page as suspending functions, and `rune_prompt` is exported through
 //! `WebAssembly.promising`. The stack suspends at those calls and resumes when
 //! the page's promise settles, which is what lets blocking Rust drive an
@@ -26,6 +26,7 @@ use std::sync::{Arc, OnceLock};
 
 use crate::bridge::{Bridge, Head, Ran};
 use crate::host::{Config, Control, Session, encode_error};
+use crate::tools::ToolReply;
 
 #[link(wasm_import_module = "rune")]
 unsafe extern "C" {
@@ -35,6 +36,7 @@ unsafe extern "C" {
     safe fn close(handle: i32);
     fn ask(pointer: *const u8, length: usize) -> i32;
     fn run(pointer: *const u8, length: usize) -> i32;
+    fn tool(pointer: *const u8, length: usize) -> i32;
     fn take(pointer: *mut u8, length: usize);
 }
 
@@ -133,6 +135,16 @@ impl Bridge for PageBridge {
                 output,
                 exit_code: 127,
             })
+    }
+
+    fn call_tool(&self, name: &str, arguments: &serde_json::Value) -> Result<ToolReply, String> {
+        let encoded = serde_json::json!({ "name": name, "arguments": arguments }).to_string();
+        // SAFETY: as for `open`.
+        let length = unsafe { tool(encoded.as_ptr(), encoded.len()) };
+        let reply = self
+            .staged(length)?
+            .ok_or_else(|| format!("the page did not answer the call to {name}"))?;
+        serde_json::from_str(&reply).map_err(|err| format!("the page's answer to {name}: {err}"))
     }
 }
 

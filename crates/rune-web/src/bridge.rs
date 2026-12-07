@@ -1,10 +1,10 @@
 //! What the page supplies to the harness.
 //!
 //! A browser tab has no sockets, no processes, and no terminal, so the page
-//! provides those three things and nothing else: a request, a command run in
-//! the page's own small shell, and a question put to the person watching. The
-//! loop, the tools, the permission rules, and the provider dialects are the
-//! same code the binary runs.
+//! provides those three things: a request, a command run in the page's own
+//! small shell, and a question put to the person watching. It also runs the
+//! tools it defined itself. The loop, the built-in tools, the permission
+//! rules, and the provider dialects are the same code the binary runs.
 //!
 //! Every method may take as long as the page needs. In the page each one is a
 //! JavaScript promise the WebAssembly stack is suspended on, so the harness
@@ -16,6 +16,8 @@ use std::sync::Arc;
 use rune_net::error::{FailureKind, NetError, NetResult};
 use rune_net::fetch::{Fetch, FetchRequest, FetchResponse, Method};
 use serde::Deserialize;
+
+use crate::tools::ToolReply;
 
 /// The head of a response, as the page reports it.
 #[derive(Clone, Debug, Deserialize)]
@@ -60,6 +62,9 @@ pub trait Bridge: Send + Sync {
 
     /// Runs a command in the page's shell.
     fn run(&self, command: &str, cwd: &str) -> Ran;
+
+    /// Runs a tool the page defined, returning its answer or why there is none.
+    fn call_tool(&self, name: &str, arguments: &serde_json::Value) -> Result<ToolReply, String>;
 }
 
 /// A [`Fetch`] that sends every request through the page.

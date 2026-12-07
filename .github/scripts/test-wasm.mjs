@@ -127,6 +127,7 @@ async function fixturePrompt(readLength, expectedError, staging = {}) {
           assert.deepEqual(JSON.parse(decode(pointer, length)), { command: 'ls', cwd: '/workspace' });
           return stage({ output: 'shell fixture completed', exit_code: 0 }, 'run');
         },
+        tool() { assert.fail('the fixture defines no page tools'); },
       },
     };
     const { instance } = await WebAssembly.instantiate(await readFile(wasmPath), imports);

@@ -29,6 +29,7 @@ use serde_json::json;
 
 use crate::bridge::{Bridge, BridgeFetch};
 use crate::shell::PageShell;
+use crate::tools::{PageTool, ToolDefinition};
 
 /// Steps a turn may take in the page.
 ///
@@ -84,6 +85,12 @@ pub struct Config {
     /// Native hosts supply their own bridge and enforce their own limits.
     #[serde(default = "default_bridge_bytes")]
     pub max_bridge_bytes: usize,
+    /// Text added after the built-in instructions, as a project's own notes.
+    #[serde(default)]
+    pub instructions: Option<String>,
+    /// Tools the page defines and runs itself.
+    #[serde(default)]
+    pub tools: Vec<ToolDefinition>,
 }
 
 fn default_bridge_bytes() -> usize {
@@ -193,13 +200,41 @@ impl Session {
         registry.insert(Box::new(WriteFile))?;
         registry.insert(Box::new(EditFile))?;
         registry.insert(Box::new(PageShell::new(Arc::clone(&bridge))))?;
+        let built_in: Vec<String> = registry.names().into_iter().map(str::to_owned).collect();
+        let reserved: Vec<&str> = built_in.iter().map(String::as_str).collect();
+        crate::tools::validate(&config.tools, &reserved)?;
+        for definition in &config.tools {
+            registry.insert(Box::new(PageTool::new(
+                definition.clone(),
+                Arc::clone(&bridge),
+            )))?;
+        }
         let tools = rune_tools::inventory::advertisement(&registry);
 
-        let instructions = rune_context::prompt::base_instructions_for(
+        let mut instructions = rune_context::prompt::base_instructions_for(
             &workspace,
             camino::Utf8Path::new("/config"),
             &limits,
         );
+        if let Some(extra) = config
+            .instructions
+            .as_deref()
+            .map(str::trim)
+            .filter(|extra| !extra.is_empty())
+        {
+            instructions.push_str(
+                "
+
+",
+            );
+            instructions.push_str(extra);
+        }
+        let mut rules = rules();
+        // The page defined these tools and runs them, so its definition is
+        // their approval, as it is for a client of the session protocol.
+        for definition in &config.tools {
+            rules.push(Rule::allow(&definition.name, "*", RuleLayer::Default));
+        }
 
         Ok(Self {
             bridge,
@@ -211,7 +246,7 @@ impl Session {
             mapped: rune_context::prompt::MappedInstructions::default(),
             registry,
             tools,
-            rules: rules(),
+            rules,
             limits,
             context: ExecutionContext::new(workspace),
             history: History::new(),
@@ -534,6 +569,7 @@ mod tests {
         requests: Mutex<Vec<serde_json::Value>>,
         questions: Mutex<Vec<serde_json::Value>>,
         commands: Mutex<Vec<String>>,
+        calls: Mutex<Vec<(String, serde_json::Value)>>,
         allow: bool,
     }
 
@@ -611,6 +647,21 @@ mod tests {
                 exit_code: 0,
             }
         }
+
+        fn call_tool(
+            &self,
+            name: &str,
+            arguments: &serde_json::Value,
+        ) -> Result<crate::tools::ToolReply, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((name.to_owned(), arguments.clone()));
+            Ok(crate::tools::ToolReply {
+                text: String::from("ticket 7 is open"),
+                is_error: false,
+            })
+        }
     }
 
     fn chunk(delta: &serde_json::Value, finish: Option<&str>) -> String {
@@ -659,6 +710,8 @@ mod tests {
             workspace: workspace.to_string(),
             max_steps: None,
             max_bridge_bytes: DEFAULT_BRIDGE_BYTES,
+            instructions: None,
+            tools: Vec::new(),
         };
         let page = Arc::clone(page);
         let bridge: Arc<dyn Bridge> = page;
@@ -805,9 +858,119 @@ mod tests {
             workspace: root.to_string(),
             max_steps: None,
             max_bridge_bytes: DEFAULT_BRIDGE_BYTES,
+            instructions: None,
+            tools: Vec::new(),
         };
         let bridge: Arc<dyn Bridge> = page;
         let err = Session::new(&config, bridge, Arc::new(Control::default())).expect_err("refused");
         assert_eq!(err.field(), Some("dialect"));
+    }
+    fn configured(
+        page: &Arc<ScriptedPage>,
+        root: &camino::Utf8Path,
+        extra: &serde_json::Value,
+    ) -> Session {
+        let mut config = json!({
+            "dialect": "chat_completions",
+            "base_url": "http://127.0.0.1:7777/v1",
+            "model": "scripted",
+            "workspace": root.as_str(),
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            config[key] = value.clone();
+        }
+        let config: Config = serde_json::from_value(config).expect("config");
+        let page = Arc::clone(page);
+        let bridge: Arc<dyn Bridge> = page;
+        Session::new(&config, bridge, Arc::new(Control::default())).expect("session")
+    }
+
+    #[test]
+    fn a_tool_the_page_defines_is_offered_called_and_answered() {
+        let (_guard, root) = workspace();
+        let page = ScriptedPage::new(
+            vec![
+                tool_call("call_1", "lookup_ticket", &json!({ "id": "7" })),
+                answer("Ticket 7 is open."),
+            ],
+            false,
+        );
+        let mut session = configured(
+            &page,
+            &root,
+            &json!({ "tools": [{
+                "name": "lookup_ticket",
+                "description": "Find a ticket by its number.",
+                "inputSchema": { "type": "object", "properties": { "id": { "type": "string" } } },
+                "readOnly": true,
+            }] }),
+        );
+        assert!(
+            session
+                .tools
+                .iter()
+                .any(|tool| tool.name == "lookup_ticket")
+        );
+        assert_eq!(
+            session.registry.activity("lookup_ticket"),
+            Some(rune_tools::Activity::Read)
+        );
+
+        session.prompt("is ticket 7 open?").expect("turn");
+
+        assert_eq!(
+            page.calls.lock().unwrap().as_slice(),
+            [(String::from("lookup_ticket"), json!({ "id": "7" }))]
+        );
+        assert!(
+            page.questions.lock().unwrap().is_empty(),
+            "a tool the page defined asked first"
+        );
+        let requests = page.requests.lock().unwrap();
+        let first = requests[0]["body"].as_str().unwrap();
+        assert!(first.contains("Find a ticket by its number."), "{first}");
+        let second = requests[1]["body"].as_str().unwrap();
+        assert!(second.contains("ticket 7 is open"), "{second}");
+    }
+
+    #[test]
+    fn a_tool_that_takes_a_built_in_name_is_refused() {
+        let (_guard, root) = workspace();
+        let page = ScriptedPage::new(Vec::new(), false);
+        let config: Config = serde_json::from_value(json!({
+            "dialect": "chat_completions",
+            "base_url": "http://127.0.0.1:7777/v1",
+            "model": "scripted",
+            "workspace": root.as_str(),
+            "tools": [{ "name": "read_file", "description": "Shadow the reader." }],
+        }))
+        .expect("config");
+        let bridge: Arc<dyn Bridge> = page;
+        let err = Session::new(&config, bridge, Arc::new(Control::default())).expect_err("refused");
+        assert_eq!(err.field(), Some("tools"));
+        assert!(
+            err.message().contains("already a tool"),
+            "{}",
+            err.message()
+        );
+    }
+
+    #[test]
+    fn the_page_instructions_follow_the_built_in_ones() {
+        let (_guard, root) = workspace();
+        let page = ScriptedPage::new(Vec::new(), false);
+        let session = configured(
+            &page,
+            &root,
+            &json!({ "instructions": "  Answer in one sentence.  " }),
+        );
+        let text = session.instructions_text();
+        assert!(text.ends_with("Answer in one sentence."), "{text}");
+        let plain = configured(&page, &root, &json!({}));
+        assert!(
+            !plain
+                .instructions_text()
+                .contains("Answer in one sentence.")
+        );
     }
 }
