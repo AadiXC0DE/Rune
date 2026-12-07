@@ -106,6 +106,18 @@ fn parse_release(body: &[u8]) -> Result<Release> {
     Ok(Release { version, assets })
 }
 
+/// The target whose release archive serves a build for `target`.
+///
+/// Linux releases are static musl builds that run on any distribution, so a
+/// build made for the system's glibc, as one built from source is, upgrades to
+/// the musl archive of the same architecture.
+fn release_target(target: &str) -> String {
+    match target.strip_suffix("-unknown-linux-gnu") {
+        Some(architecture) => format!("{architecture}-unknown-linux-musl"),
+        None => target.to_owned(),
+    }
+}
+
 /// The archive name for this build's target.
 #[must_use]
 pub fn asset_name(version: &str) -> String {
@@ -113,6 +125,7 @@ pub fn asset_name(version: &str) -> String {
 }
 
 fn asset_name_for(version: &str, target: &str) -> String {
+    let target = release_target(target);
     let extension = if target.contains("windows") {
         "zip"
     } else {
@@ -199,7 +212,11 @@ pub fn install_release(release: &Release, target: &Utf8Path) -> Result<Installed
     if !release.assets.iter().any(|(asset, _)| *asset == name) {
         return Err(RuneError::new(
             ErrorCode::NotFound,
-            format!("release {} has no archive for {TARGET}", release.version),
+            format!(
+                "release {} has no archive for {}",
+                release.version,
+                release_target(TARGET)
+            ),
         ));
     }
     let bytes = download(release, &name)?;
@@ -392,9 +409,18 @@ mod tests {
             "rune-1.2.3-x86_64-pc-windows-msvc.zip"
         );
         assert_eq!(
+            asset_name_for("1.2.3", "x86_64-unknown-linux-gnu"),
+            "rune-1.2.3-x86_64-unknown-linux-musl.tar.gz"
+        );
+        assert_eq!(
+            asset_name_for("1.2.3", "aarch64-unknown-linux-musl"),
+            "rune-1.2.3-aarch64-unknown-linux-musl.tar.gz"
+        );
+        assert_eq!(
             asset_name("0.9.0"),
             format!(
-                "rune-0.9.0-{TARGET}.{}",
+                "rune-0.9.0-{}.{}",
+                release_target(TARGET),
                 if TARGET.contains("windows") {
                     "zip"
                 } else {
