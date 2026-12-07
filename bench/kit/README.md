@@ -38,8 +38,10 @@ its help text. It exits 1 when any harness is missing or a flag has gone.
 ```sh
 python3 bench/kit/ab.py --variants control,CANDIDATE [--tasks bench/tasks] [--split dev] \
   --trials N --model ID --upstream URL --key-env VAR --out DIR \
-  [--only ids] [--group NAMES] [--max-cost USD] [--jobs N] [--rune-bin PATH] [--resume]   [--dry-run] [--log PATH] [--control] [--margin PTS] [--rel-margin PCT] [--resamples N] [--seed N]
-python3 bench/kit/ab.py report RESULTS... [--baseline ARM] [--rerun ARM] [--margin PTS]   [--rel-margin PCT] [--resamples N] [--seed N] [--json [PATH]]
+  [--only ids] [--group NAMES] [--max-cost USD] [--jobs N] [--rune-bin PATH] [--resume] \
+  [--dry-run] [--log PATH] [--control] [--margin PTS] [--rel-margin PCT] [--resamples N] [--seed N]
+python3 bench/kit/ab.py report RESULTS... [--baseline ARM] [--rerun ARM] [--margin PTS] \
+  [--rel-margin PCT] [--resamples N] [--seed N] [--json [PATH]]
 ```
 
 The first variant is the control. Each variant is a file `bench/kit/variants/<name>.json`:
