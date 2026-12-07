@@ -645,7 +645,9 @@ fn request_tokens(history: &History, host: &dyn Host) -> Result<u64> {
 /// At the ceiling, an unsigned history first has its old tool results
 /// replaced by receipts. When that brings the request to sixty percent of the
 /// ceiling or under, no summary is asked for; otherwise the summary is made
-/// from the pruned history.
+/// from the pruned history. A prune that cannot avoid a summary which is
+/// needed anyway is skipped: rewriting old results would break the cached
+/// prefix the summary request could reuse, and change the history twice.
 ///
 /// Returns `Ok(None)` when no compaction was needed or none is possible yet:
 /// the window is unknown, a tool call is still waiting for its result, or the
@@ -659,6 +661,49 @@ pub fn auto_compact(
     window: Window,
 ) -> Result<Option<AutoCompaction>> {
     auto_compact_encoded(history, request, host, client, window).map(|(done, _)| done)
+}
+
+/// Whether a summary is needed even after the prune stage: the request still
+/// fits the window (so a summary request made from it fits too), the prune
+/// would not bring it to sixty percent of the ceiling, and the history as it
+/// stands has a tail to keep that makes a summary required.
+fn summary_regardless_of_prune(
+    history: &History,
+    request: &RequestPlan,
+    host: &dyn Host,
+    window: Window,
+    estimate: &Estimate,
+    ceiling: u64,
+    keep: u64,
+) -> Result<bool> {
+    if estimate.total_tokens() > estimate.capacity {
+        return Ok(false);
+    }
+    let reclaimable =
+        u64::try_from(crate::prune::reclaimable_bytes(history, host)).unwrap_or(u64::MAX);
+    if reclaimable == 0 {
+        return Ok(false);
+    }
+    let projected = estimate
+        .input_tokens
+        .saturating_sub(crate::tokens::estimate_tokens(reclaimable));
+    if projected <= ceiling.saturating_mul(3) / 5 {
+        return Ok(false);
+    }
+    let Some(cut) = plan_keeping(history, keep, host.dialect()) else {
+        return Ok(false);
+    };
+    let mut retained_plan = request.clone();
+    let mut retained_history = history.clone();
+    retained_history.keep_from(cut.cut_at);
+    retained_plan.messages = retained_history.to_messages();
+    let retained = request_estimate(
+        host.dialect(),
+        &retained_plan,
+        window,
+        retained_history.anchor(),
+    )?;
+    Ok(trigger(estimate, &retained, ceiling) == Trigger::Required)
 }
 
 /// [`auto_compact`], also returning the request serialized as it now stands,
@@ -698,8 +743,17 @@ pub fn auto_compact_encoded(
     if !required && !settled {
         return Ok((None, encoded));
     }
+    let keep = kept_tail_tokens(
+        limits
+            .get(LimitName::CompactionKeepTokens)
+            .effective(u64::MAX),
+        ceiling,
+    );
     let mut pruned = None;
-    if required && !history.is_signed(host.dialect()) {
+    if required
+        && !history.is_signed(host.dialect())
+        && !summary_regardless_of_prune(history, request, host, window, &estimate, ceiling, keep)?
+    {
         let report = crate::prune::prune(history, host);
         if report.results > 0 {
             request.messages = history.to_messages();
@@ -728,12 +782,6 @@ pub fn auto_compact_encoded(
             pruned = Some(done);
         }
     }
-    let keep = kept_tail_tokens(
-        limits
-            .get(LimitName::CompactionKeepTokens)
-            .effective(u64::MAX),
-        ceiling,
-    );
     let compaction_plan = plan_keeping(history, keep, host.dialect());
     if required {
         let retained_estimate = if let Some(cut) = &compaction_plan {
@@ -2701,20 +2749,24 @@ Copy file paths, symbols, commands, error messages and identifiers exactly. Leav
     }
 
     #[test]
-    fn pruning_that_frees_too_little_goes_on_to_the_summary() {
+    fn pruning_that_frees_too_little_is_skipped_for_the_summary() {
+        // The prune could not avoid the summary, so it is not run: the summary
+        // request then repeats the request just sent, which the provider has
+        // cached, and the history changes once instead of twice.
         let host = SummaryHost::new();
         let fetch = SummaryFetch::default();
         let mut history = bulky_history(24, 2048, 8192);
         let window = window_at(input_tokens(&host, &history), 105);
         let mut request = request_for(&host, &history);
+        assert!(crate::prune::reclaimable_bytes(&history, &host) > 0);
 
         let done = auto_compact(&mut history, &mut request, &host, &fetch, window)
             .expect("compaction")
             .expect("compacted");
 
         assert_eq!(done.report.kind, CompactionKind::Checkpoint);
-        assert!(done.report.pruned_results > 0);
-        assert_eq!(pruned_events(&host), vec![done.report.pruned_results]);
+        assert_eq!(done.report.pruned_results, 0);
+        assert!(pruned_events(&host).is_empty());
         assert_eq!(fetch.requests(), 1);
         assert_eq!(host.settled_events(), vec![false]);
         assert_eq!(request.messages, history.to_messages());

@@ -14,6 +14,9 @@ use crate::turn::{Host, JournalEntry};
 
 /// Newest history kept whole by the prune stage, in estimated tokens.
 pub const PROTECTED_TOKENS: u64 = 30_000;
+/// Share of the compaction ceiling the protected history may take, so a
+/// small window still has old results to prune before it needs a summary.
+pub const PROTECTED_CEILING_PERCENT: u64 = 40;
 /// Results smaller than this are never pruned.
 pub const MIN_PRUNED_BYTES: usize = 1024;
 
@@ -64,7 +67,7 @@ pub fn prune(history: &mut History, host: &dyn Host) -> PruneReport {
     if history.is_signed(host.dialect()) {
         return report;
     }
-    for candidate in candidates(history) {
+    for candidate in candidates(history, protected_tokens(host)) {
         let receipt = receipt(history, &candidate);
         let bytes_after = receipt.len();
         if replace(history, host, &candidate.id, receipt) {
@@ -76,10 +79,42 @@ pub fn prune(history: &mut History, host: &dyn Host) -> PruneReport {
     report
 }
 
+/// Bytes a receipt is assumed to take when estimating what a prune frees.
+const RECEIPT_ESTIMATE_BYTES: usize = 200;
+
+/// Estimates the bytes a prune pass would free, without changing anything:
+/// each result it would replace, less a receipt's typical length. Zero on a
+/// signed history, which is never pruned.
+#[must_use]
+pub fn reclaimable_bytes(history: &History, host: &dyn Host) -> usize {
+    if history.is_signed(host.dialect()) {
+        return 0;
+    }
+    candidates(history, protected_tokens(host))
+        .iter()
+        .map(|candidate| {
+            candidate
+                .content
+                .len()
+                .saturating_sub(RECEIPT_ESTIMATE_BYTES)
+        })
+        .fold(0_usize, usize::saturating_add)
+}
+
+/// The newest history the prune stage keeps whole for this host: the fixed
+/// amount, or a share of the ceiling when that is smaller.
+fn protected_tokens(host: &dyn Host) -> u64 {
+    host.context_window()
+        .and_then(|window| crate::tokens::ceiling(window, &host.limits()))
+        .map_or(PROTECTED_TOKENS, |ceiling| {
+            PROTECTED_TOKENS.min(ceiling.saturating_mul(PROTECTED_CEILING_PERCENT) / 100)
+        })
+}
+
 /// Collects the results outside every protection rule.
-fn candidates(history: &History) -> Vec<Candidate> {
+fn candidates(history: &History, protected: u64) -> Vec<Candidate> {
     let turns = history.turns();
-    let boundary = protected_boundary(turns);
+    let boundary = protected_boundary(turns, protected);
     let users: Vec<usize> = turns
         .iter()
         .enumerate()
@@ -128,13 +163,13 @@ fn candidates(history: &History) -> Vec<Candidate> {
 }
 
 /// Returns the index of the oldest protected turn: the turn at which the
-/// newest turns reach [`PROTECTED_TOKENS`]. Zero protects everything.
-fn protected_boundary(turns: &[Turn]) -> usize {
+/// newest turns reach `protected` tokens. Zero protects everything.
+fn protected_boundary(turns: &[Turn], protected: u64) -> usize {
     let mut sum: u64 = 0;
     for (index, turn) in turns.iter().enumerate().rev() {
         let bytes = u64::try_from(turn.byte_len()).unwrap_or(u64::MAX);
         sum = sum.saturating_add(estimate_tokens(bytes));
-        if sum >= PROTECTED_TOKENS {
+        if sum >= protected {
             return index;
         }
     }
@@ -479,11 +514,13 @@ mod tests {
         cancellation: crate::steering::Cancellation,
         steering: crate::steering::SteeringQueue,
         journal: std::sync::Mutex<Vec<JournalEntry>>,
+        window: Option<u64>,
     }
 
     impl<'a> Journaling<'a> {
         fn host(dialect: &'a dyn Provider) -> Self {
             Self {
+                window: None,
                 dialect,
                 endpoint: rune_net::transport::Endpoint::new("https://api.example.com", "k"),
                 cancellation: crate::steering::Cancellation::new(),
@@ -504,6 +541,10 @@ mod tests {
 
         fn model(&self) -> String {
             "test/model".to_owned()
+        }
+
+        fn context_window(&self) -> Option<u64> {
+            self.window
         }
 
         fn instructions(&self) -> String {
@@ -621,6 +662,48 @@ mod tests {
     }
 
     #[test]
+    fn a_small_window_protects_a_share_of_its_ceiling() {
+        // Ten 8 KiB results, about 21,000 tokens in all: inside the fixed
+        // protection, so a host with no known window prunes nothing, while a
+        // 32,000-token window (ceiling 24,000, protecting 9,600) prunes the
+        // oldest before it would need a summary.
+        let build = || {
+            let mut history = History::new();
+            history.push_user("run the checks");
+            let body = format!(
+                "{}
+[exited with status 0]
+",
+                "z".repeat(8 * 1024)
+            );
+            for index in 0..10 {
+                exchange(
+                    &mut history,
+                    &format!("call-{index}"),
+                    "shell",
+                    r#"{"action":"run","command":"make check"}"#,
+                    &body,
+                );
+            }
+            history
+        };
+        let mut unknown = build();
+        assert_eq!(
+            prune(&mut unknown, &Journaling::host(&ChatCompletions)).results,
+            0
+        );
+
+        let mut small = build();
+        let mut host = Journaling::host(&ChatCompletions);
+        host.window = Some(32_000);
+        assert_eq!(protected_tokens(&host), 9_600);
+        let report = prune(&mut small, &host);
+        assert!(report.results >= 5, "{report:?}");
+        assert!(report.results < 10, "{report:?}");
+        assert!(!small.is_pruned("call-9"));
+    }
+
+    #[test]
     fn old_results_become_receipts_and_new_ones_stay() {
         let mut history = History::new();
         history.push_user("run the checks");
@@ -635,7 +718,7 @@ mod tests {
             );
         }
         text_turn(&mut history, 64 * 1024);
-        let boundary = protected_boundary(history.turns());
+        let boundary = protected_boundary(history.turns(), PROTECTED_TOKENS);
         let protected_tokens = history.turns()[boundary..]
             .iter()
             .map(|turn| estimate_tokens(u64::try_from(turn.byte_len()).expect("bytes")))
