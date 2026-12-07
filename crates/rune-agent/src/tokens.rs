@@ -224,12 +224,15 @@ impl CapacityDecision {
 /// Percentage points below the ceiling at which the caller is warned.
 const APPROACHING_BAND_PERCENT: u64 = 10;
 
-/// Share of the window held back, and its floor for windows of 32,000 tokens or more.
+/// Share of the window held back, and the floor the reserve grows toward.
 pub const RESERVE_PERCENT: u64 = 15;
 pub const RESERVE_FLOOR: u64 = 16_000;
 
-/// Smallest window the reserve floor applies to.
-const RESERVE_FLOOR_FROM: u64 = 32_000;
+/// Share of the window the floor may take while it grows toward
+/// [`RESERVE_FLOOR`]. Phasing the floor in keeps the ceiling rising with the
+/// window: a fixed floor from one window size up dropped the ceiling of a
+/// 32,000-token window to half, below a slightly smaller window's.
+const RESERVE_FLOOR_PERCENT: u64 = 25;
 
 /// The window the ceiling is computed from: the model's window, capped by
 /// `context_cap_tokens` unless that is zero.
@@ -253,11 +256,7 @@ pub fn ceiling(window: u64, limits: &BudgetSet) -> Option<u64> {
     if limits.source(LimitName::CompactionTriggerPercent).is_some() {
         return Some(effective.saturating_mul(u64::from(trigger_percent(limits))) / 100);
     }
-    let floor = if effective >= RESERVE_FLOOR_FROM {
-        RESERVE_FLOOR
-    } else {
-        0
-    };
+    let floor = RESERVE_FLOOR.min(effective.saturating_mul(RESERVE_FLOOR_PERCENT) / 100);
     let reserve = (effective.saturating_mul(RESERVE_PERCENT) / 100).max(floor);
     Some(effective.saturating_sub(reserve))
 }
@@ -969,16 +968,34 @@ mod tests {
     }
 
     #[test]
-    fn the_ceiling_reserves_fifteen_percent_or_sixteen_thousand() {
+    fn the_ceiling_reserves_fifteen_percent_or_a_phased_floor() {
         let limits = BudgetSet::new();
         assert_eq!(ceiling(200_000, &limits), Some(170_000));
         assert_eq!(ceiling(128_000, &limits), Some(108_800));
-        assert_eq!(ceiling(16_000, &limits), Some(13_600));
+        // The floor takes a quarter of a small window, up to 16,000 tokens.
+        assert_eq!(ceiling(100_000, &limits), Some(84_000));
+        assert_eq!(ceiling(64_000, &limits), Some(48_000));
+        assert_eq!(ceiling(32_000, &limits), Some(24_000));
+        assert_eq!(ceiling(16_000, &limits), Some(12_000));
         assert_eq!(ceiling(1_000_000, &limits), Some(217_600));
         let uncapped = with_limit(LimitName::ContextCapTokens, 0);
         assert_eq!(ceiling(1_000_000, &uncapped), Some(850_000));
         assert_eq!(effective_window(1_000_000, &limits), 256_000);
         assert_eq!(effective_window(1_000_000, &uncapped), 1_000_000);
+    }
+
+    #[test]
+    fn the_ceiling_never_falls_as_the_window_grows() {
+        let limits = BudgetSet::new();
+        let mut previous = 0;
+        for window in (1_000..=300_000).step_by(250) {
+            let current = ceiling(window, &limits).expect("ceiling");
+            assert!(
+                current >= previous,
+                "a {window}-token window has ceiling {current}, below {previous}"
+            );
+            previous = current;
+        }
     }
 
     #[test]
