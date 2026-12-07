@@ -11070,7 +11070,8 @@ fn choose_model(
         items,
         rune_term::picker::DEFAULT_WINDOW,
     )
-    .with_current(Some(current.as_str()));
+    .with_current(Some(current.as_str()))
+    .with_fuzzy();
 
     let Some(chosen) = run_picker(reader, host, out, picker, &catalog)? else {
         // Cancelling reports nothing: the status line still names the model in
@@ -12209,7 +12210,8 @@ fn choose_theme(
         theme_names(paths),
         rune_term::picker::DEFAULT_WINDOW,
     )
-    .with_current(Some(current.as_str()));
+    .with_current(Some(current.as_str()))
+    .with_fuzzy();
     let marker = rune_term::shell::prompt();
     let draft = reader.line().to_owned();
     reader.clear();

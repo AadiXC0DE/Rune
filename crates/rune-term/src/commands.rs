@@ -248,31 +248,13 @@ pub fn render_help() -> String {
 
 /// Returns the indexes of `names` that match `word`, best first.
 ///
-/// Names that start with the word come first, then names that contain its
-/// characters in order, each group in table order, so the name being typed
-/// stays above a longer one that merely contains it. Both comparisons ignore
-/// case. An empty word matches every name.
+/// Names that start with the word come first, in table order, so the name
+/// being typed stays above a longer one that merely contains it; names that
+/// hold its characters in order follow, best scored first. See
+/// [`crate::fuzzy::rank`].
 #[must_use]
 pub fn fuzzy_rank(word: &str, names: &[&str]) -> Vec<usize> {
-    let word = word.to_lowercase();
-    let mut ranked = Vec::new();
-    let mut later = Vec::new();
-    for (index, name) in names.iter().enumerate() {
-        let name = name.to_lowercase();
-        if name.starts_with(&word) {
-            ranked.push(index);
-        } else if is_subsequence(&word, &name) {
-            later.push(index);
-        }
-    }
-    ranked.extend(later);
-    ranked
-}
-
-/// Returns true when every character of `word` appears in `name` in order.
-fn is_subsequence(word: &str, name: &str) -> bool {
-    let mut rest = name.chars();
-    word.chars().all(|wanted| rest.any(|found| found == wanted))
+    crate::fuzzy::rank(word, names)
 }
 
 /// Returns the candidates matching a word being typed after a slash, in the

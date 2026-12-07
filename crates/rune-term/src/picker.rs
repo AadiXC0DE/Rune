@@ -41,6 +41,9 @@ pub struct Picker {
     /// Index into `items` of the entry already in effect, marked so a user can
     /// see where they are without selecting it.
     current: Option<usize>,
+    /// Whether entries holding the query's characters in order also match,
+    /// after the entries containing it.
+    fuzzy: bool,
 }
 
 impl Picker {
@@ -59,7 +62,18 @@ impl Picker {
             offset: 0,
             window: window.max(1),
             current: None,
+            fuzzy: false,
         }
+    }
+
+    /// Also matches entries that hold the query's characters in order, so
+    /// `gpt5` finds `gpt-5.1`. They follow the entries containing the query,
+    /// best scored first. Suited to short names such as model ids, not to long
+    /// text, where nearly anything holds a few letters in order.
+    #[must_use]
+    pub fn with_fuzzy(mut self) -> Self {
+        self.fuzzy = true;
+        self
     }
 
     /// Marks the entry already in effect.
@@ -132,19 +146,32 @@ impl Picker {
         self.follow();
     }
 
-    /// Returns the positions in `items` that match the query, in list order.
+    /// Returns the positions in `items` that match the query: entries containing
+    /// it in list order, then, with [`Picker::with_fuzzy`], the scattered matches.
     #[must_use]
     pub fn matches(&self) -> Vec<usize> {
         if self.query.is_empty() {
             return (0..self.items.len()).collect();
         }
         let needle = self.query.to_lowercase();
-        self.folded
-            .iter()
-            .enumerate()
-            .filter(|(_, folded)| folded.contains(&needle))
-            .map(|(index, _)| index)
-            .collect()
+        let mut found = Vec::new();
+        let mut scattered: Vec<(i64, usize)> = Vec::new();
+        let query: Vec<char> = needle.chars().filter(|ch| !ch.is_whitespace()).collect();
+        for (index, folded) in self.folded.iter().enumerate() {
+            if folded.contains(&needle) {
+                found.push(index);
+            } else if self.fuzzy {
+                let chars: Vec<char> = folded.chars().collect();
+                if let Some(points) = crate::fuzzy::score(&chars, &chars, &query, 0) {
+                    scattered.push((points, index));
+                }
+            }
+        }
+        scattered.sort_by(|(left, left_index), (right, right_index)| {
+            right.cmp(left).then(left_index.cmp(right_index))
+        });
+        found.extend(scattered.into_iter().map(|(_, index)| index));
+        found
     }
 
     /// Returns whether any entry matches the query.
@@ -324,6 +351,28 @@ mod tests {
             "claude-opus-4".to_owned(),
             "gpt-5".to_owned(),
         ]
+    }
+
+    #[test]
+    fn fuzzy_matching_finds_ids_past_punctuation_and_keeps_substrings_first() {
+        let ids = [
+            "gpt-5.1-codex",
+            "gpt5-mini",
+            "deepseek-v4.1-flash",
+            "glm-4.6",
+        ];
+        let list: Vec<String> = ids.iter().map(|&id| id.to_owned()).collect();
+        let mut plain = Picker::new("models", list.clone(), DEFAULT_WINDOW);
+        plain.set_query("gpt5");
+        assert_eq!(plain.matches(), [1], "without fuzzy only substrings match");
+
+        let mut picker = Picker::new("models", list, DEFAULT_WINDOW).with_fuzzy();
+        picker.set_query("gpt5");
+        assert_eq!(picker.matches(), [1, 0]);
+        picker.set_query("dsflash");
+        assert_eq!(picker.selected(), Some("deepseek-v4.1-flash"));
+        picker.set_query("zz");
+        assert!(!picker.has_matches());
     }
 
     #[test]

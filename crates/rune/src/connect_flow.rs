@@ -411,7 +411,7 @@ fn pick_one(
     let window = usize::from(height)
         .saturating_sub(above.len().saturating_add(4))
         .clamp(3, 12);
-    let mut picker = rune_term::picker::Picker::new(title, items, window);
+    let mut picker = rune_term::picker::Picker::new(title, items, window).with_fuzzy();
     let theme = rune_term::theme::Theme::no_color();
     let depth = rune_term::theme::ColorDepth::Ansi16;
     reader.clear();

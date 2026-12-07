@@ -6,16 +6,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use camino::{Utf8Path, Utf8PathBuf};
+use rune_term::fuzzy::{self, fold};
 use rune_tools::workspace::Walker;
 
 /// Files walked before the index stops.
 pub const INDEX_CAP: usize = 50_000;
 /// Age after which opening the menu rebuilds the index.
 pub const REFRESH_AFTER: Duration = Duration::from_secs(30);
-
-/// Starts tried per path, so a path full of one letter stays cheap.
-const MAX_STARTS: usize = 16;
-const MAX_GAP_PENALTY: i64 = 15;
 
 /// Workspace-relative paths with `/` separators; directories end in `/`.
 #[derive(Debug)]
@@ -192,10 +189,10 @@ pub fn rank(
         original.extend(path.chars());
         folded.clear();
         folded.extend(original.iter().copied().map(fold));
-        let Some(mut score) = fuzzy_score(&original, &folded, &query) else {
+        let name = name_start(&original);
+        let Some(mut score) = fuzzy::score(&original, &folded, &query, name) else {
             continue;
         };
-        let name = name_start(&original);
         let prefix_of = |from: usize| {
             folded
                 .get(from..)
@@ -222,10 +219,6 @@ pub fn rank(
         .collect()
 }
 
-fn fold(ch: char) -> char {
-    ch.to_lowercase().next().unwrap_or(ch)
-}
-
 /// Index of the first char of the last segment, ignoring a trailing `/`.
 fn name_start(path: &[char]) -> usize {
     let end = if path.last() == Some(&'/') {
@@ -236,68 +229,6 @@ fn name_start(path: &[char]) -> usize {
     path.get(..end)
         .and_then(|head| head.iter().rposition(|&ch| ch == '/'))
         .map_or(0, |slash| slash.saturating_add(1))
-}
-
-fn segment_start(path: &[char], at: usize) -> bool {
-    let Some(previous) = at.checked_sub(1).and_then(|before| path.get(before)) else {
-        return true;
-    };
-    matches!(previous, '/' | '_' | '-' | '.')
-        || (previous.is_lowercase() && path.get(at).is_some_and(|ch| ch.is_uppercase()))
-}
-
-/// The best greedy match over the first [`MAX_STARTS`] starts, or `None`.
-fn fuzzy_score(original: &[char], folded: &[char], query: &[char]) -> Option<i64> {
-    let Some(&first) = query.first() else {
-        return Some(0);
-    };
-    let name = name_start(original);
-    let mut best = None;
-    let starts = folded
-        .iter()
-        .enumerate()
-        .filter(|(_, ch)| **ch == first)
-        .map(|(at, _)| at)
-        .take(MAX_STARTS);
-    for start in starts {
-        let mut score: i64 = 0;
-        let mut previous: Option<usize> = None;
-        let mut from = start;
-        let mut complete = true;
-        for &wanted in query {
-            let Some(at) = folded
-                .get(from..)
-                .and_then(|rest| rest.iter().position(|&ch| ch == wanted))
-                .map(|offset| from.saturating_add(offset))
-            else {
-                complete = false;
-                break;
-            };
-            score = score.saturating_add(1);
-            if segment_start(original, at) {
-                score = score.saturating_add(5);
-            }
-            if previous.is_some_and(|before| before.saturating_add(1) == at) {
-                score = score.saturating_add(3);
-            }
-            if at >= name {
-                score = score.saturating_add(2);
-            }
-            previous = Some(at);
-            from = at.saturating_add(1);
-        }
-        if !complete {
-            continue;
-        }
-        let span = previous.map_or(0, |last| last.saturating_sub(start).saturating_add(1));
-        let gaps = span.saturating_sub(query.len());
-        let penalty = i64::try_from(gaps).unwrap_or(i64::MAX).min(MAX_GAP_PENALTY);
-        let score = score.saturating_sub(penalty);
-        if best.is_none_or(|known| score > known) {
-            best = Some(score);
-        }
-    }
-    best
 }
 
 #[cfg(test)]

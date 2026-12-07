@@ -12,6 +12,7 @@ pub mod engine;
 mod external_editor;
 pub mod footer;
 pub mod frame;
+pub mod fuzzy;
 pub mod highlight;
 pub mod inline;
 pub mod input;
