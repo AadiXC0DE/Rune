@@ -155,6 +155,11 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Changed
 
+- An existing test file cannot be overwritten until it has been read in the
+  session; sending the refused write again no longer gets through. A turn that
+  changed lines of existing tests is asked once to put them back unless the task
+  asked for the change; this check is now on by default
+  (`RUNE_EXPERIMENT=test_guard=off` turns it off).
 - The `openai` preset speaks the Responses API, as documented, so GPT models
   keep their reasoning between tool calls and fast mode is available. A model
   or key stored for it by an earlier version is still found.
@@ -324,8 +329,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - `rune uninstall` removed the binary it was started from even for a
   development build, and with `--yes` would remove whatever directory
   `RUNE_HOME` named; it now refuses both.
-- On Linux, the sandbox helper (`bwrap`) is looked up only in the system
-  directories and absolute `PATH` entries outside the workspace. A repository
+- On Linux, the sandbox helper (`bwrap`) is looked up only in absolute `PATH`
+  entries outside the workspace. A repository
   that shipped its own `bwrap`, with `.` or a relative directory on `PATH`,
   could otherwise have had it run outside the sandbox for every command.
 - An editor or SDK connected over ACP now sees what a built-in tool returned

@@ -85,8 +85,8 @@ pub struct Experiments {
     /// `meter=on|off`: a line after each step's tool results with the step, the context, the
     /// tokens, the cost and the time so far.
     pub meter: bool,
-    /// `test_guard=on|off`: a turn that changed lines of existing tests is asked once to put
-    /// them back unless the task asked for the change.
+    /// `test_guard=on|off` (on by default): a turn that changed lines of existing tests is
+    /// asked once to put them back unless the task asked for the change.
     pub test_guard: bool,
     /// `output_cap=on|off`: keeps 8 KiB of a tool result or a command's output in the
     /// conversation instead of 32 KiB, unless a limit was set explicitly.
@@ -104,7 +104,7 @@ impl Default for Experiments {
             prompt: PromptVariant::V1,
             overlay: OverlaySwitch::Default,
             meter: false,
-            test_guard: false,
+            test_guard: true,
             output_cap: false,
         }
     }

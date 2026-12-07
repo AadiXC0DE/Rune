@@ -3000,12 +3000,19 @@ fn overwrite_guard(
     if host.decide_quietly(&call.name, Some(raw)) == Outcome::Deny {
         return None;
     }
-    let mut hasher = Sha256::new();
-    hasher.update(call.name.as_bytes());
-    hasher.update([0]);
-    hasher.update(call.arguments.as_bytes());
-    if !history.refuse_overwrite(hasher.finalize().into()) {
-        return None;
+    // An existing test file is refused every time until it has been read:
+    // sending the same call again is how a model that has decided to rewrite
+    // a test gets past a one-time refusal, and rewriting tests is rarely the
+    // task. Any other file is refused once.
+    let test_file = verify::is_test_path(&raw.replace('\\', "/"));
+    if !test_file {
+        let mut hasher = Sha256::new();
+        hasher.update(call.name.as_bytes());
+        hasher.update([0]);
+        hasher.update(call.arguments.as_bytes());
+        if !history.refuse_overwrite(hasher.finalize().into()) {
+            return None;
+        }
     }
     let bytes = std::fs::read(&path).ok()?;
     // Pieces between newlines, less the empty one after a final newline.
@@ -3013,10 +3020,19 @@ fn overwrite_guard(
         .split(|&byte| byte == b'\n')
         .count()
         .saturating_sub(usize::from(bytes.ends_with(b"\n")));
-    let text = format!(
-        "`{raw}` already exists ({lines} lines) and has not been read in this session. Read it \
-         first, or send this same call again to overwrite it."
-    );
+    let text = if test_file {
+        format!(
+            "`{raw}` is an existing test file ({lines} lines) that has not been read in this \
+             session, so it was not overwritten. Read it before changing it, and change an \
+             existing test only when the task asks for that: otherwise make the code pass the \
+             test."
+        )
+    } else {
+        format!(
+            "`{raw}` already exists ({lines} lines) and has not been read in this session. Read \
+             it first, or send this same call again to overwrite it."
+        )
+    };
     host.emit(Event::ToolDenied {
         call: call.clone(),
         reason: text.clone(),

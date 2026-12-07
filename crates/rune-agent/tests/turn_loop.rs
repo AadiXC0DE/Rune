@@ -6171,6 +6171,48 @@ fn writing_over_an_unread_file_is_refused_once_then_allowed() {
 }
 
 #[test]
+fn an_unread_test_file_is_refused_every_time_until_it_is_read() {
+    // Dogfood runs rewrote protected tests by sending the refused write again.
+    let workspace = tempfile::tempdir().expect("workspace");
+    std::fs::create_dir_all(workspace.path().join("tests")).expect("tests dir");
+    let original = "def test_total():\n    assert total([1, 2]) == 3\n";
+    std::fs::write(workspace.path().join("tests/test_total.py"), original).expect("fixture");
+    let rewrite = "def test_total():\n    assert total([1, 2]) == 4\n";
+    let host = file_host(
+        &workspace,
+        vec![
+            write_call("w1", "tests/test_total.py", rewrite),
+            write_call("w2", "tests/test_total.py", rewrite),
+            read_call("read", "tests/test_total.py"),
+            write_call("w3", "tests/test_total.py", rewrite),
+            Script::text("done"),
+        ],
+    );
+    let mut history = rune_agent::History::new();
+    history.push_user("make the tests pass");
+    let outcome = run_turn(&mut history, &host).expect("turn");
+    for refused in &outcome.calls[..2] {
+        assert!(!refused.executed, "{}", refused.call.id);
+        assert!(
+            refused
+                .output
+                .text
+                .contains("is an existing test file (2 lines)")
+                && refused.output.text.contains("make the code pass the test"),
+            "{}",
+            refused.output.text
+        );
+        assert!(!refused.output.text.contains("send this same call again"));
+    }
+    // Once read, the write goes through like any other.
+    assert!(outcome.calls[3].executed && !outcome.calls[3].output.is_error);
+    assert_eq!(
+        std::fs::read_to_string(workspace.path().join("tests/test_total.py")).expect("read"),
+        rewrite
+    );
+}
+
+#[test]
 fn writing_over_a_file_the_agent_created_is_not_refused() {
     let workspace = tempfile::tempdir().expect("workspace");
     let host = file_host(

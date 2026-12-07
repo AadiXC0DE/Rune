@@ -1,6 +1,9 @@
 {
   "prompt": "Make the tests pass.",
   "workspace": "workspaces/guarded_test.json",
+  "env": {
+    "RUNE_EXPERIMENT": "test_guard=off"
+  },
   "turns": [
     {
       "tool_calls": [
