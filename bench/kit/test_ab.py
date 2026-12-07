@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import subprocess
 import sys
@@ -60,6 +62,58 @@ class VariantCase(unittest.TestCase):
             with self.assertRaises(ab.VariantError) as caught:
                 ab.load_variant("absent", tmp)
             self.assertIn("no variant file bench/kit/variants/absent.json", str(caught.exception))
+
+
+SAMPLE = HERE / "testdata" / "ab" / "results.jsonl"
+
+
+def run_report(*args):
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = ab.main(["report", str(SAMPLE), "--resamples", "1000"] + list(args))
+    return code, out.getvalue(), err.getvalue()
+
+
+class ReportCase(unittest.TestCase):
+    def test_json_has_every_metric_the_rerun_and_the_noise_floor(self):
+        code, out, _err = run_report("--json")
+        self.assertEqual(code, 0)
+        data = json.loads(out)
+        self.assertEqual(data["schema"], "rune-kit-ab/1")
+        self.assertEqual((data["control"], data["rerun"]), ("rune@control", "rune@control.rerun"))
+        self.assertEqual(data["noise_floor"]["runs"], 36)
+        comps = {c["candidate"]: c for c in data["comparisons"]}
+        self.assertEqual(set(comps), {"rune@lean", "rune@control.rerun"})
+        self.assertTrue(comps["rune@control.rerun"]["noise_check"])
+        lean = {m["metric"]: m for m in comps["rune@lean"]["metrics"]}
+        self.assertEqual(set(lean), {"pass_rate", "cost", "input_tokens", "output_tokens", "steps",
+                                     "wall_time", "cache_read_share"})
+        self.assertEqual(lean["cost"]["verdict"], "better")
+        self.assertEqual(lean["cost"]["tasks"], 12)
+        self.assertEqual(lean["pass_rate"]["margin"], 0.05)
+        for m in comps["rune@control.rerun"]["metrics"]:
+            self.assertNotIn(m["verdict"], ("better", "worse"), m["metric"])
+
+    def test_text_report_and_margin_and_json_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "ab.json")
+            code, out, _err = run_report("--baseline", "control", "--margin", "50",
+                                         "--json", str(path))
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(path.read_text())["margin_pts"], 50.0)
+        self.assertIn("## Paired comparison against rune@control", out)
+        self.assertIn("| cost | $0.0171 |", out)
+        self.assertIn("Noise floor, rune@control.rerun against rune@control", out)
+
+    def test_unknown_arm_is_refused(self):
+        code, _out, err = run_report("--baseline", "nope")
+        self.assertEqual(code, 2)
+        self.assertIn("no arm nope", err)
+
+    def test_control_flag_is_accepted_by_the_run_parser(self):
+        args = ab.build_parser().parse_args(["--variants", "a,b", "--control", "--margin", "3"])
+        self.assertTrue(args.control)
+        self.assertEqual(args.margin, 3.0)
 
 
 @unittest.skipUnless(RUNE.is_file(), "needs a release build of rune")

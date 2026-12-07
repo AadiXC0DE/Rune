@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
 """Compare Rune variants on the suite and decide whether each candidate is adopted.
 
+  ab.py --variants control,CANDIDATE [--control] ... --out DIR
+  ab.py report RESULTS... [--baseline ARM] [--rerun ARM] [--margin PTS] [--json [PATH]]
+
 Each variant is a file in variants/: environment, extra global flags and files
 written into the run's home. The first variant is the control. Variants run as
 separate harness rows (rune@<name>) through the normal runner, so trials, tasks
-and variants interleave the same way harnesses do.
+and variants interleave the same way harnesses do. `report` prints, for every
+metric, the arm means, the paired per-task delta with its interval, the
+permutation p and a verdict (see stats.py).
 """
 
 import argparse
@@ -22,8 +27,11 @@ sys.path.insert(0, str(HERE))
 import kit  # noqa: E402
 import report  # noqa: E402
 import run  # noqa: E402
+import stats  # noqa: E402
 
 VARIANTS = HERE / "variants"
+RERUN = ".rerun"
+AB_SCHEMA = "rune-kit-ab/1"
 VARIANT_KEYS = {"description", "env", "flags", "files"}
 LOG_HEADER = (
     "| date (UTC) | control | candidate | split | trials | model | pass@1 c -> k | CI "
@@ -174,6 +182,236 @@ def append_log(path, control, candidate, args, values):
         ))
 
 
+def _cache_share(row):
+    cached, total = row.get("cached_tokens"), row.get("input_tokens")
+    if cached is None or not total:
+        return None
+    return cached / total
+
+
+# (key, label, direction, kind, value of one run). A share's margin is in
+# percentage points; an amount's margin is a fraction of the control mean.
+METRICS = [
+    ("pass_rate", "pass rate", stats.HIGHER, "share", lambda r: 1.0 if r["passed"] else 0.0),
+    ("cost", "cost", stats.LOWER, "usd", lambda r: r.get("cost_usd")),
+    ("input_tokens", "input tokens", stats.LOWER, "count", lambda r: r.get("input_tokens")),
+    ("output_tokens", "output tokens", stats.LOWER, "count", lambda r: r.get("output_tokens")),
+    ("steps", "steps", stats.LOWER, "steps", lambda r: r.get("requests")),
+    ("wall_time", "wall time", stats.LOWER, "secs",
+     lambda r: r["wall_ms"] / 1000.0 if r.get("wall_ms") is not None else None),
+    ("cache_read_share", "cache-read share", stats.HIGHER, "share", _cache_share),
+]
+
+
+def arm_values(rows, value):
+    """task -> trial values of one arm, in trial order."""
+    out = {}
+    for r in sorted(rows, key=lambda r: (r["task"], r["trial"])):
+        out.setdefault(r["task"], []).append(value(r))
+    return out
+
+
+def outcomes(rows):
+    return {(r["task"], r["trial"]): bool(r["passed"]) for r in rows}
+
+
+def compare_arms(control_rows, candidate_rows, margin, rel_margin, resamples, seed):
+    metrics = []
+    for key, label, direction, kind, value in METRICS:
+        a, b = arm_values(control_rows, value), arm_values(candidate_rows, value)
+        if not any(v is not None for vs in a.values() for v in vs):
+            continue
+        if not any(v is not None for vs in b.values() for v in vs):
+            continue
+        result = stats.compare(
+            a, b, direction,
+            margin=margin if kind == "share" else None,
+            rel_margin=None if kind == "share" else rel_margin,
+            resamples=resamples, seed=seed,
+        )
+        result.update({"metric": key, "label": label, "kind": kind})
+        metrics.append(result)
+    return metrics
+
+
+def resolve_arm(name, arms):
+    if name is None or name in arms:
+        return name
+    if "rune@" + name in arms:
+        return "rune@" + name
+    return None
+
+
+def analyse(rows, control, rerun=None, margin=0.05, rel_margin=0.05,
+            resamples=stats.RESAMPLES, seed=stats.SEED):
+    """The paired comparison of every other arm against the control, the control
+    rerun against the control as a noise check, and the pass/fail flip rates."""
+    grouped = {}
+    for r in rows:
+        grouped.setdefault(r["harness"], []).append(r)
+    base = grouped[control]
+    out = {
+        "schema": AB_SCHEMA, "control": control, "rerun": rerun,
+        "margin_pts": margin * 100, "rel_margin_pct": rel_margin * 100,
+        "alpha": stats.ALPHA, "seed": seed, "resamples": resamples,
+        "noise_floor": None, "comparisons": [],
+    }
+    if rerun is not None:
+        out["noise_floor"] = stats.flips(outcomes(base), outcomes(grouped[rerun]))
+    others = [h for h in grouped if h != control and h != rerun]
+    if rerun is not None:
+        others.append(rerun)
+    for arm in others:
+        out["comparisons"].append({
+            "candidate": arm,
+            "noise_check": arm == rerun,
+            "flips": stats.flips(outcomes(base), outcomes(grouped[arm])),
+            "metrics": compare_arms(base, grouped[arm], margin, rel_margin, resamples, seed),
+        })
+    return out
+
+
+def _fmt(kind, value):
+    if value is None:
+        return "n/a"
+    if kind == "share":
+        return "%.1f%%" % (value * 100)
+    if kind == "usd":
+        return report.usd(value)
+    if kind == "count":
+        return "{:,.0f}".format(value)
+    if kind == "secs":
+        return "%.1f s" % value
+    return "%.2f" % value
+
+
+def _fmt_delta(kind, value):
+    if value is None:
+        return "n/a"
+    if kind == "share":
+        return "%+.1f pts" % (value * 100)
+    if kind == "usd":
+        return ("-" if value < 0 else "+") + report.usd(abs(value))
+    if kind == "count":
+        return "{:+,.0f}".format(value)
+    if kind == "secs":
+        return "%+.1f s" % value
+    return "%+.2f" % value
+
+
+def _fmt_flips(f):
+    if not f or not f["runs"]:
+        return "no paired runs"
+    return "%d of %d paired runs (%.1f%%), %d of %d tasks" % (
+        f["flips"], f["runs"], f["rate"] * 100, f["tasks_flipped"], f["tasks"])
+
+
+def render(data):
+    """The analysis as Markdown: one table per comparison and the flip rates."""
+    out = ["## Paired comparison against %s" % data["control"], ""]
+    out.append("- Unit: the task. Delta is the mean over tasks of (candidate trial mean minus "
+               "control trial mean); 95%% interval from a task-then-trial bootstrap (%d resamples, "
+               "seed %d); p from a paired sign-flip permutation test."
+               % (data["resamples"], data["seed"]))
+    out.append("- Margins: %.1f pts for pass rate and cache-read share, %.1f%% of the control mean "
+               "for the rest. better or worse needs p < %.2f and a 95%% interval that excludes "
+               "zero; equivalent and non-inferior use the 90%% interval against the margin."
+               % (data["margin_pts"], data["rel_margin_pct"], data["alpha"]))
+    if data["noise_floor"] is not None:
+        out.append("- Noise floor, %s against %s: %s."
+                   % (data["rerun"], data["control"], _fmt_flips(data["noise_floor"])))
+    else:
+        out.append("- Noise floor: not measured; run with --control to rerun the control.")
+    out.append("")
+    head = ["Metric", "Control", "Candidate", "Delta", "95% CI", "Change", "p", "Verdict"]
+    for comp in data["comparisons"]:
+        title = comp["candidate"]
+        if comp["noise_check"]:
+            title += " (rerun of the control: a better or worse here is a false alarm)"
+        metrics = comp["metrics"]
+        tasks = metrics[0]["tasks"] if metrics else 0
+        out.append("### %s" % title)
+        out.append("")
+        out.append("- Tasks paired: %d. Pass/fail flips against the control: %s."
+                   % (tasks, _fmt_flips(comp["flips"])))
+        out.append("")
+        body = []
+        for m in metrics:
+            ci = m["ci95"]
+            body.append([
+                m["label"], _fmt(m["kind"], m["mean_control"]), _fmt(m["kind"], m["mean_candidate"]),
+                _fmt_delta(m["kind"], m["delta"]),
+                "n/a" if ci is None else "%s to %s" % (_fmt_delta(m["kind"], ci[0]),
+                                                        _fmt_delta(m["kind"], ci[1])),
+                "n/a" if m["relative"] is None or m["kind"] == "share"
+                else "%+.1f%%" % (m["relative"] * 100),
+                report.pvalue(m["p"]), m["verdict"],
+            ])
+        out += [report.table(head, body), ""]
+    return "\n".join(out)
+
+
+def build_report_parser():
+    p = argparse.ArgumentParser(prog="ab.py report",
+                                description="Paired comparison of the arms in result files.")
+    p.add_argument("results", nargs="+")
+    p.add_argument("--baseline", help="the control arm (default: rune@control, else the first arm)")
+    p.add_argument("--rerun", help="the control's rerun arm (default: <baseline>%s if present)" % RERUN)
+    add_stat_options(p)
+    p.add_argument("--json", nargs="?", const="-", metavar="PATH",
+                   help="write the analysis as JSON to PATH, or to stdout instead of the text")
+    return p
+
+
+def add_stat_options(p):
+    p.add_argument("--margin", type=float, default=5.0,
+                   help="margin in percentage points for pass rate and cache-read share")
+    p.add_argument("--rel-margin", type=float, default=5.0,
+                   help="margin for amounts, in percent of the control mean")
+    p.add_argument("--resamples", type=int, default=stats.RESAMPLES)
+    p.add_argument("--seed", type=int, default=stats.SEED)
+
+
+def run_analysis(rows, control, rerun, args):
+    return analyse(rows, control, rerun, args.margin / 100.0, args.rel_margin / 100.0,
+                   args.resamples, args.seed)
+
+
+def cmd_report(argv):
+    args = build_report_parser().parse_args(argv)
+    rows = report.load_rows(args.results)
+    arms = []
+    for r in rows:
+        if r["harness"] not in arms:
+            arms.append(r["harness"])
+    if len(arms) < 2:
+        print("ab.py report: need at least two arms, found %d" % len(arms), file=sys.stderr)
+        return 2
+    if args.baseline:
+        control = resolve_arm(args.baseline, arms)
+    else:
+        control = "rune@control" if "rune@control" in arms else arms[0]
+    if control is None:
+        print("ab.py report: no arm %s in the results" % args.baseline, file=sys.stderr)
+        return 2
+    if args.rerun:
+        rerun = resolve_arm(args.rerun, arms)
+        if rerun is None or rerun == control:
+            print("ab.py report: no rerun arm %s in the results" % args.rerun, file=sys.stderr)
+            return 2
+    else:
+        rerun = control + RERUN if control + RERUN in arms else None
+    data = run_analysis(rows, control, rerun, args)
+    text = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    if args.json == "-":
+        sys.stdout.write(text)
+        return 0
+    if args.json:
+        Path(args.json).write_text(text, encoding="utf-8")
+    print(render(data))
+    return 0
+
+
 def build_parser():
     p = argparse.ArgumentParser(prog="ab.py", description="Compare Rune variants.")
     p.add_argument("--variants", required=True)
@@ -192,11 +430,18 @@ def build_parser():
     p.add_argument("--resume", action="store_true")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--log")
+    p.add_argument("--control", action="store_true",
+                   help="also run the control a second time, as rune@<control>%s, to measure "
+                        "the noise floor" % RERUN)
+    add_stat_options(p)
     p.add_argument("--variants-dir", default=str(VARIANTS), help=argparse.SUPPRESS)
     return p
 
 
 def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "report":
+        return cmd_report(argv[1:])
     parser = build_parser()
     args = parser.parse_args(argv)
     names = run.split_names(args.variants)
@@ -205,6 +450,9 @@ def main(argv=None):
         return 2
     if len(set(names)) != len(names):
         print("ab.py: variant names must be unique", file=sys.stderr)
+        return 2
+    if any(name.endswith(RERUN) for name in names):
+        print("ab.py: a variant name may not end in %s" % RERUN, file=sys.stderr)
         return 2
     try:
         variants = {name: load_variant(name, args.variants_dir) for name in names}
@@ -223,6 +471,10 @@ def main(argv=None):
     adapters = run.Adapters([])
     base = adapters.load("rune")
     modules = [variant_adapter(name, variants[name], base, args.rune_bin) for name in names]
+    arms = list(names)
+    if args.control:
+        arms.append(names[0] + RERUN)
+        modules.append(variant_adapter(arms[-1], variants[names[0]], base, args.rune_bin))
     code, out = run.run_suite(run_args, modules, adapters, parser.error)
     if code != 0:
         return code
@@ -231,7 +483,7 @@ def main(argv=None):
     results = out / "results.jsonl"
     rows = report.load_rows([str(results)])
     labels = ["rune@" + name for name in names]
-    for name, label in zip(names, labels):
+    for name, label in zip(arms, ["rune@" + arm for arm in arms]):
         mine = [r for r in rows if r["harness"] == label]
         if mine and all(r["harness_exit"] == 1 and r["requests"] == 0 for r in mine):
             print("variant %s: every run failed before its first request; see %s"
@@ -243,17 +495,28 @@ def main(argv=None):
     (out / "report.md").write_text(md, encoding="utf-8")
     (out / "report.json").write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n",
                                      encoding="utf-8")
-    stats = {s["harness"]: s for s in data["harnesses"]}
+    by_harness = {s["harness"]: s for s in data["harnesses"]}
     pairs = {p["harness"]: p for p in data["paired"]}
     blocks = []
     for label in labels[1:]:
-        if label not in stats or control not in stats or label not in pairs:
+        if label not in by_harness or control not in by_harness or label not in pairs:
             continue
-        text, values = decision_block(control, label, stats, pairs[label])
+        text, values = decision_block(control, label, by_harness, pairs[label])
         blocks.append(text)
         print(text)
         if args.log:
             append_log(args.log, control, label, args, values)
+    rerun = control + RERUN if args.control else None
+    if rerun is not None and not any(r["harness"] == rerun for r in rows):
+        rerun = None
+    if any(r["harness"] == control for r in rows):
+        analysis = run_analysis(rows, control, rerun, args)
+        text = render(analysis)
+        print(text)
+        blocks.append(text)
+        (out / "ab.json").write_text(json.dumps(analysis, indent=2, ensure_ascii=False) + "\n",
+                                     encoding="utf-8")
+        (out / "ab.md").write_text(text + "\n", encoding="utf-8")
     with open(str(out / "decision.md"), "a", encoding="utf-8") as decision:
         decision.write("\n".join(blocks))
     return 0
