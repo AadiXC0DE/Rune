@@ -1388,7 +1388,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
         steps = steps.saturating_add(1);
         host.emit(Event::TurnStarted { step: steps });
 
-        let (outcome, steering_arrived, measure) = match stream_with_retry(
+        let (mut outcome, steering_arrived, measure) = match stream_with_retry(
             client.as_ref(),
             host,
             history,
@@ -1419,6 +1419,9 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
             Err(err) => fail!(err),
         };
 
+        // A local server that failed to parse a call hands it back as text;
+        // read it as the call it is rather than ending the turn on it.
+        crate::text_calls::recover(&mut outcome, &host.tools());
         host.observe_response(&outcome);
         usage = usage.merge_sum(outcome.usage);
         last_request = outcome.usage;

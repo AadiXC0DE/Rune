@@ -12,6 +12,7 @@ const SCENARIOS: &[&str] = &[
     "three_test_runs",
     "repeat_read",
     "run_counters",
+    "text_tool_call",
     "compaction_keeps_instructions",
     "unknown_tool",
     "malformed_arguments",
@@ -244,6 +245,15 @@ fn run_counters() {
     for absent in ["polls", "subagents", "compactions", "pruned_results"] {
         assert!(counters.get(absent).is_none(), "{absent}: {result}");
     }
+}
+
+#[test]
+fn text_tool_call() {
+    // A call the model wrote as text runs as a call instead of ending the turn.
+    let report = run_scenario("text_tool_call");
+    let result = report.result.expect("a result");
+    assert_eq!(result["tool_calls"][0]["name"], "read_file", "{result}");
+    assert_eq!(result["tool_calls"][0]["status"], "success", "{result}");
 }
 
 #[test]

@@ -6,6 +6,11 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Added
 
+- A tool call a model writes as text, which local servers return when their
+  parser does not match the model's template, now runs as a call instead of
+  ending the turn: a `<tool_call>` object or a `<function=...>` block, with
+  JSON arguments or `<parameter=...>` pairs, naming an offered tool. Prose
+  that only mentions a tool stays text.
 - `rune ask --json` reports `counters`: the first request's input tokens,
   tool-result bytes, failed edits, refusals, polls of running commands,
   subagents, compactions and cleared results, so two configurations can be

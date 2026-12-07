@@ -13,6 +13,7 @@ pub mod steering;
 pub mod subagent;
 pub mod subagent_role;
 pub mod subagent_tool;
+pub mod text_calls;
 pub mod tokens;
 pub mod turn;
 pub mod verify;
