@@ -12,6 +12,7 @@ what a person at the prompt gets.
 | Node session API | JavaScript programs with tools written in JavaScript | `rune rpc` underneath |
 | Rust crate `rune-sdk` | Rust programs, in process | Rust types |
 | C library `rune_capi` | C, C#, Swift, Go, Zig, Python `ctypes`, in process | The `rune rpc` messages, through a callback |
+| Browser package in `packaging/wasm` | Web pages and Node, with an in-memory workspace | JavaScript calls and events |
 
 ## One command per job
 
@@ -86,6 +87,14 @@ turn and the same permission rules. `rune_capi` builds a shared and a static lib
 server `rune rpc` runs: `rune_open` takes the provider settings as JSON, `rune_send` hands it one
 message, and a callback receives every message it writes. `include/rune.h` documents who owns each
 pointer.
+
+## In the browser
+
+`packaging/wasm` runs the same turn loop compiled to WebAssembly, about 2.2 MiB. `createAgent`
+takes a `fetch` for the model endpoint, the workspace files, tools written in JavaScript and extra
+instructions, and returns an agent whose `prompt` streams events and whose `files()` returns the
+workspace after the edits. Node needs WebAssembly promise integration (Node 24 with
+`--experimental-wasm-jspi`).
 
 ## Extending without a plugin runtime
 
