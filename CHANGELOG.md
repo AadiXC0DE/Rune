@@ -6,6 +6,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Added
 
+- `bindings/ai-sdk`, a harness adapter that lets an app built on the AI SDK's
+  `HarnessAgent` run Rune over `rune acp`, with streamed output, approvals,
+  app-defined tools, steering and cancellation.
 - `model_catalog = false` in the user configuration stops the automatic
   downloads of the public model catalog (the daily background refresh and the
   fetch when nothing is cached); `rune models --refresh` still fetches it.

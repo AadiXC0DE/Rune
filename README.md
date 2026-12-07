@@ -1706,6 +1706,12 @@ outside the standard library. It drives `rune rpc`: sessions, streamed events,
 steering, cancel, fork, approvals answered by a callback, and tools written as
 plain Python functions whose signatures become their schemas. See its README.
 
+### AI SDK harness
+
+`bindings/ai-sdk` (`@rune-sh/ai-sdk`, not yet published) is a harness adapter
+for the AI SDK's `HarnessAgent` that drives `rune acp`, so an app on that SDK
+can pick Rune as its coding agent; see its README.
+
 ### C and other languages
 
 `crates/rune-capi` builds a shared and a static library (`rune_capi`) that run
