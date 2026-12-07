@@ -524,7 +524,7 @@ anthropic = "<model id>"
 
 ## openai
 
-OpenAI Responses API. Dialect: `chat_completions`. Direct from the model vendor; API key.
+OpenAI Responses API. Dialect: `responses`. Direct from the model vendor; API key.
 
 ```text
 rune connect openai
