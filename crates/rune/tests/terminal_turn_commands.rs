@@ -52,6 +52,18 @@ fn a_safe_command_runs_during_a_turn_and_another_waits() {
 }
 
 #[test]
+fn a_quit_typed_during_a_turn_ends_the_session_when_the_turn_finishes() {
+    let stages = scenario("quit");
+    let (_, queued) = stages.first().expect("queued");
+    let screen = queued.text();
+    // The notice was drawn (the script waits for it); the queue then shows
+    // the held command, and the script checks the session exits by itself.
+    assert!(screen.contains("queued 1: /quit"), "{screen}");
+    // The draft is emptied: nothing waits for a second Enter.
+    assert_eq!(caret_row(queued), ">", "{screen}");
+}
+
+#[test]
 fn the_permissions_menu_offers_the_modes_and_sets_one() {
     let stages = scenario("values");
     let (_, menu) = &stages[0];

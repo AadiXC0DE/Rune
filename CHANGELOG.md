@@ -155,6 +155,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Changed
 
+- `/quit` typed while a turn is still running or closing ends the session as
+  soon as the turn finishes, instead of waiting in the draft for a second Enter.
 - On Linux and macOS commands run through bash when it is installed, as the
   `shell = "auto"` setting always described, instead of `/bin/sh`, which is a
   smaller shell on Debian and Ubuntu where `[[`, arrays and `pipefail` fail.

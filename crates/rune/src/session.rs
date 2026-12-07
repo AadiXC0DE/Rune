@@ -6883,6 +6883,11 @@ fn turn_command_later(name: &str) -> String {
     format!("/{name} is available when the turn has finished")
 }
 
+/// The notice for a /quit queued behind the running turn.
+fn turn_quit_queued() -> String {
+    String::from("the session ends when this turn finishes; ctrl-c stops the turn now")
+}
+
 /// Runs a turn-safe command while a turn is in flight and returns the lines to
 /// commit. Commands that need the conversation say they have to wait.
 fn turn_command(
@@ -7116,6 +7121,16 @@ fn run_steerable<T: Send>(
                             }
                             host.commit_lines(&lines);
                             host.draw_stream_with("", 0);
+                            return;
+                        }
+                        // Leaving waits for the turn and then happens by
+                        // itself: a /quit typed as an answer finishes would
+                        // otherwise sit in the draft until a second Enter.
+                        TurnCommandKind::Later if matches!(name.as_str(), "quit" | "exit") => {
+                            lock_value(&host.queued).push_back(text.trim().to_owned());
+                            lanes.push(Lane::Queue);
+                            reader.clear();
+                            host.draw_notice_with(&turn_quit_queued(), "", 0);
                             return;
                         }
                         TurnCommandKind::Later => {

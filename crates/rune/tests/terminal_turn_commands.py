@@ -20,7 +20,7 @@ requests = []
 errors = []
 release = threading.Event()
 scenario = sys.argv[2]
-assert scenario in {"turn", "values", "expand"}, scenario
+assert scenario in {"turn", "values", "expand", "quit"}, scenario
 
 
 def event(text=None, finish=None):
@@ -159,6 +159,20 @@ with tempfile.TemporaryDirectory(prefix="rune-turn-commands-") as directory:
             capture("finished")
             assert len(requests) == 1, requests
             assert "/status" not in json.dumps(requests), requests
+        elif scenario == "quit":
+            # /quit typed while a turn runs is held, and ends the session by
+            # itself once the turn finishes.
+            start = len(transcript)
+            os.write(master, b"first\r")
+            wait_for("STARTED-first", start)
+            wait_for("enter steer", start)
+            start = len(transcript)
+            os.write(master, b"/quit\r")
+            wait_for("the session ends when this turn finishes", start)
+            capture("queued")
+            release.set()
+            assert drain_wait(child, master, 10, transcript) == 0, transcript
+            assert len(requests) == 1, requests
         elif scenario == "values":
             start = len(transcript)
             os.write(master, b"/permissions ")
