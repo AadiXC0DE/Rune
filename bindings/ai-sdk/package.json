@@ -1,0 +1,40 @@
+{
+  "name": "@rune-sh/ai-sdk",
+  "version": "0.1.17",
+  "private": true,
+  "description": "Use the rune coding agent as a harness in the AI SDK.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/AadiXC0DE/Rune.git",
+    "directory": "bindings/ai-sdk"
+  },
+  "type": "module",
+  "main": "./index.js",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    }
+  },
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "connection.js",
+    "README.md"
+  ],
+  "peerDependencies": {
+    "@ai-sdk/harness": "^1.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@ai-sdk/harness": {
+      "optional": true
+    }
+  },
+  "scripts": {
+    "test": "node --test"
+  }
+}
