@@ -386,42 +386,18 @@ struct Frontmatter {
 /// A file with no frontmatter block is accepted whole, so a bare markdown file
 /// works as a command.
 fn split_frontmatter(text: &str) -> std::result::Result<(Frontmatter, String), String> {
-    let trimmed = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let Some(rest) = trimmed.strip_prefix("---") else {
-        return Ok((Frontmatter::default(), trimmed.to_owned()));
-    };
-    let rest = rest.strip_prefix('\n').unwrap_or(rest);
-
-    let Some(end) = rest.find("\n---") else {
-        return Err(String::from(
-            "the frontmatter block is opened but never closed",
-        ));
-    };
-    let header = &rest[..end];
-    let body = rest[end..]
-        .trim_start_matches("\n---")
-        .trim_start_matches('\n')
-        .to_owned();
-
-    Ok((parse_frontmatter(header)?, body))
+    let (pairs, body) = rune_core::frontmatter::split(text)?;
+    Ok((read_frontmatter(pairs), body))
 }
 
 /// Reads the frontmatter fields this module understands.
 ///
 /// Only a small set of keys is read. An unknown key is recorded as ignored
 /// rather than rejected, so a file written for another tool still loads.
-fn parse_frontmatter(header: &str) -> std::result::Result<Frontmatter, String> {
+fn read_frontmatter(pairs: Vec<(String, String)>) -> Frontmatter {
     let mut out = Frontmatter::default();
-    for line in header.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let Some((key, value)) = line.split_once(':') else {
-            return Err(format!("`{line}` is not a `key: value` pair"));
-        };
-        let value = value.trim().trim_matches(['"', '\'']).to_owned();
-        match key.trim() {
+    for (key, value) in pairs {
+        match key.as_str() {
             "description" => out.description = Some(value),
             "argument-hint" | "argument_hint" => out.argument_hint = Some(value),
             "model" => {
@@ -436,7 +412,7 @@ fn parse_frontmatter(header: &str) -> std::result::Result<Frontmatter, String> {
             }
         }
     }
-    Ok(out)
+    out
 }
 
 /// Lists the directives in a body that are kept as literal text.

@@ -157,6 +157,22 @@ impl Effort {
             Self::Max => "max",
         }
     }
+
+    /// Parses an effort written by a user, ignoring case.
+    #[must_use]
+    pub fn from_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "none" => Some(Self::None),
+            "minimal" => Some(Self::Minimal),
+            "low" => Some(Self::Low),
+            "medium" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            "xhigh" => Some(Self::Xhigh),
+            "max" => Some(Self::Max),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for Effort {
@@ -1162,6 +1178,9 @@ pub struct Settings {
     pub workspace: Option<Utf8PathBuf>,
     /// Whether the user approved the project file's `allow` rules.
     pub project_allow_approved: bool,
+    /// The agent profile chosen for this process, whose tool allow list and
+    /// instructions the session applies. Never read from a file layer.
+    pub agent: Option<crate::agent_profile::AgentProfile>,
     /// Where each value came from.
     pub sources: MergeReport,
     /// Diagnostics produced while loading.
@@ -1232,6 +1251,7 @@ impl Default for Settings {
             user_config_path: None,
             workspace: None,
             project_allow_approved: false,
+            agent: None,
             sources: MergeReport::default(),
             diagnostics: Vec::new(),
         }
