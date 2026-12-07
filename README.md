@@ -1145,8 +1145,10 @@ to replenish the turn budget. Offsets must be UTF-8 character boundaries.
 Embedding callers can also use `History::result_store()` and `Store::read`.
 Retention lasts across live turns and compaction, but is not saved or restored
 with transcripts.
-The store holds at most 256 results and 64 MiB; a full store reports a retention
-failure within the available output budget.
+A saved session's store keeps up to 64 MiB on disk and about 8 MiB of it in
+memory, reading older results back from their files; a run that saves nothing
+keeps up to 16 MiB, all in memory. Past that the oldest results are dropped,
+and reading one says so.
 
 ## Design
 

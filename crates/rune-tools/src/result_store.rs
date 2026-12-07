@@ -32,6 +32,15 @@ pub const MAX_READ_BYTES: usize = 64 * 1024;
 /// Bytes of retained results one session keeps; past this the oldest are dropped.
 pub const SESSION_STORE_BYTES: usize = 64 * 1024 * 1024;
 
+/// Bytes kept when the store has no directory, so everything it keeps is in
+/// memory: a run that saves nothing (`--no-save`, an embedding host) holds at
+/// most this much old output.
+pub const UNSAVED_STORE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Bytes of retained content kept in memory when the store also has a
+/// directory; older content is read back from its file when asked for.
+pub const RESIDENT_BYTES: usize = 8 * 1024 * 1024;
+
 /// The file in a store directory that records each insert and eviction in order.
 const INDEX_FILE: &str = "index.jsonl";
 
@@ -108,8 +117,28 @@ impl std::fmt::Display for Handle {
 struct Retained {
     handle: Handle,
     tool: String,
-    content: Arc<str>,
+    /// The text, while it is held in memory; `None` once it lives only in its
+    /// file.
+    content: Option<Arc<str>>,
+    /// Bytes of the text, whether it is in memory or not.
+    len: usize,
     is_error: bool,
+    /// Whether the text is in the attached directory.
+    persisted: bool,
+}
+
+impl Retained {
+    /// A result held in memory and not yet written anywhere.
+    fn new(handle: Handle, tool: String, content: String, is_error: bool) -> Self {
+        Self {
+            handle,
+            tool,
+            len: content.len(),
+            content: Some(content.into()),
+            is_error,
+            persisted: false,
+        }
+    }
 }
 
 /// One line of a store directory's index.
@@ -178,6 +207,8 @@ pub struct Store {
     evicted: BTreeSet<Handle>,
     /// Where results are also kept on disk, when attached.
     directory: Option<Utf8PathBuf>,
+    /// Bytes of retained text held in memory.
+    resident: usize,
 }
 
 impl Default for Store {
@@ -204,6 +235,7 @@ impl Store {
             order: VecDeque::new(),
             evicted: BTreeSet::new(),
             directory: None,
+            resident: 0,
         }
     }
 
@@ -269,12 +301,13 @@ impl Store {
             };
             on_disk.insert(handle.clone());
             order.push_back(handle.clone());
-            self.entries.entry(handle.clone()).or_insert(Retained {
-                handle,
-                tool,
-                content: content.into(),
-                is_error,
-            });
+            if let std::collections::btree_map::Entry::Vacant(slot) =
+                self.entries.entry(handle.clone())
+            {
+                let mut entry = Retained::new(handle, tool, content, is_error);
+                entry.persisted = true;
+                slot.insert(entry);
+            }
         }
         for handle in std::mem::take(&mut self.order) {
             if !on_disk.contains(&handle) {
@@ -287,7 +320,13 @@ impl Store {
             .into_iter()
             .filter(|handle| !self.entries.contains_key(handle))
             .collect();
-        self.total_bytes = self.entries.values().map(|entry| entry.content.len()).sum();
+        self.total_bytes = self.entries.values().map(|entry| entry.len).sum();
+        self.resident = self
+            .entries
+            .values()
+            .filter(|entry| entry.content.is_some())
+            .map(|entry| entry.len)
+            .sum();
         self.directory = Some(directory);
 
         self.enforce_budget();
@@ -298,10 +337,15 @@ impl Store {
             .cloned()
             .collect();
         for handle in unsaved {
-            if let Some(entry) = self.entries.get(&handle) {
-                self.persist(entry);
+            let persisted = self
+                .entries
+                .get(&handle)
+                .is_some_and(|entry| self.persist(entry));
+            if let Some(entry) = self.entries.get_mut(&handle) {
+                entry.persisted = persisted;
             }
         }
+        self.trim_resident();
         Ok(())
     }
 
@@ -313,29 +357,91 @@ impl Store {
 
     /// Stores an entry, keeping the place of a handle already present, then
     /// drops the oldest entries until the store is within its budget.
-    fn insert(&mut self, entry: Retained) {
+    fn insert(&mut self, mut entry: Retained) {
         let handle = entry.handle.clone();
-        let bytes = entry.content.len();
-        self.persist(&entry);
+        let bytes = entry.len;
+        entry.persisted = self.persist(&entry);
         match self.entries.insert(handle.clone(), entry) {
             Some(replaced) => {
-                self.total_bytes = self.total_bytes.saturating_sub(replaced.content.len());
+                self.total_bytes = self.total_bytes.saturating_sub(replaced.len);
+                if replaced.content.is_some() {
+                    self.resident = self.resident.saturating_sub(replaced.len);
+                }
             }
             None => self.order.push_back(handle.clone()),
         }
         self.evicted.remove(&handle);
         self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.resident = self.resident.saturating_add(bytes);
         self.enforce_budget();
+        self.trim_resident();
+    }
+
+    /// The most the store keeps: the session budget with a directory, and the
+    /// smaller unsaved budget without one, since then all of it is in memory.
+    fn limit(&self) -> usize {
+        if self.directory.is_some() {
+            self.budget
+        } else {
+            self.budget.min(UNSAVED_STORE_BYTES)
+        }
+    }
+
+    /// Lets the oldest texts that are safely on disk leave memory until what
+    /// stays is within [`RESIDENT_BYTES`].
+    fn trim_resident(&mut self) {
+        if self.directory.is_none() {
+            return;
+        }
+        for handle in &self.order {
+            if self.resident <= RESIDENT_BYTES {
+                break;
+            }
+            if let Some(entry) = self.entries.get_mut(handle)
+                && entry.persisted
+                && entry.content.take().is_some()
+            {
+                self.resident = self.resident.saturating_sub(entry.len);
+            }
+        }
+    }
+
+    /// The text of an entry, from memory or read back from its file.
+    fn text_of(&self, entry: &Retained) -> Result<Arc<str>> {
+        if let Some(content) = &entry.content {
+            return Ok(Arc::clone(content));
+        }
+        let directory = self
+            .directory
+            .as_ref()
+            .ok_or_else(|| self.unknown_handle(&entry.handle))?;
+        let limit = u64::try_from(entry.len)
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        match rune_core::paths::read_private(&content_path(directory, &entry.handle), limit)? {
+            Some(text) => Ok(text.into()),
+            None => Err(RuneError::new(
+                ErrorCode::NotFound,
+                format!(
+                    "the stored result for handle `{}` is no longer on disk",
+                    entry.handle
+                ),
+            )
+            .with_hint("run the command or read the file again")),
+        }
     }
 
     /// Drops the oldest entries while the store holds more than its budget.
     fn enforce_budget(&mut self) {
-        while self.total_bytes > self.budget {
+        while self.total_bytes > self.limit() {
             let Some(oldest) = self.order.pop_front() else {
                 break;
             };
             if let Some(entry) = self.entries.remove(&oldest) {
-                self.total_bytes = self.total_bytes.saturating_sub(entry.content.len());
+                self.total_bytes = self.total_bytes.saturating_sub(entry.len);
+                if entry.content.is_some() {
+                    self.resident = self.resident.saturating_sub(entry.len);
+                }
                 if let Some(directory) = &self.directory {
                     let _ = std::fs::remove_file(content_path(directory, &oldest));
                     append_index(
@@ -353,14 +459,16 @@ impl Store {
         }
     }
 
-    /// Writes an entry to the attached directory. A failure is ignored: the
-    /// entry stays in memory and only a later resume loses it.
-    fn persist(&self, entry: &Retained) {
+    /// Writes an entry to the attached directory and says whether it is there.
+    /// A failure leaves the entry in memory, and only a later resume loses it.
+    fn persist(&self, entry: &Retained) -> bool {
         let Some(directory) = &self.directory else {
-            return;
+            return false;
         };
-        if rune_core::paths::write_private(&content_path(directory, &entry.handle), &entry.content)
-            .is_ok()
+        let Some(content) = &entry.content else {
+            return entry.persisted;
+        };
+        if rune_core::paths::write_private(&content_path(directory, &entry.handle), content).is_ok()
         {
             append_index(
                 directory,
@@ -371,7 +479,9 @@ impl Store {
                     evicted: false,
                 },
             );
+            return true;
         }
+        false
     }
 
     /// The error for a result that cannot be stored.
@@ -428,7 +538,7 @@ impl Store {
         is_error: bool,
         preview_bytes: usize,
     ) -> Result<Preview> {
-        if content.len() > self.budget {
+        if content.len() > self.limit() {
             return Err(Self::full());
         }
         let handle = Handle::derive(&self.session, tool_call, &content);
@@ -438,12 +548,7 @@ impl Store {
             is_error,
             preview_bytes.min(SPILL_PREVIEW_BYTES),
         );
-        self.insert(Retained {
-            handle,
-            tool: tool.to_owned(),
-            content: content.into(),
-            is_error,
-        });
+        self.insert(Retained::new(handle, tool.to_owned(), content, is_error));
         Ok(preview)
     }
 
@@ -489,17 +594,12 @@ impl Store {
             content.to_owned()
         };
 
-        if bounded.len() > self.budget {
+        if bounded.len() > self.limit() {
             return Err(Self::full());
         }
         let handle = Handle::derive(&self.session, tool_call, &bounded);
         let preview = Self::build_preview(&bounded, &handle, is_error, preview_bytes);
-        self.insert(Retained {
-            handle,
-            tool: tool.to_owned(),
-            content: bounded.into(),
-            is_error,
-        });
+        self.insert(Retained::new(handle, tool.to_owned(), bounded, is_error));
         Ok(preview)
     }
 
@@ -528,7 +628,8 @@ impl Store {
             .entries
             .get(handle)
             .ok_or_else(|| self.unknown_handle(handle))?;
-        let content: &str = &entry.content;
+        let text = self.text_of(entry)?;
+        let content: &str = &text;
 
         let length = length.clamp(1, MAX_READ_BYTES);
         if offset >= content.len() {
@@ -571,7 +672,8 @@ impl Store {
         if needle.is_empty() {
             return Err(RuneError::invalid_field("query", "must not be empty"));
         }
-        let content: &str = &entry.content;
+        let text = self.text_of(entry)?;
+        let content: &str = &text;
 
         let mut matches = Vec::new();
         let mut truncated = false;
@@ -602,7 +704,7 @@ impl Store {
         self.entries.get(handle).map(|entry| {
             (
                 entry.tool.as_str(),
-                u64::try_from(entry.content.len()).unwrap_or(u64::MAX),
+                u64::try_from(entry.len).unwrap_or(u64::MAX),
                 entry.is_error,
             )
         })
@@ -613,6 +715,7 @@ impl Store {
         self.entries.clear();
         self.order.clear();
         self.total_bytes = 0;
+        self.resident = 0;
     }
 
     /// Builds the error for a handle this store cannot read.
@@ -626,7 +729,8 @@ impl Store {
             return RuneError::new(
                 ErrorCode::NotFound,
                 format!(
-                    "the result for handle `{handle}` was dropped to keep this session's stored results under 64 MiB"
+                    "the result for handle `{handle}` was dropped to keep this session's stored results under {}",
+                    size_label(self.limit())
                 ),
             )
             .with_hint("run the command or read the file again");
@@ -640,6 +744,16 @@ impl Store {
 }
 
 /// Path of one result's content in a store directory.
+/// A byte count as whole mebibytes when it is at least one, else in bytes.
+fn size_label(bytes: usize) -> String {
+    const MIB: usize = 1024 * 1024;
+    if bytes >= MIB {
+        format!("{} MiB", bytes / MIB)
+    } else {
+        format!("{bytes} bytes")
+    }
+}
+
 fn content_path(directory: &Utf8Path, handle: &Handle) -> Utf8PathBuf {
     directory.join(format!("{handle}.txt"))
 }
@@ -985,24 +1099,26 @@ mod tests {
     #[test]
     fn spilled_bytes_cannot_exceed_the_session_budget() {
         let mut store = store();
+        // With no directory everything kept is in memory, so the smaller
+        // unsaved budget applies.
         let preview = store
-            .spill("shell", "full", "x".repeat(SESSION_STORE_BYTES), false, 8)
+            .spill("shell", "full", "x".repeat(UNSAVED_STORE_BYTES), false, 8)
             .expect("at the budget");
         let err = store
             .spill(
                 "shell",
                 "overflow",
-                "x".repeat(SESSION_STORE_BYTES + 1),
+                "x".repeat(UNSAVED_STORE_BYTES + 1),
                 false,
                 1,
             )
             .expect_err("past the budget");
         assert_eq!(err.code(), ErrorCode::LimitExceeded);
         assert_eq!(store.len(), 1);
-        assert_eq!(store.total_bytes(), SESSION_STORE_BYTES);
+        assert_eq!(store.total_bytes(), UNSAVED_STORE_BYTES);
         assert_eq!(
             store
-                .read(&preview.handle, SESSION_STORE_BYTES - 1, 1)
+                .read(&preview.handle, UNSAVED_STORE_BYTES - 1, 1)
                 .expect("existing tail")
                 .text,
             "x"
@@ -1080,6 +1196,57 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_store_keeps_only_recent_text_in_memory_and_reads_the_rest_back() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let directory = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).expect("utf8");
+        let mut store = Store::new("session-resident");
+        store.attach_directory(directory).expect("attached");
+        let chunk = 1024 * 1024;
+        let mut handles = Vec::new();
+        for index in 0..12 {
+            let text = format!("{index:02}") + &"r".repeat(chunk);
+            let preview = store
+                .spill("shell", &format!("call-{index}"), text, false, 8)
+                .expect("spilled");
+            handles.push(preview.handle);
+        }
+        // Twelve MiB retained, at most eight of it in memory.
+        assert!(store.resident <= RESIDENT_BYTES, "{}", store.resident);
+        assert!(store.total_bytes > RESIDENT_BYTES);
+        // The oldest is still readable, from its file.
+        assert!(store.entries[&handles[0]].content.is_none());
+        let read = store.read(&handles[0], 0, 2).expect("read back");
+        assert_eq!(read.text, "00");
+        let found = store.search(&handles[0], "00rr", 1).expect("searched");
+        assert_eq!(found.matches.len(), 1);
+        // The newest is still in memory.
+        assert!(store.entries[&handles[11]].content.is_some());
+    }
+
+    #[test]
+    fn an_unsaved_store_keeps_at_most_the_unsaved_budget() {
+        let mut store = Store::new("session-unsaved");
+        let chunk = 4 * 1024 * 1024;
+        for index in 0..6 {
+            store
+                .spill(
+                    "shell",
+                    &format!("call-{index}"),
+                    "u".repeat(chunk),
+                    false,
+                    8,
+                )
+                .expect("spilled");
+        }
+        assert!(
+            store.total_bytes <= UNSAVED_STORE_BYTES,
+            "{}",
+            store.total_bytes
+        );
+        assert_eq!(store.resident, store.total_bytes);
+    }
+
+    #[test]
     fn a_dropped_handle_says_it_was_dropped() {
         let mut store = Store::with_budget("session-abc", 8);
         let dropped = store
@@ -1095,7 +1262,7 @@ mod tests {
         assert_eq!(
             err.message(),
             format!(
-                "the result for handle `{dropped}` was dropped to keep this session's stored results under 64 MiB"
+                "the result for handle `{dropped}` was dropped to keep this session's stored results under 8 bytes"
             )
         );
         assert_eq!(

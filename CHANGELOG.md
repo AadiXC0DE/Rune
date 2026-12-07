@@ -155,6 +155,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Changed
 
+- Old tool results kept for `read_tool_result` use less memory. A saved
+  session keeps about 8 MiB of them in memory and reads older ones back from
+  their files; a run that saves nothing keeps up to 16 MiB instead of 64 MiB.
 - The web tools are on by default. `web_search` runs without asking;
   `web_fetch` asks before it reaches a domain the session has not approved,
   since a fetch can carry what the turn has read to any host, and `rune ask`
