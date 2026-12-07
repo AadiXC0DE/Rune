@@ -7222,6 +7222,9 @@ struct ApprovalMenu {
     rows: Vec<(&'static str, &'static str, ApprovalOutcome)>,
     /// The highlighted row, once an arrow was pressed.
     highlight: Option<usize>,
+    /// Whether running the action needs Enter after `y`: a command that
+    /// changes things beyond undoing, such as a deletion or a push.
+    confirm: bool,
 }
 
 impl ApprovalMenu {
@@ -7251,6 +7254,7 @@ impl ApprovalMenu {
         Self {
             rows,
             highlight: None,
+            confirm: !request.rememberable && request.tool == "shell",
         }
     }
 
@@ -7272,7 +7276,9 @@ impl ApprovalMenu {
 
     /// The hint row's text.
     fn hint(&self) -> &'static str {
-        if self.by_id("approve_session").is_some() {
+        if self.confirm {
+            "y then enter runs it   n deny   tab comment"
+        } else if self.by_id("approve_session").is_some() {
             "y once   a session   n deny   tab comment"
         } else {
             "y once   n deny   tab comment"
@@ -7352,6 +7358,37 @@ fn approval_key(key: rune_term::input::ChoiceKey, menu: &mut ApprovalMenu) -> Ap
                 }
             }),
         ChoiceKey::Action(_) => ApprovalStep::Stay,
+    }
+}
+
+/// The hint row while an action that cannot be remembered waits for Enter.
+const CONFIRM_HINT: &str = "enter runs it   n deny";
+
+/// What a key means for an action whose approval cannot be remembered, such
+/// as one that destroys data: `y` (or Enter on the highlighted row) arms it,
+/// and only a following Enter runs it. A repeated `y` does nothing, so a held
+/// key never approves; any other key acts as usual and disarms.
+fn confirmed_key(
+    armed: &mut bool,
+    key: rune_term::input::ChoiceKey,
+    menu: &mut ApprovalMenu,
+) -> ApprovalStep {
+    use rune_term::input::ChoiceKey;
+    if *armed {
+        match key {
+            ChoiceKey::Action(KeyAction::Submit) => {
+                return ApprovalStep::Answer(ApprovalOutcome::RunOnce);
+            }
+            ChoiceKey::Bound("approve_once") => return ApprovalStep::Stay,
+            _ => *armed = false,
+        }
+    }
+    match approval_key(key, menu) {
+        ApprovalStep::Answer(ApprovalOutcome::RunOnce) => {
+            *armed = true;
+            ApprovalStep::Stay
+        }
+        other => other,
     }
 }
 
@@ -7545,6 +7582,8 @@ fn collect_approval_inner(
         return ApprovalOutcome::Deny.into();
     }
     let opened = std::time::Instant::now();
+    // An action that cannot be remembered runs only after Enter confirms it.
+    let mut armed = false;
     loop {
         if host.cancellation.is_cancelled() {
             return ApprovalOutcome::Deny.into();
@@ -7554,7 +7593,15 @@ fn collect_approval_inner(
         if let Some(key) = key
             && opened.elapsed() >= APPROVAL_QUARANTINE
         {
-            match approval_key(key, &mut menu) {
+            let step = if menu.confirm {
+                let step = confirmed_key(&mut armed, key, &mut menu);
+                *lock_value(&host.approval_hint) =
+                    Some(if armed { CONFIRM_HINT } else { menu.hint() });
+                step
+            } else {
+                approval_key(key, &mut menu)
+            };
+            match step {
                 ApprovalStep::Stay => {}
                 ApprovalStep::Answer(ApprovalOutcome::AlwaysForProject) => {
                     if let Some(pattern) = &request.project_pattern {
@@ -20201,7 +20248,8 @@ mod tests {
             approval_key(ChoiceKey::Char('p'), &mut menu),
             ApprovalStep::Stay
         );
-        assert_eq!(menu.hint(), "y once   n deny   tab comment");
+        // No session choice is offered, and running it takes Enter after y.
+        assert_eq!(menu.hint(), "y then enter runs it   n deny   tab comment");
         let offered = ApprovalMenu::for_request(&shell_request("ls"));
         assert_eq!(offered.hint(), "y once   a session   n deny   tab comment");
     }
@@ -25321,6 +25369,48 @@ mod tests {
     }
 
     #[test]
+    fn an_action_that_cannot_be_remembered_runs_only_after_enter_confirms_it() {
+        use rune_term::input::ChoiceKey;
+        let request = ApprovalRequest {
+            tool: "shell".to_owned(),
+            target: "rm -rf build".to_owned(),
+            reason: "no rule allows it".to_owned(),
+            rememberable: false,
+            project_pattern: None,
+            preview: Vec::new(),
+            header: None,
+            cwd: None,
+            answer: mpsc::sync_channel(1).0,
+        };
+        let mut menu = ApprovalMenu::for_request(&request);
+        assert!(menu.confirm);
+        assert!(menu.hint().starts_with("y then enter runs it"));
+        let mut armed = false;
+        let yes = ChoiceKey::Bound("approve_once");
+        let enter = ChoiceKey::Action(KeyAction::Submit);
+        // A held Enter approves nothing, and a held y only arms.
+        for key in [enter, enter, yes, yes, yes] {
+            assert_eq!(
+                confirmed_key(&mut armed, key, &mut menu),
+                ApprovalStep::Stay
+            );
+        }
+        assert!(armed);
+        assert_eq!(
+            confirmed_key(&mut armed, enter, &mut menu),
+            ApprovalStep::Answer(ApprovalOutcome::RunOnce)
+        );
+        // Any other key while armed acts as usual and disarms.
+        let mut armed = false;
+        let _ = confirmed_key(&mut armed, yes, &mut menu);
+        assert_eq!(
+            confirmed_key(&mut armed, ChoiceKey::Bound("deny"), &mut menu),
+            ApprovalStep::Answer(ApprovalOutcome::Deny)
+        );
+        assert!(!armed);
+    }
+
+    #[test]
     fn only_actions_that_can_be_undone_may_be_remembered() {
         assert!(rememberable("shell", "npm run e2e"));
         assert!(rememberable("write_file", "../outside/notes.txt"));
@@ -25332,6 +25422,12 @@ mod tests {
         assert!(!rememberable("shell", "cargo test && git push"));
         assert!(!rememberable("shell", "echo ok | sh -c 'rm -rf build'"));
         assert!(rememberable("shell", "cargo build && cargo test"));
+        // Writing a file with a redirection can be remembered, so its approval
+        // takes one key; the Unix approval test relies on this.
+        assert!(rememberable(
+            "shell",
+            "printf AUDIT_SHELL_OK; printf x >> shell-ran"
+        ));
         assert!(!rememberable(
             "shell",
             "Get-ChildItem; Remove-Item -Recurse build"

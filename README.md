@@ -995,7 +995,11 @@ with where each came from, and `/permissions ask|auto|full-access` switches it
 for the calls that follow, rebuilding the rules as if the session had started in
 that mode; a switch to a mode that allows less forgets the session's remembered
 approvals. `/permissions delete <n>` removes rule n from the user file; a rule
-from the project file is edited there. `/fork` copies the conversation into a new
+from the project file is edited there. An approval ignores keys typed before it
+appears and in its first 300 ms, and Enter alone never approves. A command that
+changes things beyond undoing, such as a deletion or a push, cannot be
+remembered and runs only after `y` and then Enter, so a held key never runs it.
+`/fork` copies the conversation into a new
 session and continues there, leaving the earlier session as it was.
 
 When the model's prices are known, each turn's summary line, `/cost`, the status
