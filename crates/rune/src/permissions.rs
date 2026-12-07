@@ -162,6 +162,11 @@ pub fn rules_for(settings: &Settings, extra: &RuleSet) -> RuleSet {
             rules.push(Rule::allow(tool, "*", Layer::User));
         }
     }
+    // A command tool its definition declares read-only is a reader like the
+    // built-in ones, allowed at the same layer so any configured rule wins.
+    for tool in &settings.read_only_tools {
+        rules.push(Rule::allow(tool.clone(), "*", Layer::Default));
+    }
     for entry in configured(settings) {
         rules.push(entry.rule);
     }

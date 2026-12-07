@@ -67,10 +67,16 @@ const SCENARIOS: &[&str] = &[
     "context_report",
     "hook_continue",
     "hook_continue_windows",
+    "command_tool",
 ];
 
 /// Scenarios built in Rust, which have no file.
-const BUILT_IN: &[&str] = &["long_150_steps", "prune_long_run", "checkpoint_same_prefix"];
+const BUILT_IN: &[&str] = &[
+    "long_150_steps",
+    "prune_long_run",
+    "checkpoint_same_prefix",
+    "command_tool",
+];
 
 fn directory() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/scenarios")
@@ -901,6 +907,87 @@ fn long_150_steps_completes() {
     );
     let result = report.result.expect("a result");
     assert_eq!(result["steps"], 151);
+}
+
+#[test]
+fn command_tool() {
+    // The interpreter the fixture runs under: Windows installs it as `python`.
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    let workspace = BTreeMap::from([(
+        "tool.py".to_owned(),
+        include_str!("fixtures/command_tool.py").to_owned(),
+    )]);
+    let call = |id: &str, word: &str| Turn {
+        tool_calls: vec![ScriptedCall {
+            id: id.to_owned(),
+            name: "echo_word".to_owned(),
+            arguments: serde_json::json!({ "word": word }),
+        }],
+        ..Turn::default()
+    };
+    let scenario = Scenario {
+        name: "command_tool".to_owned(),
+        prompt: "Have the tool hear a word.".to_owned(),
+        workspace,
+        global_args: Vec::new(),
+        ask_args: vec!["--json".to_owned(), "--no-save".to_owned()],
+        env: BTreeMap::new(),
+        provider: None,
+        user_config: Some(format!(
+            "[tools.echo_word]\ndescription = \"Repeat a word back.\"\n\
+             command = [\"{python}\", \"tool.py\"]\nread_only = true\n\
+             parameters = {{ type = \"object\", properties = {{ word = {{ type = \"string\" }} }}, \
+             required = [\"word\"] }}\n"
+        )),
+        timeout_s: 120,
+        turns: vec![
+            call("c1", "hello"),
+            call("c2", "refuse"),
+            Turn {
+                text: Some("The tool heard hello.".to_owned()),
+                ..Turn::default()
+            },
+        ],
+        expect: Expect {
+            exit_code: Some(0),
+            stop_reason: Some("end_turn".to_owned()),
+            final_output: Some("The tool heard hello.".to_owned()),
+            requests: Some(3),
+            request_contains: vec![scenario::RequestContains {
+                request: 1,
+                text: "Repeat a word back.".to_owned(),
+            }],
+            result_contains: vec![
+                scenario::ResultContains {
+                    call: "c1".to_owned(),
+                    text: "heard hello".to_owned(),
+                },
+                scenario::ResultContains {
+                    call: "c2".to_owned(),
+                    text: "the tool refused refuse".to_owned(),
+                },
+            ],
+            ..Expect::default()
+        },
+    };
+    let report = scenario::run(Path::new(env!("CARGO_BIN_EXE_rune")), &scenario);
+    let failures = scenario::check(&scenario, &report);
+    assert!(
+        failures.is_empty(),
+        "command_tool failed:
+{}
+stdout:
+{}
+stderr:
+{}",
+        failures.join(
+            "
+"
+        ),
+        report.stdout,
+        report.stderr
+    );
+    assert!(!report.stderr.contains("warning"), "{}", report.stderr);
 }
 
 #[test]

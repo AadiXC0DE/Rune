@@ -429,6 +429,7 @@ fn structured_type(key: &str) -> Option<&'static str> {
         "pre_tool_hook" | "post_tool_hook" => "table",
         "hooks" => "list of tables",
         "mcp_servers" => "table of tables, one per server",
+        "tools" => "table of tables, one per command tool",
         _ => return None,
     })
 }

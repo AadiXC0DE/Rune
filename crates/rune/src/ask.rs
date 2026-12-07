@@ -1704,6 +1704,16 @@ pub fn run(
         .get(LimitName::MaxAgentSteps)
         .value()
         .filter(|cap| *cap > 0);
+    // Loaded before the rules, so a read-only command tool is allowed like
+    // the built-in readers.
+    let mut command_tools = if options.tool_loop {
+        crate::command_tools::load(settings, paths, &crate::current_workspace()?)
+    } else {
+        crate::command_tools::Loaded::default()
+    };
+    let mut with_command_tools = settings.clone();
+    with_command_tools.read_only_tools = command_tools.read_only_names();
+    let settings = &with_command_tools;
     let rules = crate::permissions::validated(settings)?;
     let helper_usage = crate::helper_usage::HelperUsage::default();
     let cancellation = Cancellation::new();
@@ -1733,6 +1743,7 @@ pub fn run(
                 edit_tool: rune_net::compat::edit_tool(settings.edit_tool, &settings.model),
             },
         );
+        command_tools.register(&mut registry, &rune_tools::FileLimits::from_budget(&limits));
         // A review stays read-only and asks no children.
         let subagent = if options.read_only {
             None
@@ -1774,6 +1785,9 @@ pub fn run(
     } else {
         (Registry::new(), None, None)
     };
+    for notice in command_tools.notices() {
+        warn_on_stderr(&notice);
+    }
     // Approved project hooks run after the user's hooks of the same event.
     let project_hooks = crate::project_trust::session_hooks(paths, &crate::current_workspace()?)?;
     if let Some(problem) = &project_hooks.problem {

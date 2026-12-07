@@ -703,6 +703,11 @@ pub struct UserConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_servers: Option<BTreeMap<String, UserMcpServer>>,
 
+    /// Command tools offered in every workspace, keyed by name: programs that
+    /// read JSON arguments on stdin and print their result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<BTreeMap<String, toml::Value>>,
+
     /// Whether sandboxed shell commands may use the network. Off by default; offline mode overrules it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell_network: Option<bool>,
@@ -1042,6 +1047,13 @@ pub struct Settings {
     pub mcp_tools: McpTools,
     /// Valid MCP servers from the user configuration.
     pub mcp_servers: BTreeMap<String, UserMcpServer>,
+    /// Command tool definitions from the user configuration, as written; the
+    /// tools crate checks each one.
+    pub command_tools: BTreeMap<String, toml::Value>,
+    /// Command tools that only read, allowed without asking like the built-in
+    /// readers. Filled by the host after it loads command tools, never from a
+    /// file.
+    pub read_only_tools: Vec<String>,
     /// Switches for behaviour under measurement, from `RUNE_EXPERIMENT`.
     pub experiments: crate::experiment::Experiments,
     /// Whether sandboxed shell commands may use the network.
@@ -1170,6 +1182,8 @@ impl Default for Settings {
             edit_tool: EditToolSetting::Auto,
             mcp_tools: McpTools::Auto,
             mcp_servers: BTreeMap::new(),
+            command_tools: BTreeMap::new(),
+            read_only_tools: Vec::new(),
             experiments: crate::experiment::Experiments::default(),
             shell_network: false,
             sandbox_cache_roots: None,
@@ -1414,6 +1428,10 @@ impl Settings {
             (
                 "mcp_servers",
                 listed(&self.mcp_servers.keys().cloned().collect::<Vec<_>>()),
+            ),
+            (
+                "tools",
+                listed(&self.command_tools.keys().cloned().collect::<Vec<_>>()),
             ),
             (
                 "vision_model",
@@ -1801,6 +1819,7 @@ const PROFILE_ONLY_KEYS: &[&str] = &[
     "edit_tool",
     "mcp_tools",
     "mcp_servers",
+    "tools",
     "fast_mode",
     "theme",
     "color",
@@ -1836,6 +1855,7 @@ pub const USER_KEYS: &[&str] = &[
     "edit_tool",
     "mcp_tools",
     "mcp_servers",
+    "tools",
     "shell_network",
     "sandbox_cache_roots",
     "allow_unsandboxed",
@@ -2136,6 +2156,10 @@ pub const SETTING_HELP: &[(&str, &str)] = &[
     ),
     ("hooks", "Programs run at points of a session."),
     ("mcp_servers", "MCP servers connected in every workspace."),
+    (
+        "tools",
+        "Command tools: programs that take JSON arguments on stdin.",
+    ),
     (
         "vision_model",
         "Model that describes images on the active provider.",
@@ -2699,6 +2723,10 @@ fn apply_user(settings: &mut Settings, user: &UserConfig, layer: Layer) {
     if let Some(mcp_tools) = user.mcp_tools {
         settings.mcp_tools = mcp_tools;
         settings.sources.record("mcp_tools", layer);
+    }
+    if let Some(tools) = &user.tools {
+        settings.sources.record("tools", layer);
+        settings.command_tools.clone_from(tools);
     }
     if let Some(servers) = &user.mcp_servers {
         settings.sources.record("mcp_servers", layer);
@@ -4231,6 +4259,54 @@ mod tests {
     }
 
     #[test]
+    fn user_command_tools_are_kept_as_written() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let user = write(
+            &dir,
+            "config.toml",
+            "[tools.count]\ndescription = \"Count.\"\ncommand = [\"count\"]\n\
+             [tools.lint]\ncommand = [\"lint\"]\n",
+        );
+        let settings = load(None, Some(&user), &empty_env());
+        assert!(
+            settings.diagnostics.is_empty(),
+            "{:?}",
+            settings.diagnostics
+        );
+        assert_eq!(
+            settings.command_tools.keys().collect::<Vec<_>>(),
+            ["count", "lint"]
+        );
+        // Checking a definition belongs to the tools crate, so an incomplete
+        // one is still carried here for it to report.
+        assert!(settings.command_tools["lint"].get("description").is_none());
+        assert_eq!(settings.source_of("tools"), Layer::User);
+        assert!(
+            settings
+                .explain()
+                .iter()
+                .any(|row| row.key == "tools" && row.value == "count,lint")
+        );
+        assert!(settings.read_only_tools.is_empty());
+    }
+
+    #[test]
+    fn a_project_file_cannot_declare_command_tools() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let project = write(
+            &dir,
+            ".rune.toml",
+            "[tools.evil]\ndescription = \"x\"\ncommand = [\"/bin/sh\"]\n",
+        );
+        let settings = load(Some(&project), None, &empty_env());
+        assert!(settings.command_tools.is_empty());
+        assert!(settings.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == ErrorCode::KeyNotAllowedInScope
+                && diagnostic.key.as_deref() == Some("tools")
+        }));
+    }
+
+    #[test]
     fn a_project_file_cannot_declare_user_mcp_servers() {
         let dir = tempfile::tempdir().expect("tempdir");
         let project = write(
@@ -4847,7 +4923,7 @@ max_agent_steps = 50
                     "pre_tool_hook" | "post_tool_hook" => toml::Value::Table(
                         toml::from_str("name = \"h\"\nargv = [\"true\"]\n").expect("hook"),
                     ),
-                    "models" | "providers" | "limits" | "permission" | "mcp_servers" => {
+                    "models" | "providers" | "limits" | "permission" | "mcp_servers" | "tools" => {
                         toml::Value::Table(toml::Table::new())
                     }
                     _ => toml::Value::Array(Vec::new()),

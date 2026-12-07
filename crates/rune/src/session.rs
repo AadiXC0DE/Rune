@@ -70,6 +70,8 @@ pub struct SessionConfig {
     pub rules: RuleSet,
     /// Question bridge, enabled only while terminal input is being polled.
     questions: Arc<TerminalQuestions>,
+    /// What loading the command tools left to say at the start.
+    command_tool_notices: Vec<String>,
 }
 
 /// A writer that locks the shared stream for the length of one write.
@@ -4514,6 +4516,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
             "project hooks in .rune/hooks.toml are not approved and will not run; review them with rune projects status".to_owned()
         }))
         .chain(unapproved_project_rules(&config.settings))
+        .chain(config.command_tool_notices.iter().cloned())
         .collect();
     let connection =
         crate::mcp::connect_interactive(&config.settings, &config.paths, &config.workspace)?;
@@ -15647,6 +15650,10 @@ pub fn prepare(
     let dialect = crate::provider_setup::dialect_for(&settings.provider);
 
     let questions = Arc::new(TerminalQuestions::default());
+    let mut command_tools = crate::command_tools::load(settings, paths, workspace);
+    let mut settings = settings.clone();
+    settings.read_only_tools = command_tools.read_only_names();
+    let settings = &settings;
     let rules = crate::permissions::validated(settings)?;
     let helper_usage = crate::helper_usage::HelperUsage::default();
     let (registry, subagent, catalog) = session_registry(
@@ -15656,9 +15663,11 @@ pub fn prepare(
         &rules,
         &questions,
         &helper_usage,
+        &mut command_tools,
     )?;
 
     Ok(SessionConfig {
+        command_tool_notices: command_tools.notices(),
         helper_usage,
         accessible: false,
         settings: settings.clone(),
@@ -15703,6 +15712,7 @@ pub fn advertised_tools(
         &rules,
         &questions,
         &helper_usage,
+        &mut crate::command_tools::load(settings, paths, workspace),
     )?;
     Ok(inventory::advertisement(&registry))
 }
@@ -15715,6 +15725,7 @@ fn session_registry(
     rules: &RuleSet,
     questions: &Arc<TerminalQuestions>,
     helper_usage: &crate::helper_usage::HelperUsage,
+    command_tools: &mut crate::command_tools::Loaded,
 ) -> Result<(
     Registry,
     Arc<crate::subagent::Bridge>,
@@ -15744,6 +15755,10 @@ fn session_registry(
             interactive: true,
             edit_tool: rune_net::compat::edit_tool(settings.edit_tool, &settings.model),
         },
+    );
+    command_tools.register(
+        &mut registry,
+        &rune_tools::workspace::FileLimits::from_budget(&settings.limits),
     );
     let subagent = crate::subagent::register(&mut registry, settings, paths, workspace, rules)?;
     if let Some(text) = rune_tools::tool_text::from_env()? {
@@ -25512,6 +25527,7 @@ mod tests {
             catalog: Arc::new(rune_tools::skill::Empty),
             rules: RuleSet::new(),
             questions: Arc::new(TerminalQuestions::default()),
+            command_tool_notices: Vec::new(),
         }
     }
 

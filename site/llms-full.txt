@@ -402,6 +402,7 @@ Settings are read from the user configuration file, the project's file, the envi
 | `pre_tool_hook` | table | disabled | none | Command that may veto a tool call before it runs. |
 | `hooks` | list of tables | none | none | Programs run at points of a session. |
 | `mcp_servers` | table of tables, one per server | none | none | MCP servers connected in every workspace. |
+| `tools` | table of tables, one per command tool | none | none | Command tools: programs that take JSON arguments on stdin. |
 | `vision_model` | string | unavailable | none | Model that describes images on the active provider. |
 | `review_model` | string | default | `RUNE_REVIEW_MODEL` | Model that reviews tool calls in auto permission mode. |
 | `compaction_model` | string | default | `RUNE_COMPACTION_MODEL` | Model that summarizes a conversation too large for its own. |
@@ -877,6 +878,7 @@ The keys each action has when the key file does not name it. `rune keys` lists t
 | git | git, which undo of command changes needs | install git |
 | checkpoints | the checkpoint store for this workspace | run rune sessions prune |
 | mcp | every enabled MCP server | fix the server or run rune mcp login |
+| tools | command tools and the file each is defined in | fix the named definition or run rune projects approve |
 | shell | the shell commands run through | set SHELL |
 | disk | free space where sessions are kept | free space |
 | proxy | proxy variables in the environment | unset a proxy that is wrong |

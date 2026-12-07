@@ -228,6 +228,9 @@ fn run_with(
         paths, workspace,
     )));
     checks.extend(mcp_checks(settings, paths, workspace));
+    checks.extend(command_tool_checks(&crate::command_tools::load(
+        settings, paths, workspace,
+    )));
     checks.push(shell_check(rune_exec::command::shell()));
     checks.push(disk_check(
         rune_exec::disk::free_bytes(&paths.state_root).or_else(|| {
@@ -328,6 +331,11 @@ pub fn catalogue() -> Vec<(&'static str, &'static str, &'static str)> {
             "mcp",
             "every enabled MCP server",
             "fix the server or run rune mcp login",
+        ),
+        (
+            "tools",
+            "command tools and the file each is defined in",
+            "fix the named definition or run rune projects approve",
         ),
         ("shell", "the shell commands run through", "set SHELL"),
         ("disk", "free space where sessions are kept", "free space"),
@@ -594,6 +602,49 @@ fn mcp_checks(settings: &Settings, paths: &Paths, workspace: &Utf8Path) -> Vec<C
                     .with_hint(hint),
             );
         }
+    }
+    checks
+}
+
+/// Every command tool with the file it is defined in, then one warning per
+/// definition that was refused and one for project tools left out until the
+/// project is trusted.
+fn command_tool_checks(loaded: &crate::command_tools::Loaded) -> Vec<Check> {
+    let mut checks = Vec::new();
+    if loaded.tools.is_empty() {
+        checks.push(Check::ok("tools", "no command tools"));
+    } else {
+        let noun = if loaded.tools.len() == 1 {
+            "command tool"
+        } else {
+            "command tools"
+        };
+        checks.push(Check::ok("tools", format!("{} {noun}", loaded.tools.len())));
+        for (definition, origin) in &loaded.tools {
+            let access = if definition.read_only {
+                "read-only"
+            } else {
+                "asks in ask mode"
+            };
+            checks.push(Check::ok(
+                "tools",
+                format!(
+                    "{} ({}, {access}) {}",
+                    definition.name,
+                    origin.as_str(),
+                    definition.source
+                ),
+            ));
+        }
+    }
+    for problem in &loaded.problems {
+        checks.push(
+            Check::warn("tools", problem.clone())
+                .with_hint("fix the definition or remove the file"),
+        );
+    }
+    if let Some(notice) = loaded.skipped_notice() {
+        checks.push(Check::warn("tools", notice).with_hint("run rune projects approve"));
     }
     checks
 }
@@ -1356,6 +1407,58 @@ mod tests {
             checkpoints_check(Some(2 * 1024 * MIB)).outcome,
             Outcome::Warn
         );
+    }
+
+    #[test]
+    fn command_tools_are_listed_with_their_files_and_problems() {
+        let dir = TempDir::new().expect("tempdir");
+        let workspace = Utf8Path::from_path(dir.path()).expect("utf8").join("work");
+        let paths = paths_for(&dir);
+        let user_dir = paths.config_root.join("tools");
+        std::fs::create_dir_all(&user_dir).expect("user tools");
+        std::fs::create_dir_all(workspace.join(".rune/tools")).expect("project tools");
+        std::fs::write(
+            user_dir.join("count.toml"),
+            "description = 'Count.'\ncommand = ['count']\nread_only = true\n",
+        )
+        .expect("count");
+        std::fs::write(
+            user_dir.join("shell.toml"),
+            "description = 'x'\ncommand = ['x']\n",
+        )
+        .expect("shell");
+        std::fs::write(
+            workspace.join(".rune/tools/lint.toml"),
+            "description = 'Lint.'\ncommand = ['lint']\n",
+        )
+        .expect("lint");
+        let settings = config::load(None, None, &EnvironmentOverrides::default());
+        let checks =
+            command_tool_checks(&crate::command_tools::load(&settings, &paths, &workspace));
+        let lines: Vec<(Outcome, &str)> = checks
+            .iter()
+            .map(|check| (check.outcome, check.detail.as_str()))
+            .collect();
+        let count = format!("count (user, read-only) {}", user_dir.join("count.toml"));
+        let shell = format!(
+            "command tool `shell` in {}: `shell` is the name of a built-in tool; it was not loaded",
+            user_dir.join("shell.toml")
+        );
+        assert_eq!(
+            lines,
+            [
+                (Outcome::Ok, "1 command tool"),
+                (Outcome::Ok, count.as_str()),
+                (Outcome::Warn, shell.as_str()),
+                (
+                    Outcome::Warn,
+                    "project command tools in .rune/tools were skipped because the project is \
+                     not trusted (lint); review them and run rune projects approve"
+                ),
+            ]
+        );
+        assert!(checks.iter().all(|check| check.name == "tools"));
+        assert_eq!(checks[3].hint.as_deref(), Some("run rune projects approve"));
     }
 
     #[test]

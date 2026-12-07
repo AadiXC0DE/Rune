@@ -62,6 +62,7 @@
 <tr><td><code>pre_tool_hook</code></td><td>table</td><td>disabled</td><td>none</td><td>Command that may veto a tool call before it runs.</td></tr>
 <tr><td><code>hooks</code></td><td>list of tables</td><td>none</td><td>none</td><td>Programs run at points of a session.</td></tr>
 <tr><td><code>mcp_servers</code></td><td>table of tables, one per server</td><td>none</td><td>none</td><td>MCP servers connected in every workspace.</td></tr>
+<tr><td><code>tools</code></td><td>table of tables, one per command tool</td><td>none</td><td>none</td><td>Command tools: programs that take JSON arguments on stdin.</td></tr>
 <tr><td><code>vision_model</code></td><td>string</td><td>unavailable</td><td>none</td><td>Model that describes images on the active provider.</td></tr>
 <tr><td><code>review_model</code></td><td>string</td><td>default</td><td><code>RUNE_REVIEW_MODEL</code></td><td>Model that reviews tool calls in auto permission mode.</td></tr>
 <tr><td><code>compaction_model</code></td><td>string</td><td>default</td><td><code>RUNE_COMPACTION_MODEL</code></td><td>Model that summarizes a conversation too large for its own.</td></tr>

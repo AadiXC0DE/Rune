@@ -1480,6 +1480,55 @@ the call or blocks the prompt when `on_error` is `deny`, the default for
 `pre_tool` and `user_prompt`; for every other event the default is `allow`,
 and a failure only shows a warning.
 
+## Command tools
+
+A command tool is a tool you add by naming a program. Rune writes the call's
+arguments to its standard input as one JSON document, closes it, and returns
+what the program prints. There is no plugin runtime inside the binary; the
+process boundary is the extension point.
+
+Define one as a `[tools.<name>]` table in the user file, or as one file per
+tool at `<config root>/tools/<name>.toml` or, for a project,
+`.rune/tools/<name>.toml`:
+
+```toml
+# .rune/tools/word_count.toml
+description = "Count the words in a file."
+command = ["python3", "tools/word_count.py"]
+parameters = { type = "object", properties = { path = { type = "string" } }, required = ["path"] }
+read_only = true
+timeout = 30
+```
+
+| Key | Meaning |
+| --- | --- |
+| `description` | Required; what the model reads, at most 1,024 bytes |
+| `command` | Required; the program and its arguments, run without a shell |
+| `parameters` | JSON Schema of the arguments, as a table or a JSON string; default `{"type": "object"}` |
+| `read_only` | `true` when the tool changes nothing; default `false` |
+| `timeout` | Seconds, 1 to 600; default 60 |
+| `cwd` | Directory to start in, relative to the workspace; default the workspace |
+
+A name is a lower-case letter followed by at most 47 lower-case letters, digits
+or underscores. A name a built-in tool uses, a name starting with `mcp_`, or a
+name defined earlier (the user file, then the user directory, then the project)
+is refused, and the warning names the file.
+
+The program runs in the sandbox and with the environment `shell` commands get.
+If standard output is a JSON object with a `content` string and an optional
+`is_error` boolean, those are the result; otherwise the output is, cut to the
+tool result limit. A nonzero exit is an error result carrying the end of
+standard error, and a call past its timeout has its process tree stopped and
+returns an error naming the timeout.
+
+A command tool is a tool named `<name>` to the permission rules, so
+`[[permission.rules]]` with `tool = "<name>"` decides it. Without a rule, a
+read-only tool is allowed like the built-in readers and runs alongside other
+read-only calls; any other tool asks in `ask` mode. Project tools load only
+after `rune projects approve`; until then the session start, `rune ask` and
+`rune doctor` say they were skipped. `rune doctor` lists every command tool
+with the file it is defined in.
+
 ## Embedding
 
 `rune acp` serves the Agent Client Protocol over standard input and output.

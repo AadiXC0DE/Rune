@@ -19,6 +19,7 @@ mod capabilities;
 mod checkpoint;
 mod cli;
 mod clipboard;
+mod command_tools;
 mod compaction_archive;
 mod completion;
 mod config_edit;
@@ -2556,6 +2557,16 @@ fn run_acp(
             edit_tool: rune_net::compat::edit_tool(settings.edit_tool, &settings.model),
         },
     );
+    // Standard output carries the protocol, so what loading left to say goes
+    // to standard error.
+    let mut command_tools = command_tools::load(settings, paths, workspace);
+    command_tools.register(
+        &mut registry,
+        &rune_tools::workspace::FileLimits::from_budget(&settings.limits),
+    );
+    for notice in command_tools.notices() {
+        eprintln!("rune: warning: {notice}");
+    }
 
     let rules = rune_policy::rules::RuleSet::new();
 
