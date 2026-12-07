@@ -247,6 +247,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Fixed
 
+- On Windows with Git Bash, a command that discards output the `cmd.exe` way
+  (`2>nul`, `> NUL`) no longer leaves a file named `nul` in the project that
+  Explorer and `del` cannot remove. The redirect goes to `/dev/null`, and the
+  result says so, so the model writes it that way.
 - On Linux, a command a turn left running, such as a dev server or a watcher,
   is no longer killed when the turn ends in the terminal. The sandbox asks for
   the command to die with its parent, and Linux counts the thread that started

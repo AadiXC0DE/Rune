@@ -426,6 +426,7 @@ impl Shell {
         if command.trim().is_empty() {
             return Err(RuneError::invalid_field("command", "the command is empty"));
         }
+        let (command, null_note) = windows_null_redirects(command);
         let timeout = timeout_ms(arguments)?;
         // A command with a deadline is waited on until just past it, so its
         // timeout is usually reported by the call that started it.
@@ -510,10 +511,10 @@ impl Shell {
             if !exit.is_success()
                 && let Some(note) = dialect_note(rune_exec::command::shell().1, &text)
             {
-                if !text.ends_with('\n') {
-                    text.push('\n');
-                }
-                text.push_str(&note);
+                push_line(&mut text, &note);
+            }
+            if null_note {
+                push_line(&mut text, NULL_REDIRECT_NOTE);
             }
             let mut output = finish(text, exit, network_denied);
             output.full_text = full_text;
@@ -531,7 +532,10 @@ impl Shell {
             ended_by(process.id())
         );
         let mut seen = (0, 0);
-        let (text, _, _) = observe(&process, &command, &state, &mut seen, cap, None);
+        let (mut text, _, _) = observe(&process, &command, &state, &mut seen, cap, None);
+        if null_note {
+            push_line(&mut text, NULL_REDIRECT_NOTE);
+        }
         let mut session = Session::new(id.clone(), command, process, seen, input, network_denied);
         session.timeout_ms = timeout;
         let session = Arc::new(session);
@@ -1419,6 +1423,117 @@ fn finish(mut text: String, exit: Exit, network_denied: bool) -> ToolOutput {
     ToolOutput::failure(text)
 }
 
+/// Appends `line` to `text` on a line of its own.
+fn push_line(text: &mut String, line: &str) {
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(line);
+}
+
+/// Told to the model when a redirect to `nul` was sent to `/dev/null`.
+const NULL_REDIRECT_NOTE: &str = "[note: this shell is bash, where `nul` is an ordinary file \
+     name; the redirect to `nul` was sent to /dev/null. Write /dev/null in this shell.]";
+
+/// Sends a redirect to `nul` to `/dev/null` when commands run in bash on
+/// Windows, and says whether it did.
+///
+/// `2>nul` is the `cmd.exe` spelling of discarding output. Under Git Bash it
+/// creates a file named `nul`, which Explorer, `del` and most Windows tools
+/// then cannot remove, because the name is reserved for the device.
+fn windows_null_redirects(command: String) -> (String, bool) {
+    use rune_exec::command::ShellKind;
+    if !cfg!(windows)
+        || !matches!(
+            rune_exec::command::shell().1,
+            ShellKind::Bash | ShellKind::Posix
+        )
+    {
+        return (command, false);
+    }
+    match null_device_redirects(&command) {
+        Some(rewritten) => (rewritten, true),
+        None => (command, false),
+    }
+}
+
+/// Returns `command` with every unquoted redirect whose target is the word
+/// `nul` (any case) pointed at `/dev/null` instead, or `None` when there is
+/// none.
+///
+/// Quoted and escaped text is left alone, and so is a command with a here
+/// document, whose body is data rather than shell syntax.
+fn null_device_redirects(command: &str) -> Option<String> {
+    if command.contains("<<") {
+        return None;
+    }
+    let chars: Vec<char> = command.chars().collect();
+    let mut out = String::with_capacity(command.len());
+    let mut changed = false;
+    let (mut single, mut double) = (false, false);
+    let mut index = 0;
+    while index < chars.len() {
+        let ch = chars[index];
+        if single {
+            single = ch != '\'';
+            out.push(ch);
+            index = index.saturating_add(1);
+            continue;
+        }
+        match ch {
+            '\\' => {
+                out.push(ch);
+                if let Some(&next) = chars.get(index.saturating_add(1)) {
+                    out.push(next);
+                }
+                index = index.saturating_add(2);
+                continue;
+            }
+            '\'' if !double => single = true,
+            '"' => double = !double,
+            '>' | '<' if !double => {
+                out.push(ch);
+                index = index.saturating_add(1);
+                // `>>`, `>|` and `&>` forms: the operator ends at the target.
+                while let Some(&next) = chars.get(index)
+                    && (next == '>' || next == '|')
+                    && ch == '>'
+                {
+                    out.push(next);
+                    index = index.saturating_add(1);
+                }
+                // `2>&1` names a descriptor, not a file.
+                if chars.get(index) == Some(&'&') {
+                    continue;
+                }
+                while let Some(&space) = chars.get(index)
+                    && (space == ' ' || space == '\t')
+                {
+                    out.push(space);
+                    index = index.saturating_add(1);
+                }
+                let word: String = chars
+                    .get(index..index.saturating_add(3))
+                    .map(|slice| slice.iter().collect())
+                    .unwrap_or_default();
+                let ends = chars.get(index.saturating_add(3)).is_none_or(|&after| {
+                    after.is_whitespace() || matches!(after, ';' | '&' | '|' | ')')
+                });
+                if word.eq_ignore_ascii_case("nul") && ends {
+                    out.push_str("/dev/null");
+                    index = index.saturating_add(3);
+                    changed = true;
+                }
+                continue;
+            }
+            _ => {}
+        }
+        out.push(ch);
+        index = index.saturating_add(1);
+    }
+    changed.then_some(out)
+}
+
 /// What PowerShell and `cmd.exe` print when a command was written for a POSIX
 /// shell, in lower case.
 const DIALECT_FAILURES: &[&str] = &[
@@ -1744,6 +1859,69 @@ mod tests {
             dialect_note(ShellKind::WindowsPowerShell, "error: 3 tests failed"),
             None
         );
+    }
+
+    #[test]
+    fn a_redirect_to_nul_is_sent_to_the_null_device() {
+        for (command, expected) in [
+            ("ls missing 2>nul", "ls missing 2>/dev/null"),
+            ("make > NUL 2>&1", "make > /dev/null 2>&1"),
+            ("grep x f >>nul", "grep x f >>/dev/null"),
+            ("a &>nul; b", "a &>/dev/null; b"),
+            ("echo hi>nul|cat", "echo hi>/dev/null|cat"),
+            ("read x <Nul", "read x </dev/null"),
+            ("(cd sub && make 2> nul)", "(cd sub && make 2> /dev/null)"),
+        ] {
+            assert_eq!(
+                null_device_redirects(command).as_deref(),
+                Some(expected),
+                "{command}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn git_bash_on_windows_creates_no_file_named_nul() {
+        if rune_exec::command::shell().1 != rune_exec::command::ShellKind::Bash {
+            return;
+        }
+        let (dir, context) = workspace();
+        let tool = shell(4, 64 * 1024);
+        let output = text(
+            &tool,
+            &context,
+            &serde_json::json!({"action": "run", "command": "ls missing-file 2>nul; echo done"}),
+        );
+        assert!(output.contains("done"), "{output}");
+        assert!(output.contains("sent to /dev/null"), "{output}");
+        let names: Vec<String> = std::fs::read_dir(dir.path())
+            .expect("list workspace")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert!(names.is_empty(), "the redirect created {names:?}");
+    }
+
+    #[test]
+    fn quoted_escaped_and_longer_names_are_left_alone() {
+        for command in [
+            "echo 'a >nul'",
+            "echo \"b 2>nul\"",
+            "echo \\>nul",
+            "cp a >nul.txt",
+            "cat nul",
+            "x 2>&1",
+            "cat <<EOF\n>nul\nEOF",
+            "echo > null",
+        ] {
+            assert_eq!(null_device_redirects(command), None, "{command}");
+        }
     }
     use rune_core::config::Layer;
     #[cfg(unix)]
