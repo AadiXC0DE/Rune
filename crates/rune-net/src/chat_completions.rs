@@ -1017,11 +1017,17 @@ impl Reducer {
             self.calls.push(PartialCall::default());
         }
 
-        let id = call.get("id").and_then(serde_json::Value::as_str);
+        // Some servers send an empty identifier or name beside later deltas;
+        // an empty value says nothing, so it counts as absent.
+        let id = call
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| !id.is_empty());
         let name = call
             .get("function")
             .and_then(|function| function.get("name"))
-            .and_then(serde_json::Value::as_str);
+            .and_then(serde_json::Value::as_str)
+            .filter(|name| !name.is_empty());
         let arguments = call
             .get("function")
             .and_then(|function| function.get("arguments"))
@@ -1032,31 +1038,39 @@ impl Reducer {
         };
 
         if !slot.started {
-            let id = id.ok_or_else(|| {
-                protocol_violation("the first tool call delta carried no identifier")
-            })?;
-            let name = name
-                .ok_or_else(|| protocol_violation("the first tool call delta carried no name"))?;
-            slot.id = Some(ToolCallId::new(id)?);
-            slot.name = Some(name.to_owned());
-            slot.started = true;
-            let id = slot
-                .id
-                .clone()
-                .ok_or_else(|| protocol_violation("missing id"))?;
-            out.push(crate::stream::ProviderEvent::ToolCallStart {
-                id,
-                name: name.to_owned(),
-            });
+            // A call starts once its name is known. Until then its identifier
+            // and any arguments are held: some servers name the call only in
+            // a later delta, and some never send an identifier, in which case
+            // one is generated.
+            if slot.id.is_none()
+                && let Some(id) = id
+            {
+                slot.id = Some(ToolCallId::new(id)?);
+            }
             if let Some(arguments) = arguments {
                 slot.arguments.push_str(arguments);
-                let id = slot
-                    .id
-                    .clone()
-                    .ok_or_else(|| protocol_violation("missing id"))?;
+                if slot.arguments.len() > self.limits.max_tool_arguments_bytes {
+                    return Err(RuneError::too_large(
+                        "stream.tool_arguments",
+                        slot.arguments.len(),
+                        self.limits.max_tool_arguments_bytes,
+                    ));
+                }
+            }
+            let Some(name) = name else {
+                return Ok(());
+            };
+            let id = slot.id.get_or_insert_with(ToolCallId::generate).clone();
+            slot.name = Some(name.to_owned());
+            slot.started = true;
+            out.push(crate::stream::ProviderEvent::ToolCallStart {
+                id: id.clone(),
+                name: name.to_owned(),
+            });
+            if !slot.arguments.is_empty() {
                 out.push(crate::stream::ProviderEvent::ToolCallDelta {
                     id,
-                    delta: arguments.to_owned(),
+                    delta: slot.arguments.clone(),
                 });
             }
             return Ok(());
@@ -1193,7 +1207,9 @@ impl StreamReducer for Reducer {
             if self.finish_reason.is_none() {
                 if self.has_started_calls() {
                     self.finish_reason = Some(FinishReason::ToolCalls);
-                } else if !self.content.is_empty() {
+                } else if !self.content.is_empty() || !self.reasoning.is_empty() {
+                    // A reply of reasoning alone is still a reply: the turn
+                    // goes on to judge it rather than failing the request.
                     self.finish_reason = Some(FinishReason::Stop);
                 } else {
                     return Err(protocol_violation(
@@ -1275,11 +1291,17 @@ impl StreamReducer for Reducer {
             // Tool calls that never reported a name cannot be executed. A slot
             // that never started is a gap in the indices the server chose, not
             // a call.
-            if reason == FinishReason::ToolCalls
-                && self
-                    .calls
-                    .iter()
-                    .any(|call| call.started && call.name.is_none())
+            // A slot that collected arguments but never a name is a call
+            // that cannot run, not a gap.
+            if self
+                .calls
+                .iter()
+                .any(|call| !call.started && (call.id.is_some() || !call.arguments.is_empty()))
+                || (reason == FinishReason::ToolCalls
+                    && self
+                        .calls
+                        .iter()
+                        .any(|call| call.started && call.name.is_none()))
             {
                 return Err(protocol_violation(
                     "the stream ended with an incomplete tool call",
@@ -1840,6 +1862,85 @@ mod tests {
         assert!(again.is_empty(), "{again:?}");
     }
 
+    /// Pairs of strings: (id, name) or (id, arguments).
+    type Pairs = Vec<(String, String)>;
+
+    /// The starts, as (id, name), and the ends, as (id, arguments), in order.
+    fn calls_of(events: &[ProviderEvent]) -> (Pairs, Pairs) {
+        let starts = events
+            .iter()
+            .filter_map(|event| match event {
+                ProviderEvent::ToolCallStart { id, name } => Some((id.to_string(), name.clone())),
+                _ => None,
+            })
+            .collect();
+        let ends = events
+            .iter()
+            .filter_map(|event| match event {
+                ProviderEvent::ToolCallEnd { id, arguments } => {
+                    Some((id.to_string(), arguments.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        (starts, ends)
+    }
+
+    #[test]
+    fn a_call_without_an_identifier_gets_a_unique_one() {
+        let frames = [
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"read_file","arguments":"{\"path\":"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"","function":{"arguments":"\"a\"}"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+            "[DONE]",
+        ];
+        let (events, reducer) = reduce(&frames);
+        assert_eq!(reducer.finish().expect("finished"), FinishReason::ToolCalls);
+        let (starts, ends) = calls_of(&events);
+        assert_eq!(starts.len(), 1);
+        let id = &starts[0].0;
+        assert!(id.starts_with("call_") && id.len() > 5, "{id}");
+        assert_eq!(ends, [(id.clone(), r#"{"path":"a"}"#.to_owned())]);
+        // Another response gets a different identifier.
+        let (again, _) = reduce(&frames);
+        assert_ne!(&calls_of(&again).0[0].0, id);
+    }
+
+    #[test]
+    fn a_call_named_in_a_later_delta_keeps_its_earlier_arguments() {
+        let (events, reducer) = reduce(&[
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"arguments":"{\"path\""}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"read_file","arguments":":\"a\"}"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+            "[DONE]",
+        ]);
+        assert_eq!(reducer.finish().expect("finished"), FinishReason::ToolCalls);
+        let (starts, ends) = calls_of(&events);
+        assert_eq!(starts, [("c1".to_owned(), "read_file".to_owned())]);
+        assert_eq!(ends, [("c1".to_owned(), r#"{"path":"a"}"#.to_owned())]);
+    }
+
+    #[test]
+    fn a_call_that_is_never_named_fails_the_response() {
+        let (_, reducer) = reduce(&[
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"arguments":"{}"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+            "[DONE]",
+        ]);
+        let err = reducer.finish().expect_err("an unnamed call cannot run");
+        assert!(err.message().contains("incomplete tool call"), "{err}");
+    }
+
+    #[test]
+    fn a_reply_of_reasoning_alone_is_a_complete_reply() {
+        let (events, reducer) = reduce(&[
+            r#"{"choices":[{"index":0,"delta":{"reasoning_content":"The file is fine."}}]}"#,
+            "[DONE]",
+        ]);
+        assert_eq!(reducer.finish().expect("finished"), FinishReason::Stop);
+        assert_eq!(reasoning_text(&events), "The file is fine.");
+    }
+
     #[test]
     fn text_deltas_are_emitted_in_order() {
         let (events, reducer) = reduce(&[
@@ -2315,36 +2416,6 @@ mod tests {
             .apply(Some("{not json"), &mut events)
             .expect_err("rejected");
         assert_eq!(err.code(), ErrorCode::ProtocolViolation);
-    }
-
-    #[test]
-    fn a_tool_call_with_no_name_is_rejected_immediately() {
-        // Rejecting at the first delta is stronger than waiting for the finish
-        // reason, because a call with no name can never be executed.
-        let mut reducer = Reducer::new();
-        let mut events = Vec::new();
-        let err = reducer
-            .apply(
-                Some(r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c0","function":{"arguments":"{}"}}]}}]}"#),
-                &mut events,
-            )
-            .expect_err("rejected");
-        assert_eq!(err.code(), ErrorCode::ProtocolViolation);
-        assert!(err.message().contains("no name"));
-    }
-
-    #[test]
-    fn a_tool_call_with_no_identifier_is_rejected_immediately() {
-        let mut reducer = Reducer::new();
-        let mut events = Vec::new();
-        let err = reducer
-            .apply(
-                Some(r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"read_file","arguments":"{}"}}]}}]}"#),
-                &mut events,
-            )
-            .expect_err("rejected");
-        assert_eq!(err.code(), ErrorCode::ProtocolViolation);
-        assert!(err.message().contains("no identifier"));
     }
 
     #[test]
