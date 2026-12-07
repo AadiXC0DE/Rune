@@ -1,0 +1,64 @@
+# Runs the tests and, when they fail, asks Rune to fix them, then uploads what
+# it did. Copy to .github/workflows/ and set the repository variables
+# RUNE_BASE_URL (a chat completions endpoint) and RUNE_MODEL, the secret
+# RUNE_CI_KEY, and TEST_COMMAND below. --max-cost needs prices for the model:
+# from the catalog, or declared under [models.chat_completions] in config.toml.
+name: fix failing tests
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    env:
+      TEST_COMMAND: cargo test
+      RUNE_PROVIDER: chat_completions
+      RUNE_BASE_URL: ${{ vars.RUNE_BASE_URL }}
+      RUNE_MODEL: ${{ vars.RUNE_MODEL }}
+      RUNE_API_KEY_ENV: RUNE_CI_KEY
+      RUNE_CI_KEY: ${{ secrets.RUNE_CI_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install rune
+        run: |
+          curl -fsSL https://rune.heyaadi.com/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      # Rune runs commands in a bubblewrap sandbox on Linux, and Ubuntu's
+      # AppArmor user-namespace restriction can block it.
+      - name: Install the sandbox helper
+        run: |
+          sudo apt-get update && sudo apt-get install -y bubblewrap
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
+      - name: Run the tests
+        id: tests
+        continue-on-error: true
+        run: $TEST_COMMAND
+
+      - name: Ask rune to fix them
+        if: steps.tests.outcome == 'failure'
+        run: |
+          rune --permission-mode auto ask --json --max-cost 0.50 --timeout 900 "make the failing tests pass without editing the tests" > rune-result.json || true
+          rune session export last > rune-session.jsonl
+          cat rune-result.json
+
+      - name: Run the tests again
+        if: steps.tests.outcome == 'failure'
+        run: $TEST_COMMAND
+
+      - name: Upload the session record
+        if: always() && steps.tests.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rune-session
+          path: |
+            rune-result.json
+            rune-session.jsonl
