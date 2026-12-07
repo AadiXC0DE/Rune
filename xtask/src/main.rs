@@ -53,11 +53,13 @@ mod targets {
     pub const PROMPT_BYTES_PER_TOKEN: usize = 4;
 
     /// Largest accepted first request of the scripted `fix_one_file` session, in bytes,
-    /// with the workspace path replaced by `<workspace>`.
-    pub const MAX_SCRIPTED_FIRST_REQUEST_BYTES: usize = 8966;
+    /// with the workspace path replaced by `<workspace>`. Includes the 836 bytes of the
+    /// web tools, which are offered by default.
+    pub const MAX_SCRIPTED_FIRST_REQUEST_BYTES: usize = 9802;
 
-    /// Largest accepted sum of every request body in that session, in bytes.
-    pub const MAX_SCRIPTED_SESSION_BYTES: usize = 38035;
+    /// Largest accepted sum of every request body in that session, in bytes: the
+    /// web tools add 836 bytes to each of its four requests.
+    pub const MAX_SCRIPTED_SESSION_BYTES: usize = 41379;
 
     /// Largest accepted number of requests in that session.
     pub const MAX_SCRIPTED_REQUESTS: usize = 4;
