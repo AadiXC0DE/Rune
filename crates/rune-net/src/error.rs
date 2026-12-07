@@ -158,6 +158,9 @@ pub struct NetError {
     source: Option<Box<RuneError>>,
     /// What a stream produced before it was cut, so the caller can keep it.
     partial: Option<Box<crate::transport::StreamOutcome>>,
+    /// The overflow was read from a refusal with an empty body, not from
+    /// anything the endpoint said.
+    overflow_inferred: bool,
 }
 
 impl NetError {
@@ -201,6 +204,7 @@ impl NetError {
             hint: None,
             source: None,
             partial: None,
+            overflow_inferred: false,
         }
     }
 
@@ -256,6 +260,15 @@ impl NetError {
     #[must_use]
     pub const fn kind(&self) -> FailureKind {
         self.kind
+    }
+
+    /// Whether this is an overflow only because a 400 or 413 came back with
+    /// an empty body. Some endpoints refuse an overlong request that way, but
+    /// so do others for unrelated faults, so the caller should believe it
+    /// only for a request large enough to have overflowed.
+    #[must_use]
+    pub const fn overflow_is_inferred(&self) -> bool {
+        self.overflow_inferred
     }
 
     /// Returns the message.
@@ -380,6 +393,7 @@ impl NetError {
         if let Some(hint) = hint {
             error = error.with_hint(hint);
         }
+        error.overflow_inferred = kind == FailureKind::ContextTooLong && body.trim().is_empty();
         error
     }
 }
@@ -821,6 +835,20 @@ mod tests {
             NetError::classify_status(400, "This model's maximum context length is 8192 tokens");
         assert_eq!(error.kind(), FailureKind::ContextTooLong);
         assert!(error.to_rune_error().detail().hint.is_some());
+    }
+
+    #[test]
+    fn only_an_empty_refusal_marks_its_overflow_as_inferred() {
+        assert!(NetError::classify_status(400, "").overflow_is_inferred());
+        assert!(NetError::classify_status(413, "  ").overflow_is_inferred());
+        let stated =
+            NetError::classify_status(400, r#"{"error":{"message":"context window exceeded"}}"#);
+        assert_eq!(stated.kind(), FailureKind::ContextTooLong);
+        assert!(!stated.overflow_is_inferred());
+        assert!(
+            !NetError::classify_status(400, r#"{"error":{"message":"bad field"}}"#)
+                .overflow_is_inferred()
+        );
     }
 
     #[test]

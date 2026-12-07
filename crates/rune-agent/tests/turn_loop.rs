@@ -3537,6 +3537,42 @@ fn a_host_without_compaction_reports_the_overflow_hint() {
     assert_eq!(outcome.steps, 5);
 }
 
+#[test]
+fn an_empty_refusal_of_a_small_request_is_not_an_overflow() {
+    // An empty 400 is read as an overflow only for a request that could be
+    // one; a small request is not compacted, and no window is learned.
+    let scripts = |window: Option<u64>| {
+        let mut host = overflow_host(vec![
+            Script::Status {
+                code: 400,
+                body: String::new(),
+            },
+            Script::text(CHECKPOINT_SUMMARY),
+            Script::text("finished"),
+        ]);
+        host.context_window = window;
+        host
+    };
+    let host = scripts(Some(128_000));
+    let mut history = rune_agent::History::new();
+    history.push_user("hello");
+    let error = match run_turn(&mut history, &host) {
+        Ok(outcome) => outcome.error.expect("the refusal"),
+        Err(error) => error,
+    };
+    assert_eq!(error.hint(), Some(rune_agent::turn::EMPTY_REFUSAL_HINT));
+    assert!(host.compact_reasons.lock().expect("reasons").is_empty());
+    assert_eq!(history.window_bound("test-model"), None);
+
+    // With no known window there is nothing to compare against, so the
+    // refusal is still treated as an overflow and compaction is tried.
+    let host = scripts(None);
+    let mut history = rune_agent::History::new();
+    history.push_user("hello");
+    let _ = run_turn(&mut history, &host);
+    assert_eq!(host.compact_reasons.lock().expect("reasons").len(), 1);
+}
+
 /// A host that compacts on overflow and keeps no verbatim tail.
 fn overflow_host(scripts: Vec<Script>) -> TestHost {
     let mut host =

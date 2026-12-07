@@ -1160,6 +1160,10 @@ pub enum CompactReason {
 /// compaction aims for.
 const OVERFLOW_TARGETS: [u64; 4] = [85, 70, 50, 35];
 
+/// Hint for a request refused with an empty body that was too small to be
+/// an overflow.
+pub const EMPTY_REFUSAL_HINT: &str = "the endpoint refused the request without saying why; it is well under the model's context window, so check the model id and the provider's status";
+
 /// Hint for a request the provider rejected as too long, once compacting
 /// cannot or did not help.
 pub const OVERFLOW_HINT: &str = "the conversation no longer fits the model's context window; start a new session or lower the size of tool results";
@@ -2277,14 +2281,25 @@ fn stream_with_retry(
                     continue;
                 }
                 if err.kind() == rune_net::error::FailureKind::ContextTooLong {
+                    let (rejected_tokens, _) = crate::tokens::estimate_input(
+                        measure,
+                        history.anchor(),
+                        host.dialect().name(),
+                        &plan.model,
+                    );
+                    // A refusal with an empty body is an overflow only for a
+                    // request that could be one. Otherwise compacting would
+                    // discard context for nothing, and the window learned from
+                    // the request would shrink every later one.
+                    if err.overflow_is_inferred()
+                        && host
+                            .context_window()
+                            .is_some_and(|window| rejected_tokens < window / 2)
+                    {
+                        return Err(err.to_rune_error().with_hint(EMPTY_REFUSAL_HINT));
+                    }
                     if let Some(percent) = OVERFLOW_TARGETS.get(overflow_compactions).copied() {
                         let model = host.model();
-                        let (rejected_tokens, _) = crate::tokens::estimate_input(
-                            measure,
-                            history.anchor(),
-                            host.dialect().name(),
-                            &plan.model,
-                        );
                         let target_tokens = rejected_tokens.saturating_mul(percent) / 100;
                         history.learn_window_bound(&model, rejected_tokens);
                         host.observed_overflow(&model, rejected_tokens);
