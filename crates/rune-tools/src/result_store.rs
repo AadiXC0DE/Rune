@@ -1198,9 +1198,9 @@ mod tests {
     #[test]
     fn a_saved_store_keeps_only_recent_text_in_memory_and_reads_the_rest_back() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let directory = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).expect("utf8");
         let mut store = Store::new("session-resident");
-        store.attach_directory(directory).expect("attached");
+        // A directory the store creates itself, private as Unix requires.
+        store.attach_directory(directory(&dir)).expect("attached");
         let chunk = 1024 * 1024;
         let mut handles = Vec::new();
         for index in 0..12 {
