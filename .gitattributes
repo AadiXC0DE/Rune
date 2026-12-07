@@ -4,3 +4,7 @@ crates/rune-context/src/snapshots/*.txt text eol=lf
 
 # The expected HTML export page is compared byte for byte.
 crates/rune/tests/fixtures/session_export.html text eol=lf
+
+# The action's shell script and test fixtures keep LF endings for bash.
+packaging/github-action/scripts/*.sh text eol=lf
+packaging/github-action/tests/fixtures/* text eol=lf
