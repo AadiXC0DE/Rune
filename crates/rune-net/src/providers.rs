@@ -86,15 +86,14 @@ impl ProviderGroup {
     }
 }
 
-/// A required header value that stands for this conversation: the endpoint
+/// A required header value that stands for the conversation: the endpoint
 /// builder replaces it with [`conversation_id`], so a gateway that routes and
-/// caches by conversation sees a stable value per conversation and a different
-/// one for each.
+/// caches by it sees one stable value for each Rune process instead of one
+/// value shared by every user. Sessions a single process hosts share it.
 pub const CONVERSATION: &str = "{conversation}";
 
-/// A random identifier for this process's conversation, the same on every
-/// request it makes. Not derived from anything about the user or the
-/// workspace.
+/// A random identifier for this process, the same on every request it makes.
+/// Not derived from anything about the user or the workspace.
 #[must_use]
 pub fn conversation_id() -> &'static str {
     static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
