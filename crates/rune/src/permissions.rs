@@ -344,6 +344,30 @@ pub fn builtin_rules(mode: &PermissionMode) -> RuleSet {
 /// carry anything the turn has read to any host; an approval covers the domain
 /// for the session. Both stay shipped defaults, so any rule someone wrote
 /// outranks them.
+/// Tools that change files.
+const FILE_WRITE_TOOLS: [&str; 4] = ["write_file", "edit_file", "rename_file", "create_directory"];
+
+/// Files and directories whose contents a program runs on its own: git hooks
+/// and configuration (`core.hooksPath`, `core.fsmonitor`), CI workflows,
+/// editor tasks, tool-server and environment loaders, project settings, and
+/// the hook files other coding agents read. Each is matched at the workspace
+/// root and below it.
+const EXECUTABLE_CONFIG_PATHS: &[&str] = &[
+    ".git/*",
+    ".github/workflows/*",
+    ".gitlab-ci.yml",
+    ".husky/*",
+    ".vscode/*",
+    ".idea/*",
+    ".envrc",
+    ".mcp.json",
+    ".rune.toml",
+    ".claude/*",
+    ".cursor/*",
+    ".gemini/*",
+    ".codex/*",
+];
+
 #[must_use]
 pub fn builtin_rules_with(mode: &PermissionMode, web: bool) -> RuleSet {
     let mut rules = RuleSet::new();
@@ -364,10 +388,17 @@ pub fn builtin_rules_with(mode: &PermissionMode, web: bool) -> RuleSet {
     rules.push(Rule::allow("update_plan", "*", Layer::Default));
 
     // A write inside the workspace is recoverable; a command is not.
-    rules.push(Rule::allow("write_file", "*", Layer::Default));
-    rules.push(Rule::allow("edit_file", "*", Layer::Default));
-    rules.push(Rule::allow("rename_file", "*", Layer::Default));
-    rules.push(Rule::allow("create_directory", "*", Layer::Default));
+    for tool in FILE_WRITE_TOOLS {
+        rules.push(Rule::allow(tool, "*", Layer::Default));
+    }
+    // Except where a file is itself a command waiting to run: a write there
+    // takes effect outside the sandbox, later, without the shell, so it asks.
+    for tool in FILE_WRITE_TOOLS {
+        for path in EXECUTABLE_CONFIG_PATHS {
+            rules.push(Rule::ask(tool, *path, Layer::Default));
+            rules.push(Rule::ask(tool, format!("*/{path}"), Layer::Default));
+        }
+    }
 
     if web {
         rules.push(Rule::ask("web_fetch", "*", Layer::Default));
@@ -909,6 +940,66 @@ mod tests {
         ] {
             assert!(!decide(line).contains(": allowed"), "{}", decide(line));
         }
+    }
+
+    #[test]
+    fn writes_to_files_that_run_on_their_own_ask_in_every_checked_mode() {
+        let workspace = if cfg!(windows) {
+            Utf8Path::new(r"C:\work\app")
+        } else {
+            Utf8Path::new("/work/app")
+        };
+        for mode in [PermissionMode::Auto, PermissionMode::Ask] {
+            let rules = builtin_rules(&mode);
+            let decide = |tool: &str, path: &str| {
+                rules
+                    .evaluate_in_workspace(tool, path, Outcome::Ask, workspace)
+                    .outcome
+            };
+            for path in [
+                ".git/hooks/pre-commit",
+                ".git/config",
+                "vendor/lib/.git/hooks/post-checkout",
+                ".github/workflows/ci.yml",
+                ".vscode/tasks.json",
+                ".husky/pre-commit",
+                ".envrc",
+                ".mcp.json",
+                ".rune.toml",
+                "packages/web/.claude/settings.json",
+            ] {
+                for tool in FILE_WRITE_TOOLS {
+                    assert_eq!(decide(tool, path), Outcome::Ask, "{mode:?} {tool} {path}");
+                }
+            }
+            for path in ["src/main.rs", "docs/github-workflows.md", "git/config.rs"] {
+                assert_eq!(
+                    decide("write_file", path),
+                    Outcome::Allow,
+                    "{mode:?} {path}"
+                );
+            }
+            // Reading them is still free.
+            assert_eq!(decide("read_file", ".git/config"), Outcome::Allow);
+        }
+        // A rule someone wrote outranks the shipped question.
+        let mut rules = builtin_rules(&PermissionMode::Auto);
+        rules.push(Rule::allow(
+            "write_file",
+            ".github/workflows/*",
+            Layer::User,
+        ));
+        assert_eq!(
+            rules
+                .evaluate_in_workspace(
+                    "write_file",
+                    ".github/workflows/ci.yml",
+                    Outcome::Ask,
+                    workspace
+                )
+                .outcome,
+            Outcome::Allow
+        );
     }
 
     #[test]
