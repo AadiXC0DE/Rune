@@ -557,6 +557,18 @@ pub struct ToolCallReport {
     pub name: String,
     /// `success` or `error`.
     pub status: &'static str,
+    /// The call's `action` argument, for a tool that takes one, such as
+    /// `run`, `interact` or `stop` for `shell`; it shows how often a run
+    /// polled a running command.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+}
+
+/// The `action` argument of a call, when it is a short word.
+fn call_action(arguments: &str) -> Option<String> {
+    let arguments: serde_json::Value = serde_json::from_str(arguments).ok()?;
+    let action = arguments.get("action")?.as_str()?;
+    (action.len() <= 32).then(|| action.to_owned())
 }
 
 /// One entry of the run's narration: `{"text": ...}` or `{"tool": name, "status": ...}`.
@@ -2124,6 +2136,7 @@ pub fn run(
             } else {
                 "success"
             },
+            action: call_action(&call.call.arguments),
         })
         .collect();
     let narration = outcome
@@ -2969,10 +2982,26 @@ mod tests {
         let report = ToolCallReport {
             name: "read_file".to_owned(),
             status: "success",
+            action: None,
         };
         let json = serde_json::to_value(&report).expect("serialize");
-        assert_eq!(json["name"], "read_file");
-        assert_eq!(json["status"], "success");
+        assert_eq!(
+            json,
+            serde_json::json!({"name": "read_file", "status": "success"})
+        );
+    }
+
+    #[test]
+    fn a_call_action_is_read_only_from_a_string_action_argument() {
+        assert_eq!(
+            call_action(r#"{"action":"interact","session_id":"s1"}"#).as_deref(),
+            Some("interact")
+        );
+        assert_eq!(call_action(r#"{"path":"a.txt"}"#), None);
+        assert_eq!(call_action(r#"{"action":7}"#), None);
+        assert_eq!(call_action("not json"), None);
+        let long = format!(r#"{{"action":"{}"}}"#, "x".repeat(100));
+        assert_eq!(call_action(&long), None, "an action is a short word");
     }
 
     #[test]

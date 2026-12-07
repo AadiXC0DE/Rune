@@ -794,7 +794,9 @@ which roots are in use.
 Rejected credentials never retry. Retries consume no extra model steps or usage.
 Reaching the cap exits 3 with `limit_exceeded`; the last step's answer is the
 `final_output`. JSON reports the steps, summed usage, and each tool's
-`success` or `error` status. Usage includes `cache_read_tokens` and
+`success` or `error` status, with its `action` for a tool that takes one
+(`run`, `interact` or `stop` for `shell`), so the polls of a running command
+can be counted. Usage includes `cache_read_tokens` and
 `cache_write_tokens` when the provider reports them; both are parts of
 `input_tokens`.
 
