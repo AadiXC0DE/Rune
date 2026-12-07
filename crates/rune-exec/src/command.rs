@@ -83,7 +83,11 @@ impl ShellKind {
     /// recognized.
     fn of_on(program: &str, windows: bool) -> Self {
         if !windows {
-            return Self::Posix;
+            return if file_name(program) == "bash" {
+                Self::Bash
+            } else {
+                Self::Posix
+            };
         }
         let name = file_name(program);
         let stem = name
@@ -217,8 +221,42 @@ fn detect_shell(preference: &ShellPreference) -> (String, ShellKind) {
 
 /// Looks for this host's shell.
 #[cfg(not(windows))]
-fn detect_shell(_preference: &ShellPreference) -> (String, ShellKind) {
-    (DEFAULT_SHELL.to_owned(), ShellKind::Posix)
+fn detect_shell(preference: &ShellPreference) -> (String, ShellKind) {
+    unix_shell_from(preference, &|path| std::path::Path::new(path).is_file())
+}
+
+/// Where a Unix system installs bash, tried in order. Only absolute system
+/// locations: a `bash` found through `PATH` could be one a repository put
+/// there.
+#[cfg(any(not(windows), test))]
+const UNIX_BASH: &[&str] = &[
+    "/bin/bash",
+    "/usr/bin/bash",
+    "/usr/local/bin/bash",
+    "/opt/homebrew/bin/bash",
+];
+
+/// Chooses the Unix shell: bash when the setting is `auto` and bash is
+/// installed, because models write bash and `/bin/sh` is a smaller shell on
+/// many systems; a configured absolute program as given; `/bin/sh` otherwise.
+#[cfg(any(not(windows), test))]
+fn unix_shell_from(
+    preference: &ShellPreference,
+    exists: &dyn Fn(&str) -> bool,
+) -> (String, ShellKind) {
+    match preference {
+        ShellPreference::Program(program) if program.starts_with('/') && exists(program) => {
+            (program.clone(), ShellKind::of_on(program, false))
+        }
+        ShellPreference::Auto => UNIX_BASH
+            .iter()
+            .find(|candidate| exists(candidate))
+            .map_or_else(
+                || ("/bin/sh".to_owned(), ShellKind::Posix),
+                |bash| ((*bash).to_owned(), ShellKind::Bash),
+            ),
+        _ => ("/bin/sh".to_owned(), ShellKind::Posix),
+    }
 }
 
 /// What decides the Windows shell.
@@ -1633,6 +1671,40 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_unix_host_runs_commands_through_bash_when_it_is_installed() {
+        let with = |present: &'static [&'static str]| move |path: &str| present.contains(&path);
+        assert_eq!(
+            unix_shell_from(&ShellPreference::Auto, &with(&["/bin/bash", "/bin/sh"])),
+            ("/bin/bash".to_owned(), ShellKind::Bash)
+        );
+        assert_eq!(
+            unix_shell_from(&ShellPreference::Auto, &with(&["/opt/homebrew/bin/bash"])),
+            ("/opt/homebrew/bin/bash".to_owned(), ShellKind::Bash)
+        );
+        // Without bash, the system shell.
+        assert_eq!(
+            unix_shell_from(&ShellPreference::Auto, &with(&["/bin/sh"])),
+            ("/bin/sh".to_owned(), ShellKind::Posix)
+        );
+        // A configured program is taken as given, its kind from its name.
+        let dash = ShellPreference::Program("/usr/bin/dash".to_owned());
+        assert_eq!(
+            unix_shell_from(&dash, &with(&["/usr/bin/dash", "/bin/bash"])),
+            ("/usr/bin/dash".to_owned(), ShellKind::Posix)
+        );
+        let bash = ShellPreference::Program("/usr/local/bin/bash".to_owned());
+        assert_eq!(
+            unix_shell_from(&bash, &with(&["/usr/local/bin/bash"])),
+            ("/usr/local/bin/bash".to_owned(), ShellKind::Bash)
+        );
+        // Windows-only choices fall back to the system shell.
+        assert_eq!(
+            unix_shell_from(&ShellPreference::PowerShell, &with(&["/bin/bash"])),
+            ("/bin/sh".to_owned(), ShellKind::Posix)
+        );
+    }
     #[cfg(unix)]
     use std::sync::atomic::{AtomicBool, Ordering};
 

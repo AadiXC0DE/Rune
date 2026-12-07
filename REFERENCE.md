@@ -581,7 +581,12 @@ sudo systemctl reload apparmor
 `rune sandbox explain` and `rune doctor` show the backend in use and what to
 change when there is none.
 
-### The shell on Windows
+### The shell
+
+On Linux and macOS commands run through bash when it is installed in a system
+location (`/bin/bash`, `/usr/bin/bash`, `/usr/local/bin/bash` or
+`/opt/homebrew/bin/bash`), since models write bash, and through `/bin/sh`
+otherwise. A `shell` setting with an absolute path chooses another program.
 
 Models write POSIX shell, so on Windows commands run in the bash Git for Windows
 installs when it is present: the one `SHELL` names, else `Git\bin\bash.exe`

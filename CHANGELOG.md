@@ -155,6 +155,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Changed
 
+- On Linux and macOS commands run through bash when it is installed, as the
+  `shell = "auto"` setting always described, instead of `/bin/sh`, which is a
+  smaller shell on Debian and Ubuntu where `[[`, arrays and `pipefail` fail.
 - A deny or ask rule you wrote holds against a longer allow that is not an
   exception carved out of it: `deny git push *--force*` now refuses
   `git push origin main --force` even with `allow git push origin main*`, while
