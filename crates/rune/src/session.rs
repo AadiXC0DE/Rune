@@ -3186,7 +3186,8 @@ impl SessionHost {
     }
 
     /// Sets the terminal's progress indicator, where the terminal has one:
-    /// 3 working, 0 done, 2 failed.
+    /// 3 working, 0 done, 2 failed, 4 paused (shown while the user is needed,
+    /// which Windows Terminal marks in the tab and on the taskbar).
     fn set_progress(&self, state: u8) {
         if !self.progress_supported {
             return;
@@ -7053,6 +7054,7 @@ fn collect_approval(
     reader: &mut rune_term::input::KeyReader,
 ) -> ApprovalAnswer {
     host.set_title_state("waiting for you");
+    host.set_progress(4);
     host.notify_unfocused(
         reader.focus(),
         host.turn_elapsed(),
@@ -7062,6 +7064,7 @@ fn collect_approval(
     reader.set_context(rune_term::keys::Context::Menu);
     lock_value(&host.approval_hint).take();
     host.set_title_state("working");
+    host.set_progress(3);
     answer
 }
 
@@ -7520,6 +7523,7 @@ fn collect_questions(
     reader: &mut rune_term::input::KeyReader,
 ) -> Result<Answer> {
     host.set_title_state("waiting for you");
+    host.set_progress(4);
     host.notify_unfocused(
         reader.focus(),
         host.turn_elapsed(),
@@ -7527,6 +7531,7 @@ fn collect_questions(
     );
     let answer = collect_questions_inner(questions, host, reader);
     host.set_title_state("working");
+    host.set_progress(3);
     answer
 }
 
@@ -15881,6 +15886,33 @@ mod tests {
         host.progress_supported = false;
         host.set_progress(3);
         assert!(lock_value(&host.pending_escapes).is_empty());
+    }
+
+    #[test]
+    fn a_wait_for_the_user_pauses_the_progress_indicator() {
+        let mut host = test_host();
+        host.progress_supported = true;
+        host.cancellation.cancel();
+        let (answer, _response) = mpsc::sync_channel(1);
+        let request = ApprovalRequest {
+            tool: "shell".to_owned(),
+            target: "touch file".to_owned(),
+            reason: "no rule allows it".to_owned(),
+            rememberable: true,
+            project_pattern: None,
+            preview: Vec::new(),
+            header: None,
+            cwd: None,
+            answer,
+        };
+        let mut reader = rune_term::input::KeyReader::line_mode();
+        let _ = collect_approval(&request, &host, &mut reader);
+        let _ = collect_questions(&[fixture_question()], &host, &mut reader);
+        let sent = String::from_utf8(std::mem::take(&mut *lock_value(&host.pending_escapes)))
+            .expect("utf8");
+        let paused = "\u{1b}]9;4;4;0\u{7}";
+        let working = "\u{1b}]9;4;3;0\u{7}";
+        assert_eq!(sent, [paused, working, paused, working].concat());
     }
 
     #[test]
