@@ -54,6 +54,9 @@ if [[ "${1:-}" != "--quick" ]]; then
     step "C library smoke test (ctypes, against the library the suite built)"
     "$python" crates/rune-capi/tests/ctypes_smoke.py
 
+    step "harness overhead between steps (against the debug binary)"
+    "$python" -m unittest discover -s bench/overhead -p 'test_*.py'
+
     if command -v node >/dev/null 2>&1; then
         step "node session tests (against the same debug binary)"
         node --test bindings/node/session.test.mjs

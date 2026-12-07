@@ -113,3 +113,12 @@ as a file on Node 22 and fails before any test runs.
 
 `python3 bench/kit/run.py` runs any set of harnesses over these tasks behind a metering proxy and
 judges them with hidden tests. See `bench/kit/README.md` for the commands and the result format.
+
+## Time between steps
+
+`python3 bench/overhead/overhead.py` runs `rune ask --jsonl` against a scripted endpoint that holds
+each reply back by `--delay-ms`, and reads the `t_ms` stamp on every record. It prints the
+first-delta latency of each step (from `step_start` to the first text, reasoning or tool call) and
+the harness overhead between steps (from a step's last `tool_result` to the next `step_start`).
+`--live` uses the provider settings in the environment instead, `--json` prints the report, and
+`--max-overhead-ms N` exits 1 when the median overhead is above N.
