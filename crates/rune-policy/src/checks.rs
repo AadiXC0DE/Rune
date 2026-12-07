@@ -203,6 +203,7 @@ const FILTER_FLAGS: &[&str] = &[
     "-g",
     "--only",
     "--exact",
+    "--skip",
     "-m",
 ];
 
@@ -233,6 +234,18 @@ const VALUE_FLAGS: &[&str] = &[
     "-count",
     "-timeout",
     "-tags",
+    "--test-threads",
+    "--format",
+    "--logfile",
+    "--shuffle-seed",
+    "--cov",
+    "--cov-report",
+    "--cov-config",
+    "--durations",
+    "--junitxml",
+    "--basetemp",
+    "--log-level",
+    "-W",
 ];
 
 /// Positional words that name the whole suite rather than part of it.
@@ -258,15 +271,21 @@ pub fn runs_filtered_check(line: &str) -> bool {
         }) else {
             return false;
         };
+        let cargo = entry.first() == Some(&"cargo");
+        let vitest = entry.last() == Some(&"vitest");
         let mut rest = words.iter().skip(entry.len()).map(String::as_str);
         while let Some(word) = rest.next() {
             let flag = word.split('=').next().unwrap_or(word);
             if FILTER_FLAGS.contains(&flag) {
                 return true;
             }
-            if word == "-p" || word == "--package" || word.starts_with("--package=") {
+            if cargo && (word == "-p" || word == "--package" || word.starts_with("--package=")) {
                 // One package of a workspace is part of its suite.
                 return true;
+            }
+            if vitest && word == "run" {
+                // The subcommand that runs once instead of watching.
+                continue;
             }
             if VALUE_FLAGS.contains(&word) {
                 rest.next();
@@ -348,6 +367,12 @@ mod tests {
             "npm test",
             "cargo test -- --nocapture",
             "pytest -x --tb short",
+            "npx vitest run",
+            "pnpx vitest run --reporter dot",
+            "cargo test -- --test-threads 1",
+            "cargo test -- --nocapture --format pretty",
+            "pytest -p no:cacheprovider",
+            "pytest --cov src",
         ] {
             assert!(runs_check(line), "{line}");
             assert!(!runs_filtered_check(line), "{line} is the whole suite");
@@ -364,6 +389,9 @@ mod tests {
             "npx jest src/merge.test.ts",
             "npm test -- --testNamePattern merge",
             "cd sub && cargo test one_case",
+            "cargo test -- --exact parse_header",
+            "cargo test -- --skip slow",
+            "npx vitest run src/merge.test.ts",
         ] {
             assert!(runs_filtered_check(line), "{line} runs part of the suite");
         }
