@@ -48,6 +48,9 @@ step "every host in source is listed on the network page"
 "$python" -m unittest discover -s scripts -p 'test_check_network_hosts.py'
 "$python" scripts/check_network_hosts.py
 
+step "soak analysis"
+"$python" -m unittest discover -s bench/soak -p 'test_*.py'
+
 step "notification hook example"
 "$python" -m unittest discover -s examples/hooks -p 'test_*.py'
 

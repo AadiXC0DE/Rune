@@ -122,3 +122,12 @@ first-delta latency of each step (from `step_start` to the first text, reasoning
 the harness overhead between steps (from a step's last `tool_result` to the next `step_start`).
 `--live` uses the provider settings in the environment instead, `--json` prints the report, and
 `--max-overhead-ms N` exits 1 when the median overhead is above N.
+
+## Memory over a long run
+
+`python3 bench/soak/soak.py --steps 2000 --window 32000` runs one long `rune ask` turn against a
+scripted endpoint: each step reads a slice of a large file or runs a command with a large output,
+and the small window makes the run compact again and again. The resident memory of the rune
+process is sampled twice a second (on Linux, macOS and Windows), and the report gives the peak,
+the growth per thousand steps over the second half, and a verdict against a 64 MiB peak and a
+2 MiB per thousand steps slope. `--out FILE` keeps the full report with the sampled series.
