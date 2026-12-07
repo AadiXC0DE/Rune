@@ -38,7 +38,7 @@
 <tr><td><code>lite.duckduckgo.com</code></td><td>The model calls <code>web_search</code></td><td>The search query</td><td><code>web_tools = false</code>, <code>RUNE_WEB_TOOLS=false</code>, or offline</td></tr>
 <tr><td>The URL the model names</td><td>The model calls <code>web_fetch</code>, after you approve its domain</td><td>A GET request for that URL</td><td><code>web_tools = false</code>, <code>RUNE_WEB_TOOLS=false</code>, or offline</td></tr>
 <tr><td><code>api.github.com</code>, <code>github.com</code></td><td>Interactive sessions, at most once a day; <code>rune upgrade</code></td><td>A GET request with Rune&#39;s version in the user agent</td><td><code>auto_upgrade = &quot;off&quot;</code>, <code>RUNE_AUTO_UPGRADE=off</code>, or offline</td></tr>
-<tr><td><code>models.dev</code></td><td>No cached catalog, or the cache is a day old</td><td>A GET request for the public catalog</td><td>Offline, or a provider the catalog does not describe</td></tr>
+<tr><td><code>models.dev</code></td><td>No cached catalog, or the cache is a day old</td><td>A GET request for the public catalog</td><td><code>model_catalog = false</code>, offline, or a provider the catalog does not describe</td></tr>
 <tr><td>MCP servers you configured</td><td>Starting, checking or calling an approved server</td><td>Tool calls and their arguments, and the server&#39;s credentials</td><td>Disable or remove the server; offline skips remote servers</td></tr>
 <tr><td><code>rune.heyaadi.com</code>, <code>github.com</code></td><td>You run an install script</td><td>Requests for the script, the archive and <code>SHA256SUMS</code></td><td>Install from a downloaded archive or from source</td></tr>
 </tbody>
@@ -93,7 +93,7 @@
   <li>in the background at the start of a session or a <code>rune ask</code> run, when the cache is more than a day old and the provider is one the catalog describes;</li>
   <li>when you run <code>rune models --refresh</code>.</li>
 </ul>
-<p>A custom <code>chat_completions</code> endpoint and the local server presets are not in the catalog, so the background refresh never runs for them. Offline mode skips every catalog download and uses only the cached copy. There is no separate switch for the catalog.</p>
+<p>A custom <code>chat_completions</code> endpoint and the local server presets are not in the catalog, so the background refresh never runs for them. <code>model_catalog = false</code> in the user configuration stops the background refresh and the download when nothing is cached; only <code>rune models --refresh</code> then fetches the catalog. Offline mode skips every catalog download and uses only the cached copy.</p>
 <h2>MCP servers</h2>
 <p>Rune connects only to the MCP servers declared in your configuration or in a project&#39;s <code>.mcp.json</code>, and a project&#39;s servers only after you approve the project. A disabled server is never contacted.</p>
 <ul>

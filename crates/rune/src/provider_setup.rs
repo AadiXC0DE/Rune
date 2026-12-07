@@ -586,8 +586,9 @@ fn fetch_provider_limits(
         return Some(limits);
     }
     // Nothing cached and no network permitted means nothing to add, which the
-    // caller treats as an unenriched listing rather than a failure.
-    if settings.offline {
+    // caller treats as an unenriched listing rather than a failure. A catalog
+    // the user turned off is fetched only when they ask for it by name.
+    if settings.offline || !settings.model_catalog {
         return None;
     }
 
@@ -700,10 +701,12 @@ fn refresh_due(path: &camino::Utf8Path, now: std::time::SystemTime) -> bool {
 ///
 /// Returns whether a refresh was started. Nothing waits for it and every
 /// failure is dropped: the cache is an improvement on unknown limits, never a
-/// reason to delay or fail a run. Skipped offline, and for a provider the
-/// catalog does not describe, whose limits it can never supply.
+/// reason to delay or fail a run. Skipped offline, when `model_catalog` is
+/// off, and for a provider the catalog does not describe, whose limits it can
+/// never supply.
 pub fn refresh_catalog_in_background(settings: &Settings, paths: &Paths) -> bool {
     if settings.offline
+        || !settings.model_catalog
         || rune_net::models_dev::catalog_key(&settings.provider.to_string()).is_none()
         || !refresh_due(&paths.models_cache_file(), std::time::SystemTime::now())
     {
@@ -1835,6 +1838,21 @@ mod tests {
             ..Settings::default()
         };
         assert!(!refresh_catalog_in_background(&online, &paths));
+    }
+
+    #[test]
+    fn a_catalog_turned_off_is_never_refreshed_in_the_background() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).expect("utf8");
+        let paths = temp_paths(&root);
+        // Nothing is cached, so only the setting stops the refresh.
+        let off = Settings {
+            provider: Provider::Anthropic,
+            model_catalog: false,
+            ..Settings::default()
+        };
+        assert!(!refresh_catalog_in_background(&off, &paths));
+        assert!(!paths.models_cache_file().exists());
     }
 
     #[test]

@@ -864,6 +864,13 @@ pub struct UserConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_warming: Option<bool>,
 
+    /// Whether the published model catalog (prices and context windows) is
+    /// downloaded when Rune needs it: in the background when the cached copy
+    /// is a day old, and when nothing is cached. On by default; `false` keeps
+    /// whatever is cached, and only `rune models --refresh` downloads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_catalog: Option<bool>,
+
     /// Preferred upstream providers, in order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_order: Option<Vec<String>>,
@@ -1167,6 +1174,8 @@ pub struct Settings {
     pub compaction_model: Option<String>,
     /// Whether an idle Claude session keeps its prompt cache warm.
     pub cache_warming: bool,
+    /// Whether the model catalog is refreshed in the background.
+    pub model_catalog: bool,
     /// Directory provider requests and responses are traced to, when set.
     pub trace_dir: Option<Utf8PathBuf>,
     /// Permission rules from the user file, in file order.
@@ -1270,6 +1279,7 @@ impl Default for Settings {
             review_model: None,
             compaction_model: None,
             cache_warming: false,
+            model_catalog: true,
             trace_dir: None,
             user_rules: Vec::new(),
             project_rules: Vec::new(),
@@ -1503,6 +1513,7 @@ impl Settings {
             ("session_titles", self.session_titles.to_string()),
             ("checkpoints", self.checkpoints.to_string()),
             ("cache_warming", self.cache_warming.to_string()),
+            ("model_catalog", self.model_catalog.to_string()),
             ("context", self.context.to_string()),
             (
                 "additional_directories",
@@ -1887,6 +1898,7 @@ const PROFILE_ONLY_KEYS: &[&str] = &[
     "review_model",
     "compaction_model",
     "cache_warming",
+    "model_catalog",
     "vision_model",
 ];
 
@@ -1937,6 +1949,7 @@ pub const USER_KEYS: &[&str] = &[
     "review_model",
     "compaction_model",
     "cache_warming",
+    "model_catalog",
     "provider_order",
     "provider_strict",
     "shell_env",
@@ -1979,6 +1992,7 @@ pub const SCALAR_KEYS: &[&str] = &[
     "review_model",
     "compaction_model",
     "cache_warming",
+    "model_catalog",
     "provider_strict",
     "shell",
 ];
@@ -2017,6 +2031,7 @@ pub fn scalar_kind(key: &str) -> Option<ScalarKind> {
         | "checkpoints"
         | "context"
         | "cache_warming"
+        | "model_catalog"
         | "provider_strict" => ScalarKind::Boolean,
         "temperature" | "ambiguous_width" => ScalarKind::Number,
         "edit_tool" => ScalarKind::Choice(&["auto", "replace", "patch"]),
@@ -2236,6 +2251,10 @@ pub const SETTING_HELP: &[(&str, &str)] = &[
     (
         "cache_warming",
         "Keep the prompt cache warm while a session is idle.",
+    ),
+    (
+        "model_catalog",
+        "Refresh the published model catalog (prices, context windows) in the background.",
     ),
     (
         "context",
@@ -3077,6 +3096,10 @@ fn apply_user(settings: &mut Settings, user: &UserConfig, layer: Layer) {
         settings.cache_warming = warming;
         settings.sources.record("cache_warming", layer);
     }
+    if let Some(catalog) = user.model_catalog {
+        settings.model_catalog = catalog;
+        settings.sources.record("model_catalog", layer);
+    }
     apply_limit_table(
         &mut settings.limits,
         user.limits.as_ref(),
@@ -3707,6 +3730,7 @@ pub fn to_status_json(settings: &Settings, workspace: &Utf8Path) -> serde_json::
         "review_model": settings.review_model,
         "compaction_model": settings.compaction_model,
         "cache_warming": settings.cache_warming,
+        "model_catalog": settings.model_catalog,
         "vision_model": settings.vision_model,
         "pre_tool_hook": settings.pre_tool_hook,
         "post_tool_hook": settings.post_tool_hook,
@@ -4458,6 +4482,21 @@ command_output_bytes = 65536
                 .iter()
                 .any(|diagnostic| diagnostic.message == "RUNE_EDIT_TOOL is `diff`")
         );
+    }
+
+    #[test]
+    fn the_model_catalog_refresh_is_on_unless_the_user_file_turns_it_off() {
+        let dir = TempDir::new().expect("tempdir");
+        assert!(load(None, None, &empty_env()).model_catalog);
+        let user = write(&dir, "config.toml", "model_catalog = false\n");
+        let settings = load(None, Some(&user), &empty_env());
+        assert!(
+            settings.diagnostics.is_empty(),
+            "{:?}",
+            settings.diagnostics
+        );
+        assert!(!settings.model_catalog);
+        assert_eq!(settings.source_of("model_catalog"), Layer::User);
     }
 
     #[test]

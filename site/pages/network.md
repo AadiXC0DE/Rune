@@ -11,7 +11,7 @@ service. Everything below happens because you configured it or because a model t
 | `lite.duckduckgo.com` | The model calls `web_search` | The search query | `web_tools = false`, `RUNE_WEB_TOOLS=false`, or offline |
 | The URL the model names | The model calls `web_fetch`, after you approve its domain | A GET request for that URL | `web_tools = false`, `RUNE_WEB_TOOLS=false`, or offline |
 | `api.github.com`, `github.com` | Interactive sessions, at most once a day; `rune upgrade` | A GET request with Rune's version in the user agent | `auto_upgrade = "off"`, `RUNE_AUTO_UPGRADE=off`, or offline |
-| `models.dev` | No cached catalog, or the cache is a day old | A GET request for the public catalog | Offline, or a provider the catalog does not describe |
+| `models.dev` | No cached catalog, or the cache is a day old | A GET request for the public catalog | `model_catalog = false`, offline, or a provider the catalog does not describe |
 | MCP servers you configured | Starting, checking or calling an approved server | Tool calls and their arguments, and the server's credentials | Disable or remove the server; offline skips remote servers |
 | `rune.heyaadi.com`, `github.com` | You run an install script | Requests for the script, the archive and `SHA256SUMS` | Install from a downloaded archive or from source |
 
@@ -119,8 +119,9 @@ whatever its age. Rune downloads it:
 - when you run `rune models --refresh`.
 
 A custom `chat_completions` endpoint and the local server presets are not in the catalog, so the
-background refresh never runs for them. Offline mode skips every catalog download and uses only the
-cached copy. There is no separate switch for the catalog.
+background refresh never runs for them. `model_catalog = false` in the user configuration stops the
+background refresh and the download when nothing is cached; only `rune models --refresh` then
+fetches the catalog. Offline mode skips every catalog download and uses only the cached copy.
 
 ## MCP servers
 

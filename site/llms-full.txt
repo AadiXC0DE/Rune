@@ -438,6 +438,7 @@ Settings are read from the user configuration file, the project's file, the envi
 | `session_titles` | boolean | true | none | Name sessions from their first prompt. |
 | `checkpoints` | boolean | true | none | Snapshot the workspace at each turn so command changes can be undone. |
 | `cache_warming` | boolean | false | none | Keep the prompt cache warm while a session is idle. |
+| `model_catalog` | boolean | true | none | Refresh the published model catalog (prices, context windows) in the background. |
 | `context` | boolean | true | none | Load project instructions and workspace context. |
 | `additional_directories` | list of strings | none | none | Workspace roots besides the current directory. |
 | `provider_order` | list of strings | none | `RUNE_PROVIDER_ORDER` | Upstream providers to prefer, in order. |
@@ -1043,7 +1044,7 @@ This page lists every network destination Rune can contact, when it does, what i
 | `lite.duckduckgo.com` | The model calls `web_search` | The search query | `web_tools = false`, `RUNE_WEB_TOOLS=false`, or offline |
 | The URL the model names | The model calls `web_fetch`, after you approve its domain | A GET request for that URL | `web_tools = false`, `RUNE_WEB_TOOLS=false`, or offline |
 | `api.github.com`, `github.com` | Interactive sessions, at most once a day; `rune upgrade` | A GET request with Rune's version in the user agent | `auto_upgrade = "off"`, `RUNE_AUTO_UPGRADE=off`, or offline |
-| `models.dev` | No cached catalog, or the cache is a day old | A GET request for the public catalog | Offline, or a provider the catalog does not describe |
+| `models.dev` | No cached catalog, or the cache is a day old | A GET request for the public catalog | `model_catalog = false`, offline, or a provider the catalog does not describe |
 | MCP servers you configured | Starting, checking or calling an approved server | Tool calls and their arguments, and the server's credentials | Disable or remove the server; offline skips remote servers |
 | `rune.heyaadi.com`, `github.com` | You run an install script | Requests for the script, the archive and `SHA256SUMS` | Install from a downloaded archive or from source |
 
@@ -1111,7 +1112,7 @@ Rune reads context windows, output limits and prices from the public catalog at 
 - in the background at the start of a session or a `rune ask` run, when the cache is more than a day old and the provider is one the catalog describes;
 - when you run `rune models --refresh`.
 
-A custom `chat_completions` endpoint and the local server presets are not in the catalog, so the background refresh never runs for them. Offline mode skips every catalog download and uses only the cached copy. There is no separate switch for the catalog.
+A custom `chat_completions` endpoint and the local server presets are not in the catalog, so the background refresh never runs for them. `model_catalog = false` in the user configuration stops the background refresh and the download when nothing is cached; only `rune models --refresh` then fetches the catalog. Offline mode skips every catalog download and uses only the cached copy.
 
 ## MCP servers
 

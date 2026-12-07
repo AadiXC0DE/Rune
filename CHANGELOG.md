@@ -6,6 +6,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Added
 
+- `model_catalog = false` in the user configuration stops the automatic
+  downloads of the public model catalog (the daily background refresh and the
+  fetch when nothing is cached); `rune models --refresh` still fetches it.
 - Each release renders an entry for the editor agent list (`acp/rune/agent.json`
   and a monochrome icon) from its checksums, naming the archive for every
   platform, ready to submit.
