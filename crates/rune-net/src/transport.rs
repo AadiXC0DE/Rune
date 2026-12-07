@@ -53,6 +53,9 @@ pub const DEFAULT_HEAD_TIMEOUT: Duration = Duration::from_secs(120);
 pub struct RequestTimeouts {
     /// Time allowed for the response head and initial stream output.
     pub head: Duration,
+    /// Time the stream may stay silent once output has started; a stream that
+    /// sends nothing for this long is treated as cut.
+    pub idle: Duration,
     /// Total time allowed, including sending the request and reading its body.
     /// `None` disables the total deadline.
     pub total: Option<Duration>,
@@ -75,6 +78,12 @@ impl RequestTimeouts {
                     .value()
                     .unwrap_or(120_000)
             })),
+            idle: Duration::from_millis(
+                limits
+                    .get(LimitName::ProviderIdleTimeoutMs)
+                    .value()
+                    .unwrap_or(DEFAULT_IDLE_TIMEOUT_MS),
+            ),
             total: limits
                 .get(LimitName::ProviderRequestTimeoutMs)
                 .value()
@@ -83,10 +92,17 @@ impl RequestTimeouts {
     }
 }
 
+/// Silence allowed after a stream starts when nothing configures it.
+const DEFAULT_IDLE_TIMEOUT_MS: u64 = 180_000;
+
 impl From<Duration> for RequestTimeouts {
     /// Preserves the head-only budget accepted by earlier transport callers.
     fn from(head: Duration) -> Self {
-        Self { head, total: None }
+        Self {
+            head,
+            idle: Duration::from_millis(DEFAULT_IDLE_TIMEOUT_MS),
+            total: None,
+        }
     }
 }
 
@@ -1280,6 +1296,7 @@ fn feed(
         state.check_request_timeout()?;
         let wait = state
             .head_wait_remaining()
+            .or_else(|| state.idle_wait_remaining())
             .map_or(STREAM_POLL, |remaining| STREAM_POLL.min(remaining));
         let chunk = chunks.recv_timeout(wait);
         state.check_request_timeout()?;
@@ -1290,7 +1307,10 @@ fn feed(
                     return Ok(());
                 }
             }
-            Err(RecvTimeoutError::Timeout) => state.check_head_timeout()?,
+            Err(RecvTimeoutError::Timeout) => {
+                state.check_head_timeout()?;
+                state.check_idle_timeout()?;
+            }
             // The helper has reached the end of the body.
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
         }
@@ -1354,11 +1374,14 @@ struct StreamState<'a> {
     frames: Vec<Event>,
     observe: &'a mut dyn FnMut(&ProviderEvent),
     head_timeout: Duration,
+    idle_timeout: Duration,
     started: Instant,
     request_timeout: Option<Duration>,
     request_started: Instant,
     /// Whether any event has been decoded, which ends the wait for output.
     saw_event: bool,
+    /// When the endpoint last sent any bytes, keep-alive lines included.
+    last_output: Instant,
     /// Receives the raw bytes as they arrive, when the request is traced.
     trace: Option<TraceEntry>,
 }
@@ -1379,10 +1402,12 @@ impl<'a> StreamState<'a> {
             frames: Vec::new(),
             observe,
             head_timeout: timeouts.head,
+            idle_timeout: timeouts.idle,
             started: Instant::now(),
             request_timeout: timeouts.total,
             request_started,
             saw_event: false,
+            last_output: Instant::now(),
             trace,
         }
     }
@@ -1392,6 +1417,7 @@ impl<'a> StreamState<'a> {
         if let Some(entry) = self.trace.as_mut() {
             entry.chunk(chunk);
         }
+        self.last_output = Instant::now();
         self.check_request_timeout()?;
         self.decoder
             .push(chunk, &mut self.frames)
@@ -1411,6 +1437,29 @@ impl<'a> StreamState<'a> {
             return None;
         }
         Some(self.head_timeout.saturating_sub(self.started.elapsed()))
+    }
+
+    /// Once output has started, how long the endpoint may still stay silent.
+    fn idle_wait_remaining(&self) -> Option<Duration> {
+        self.saw_event
+            .then(|| self.idle_timeout.saturating_sub(self.last_output.elapsed()))
+    }
+
+    /// Fails a stream that started and then went silent, as an incomplete
+    /// stream, so what it sent is kept and the request can be tried again
+    /// instead of waiting for the total timeout.
+    fn check_idle_timeout(&self) -> NetResult<()> {
+        if self.idle_wait_remaining() == Some(Duration::ZERO) {
+            return Err(NetError::new(
+                FailureKind::IncompleteStream,
+                format!(
+                    "the endpoint sent nothing for {} s after the stream started",
+                    self.idle_timeout.as_secs_f64().round()
+                ),
+            )
+            .with_hint("raise the provider_idle_timeout_ms limit for a model that pauses longer"));
+        }
+        Ok(())
     }
 
     fn check_head_timeout(&self) -> NetResult<()> {
@@ -1899,6 +1948,7 @@ mod tests {
             &RequestPlan::new("m"),
             RequestTimeouts {
                 head: DEFAULT_HEAD_TIMEOUT,
+                idle: DEFAULT_HEAD_TIMEOUT,
                 total: Some(Duration::from_millis(200)),
             },
             &|| false,
@@ -1982,6 +2032,53 @@ mod tests {
         assert_eq!(err.kind(), FailureKind::Timeout);
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_stream_that_goes_silent_after_starting_is_cut_and_keeps_its_text() {
+        // One event, then nothing: the request fails as an incomplete stream
+        // well before any total deadline, with the delivered text kept.
+        let (_release, released) = std::sync::mpsc::channel::<()>();
+        struct StartedThenSilent {
+            sent: bool,
+            wait: std::sync::mpsc::Receiver<()>,
+        }
+        impl Read for StartedThenSilent {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if !self.sent {
+                    self.sent = true;
+                    let head = br#"data: {"choices":[{"index":0,"delta":{"content":"partial"}}]}
+
+"#;
+                    buf[..head.len()].copy_from_slice(head);
+                    return Ok(head.len());
+                }
+                let _ = self.wait.recv();
+                Ok(0)
+            }
+        }
+        let started = Instant::now();
+        let err = read_stream(
+            Box::new(StartedThenSilent {
+                sent: false,
+                wait: released,
+            }),
+            &crate::chat_completions::ChatCompletions,
+            RequestTimeouts {
+                head: Duration::from_secs(30),
+                idle: Duration::from_millis(150),
+                total: None,
+            },
+            &|| false,
+            &mut |_| {},
+        )
+        .expect_err("a silent stream is cut");
+        assert_eq!(err.kind(), FailureKind::IncompleteStream, "{err}");
+        assert!(err.message().contains("sent nothing"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let partial = err.partial().expect("the delivered text is kept");
+        assert_eq!(partial.text(), "partial");
+    }
+
     /// A response body that sends nothing until the test releases it.
     struct SilentBody(std::sync::mpsc::Receiver<()>);
 
@@ -2050,6 +2147,7 @@ mod tests {
                 &crate::chat_completions::ChatCompletions,
                 RequestTimeouts {
                     head: DEFAULT_HEAD_TIMEOUT,
+                    idle: DEFAULT_HEAD_TIMEOUT,
                     total: Some(Duration::from_millis(100)),
                 },
                 &|| false,
@@ -2332,6 +2430,7 @@ mod tests {
                 &RequestPlan::new("m"),
                 RequestTimeouts {
                     head: DEFAULT_HEAD_TIMEOUT,
+                    idle: DEFAULT_HEAD_TIMEOUT,
                     total: Some(Duration::from_millis(200)),
                 },
                 &|| false,

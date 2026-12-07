@@ -242,6 +242,8 @@ pub enum LimitName {
     SubagentChildren,
     /// Time to wait for a model response head before failing the attempt.
     ProviderHeadTimeoutMs,
+    /// Time a model response may stay silent after it started streaming.
+    ProviderIdleTimeoutMs,
     /// Total time allowed for one model request attempt.
     ProviderRequestTimeoutMs,
     /// Attempts made against a provider before failing the turn.
@@ -313,6 +315,7 @@ impl LimitName {
             Self::ParallelToolCalls,
             Self::SubagentChildren,
             Self::ProviderHeadTimeoutMs,
+            Self::ProviderIdleTimeoutMs,
             Self::ProviderRequestTimeoutMs,
             Self::ProviderMaxAttempts,
             Self::AcpPermissionTimeoutMs,
@@ -364,6 +367,7 @@ impl LimitName {
             Self::ParallelToolCalls => "parallel_tool_calls",
             Self::SubagentChildren => "subagent_children",
             Self::ProviderHeadTimeoutMs => "provider_head_timeout_ms",
+            Self::ProviderIdleTimeoutMs => "provider_idle_timeout_ms",
             Self::ProviderRequestTimeoutMs => "provider_request_timeout_ms",
             Self::ProviderMaxAttempts => "provider_max_attempts",
             Self::AcpPermissionTimeoutMs => "acp_permission_timeout_ms",
@@ -416,6 +420,7 @@ impl LimitName {
             Self::ParallelToolCalls => Budget::Bounded(8),
             Self::SubagentChildren => Budget::Bounded(256),
             Self::ProviderHeadTimeoutMs => Budget::Bounded(120_000),
+            Self::ProviderIdleTimeoutMs => Budget::Bounded(180_000),
             Self::ProviderRequestTimeoutMs => Budget::Bounded(600_000),
             Self::ProviderMaxAttempts => Budget::Bounded(10),
             Self::AcpPermissionTimeoutMs => Budget::Bounded(120_000),
@@ -496,7 +501,7 @@ impl LimitName {
                 min: 0,
                 max: Some(20),
             },
-            Self::ProviderHeadTimeoutMs => Range {
+            Self::ProviderHeadTimeoutMs | Self::ProviderIdleTimeoutMs => Range {
                 min: 1000,
                 max: Some(3_600_000),
             },
@@ -514,6 +519,7 @@ impl LimitName {
     pub const fn unit(self) -> Unit {
         match self {
             Self::ProviderHeadTimeoutMs
+            | Self::ProviderIdleTimeoutMs
             | Self::ProviderRequestTimeoutMs
             | Self::AcpPermissionTimeoutMs
             | Self::McpOperationTimeoutMs
@@ -600,6 +606,9 @@ impl LimitName {
             Self::ParallelToolCalls => "Tool calls executed concurrently within one step.",
             Self::SubagentChildren => "Subagent children one parent session may register.",
             Self::ProviderHeadTimeoutMs => "Time to wait for a model response head.",
+            Self::ProviderIdleTimeoutMs => {
+                "Silence allowed once a model response has started streaming."
+            }
             Self::ProviderRequestTimeoutMs => "Total time allowed for one model request attempt.",
             Self::ProviderMaxAttempts => "Provider attempts before the turn fails.",
             Self::AcpPermissionTimeoutMs => {

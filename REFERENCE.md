@@ -802,9 +802,12 @@ allowed request still lists the tools but forbids calling them and tells the
 model it is the last step, so the run ends with its final answer.
 Transient provider failures retry within each step up to `provider_max_attempts`,
 honoring `Retry-After` or using bounded backoff. Each attempt uses the configured
-`provider_head_timeout_ms` and `provider_request_timeout_ms` deadlines; a
+`provider_head_timeout_ms`, `provider_idle_timeout_ms` and `provider_request_timeout_ms` deadlines; a
 provider's own `head_timeout_ms` under `[providers.<name>]` in the user
 configuration replaces the first, for example for a slow local model.
+A stream that has started and then sends nothing, not even a keep-alive line,
+for `provider_idle_timeout_ms` is treated as cut: what arrived is kept and the
+attempt is retried, instead of waiting for the total deadline.
 The same table takes headers added to every request to that provider; a value
 set there replaces a header the provider requires under the same name:
 

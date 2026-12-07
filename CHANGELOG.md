@@ -325,6 +325,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Fixed
 
+- A model response that started streaming and then went silent held the turn
+  until the total deadline, ten minutes by default. It is now cut after
+  `provider_idle_timeout_ms` (three minutes) without bytes, keeping what
+  arrived, and retried.
 - `rune connect openai --model <id>` failed with "this provider has no default
   endpoint".
 - A long turn stopped getting tool results once it had used its result budget,

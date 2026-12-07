@@ -234,6 +234,7 @@ impl ModelReviewer {
             &plan,
             RequestTimeouts {
                 head: self.timeout,
+                idle: self.timeout,
                 total: self.request_timeout,
             },
             &|| false,
