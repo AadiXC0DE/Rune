@@ -653,6 +653,13 @@ Tab lists their children. Completion only lists names inside the primary or
 configured additional workspace roots, including where symlinks lead.
 Use forward slashes in paths. Slash command completion keeps its existing keys.
 
+`@path` names a file for the model to read. `@path#12`, `@path#12-40` and
+`@path#12-` attach those lines, numbered, to the prompt, so the model does not
+spend a step reading them (at most 400 lines; the block says where the rest
+is). A line that starts with `!` runs a command in the workspace under the same
+policy as the model's commands and hands what it printed to the next prompt;
+`!!` runs it the same way and keeps the output on the screen only.
+
 At the idle prompt, Ctrl-R searches recorded prompts from the current workspace,
 newest first. Type any substring, ignoring case, and use Up/Down to choose a
 match. Enter or Tab restores its exact text into the composer with the caret at

@@ -35,8 +35,12 @@ pub enum Input {
         /// Everything after the name.
         arguments: String,
     },
-    /// A command to run in the workspace, typed after `!`.
+    /// A command to run in the workspace, typed after `!`; what it prints
+    /// goes to the model with the next prompt.
     Shell(String),
+    /// A command typed after `!!`: it runs the same way, and what it prints
+    /// stays on the screen without reaching the model.
+    LocalShell(String),
     /// A note for the workspace `AGENTS.md`, typed after `#`.
     Memory(String),
     /// Nothing to do.
@@ -78,6 +82,9 @@ impl Input {
                     arguments,
                 };
             }
+        }
+        if let Some(rest) = trimmed.strip_prefix("!!") {
+            return Self::LocalShell(rest.trim().to_owned());
         }
         if let Some(rest) = trimmed.strip_prefix('!') {
             return Self::Shell(rest.trim().to_owned());
@@ -631,6 +638,11 @@ mod tests {
         );
         assert_eq!(Input::parse("! ls -la"), Input::Shell("ls -la".to_owned()));
         assert_eq!(Input::parse("!"), Input::Shell(String::new()));
+        assert_eq!(
+            Input::parse("!! git log -3"),
+            Input::LocalShell("git log -3".to_owned())
+        );
+        assert_eq!(Input::parse("!!"), Input::LocalShell(String::new()));
         assert_eq!(
             Input::parse("# always use tabs"),
             Input::Memory("always use tabs".to_owned())

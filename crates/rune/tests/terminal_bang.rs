@@ -65,6 +65,8 @@ fn bang_output_and_hash_notes_reach_the_next_prompt() {
     ] {
         assert!(first.contains(expected), "missing {expected:?} in {first}");
     }
+    // A command typed after `!!` stays on the screen.
+    assert!(!first.contains("LOCAL-ONLY"), "{first}");
     let second = last_user_message(&requests[1].body);
     assert!(
         second.contains("The user added a note to AGENTS.md: always use tabs"),

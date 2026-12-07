@@ -1761,8 +1761,9 @@ impl SessionHost {
     }
 
     /// Runs a command the user typed through the same policy and tool as the
-    /// model's commands, and keeps what it printed for the next prompt.
-    fn run_user_shell(&self, command: &str) {
+    /// model's commands, and, with `carry`, keeps what it printed for the next
+    /// prompt.
+    fn run_user_shell(&self, command: &str, carry: bool) {
         let arguments = serde_json::json!({ "action": "run", "command": command });
         let call = turn::PreparedCall {
             id: String::from("user-shell"),
@@ -1801,7 +1802,7 @@ impl SessionHost {
             output: output.clone(),
             elapsed: started.elapsed(),
         });
-        if ran {
+        if ran && carry {
             lock_value(&self.user_shell).push(user_shell_block(command, &output));
         }
     }
@@ -6066,12 +6067,18 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                 }
                 Ok(Step::Continue)
             }
-            Input::Shell(command) => {
+            Input::Shell(ref command) | Input::LocalShell(ref command) => {
+                let carry = matches!(input, Input::Shell(_));
                 if command.is_empty() {
-                    flush_lines(&host, sink, &[String::from("usage: !<command>")])?;
+                    let usage = if carry {
+                        "usage: !<command>"
+                    } else {
+                        "usage: !!<command>"
+                    };
+                    flush_lines(&host, sink, &[String::from(usage)])?;
                     return Ok(Step::Continue);
                 }
-                let shown = format!("! {command}");
+                let shown = format!("{} {command}", if carry { "!" } else { "!!" });
                 let echo = host.echo_rows(&shown);
                 let (prompt_row, caret) = host.idle_prompt();
                 let painted = host.paint(&echo, None, &prompt_row, &[], caret)?;
@@ -6082,7 +6089,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .push(Entry::user(shown));
                 let job = |_: &mut History| {
-                    host.run_user_shell(&command);
+                    host.run_user_shell(command, carry);
                     Ok(())
                 };
                 let steered = if let Some(input) = line_input {
@@ -8902,9 +8909,16 @@ fn await_submission(
                 host.clear_draft();
                 *lock_value(&host.pending_images) = images;
                 if let Input::Prompt(text) = &input {
-                    for path in mentions(text) {
-                        host.touch(&path);
+                    for mention in mentions(text) {
+                        let (path, range) = split_line_range(&mention);
+                        host.touch(path);
                         host.hint_used(crate::hints::Hint::Mention);
+                        if let Some(range) = range
+                            && let Some(block) =
+                                line_range_block(host.context.workspace(), path, range)
+                        {
+                            lock_value(&host.user_shell).push(block);
+                        }
                     }
                 }
                 return Ok(Some(input));
@@ -9178,6 +9192,82 @@ fn mention_key(
         }
         _ => false,
     }
+}
+
+/// Lines of one file a mention may attach.
+const MAX_MENTION_LINES: usize = 400;
+
+/// Bytes of one file a mention reads to find its lines.
+const MAX_MENTION_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Splits `path#12`, `path#12-40` or `path#12-` into the path and its line
+/// range, first line and optional last line, counted from one. A suffix that
+/// is not a range is part of the path.
+fn split_line_range(mention: &str) -> (&str, Option<(usize, Option<usize>)>) {
+    let Some((path, suffix)) = mention.rsplit_once('#') else {
+        return (mention, None);
+    };
+    let (first, last) = match suffix.split_once('-') {
+        Some((first, "")) => (first, None),
+        Some((first, last)) => (first, Some(last)),
+        None => (suffix, Some(suffix)),
+    };
+    let parse = |text: &str| text.parse::<usize>().ok().filter(|line| *line > 0);
+    match (parse(first), last.map(parse)) {
+        (Some(first), None) => (path, Some((first, None))),
+        (Some(first), Some(Some(last))) if last >= first => (path, Some((first, Some(last)))),
+        _ => (mention, None),
+    }
+}
+
+/// The lines a mention names, as a block that rides on the next prompt, or
+/// `None` when the path is outside the workspace, unreadable or the range is
+/// past its end.
+fn line_range_block(
+    workspace: &Utf8Path,
+    path: &str,
+    (first, last): (usize, Option<usize>),
+) -> Option<String> {
+    use std::io::Read as _;
+    let relative = Utf8Path::new(path);
+    if relative.is_absolute()
+        || relative
+            .components()
+            .any(|part| matches!(part, camino::Utf8Component::ParentDir))
+    {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(workspace.join(relative))
+        .ok()?
+        .take(MAX_MENTION_FILE_BYTES)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let lines: Vec<&str> = text.lines().collect();
+    if first > lines.len() {
+        return None;
+    }
+    let end = last.unwrap_or(lines.len()).min(lines.len());
+    let shown_end = end.min(first.saturating_add(MAX_MENTION_LINES).saturating_sub(1));
+    let mut block = format!("The user attached lines {first} to {shown_end} of {path}:\n```\n");
+    for (number, line) in lines
+        .iter()
+        .enumerate()
+        .take(shown_end)
+        .skip(first.saturating_sub(1))
+    {
+        let _ = writeln!(block, "{:>5}  {line}", number.saturating_add(1));
+    }
+    block.push_str("```");
+    if shown_end < end {
+        let _ = write!(
+            block,
+            "\n(lines {} to {end} were left out; read the file for them)",
+            shown_end.saturating_add(1)
+        );
+    }
+    Some(block)
 }
 
 /// Every path mentioned with `@` at a word start, unquoted.
@@ -26207,6 +26297,75 @@ mod tests {
             ..rune_tools::contract::CheckRun::default()
         });
         output
+    }
+
+    #[test]
+    fn a_mention_suffix_names_a_line_range() {
+        assert_eq!(
+            split_line_range("src/a.rs#12"),
+            ("src/a.rs", Some((12, Some(12))))
+        );
+        assert_eq!(
+            split_line_range("src/a.rs#12-40"),
+            ("src/a.rs", Some((12, Some(40))))
+        );
+        assert_eq!(
+            split_line_range("src/a.rs#12-"),
+            ("src/a.rs", Some((12, None)))
+        );
+        // Anything else is part of the path.
+        for plain in ["src/a.rs", "notes#draft", "a#0", "a#5-2", "a#-3", "a#x-y"] {
+            assert_eq!(split_line_range(plain), (plain, None), "{plain}");
+        }
+    }
+
+    #[test]
+    fn a_line_range_attaches_numbered_lines_from_the_workspace() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_owned()).expect("utf8");
+        std::fs::create_dir(root.join("src")).expect("dir");
+        let body = (1..=10).fold(String::new(), |mut text, n| {
+            let _ = writeln!(text, "line {n}");
+            text
+        });
+        std::fs::write(root.join("src/a.rs"), body).expect("file");
+
+        let block = line_range_block(&root, "src/a.rs", (3, Some(4))).expect("block");
+        assert_eq!(
+            block,
+            "The user attached lines 3 to 4 of src/a.rs:\n```\n    3  line 3\n    4  line 4\n```"
+        );
+        let open = line_range_block(&root, "src/a.rs", (9, None)).expect("to the end");
+        assert!(
+            open.contains("    9  line 9\n   10  line 10\n```"),
+            "{open}"
+        );
+        let clamped = line_range_block(&root, "src/a.rs", (8, Some(99))).expect("clamped");
+        assert!(
+            clamped.starts_with("The user attached lines 8 to 10 of"),
+            "{clamped}"
+        );
+
+        // Past the end, outside the workspace, or missing: nothing is attached.
+        assert_eq!(line_range_block(&root, "src/a.rs", (11, None)), None);
+        assert_eq!(line_range_block(&root, "../a.rs", (1, None)), None);
+        assert_eq!(line_range_block(&root, "missing.rs", (1, None)), None);
+
+        // A long range is cut, and the block says how to get the rest.
+        let long = (1..=1_000).fold(String::new(), |mut text, n| {
+            let _ = writeln!(text, "l{n}");
+            text
+        });
+        std::fs::write(root.join("long.txt"), long).expect("long");
+        let cut = line_range_block(&root, "long.txt", (1, None)).expect("cut");
+        assert!(
+            cut.starts_with("The user attached lines 1 to 400 of long.txt"),
+            "{cut}"
+        );
+        assert!(
+            cut.ends_with("(lines 401 to 1000 were left out; read the file for them)"),
+            "{cut}"
+        );
     }
 
     #[test]
