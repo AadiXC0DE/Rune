@@ -336,14 +336,6 @@ pub fn builtin_rules(mode: &PermissionMode) -> RuleSet {
     builtin_rules_with(mode, false)
 }
 
-/// Returns the shipped rules, with the web tools offered when `web` is set.
-///
-/// Without the configuration the web tools are refused, so a caller that
-/// never consults it cannot reach the network by omission. With them enabled,
-/// a search runs, since it sends only the query, and a fetch asks, since it can
-/// carry anything the turn has read to any host; an approval covers the domain
-/// for the session. Both stay shipped defaults, so any rule someone wrote
-/// outranks them.
 /// Tools that change files.
 const FILE_WRITE_TOOLS: [&str; 4] = ["write_file", "edit_file", "rename_file", "create_directory"];
 
@@ -428,6 +420,13 @@ fn credential_shell_rules(rules: &mut RuleSet) {
     }
     for file in CREDENTIAL_FILES {
         rules.push(Rule::ask("shell", format!("*{file}*"), Layer::Default));
+        if file.contains('/') {
+            rules.push(Rule::ask(
+                "shell",
+                format!("*{}*", file.replace('/', "\\")),
+                Layer::Default,
+            ));
+        }
     }
 }
 
@@ -452,6 +451,14 @@ const EXECUTABLE_CONFIG_PATHS: &[&str] = &[
     ".codex/*",
 ];
 
+/// Returns the shipped rules, with the web tools offered when `web` is set.
+///
+/// Without the configuration the web tools are refused, so a caller that
+/// never consults it cannot reach the network by omission. With them enabled,
+/// a search runs, since it sends only the query, and a fetch asks, since it can
+/// carry anything the turn has read to any host; an approval covers the domain
+/// for the session. Both stay shipped defaults, so any rule someone wrote
+/// outranks them.
 #[must_use]
 pub fn builtin_rules_with(mode: &PermissionMode, web: bool) -> RuleSet {
     let mut rules = RuleSet::new();
@@ -1123,6 +1130,8 @@ mod tests {
             "type C:\\Users\\dev\\.ssh\\id_rsa",
             "cat .npmrc",
             "head -1 /home/dev/.config/gcloud/credentials.db",
+            "type C:\\Users\\dev\\.docker\\config.json",
+            "type %USERPROFILE%\\.cargo\\credentials.toml",
         ] {
             assert_eq!(decide("shell", line), Outcome::Ask, "{line}");
         }
