@@ -2326,20 +2326,23 @@ fn run_upgrade_latest(
 
 /// Removes the binary and, with confirmation, the local state.
 fn run_uninstall(paths: &Paths, launch: &Launch, output: &OutputFlags) -> Result<ExitCode> {
-    let target = match launch.flag("--target") {
+    let named = launch.flag("--target");
+    let target = match named {
         Some(raw) => Utf8PathBuf::from(raw),
         None => install::current_binary()?,
     };
-    let removed_binary = install::remove_binary(&target)?;
+    install::check_removable_binary(&target, named.is_some(), version::CHANNEL)?;
 
     // State is only removed when asked for. A user removing the binary has not
     // necessarily asked to lose their sessions and credentials.
     let keep_state = launch.has_flag("--keep-state");
-    let removed_state = if keep_state || !launch.has_flag("--yes") {
-        false
-    } else {
-        install::remove_state(&paths.state_root)?
-    };
+    let remove_state = !keep_state && launch.has_flag("--yes");
+    // Checked before anything is removed, so a refusal leaves both in place.
+    if remove_state {
+        install::check_removable_state(paths, rune_core::paths::home_directory().as_deref())?;
+    }
+    let removed_binary = install::remove_binary(&target)?;
+    let removed_state = remove_state && install::remove_state(&paths.state_root)?;
 
     if output.json {
         let value = serde_json::json!({

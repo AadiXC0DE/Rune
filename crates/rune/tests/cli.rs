@@ -61,6 +61,28 @@ struct Output {
 }
 
 #[test]
+fn uninstall_never_removes_the_build_it_runs_from() {
+    // A copy, so a broken guard deletes nothing the other tests run.
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let name = format!("rune{}", std::env::consts::EXE_SUFFIX);
+    let built = dir.path().join("target").join("debug").join(&name);
+    std::fs::create_dir_all(built.parent().expect("parent")).expect("dir");
+    std::fs::copy(binary().with_file_name(&name), &built).expect("copy");
+    let output = Command::new(&built)
+        .args(["uninstall", "--json"])
+        .env("RUNE_RELEASES_API", support::NO_RELEASE_LOOKUP)
+        .env("RUNE_HOME", dir.path().join("state"))
+        .env("XDG_CONFIG_HOME", dir.path().join("config"))
+        .env("XDG_DATA_HOME", dir.path().join("data"))
+        .output()
+        .expect("run binary");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("development build"), "{stderr}");
+    assert!(built.exists(), "the build was removed");
+}
+
+#[test]
 fn version_prints_one_line_and_exits_zero() {
     let out = run(&["--version"]);
     assert_eq!(out.status, Some(0), "stderr: {}", out.stderr);
