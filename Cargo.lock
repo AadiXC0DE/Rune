@@ -1035,6 +1035,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-capi"
+version = "0.1.17"
+dependencies = [
+ "camino",
+ "rune-acp",
+ "rune-context",
+ "rune-core",
+ "rune-net",
+ "rune-testkit",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "rune-context"
 version = "0.1.17"
 dependencies = [

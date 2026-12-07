@@ -1153,6 +1153,13 @@ limit syscalls and, for Linux PTY sessions, `setsid` and controlling-terminal
 setup, no allocation or locks, and an error returned if setup fails. This site
 is excluded on non-Unix targets.
 
+The C library has unsafe FFI sites in its
+[exported entry points](crates/rune-capi/src/lib.rs): each reads borrowed
+NUL-terminated strings, takes back a handle it boxed in `rune_open`, or calls
+the host's callback. A panic is caught at every entry point and never unwinds
+into the host. The contracts are in
+[`rune.h`](crates/rune-capi/include/rune.h).
+
 The WASM module has separate unsafe FFI sites in its
 [page imports and exported entry points](crates/rune-web/src/exports.rs),
 compiled only for [WASM targets](crates/rune-web/src/lib.rs). Imports pass raw
@@ -1456,6 +1463,22 @@ key that stored.
 outside the standard library. It drives `rune rpc`: sessions, streamed events,
 steering, cancel, fork, approvals answered by a callback, and tools written as
 plain Python functions whose signatures become their schemas. See its README.
+
+### C and other languages
+
+`crates/rune-capi` builds a shared and a static library (`rune_capi`) that run
+the same server in process, for hosts in C, C#, Swift, Go, Zig, or Python
+through `ctypes`. The interface is JSON in and JSON out: `rune_open` takes the
+endpoint, key, model, workspace and mode as one JSON object, `rune_send` hands
+the server one JSON-RPC message, and a callback set with `rune_set_callback`
+receives every message the server writes, on a Rune thread. The protocol is the
+one below, so a host answers `_rune/tool/call` and `session/request_permission`
+with `rune_send`. [`include/rune.h`](crates/rune-capi/include/rune.h) documents
+each function and who owns each pointer.
+
+```sh
+cargo build --release -p rune-capi
+```
 
 ### Tools your program runs
 

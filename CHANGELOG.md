@@ -6,6 +6,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Added
 
+- `rune-capi`, a C library (`include/rune.h`) that runs the protocol server in
+  process: JSON-RPC messages go in through `rune_send` and come back through a
+  callback, so C, C#, Swift, Go, Zig and Python `ctypes` hosts embed Rune with
+  the same protocol `rune rpc` speaks.
 - Prompt caching: Anthropic requests mark the tool list, the system text and the
   newest message with `cache_control`; Responses requests send a
   `prompt_cache_key` derived from the instructions and tools. The context meter
