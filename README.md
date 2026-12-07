@@ -37,6 +37,10 @@ them pass without editing them, then uploads the JSON result and the
 review. It is advisory: the review is prose with no machine-readable severity,
 so the hook never blocks a commit. See [`examples/hooks/pre-commit`](examples/hooks/pre-commit).
 
+**Reviewing pull requests and attempting issues on GitHub.** A composite action
+reviews a pull request with inline comments by severity, or turns an issue into a
+pull request, under a spending limit. See [`packaging/github-action/`](packaging/github-action/).
+
 **Batch changes across repositories.** A shell loop runs one bounded
 `rune ask --json` in each repository and saves each result, exiting 1 if
 any run did not end with `end_turn`. See [`examples/batch/each-repo.sh`](examples/batch/each-repo.sh).

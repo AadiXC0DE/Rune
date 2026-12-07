@@ -14,6 +14,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - A Network page in the documentation lists every host Rune can contact, when,
   what it sends and the setting that turns it off, and a check fails when the
   source names a host the page does not.
+- A GitHub action in `packaging/github-action`: `mode: review` posts a pull
+  request review with inline comments by severity, and `mode: issue` changes
+  the code for an issue and opens a pull request with the run's steps and cost.
+  Both run under `max-cost`, and a run that does not finish comments and fails.
 - `rune ask --json` reports `counters`: the first request's input tokens,
   tool-result bytes, failed edits, refusals, polls of running commands,
   subagents, compactions and cleared results, so two configurations can be
