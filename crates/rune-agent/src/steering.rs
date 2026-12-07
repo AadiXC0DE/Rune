@@ -54,9 +54,14 @@ pub struct Steering {
 }
 
 /// A cancellation flag shared with everything working on a turn.
+///
+/// A flag made with [`Cancellation::child`] also reads as cancelled when its
+/// parent is, while cancelling it leaves the parent running: one delegated
+/// piece of work can be stopped without stopping the turn that started it.
 #[derive(Clone, Debug, Default)]
 pub struct Cancellation {
     flag: Arc<AtomicBool>,
+    parent: Option<Box<Cancellation>>,
 }
 
 impl Cancellation {
@@ -66,17 +71,37 @@ impl Cancellation {
         Self::default()
     }
 
+    /// Returns a flag that is cancelled when this one is, and that can also be
+    /// cancelled on its own.
+    #[must_use]
+    pub fn child(&self) -> Self {
+        Self {
+            flag: Arc::new(AtomicBool::new(false)),
+            parent: Some(Box::new(self.clone())),
+        }
+    }
+
     /// Requests cancellation.
     ///
     /// Idempotent, because a second interrupt while the first is being handled
-    /// is normal.
+    /// is normal. A child flag is cancelled alone; its parent keeps running.
     pub fn cancel(&self) {
         self.flag.store(true, Ordering::SeqCst);
     }
 
-    /// Returns true when cancellation was requested.
+    /// Returns true when cancellation was requested, here or on a parent.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+            || self
+                .parent
+                .as_ref()
+                .is_some_and(|parent| parent.is_cancelled())
+    }
+
+    /// Returns true when this flag itself was cancelled, rather than a parent.
+    #[must_use]
+    pub fn is_cancelled_here(&self) -> bool {
         self.flag.load(Ordering::SeqCst)
     }
 
@@ -259,6 +284,25 @@ mod tests {
         let cancellation = Cancellation::new();
         assert!(!cancellation.is_cancelled());
         assert!(cancellation.check().is_ok());
+    }
+
+    #[test]
+    fn a_child_flag_follows_its_parent_but_stops_alone() {
+        let parent = Cancellation::new();
+        let child = parent.child();
+        let sibling = parent.child();
+        child.cancel();
+        assert!(child.is_cancelled());
+        assert!(child.is_cancelled_here());
+        assert!(!parent.is_cancelled());
+        assert!(!sibling.is_cancelled());
+        parent.cancel();
+        assert!(sibling.is_cancelled());
+        assert!(!sibling.is_cancelled_here());
+        assert!(sibling.check().is_err());
+        parent.reset();
+        assert!(!sibling.is_cancelled());
+        assert!(child.is_cancelled());
     }
 
     #[test]
