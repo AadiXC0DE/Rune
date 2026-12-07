@@ -6,6 +6,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Added
 
+- `examples/hooks/notify.py`, a notification hook that shows a desktop
+  notification when a turn needs approval or ends, or pushes to a phone through
+  an ntfy topic or a chat webhook named in its argv.
 - A tool call a model writes as text, which local servers return when their
   parser does not match the model's template, now runs as a call instead of
   ending the turn: a `<tool_call>` object or a `<function=...>` block, with

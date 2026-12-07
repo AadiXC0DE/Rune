@@ -11,6 +11,7 @@ and each one is run by the tests below against a scripted endpoint.
 | [`../crates/rune-sdk/examples/host_tool.rs`](../crates/rune-sdk/examples/host_tool.rs) | An in-process `Agent` with one `HostTool`; endpoint and key from the environment |
 | [`ci/fix-failing-tests.yml`](ci/fix-failing-tests.yml) | A workflow that asks Rune to fix failing tests and uploads the session record |
 | [`hooks/pre-commit`](hooks/pre-commit) | An advisory git hook that runs `rune review` with a spending limit |
+| [`hooks/notify.py`](hooks/notify.py) | A `notification` hook: a desktop notification when Rune needs approval or finishes, or a phone push through an ntfy topic or a chat webhook you name |
 | [`batch/each-repo.sh`](batch/each-repo.sh) | One bounded `rune ask --json` per repository |
 | [`acp/`](acp/) | ACP client entries: Zed and a generic one |
 

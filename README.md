@@ -1586,6 +1586,10 @@ when a turn is about to end by itself and can continue it at most three times
 in a row; a tool call resets the count. `turn_end` text and `post_tool` output
 are cut at 16 KiB and have credentials removed. Notification hooks run in the
 background in an interactive session, so a slow one never delays the terminal.
+[`examples/hooks/notify.py`](examples/hooks/notify.py) is a ready
+`notification` hook: a desktop notification on Windows, macOS and Linux when a
+turn waits for approval or ends, or a phone push through an ntfy topic or a
+chat webhook when its argv names one.
 
 A hook fails when it cannot start, passes its deadline, exits nonzero, prints
 something that is not an accepted reply, or prints too much. A failure denies
