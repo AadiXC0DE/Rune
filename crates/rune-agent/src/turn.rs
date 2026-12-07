@@ -1273,7 +1273,9 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
     // Requests that returned a response, which is what a failed turn reports
     // as its steps: a step that failed is not counted.
     let mut completed: u32 = 0;
-    // Tool-result bytes this turn has retained, shared across its steps.
+    // Tool-result bytes this turn has retained, shared across its steps. It is
+    // lowered before each batch to what the history still holds, so results a
+    // compaction or prune removed give their share of the budget back.
     let mut result_bytes: usize = 0;
     // The latest step's answer, kept so a turn stopped at the step limit still
     // returns what the model said in its last step.
@@ -1739,6 +1741,8 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
         } else {
             Vec::new()
         };
+        // The turn's results can hold no more than the history keeps in all.
+        result_bytes = result_bytes.min(history.tool_result_bytes());
         let (mut results, stalled) = if last_step {
             let refused = pending_calls
                 .iter()

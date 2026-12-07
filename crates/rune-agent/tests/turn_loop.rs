@@ -3378,6 +3378,45 @@ fn encode_request_matches_the_transport_body() {
     assert_eq!(estimate.serialized_bytes, encoded.len() as u64);
 }
 
+#[test]
+fn a_kept_tail_of_small_results_encodes_near_its_token_budget() {
+    // A long run of calls with empty results is almost all envelope: ids,
+    // roles and field names. The tail a compaction keeps must measure that,
+    // or a tail sized at 4,800 tokens encodes to several times as much.
+    let mut history = rune_agent::History::new();
+    history.push_user("keep reading");
+    for step in 0..500 {
+        let id = rune_core::id::ToolCallId::new(format!("call_{step}")).expect("id");
+        history.push_assistant(vec![rune_net::message::ContentPart::ToolCall {
+            id: id.clone(),
+            name: "read_file".to_owned(),
+            arguments: format!("{{\"path\":\"src/file_{step}.rs\"}}"),
+        }]);
+        history.push_tool_results(vec![rune_net::message::ContentPart::ToolResult {
+            id,
+            name: "read_file".to_owned(),
+            content: String::new(),
+            is_error: false,
+        }]);
+    }
+    let keep_tokens = 4_800_u64;
+    let start = history.tail_start(keep_tokens).expect("a tail");
+    let mut tail = history.clone();
+    tail.keep_from(start);
+    assert!(tail.len() >= 100, "the tail kept only {} turns", tail.len());
+    let mut plan = rune_net::provider::RequestPlan::new("test-model");
+    plan.messages = tail.to_messages();
+    let body = rune_net::chat_completions::ChatCompletions
+        .build_request(&plan)
+        .expect("body");
+    let encoded = serde_json::to_string(&body).expect("json").len() as u64;
+    let budget = keep_tokens * rune_agent::tokens::DEFAULT_BYTES_PER_TOKEN;
+    assert!(
+        encoded <= budget + budget / 5,
+        "a {keep_tokens}-token tail encoded to {encoded} bytes"
+    );
+}
+
 /// A summarizer reply in the checkpoint shape.
 const CHECKPOINT_SUMMARY: &str = "## Goal\n- read five files\n## Constraints\n- none\n## Decisions\n- none\n## State\n### Done\n- all five files were read\n### In progress\n- none\n### Blocked\n- none\n## Next steps\n- report what the files contain\n## Files that matter\n- 1.rs to 5.rs, the files the user asked for\n## Facts to keep\n- none";
 
@@ -3442,6 +3481,47 @@ fn an_overflow_compacts_and_resends_the_step() {
         body.to_string().contains("<conversation-checkpoint>"),
         "{body}"
     );
+    history.validate().expect("valid history");
+}
+
+#[test]
+fn a_compaction_gives_the_turn_result_budget_back() {
+    // Five 1,000-byte results fill most of a 5,500-byte budget; the compaction
+    // then drops all but the last, so the sixth result must arrive whole
+    // rather than cut to the 500 bytes the old running total left.
+    let endpoint = MockEndpoint::start(overflow_scripts(vec![
+        Script::text(CHECKPOINT_SUMMARY),
+        Script::tool_call("c6", "read_file", r#"{"path":"6.rs"}"#),
+        Script::text("finished"),
+    ]));
+    let content = "z".repeat(1000);
+    let mut host = single_attempt(
+        TestHost::new(endpoint)
+            .with_tools(vec![read_tool()])
+            .with_tool_response(ToolOutput::success(content.clone())),
+    );
+    host.compacts = true;
+    for (name, value) in [
+        (rune_core::LimitName::CompactionKeepTokens, 0),
+        (rune_core::LimitName::MaxTurnResultBytes, 5_500),
+    ] {
+        host.limits
+            .set(
+                name,
+                rune_core::budget::Budget::Bounded(value),
+                rune_core::config::Layer::CommandLine,
+            )
+            .expect("limit");
+    }
+    let mut history = rune_agent::History::new();
+    history.push_user("read six files");
+    let outcome = run_turn(&mut history, &host).expect("turn");
+    assert_eq!(outcome.stop_reason, StopReason::Completed);
+    assert_eq!(outcome.calls.len(), 6);
+    for call in &outcome.calls {
+        assert_eq!(call.output.text, content, "{}", call.call.id);
+    }
+    assert!(history.tool_result_bytes() <= 5_500);
     history.validate().expect("valid history");
 }
 

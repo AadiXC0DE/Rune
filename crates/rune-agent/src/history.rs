@@ -100,6 +100,12 @@ impl Turn {
     }
 
     /// Estimates the byte size of this turn's content.
+    ///
+    /// Calls and results also count the envelope each one adds to a request
+    /// (its id, role and field names), because a long run of small calls is
+    /// mostly envelope: counting content alone made a tail of empty results
+    /// look several times smaller than the request it produced. An image
+    /// counts as the tokens it is charged.
     #[must_use]
     pub fn byte_len(&self) -> usize {
         let mut total: usize = 0;
@@ -107,17 +113,40 @@ impl Turn {
             total = total.saturating_add(match part {
                 ContentPart::Text { text } | ContentPart::Reasoning { text } => text.len(),
                 ContentPart::ToolCall {
-                    arguments, name, ..
-                } => arguments.len().saturating_add(name.len()),
-                ContentPart::ToolResult { content, name, .. } => {
-                    content.len().saturating_add(name.len())
-                }
-                ContentPart::Image { .. } => 0,
+                    id,
+                    arguments,
+                    name,
+                } => arguments
+                    .len()
+                    .saturating_add(name.len())
+                    .saturating_add(id.as_str().len())
+                    .saturating_add(TOOL_CALL_ENVELOPE_BYTES),
+                ContentPart::ToolResult {
+                    id, content, name, ..
+                } => content
+                    .len()
+                    .saturating_add(name.len())
+                    .saturating_add(id.as_str().len())
+                    .saturating_add(TOOL_RESULT_ENVELOPE_BYTES),
+                ContentPart::Image { .. } => IMAGE_BYTES,
             });
         }
         total
     }
 }
+
+/// Request bytes one tool call adds beyond its id, name and arguments: the
+/// call object's field names, plus a share of the assistant message holding
+/// it. Measured on chat-completions bodies, the most verbose dialect.
+const TOOL_CALL_ENVELOPE_BYTES: usize = 96;
+
+/// Request bytes one tool result adds beyond its id, name and content: the
+/// message that carries it and its field names.
+const TOOL_RESULT_ENVELOPE_BYTES: usize = 48;
+
+/// Bytes an image counts as: the tokens it is charged, at the working rate.
+const IMAGE_BYTES: usize =
+    (crate::tokens::IMAGE_TOKENS * crate::tokens::DEFAULT_BYTES_PER_TOKEN) as usize;
 
 /// The conversation history.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -657,6 +686,22 @@ impl History {
         self.turns.iter().fold(pinned_bytes, |total, turn| {
             total.saturating_add(turn.byte_len())
         })
+    }
+
+    /// Returns the bytes of tool-result content the history holds now.
+    ///
+    /// Compaction and pruning lower this, so it is what a result budget
+    /// should be measured against rather than everything ever appended.
+    #[must_use]
+    pub fn tool_result_bytes(&self) -> usize {
+        self.turns
+            .iter()
+            .flat_map(|turn| turn.parts.iter())
+            .filter_map(|part| match part {
+                ContentPart::ToolResult { content, .. } => Some(content.len()),
+                _ => None,
+            })
+            .fold(0_usize, usize::saturating_add)
     }
 
     /// Returns the reported input of the latest completed request.
@@ -1466,7 +1511,8 @@ mod tests {
     #[test]
     fn a_long_single_prompt_keeps_a_tail_that_starts_at_an_assistant_step() {
         // The only user turn opens the conversation. Calls are at seq 2i + 2
-        // and their 101-token results at 2i + 3.
+        // and count 26 tokens with their envelope; their results, at 2i + 3,
+        // count 113.
         let mut history = History::new();
         history.push_user("do everything");
         for index in 0..10 {
@@ -1478,14 +1524,14 @@ mod tests {
             text: "done".to_owned(),
         }]);
 
-        // 250 tokens are reached at the result at seq 17; the tail starts at
+        // 250 tokens are reached at the result at seq 19; the tail starts at
         // its call.
         let start = history.tail_start(250).expect("a tail");
-        assert_eq!(start, 16);
+        assert_eq!(start, 18);
         assert_eq!(role_at(&history, start), Role::Assistant);
 
         history.replace_with_summary("summary", start);
-        assert_eq!(history.len(), 8);
+        assert_eq!(history.len(), 6);
         history.validate().expect("still valid");
     }
 
