@@ -298,8 +298,8 @@ mod tests {
         assert_eq!(
             error.hint(),
             Some(
-                "known keys are goal, map, meter, overlay, prompt, question_nudge, run_note, \
-                 snapshot, test_guard"
+                "known keys are goal, map, meter, output_cap, overlay, prompt, question_nudge, \
+                 run_note, snapshot, test_guard"
             )
         );
         assert_eq!(error.field(), Some("RUNE_EXPERIMENT"));
