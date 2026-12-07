@@ -102,15 +102,57 @@ impl Command {
     ///
     /// `$ARGUMENTS` becomes every argument joined by a space. `$1` through `$9`
     /// become the positional arguments, and a trailing `:default` in the
-    /// placeholder supplies a value when that position is absent.
+    /// placeholder supplies a value when that position is absent. `{{name}}`
+    /// becomes the value of a `name=value` argument, or the default in
+    /// `{{name:default}}`; such arguments are not positional and are left out
+    /// of `$ARGUMENTS`. The body is read once, so a value is never expanded
+    /// again.
     pub fn expand(&self, arguments: &[String]) -> Result<String> {
+        let names = named_placeholders(&self.body);
+        let mut named = BTreeMap::new();
+        let mut positional: Vec<String> = Vec::with_capacity(arguments.len());
+        for argument in arguments {
+            match argument.split_once('=') {
+                Some((key, value)) if names.contains(key) => {
+                    named.insert(key.to_owned(), value.to_owned());
+                }
+                _ => positional.push(argument.clone()),
+            }
+        }
+        let arguments = positional.as_slice();
         let joined = arguments.join(" ");
         let mut out = String::with_capacity(self.body.len().saturating_add(joined.len()));
 
         let mut rest = self.body.as_str();
-        while let Some(index) = rest.find('$') {
+        while let Some(index) = rest.find(['$', '{']) {
             out.push_str(&rest[..index]);
             rest = &rest[index..];
+
+            if rest.starts_with('{') {
+                if let Some((name, default, length)) = parse_named(rest) {
+                    let value = named
+                        .get(name)
+                        .map(String::as_str)
+                        .filter(|value| !value.is_empty())
+                        .or(default);
+                    let Some(value) = value else {
+                        return Err(RuneError::new(
+                            ErrorCode::MissingField,
+                            format!("command `/{}` needs argument `{name}`", self.name),
+                        )
+                        .with_hint(format!(
+                            "pass it as `{name}=<value>`, as in `/{} {name}=<value>`",
+                            self.name
+                        )));
+                    };
+                    out.push_str(value);
+                    rest = &rest[length..];
+                } else {
+                    out.push('{');
+                    rest = &rest[1..];
+                }
+                continue;
+            }
 
             if let Some(after) = rest.strip_prefix("$ARGUMENTS") {
                 out.push_str(&joined);
@@ -175,6 +217,71 @@ impl Command {
         }
         Ok(out)
     }
+}
+
+/// Reads a `{{name}}` or `{{name:default}}` placeholder at the start of
+/// `text`: the name, the default, and the placeholder's length in bytes. A
+/// name is a letter or `_` followed by letters, digits, `_` or `-`.
+fn parse_named(text: &str) -> Option<(&str, Option<&str>, usize)> {
+    let inner = text.strip_prefix("{{")?;
+    let end = inner.find("}}")?;
+    let body = &inner[..end];
+    let (name, default) = match body.split_once(':') {
+        Some((name, default)) => (name, Some(default)),
+        None => (body, None),
+    };
+    let mut chars = name.chars();
+    let valid = chars
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-');
+    if !valid || default.is_some_and(|default| default.contains(['{', '}'])) {
+        return None;
+    }
+    Some((name, default, end.saturating_add(4)))
+}
+
+/// A hint built from a body's named placeholders, in the order they first
+/// appear: `issue=<value>` for a required one and `[branch=<value>]` for one
+/// with a default. `None` when the body names none.
+fn named_hint(body: &str) -> Option<String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut parts = Vec::new();
+    let mut rest = body;
+    while let Some(index) = rest.find("{{") {
+        rest = &rest[index..];
+        match parse_named(rest) {
+            Some((name, default, length)) => {
+                if seen.insert(name) {
+                    parts.push(if default.is_some() {
+                        format!("[{name}=<value>]")
+                    } else {
+                        format!("{name}=<value>")
+                    });
+                }
+                rest = &rest[length..];
+            }
+            None => rest = &rest[2..],
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+/// The names of every `{{name}}` placeholder in a body.
+fn named_placeholders(body: &str) -> std::collections::BTreeSet<String> {
+    let mut names = std::collections::BTreeSet::new();
+    let mut rest = body;
+    while let Some(index) = rest.find("{{") {
+        rest = &rest[index..];
+        match parse_named(rest) {
+            Some((name, _, length)) => {
+                names.insert(name.to_owned());
+                rest = &rest[length..];
+            }
+            None => rest = &rest[2..],
+        }
+    }
+    names
 }
 
 /// Reads a `:default` suffix from the text following a positional placeholder.
@@ -335,7 +442,7 @@ fn load_one(
     out.commands.push(Command {
         name: name.to_owned(),
         description: description.trim().to_owned(),
-        argument_hint: frontmatter.argument_hint,
+        argument_hint: frontmatter.argument_hint.or_else(|| named_hint(&body)),
         body,
         model: frontmatter.model,
         ignored,
@@ -609,6 +716,65 @@ mod tests {
         let path = root.join(relative);
         std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
         std::fs::write(path, contents).expect("write");
+    }
+
+    #[test]
+    fn named_placeholders_take_name_value_arguments_and_defaults() {
+        let fix = command(
+            "fix",
+            "Fix {{issue}} on {{branch:main}} in {{file}}; notes: $ARGUMENTS",
+        );
+        let expanded = fix
+            .expand(&[
+                "issue=#42".to_owned(),
+                "file=src/lib.rs".to_owned(),
+                "be".to_owned(),
+                "quick".to_owned(),
+            ])
+            .expect("expanded");
+        assert_eq!(expanded, "Fix #42 on main in src/lib.rs; notes: be quick");
+        let overridden = fix
+            .expand(&[
+                "issue=1".to_owned(),
+                "branch=dev".to_owned(),
+                "file=a".to_owned(),
+            ])
+            .expect("expanded");
+        assert_eq!(overridden, "Fix 1 on dev in a; notes: ");
+    }
+
+    #[test]
+    fn a_hint_is_built_from_named_placeholders_when_none_is_given() {
+        assert_eq!(
+            named_hint("Fix {{issue}} on {{branch:main}}, then {{issue}} again"),
+            Some("issue=<value> [branch=<value>]".to_owned())
+        );
+        assert_eq!(named_hint("Fix $1"), None);
+    }
+
+    #[test]
+    fn a_missing_named_argument_is_refused_with_how_to_pass_it() {
+        let err = command("fix", "Fix {{issue}}")
+            .expand(&[])
+            .expect_err("needs issue");
+        assert_eq!(err.code(), ErrorCode::MissingField);
+        assert!(err.message().contains("needs argument `issue`"), "{err}");
+        assert!(
+            err.hint()
+                .is_some_and(|hint| hint.contains("issue=<value>")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn values_and_unknown_braces_are_left_as_written() {
+        // A value that looks like a placeholder is not expanded again, an
+        // argument whose key is not a placeholder stays positional, and braces
+        // that are not a placeholder are kept.
+        let expanded = command("say", "{{word}} $1 {not} {{ spaced }} {{a:b{c}}")
+            .expand(&["word=$2 {{word}}".to_owned(), "x=y".to_owned()])
+            .expect("expanded");
+        assert_eq!(expanded, "$2 {{word}} x=y {not} {{ spaced }} {{a:b{c}}");
     }
 
     #[test]

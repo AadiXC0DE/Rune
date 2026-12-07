@@ -1036,6 +1036,11 @@ appear alongside builtins in slash-command completion, with descriptions and
 argument hints. Up/Down selects a candidate; Tab or Enter completes a partial
 name. Enter on the complete name shows its expanded prompt for review.
 Arguments follow shell quoting, so `/fix "two words" three` passes two arguments.
+In the body, `$ARGUMENTS` is every argument, `$1` to `$9` one each (`$1:main`
+gives a default), and `{{name}}` the value of a `name=value` argument
+(`{{name:main}}` gives a default); `name=value` arguments are not counted as
+positional. A command without an `argument-hint` gets one from its named
+placeholders, such as `issue=<value> [branch=<value>]`.
 Files in `.claude/commands` load too. Of the frontmatter, `description`,
 `argument-hint` and `model` are honoured; `model` applies to the one turn the
 command prepares. Every other key, `` !`command` `` lines and `@file` references
