@@ -419,9 +419,10 @@ refused. Invalid callbacks may be retried until the original deadline; a
 state-matched callback consumes the flow even if exchange or storage fails.
 `load(&metadata, client_id)` returns tokens with explicit credential accessors
 and redacted debug output. `expires_in()` is the lifetime reported at exchange,
-not the remaining lifetime at load. Discovery, client registration, browser
-launch, and token refresh remain host responsibilities; the CLI does not yet
-offer OAuth login.
+not the remaining lifetime at load. A host that embeds these APIs handles
+discovery, client registration, browser launch and token refresh itself; the
+CLI does this for a configured HTTP server with `rune mcp login <server>` and
+`rune mcp logout <server>`.
 
 The web tools are on by default. `web_search` sends the query to a keyless
 search page and runs without asking. `web_fetch` asks before it reaches a domain
