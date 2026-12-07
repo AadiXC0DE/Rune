@@ -29,6 +29,7 @@ Accepted anywhere on the command line.
 | `--fast` | Request fast mode where the provider supports it. |
 | `--no-fast` | Disable fast mode for this process. |
 | `--permission-mode <mode>` | Override the permission mode: ask, auto, full-access. |
+| `--agent <name>` | Start with an agent profile from .rune/agents or the user agents directory. |
 | `--limit <name=value>` | Override one limit. Repeatable. Use off to disable a limit. |
 | `--add-dir <path>` | Add a workspace directory for this process. Repeatable. |
 | `--no-additional-dirs` | Ignore saved additional directories for this process. |
@@ -274,6 +275,14 @@ Show, read or change the configuration and where each value came from
 ### `rune keys [--json]`
 
 List the key actions, their keys, and the file that rebinds them
+
+| Flag | Description |
+|---|---|
+| `--json` | Emit JSON. |
+
+### `rune agents [--json]`
+
+List agent profiles and subagent roles with the file each comes from
 
 | Flag | Description |
 |---|---|

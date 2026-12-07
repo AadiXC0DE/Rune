@@ -3658,3 +3658,102 @@ fn traces_redact_the_key() {
             .contains("[redacted credential]")
     );
 }
+
+/// Runs `rune agents` in a workspace with profiles and roles of every kind.
+fn agents(args: &[&str]) -> Output {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let workspace = dir.path().join("work");
+    let project = workspace.join(".rune").join("agents");
+    std::fs::create_dir_all(&project).expect("project agents");
+    let user = dir.path().join("config").join("rune").join("agents");
+    std::fs::create_dir_all(&user).expect("user agents");
+    std::fs::write(
+        project.join("reviewer.md"),
+        "---\ndescription: Reviews changes\ntools: read_file\n---\nReview only.\n",
+    )
+    .expect("profile");
+    std::fs::write(
+        project.join("reviewer.json"),
+        r#"{"instructions":"Old role.","tools":["read_file"]}"#,
+    )
+    .expect("shadowed role");
+    std::fs::write(
+        project.join("scout.json"),
+        r#"{"instructions":"Scout.","tools":["read_file"]}"#,
+    )
+    .expect("role");
+    std::fs::write(
+        project.join("yolo.md"),
+        "---\ndescription: Everything\npermission_mode: full-access\n---\n",
+    )
+    .expect("refused profile");
+    std::fs::write(
+        user.join("fast.md"),
+        "---\ndescription: Quick answers\nmodel: small\n---\n",
+    )
+    .expect("user profile");
+    let output = Command::new(binary())
+        .arg("agents")
+        .args(args)
+        .current_dir(&workspace)
+        .env("RUNE_RELEASES_API", support::NO_RELEASE_LOOKUP)
+        .env("RUNE_HOME", dir.path().join("state"))
+        .env("XDG_CONFIG_HOME", dir.path().join("config"))
+        .env("XDG_DATA_HOME", dir.path().join("data"))
+        .output()
+        .expect("run binary");
+    Output {
+        status: output.status.code(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+#[test]
+fn agents_lists_profiles_and_roles_with_their_sources() {
+    let out = agents(&["--json"]);
+    assert_eq!(out.status, Some(0), "{}", out.stderr);
+    let listing: serde_json::Value = serde_json::from_str(&out.stdout).expect("JSON");
+    let rows = listing["agents"].as_array().expect("agents");
+    let summary: Vec<(&str, &str, &str)> = rows
+        .iter()
+        .map(|row| {
+            (
+                row["name"].as_str().expect("name"),
+                row["kind"].as_str().expect("kind"),
+                row["origin"].as_str().expect("origin"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("fast", "profile", "user"),
+            ("reviewer", "profile", "project"),
+            ("reviewer", "role", "project"),
+            ("scout", "role", "project"),
+        ]
+    );
+    assert!(
+        rows[1]["source"]
+            .as_str()
+            .is_some_and(|source| source.ends_with("reviewer.md")),
+        "{rows:?}"
+    );
+    assert!(
+        rows[2]["shadowed_by"]
+            .as_str()
+            .is_some_and(|source| source.ends_with("reviewer.md")),
+        "{rows:?}"
+    );
+    let diagnostics = listing["diagnostics"].to_string();
+    assert!(diagnostics.contains("full-access"), "{diagnostics}");
+    assert!(diagnostics.contains("is used instead of"), "{diagnostics}");
+
+    let out = agents(&[]);
+    assert_eq!(out.status, Some(0), "{}", out.stderr);
+    assert!(out.stdout.contains("Reviews changes"), "{}", out.stdout);
+    assert!(out.stdout.contains("Quick answers"), "{}", out.stdout);
+    assert!(out.stdout.contains("scout"), "{}", out.stdout);
+    assert!(out.stdout.contains("warning: "), "{}", out.stdout);
+}

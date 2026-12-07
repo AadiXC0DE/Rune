@@ -2834,3 +2834,65 @@ fn a_printed_api_key_never_reaches_the_journal() {
     );
     assert!(!String::from_utf8_lossy(&output.stdout).contains(key));
 }
+
+#[test]
+fn ask_with_an_agent_profile_sets_the_model_tools_and_prompt_tail() {
+    let (output, dir, requests) = run_responses_fixture_command(
+        vec![completion_response(&json!({"content": "ok"}), "stop")],
+        Some("--json"),
+        true,
+        None,
+        (&["--agent", "reviewer", "ask"], &[]),
+        |dir, _| {
+            let agents = dir.path().join(".rune/agents");
+            std::fs::create_dir_all(&agents).expect("agents directory");
+            std::fs::write(
+                agents.join("reviewer.md"),
+                "---\ndescription: Reviews without editing\nmodel: profile-model\ntools: [read_file]\n---\nPROFILE_BODY_MARKER: review only.\n",
+            )
+            .expect("profile");
+        },
+    );
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert_eq!(request["model"], "profile-model");
+    assert_eq!(offered_tools(request), ["read_file"]);
+
+    // The instructions are the ones `rune prompt --show` reports, byte for
+    // byte, with the profile body after them.
+    let shown = isolated_command(&dir)
+        .args(["prompt", "--show"])
+        .output()
+        .expect("inspect resolved prompt");
+    assert!(shown.status.success(), "{shown:?}");
+    let shown = String::from_utf8(shown.stdout).expect("UTF-8 prompt");
+    assert!(!shown.contains("PROFILE_BODY_MARKER"), "{shown}");
+    assert_eq!(request["messages"][0]["role"], "system");
+    assert_eq!(
+        request["messages"][0]["content"],
+        format!(
+            "{}\n\nAgent profile `reviewer`:\nPROFILE_BODY_MARKER: review only.",
+            shown.trim_end()
+        )
+    );
+}
+
+#[test]
+fn ask_refuses_an_unknown_agent_profile_before_any_request() {
+    let (output, _, requests) = run_responses_fixture_command(
+        vec![completion_response(&json!({"content": "ok"}), "stop")],
+        None,
+        true,
+        None,
+        (&["--agent", "missing", "ask"], &[]),
+        |_, _| {},
+    );
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("agent profile `missing` was not found"),
+        "{stderr}"
+    );
+    assert!(requests.is_empty(), "{requests:?}");
+}

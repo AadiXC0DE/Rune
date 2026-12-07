@@ -55,6 +55,8 @@ pub enum Command {
     Config,
     /// List the key actions and their keys.
     Keys,
+    /// List agent profiles and subagent roles.
+    Agents,
     /// List limits.
     Limits,
     /// Manage additional workspace directories.
@@ -107,6 +109,7 @@ impl Command {
             Self::Projects => "projects",
             Self::Config => "config",
             Self::Keys => "keys",
+            Self::Agents => "agents",
             Self::Limits => "limits",
             Self::Workspace => "workspace",
             Self::Prompt => "prompt",
@@ -156,6 +159,8 @@ pub struct Launch {
     pub fast_mode: Option<bool>,
     /// Permission mode override.
     pub permission_mode: Option<String>,
+    /// Agent profile applied to the session.
+    pub agent: Option<String>,
     /// Theme override.
     pub theme: Option<String>,
     /// Use ASCII terminal decorations for this process.
@@ -255,6 +260,7 @@ pub fn parse(args: Vec<OsString>, benchmark: bool) -> Result<Launch> {
         effort: None,
         fast_mode: None,
         permission_mode: None,
+        agent: None,
         theme: None,
         ascii: false,
         provider_order: None,
@@ -358,6 +364,7 @@ pub fn parse(args: Vec<OsString>, benchmark: bool) -> Result<Launch> {
                 "projects" => Command::Projects,
                 "config" => Command::Config,
                 "keys" => Command::Keys,
+                "agents" => Command::Agents,
                 "limits" => Command::Limits,
                 "workspace" => Command::Workspace,
                 "prompt" => Command::Prompt,
@@ -474,6 +481,7 @@ fn take_global(launch: &mut Launch, tokens: &[String], index: &mut usize) -> Res
             | "--provider"
             | "--effort"
             | "--permission-mode"
+            | "--agent"
             | "--limit"
             | "--add-dir"
             | "--theme"
@@ -513,6 +521,10 @@ fn take_global(launch: &mut Launch, tokens: &[String], index: &mut usize) -> Res
                 ));
             }
             launch.permission_mode = Some(value);
+        }
+        "--agent" => {
+            rune_core::agent_profile::check_name(&value)?;
+            launch.agent = Some(value);
         }
         "--add-dir" => launch.add_dirs.push(value),
         "--theme" => launch.theme = Some(value),
@@ -791,18 +803,7 @@ pub fn apply_to_settings(launch: &Launch, settings: &mut rune_core::config::Sett
 
 /// Parses an effort name given on the command line.
 fn parse_effort(raw: &str) -> Option<rune_core::config::Effort> {
-    use rune_core::config::Effort;
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "auto" => Some(Effort::Auto),
-        "none" => Some(Effort::None),
-        "minimal" => Some(Effort::Minimal),
-        "low" => Some(Effort::Low),
-        "medium" => Some(Effort::Medium),
-        "high" => Some(Effort::High),
-        "xhigh" => Some(Effort::Xhigh),
-        "max" => Some(Effort::Max),
-        _ => None,
-    }
+    rune_core::config::Effort::from_name(raw)
 }
 
 #[cfg(test)]

@@ -1266,6 +1266,38 @@ rune status                 # show the resolved configuration and runtime state
 
 `rune workspace <list|add <path>|remove <path>|clear>` manages additional workspace directories.
 
+### Agent profiles
+
+An agent profile is a named set of choices for a session: a markdown file with a
+frontmatter block, whose body is extra instructions. Keep project profiles in
+`.rune/agents/<name>.md` and your own in `agents/<name>.md` under the
+configuration directory; a project profile shadows a user profile of the same
+name.
+
+```markdown
+---
+description: Reviews changes without editing
+model: review-model
+effort: high
+permission_mode: ask
+tools: [read_file, grep_files, glob_files]
+---
+Review the requested code and report findings. Do not edit files.
+```
+
+`description` is required. `model`, `effort` and `permission_mode` take the
+values the settings accept, and `tools` is an allow list of tool names; without
+it every tool is offered. An unknown key is reported and ignored. `rune --agent
+<name>` starts an interactive session or `rune ask` with a profile, and a flag
+such as `--model` still wins over the profile's value. In a session, `/agent`
+lists the profiles and `/agent <name>` switches to one: the model, effort and
+permission mode change as their own commands would change them, the advertised
+tools narrow to the list, and the model is told of the switch in an update. The
+body goes after the instructions the session opened with, so choosing a profile
+leaves the cached front of the prompt as it was. A project profile cannot ask
+for `full-access` unless the project is trusted with `rune projects approve`.
+`rune agents` lists every profile and role with the file it came from.
+
 Interactive `subagent` calls can select a project role using
 `{"action":"run","agent":"reviewer","task":"Review the parser"}`. Save its
 definition in `.rune/agents/reviewer.json` in the active workspace:

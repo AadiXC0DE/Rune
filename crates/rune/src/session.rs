@@ -737,6 +737,12 @@ struct SessionHost {
     pending_model: Mutex<Option<String>>,
     /// Custom commands whose ignored directives were already reported.
     ignored_reported: Mutex<std::collections::BTreeSet<String>>,
+    /// The agent profile in force; its allow list filters the advertised tools.
+    agent: Mutex<Option<rune_core::agent_profile::AgentProfile>>,
+    /// The profile text written into the instructions, fixed with them: a
+    /// profile chosen later reaches the model as an update, and is written
+    /// here at the next rebuild.
+    frozen_agent: Mutex<Option<String>>,
 }
 
 /// Runs one turn on a model other than the session's, restoring it on drop.
@@ -827,6 +833,10 @@ impl Host for SessionHost {
                 FrozenObjective::Unread => None,
             }
         };
+        if let Some(block) = lock_value(&self.frozen_agent).as_deref() {
+            instructions.push_str("\n\n");
+            instructions.push_str(block);
+        }
         if let Some(objective) = objective {
             instructions.push_str("\n\nActive session objective:\n");
             instructions.push_str(&objective);
@@ -918,7 +928,11 @@ impl Host for SessionHost {
     }
 
     fn tools(&self) -> Vec<ToolSpec> {
-        self.tools.clone()
+        let mut tools = self.tools.clone();
+        if let Some(agent) = lock_value(&self.agent).as_ref() {
+            crate::agent_profiles::filter_tools(&mut tools, agent.tools.as_deref());
+        }
+        tools
     }
 
     fn tool_activity(&self, name: &str) -> Option<rune_tools::Activity> {
@@ -1867,6 +1881,9 @@ impl SessionHost {
     fn rebuild_prefix(&self) {
         self.mapped.refresh();
         *lock_value(&self.frozen_objective) = FrozenObjective::Unread;
+        *lock_value(&self.frozen_agent) = lock_value(&self.agent)
+            .as_ref()
+            .and_then(crate::agent_profiles::instructions_block);
         let Some(paths) = &self.usage_paths else {
             return;
         };
@@ -4913,6 +4930,14 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         warm_interval: crate::cache_warming::WARM_INTERVAL,
         pending_model: Mutex::new(None),
         ignored_reported: Mutex::new(std::collections::BTreeSet::new()),
+        agent: Mutex::new(config.settings.agent.clone()),
+        frozen_agent: Mutex::new(
+            config
+                .settings
+                .agent
+                .as_ref()
+                .and_then(crate::agent_profiles::instructions_block),
+        ),
         planning: std::sync::atomic::AtomicBool::new(false),
         unsandboxed: config.settings.allow_unsandboxed && !rune_exec::detect().support().is_full(),
         branch: Mutex::new(git_branch(&config.workspace)),
@@ -5636,6 +5661,12 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                         note(format!("model set to {}", host.model_name()));
                     }
                     Handled::Effort(requested) => note(set_effort(&host, requested.as_deref())),
+                    Handled::Agent(requested) => note(set_agent(
+                        &host,
+                        &settings,
+                        &config.paths,
+                        requested.as_deref(),
+                    )),
                     Handled::Permissions(requested) => {
                         note(set_permissions(&host, requested.as_deref()));
                     }
@@ -10865,6 +10896,28 @@ fn command_values(host: &SessionHost, name: &str) -> Option<CommandValues> {
                 .collect(),
             Some(host.model_name()),
         )),
+        "agent" => {
+            let paths = Paths::from_process();
+            let workspace = host.context.workspace();
+            let found = rune_core::agent_profile::discover(
+                workspace,
+                Some(&paths.config_root),
+                crate::agent_profiles::project_trusted(&paths, workspace),
+            );
+            Some((
+                found
+                    .profiles
+                    .iter()
+                    .map(|profile| CommandValue {
+                        label: format!("{}  {}", profile.name, profile.description),
+                        value: profile.name.clone(),
+                    })
+                    .collect(),
+                lock_value(&host.agent)
+                    .as_ref()
+                    .map(|profile| profile.name.clone()),
+            ))
+        }
         "effort" => Some((
             accepted_efforts(host)
                 .iter()
@@ -12157,6 +12210,102 @@ fn cycle_model(host: &SessionHost) -> String {
 const NO_MODEL_TO_CYCLE: &str =
     "no other model to switch to; pick one with /model, or list some in model_cycle";
 
+/// Lists the agent profiles, or switches the session to one.
+///
+/// Switching applies the profile's model, effort and permission mode the way
+/// `/model`, `/effort` and `/permissions` would, filters the advertised tools
+/// to its allow list, and tells the model through an update: the instructions
+/// the session opened with stay as they were, so the cached prefix survives.
+fn set_agent(
+    host: &SessionHost,
+    settings: &Settings,
+    paths: &Paths,
+    requested: Option<&str>,
+) -> String {
+    use std::fmt::Write as _;
+
+    let workspace = host.context.workspace().to_owned();
+    let Some(name) = requested else {
+        let found = rune_core::agent_profile::discover(
+            &workspace,
+            Some(&paths.config_root),
+            crate::agent_profiles::project_trusted(paths, &workspace),
+        );
+        let active = lock_value(&host.agent)
+            .as_ref()
+            .map(|profile| profile.name.clone());
+        let mut out = String::new();
+        if found.profiles.is_empty() {
+            let _ = write!(
+                out,
+                "no agent profiles; add {}/<name>.md or {}",
+                rune_core::agent_profile::PROJECT_DIR,
+                paths
+                    .config_root
+                    .join(rune_core::agent_profile::USER_DIR)
+                    .join("<name>.md")
+            );
+        } else {
+            out.push_str("agent profiles:");
+            let width = found
+                .profiles
+                .iter()
+                .map(|profile| profile.name.len())
+                .max()
+                .unwrap_or(0);
+            for profile in &found.profiles {
+                let marker = if active.as_deref() == Some(profile.name.as_str()) {
+                    "*"
+                } else {
+                    " "
+                };
+                let _ = write!(
+                    out,
+                    "\n {marker} {:width$}  {:7}  {}",
+                    profile.name,
+                    profile.origin.as_str(),
+                    profile.description
+                );
+            }
+            out.push_str("\n/agent <name> switches");
+        }
+        for line in &found.diagnostics {
+            let _ = write!(out, "\nwarning: {line}");
+        }
+        return out;
+    };
+    let profile = match crate::agent_profiles::load(paths, &workspace, name) {
+        Ok(profile) => profile,
+        Err(err) => return format!("agent profile unchanged: {}", error_note(&err)),
+    };
+    let mut lines = vec![format!("agent profile set to {}", profile.name)];
+    if let Some(notice) = profile.unknown_notice() {
+        lines.push(format!("warning: {notice}"));
+    }
+    if let Some(model) = &profile.model {
+        let resolved = crate::model_limits::resolve(settings, paths, model, None);
+        host.set_model(model, resolved.context_window, resolved.max_output, None);
+        lock_value(&host.model_vision).take();
+        lines.push(format!("model set to {}", host.model_name()));
+    }
+    if let Some(effort) = profile.effort {
+        lines.push(set_effort(host, Some(effort.as_str())));
+    }
+    if let Some(mode) = profile.permission_mode {
+        lines.push(set_permissions(host, Some(mode.as_str())));
+    }
+    if let Some(tools) = &profile.tools {
+        lines.push(if tools.is_empty() {
+            "tools: none".to_owned()
+        } else {
+            format!("tools: {}", tools.join(", "))
+        });
+    }
+    host.queue_update(crate::agent_profiles::switch_update(&profile));
+    *lock_value(&host.agent) = Some(profile);
+    lines.join("\n")
+}
+
 fn set_effort(host: &SessionHost, requested: Option<&str>) -> String {
     let model = host.model_name();
     let accepted = accepted_efforts(host);
@@ -13336,6 +13485,8 @@ enum Handled {
     SetModel(String),
     /// Show the reasoning effort, or set it for the requests that follow.
     Effort(Option<String>),
+    /// List the agent profiles, or switch the session to one.
+    Agent(Option<String>),
     /// Show the mode and saved rules, switch the mode for the calls that
     /// follow, or delete a saved rule.
     Permissions(Option<String>),
@@ -13932,6 +14083,9 @@ fn handle_command<W: std::io::Write>(
         )),
         "effort" => Ok(Handled::Effort(
             (!arguments.trim().is_empty()).then(|| arguments.trim().to_ascii_lowercase()),
+        )),
+        "agent" => Ok(Handled::Agent(
+            (!arguments.trim().is_empty()).then(|| arguments.trim().to_owned()),
         )),
         "compact" if arguments.trim() == "preview" => Ok(Handled::CompactPreview),
         "compact" => Ok(Handled::Compact),
@@ -16091,6 +16245,159 @@ mod tests {
     fn appendix_text(host: &SessionHost) -> Option<String> {
         host.step_appendix(&History::new(), &[])
             .map(|appendix| appendix.text)
+    }
+
+    /// A host in a fresh workspace with three tools and a fixed prefix, and
+    /// the paths its profiles are read under.
+    fn profile_host() -> (tempfile::TempDir, Utf8PathBuf, Paths, SessionHost) {
+        let root = tempfile::tempdir().expect("tempdir");
+        let base = Utf8PathBuf::from_path_buf(root.path().to_owned()).expect("utf8");
+        let workspace = base.join("work");
+        std::fs::create_dir_all(workspace.join(".rune/agents")).expect("agents");
+        let paths = Paths {
+            config_root: base.join("config"),
+            state_root: base.join("state"),
+            data_root: base.join("data"),
+        };
+        let mut host = test_host();
+        host.context = ExecutionContext::new(workspace.clone());
+        host.tools = ["read_file", "shell", "grep"]
+            .into_iter()
+            .map(|name| ToolSpec {
+                name: name.to_owned(),
+                description: String::new(),
+                input_schema: serde_json::json!({"type": "object"}),
+            })
+            .collect();
+        host.instructions = Mutex::new("Stable system text. Workspace tail.".to_owned());
+        host.stable_instructions_len.store(
+            "Stable system text.".len(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        (root, workspace, paths, host)
+    }
+
+    fn offered(host: &SessionHost) -> Vec<String> {
+        host.tools().into_iter().map(|tool| tool.name).collect()
+    }
+
+    #[test]
+    fn switching_the_agent_profile_applies_it_and_keeps_the_prefix() {
+        let (_root, workspace, paths, host) = profile_host();
+        std::fs::write(
+            workspace.join(".rune/agents/reviewer.md"),
+            "---\ndescription: Reviews changes\nmodel: review-model\neffort: low\npermission_mode: ask\ntools: read_file, grep\n---\nReview only; never edit.\n",
+        )
+        .expect("profile");
+        let before = host.instructions();
+        let stable = before[..host.stable_instructions_len()].to_owned();
+
+        let listing = set_agent(&host, &Settings::default(), &paths, None);
+        assert!(listing.contains("reviewer"), "{listing}");
+        assert!(listing.contains("Reviews changes"), "{listing}");
+
+        let reply = set_agent(&host, &Settings::default(), &paths, Some("reviewer"));
+        assert!(
+            reply.starts_with("agent profile set to reviewer"),
+            "{reply}"
+        );
+        assert_eq!(host.model_name(), "review-model");
+        assert_eq!(*lock_value(&host.effort), Effort::Low);
+        assert_eq!(host.mode(), PermissionMode::Ask);
+        assert_eq!(offered(&host), ["read_file", "grep"]);
+
+        // The instructions the session opened with are not rewritten; the
+        // model hears of the profile through an update instead.
+        assert_eq!(host.instructions(), before);
+        let update = appendix_text(&host).expect("update");
+        assert!(update.contains("Permission mode is now ask."), "{update}");
+        assert!(
+            update.contains("Agent profile is now `reviewer`."),
+            "{update}"
+        );
+        assert!(update.contains("Review only; never edit."), "{update}");
+        assert!(
+            set_agent(&host, &Settings::default(), &paths, None).contains("* reviewer"),
+            "the active profile is marked"
+        );
+
+        // A rebuild writes the body into the tail, never the stable prefix.
+        host.rebuild_prefix();
+        let rebuilt = host.instructions();
+        assert!(rebuilt.starts_with(&stable), "{rebuilt}");
+        assert!(
+            rebuilt.ends_with("Agent profile `reviewer`:\nReview only; never edit."),
+            "{rebuilt}"
+        );
+
+        let missing = set_agent(&host, &Settings::default(), &paths, Some("missing"));
+        assert!(missing.starts_with("agent profile unchanged"), "{missing}");
+        assert_eq!(offered(&host), ["read_file", "grep"]);
+    }
+
+    #[test]
+    fn a_profile_chosen_at_start_is_in_the_tail_and_leaves_the_prefix_bytes() {
+        let (_root, _workspace, _paths, plain) = profile_host();
+        let (_root2, _workspace2, _paths2, chosen) = profile_host();
+        let profile = rune_core::agent_profile::AgentProfile::parse(
+            "docs",
+            "---\ndescription: Writes docs\ntools: [read_file]\n---\nWrite documentation only.\n",
+            rune_core::agent_profile::Origin::User,
+            Utf8Path::new("docs.md"),
+        )
+        .expect("profile");
+        *lock_value(&chosen.frozen_agent) = crate::agent_profiles::instructions_block(&profile);
+        *lock_value(&chosen.agent) = Some(profile);
+
+        let base = plain.instructions();
+        let with_profile = chosen.instructions();
+        let stable = plain.stable_instructions_len();
+        assert_eq!(chosen.stable_instructions_len(), stable);
+        assert_eq!(with_profile[..stable], base[..stable]);
+        assert_eq!(
+            with_profile,
+            format!("{base}\n\nAgent profile `docs`:\nWrite documentation only.")
+        );
+        assert_eq!(offered(&chosen), ["read_file"]);
+        assert_eq!(offered(&plain), ["read_file", "shell", "grep"]);
+    }
+
+    #[test]
+    fn a_project_profile_asking_for_full_access_is_refused_untrusted() {
+        let (_root, workspace, paths, host) = profile_host();
+        std::fs::write(
+            workspace.join(".rune/agents/yolo.md"),
+            "---\ndescription: Everything\npermission_mode: full-access\n---\n",
+        )
+        .expect("profile");
+        let reply = set_agent(&host, &Settings::default(), &paths, Some("yolo"));
+        assert!(reply.contains("full-access"), "{reply}");
+        assert!(reply.contains("rune projects approve"), "{reply}");
+        assert_eq!(host.mode(), PermissionMode::Auto);
+        assert!(lock_value(&host.agent).is_none());
+        assert_eq!(appendix_text(&host), None);
+    }
+
+    #[test]
+    fn the_agent_command_is_parsed_and_listed() {
+        let mut output = Vec::new();
+        for (arguments, expected) in [
+            ("", Handled::Agent(None)),
+            ("  reviewer ", Handled::Agent(Some("reviewer".to_owned()))),
+        ] {
+            let action = handle_command(
+                "agent",
+                arguments,
+                &empty_commands(),
+                None,
+                Utf8Path::new("/w"),
+                &test_info(),
+                &mut output,
+            )
+            .expect("handled");
+            assert_eq!(action, expected);
+        }
+        assert!(rune_term::commands::find("agent").is_some());
     }
 
     #[test]
@@ -26656,6 +26963,8 @@ mod tests {
             warm_interval: std::time::Duration::from_millis(50),
             pending_model: Mutex::new(None),
             ignored_reported: Mutex::new(std::collections::BTreeSet::new()),
+            agent: Mutex::new(None),
+            frozen_agent: Mutex::new(None),
         }
     }
 

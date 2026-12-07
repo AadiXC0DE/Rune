@@ -1060,6 +1060,17 @@ impl Host for AskHost<'_> {
             self.context.workspace(),
             &map_limits(&self.limits, self.settings.experiments),
         );
+        // After everything fixed for the run, so a profile leaves the cached
+        // front of the prompt as it was.
+        if let Some(block) = self
+            .settings
+            .agent
+            .as_ref()
+            .and_then(crate::agent_profiles::instructions_block)
+        {
+            instructions.push_str("\n\n");
+            instructions.push_str(&block);
+        }
         if let Some(goal) = &self.goal {
             instructions.push_str("\n\nActive session objective:\n");
             instructions.push_str(goal);
@@ -1903,6 +1914,13 @@ pub fn run(
     if let Some(client) = &mcp {
         crate::mcp::append_tools(&mut tools, client)?;
     }
+    crate::agent_profiles::filter_tools(
+        &mut tools,
+        settings
+            .agent
+            .as_ref()
+            .and_then(|agent| agent.tools.as_deref()),
+    );
     let (goal, judge) = match &options.goal {
         Some(goal) => (Some(goal.clone()), options.judge),
         None if settings.experiments.goal_judge && options.tool_loop && !options.read_only => {

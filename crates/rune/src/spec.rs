@@ -133,6 +133,11 @@ pub const GLOBAL_FLAGS: &[FlagSpec] = &[
         "Override the permission mode: ask, auto, full-access.",
     ),
     option(
+        "--agent",
+        "name",
+        "Start with an agent profile from .rune/agents or the user agents directory.",
+    ),
+    option(
         "--limit",
         "name=value",
         "Override one limit. Repeatable. Use off to disable a limit.",
@@ -616,6 +621,15 @@ pub const ACCOUNT: &[CommandSpec] = &[
         aliases: &[],
         summary: "List the key actions, their keys, and the file that rebinds them",
         usage: "rune keys [--json]",
+        flags: &[flag("--json", "Emit JSON.")],
+        requirements: Requirements::NONE,
+        supports_json: true,
+    },
+    CommandSpec {
+        name: "agents",
+        aliases: &[],
+        summary: "List agent profiles and subagent roles with the file each comes from",
+        usage: "rune agents [--json]",
         flags: &[flag("--json", "Emit JSON.")],
         requirements: Requirements::NONE,
         supports_json: true,

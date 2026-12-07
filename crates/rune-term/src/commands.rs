@@ -68,6 +68,11 @@ pub const BUILTINS: &[Builtin] = &[
         summary: "show the mode and saved rules, switch mode, or delete a saved rule",
     },
     Builtin {
+        name: "agent",
+        arguments: "[name]",
+        summary: "list agent profiles, or switch the session to one",
+    },
+    Builtin {
         name: "effort",
         arguments: "[level]",
         summary: "show the reasoning effort, or set it for the next requests",

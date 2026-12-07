@@ -10,6 +10,7 @@
 // shipped build, where a panic on user input is a defect.
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used, clippy::panic))]
 
+mod agent_profiles;
 mod ask;
 mod attachments;
 mod auto_review;
@@ -173,6 +174,14 @@ fn apply_project_rule_approval(
     Ok(())
 }
 
+/// Whether `--agent` applies to the command: the ones that run a session.
+const fn takes_agent(command: Command) -> bool {
+    matches!(
+        command,
+        Command::Interactive | Command::Resume | Command::Ask
+    )
+}
+
 /// Runs a command that needs the resolved environment.
 fn run(launch: &Launch) -> Result<ExitCode> {
     let paths = Paths::from_process().require_absolute()?;
@@ -210,6 +219,9 @@ fn run(launch: &Launch) -> Result<ExitCode> {
     // Command-line flags sit above every file and environment layer.
     cli::apply_to_settings(launch, &mut settings);
     apply_limit_overrides(launch, &mut settings)?;
+    if takes_agent(launch.command) {
+        agent_profiles::apply_launch(launch, &paths, &workspace, &mut settings)?;
+    }
 
     // Output flags are accepted on either side of the command name, because
     // both `rune --json status` and `rune status --json` read naturally.
@@ -255,6 +267,13 @@ fn run(launch: &Launch) -> Result<ExitCode> {
         Command::Status => run_status(&settings, &paths, &workspace, &output_flags),
         Command::Limits => run_limits(&settings, &output_flags),
         Command::Keys => run_keys(&paths, &output_flags),
+        Command::Agents => {
+            print!(
+                "{}",
+                agent_profiles::run_list(&paths, &workspace, output_flags.json)?
+            );
+            Ok(ExitCode::from(EXIT_OK))
+        }
         Command::Config => run_config(&settings, &paths, &workspace, launch, &output_flags),
         Command::Prompt => run_prompt(&settings, launch, &output_flags),
         Command::Sessions if launch.args.first().map(String::as_str) == Some("prune") => {
@@ -804,6 +823,7 @@ fn run_interactive(
             rune_core::experiment::Experiments::from_lookup(|key| std::env::var(key).ok())?;
         apply_project_rule_approval(paths, workspace, &mut settings)?;
         cli::apply_to_settings(launch, &mut settings);
+        agent_profiles::apply_launch(launch, paths, workspace, &mut settings)?;
         // The connection flow has already named what it connected, so the
         // session says only what it is doing next.
         println!("starting a session");
