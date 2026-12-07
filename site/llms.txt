@@ -31,4 +31,5 @@ available. The landing page includes a WebAssembly demo of the harness.
 - [Benchmarks](https://rune.heyaadi.com/docs/benchmarks.html): Published benchmark results.
 - [Embedding](https://rune.heyaadi.com/docs/embedding.html): Running Rune inside other programs: commands, the protocol, Python, Node, Rust and C.
 - [Use cases](https://rune.heyaadi.com/docs/use-cases.html): What Rune is used for, each with a working example.
+- [Network](https://rune.heyaadi.com/docs/network.html): Every host Rune can contact, when, what it sends, and how to turn it off.
 - [Everything in one file](https://rune.heyaadi.com/llms-full.txt): The plain text of every page above.

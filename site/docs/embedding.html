@@ -23,6 +23,7 @@
       <a href="benchmarks.html">benchmarks</a>
       <a href="embedding.html" aria-current="page">embedding</a>
       <a href="use-cases.html">use cases</a>
+      <a href="network.html">network</a>
     </nav>
   </div>
 </header>
@@ -39,7 +40,7 @@
 <tr><td>Node session API</td><td>JavaScript programs with tools written in JavaScript</td><td><code>rune rpc</code> underneath</td></tr>
 <tr><td>Rust crate <code>rune-sdk</code></td><td>Rust programs, in process</td><td>Rust types</td></tr>
 <tr><td>C library <code>rune_capi</code></td><td>C, C#, Swift, Go, Zig, Python <code>ctypes</code>, in process</td><td>The <code>rune rpc</code> messages, through a callback</td></tr>
-<tr><td>Browser package in <code>packaging/wasm</code></td><td>Web pages and Node, with an in-memory workspace</td><td>JavaScript calls and events</td></tr>
+<tr><td><code>@rune-sh/web</code>, the browser package in <code>packaging/wasm</code></td><td>Web pages and Node, with an in-memory workspace</td><td>JavaScript calls and events</td></tr>
 </tbody>
 </table></div>
 <h2>One command per job</h2>
@@ -86,7 +87,7 @@ await rune.close();</pre>
 <h2>In process</h2>
 <p><code>rune-sdk</code> gives a Rust program an <code>Agent</code> with host tools, streamed events, steering of a running turn and the same permission rules. <code>rune_capi</code> builds a shared and a static library from the same server <code>rune rpc</code> runs: <code>rune_open</code> takes the provider settings as JSON, <code>rune_send</code> hands it one message, and a callback receives every message it writes. <code>include/rune.h</code> documents who owns each pointer.</p>
 <h2>In the browser</h2>
-<p><code>packaging/wasm</code> runs the same turn loop compiled to WebAssembly, about 2.2 MiB. <code>createAgent</code> takes a <code>fetch</code> for the model endpoint, the workspace files, tools written in JavaScript and extra instructions, and returns an agent whose <code>prompt</code> streams events and whose <code>files()</code> returns the workspace after the edits. Node needs WebAssembly promise integration (Node 24 with <code>--experimental-wasm-jspi</code>).</p>
+<p><code>@rune-sh/web</code> (in <code>packaging/wasm</code>) runs the same turn loop compiled to WebAssembly, about 2.2 MiB. <code>createAgent</code> takes a <code>fetch</code> for the model endpoint, the workspace files, tools written in JavaScript and extra instructions, and returns an agent whose <code>prompt</code> streams events and whose <code>files()</code> returns the workspace after the edits. Node needs WebAssembly promise integration (Node 24 with <code>--experimental-wasm-jspi</code>).</p>
 <h2>Extending without a plugin runtime</h2>
 <p>Rune has no plugin runtime inside the binary. It is extended at process boundaries: MCP servers, command tools (a program that reads its arguments as JSON on standard input and writes its result), hooks that run at points of a session, skills, agent profiles, and the protocol above.</p>
 </main>
