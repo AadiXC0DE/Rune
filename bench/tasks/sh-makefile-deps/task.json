@@ -11,5 +11,6 @@
   "tests": "tests",
   "tier": 2,
   "split": "dev",
-  "language": "shell"
+  "language": "shell",
+  "group": "short"
 }

@@ -11,5 +11,6 @@
   "tests": "tests",
   "tier": 2,
   "split": "heldout",
-  "language": "python"
+  "language": "python",
+  "group": "short"
 }

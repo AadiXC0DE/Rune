@@ -448,6 +448,7 @@ def build_parser():
     p.add_argument("--variants", required=True)
     p.add_argument("--tasks", default=str(HERE.parent / "tasks"))
     p.add_argument("--split", choices=["dev", "heldout", "all"], default="dev")
+    p.add_argument("--group", help="comma-separated task groups: %s" % ", ".join(kit.GROUPS))
     p.add_argument("--trials", type=int, default=1)
     p.add_argument("--model")
     p.add_argument("--upstream")
@@ -490,13 +491,13 @@ def main(argv=None):
     except VariantError as err:
         print(str(err), file=sys.stderr)
         return 2
-    tasks = kit.discover(args.tasks, run.split_names(args.only), args.split)
+    tasks = kit.discover(args.tasks, run.split_names(args.only), args.split, run.groups_of(args, parser.error))
     if len(tasks) < 2:
         print("ab.py: need at least 2 tasks for a paired interval", file=sys.stderr)
         return 2
 
     run_args = run.build_parser().parse_args(["--tasks", args.tasks])
-    for key in ("split", "trials", "model", "upstream", "key_env", "session_header", "out",
+    for key in ("split", "group", "trials", "model", "upstream", "key_env", "session_header", "out",
                 "only", "max_cost", "jobs", "rune_bin", "resume", "dry_run"):
         setattr(run_args, key, getattr(args, key))
     adapters = run.Adapters([])

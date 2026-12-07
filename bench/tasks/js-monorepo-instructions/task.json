@@ -17,6 +17,7 @@
   "tier": 3,
   "split": "dev",
   "language": "javascript",
+  "group": "short",
   "tags": [
     "nested-instructions"
   ]

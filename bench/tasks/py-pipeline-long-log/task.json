@@ -13,6 +13,7 @@
   "tier": 3,
   "split": "heldout",
   "language": "python",
+  "group": "short",
   "tags": [
     "long-log"
   ]

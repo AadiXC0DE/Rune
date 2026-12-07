@@ -12,5 +12,6 @@
   "tests": "tests",
   "tier": 1,
   "split": "dev",
-  "language": "rust"
+  "language": "rust",
+  "group": "short"
 }

@@ -12,6 +12,7 @@
   "tier": 3,
   "split": "heldout",
   "language": "typescript",
+  "group": "short",
   "tags": [
     "fix-breaks-other-test"
   ]

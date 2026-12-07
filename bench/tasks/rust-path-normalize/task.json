@@ -12,5 +12,6 @@
   "tests": "tests",
   "tier": 2,
   "split": "heldout",
-  "language": "rust"
+  "language": "rust",
+  "group": "short"
 }

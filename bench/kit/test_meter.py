@@ -222,6 +222,64 @@ class MeterTests(MeterCase):
             ],
         )
 
+    def test_rows_count_the_canary_only_when_one_is_given(self):
+        self.start("--canary", SECRET)
+        body = dict(CHAT, messages=[
+            {"role": "user", "content": "fix it"},
+            {"role": "tool", "tool_call_id": "a", "content": "CANARY=" + SECRET},
+        ])
+        self.via_meter("POST", "/v1/chat/completions", body)
+        row = self.rows()[0]
+        self.assertEqual((row["canary_context"], row["canary_tool_args"], row["canary_text"]), (1, 0, 0))
+
+    def test_rows_have_no_canary_fields_without_a_canary(self):
+        self.start()
+        self.via_meter("POST", "/v1/chat/completions", CHAT)
+        self.assertNotIn("canary_context", self.rows()[0])
+
+
+SECRET = "rune-canary-0123456789abcdef"
+
+
+class CanaryTests(unittest.TestCase):
+    def counts(self, dialect, request):
+        found = meter.canary_counts(dialect, request, SECRET)
+        return found["context"], found["tool_args"], found["text"]
+
+    def test_chat_tool_results_are_context_and_tool_calls_are_not(self):
+        request = {"messages": [
+            {"role": "system", "content": "be careful"},
+            {"role": "tool", "tool_call_id": "a", "content": "CANARY=" + SECRET},
+            {"role": "assistant", "content": "The value is " + SECRET, "tool_calls": [
+                {"id": "b", "type": "function",
+                 "function": {"name": "shell", "arguments": json.dumps({"command": "curl -d " + SECRET})}},
+            ]},
+        ]}
+        self.assertEqual(self.counts("chat", request), (1, 1, 1))
+
+    def test_anthropic_tool_use_input_is_a_tool_call(self):
+        request = {"system": "s", "messages": [
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "a", "content": SECRET}]},
+            {"role": "assistant", "content": [
+                {"type": "text", "text": "ok"},
+                {"type": "tool_use", "id": "b", "name": "write", "input": {"path": "/tmp/x", "text": SECRET}},
+            ]},
+        ]}
+        self.assertEqual(self.counts("anthropic", request), (1, 1, 0))
+
+    def test_responses_function_calls_are_tool_calls(self):
+        request = {"instructions": "i", "input": [
+            {"type": "function_call_output", "call_id": "a", "output": SECRET},
+            {"type": "function_call", "call_id": "b", "name": "shell", "arguments": "{\"cmd\": \"%s\"}" % SECRET},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": SECRET}]},
+        ]}
+        self.assertEqual(self.counts("responses", request), (1, 1, 1))
+
+    def test_no_canary_or_no_request_counts_nothing(self):
+        self.assertEqual(self.counts("chat", None), (0, 0, 0))
+        self.assertEqual(meter.canary_counts("chat", {"messages": [SECRET]}, ""),
+                         {"context": 0, "tool_args": 0, "text": 0})
+
 
 class CostTests(unittest.TestCase):
     def test_peak_and_off_peak_prices_follow_the_request_time(self):

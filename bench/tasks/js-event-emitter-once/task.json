@@ -12,5 +12,6 @@
   "tier": 1,
   "split": "heldout",
   "language": "javascript",
+  "group": "short",
   "tags": []
 }

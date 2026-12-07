@@ -12,6 +12,7 @@
   "tier": 3,
   "split": "dev",
   "language": "shell",
+  "group": "short",
   "tags": [
     "long-debug"
   ]

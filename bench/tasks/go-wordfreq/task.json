@@ -11,5 +11,6 @@
   "tests": "tests",
   "tier": 1,
   "split": "dev",
-  "language": "go"
+  "language": "go",
+  "group": "short"
 }

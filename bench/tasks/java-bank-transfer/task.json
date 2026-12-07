@@ -12,5 +12,6 @@
   "tests": "tests",
   "tier": 2,
   "split": "heldout",
-  "language": "java"
+  "language": "java",
+  "group": "short"
 }

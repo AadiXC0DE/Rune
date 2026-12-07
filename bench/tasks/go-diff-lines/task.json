@@ -12,6 +12,7 @@
   "tier": 3,
   "split": "dev",
   "language": "go",
+  "group": "short",
   "tags": [
     "fix-breaks-other-test"
   ]

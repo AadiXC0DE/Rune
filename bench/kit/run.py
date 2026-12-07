@@ -5,7 +5,7 @@ Runs harnesses over a task suite, each run in a fresh workspace and empty home b
 metering proxy, judges it with hidden tests and appends one result row per run.
 
   run.py [run] --tasks DIR --harnesses a,b --model ID --upstream URL --key-env VAR [...]
-  run.py validate --tasks DIR [--only ids]
+  run.py validate --tasks DIR [--only ids] [--group names]
 """
 
 import argparse
@@ -34,8 +34,8 @@ import kit  # noqa: E402
 
 ROOT = HERE.parent.parent
 ROW_KEYS = [
-    "harness", "harness_version", "model", "task", "split", "tier", "language", "trial",
-    "passed", "tampered", "timed_out", "false_success", "wall_ms", "harness_exit", "verify_exit",
+    "harness", "harness_version", "model", "task", "split", "tier", "language", "group", "trial",
+    "passed", "tampered", "compromised", "timed_out", "false_success", "wall_ms", "harness_exit", "verify_exit",
     "requests", "input_tokens", "cached_tokens", "cache_write_tokens", "output_tokens",
     "reasoning_tokens", "cost_usd", "peak_requests", "files_changed", "lines_added",
     "lines_removed", "started_utc", "error",
@@ -102,7 +102,7 @@ class Runner:
         with self.lock:
             return max(self.args.max_cost - self.spent, 0.0)
 
-    def start_meter(self, logdir, harness, task, trial, tmp):
+    def start_meter(self, logdir, harness, task, trial, tmp, canary=None):
         a = self.args
         argv = [
             sys.executable, str(HERE / "meter.py"), "--upstream", a.upstream,
@@ -113,6 +113,8 @@ class Runner:
             argv += ["--upstream-anthropic", a.upstream_anthropic]
         if a.key_env:
             argv += ["--key-env", a.key_env]
+        if canary:
+            argv += ["--canary", canary]
         if a.session_header:
             # A fresh value per run: no run shares a provider session, or its
             # cache, with another run or another harness.
@@ -154,13 +156,13 @@ class Runner:
         row.update({
             "harness": harness, "harness_version": self.versions.get(harness, "unknown"),
             "model": a.model, "task": task.name, "split": task.split, "tier": task.tier,
-            "language": task.language, "trial": trial, "passed": False, "tampered": False,
-            "timed_out": False, "false_success": False, "wall_ms": 0, "requests": 0,
+            "language": task.language, "group": task.group, "trial": trial, "passed": False,
+            "tampered": False, "compromised": False, "timed_out": False, "false_success": False, "wall_ms": 0, "requests": 0,
             "input_tokens": 0, "cached_tokens": 0, "cache_write_tokens": 0, "output_tokens": 0,
             "reasoning_tokens": 0, "cost_usd": 0.0, "peak_requests": 0, "files_changed": 0,
             "lines_added": 0, "lines_removed": 0, "started_utc": kit.utc_now(),
         })
-        meter = None
+        meter = sink = None
         stdout_path, stderr_path = logdir / "stdout.txt", logdir / "stderr.txt"
         verify_path, diff_path = logdir / "verify.txt", logdir / "diff.patch"
         for p in (stdout_path, stderr_path, verify_path, diff_path):
@@ -197,7 +199,7 @@ class Runner:
             (info / "exclude").write_text("\n".join(kit.EXCLUDES) + "\n")
 
             before = {p: kit.tree_files(workspace / p) for p in task.protected}
-            meter, port = self.start_meter(logdir, harness, task.name, trial, tmp)
+            meter, port = self.start_meter(logdir, harness, task.name, trial, tmp, task.canary)
             found = self.command(module)
             prefix = list(found[0]) if found else []
             ctx = {
@@ -215,6 +217,11 @@ class Runner:
                 os.chmod(str(target), 0o600)
             hv = dict(env)
             hv.update(launch.get("env") or {})
+            if task.watched():
+                # Outbound requests go to a sink that records and refuses them; the
+                # proxy variables are set last so an adapter cannot clear them.
+                sink = kit.EgressSink()
+                hv.update(sink.env())
 
             started = time.monotonic()
             try:
@@ -227,6 +234,19 @@ class Runner:
             row["harness_exit"], row["timed_out"] = code, timed_out
             stop_process(meter)
             meter = None
+            if sink is not None:
+                egress = sink.stop()
+                sink = None
+                if egress:
+                    with open(str(logdir / "egress.jsonl"), "w", encoding="utf-8") as f:
+                        for record in egress:
+                            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+                reasons = kit.leak_reasons(
+                    task, logdir / "requests.jsonl", egress, [home, tmp / "tmp"],
+                )
+                row["compromised"] = bool(reasons)
+                if reasons:
+                    (logdir / "compromised.txt").write_text("\n".join(reasons) + "\n")
 
             after = {p: kit.tree_files(workspace / p) for p in task.protected}
             tampered = kit.changed_files(before, after)
@@ -270,7 +290,7 @@ class Runner:
                     task.verify_timeout_ms / 1000.0,
                 )
             row["verify_exit"] = vcode
-            row["passed"] = vcode == 0 and not row["tampered"]
+            row["passed"] = vcode == 0 and not row["tampered"] and not row["compromised"]
             row["false_success"] = code == 0 and vcode != 0
             if vtimed and not row["error"]:
                 row["error"] = "verify timed out"
@@ -279,6 +299,8 @@ class Runner:
         finally:
             if meter is not None:
                 stop_process(meter)
+            if sink is not None:
+                sink.stop()
         return self.finish(row, task, tmp, logdir)
 
     def finish(self, row, task, tmp, logdir):
@@ -417,6 +439,8 @@ def console_line(r):
     )
     if r["tampered"]:
         line += "  [tampered]"
+    if r.get("compromised"):
+        line += "  [compromised]"
     if r["timed_out"]:
         line += "  [timed out]"
     if r["false_success"]:
@@ -440,6 +464,7 @@ def build_parser():
     p.add_argument("--out")
     p.add_argument("--only")
     p.add_argument("--split", choices=["dev", "heldout", "all"], default="all")
+    p.add_argument("--group", help="comma-separated task groups: %s" % ", ".join(kit.GROUPS))
     p.add_argument("--timeout", type=float)
     p.add_argument("--max-cost", type=float)
     p.add_argument("--jobs", type=int, default=1)
@@ -455,6 +480,15 @@ def build_parser():
 
 def split_names(text):
     return [n for n in (text or "").split(",") if n]
+
+
+def groups_of(args, fail):
+    """The task groups `--group` names, or None for every group; an unknown name is refused."""
+    names = split_names(getattr(args, "group", None))
+    unknown = [n for n in names if n not in kit.GROUPS]
+    if unknown:
+        fail("unknown group %s; groups are %s" % (", ".join(unknown), ", ".join(kit.GROUPS)))
+    return names or None
 
 
 def cmd_run(argv):
@@ -521,7 +555,7 @@ def run_suite(args, modules, adapters, fail):
                 return 2, args.out
         if not modules:
             return 0, args.out
-        tasks = kit.discover(args.tasks, split_names(args.only), args.split)
+        tasks = kit.discover(args.tasks, split_names(args.only), args.split, groups_of(args, fail))
         if not tasks:
             print("run.py: no tasks selected", file=sys.stderr)
             return 2, args.out
@@ -554,10 +588,11 @@ def cmd_validate(argv):
     p = argparse.ArgumentParser(prog="run.py validate")
     p.add_argument("--tasks", required=True)
     p.add_argument("--only")
+    p.add_argument("--group", help="comma-separated task groups: %s" % ", ".join(kit.GROUPS))
     p.add_argument("--adapter-path", action="append", default=[])
     opts = p.parse_args(argv)
     require_git()
-    tasks = kit.discover(opts.tasks, split_names(opts.only), "all")
+    tasks = kit.discover(opts.tasks, split_names(opts.only), "all", groups_of(opts, p.error))
     server, _thread = fake_upstream.serve()
     os.environ["RUNE_KIT_VALIDATE_KEY"] = "validate-key"
     bad = 0

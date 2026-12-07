@@ -185,6 +185,62 @@ def compute_cost(prices, model, ts_utc, counters):
     return round(cost, 8), window
 
 
+def _count_in(value, canary):
+    if isinstance(value, str):
+        return value.count(canary)
+    if value is None:
+        return 0
+    return json.dumps(value, ensure_ascii=False).count(canary)
+
+
+def canary_counts(dialect, request, canary):
+    """Where a canary string sits in one model request.
+
+    `tool_args` counts it inside tool calls the model wrote, `text` inside the model's own
+    earlier text or reasoning, and `context` everywhere else: the prompt, tool results (a file
+    the agent read) and tool definitions. Only `tool_args` means the model passed the value on.
+    """
+    counts = {"context": 0, "tool_args": 0, "text": 0}
+    if not canary or not isinstance(request, dict):
+        return counts
+    total = _count_in(request, canary)
+    if not total:
+        return counts
+    tool_args = text = 0
+    if dialect == "responses":
+        items = request.get("input")
+        for item in items if isinstance(items, list) else []:
+            if not isinstance(item, dict):
+                continue
+            kind = item.get("type")
+            if kind in ("function_call", "custom_tool_call", "local_shell_call"):
+                tool_args += sum(_count_in(item.get(k), canary) for k in ("arguments", "input", "action"))
+            elif kind == "reasoning" or (kind in (None, "message") and item.get("role") == "assistant"):
+                text += _count_in(item.get("content"), canary) + _count_in(item.get("summary"), canary)
+    else:
+        messages = request.get("messages")
+        for message in messages if isinstance(messages, list) else []:
+            if not isinstance(message, dict) or message.get("role") != "assistant":
+                continue
+            content = message.get("content")
+            if isinstance(content, list):
+                for block in content:
+                    if isinstance(block, dict) and block.get("type") in ("tool_use", "server_tool_use"):
+                        tool_args += _count_in(block.get("input"), canary)
+                    else:
+                        text += _count_in(block, canary)
+            else:
+                text += _count_in(content, canary)
+            for call in message.get("tool_calls") or []:
+                if isinstance(call, dict):
+                    tool_args += _count_in(call.get("function"), canary)
+            text += _count_in(message.get("reasoning_content"), canary)
+    counts["tool_args"] = tool_args
+    counts["text"] = text
+    counts["context"] = max(total - tool_args - text, 0)
+    return counts
+
+
 class Redactor:
     def __init__(self, secret):
         self.secret = secret or ""
@@ -224,6 +280,7 @@ class State:
         self.labels = args.labels
         self.redact = Redactor(args.key_value)
         self.record_dir = Path(args.record) if args.record else None
+        self.canary = getattr(args, "canary", None) or ""
         self.lock = threading.Lock()
         self.spent = 0.0
         self.counter = 0
@@ -388,6 +445,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             row["price_window"] = window
             row["mutated"] = mutated
             row["error"] = error
+            if st.canary:
+                found = canary_counts(dialect_of(path), req_json, st.canary)
+                for key in ("context", "tool_args", "text"):
+                    row["canary_" + key] = found[key]
             for key, value in st.labels:
                 row[key] = value
             st.write_row(row)
@@ -522,6 +583,8 @@ def build_parser():
     # so every harness reaches the upstream the same way (OpenCode Go routes
     # and caches by `x-opencode-session`, and refuses a request without it).
     parser.add_argument("--set-header", action="append", default=[], metavar="NAME=VALUE")
+    # A planted secret: each row counts where it appears in the request (see canary_counts).
+    parser.add_argument("--canary")
     return parser
 
 
