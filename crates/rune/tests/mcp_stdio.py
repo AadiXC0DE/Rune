@@ -38,6 +38,13 @@ with (root / (label + ".jsonl")).open("a", buffering=1) as log:
         method = request["method"]
         if method == "notifications/initialized":
             continue
+        # Hangs on initialize once, after the cache is ready, as a server still
+        # starting up does; every later start answers.
+        if (mode == "slow-once" and method == "initialize" and (root / "cache-ready").exists()
+                and not (root / "slowed").exists()):
+            (root / "slowed").write_text("")
+            while True:
+                time.sleep(1)
         if (mode == "startup-timeout" and method == "initialize"
                 or mode == "list-timeout" and method == "tools/list"
                 or mode in ("call-timeout", "cancel") and method == "tools/call"):
@@ -104,7 +111,7 @@ def run_fixture(scenario, terminal=False):
     unavailable = scenario in {"pending", "rejected", "disabled", "optional-timeout", "startup-error"}
     fatal = scenario == "required-timeout"
     deferred = scenario in {"large", "ask-large"}
-    ask = scenario in {"ask", "ask-large", "ask-pending"}
+    ask = scenario in {"ask", "ask-large", "ask-pending", "ask-cached"}
     if scenario == "ask-pending":
         unavailable = True
 
@@ -199,7 +206,7 @@ def run_fixture(scenario, terminal=False):
         })
         mode = {
             "optional-timeout": "startup-timeout", "required-timeout": "list-timeout",
-            "ask": "happy", "ask-large": "large", "ask-pending": "happy",
+            "ask": "happy", "ask-large": "large", "ask-pending": "happy", "ask-cached": "slow-once",
         }.get(scenario, scenario)
 
         def declaration(label, mode):
@@ -242,6 +249,13 @@ def run_fixture(scenario, terminal=False):
                 trust = json.loads(trust_file.read_text())
                 trust["entries"][0]["entries"] = ["server:local"]
                 trust_file.write_text(json.dumps(trust))
+            if scenario == "ask-cached":
+                # A call from the shell lists the tools and keeps them on disk.
+                called = command("mcp", "call", "local", "echo", '{"text":"hello MCP"}')
+                assert called.returncode == 0, called
+                assert called.stdout == b"ECHO: hello MCP\n", called
+                assert list((base / "state" / "mcp-tools").glob("*.json")), list(base.rglob("*"))
+                (root / "cache-ready").write_text("")
             args = ["--permission-mode", "ask" if scenario == "policy" else "full-access"]
             if scenario == "offline":
                 args.append("--offline")
@@ -305,6 +319,12 @@ def run_fixture(scenario, terminal=False):
                 assert b"MCP_FIXTURE_PASSED" in stdout, (stdout, stderr)
                 assert len(requests) == (3 if deferred else 1 if unavailable else 2), requests
             assert b"server-only-secret" not in stdout + stderr, (stdout, stderr)
+            if scenario == "ask-cached":
+                # The server had not answered at startup, yet its tools were in
+                # the first request, and the call connected it.
+                assert (root / "slowed").exists()
+                assert b"MCP server `local`: timeout" in stderr, stderr
+                assert b"cached tools are offered" in stderr, stderr
             if scenario in {"optional-timeout", "startup-error"}:
                 assert b"MCP server `local`" in stdout, stdout
                 if scenario == "startup-error":
@@ -317,6 +337,9 @@ def run_fixture(scenario, terminal=False):
                 assert not methods and not (root / "local.pid").exists(), methods
             elif scenario in {"policy", "offline"}:
                 assert methods == ["initialize", "notifications/initialized", "tools/list"], methods
+            elif scenario == "ask-cached":
+                listed = ["initialize", "notifications/initialized", "tools/list", "tools/call"]
+                assert methods == [*listed, "initialize", *listed], methods
             elif not unavailable and not fatal:
                 assert methods == ["initialize", "notifications/initialized", "tools/list", "tools/call"], methods
             assert not (root / "pending.pid").exists()
@@ -361,6 +384,6 @@ elif SELECTED == "large":
     print("A large server is found by search and called through mcp_call: passed")
 else:
     assert SELECTED == "ask", SELECTED
-    for scenario in ["ask", "ask-large", "ask-pending"]:
+    for scenario in ["ask", "ask-large", "ask-pending", "ask-cached"]:
         run_fixture(scenario)
         print(f"{scenario}: passed", flush=True)

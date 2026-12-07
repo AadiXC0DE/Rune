@@ -54,6 +54,8 @@ pub mod names {
     /// disk means a session started without a network still knows the window of
     /// the model it is talking to.
     pub const MODELS_CACHE_FILE: &str = "models-dev.json";
+    /// Directory of each MCP server's last tool listing.
+    pub const MCP_TOOLS_DIR: &str = "mcp-tools";
     /// Trace file in the log directory.
     pub const TRACE_FILE: &str = "trace.log";
     /// Project instructions file name.
@@ -279,6 +281,13 @@ impl Paths {
     #[must_use]
     pub fn models_cache_file(&self) -> Utf8PathBuf {
         self.state_root.join(names::MODELS_CACHE_FILE)
+    }
+
+    /// Directory of each MCP server's last tool listing, which a new session
+    /// offers before the server has answered.
+    #[must_use]
+    pub fn mcp_tools_dir(&self) -> Utf8PathBuf {
+        self.state_root.join(names::MCP_TOOLS_DIR)
     }
 
     /// Path of the default trace file.

@@ -372,6 +372,27 @@ bounded termination grace. HTTP servers are skipped with `--offline`, including
 loopback endpoints, before resolving credentials or connecting. SSE servers are
 not connected by interactive sessions.
 
+A server that stops during a session is reconnected by the next call. A stdio
+server that has exited is started again before the call is sent, and a call
+that never reached the server (an HTTP connection that was refused, or a 404
+for a session the server no longer holds) is sent again on a new session, which
+lists the tools afresh. A call the server did receive is never sent twice, so a
+tool cannot run twice: if the server dropped it, that call fails and the next
+one reconnects. `mcp_restart_limit` bounds reconnects in a row, and a call that
+succeeds restores it. A server's tools stay offered while it is down. A server
+that is gone, its command not found or its URL answering 404 or 410 on connect,
+is reported once as unavailable for the rest of the session, and calls to it
+then fail at once instead of trying it again.
+
+Sessions keep each server's tool listing in `mcp-tools` under the state
+directory, in a file named by a digest of the server's name, command and
+arguments, or URL. Environment values and headers, where credentials live,
+never enter the name or the file. When a server has not answered by the end of
+its startup timeout, the session offers its cached tools (the startup notice
+says so) and the first call connects it; the server's own listing then replaces
+the cached one. `rune mcp call` refreshes the cache too, while `rune mcp list`
+and `rune mcp check` neither read nor write it. Removing the directory clears it.
+
 Native Rust hosts can validate OAuth discovery responses with
 `rune_context::mcp::oauth::ProtectedResourceMetadata::validate(&config, &document)`.
 This binds the metadata's `resource` to the configured HTTP or SSE URL using

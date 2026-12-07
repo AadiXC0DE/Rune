@@ -68,12 +68,22 @@ fn main() {
         let Some((id, request)) = describe(&frame) else {
             continue;
         };
-        match respond(&scenario, &request) {
+        match respond(&scenario, &request, marker.as_deref()) {
             Reply::Result(result) => {
                 send(
                     &mut output,
                     &json!({ "jsonrpc": "2.0", "id": id, "result": result }),
                 );
+                // Answers one call, then exits the way a crashed server does,
+                // leaving a marker just before it goes.
+                if scenario == "exit-after-call"
+                    && request.get("method").and_then(Value::as_str) == Some("tools/call")
+                {
+                    if let Some(marker) = &marker {
+                        let _ = std::fs::write(marker, "exited");
+                    }
+                    return;
+                }
             }
             Reply::Failure { code, message } => {
                 send(
@@ -92,14 +102,31 @@ fn main() {
 }
 
 /// Answers one request according to the named scenario.
-fn respond(scenario: &str, request: &Value) -> Reply {
+fn respond(scenario: &str, request: &Value, marker: Option<&str>) -> Reply {
     let method = request
         .get("method")
         .and_then(Value::as_str)
         .unwrap_or_default();
 
     match scenario {
-        "standard" | "recover-startup" => standard(method),
+        "standard" | "recover-startup" | "exit-after-call" => standard(method),
+        // Exits in the middle of every call, after the call was received.
+        "crash-on-call" => match method {
+            "tools/call" => Reply::Exit,
+            _ => standard(method),
+        },
+        // Hangs on initialize once when the marker says `slow`, as a server
+        // still starting up does, and answers normally from then on.
+        "slow-once" => {
+            if method == "initialize"
+                && let Some(marker) = marker
+                && std::fs::read_to_string(marker).is_ok_and(|text| text == "slow")
+            {
+                let _ = std::fs::write(marker, "fast");
+                std::thread::sleep(Duration::from_secs(30));
+            }
+            standard(method)
+        }
         "grouped" => standard(method),
         "paged" => paged(request, method),
         "mixed" => match method {

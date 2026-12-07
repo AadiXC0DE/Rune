@@ -179,6 +179,7 @@ pub fn connect_interactive(
     let mut configs = Vec::new();
     let mut servers = Vec::new();
     let client = Client::new(&settings.limits);
+    client.cache_tools_in(paths.mcp_tools_dir());
     for (name, entry, source) in entries {
         let transport = transport_kind(&entry);
         // Filter before expansion or environment reads. Neither full-access
@@ -242,8 +243,16 @@ pub fn connect_interactive(
         {
             server.state = Some("needs login".to_owned());
         }
+        let status = client.server(&failure.server);
         let hint = if failure.error.code() == ErrorCode::AuthenticationRequired {
             format!("; run rune mcp login {}", failure.server)
+        } else if status.as_ref().is_some_and(|status| status.unavailable) {
+            "; it is unavailable for the rest of this session".to_owned()
+        } else if status
+            .as_ref()
+            .is_some_and(|status| status.cached && status.tools > 0)
+        {
+            "; its cached tools are offered and the first call connects it".to_owned()
         } else {
             String::new()
         };
@@ -510,6 +519,8 @@ pub fn call(
     };
     let config = resolve(name, &entry, &workspace, settings, &secrets).map_err(|e| clean(&e))?;
     let client = Client::new(&settings.limits);
+    // A listing this call receives gives the next session a head start.
+    client.cache_tools_in(paths.mcp_tools_dir());
     if let Some(tools) = entry_tools(&entry) {
         client.restrict_tools(name, tools);
     }
@@ -593,6 +604,13 @@ impl Panel {
             } else {
                 match &status {
                     Some(status) if status.connected => "connected".to_owned(),
+                    Some(status) if status.unavailable => format!(
+                        "unavailable: {}",
+                        status.last_error.as_deref().unwrap_or("gone")
+                    ),
+                    Some(status) if status.cached => {
+                        "not connected; offering cached tools".to_owned()
+                    }
                     Some(status) => format!(
                         "failed: {}",
                         status.last_error.as_deref().unwrap_or("not connected")

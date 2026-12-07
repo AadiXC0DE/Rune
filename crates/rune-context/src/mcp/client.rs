@@ -4,7 +4,18 @@
 //! reached is marked failed without failing its siblings, unless it is declared
 //! required, in which case connecting fails as a whole and the children already
 //! started are stopped. An automatic reconnect is counted against the server's
-//! restart limit and the count is visible in the status report.
+//! restart limit and the count is visible in the status report. The limit bounds
+//! reconnects in a row: a call that succeeds restores it.
+//!
+//! A server that stops between calls is reconnected by the next call: a stdio
+//! child that has exited is restarted before the call is sent, and a call that
+//! never reached the server is sent again on a new session. A call the server
+//! did receive is never sent twice, so a tool cannot run twice. A server that is
+//! gone, its command not found or its URL answering 404 or 410 on connect, is
+//! marked unavailable for the rest of the session and its calls fail at once.
+//!
+//! With a cache directory, each listing is written to disk, and a server that
+//! has not answered at startup offers its cached tools until it does.
 //!
 //! Two rules keep a broken server from taking the session down with it. Every
 //! operation is bounded, so a hung server cannot hold a turn open. And a
@@ -20,11 +31,13 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use camino::Utf8PathBuf;
 use serde_json::{Value, json};
 
 use rune_core::budget::{BudgetSet, LimitName};
 use rune_core::error::{ErrorCode, Result, RuneError};
 
+use crate::mcp::cache;
 use crate::mcp::config::{ServerConfig, Transport};
 use crate::mcp::protocol::{self, Incoming, MAX_FRAME_BYTES};
 use crate::mcp::schema::{ProjectedTool, Projection, project_page};
@@ -56,6 +69,9 @@ const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 /// Time between cancellation checks during a stdio tool call.
 const CANCELLATION_POLL: Duration = Duration::from_millis(25);
+
+/// What a stdio server's startup error observes when its program is missing.
+const COMMAND_NOT_FOUND: &str = "command not found";
 
 fn check_cancelled(cancelled: Option<&dyn Fn() -> bool>) -> Result<()> {
     if cancelled.is_some_and(|cancelled| cancelled()) {
@@ -118,6 +134,11 @@ pub struct ServerStatus {
     pub credential_expires_at_ms: Option<u64>,
     /// Why the server is not connected, when it is not.
     pub last_error: Option<String>,
+    /// Whether the tools come from the cache because the server has not
+    /// answered in this session.
+    pub cached: bool,
+    /// Whether the server is gone for the rest of the session.
+    pub unavailable: bool,
 }
 
 /// The result of one tool call.
@@ -210,14 +231,17 @@ struct State {
     disabled: std::collections::BTreeSet<String>,
     /// Bearer token sources, by server name.
     authorizers: BTreeMap<String, Arc<dyn Authorizer>>,
+    /// Where tool listings are kept between sessions.
+    cache: Option<Utf8PathBuf>,
 }
 
 impl State {
-    /// A fresh entry with the server's allow list and token source.
+    /// A fresh entry with the server's allow list, token source and cache.
     fn entry(&self, config: ServerConfig) -> ServerEntry {
         let mut entry = ServerEntry::new(config);
         entry.allow = self.allow.get(&entry.config.name).cloned();
         entry.authorizer = self.authorizers.get(&entry.config.name).cloned();
+        entry.cache.clone_from(&self.cache);
         entry
     }
 }
@@ -236,7 +260,19 @@ struct ServerEntry {
     protocol_version: Option<String>,
     credential_expires_at_ms: Option<u64>,
     restarts: u32,
+    /// Reconnects since the last successful call, held to the restart limit.
+    streak: u32,
     last_error: Option<String>,
+    /// The code of the failure in `last_error`.
+    last_code: Option<ErrorCode>,
+    /// Where this server's listing is kept between sessions.
+    cache: Option<Utf8PathBuf>,
+    /// Whether `tools` came from the cache rather than from the server.
+    cached: bool,
+    /// Why the server is gone for the rest of the session, once it is.
+    gone: Option<String>,
+    /// Whether the last call failed before the server received it.
+    unsent: bool,
 }
 
 impl Client {
@@ -296,6 +332,14 @@ impl Client {
         }
     }
 
+    /// Keeps each server's tool listing in `directory`, and offers a server's
+    /// cached tools while it has not answered. Applies from the next connection.
+    pub fn cache_tools_in(&self, directory: Utf8PathBuf) {
+        if let Ok(mut state) = self.state.lock() {
+            state.cache = Some(directory);
+        }
+    }
+
     /// Refuses every later call to one server's tools without contacting it.
     pub fn disable(&self, server: &str) {
         if let Ok(mut state) = self.state.lock() {
@@ -341,6 +385,9 @@ impl Client {
         entry.close();
         *entry = fresh;
         let result = self.open_entry(entry);
+        if let Err(error) = &result {
+            entry.offer_cached(&self.limits, error);
+        }
         self.record_counts(&state);
         result
     }
@@ -521,7 +568,7 @@ impl Client {
                 Err(error) => {
                     let name = entry.config.name.clone();
                     entry.session = None;
-                    entry.last_error = Some(error.message().to_owned());
+                    entry.record_failure(&error);
                     if entry.config.required {
                         fatal =
                             Some(error.with_hint(format!(
@@ -529,6 +576,7 @@ impl Client {
                             )));
                         break;
                     }
+                    entry.offer_cached(&self.limits, &error);
                     report.failed.push(Failure {
                         server: name,
                         error,
@@ -549,32 +597,51 @@ impl Client {
     fn open_entry(&self, entry: &mut ServerEntry) -> Result<()> {
         match entry.establish(&self.limits, &self.variables) {
             Err(error) if error.code() == ErrorCode::AuthenticationRequired => {
-                Self::spend_restart(entry)?;
+                Self::spend_restart(entry, true)?;
                 entry.establish(&self.limits, &self.variables)
             }
             other => other,
         }
     }
 
-    /// Runs one tool call, reconnecting once if the credential is rejected.
+    /// Runs one tool call, reconnecting at most once: when the credential is
+    /// rejected, when the server stopped since the last call, or when the call
+    /// never reached the server.
     fn call_entry(
         &self,
         entry: &mut ServerEntry,
         params: &Value,
         cancelled: Option<&dyn Fn() -> bool>,
     ) -> Result<CallOutcome> {
-        // A credential the server already reported as expired is refreshed
-        // before the call, so the rejection is not paid for first.
+        if entry.gone.is_some() {
+            return Err(unavailable(&entry.config.name));
+        }
+        // A stdio server that exited since the last call is noticed before the
+        // call is sent, so the call goes to a new process instead.
+        if entry.exited() {
+            entry.disconnect();
+            let error = RuneError::new(
+                ErrorCode::TransportFailure,
+                format!("server `{}` exited", entry.config.name),
+            );
+            entry.record_failure(&error);
+        }
+        // A session a failure dropped is reopened before the call. A credential
+        // the server already reported as expired is refreshed before the call,
+        // so the rejection is not paid for first.
+        let mut reconnected = false;
         if entry.session.is_none() && entry.last_error.is_some() {
-            Self::spend_restart(entry)?;
+            let credential = entry.last_code == Some(ErrorCode::AuthenticationRequired);
+            Self::spend_restart(entry, credential)?;
+            reconnected = true;
         }
         if entry.session.is_none() || !entry.credential().is_usable(now_ms()) {
-            entry.establish(&self.limits, &self.variables)?;
+            entry.reconnect_for_call(&self.limits, &self.variables)?;
         }
         check_cancelled(cancelled)?;
-        match entry.call(params, &self.limits, cancelled) {
+        let outcome = match entry.call(params, &self.limits, cancelled) {
             Err(error) if error.code() == ErrorCode::AuthenticationRequired => {
-                Self::spend_restart(entry)?;
+                Self::spend_restart(entry, true)?;
                 entry.establish(&self.limits, &self.variables)?;
                 check_cancelled(cancelled)?;
                 match entry.call(params, &self.limits, cancelled) {
@@ -587,27 +654,52 @@ impl Client {
                     other => other,
                 }
             }
+            // The server never received the call, so sending it again on a new
+            // session cannot run the tool twice.
+            Err(_) if entry.unsent && !reconnected => {
+                Self::spend_restart(entry, false)?;
+                entry.reconnect_for_call(&self.limits, &self.variables)?;
+                check_cancelled(cancelled)?;
+                entry.call(params, &self.limits, cancelled)
+            }
             other => other,
+        };
+        if outcome.is_ok() {
+            entry.streak = 0;
         }
+        outcome
     }
 
     /// Spends one reconnect from an entry's budget and tears it down.
     ///
-    /// The budget is what makes a rejected credential recoverable without
-    /// letting a permanently broken server be retried in a loop.
-    fn spend_restart(entry: &mut ServerEntry) -> Result<()> {
+    /// The budget is what makes a rejected credential or a stopped server
+    /// recoverable without letting a permanently broken server be retried in a
+    /// loop. It counts reconnects since the last successful call.
+    fn spend_restart(entry: &mut ServerEntry, credential: bool) -> Result<()> {
         entry.disconnect();
-        if entry.restarts >= entry.config.restart_limit {
+        if entry.streak >= entry.config.restart_limit {
             entry.close();
-            return Err(RuneError::new(
-                ErrorCode::AuthenticationRequired,
-                format!(
-                    "server `{}` rejected the credential and its reconnect budget is spent",
-                    entry.config.name
-                ),
-            )
-            .with_hint("raise restart_limit to allow another reconnect"));
+            return Err(if credential {
+                RuneError::new(
+                    ErrorCode::AuthenticationRequired,
+                    format!(
+                        "server `{}` rejected the credential and its reconnect budget is spent",
+                        entry.config.name
+                    ),
+                )
+                .with_hint("raise restart_limit to allow another reconnect")
+            } else {
+                RuneError::new(
+                    ErrorCode::TransportFailure,
+                    format!(
+                        "server `{}` stopped answering and its reconnect budget is spent",
+                        entry.config.name
+                    ),
+                )
+                .with_hint("raise mcp_restart_limit to allow another reconnect")
+            });
         }
+        entry.streak = entry.streak.saturating_add(1);
         entry.restarts = entry.restarts.saturating_add(1);
         Ok(())
     }
@@ -642,8 +734,57 @@ impl ServerEntry {
             protocol_version: None,
             credential_expires_at_ms: None,
             restarts: 0,
+            streak: 0,
             last_error: None,
+            last_code: None,
+            cache: None,
+            cached: false,
+            gone: None,
+            unsent: false,
         }
+    }
+
+    /// Records why the server is not connected.
+    fn record_failure(&mut self, error: &RuneError) {
+        self.last_error = Some(error.message().to_owned());
+        self.last_code = Some(error.code());
+    }
+
+    /// Whether the session is a stdio child that has exited.
+    fn exited(&mut self) -> bool {
+        match &mut self.session {
+            Some(Session::Stdio(session)) => session.exited(),
+            _ => false,
+        }
+    }
+
+    /// Offers the cached listing of a server that has not answered, so its
+    /// tools stay available and the first call connects it. A server that
+    /// answered with a refusal, or is gone, offers nothing.
+    fn offer_cached(&mut self, limits: &BudgetSet, error: &RuneError) {
+        if self.gone.is_some()
+            || !self.tools.is_empty()
+            || !matches!(
+                error.code(),
+                ErrorCode::Timeout | ErrorCode::TransportFailure
+            )
+        {
+            return;
+        }
+        let Some(directory) = &self.cache else {
+            return;
+        };
+        let cap = limits
+            .get_bytes(LimitName::McpSearchResultBytes)
+            .saturating_mul(2);
+        let Some(mut tools) = cache::load(directory, &self.config, cap) else {
+            return;
+        };
+        if let Some(allow) = &self.allow {
+            tools.retain(|tool| allow.contains(&tool.server_tool));
+        }
+        self.tools = tools;
+        self.cached = true;
     }
 
     /// Returns the credential lifetime the server reported.
@@ -665,17 +806,52 @@ impl ServerEntry {
             restarts: self.restarts,
             credential_expires_at_ms: self.credential_expires_at_ms,
             last_error: self.last_error.clone(),
+            cached: self.cached,
+            unavailable: self.gone.is_some(),
         }
     }
 
     /// Opens a session, initializes it, and lists its tools.
+    ///
+    /// A server found to be gone is marked unavailable for the rest of the
+    /// session.
     fn establish(&mut self, limits: &BudgetSet, variables: &Arc<dyn Variables>) -> Result<()> {
         self.disconnect();
         let result = self.establish_session(limits, variables);
         if let Err(error) = &result {
-            self.last_error = Some(error.message().to_owned());
+            if is_gone(error) {
+                self.gone = Some(error.message().to_owned());
+            }
+            self.record_failure(error);
         }
         result
+    }
+
+    /// Reconnects for a call. The call that finds the server gone says, once,
+    /// that it is unavailable; later calls fail at once with a short error.
+    fn reconnect_for_call(
+        &mut self,
+        limits: &BudgetSet,
+        variables: &Arc<dyn Variables>,
+    ) -> Result<()> {
+        self.establish(limits, variables).map_err(|error| {
+            if self.gone.is_none() {
+                return error;
+            }
+            let message = format!(
+                "{}; MCP server {} is unavailable for the rest of this session",
+                error.message(),
+                self.config.name
+            );
+            let mut marked = RuneError::new(error.code(), message);
+            if let Some(observed) = &error.detail().observed {
+                marked = marked.with_observed(observed.clone());
+            }
+            if let Some(hint) = error.hint() {
+                marked = marked.with_hint(hint);
+            }
+            marked
+        })
     }
 
     fn establish_session(
@@ -699,6 +875,11 @@ impl ServerEntry {
         )?;
         let mut tools = page.tools;
         let mut warnings = page.warnings;
+        // A cache that cannot be written costs the next session its head
+        // start, not this session its tools.
+        if let Some(directory) = &self.cache {
+            let _ = cache::store(directory, &self.config, &tools);
+        }
         if let Some(allow) = &self.allow {
             for wanted in allow {
                 if !tools.iter().any(|tool| &tool.server_tool == wanted) {
@@ -711,9 +892,11 @@ impl ServerEntry {
             tools.retain(|tool| allow.contains(&tool.server_tool));
         }
         self.tools = tools;
+        self.cached = false;
         self.warnings = warnings;
         self.session = Some(session);
         self.last_error = None;
+        self.last_code = None;
         Ok(())
     }
 
@@ -731,28 +914,32 @@ impl ServerEntry {
             .unwrap_or_default()
             .to_owned();
         let timeout = self.config.operation_timeout();
+        self.unsent = false;
         let Some(session) = self.session.as_mut() else {
             return Err(RuneError::new(
                 ErrorCode::InvalidState,
                 format!("server `{name}` is not connected"),
             ));
         };
-        let result = match session {
+        let result = match &mut *session {
             Session::Stdio(session) => {
                 session.request_cancellable(TOOLS_CALL, Some(params), timeout, cancelled)
             }
             #[cfg(not(target_family = "wasm"))]
             session => session.request(TOOLS_CALL, Some(params), timeout),
         };
-        if let Err(error) = &result
-            && matches!(
-                error.code(),
-                ErrorCode::Cancelled | ErrorCode::Timeout | ErrorCode::TransportFailure
-            )
-        {
-            // Keep discovery for dispatch of the next call, but discard the dead transport.
-            self.session.take();
-            self.last_error = Some(error.message().to_owned());
+        if let Err(error) = &result {
+            self.unsent = session.unsent();
+            if self.unsent
+                || matches!(
+                    error.code(),
+                    ErrorCode::Cancelled | ErrorCode::Timeout | ErrorCode::TransportFailure
+                )
+            {
+                // Keep discovery for dispatch of the next call, but discard the dead transport.
+                self.session.take();
+                self.record_failure(error);
+            }
         }
         let result = result?;
         let limit = limits.get_usize(LimitName::MaxToolResultBytes);
@@ -1027,6 +1214,17 @@ impl Session {
         }
     }
 
+    /// Whether the last request failed before the server received it.
+    fn unsent(&self) -> bool {
+        match self {
+            Self::Stdio(session) => session.unsent,
+            #[cfg(not(target_family = "wasm"))]
+            Self::Http(session) => session.unsent,
+            #[cfg(not(target_family = "wasm"))]
+            Self::Sse(_) => false,
+        }
+    }
+
     /// Ends the session, terminating any child process.
     fn shutdown(&mut self) {
         match self {
@@ -1064,6 +1262,8 @@ struct StdioSession {
     _tree: Option<rune_exec::TreeGuard>,
     /// Counter behind request identifiers.
     next_id: u64,
+    /// Whether the last request failed before it was written.
+    unsent: bool,
 }
 
 impl StdioSession {
@@ -1093,10 +1293,15 @@ impl StdioSession {
         // is ended as a tree rather than one process at a time.
         rune_exec::own_group(&mut builder);
         let mut child = builder.spawn().map_err(|err| {
-            RuneError::new(
+            let error = RuneError::new(
                 ErrorCode::TransportFailure,
                 format!("could not start server `{server}`: {err}"),
-            )
+            );
+            if err.kind() == std::io::ErrorKind::NotFound {
+                error.with_observed(COMMAND_NOT_FOUND)
+            } else {
+                error
+            }
         })?;
         // A server that cannot be tied is still usable; a clean exit ends its
         // tree either way, and only a crash of this process would leave it.
@@ -1119,7 +1324,13 @@ impl StdioSession {
             child,
             _tree: tree,
             next_id: 1,
+            unsent: false,
         })
+    }
+
+    /// Whether the child has exited.
+    fn exited(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(Some(_)))
     }
 
     /// Sends a request and waits for its response.
@@ -1140,6 +1351,7 @@ impl StdioSession {
         cancelled: Option<&dyn Fn() -> bool>,
     ) -> Result<Value> {
         check_cancelled(cancelled)?;
+        self.unsent = false;
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
         let deadline = Instant::now().checked_add(timeout);
@@ -1222,9 +1434,13 @@ impl StdioSession {
         deadline: Option<Instant>,
         cancelled: Option<&dyn Fn() -> bool>,
     ) -> Result<()> {
-        let mut stdin = self.stdin.take().ok_or_else(|| {
-            RuneError::new(ErrorCode::TransportFailure, "the mcp input pipe is closed")
-        })?;
+        let Some(mut stdin) = self.stdin.take() else {
+            self.unsent = true;
+            return Err(RuneError::new(
+                ErrorCode::TransportFailure,
+                "the mcp input pipe is closed",
+            ));
+        };
         let (sender, written) = std::sync::mpsc::sync_channel(1);
         std::thread::Builder::new()
             .name("rune-mcp-write".to_owned())
@@ -1246,6 +1462,8 @@ impl StdioSession {
             match written.recv_timeout(remaining(deadline).min(CANCELLATION_POLL)) {
                 Ok((stdin, result)) => {
                     self.stdin = Some(stdin);
+                    // A frame the pipe refused never reached the server whole.
+                    self.unsent = result.is_err();
                     return result.map_err(|err| {
                         RuneError::new(
                             ErrorCode::TransportFailure,
@@ -1255,6 +1473,7 @@ impl StdioSession {
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
+                    self.unsent = true;
                     return Err(RuneError::new(
                         ErrorCode::TransportFailure,
                         "the mcp input writer stopped",
@@ -1399,6 +1618,8 @@ struct HttpSession {
     authorizer: Option<Arc<dyn Authorizer>>,
     /// Counter behind request identifiers.
     next_id: u64,
+    /// Whether the last request failed before the server took it.
+    unsent: bool,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -1423,6 +1644,7 @@ impl HttpSession {
             bearer_token_env: bearer_token_env.map(str::to_owned),
             authorizer,
             next_id: 1,
+            unsent: false,
         })
     }
 
@@ -1473,6 +1695,7 @@ impl HttpSession {
 
     /// Posts one frame and returns the reply body.
     fn post(&mut self, body: &str, timeout: Duration, initializing: bool) -> Result<String> {
+        self.unsent = false;
         let mut refreshed = false;
         let response = loop {
             let mut request = self
@@ -1484,9 +1707,13 @@ impl HttpSession {
                 .header("content-type", "application/json")
                 .header("accept", "application/json, text/event-stream");
             request = self.authorize(request)?;
-            let response = request
-                .send(body)
-                .map_err(|err| transport_error(&self.server, &err))?;
+            let response = match request.send(body) {
+                Ok(response) => response,
+                Err(err) => {
+                    self.unsent = never_connected(&err);
+                    return Err(transport_error(&self.server, &err));
+                }
+            };
             if response.status().as_u16() != 401 {
                 break response;
             }
@@ -1502,6 +1729,9 @@ impl HttpSession {
             return Err(legacy_sse(&self.server));
         }
         if status >= 400 {
+            // A server answers 404 to a request on a session it no longer
+            // holds; the request did not run, and a new session takes it.
+            self.unsent = !initializing && status == 404;
             return Err(RuneError::new(
                 ErrorCode::RequestRejected,
                 format!("server `{}` answered {status}", self.server),
@@ -1940,6 +2170,44 @@ fn transport_error(server: &str, err: &ureq::Error) -> RuneError {
         _ => ErrorCode::TransportFailure,
     };
     RuneError::new(code, format!("server `{server}`: {err}"))
+}
+
+/// Whether a transport failure happened before a connection was made, so the
+/// server cannot have received the request.
+#[cfg(not(target_family = "wasm"))]
+fn never_connected(err: &ureq::Error) -> bool {
+    match err {
+        ureq::Error::HostNotFound
+        | ureq::Error::ConnectionFailed
+        | ureq::Error::ConnectProxyFailed(_) => true,
+        ureq::Error::Io(error) => matches!(
+            error.kind(),
+            std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::AddrNotAvailable
+        ),
+        _ => false,
+    }
+}
+
+/// Whether a failure to connect says the server is gone rather than down: its
+/// command does not exist, or its URL answers 404 or 410.
+fn is_gone(error: &RuneError) -> bool {
+    let observed = error.detail().observed.as_deref();
+    match error.code() {
+        ErrorCode::TransportFailure => observed == Some(COMMAND_NOT_FOUND),
+        ErrorCode::RequestRejected => matches!(observed, Some("404" | "410")),
+        _ => false,
+    }
+}
+
+/// The error a call to a server that is gone fails with.
+fn unavailable(server: &str) -> RuneError {
+    RuneError::new(
+        ErrorCode::InvalidState,
+        format!("MCP server {server} is unavailable for this session"),
+    )
+    .with_hint(format!(
+        "fix its declaration, then reconnect it with /mcp reconnect {server}"
+    ))
 }
 
 /// The error used when a credential is rejected.

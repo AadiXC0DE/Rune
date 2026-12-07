@@ -25,6 +25,7 @@
 //! # Ok::<(), rune_core::error::RuneError>(())
 //! ```
 
+pub mod cache;
 pub mod client;
 pub mod config;
 #[cfg(not(target_family = "wasm"))]
