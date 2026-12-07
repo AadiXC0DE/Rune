@@ -348,6 +348,10 @@ struct Active {
     steering: Option<Arc<SteeringQueue>>,
     /// Prompts admitted while the turn runs, in arrival order.
     queue: VecDeque<Queued>,
+    /// Set while a finished turn's answer is being written. The turn is over
+    /// by then, but a prompt arriving now waits so its updates cannot precede
+    /// that answer, and shutdown waits so the answer is not lost.
+    answering: bool,
 }
 
 /// A server serving one connection.
@@ -1112,7 +1116,7 @@ impl<W: Write + Send + 'static> Server<W> {
             if self.output_failed.load(Ordering::SeqCst) {
                 return Err(RpcError::internal("the protocol output is unavailable"));
             }
-            if active.cancellation.is_some() {
+            if active.cancellation.is_some() || active.answering {
                 {
                     if active.queue.len() >= self.queue_depth {
                         let error = RuneError::new(
@@ -1168,7 +1172,7 @@ impl<W: Write + Send + 'static> Server<W> {
         }
         let deadline = Instant::now().checked_add(SHUTDOWN_GRACE);
         let expired = |at: Option<Instant>| at.is_none_or(|deadline| Instant::now() >= deadline);
-        while active.cancellation.is_some() && !expired(deadline) {
+        while (active.cancellation.is_some() || active.answering) && !expired(deadline) {
             match self.settled.wait_timeout(active, POLL) {
                 Ok((guard, _)) => active = guard,
                 Err(_) => return,
@@ -1219,29 +1223,32 @@ fn run_queued<W: Write + Send + 'static>(server: &Arc<Server<W>>, first: Queued)
         let answer = run_one(server, queued);
         // The turn's state is settled before its answer goes out, so a client
         // that asks about the session as soon as the answer arrives finds the
-        // turn over rather than still running.
+        // turn over rather than still running. `answering` holds back new
+        // prompts and shutdown until the answer is written; the writer can
+        // take the state lock itself, so the answer is not sent under it.
+        if let Ok(mut active) = server.active.lock() {
+            active.cancellation = None;
+            active.tools = None;
+            active.steering = None;
+            active.session = None;
+            active.answering = true;
+        }
+        server.send(&answer);
         next = {
             let Ok(mut active) = server.active.lock() else {
                 return;
             };
+            active.answering = false;
             if server.output_failed.load(Ordering::SeqCst) {
                 active.queue.clear();
             }
-            if let Some(following) = active.queue.pop_front() {
+            let following = active.queue.pop_front();
+            if let Some(following) = &following {
                 active.cancellation = Some(Cancellation::new());
-                active.tools = None;
-                active.steering = None;
                 active.session = Some(following.session.clone());
-                Some(following)
-            } else {
-                active.cancellation = None;
-                active.tools = None;
-                active.steering = None;
-                active.session = None;
-                None
             }
+            following
         };
-        server.send(&answer);
         if next.is_none() {
             server.settled.notify_all();
         }

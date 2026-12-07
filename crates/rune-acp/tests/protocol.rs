@@ -2112,6 +2112,50 @@ fn cancelling_stops_a_turn_waiting_on_a_host_tool() {
 }
 
 #[test]
+fn a_turn_cut_short_by_closed_input_is_still_answered() {
+    let mut harness = Harness::start(
+        vec![
+            Script::tool_call("h1", "lookup_ticket", r#"{"id":"T-1"}"#),
+            Script::text("too late"),
+        ],
+        PermissionMode::Ask,
+    );
+    harness.client().tool_answer = None;
+    let opened = open_with_tools(&mut harness, &host_tool_list());
+    let session = opened["result"]["sessionId"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    harness
+        .client()
+        .request(3, "session/prompt", &prompt(&session, "check"));
+    let started = Instant::now();
+    while harness.client().tool_calls.is_empty() {
+        let frame = harness.client().next_frame();
+        harness.client().record(frame);
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "no host call came"
+        );
+    }
+    // The client stops sending but keeps reading: the server shuts down, and
+    // the cancelled prompt is answered before it stops.
+    harness
+        .client()
+        .to_server
+        .shutdown(std::net::Shutdown::Write)
+        .expect("half close");
+    harness
+        .join
+        .take()
+        .expect("server thread")
+        .join()
+        .expect("server shutdown");
+    let answered = harness.client().response(3);
+    assert_eq!(answered["result"]["stopReason"], "cancelled", "{answered}");
+}
+
+#[test]
 fn steering_reaches_the_running_turn_at_its_next_step() {
     let mut harness = Harness::start(
         vec![
