@@ -1,0 +1,8 @@
+{
+  "description": "Keep 8 KiB of each tool result and command output instead of 32 KiB.",
+  "env": {
+    "RUNE_EXPERIMENT": "output_cap=on"
+  },
+  "flags": [],
+  "files": {}
+}
