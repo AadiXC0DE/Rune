@@ -1374,6 +1374,8 @@ struct StreamState<'a> {
     frames: Vec<Event>,
     observe: &'a mut dyn FnMut(&ProviderEvent),
     head_timeout: Duration,
+    /// Read only where a reader thread can poll for silence.
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
     idle_timeout: Duration,
     started: Instant,
     request_timeout: Option<Duration>,
@@ -1440,6 +1442,7 @@ impl<'a> StreamState<'a> {
     }
 
     /// Once output has started, how long the endpoint may still stay silent.
+    #[cfg(not(target_family = "wasm"))]
     fn idle_wait_remaining(&self) -> Option<Duration> {
         self.saw_event
             .then(|| self.idle_timeout.saturating_sub(self.last_output.elapsed()))
@@ -1448,6 +1451,7 @@ impl<'a> StreamState<'a> {
     /// Fails a stream that started and then went silent, as an incomplete
     /// stream, so what it sent is kept and the request can be tried again
     /// instead of waiting for the total timeout.
+    #[cfg(not(target_family = "wasm"))]
     fn check_idle_timeout(&self) -> NetResult<()> {
         if self.idle_wait_remaining() == Some(Duration::ZERO) {
             return Err(NetError::new(
