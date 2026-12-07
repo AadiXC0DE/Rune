@@ -477,7 +477,7 @@ Every limit takes a count, or `off` to remove it. A hard ceiling still applies t
 | `parallel_tool_calls` | 8 | items | 1 to 64 | Tool calls executed concurrently within one step. |
 | `subagent_children` | 256 | items | 0 to 4096 | Subagent children one parent session may register. |
 | `provider_head_timeout_ms` | 120000 | ms | 1000 to 3600000 | Time to wait for a model response head. |
-| `provider_idle_timeout_ms` | 180000 | ms | 1000 to 3600000 | Silence allowed once a model response has started streaming. |
+| `provider_idle_timeout_ms` | 300000 | ms | 1000 to 3600000 | Silence allowed once a model response has started streaming. |
 | `provider_request_timeout_ms` | 600000 | ms | 1000 to 7200000 | Total time allowed for one model request attempt. |
 | `provider_max_attempts` | 10 | items | 1 to 20 | Provider attempts before the turn fails. |
 | `acp_permission_timeout_ms` | 120000 | ms | 0 to unbounded | Time allowed for a client to answer an ACP permission request. |
