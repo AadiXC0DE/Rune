@@ -93,7 +93,7 @@ impl RequestTimeouts {
 }
 
 /// Silence allowed after a stream starts when nothing configures it.
-const DEFAULT_IDLE_TIMEOUT_MS: u64 = 180_000;
+const DEFAULT_IDLE_TIMEOUT_MS: u64 = 300_000;
 
 impl From<Duration> for RequestTimeouts {
     /// Preserves the head-only budget accepted by earlier transport callers.
@@ -1442,9 +1442,11 @@ impl<'a> StreamState<'a> {
     }
 
     /// Once output has started, how long the endpoint may still stay silent.
+    /// A first event that began arriving counts as output, so a stream that
+    /// stalls part way through it is not left to the total deadline.
     #[cfg(not(target_family = "wasm"))]
     fn idle_wait_remaining(&self) -> Option<Duration> {
-        self.saw_event
+        (self.saw_event || !self.decoder.is_idle())
             .then(|| self.idle_timeout.saturating_sub(self.last_output.elapsed()))
     }
 
@@ -2081,6 +2083,48 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
         let partial = err.partial().expect("the delivered text is kept");
         assert_eq!(partial.text(), "partial");
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_stream_that_stalls_inside_its_first_event_is_cut() {
+        // Half an event, then nothing: neither the head deadline (the event
+        // has begun) nor the total deadline is left to end it.
+        struct HalfThenSilent {
+            sent: bool,
+            wait: std::sync::mpsc::Receiver<()>,
+        }
+        impl Read for HalfThenSilent {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if !self.sent {
+                    self.sent = true;
+                    let head = br#"data: {"choices":[{"index":0,"#;
+                    buf[..head.len()].copy_from_slice(head);
+                    return Ok(head.len());
+                }
+                let _ = self.wait.recv();
+                Ok(0)
+            }
+        }
+        let (_release, released) = std::sync::mpsc::channel::<()>();
+        let started = Instant::now();
+        let err = read_stream(
+            Box::new(HalfThenSilent {
+                sent: false,
+                wait: released,
+            }),
+            &crate::chat_completions::ChatCompletions,
+            RequestTimeouts {
+                head: Duration::from_millis(100),
+                idle: Duration::from_millis(150),
+                total: None,
+            },
+            &|| false,
+            &mut |_| {},
+        )
+        .expect_err("a stalled stream is cut");
+        assert_eq!(err.kind(), FailureKind::IncompleteStream, "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     /// A response body that sends nothing until the test releases it.

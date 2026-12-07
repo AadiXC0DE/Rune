@@ -420,7 +420,7 @@ impl LimitName {
             Self::ParallelToolCalls => Budget::Bounded(8),
             Self::SubagentChildren => Budget::Bounded(256),
             Self::ProviderHeadTimeoutMs => Budget::Bounded(120_000),
-            Self::ProviderIdleTimeoutMs => Budget::Bounded(180_000),
+            Self::ProviderIdleTimeoutMs => Budget::Bounded(300_000),
             Self::ProviderRequestTimeoutMs => Budget::Bounded(600_000),
             Self::ProviderMaxAttempts => Budget::Bounded(10),
             Self::AcpPermissionTimeoutMs => Budget::Bounded(120_000),
