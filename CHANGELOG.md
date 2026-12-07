@@ -195,7 +195,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
   `.mcp.json`, `.envrc` and `.rune.toml`.
 - A project MCP server's approval covers its definition as it was approved; a
   changed command, arguments, environment or URL leaves it pending until
-  `rune projects approve` runs again.
+  `rune projects approve` runs again. An approval from an earlier version
+  recorded no definition, so it needs that command once; the warning says so
+  rather than calling the server changed.
 - Windows up to 64,000 tokens hold back a quarter of the window for output, so
   a 32,000-token window compacts at 24,000 tokens instead of 16,000, and the
   compaction point never falls as the window grows.
@@ -341,7 +343,7 @@ Notable changes, newest first. Each entry describes what a user can observe.
   as a missing token, with configured secrets redacted as before.
 - A model response that started streaming and then went silent held the turn
   until the total deadline, ten minutes by default. It is now cut after
-  `provider_idle_timeout_ms` (three minutes) without bytes, keeping what
+  `provider_idle_timeout_ms` (five minutes) without bytes, keeping what
   arrived, and retried.
 - `rune connect openai --model <id>` failed with "this provider has no default
   endpoint".
@@ -365,6 +367,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
   entries outside the workspace. A repository
   that shipped its own `bwrap`, with `.` or a relative directory on `PATH`,
   could otherwise have had it run outside the sandbox for every command.
+  Run from `/` or from the home directory, Rune still finds the system helper.
+- An ACP client that stopped sending while a prompt ran could miss that
+  prompt's answer: the server could stop before writing it. The answer is now
+  written first, and a prompt arriving meanwhile waits for it.
 - An editor or SDK connected over ACP now sees what a built-in tool returned
   (a command's output, a file's text) on the call's completed update, as a
   replayed session already showed, rather than only that the call completed.
