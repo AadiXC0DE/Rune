@@ -1324,6 +1324,12 @@ starting a child. Files are capped at 32 KiB, instructions at 16 KiB, and tool
 lists at 128 unique names of at most 128 ASCII bytes each. Definitions only supply
 instructions and a tool ceiling; they cannot configure executable hooks or policy.
 
+An agent profile works as a role under the same name. Its body is the role's
+instructions, its `tools` list the ceiling (absent keeps every inherited tool),
+and its `model` and `effort` apply when the call names none; a child stays
+read-only whatever its permission mode says. When `reviewer.md` and
+`reviewer.json` both exist, the profile is used and a notice names both files.
+
 A user-defined pre-tool hook can veto an otherwise policy-approved call in
 interactive sessions, `rune ask`, review, and delegated child calls. Configure
 one command in the user file; project `.rune.toml` cannot enable it:

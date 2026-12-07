@@ -103,8 +103,8 @@ impl Tool for Registered {
         "subagent"
     }
     fn description(&self) -> &'static str {
-        "Run a read-only child task and return its result. agent selects a role from \
-         .rune/agents/<agent>.json."
+        "Run a read-only child task and return its result. agent names an agent profile \
+         or role."
     }
     fn input_schema(&self) -> serde_json::Value {
         let mut schema = self.0.tool.input_schema();
@@ -158,14 +158,84 @@ fn child_limits(
     })
 }
 
+/// What a named role gives a child: instructions, a tool ceiling, and the
+/// model and effort it runs with when the request names none.
+///
+/// Read from an agent profile, `.rune/agents/<name>.md` or the user's agents
+/// directory, or from a JSON role, `.rune/agents/<name>.json`. Either can only
+/// narrow what the child inherits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Role {
+    /// Instructions appended to the parent's.
+    pub instructions: String,
+    /// Tools to intersect with the inherited set; absent keeps them all.
+    pub tools: Option<Vec<String>>,
+    /// Model the child runs on unless the request names one.
+    pub model: Option<String>,
+    /// Effort the child runs with unless the request names one.
+    pub effort: Option<Effort>,
+}
+
+impl From<SubagentRole> for Role {
+    fn from(role: SubagentRole) -> Self {
+        Self {
+            instructions: role.instructions,
+            tools: Some(role.tools),
+            model: None,
+            effort: None,
+        }
+    }
+}
+
+impl From<rune_core::agent_profile::AgentProfile> for Role {
+    fn from(profile: rune_core::agent_profile::AgentProfile) -> Self {
+        Self {
+            instructions: profile.instructions,
+            tools: profile.tools,
+            model: profile.model,
+            effort: profile.effort,
+        }
+    }
+}
+
+/// Resolves a role name: an agent profile first, then a JSON role.
+///
+/// When both exist the profile is used, and the returned notice names both
+/// files so the one that no longer runs is not mistaken for the one that does.
+pub fn load_role(
+    workspace: &camino::Utf8Path,
+    paths: Option<&rune_core::paths::Paths>,
+    name: &str,
+) -> Result<(Role, Option<String>)> {
+    let trusted =
+        paths.is_some_and(|paths| crate::agent_profiles::project_trusted(paths, workspace));
+    let config_root = paths.map(|paths| paths.config_root.as_path());
+    let Some(profile) = rune_core::agent_profile::load(workspace, config_root, name, trusted)?
+    else {
+        return SubagentRole::load(workspace, name).map(|role| (role.into(), None));
+    };
+    let json = workspace
+        .join(rune_core::agent_profile::PROJECT_DIR)
+        .join(format!("{name}.json"));
+    let notice = std::fs::symlink_metadata(&json).is_ok().then(|| {
+        format!(
+            "subagent role `{name}`: {} is used instead of {json}",
+            profile.source
+        )
+    });
+    Ok((profile.into(), notice))
+}
+
 impl Runner<'_> {
-    fn tools(&self, admission: &Admission, role: Option<&SubagentRole>) -> Vec<ToolSpec> {
+    fn tools(&self, admission: &Admission, role: Option<&Role>) -> Vec<ToolSpec> {
         self.parent
             .tools()
             .into_iter()
             .filter(|spec| {
                 admission.tool_names.contains(&spec.name)
-                    && role.is_none_or(|role| role.tools.contains(&spec.name))
+                    && role
+                        .and_then(|role| role.tools.as_ref())
+                        .is_none_or(|tools| tools.contains(&spec.name))
                     && self
                         .registry
                         .get(&spec.name)
@@ -178,11 +248,20 @@ impl Runner<'_> {
 impl Delegate for Runner<'_> {
     fn delegate(&self, request: &SubagentRequest, admission: &Admission) -> Result<ChildOutcome> {
         self.parent.cancellation().check()?;
-        let role = request
-            .agent
-            .as_deref()
-            .map(|name| SubagentRole::load(&admission.workspace, name))
-            .transpose()?;
+        let role = match request.agent.as_deref() {
+            Some(name) => {
+                let (role, notice) = load_role(
+                    &admission.workspace,
+                    self.limit_inputs.map(|(_, paths)| paths),
+                    name,
+                )?;
+                if let Some(text) = notice {
+                    self.parent.emit(Event::Notice { text });
+                }
+                Some(role)
+            }
+            None => None,
+        };
         let mut limits = self.parent.limits();
         let cap = limits
             .get(LimitName::SubagentChildren)
@@ -214,13 +293,17 @@ impl Delegate for Runner<'_> {
             "Complete the delegated read task and report a concise result to the parent.",
         );
         let mut instructions = self.parent.instructions();
-        if let Some(role) = &role {
+        if let Some(role) = role.as_ref().filter(|role| !role.instructions.is_empty()) {
             instructions.push_str("\n\n");
             instructions.push_str(&role.instructions);
         }
         instructions.push_str("\n\n");
         instructions.push_str(brief);
-        let model = request.model.clone().unwrap_or_else(|| self.parent.model());
+        let model = request
+            .model
+            .clone()
+            .or_else(|| role.as_ref().and_then(|role| role.model.clone()))
+            .unwrap_or_else(|| self.parent.model());
         let (context_window, max_output) = child_limits(self.parent, &model, self.limit_inputs);
         let child = ChildHost {
             parent: self.parent,
@@ -228,7 +311,10 @@ impl Delegate for Runner<'_> {
             model,
             context_window,
             max_output,
-            effort: request.effort.unwrap_or_else(|| self.parent.effort()),
+            effort: request
+                .effort
+                .or_else(|| role.as_ref().and_then(|role| role.effort))
+                .unwrap_or_else(|| self.parent.effort()),
             instructions,
             context: self.parent.context(),
             steering: SteeringQueue::from_limits(&limits),
@@ -796,7 +882,7 @@ mod tests {
             r#"{"instructions":"Review without changing files.","tools":["read_file","write_file","glob_files","subagent"]}"#,
         )
         .expect("fixture role");
-        let role = SubagentRole::load(&root, "reviewer").expect("role");
+        let role = Role::from(SubagentRole::load(&root, "reviewer").expect("role"));
         let parent = parent();
         let mut registry = Registry::new();
         registry
@@ -866,10 +952,10 @@ mod tests {
             );
         }
         assert_eq!(parent.executed.load(Ordering::Relaxed), 0);
-        let empty_role = SubagentRole {
+        let empty_role = Role::from(SubagentRole {
             instructions: "Think only".to_owned(),
             tools: Vec::new(),
-        };
+        });
         assert!(runner.tools(&admission, Some(&empty_role)).is_empty());
     }
 
