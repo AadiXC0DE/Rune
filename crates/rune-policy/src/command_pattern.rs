@@ -52,13 +52,41 @@ pub const ARITY: &[(&[&str], usize)] = &[
     (&["bazel"], 2),
 ];
 
-/// Programs that run code handed to them as an argument.
+/// Programs that run code handed to them, as an argument or as a script file.
+///
+/// A rule saved for one of these keeps the script it ran, because the program
+/// alone would cover any code at all.
 const INTERPRETERS: &[&str] = &[
-    "sh", "bash", "zsh", "dash", "fish", "python", "python3", "node", "perl", "ruby", "php",
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "fish",
+    "python",
+    "python3",
+    "node",
+    "perl",
+    "ruby",
+    "php",
+    "pwsh",
+    "powershell",
+    "cmd",
 ];
 
-/// Arguments that hand an interpreter code to run.
-const CODE_FLAGS: &[&str] = &["-c", "-e", "--eval", "-p"];
+/// Arguments that hand an interpreter code to run, in lower case.
+const CODE_FLAGS: &[&str] = &[
+    "-c",
+    "-e",
+    "--eval",
+    "-p",
+    "-r",
+    "-command",
+    "-encodedcommand",
+    "-enc",
+    "-ec",
+    "/c",
+    "/k",
+];
 
 /// Returns the pattern to save for a command line, or None when no rule may be saved
 /// for it.
@@ -79,17 +107,25 @@ pub fn pattern_for(line: &str) -> Option<String> {
     let mut words: Vec<&str> = argv.iter().map(String::as_str).collect();
     words[0] = program_name(first);
     let base = words[0].rsplit(['/', '\\']).next().unwrap_or(words[0]);
-    if INTERPRETERS.contains(&base) && words.iter().any(|word| CODE_FLAGS.contains(word)) {
+    let lower = base.to_ascii_lowercase();
+    let interpreter = INTERPRETERS.contains(&lower.strip_suffix(".exe").unwrap_or(&lower));
+    if interpreter
+        && words
+            .iter()
+            .any(|word| CODE_FLAGS.contains(&word.to_ascii_lowercase().as_str()))
+    {
         return None;
     }
     if classify(argv).kind == CommandKind::Consequential {
         return None;
     }
+    // An interpreter keeps the script it ran as well as its own name.
+    let unlisted = if interpreter { (1, 2) } else { (1, 1) };
     let (prefix, arity) = ARITY
         .iter()
         .filter(|(prefix, _)| words.starts_with(prefix))
         .max_by_key(|(prefix, _)| prefix.len())
-        .map_or((1, 1), |(prefix, arity)| (prefix.len(), *arity));
+        .map_or(unlisted, |(prefix, arity)| (prefix.len(), *arity));
     let kept = &words[..arity.min(words.len())];
     // A flag before the subcommand changes what the kept words mean, and a
     // wildcard in a kept word would widen the rule past what was approved.
@@ -143,6 +179,48 @@ mod tests {
         assert_eq!(pattern("sh -c 'npm test'"), None);
         assert_eq!(pattern("python3 -c 'print(1)'"), None);
         assert_eq!(pattern("node -e 'process.exit(0)'"), None);
+    }
+
+    #[test]
+    fn an_interpreter_keeps_the_script_it_ran() {
+        assert_eq!(
+            pattern("python scripts/check.py --fast").as_deref(),
+            Some("python scripts/check.py*")
+        );
+        assert_eq!(pattern("node build.js").as_deref(), Some("node build.js*"));
+        assert_eq!(pattern("bash ./ci.sh").as_deref(), Some("bash ./ci.sh*"));
+        assert_eq!(pattern("python").as_deref(), Some("python"));
+        assert_eq!(
+            pattern("python -m pytest -q").as_deref(),
+            Some("python -m pytest*")
+        );
+    }
+
+    #[test]
+    fn no_saved_rule_covers_an_interpreter_by_its_name_alone() {
+        for line in [
+            "python script.py",
+            "node app.js",
+            "bash run.sh",
+            "pwsh build.ps1",
+            "ruby task.rb",
+        ] {
+            let saved = pattern(line).expect("a pattern");
+            assert!(saved.split(' ').count() >= 2, "{line} saved {saved}");
+        }
+        // A flag in the script's place could be an inline program.
+        assert_eq!(pattern("python -u script.py"), None);
+        assert_eq!(pattern("pwsh -File build.ps1"), None);
+    }
+
+    #[test]
+    fn windows_shells_given_code_save_nothing() {
+        assert_eq!(pattern("cmd /c del /q build"), None);
+        assert_eq!(pattern("cmd.exe /C dir"), None);
+        assert_eq!(pattern("powershell -Command Get-ChildItem"), None);
+        assert_eq!(pattern("powershell.exe -command ls"), None);
+        assert_eq!(pattern("pwsh -EncodedCommand ZQBjAGgAbwA="), None);
+        assert_eq!(pattern("php -r 'echo 1;'"), None);
     }
 
     #[test]

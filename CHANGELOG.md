@@ -247,6 +247,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Fixed
 
+- "Always allow in this project" for an interpreter running a script saves a
+  rule that names the script, such as `python scripts/check.py*`, rather than
+  `python*`, which would also have allowed `python -c` with any code. `cmd /c`,
+  `powershell -Command` and `-EncodedCommand` and `php -r` save no rule at all.
 - On Windows with Git Bash, a command that discards output the `cmd.exe` way
   (`2>nul`, `> NUL`) no longer leaves a file named `nul` in the project that
   Explorer and `del` cannot remove. The redirect goes to `/dev/null`, and the
