@@ -95,11 +95,15 @@ fn budget_measures_and_runs_the_binary_in_cargos_target_directory() {
         let directory = dirs[index].as_deref();
         let output = workspace.task(&["budget"], directory);
         // The fixture binary cannot serve a scripted session, so the budget
-        // stops at that step, after every check this test reads.
+        // stops at that step, after every check this test reads. On a loaded
+        // runner the fixture's process noise can exceed the startup work
+        // budget first; the measurements below are printed either way, and
+        // they are what shows the binary in this target directory ran.
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "{directory:?}: {output:?}");
         assert!(
-            stderr.contains("scripted session `fix_one_file` did not pass"),
+            stderr.contains("scripted session `fix_one_file` did not pass")
+                || stderr.contains("of baseline-subtracted work, budget is 2 ms"),
             "{directory:?}: {output:?}"
         );
         let size = std::fs::metadata(workspace.binary(directory))
