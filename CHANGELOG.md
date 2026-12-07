@@ -280,6 +280,11 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Fixed
 
+- In a small context window, a long turn no longer compacts at nearly every
+  step. A compaction kept a fixed 20,000-token tail, which in a 32,000-token
+  window left the conversation just under the trigger, so the next result
+  crossed it again; the kept tail is now at most 30% of the trigger, and a
+  scripted 60-step run in that window compacts 12 times instead of 49.
 - The release's npm package now carries `bin/download.mjs`, which its
   launcher loads; the rendered package listed the file but left it out, so the
   package would have failed on its first run.

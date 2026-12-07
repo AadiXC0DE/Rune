@@ -728,7 +728,13 @@ pub fn auto_compact_encoded(
             pruned = Some(done);
         }
     }
-    let compaction_plan = plan_for(history, &limits, host.dialect());
+    let keep = kept_tail_tokens(
+        limits
+            .get(LimitName::CompactionKeepTokens)
+            .effective(u64::MAX),
+        ceiling,
+    );
+    let compaction_plan = plan_keeping(history, keep, host.dialect());
     if required {
         let retained_estimate = if let Some(cut) = &compaction_plan {
             let mut retained_plan = request.clone();
@@ -940,6 +946,20 @@ fn plan_with_tail(history: &History, keep: u64) -> Option<Plan> {
         removed_bytes,
         signed: false,
     })
+}
+
+/// Largest share of the ceiling, in percent, the verbatim tail keeps after an
+/// automatic compaction.
+///
+/// A fixed tail close to the ceiling leaves no room: the next tool result
+/// crosses the ceiling again and every step compacts. A third of the ceiling
+/// leaves room for several steps in a small window, and in a large one the
+/// configured tail is the smaller of the two.
+const KEPT_TAIL_PERCENT: u64 = 30;
+
+/// The verbatim tail an automatic compaction keeps, in tokens.
+fn kept_tail_tokens(configured: u64, ceiling: u64) -> u64 {
+    configured.min(ceiling.saturating_mul(KEPT_TAIL_PERCENT) / 100)
 }
 
 /// Plans a compaction for a history sent through `dialect`, marking it signed
@@ -1408,6 +1428,15 @@ impl CompactionStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_kept_tail_leaves_room_in_a_small_window_and_is_unchanged_in_a_large_one() {
+        // A 32k window with an 80% trigger: a 20k tail would sit at the ceiling.
+        assert_eq!(kept_tail_tokens(20_000, 25_600), 7_680);
+        // A 200k window: the configured tail is the smaller one.
+        assert_eq!(kept_tail_tokens(20_000, 160_000), 20_000);
+        assert_eq!(kept_tail_tokens(0, 160_000), 0);
+    }
 
     use rune_core::budget::Budget;
     use rune_core::config::Layer;
