@@ -192,11 +192,10 @@ pub fn connect_interactive(
                 decision(trust, approvals, &workspace, &name, &entry) != Decision::Approved
             })
         {
-            if trust
-                .as_ref()
-                .is_some_and(|(trust, _)| workspace_approves(trust, &workspace, &name))
+            if let Some((trust, approvals)) = &trust
+                && workspace_approves(trust, &workspace, &name)
             {
-                warnings.push(changed_warning(&name));
+                warnings.push(changed_warning(approvals, &workspace, &name));
             }
             continue;
         }
@@ -349,7 +348,7 @@ pub fn login_server(
         if decision(&trust, &approvals, &workspace, name, &entry) != Decision::Approved {
             return Err(RuneError::new(
                 ErrorCode::PermissionDenied,
-                refusal(&trust, &workspace, name),
+                refusal(&trust, &approvals, &workspace, name),
             )
             .with_hint("review it with rune projects status"));
         }
@@ -497,7 +496,7 @@ pub fn call(
         if decision(&trust, &approvals, &workspace, name, &entry) != Decision::Approved {
             return Err(RuneError::new(
                 ErrorCode::PermissionDenied,
-                refusal(&trust, &workspace, name),
+                refusal(&trust, &approvals, &workspace, name),
             )
             .with_hint("review it with rune projects status, then run rune projects approve"));
         }
@@ -885,20 +884,48 @@ fn workspace_approves(trust: &TrustStore, workspace: &Utf8Path, name: &str) -> b
             .contains(&format!("server:{name}"))
 }
 
-/// Why a project server may not run: never approved, or changed since.
-fn refusal(trust: &TrustStore, workspace: &Utf8Path, name: &str) -> String {
+/// Why a project server may not run: never approved, approved before its
+/// definition was recorded, or changed since.
+fn refusal(
+    trust: &TrustStore,
+    approvals: &crate::project_trust::Approvals,
+    workspace: &Utf8Path,
+    name: &str,
+) -> String {
     if workspace_approves(trust, workspace, name) {
-        format!("MCP server {name} in .mcp.json changed since it was approved")
+        format!(
+            "MCP server {name} in .mcp.json {}",
+            unapproved_reason(approvals, workspace, name)
+        )
     } else {
         format!("MCP server {name} in .mcp.json is not approved")
     }
 }
 
-/// The note for a server approved by name whose definition has changed since.
-fn changed_warning(name: &str) -> String {
+/// Why an approved project server's definition is not the approved one.
+fn unapproved_reason(
+    approvals: &crate::project_trust::Approvals,
+    workspace: &Utf8Path,
+    name: &str,
+) -> &'static str {
+    if approvals.server_recorded(workspace, name) {
+        "changed since it was approved"
+    } else {
+        "was approved before its definition was recorded"
+    }
+}
+
+/// The note for an approved server that was not started because its
+/// definition changed since, or was never recorded.
+fn changed_warning(
+    approvals: &crate::project_trust::Approvals,
+    workspace: &Utf8Path,
+    name: &str,
+) -> String {
     format!(
-        "MCP server {name} in .mcp.json changed since it was approved and was not started; \
-         review it with rune projects status, then run rune projects approve"
+        "MCP server {name} in .mcp.json {} and was not started; \
+         review it with rune projects status, then run rune projects approve",
+        unapproved_reason(approvals, workspace, name)
     )
 }
 
@@ -1426,6 +1453,48 @@ pub fn decide_call(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_approval_without_a_recorded_definition_is_not_called_a_change() {
+        let workspace = Utf8Path::new("/tmp/rune-mcp-approval");
+        let entry = serde_json::json!({"command": "server"});
+        let mut trust = TrustStore::new();
+        trust.approve(workspace);
+        let mut approvals = crate::project_trust::Approvals::default();
+        // Approved before definitions were kept: refused, and told so.
+        assert_eq!(
+            decision(&trust, &approvals, workspace, "db", &entry),
+            Decision::Pending
+        );
+        let refused = refusal(&trust, &approvals, workspace, "db");
+        assert!(
+            refused.contains("approved before its definition was recorded"),
+            "{refused}"
+        );
+        assert!(changed_warning(&approvals, workspace, "db").contains("before its definition"));
+        // A recorded definition that differs is a change.
+        approvals.approve_servers(
+            workspace,
+            BTreeMap::from([("db".to_owned(), "other".to_owned())]),
+        );
+        let refused = refusal(&trust, &approvals, workspace, "db");
+        assert!(
+            refused.contains("changed since it was approved"),
+            "{refused}"
+        );
+        // The recorded definition itself runs.
+        approvals.approve_servers(
+            workspace,
+            BTreeMap::from([(
+                "db".to_owned(),
+                crate::project_trust::definition_digest(&entry),
+            )]),
+        );
+        assert_eq!(
+            decision(&trust, &approvals, workspace, "db", &entry),
+            Decision::Approved
+        );
+    }
 
     #[test]
     fn a_rule_for_the_direct_name_holds_a_deferred_call() {

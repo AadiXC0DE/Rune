@@ -131,6 +131,15 @@ impl Approvals {
             == Some(digest)
     }
 
+    /// Whether an approval of the workspace recorded a definition for the MCP
+    /// server `name` at all. Approvals recorded before definitions were kept
+    /// have none, and need approving again.
+    pub fn server_recorded(&self, workspace: &Utf8Path, name: &str) -> bool {
+        self.workspaces
+            .get(&key(workspace))
+            .is_some_and(|record| record.servers.contains_key(name))
+    }
+
     /// Records the approved MCP server definitions for the workspace,
     /// replacing any earlier set: an approval covers the file as it is now.
     pub fn approve_servers(&mut self, workspace: &Utf8Path, servers: BTreeMap<String, String>) {
