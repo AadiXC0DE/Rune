@@ -79,6 +79,9 @@ const EXIT_OK: u8 = 0;
 /// Exit code for a failed run.
 const EXIT_FAILURE: u8 = 1;
 
+/// Exit code for a command whose arguments are wrong.
+const EXIT_USAGE: u8 = 2;
+
 /// Exit code for an interrupt.
 const EXIT_INTERRUPTED: u8 = 130;
 
@@ -292,6 +295,31 @@ fn run(launch: &Launch) -> Result<ExitCode> {
                     &mut std::io::stdout(),
                 )?;
                 return Ok(ExitCode::from(EXIT_OK));
+            }
+            if launch.args.first().is_some_and(|action| action == "call") {
+                let request = match mcp::parse_call(launch) {
+                    Ok(request) => request,
+                    Err(err) => {
+                        report_error(&err);
+                        return Ok(ExitCode::from(EXIT_USAGE));
+                    }
+                };
+                let result = mcp::call(&settings, &paths, &workspace, &request)?;
+                if output_flags.json {
+                    println!("{}", serde_json::to_string_pretty(&result)?);
+                } else {
+                    let text = result.text();
+                    if text.is_empty() || text.ends_with('\n') {
+                        print!("{text}");
+                    } else {
+                        println!("{text}");
+                    }
+                }
+                return Ok(ExitCode::from(if result.is_error() {
+                    EXIT_FAILURE
+                } else {
+                    EXIT_OK
+                }));
             }
             let report = mcp::run(&settings, &paths, launch, &workspace)?;
             if output_flags.json {

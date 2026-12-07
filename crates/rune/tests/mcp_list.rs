@@ -220,8 +220,9 @@ fn empty_listing_and_help_work_without_a_provider() {
     let help = workspace.run(&["mcp", "--help"]);
     assert!(help.status.success());
     assert!(String::from_utf8_lossy(&help.stdout).contains(
-        "rune mcp list | check [server] | login <server> | logout <server> | import claude-desktop <file>"
+        "rune mcp list | check [server] | call <server> <tool> [arguments-json] | login <server> | logout <server> | import claude-desktop <file>"
     ));
+    assert!(String::from_utf8_lossy(&help.stdout).contains("Exit status of mcp call:"));
     assert!(workspace.run(&["mcp", "check"]).status.success());
     assert!(String::from_utf8_lossy(&help.stdout).contains("--json"));
     for args in [

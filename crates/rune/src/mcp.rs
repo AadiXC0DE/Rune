@@ -379,6 +379,185 @@ pub fn login_server(
     Ok(config)
 }
 
+/// What `rune mcp call` was asked to run.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CallRequest {
+    server: String,
+    tool: String,
+    arguments: Value,
+}
+
+/// Reads `rune mcp call <server> <tool> [arguments-json]`. Every error it
+/// returns is a usage error: nothing has been read or started yet.
+pub fn parse_call(launch: &Launch) -> Result<CallRequest> {
+    let (server, tool, arguments) = match launch.args.as_slice() {
+        [_, server, tool] => (server, tool, None),
+        [_, server, tool, arguments] => (server, tool, Some(arguments)),
+        _ => {
+            return Err(RuneError::invalid_field(
+                "arguments",
+                "expected `rune mcp call <server> <tool> [arguments-json]`",
+            ));
+        }
+    };
+    let arguments = match arguments {
+        None => json!({}),
+        Some(text) => serde_json::from_str::<Value>(text).map_err(|err| {
+            RuneError::invalid_field(
+                "arguments",
+                format!("the arguments are not valid JSON: {err}"),
+            )
+            .with_hint(r#"pass one JSON object, such as '{"query":"rune"}'"#)
+        })?,
+    };
+    if !arguments.is_object() {
+        return Err(
+            RuneError::invalid_field("arguments", "the arguments must be a JSON object")
+                .with_hint(r#"pass one JSON object, such as '{"query":"rune"}'"#),
+        );
+    }
+    Ok(CallRequest {
+        server: server.clone(),
+        tool: tool.clone(),
+        arguments,
+    })
+}
+
+/// What one `rune mcp call` returned: the tool's content and whether the
+/// server reported the call as failed.
+#[derive(Clone, Debug, Serialize)]
+pub struct CallResult {
+    content: Value,
+    #[serde(rename = "isError")]
+    is_error: bool,
+}
+
+impl CallResult {
+    /// Whether the tool reported an error.
+    #[must_use]
+    pub fn is_error(&self) -> bool {
+        self.is_error
+    }
+
+    /// The text blocks of the content, one after another, in full.
+    #[must_use]
+    pub fn text(&self) -> String {
+        self.content
+            .as_array()
+            .map(|blocks| {
+                blocks
+                    .iter()
+                    .filter_map(|block| block.get("text").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// Runs one tool of one server from the shell, with the configuration, trust
+/// rules and environment an interactive session uses.
+pub fn call(
+    settings: &Settings,
+    paths: &Paths,
+    workspace: &Utf8Path,
+    request: &CallRequest,
+) -> Result<CallResult> {
+    let workspace = trust::canonical_workspace(workspace);
+    let mut warnings = Vec::new();
+    let name = request.server.as_str();
+    let (_, entry, source) = all_entries(&workspace, settings, &mut warnings)?
+        .into_iter()
+        .find(|(declared, _, _)| declared == name)
+        .ok_or_else(|| {
+            unknown_server(name).with_hint("list the configured servers with rune mcp list")
+        })?;
+    if source == "project" {
+        let trust = TrustStore::load(&paths.trust_file())?;
+        if decision(&trust, &workspace, name) != Decision::Approved {
+            return Err(RuneError::new(
+                ErrorCode::PermissionDenied,
+                format!("MCP server {name} in .mcp.json is not approved"),
+            )
+            .with_hint("review it with rune projects status, then run rune projects approve"));
+        }
+    }
+    if entry.get("enabled").and_then(Value::as_bool) == Some(false) {
+        return Err(RuneError::new(
+            ErrorCode::InvalidState,
+            format!("MCP server {name} is disabled"),
+        )
+        .with_hint("set enabled = true in its declaration to call it"));
+    }
+    let kind = transport_kind(&entry);
+    if settings.offline && kind != "stdio" {
+        return Err(RuneError::new(
+            ErrorCode::InvalidState,
+            format!("MCP server {name} is remote and Rune is offline"),
+        )
+        .with_hint("run without --offline to reach it"));
+    }
+    let secrets = RefCell::new(Vec::new());
+    let clean = |error: &RuneError| {
+        let mut cleaned = RuneError::new(
+            error.code(),
+            redact(error.message(), &mut secrets.borrow_mut()),
+        );
+        if let Some(hint) = error.hint() {
+            cleaned = cleaned.with_hint(redact(hint, &mut secrets.borrow_mut()));
+        }
+        cleaned
+    };
+    let config = resolve(name, &entry, &workspace, settings, &secrets).map_err(|e| clean(&e))?;
+    let client = Client::new(&settings.limits);
+    if let Some(tools) = entry_tools(&entry) {
+        client.restrict_tools(name, tools);
+    }
+    attach_login(&client, name, &config, paths);
+    let report = client.connect_all(&[config]).map_err(|e| clean(&e))?;
+    if let Some(failure) = report.failed.into_iter().next() {
+        client.shutdown();
+        let error = clean(&failure.error);
+        let hint = if failure.error.code() == ErrorCode::AuthenticationRequired {
+            format!("run rune mcp login {name}")
+        } else {
+            error.hint().map_or_else(
+                || format!("check it with rune mcp check {name}"),
+                str::to_owned,
+            )
+        };
+        return Err(error.with_hint(hint));
+    }
+    let tools = client.tools();
+    let Some(projected) = tools
+        .iter()
+        .find(|projected| projected.server_tool == request.tool)
+    else {
+        client.shutdown();
+        let offered: Vec<_> = tools
+            .iter()
+            .map(|projected| projected.server_tool.as_str())
+            .collect();
+        let hint = if offered.is_empty() {
+            format!("{name} offers no tools")
+        } else {
+            format!("{name} offers: {}", offered.join(", "))
+        };
+        return Err(RuneError::new(
+            ErrorCode::NotFound,
+            format!("MCP server {name} has no tool `{}`", request.tool),
+        )
+        .with_hint(hint));
+    };
+    let outcome = client.call(&projected.name, &request.arguments);
+    client.shutdown();
+    let outcome = outcome.map_err(|e| clean(&e))?;
+    Ok(CallResult {
+        content: outcome.content,
+        is_error: outcome.is_error,
+    })
+}
+
 /// What `/mcp` shows and controls: every server the session considered.
 pub struct Panel {
     client: Option<Arc<Client>>,
@@ -810,7 +989,7 @@ pub fn run(
         _ => {
             return Err(RuneError::invalid_field(
                 "action",
-                "expected `rune mcp list`, `rune mcp check [server]`, `rune mcp login <server>`, `rune mcp logout <server>`, or `rune mcp import claude-desktop <file>`",
+                "expected `rune mcp list`, `rune mcp check [server]`, `rune mcp call <server> <tool> [arguments-json]`, `rune mcp login <server>`, `rune mcp logout <server>`, or `rune mcp import claude-desktop <file>`",
             ));
         }
     };

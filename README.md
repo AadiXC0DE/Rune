@@ -334,6 +334,25 @@ is blocked, disabled or skipped offline; an unknown name is an error. JSON adds
 a `check` object to each server entry. An empty workspace reports no servers
 and succeeds.
 
+`rune mcp call <server> <tool> [arguments-json]` runs one tool from the shell
+with the configuration, trust rules and environment a session uses, then closes
+the server. It prints the tool's text; `--json` prints the result object with
+its `content` blocks and `isError`. The arguments are one JSON object and
+default to `{}`:
+
+```sh
+rune mcp call github search_issues '{"query":"is:open label:bug"}'
+rune mcp call local echo --json
+```
+
+A server that is not configured, a project server that is not approved (run
+`rune projects approve`), a disabled server, a remote server with `--offline`,
+or a tool the server does not list (after its `tools` allow list) is an error
+with a hint; for an unknown tool the hint names the tools the server offers. The
+exit status is 0 when
+the tool ran, 1 when it reported an error or the call failed, and 2 when the
+arguments are wrong, such as JSON that does not parse.
+
 Interactive sessions and `rune ask` connect approved, enabled stdio and HTTP servers
 from `.mcp.json` once at startup (`rune review` connects none). When the combined
 schemas of the connected tools fit in 2,048 bytes they are advertised as

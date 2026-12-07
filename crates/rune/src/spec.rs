@@ -518,11 +518,11 @@ pub const ACCOUNT: &[CommandSpec] = &[
     CommandSpec {
         name: "mcp",
         aliases: &[],
-        summary: "Manage MCP servers: mcp list, mcp check, mcp login, mcp logout, mcp import",
-        usage: "rune mcp list | check [server] | login <server> | logout <server> | import claude-desktop <file>",
+        summary: "Manage MCP servers: mcp list, mcp check, mcp call, mcp login, mcp logout, mcp import",
+        usage: "rune mcp list | check [server] | call <server> <tool> [arguments-json] | login <server> | logout <server> | import claude-desktop <file>",
         flags: &[flag(
             "--json",
-            "Emit JSON diagnostics without secrets. Import always emits full configuration JSON; save it as `.mcp.json` at the workspace root.",
+            "Emit JSON diagnostics without secrets. Call emits the tool result as {content, isError}. Import always emits full configuration JSON; save it as `.mcp.json` at the workspace root.",
         )],
         requirements: Requirements::NETWORK,
         supports_json: true,
@@ -776,6 +776,12 @@ Exit status:
   3    a limit ended the run and its output is usable: max_model_turns, max_output_tokens, time_limit, spend_limit, objective_token_budget
   130  interrupted by SIGINT
   143  stopped by SIGTERM or SIGHUP
+",
+        "mcp" => "\
+Exit status of mcp call:
+  0    the tool ran and did not report an error
+  1    the tool reported an error (isError), or the server could not be reached, approved or found
+  2    the arguments are wrong: a missing server or tool name, or arguments that are not one JSON object
 ",
         _ => "",
     }

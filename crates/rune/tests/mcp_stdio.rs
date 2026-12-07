@@ -53,8 +53,11 @@ for line in sys.stdin:
         schema = {"type": "object", "properties": {}}
         result = {"tools": [{"name": "search", "description": "Find", "inputSchema": schema},
                             {"name": "delete", "description": "Remove", "inputSchema": schema}]}
+    elif request["params"]["name"] == "delete":
+        result = {"content": [{"type": "text", "text": "refused"}], "isError": True}
     else:
-        result = {"content": [{"type": "text", "text": "done"}]}
+        arguments = json.dumps(request["params"].get("arguments"), sort_keys=True)
+        result = {"content": [{"type": "text", "text": "found " + arguments}]}
     print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
 "#;
 
@@ -80,8 +83,14 @@ impl UserWorkspace {
     }
 
     fn run(&self, args: &[&str]) -> serde_json::Value {
+        let output = self.output(args);
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice(&output.stdout).expect("JSON report")
+    }
+
+    fn output(&self, args: &[&str]) -> std::process::Output {
         use support::CommandExt as _;
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_rune"))
+        std::process::Command::new(env!("CARGO_BIN_EXE_rune"))
             .args(args)
             .current_dir(self.dir.path().join("repo"))
             .isolated_env()
@@ -91,9 +100,140 @@ impl UserWorkspace {
             .env("XDG_DATA_HOME", self.dir.path().join("data"))
             .env("RUNE_CONFIG", self.dir.path().join("user.toml"))
             .output()
-            .expect("run rune");
-        assert!(output.status.success(), "{output:?}");
-        serde_json::from_slice(&output.stdout).expect("JSON report")
+            .expect("run rune")
+    }
+}
+
+/// The exit status, standard output and standard error of one run.
+fn outcome(output: &std::process::Output) -> (i32, String, String) {
+    (
+        output.status.code().expect("exit status"),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+const LOCAL_SERVER: &str = "[mcp_servers.local]\ncommand = \"python3\"\nargs = [\"{script}\"]\n";
+
+#[test]
+fn mcp_call_prints_the_tool_text() {
+    let workspace = UserWorkspace::new(LOCAL_SERVER);
+    let (code, stdout, stderr) =
+        outcome(&workspace.output(&["mcp", "call", "local", "search", r#"{"q":"rune"}"#]));
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stdout, "found {\"q\": \"rune\"}\n");
+    // The arguments default to an empty object.
+    let (code, stdout, stderr) = outcome(&workspace.output(&["mcp", "call", "local", "search"]));
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stdout, "found {}\n");
+}
+
+#[test]
+fn mcp_call_json_is_the_result_object() {
+    let workspace = UserWorkspace::new(LOCAL_SERVER);
+    let report = workspace.run(&["mcp", "call", "local", "search", "--json"]);
+    assert_eq!(
+        report,
+        serde_json::json!({
+            "content": [{"type": "text", "text": "found {}"}],
+            "isError": false
+        })
+    );
+}
+
+#[test]
+fn mcp_call_exits_1_when_the_tool_reports_an_error() {
+    let workspace = UserWorkspace::new(LOCAL_SERVER);
+    let (code, stdout, _) = outcome(&workspace.output(&["mcp", "call", "local", "delete"]));
+    assert_eq!((code, stdout.as_str()), (1, "refused\n"));
+    let output = workspace.output(&["mcp", "call", "local", "delete", "--json"]);
+    assert_eq!(output.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON result");
+    assert_eq!(
+        report,
+        serde_json::json!({
+            "content": [{"type": "text", "text": "refused"}],
+            "isError": true
+        })
+    );
+}
+
+#[test]
+fn mcp_call_names_an_unknown_tool_and_lists_the_offered_ones() {
+    let workspace = UserWorkspace::new(LOCAL_SERVER);
+    let (code, stdout, stderr) = outcome(&workspace.output(&["mcp", "call", "local", "missing"]));
+    assert_eq!(code, 1, "{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(
+        stderr.contains("MCP server local has no tool `missing`"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("hint: local offers: search, delete"),
+        "{stderr}"
+    );
+    // A tool the allow list hides is not offered either.
+    let workspace = UserWorkspace::new(&format!("{LOCAL_SERVER}tools = [\"search\"]\n"));
+    let (code, _, stderr) = outcome(&workspace.output(&["mcp", "call", "local", "delete"]));
+    assert_eq!(code, 1, "{stderr}");
+    assert!(stderr.contains("hint: local offers: search\n"), "{stderr}");
+}
+
+#[test]
+fn mcp_call_names_an_unknown_server() {
+    let workspace = UserWorkspace::new(LOCAL_SERVER);
+    let (code, _, stderr) = outcome(&workspace.output(&["mcp", "call", "nope", "search"]));
+    assert_eq!(code, 1, "{stderr}");
+    assert!(stderr.contains("no MCP server named `nope`"), "{stderr}");
+    assert!(
+        stderr.contains("hint: list the configured servers with rune mcp list"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn mcp_call_refuses_an_unapproved_project_server() {
+    let workspace = UserWorkspace::new("");
+    let script = workspace.dir.path().join("server.py");
+    workspace.project(&serde_json::json!({
+        "mcpServers": {"project": {"command": "python3", "args": [script]}}
+    }));
+    let (code, _, stderr) = outcome(&workspace.output(&["mcp", "call", "project", "search"]));
+    assert_eq!(code, 1, "{stderr}");
+    assert!(
+        stderr.contains("MCP server project in .mcp.json is not approved"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("rune projects approve"), "{stderr}");
+    // Once approved, the same call runs.
+    let approve = workspace.output(&["projects", "approve"]);
+    assert!(approve.status.success(), "{approve:?}");
+    let (code, stdout, stderr) = outcome(&workspace.output(&["mcp", "call", "project", "search"]));
+    assert_eq!((code, stdout.as_str()), (0, "found {}\n"), "{stderr}");
+}
+
+#[test]
+fn mcp_call_arguments_that_are_not_one_json_object_are_a_usage_error() {
+    let workspace = UserWorkspace::new(LOCAL_SERVER);
+    for (args, message) in [
+        (
+            &["mcp", "call", "local", "search", "{not json"][..],
+            "not valid JSON",
+        ),
+        (
+            &["mcp", "call", "local", "search", "[1]"][..],
+            "must be a JSON object",
+        ),
+        (&["mcp", "call", "local"][..], "expected `rune mcp call"),
+        (
+            &["mcp", "call", "local", "search", "{}", "extra"][..],
+            "expected `rune mcp call",
+        ),
+    ] {
+        let (code, stdout, stderr) = outcome(&workspace.output(args));
+        assert_eq!(code, 2, "{args:?}: {stderr}");
+        assert!(stdout.is_empty(), "{args:?}: {stdout}");
+        assert!(stderr.contains(message), "{args:?}: {stderr}");
     }
 }
 

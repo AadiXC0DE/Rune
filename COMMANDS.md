@@ -192,13 +192,20 @@ List the models of the connected provider
 | `--refresh` | Download the published model catalog now. |
 | `--explain` | Show how requests to this model are shaped, and why. |
 | `--json` | Emit JSON. |
-### `rune mcp list | check [server] | login <server> | logout <server> | import claude-desktop <file>`
+### `rune mcp list | check [server] | call <server> <tool> [arguments-json] | login <server> | logout <server> | import claude-desktop <file>`
 
-Manage MCP servers: mcp list, mcp check, mcp login, mcp logout, mcp import
+Manage MCP servers: mcp list, mcp check, mcp call, mcp login, mcp logout, mcp import
 
 | Flag | Description |
 |---|---|
-| `--json` | Emit JSON diagnostics without secrets. Import always emits full configuration JSON; save it as `.mcp.json` at the workspace root. |
+| `--json` | Emit JSON diagnostics without secrets. Call emits the tool result as {content, isError}. Import always emits full configuration JSON; save it as `.mcp.json` at the workspace root. |
+
+```text
+Exit status of mcp call:
+  0    the tool ran and did not report an error
+  1    the tool reported an error (isError), or the server could not be reached, approved or found
+  2    the arguments are wrong: a missing server or tool name, or arguments that are not one JSON object
+```
 ### `rune permissions [--explain <target> | --simulate <file>] [--json]`
 
 Show the permission mode and rules
