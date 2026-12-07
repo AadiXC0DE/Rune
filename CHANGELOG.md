@@ -328,6 +328,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Fixed
 
+- On Windows under Git Bash, `~` in a file path or a file rule expanded to the
+  shell's `/c/Users/...` home, which Windows cannot open. It now expands to the
+  Windows home directory.
 - The OpenCode Go preset sent the same session header, `rune`, for every
   conversation of every user, although the gateway routes and caches by it. Each
   Rune process now sends its own random value.

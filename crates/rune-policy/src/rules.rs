@@ -318,11 +318,9 @@ impl FileTargets {
             return None;
         }
         let candidate = if target == "~" || target.starts_with("~/") {
-            let home = ["HOME", "USERPROFILE"]
-                .into_iter()
-                .filter_map(|key| std::env::var(key).ok())
-                .find(|value| !value.is_empty())?;
-            Utf8PathBuf::from(home).join(target.strip_prefix("~/").unwrap_or(""))
+            // The same home the file tools expand `~` to, which passes over a
+            // Git Bash `HOME` such as `/c/Users/me` that Windows cannot open.
+            rune_core::paths::home_directory()?.join(target.strip_prefix("~/").unwrap_or(""))
         } else {
             Utf8PathBuf::from(target)
         };

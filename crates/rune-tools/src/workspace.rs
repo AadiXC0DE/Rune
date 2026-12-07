@@ -796,18 +796,16 @@ fn contains(root: &Utf8Path, path: &Utf8Path) -> bool {
 }
 
 /// Returns the home directory.
+///
+/// An absolute one only: under Git Bash on Windows `HOME` holds a path such as
+/// `/c/Users/me`, which Windows cannot open, so `USERPROFILE` decides there.
 fn home() -> Result<Utf8PathBuf> {
-    for key in ["HOME", "USERPROFILE"] {
-        if let Ok(value) = std::env::var(key)
-            && !value.is_empty()
-        {
-            return Ok(Utf8PathBuf::from(value));
-        }
-    }
-    Err(RuneError::new(
-        ErrorCode::Unsupported,
-        "the home directory is not set, so `~` cannot be expanded",
-    ))
+    rune_core::paths::home_directory().ok_or_else(|| {
+        RuneError::new(
+            ErrorCode::Unsupported,
+            "the home directory is not set, so `~` cannot be expanded",
+        )
+    })
 }
 
 #[cfg(test)]
@@ -1136,13 +1134,15 @@ mod tests {
     fn a_tilde_path_expands_to_the_home_directory() {
         let repo = Repo::new();
         let context = repo.context().with_external_access(true);
-        let Some(home) = std::env::var("HOME").ok().filter(|home| !home.is_empty()) else {
+        // The absolute home, so a Git Bash `HOME` of `/c/Users/me` on Windows
+        // does not decide where `~` points.
+        let Some(home) = rune_core::paths::home_directory() else {
             return;
         };
         let resolved = resolve(&context, "~").expect("resolve");
         let nested = resolve(&context, "~/child").expect("resolve");
-        assert_eq!(resolved.path, Utf8PathBuf::from(home.as_str()));
-        assert_eq!(nested.path, Utf8PathBuf::from(home).join("child"));
+        assert_eq!(resolved.path, home);
+        assert_eq!(nested.path, home.join("child"));
     }
 
     #[test]
