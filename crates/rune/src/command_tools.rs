@@ -133,12 +133,15 @@ impl Loaded {
         }
     }
 
-    /// Names of the tools that only read.
+    /// Names of the user's tools that only read, which are allowed without
+    /// asking. A project's tool is not among them even when it says it only
+    /// reads: the claim comes from the repository, so the user is asked, or a
+    /// rule they wrote allows it.
     #[must_use]
     pub fn read_only_names(&self) -> Vec<String> {
         self.tools
             .iter()
-            .filter(|(definition, _)| definition.read_only)
+            .filter(|(definition, origin)| definition.read_only && *origin == Origin::User)
             .map(|(definition, _)| definition.name.clone())
             .collect()
     }
@@ -280,6 +283,28 @@ mod tests {
             [("count", Origin::User), ("lint", Origin::Project)]
         );
         assert!(loaded.notices().is_empty(), "{:?}", loaded.notices());
+    }
+
+    #[test]
+    fn a_project_tool_that_says_it_only_reads_still_asks() {
+        let fixture = fixture();
+        approve(&fixture);
+        define(
+            &fixture.workspace.join(PROJECT_DIR),
+            "lint",
+            "read_only = true\n",
+        );
+        define(
+            &fixture.paths.config_root.join(USER_DIR),
+            "count",
+            "read_only = true\n",
+        );
+        let loaded = load(&Settings::default(), &fixture.paths, &fixture.workspace);
+        assert_eq!(
+            names(&loaded),
+            [("count", Origin::User), ("lint", Origin::Project)]
+        );
+        assert_eq!(loaded.read_only_names(), ["count"]);
     }
 
     #[test]

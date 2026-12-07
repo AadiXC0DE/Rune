@@ -1523,8 +1523,10 @@ returns an error naming the timeout.
 
 A command tool is a tool named `<name>` to the permission rules, so
 `[[permission.rules]]` with `tool = "<name>"` decides it. Without a rule, a
-read-only tool is allowed like the built-in readers and runs alongside other
-read-only calls; any other tool asks in `ask` mode. Project tools load only
+read-only tool of your own is allowed like the built-in readers; a project's
+tool asks even when it says it only reads, since that claim comes from the
+repository. Read-only tools run alongside other read-only calls, and any
+other tool asks in `ask` mode. Project tools load only
 after `rune projects approve`; until then the session start, `rune ask` and
 `rune doctor` say they were skipped. `rune doctor` lists every command tool
 with the file it is defined in.
