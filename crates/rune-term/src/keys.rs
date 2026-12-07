@@ -196,6 +196,12 @@ pub const ACTIONS: &[ActionInfo] = &[
         "stop the running turn; with text, press twice",
     ),
     action(
+        "agents",
+        Context::Turn,
+        &["ctrl+x"],
+        "list running subagents to view, stop or steer one",
+    ),
+    action(
         "clear",
         Context::Editor,
         &["esc"],
@@ -829,6 +835,24 @@ mod tests {
         );
         let alt_q = event(KeyCode::Char('q'), KeyModifiers::ALT);
         assert_eq!(keymap.action(Context::Editor, &alt_q), None);
+    }
+
+    #[test]
+    fn the_agents_key_is_read_during_a_turn_and_can_move() {
+        let keymap = Keymap::defaults();
+        let control_x = event(KeyCode::Char('x'), KeyModifiers::CONTROL);
+        assert_eq!(keymap.action(Context::Turn, &control_x), Some("agents"));
+        assert_eq!(keymap.action(Context::Editor, &control_x), None);
+        assert_eq!(keymap.action(Context::Viewer, &control_x), None);
+        let moved = Keymap::with_overrides(&overrides(&[("agents", &["alt+a"])])).expect("valid");
+        assert_eq!(moved.action(Context::Turn, &control_x), None);
+        let alt_a = event(KeyCode::Char('a'), KeyModifiers::ALT);
+        assert_eq!(moved.action(Context::Turn, &alt_a), Some("agents"));
+        // The draft keys share the turn's, so an editor key cannot take it.
+        assert_eq!(
+            Keymap::with_overrides(&overrides(&[("yank", &["ctrl+x"])])).err(),
+            Some("`ctrl+x` is bound to both `agents` and `yank` in the editor keys".to_owned())
+        );
     }
 
     #[test]

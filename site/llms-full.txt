@@ -413,7 +413,7 @@ Settings are read from the user configuration file, the project's file, the envi
 | `hyperlinks` | one of auto, on, off | auto | none | Link file targets in tool rows: auto, on or off. |
 | `notify` | one of auto, bell, off | auto | none | Notify when a turn ends or input is needed while the terminal is unfocused: auto, bell or off. |
 | `terminal_title` | boolean | true | none | Show the session and whether it is idle, working or waiting in the window title. |
-| `statusline` | list of strings | model,mode,unsandboxed,context,queued,effort,net,branch,mcp,cost,tasks,workspace,session | none | Status row fields to show, highest priority first. |
+| `statusline` | list of strings | model,mode,unsandboxed,context,queued,agents,effort,net,branch,mcp,cost,tasks,workspace,session | none | Status row fields to show, highest priority first. |
 | `ascii` | boolean | false | `RUNE_ASCII` | Draw terminal decorations with ASCII only. |
 | `web_tools` | boolean | false | `RUNE_WEB_TOOLS` | Let the web fetch and search tools reach the network. |
 | `edit_tool` | one of auto, replace, patch | auto | `RUNE_EDIT_TOOL` | File-edit tool offered to the model: auto, replace or patch. |
@@ -843,6 +843,7 @@ The keys each action has when the key file does not name it. `rune keys` lists t
 | `queue` | turn | `tab` | queue the draft for after this turn |
 | `pull_queued` | turn | `alt+up` | edit the newest queued message |
 | `interrupt` | turn | `esc` | stop the running turn; with text, press twice |
+| `agents` | turn | `ctrl+x` | list running subagents to view, stop or steer one |
 | `clear` | editor | `esc` | clear the draft; up brings it back; twice when empty rewinds |
 | `history_search` | editor | `ctrl+r` | search earlier prompts |
 | `transcript` | editor | `ctrl+o` | open the transcript, or expand the paste at the caret |

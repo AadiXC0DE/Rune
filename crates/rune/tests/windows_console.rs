@@ -387,3 +387,100 @@ fn slash_cancel_stops_a_request_still_waiting_for_its_response() {
     );
     assert!(!screen.contains("too late"), "{screen}");
 }
+
+/// A parent that starts one child whose reply is held, then answers.
+fn slow_child_turns() -> Vec<Turn> {
+    let mut child = Turn::text("LATE_CHILD_FINDINGS");
+    child.delay_ms = 60_000;
+    child.match_text = Some("SLOW-CHILD".to_owned());
+    vec![
+        Turn::call(
+            "subagent-1",
+            "subagent",
+            r#"{"action":"run","task":"SLOW-CHILD survey the tree"}"#,
+        ),
+        child,
+        Turn::text("PARENT_DONE"),
+    ]
+}
+
+#[test]
+fn a_running_child_shows_a_chip_and_ctrl_x_can_stop_it() {
+    let fixture = Fixture::new(slow_child_turns());
+    let mut console = fixture.spawn(&["--permission-mode", "full-access"], 120, 30);
+    expect_screen(&mut console, "session ");
+    submit(&mut console, "delegate it");
+    expect_screen(&mut console, "1 agent");
+    expect_screen(&mut console, "ctrl-x agents");
+    // Ctrl-X opens the list of the turn's children.
+    console.write(b"\x18").expect("ctrl-x");
+    let screen = expect_screen(&mut console, "child-1  running");
+    assert!(screen.contains("subagents"), "{screen}");
+    assert!(screen.contains("SLOW-CHILD survey the tree"), "{screen}");
+    assert!(screen.contains("enter view   k stop   s steer"), "{screen}");
+    // Enter shows the child's transcript; q comes back to the list.
+    console.write(b"\r").expect("view");
+    let viewer = console
+        .wait_until("the child's transcript", WAIT, |screen| {
+            screen.contains("SLOW-CHILD survey the tree") && !screen.contains("k stop")
+        })
+        .unwrap_or_else(|message| panic!("{message}"));
+    assert!(!viewer.contains("delegate it"), "{viewer}");
+    console.write(b"q").expect("close the viewer");
+    expect_screen(&mut console, "k stop");
+    // s asks for one line and queues it for the child.
+    console.write(b"s").expect("steer");
+    expect_screen(&mut console, "steer child-1: one line");
+    console.write(b"look only at src").expect("type");
+    std::thread::sleep(Duration::from_millis(300));
+    console.write(b"\r").expect("send");
+    expect_screen(&mut console, "steering queued for child-1");
+    let stopped = std::time::Instant::now();
+    console.write(b"k").expect("stop");
+    // The stop ends the child at once, and the list closes with the turn.
+    let screen = expect_screen(&mut console, "PARENT_DONE");
+    assert!(screen.contains("the user stopped child-1"), "{screen}");
+    assert!(!screen.contains("k stop"), "{screen}");
+    assert!(
+        stopped.elapsed() < Duration::from_secs(20),
+        "the stop waited for the held reply: {:?}",
+        stopped.elapsed()
+    );
+    assert!(!screen.contains("LATE_CHILD_FINDINGS"), "{screen}");
+    let requests = fixture.provider.requests();
+    let last = requests.last().expect("the parent's second request");
+    assert!(
+        last.body.contains("the user stopped child-1"),
+        "the parent was not told: {}",
+        last.body
+    );
+}
+
+#[test]
+fn an_accessible_session_announces_a_child_in_lines() {
+    let mut child = Turn::text("CHILD_FINDINGS");
+    child.match_text = Some("QUICK-CHILD".to_owned());
+    let fixture = Fixture::new(vec![
+        Turn::call(
+            "subagent-1",
+            "subagent",
+            r#"{"action":"run","task":"QUICK-CHILD read the parser"}"#,
+        ),
+        child,
+        Turn::text("PARENT_DONE"),
+    ]);
+    let mut console = fixture.spawn(
+        &["--accessible", "--permission-mode", "full-access"],
+        120,
+        30,
+    );
+    expect_screen(&mut console, "/cancel stops a running turn; /exit quits");
+    console.write(b"delegate it\r").expect("prompt");
+    expect_screen(
+        &mut console,
+        "Notice: agent child-1 started: QUICK-CHILD read the parser",
+    );
+    let screen = expect_screen(&mut console, "Notice: agent child-1 finished (");
+    expect_screen(&mut console, "PARENT_DONE");
+    assert!(!screen.contains("1 agent"), "{screen}");
+}

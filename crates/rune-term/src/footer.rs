@@ -97,6 +97,8 @@ pub enum StatusField {
     Context,
     /// Messages waiting for the running turn.
     Queued,
+    /// Subagents still working.
+    Agents,
     /// Reasoning effort, when one is set.
     Effort,
     /// Commands may use the network.
@@ -117,12 +119,13 @@ pub enum StatusField {
 
 impl StatusField {
     /// Every field, highest priority first, which is also the display order.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Model,
         Self::Mode,
         Self::Unsandboxed,
         Self::Context,
         Self::Queued,
+        Self::Agents,
         Self::Effort,
         Self::Net,
         Self::Branch,
@@ -142,6 +145,7 @@ impl StatusField {
             Self::Unsandboxed => "unsandboxed",
             Self::Context => "context",
             Self::Queued => "queued",
+            Self::Agents => "agents",
             Self::Effort => "effort",
             Self::Net => "net",
             Self::Branch => "branch",
@@ -215,6 +219,8 @@ pub struct FooterState {
     pub mcp: Option<(usize, usize)>,
     /// Commands still running in the background.
     pub tasks: usize,
+    /// Subagents still working.
+    pub agents: usize,
 }
 
 /// The provider attempt shown in the renderer-owned status row.
@@ -493,6 +499,10 @@ fn field_text(
         StatusField::Queued => {
             (state.queued > 0).then(|| styled(Slot::Dim, 0, &format!("queued {}", state.queued)))
         }
+        StatusField::Agents => (state.agents > 0).then(|| {
+            let noun = if state.agents == 1 { "agent" } else { "agents" };
+            styled(Slot::Dim, 0, &format!("{} {noun}", state.agents))
+        }),
         StatusField::Effort => state
             .effort
             .as_ref()
@@ -1170,6 +1180,32 @@ mod tests {
             status_of(&retried, 40),
             "provider retry 2/3 | replay-model-01"
         );
+    }
+
+    #[test]
+    fn the_agents_chip_shows_while_children_run_and_drops_after_queued() {
+        let mut state = full();
+        assert!(!status_of(&state, 200).contains("agent"));
+        state.agents = 1;
+        assert!(status_of(&state, 200).contains("| queued 2 | 1 agent | effort high |"));
+        state.agents = 3;
+        assert_eq!(
+            status_of(&state, 200),
+            "replay-model-01 | auto | ctx ~2.7k (request bytes) | queued 2 | 3 agents | effort high | net | main | mcp 1/1 | $0.0123 | 1 running | /Users/dev/rune 9f2c1a7b"
+        );
+        // Lower fields go first; the chip outlasts the effort and everything
+        // after it.
+        assert_eq!(
+            status_of(&state, 72),
+            "replay-model-01 | auto | ctx ~2.7k (request bytes) | queued 2 | 3 agents"
+        );
+        assert_eq!(
+            status_of(&state, 71),
+            "replay-model-01 | auto | ctx ~2.7k (request bytes) | queued 2"
+        );
+        state.fields = Some(vec![StatusField::Model, StatusField::Session]);
+        assert!(!status_of(&state, 200).contains("agents"));
+        assert_eq!(StatusField::from_name("Agents"), Some(StatusField::Agents));
     }
 
     #[test]

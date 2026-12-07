@@ -325,6 +325,8 @@ pub enum KeyAction {
     PasteImage,
     /// Replace the paste chip at the caret with its text.
     ExpandChip,
+    /// List the running subagents.
+    Agents,
 }
 
 /// A key read while a one-key answer is awaited.
@@ -1091,6 +1093,7 @@ impl KeyReader {
             "complete" => KeyAction::Complete,
             "queue" => KeyAction::Queue,
             "pull_queued" => KeyAction::PullQueued,
+            "agents" => KeyAction::Agents,
             "interrupt" => KeyAction::Escape,
             // While a turn runs, Escape is the interrupt gesture, so clearing
             // on another key only empties the draft.
@@ -2461,14 +2464,14 @@ mod tests {
     #[test]
     fn a_rebound_clear_key_leaves_escape_to_menus_only() {
         let mut file = std::collections::BTreeMap::new();
-        file.insert("clear".to_owned(), vec!["ctrl+x".to_owned()]);
+        file.insert("clear".to_owned(), vec!["ctrl+l".to_owned()]);
         file.insert("interrupt".to_owned(), vec!["ctrl+n".to_owned()]);
         let mut reader = reader();
         reader.set_keymap(Keymap::with_overrides(&file).expect("valid"));
         let escape = key(KeyCode::Esc);
         reader.set_context(Context::Editor);
         assert_eq!(reader.apply(escape), KeyAction::Ignored);
-        assert_eq!(reader.apply(control('x')), KeyAction::Escape);
+        assert_eq!(reader.apply(control('l')), KeyAction::Escape);
         reader.set_context(Context::Menu);
         assert_eq!(reader.apply(escape), KeyAction::Escape);
         reader.set_context(Context::Turn);
@@ -2476,7 +2479,7 @@ mod tests {
         assert_eq!(reader.apply(escape), KeyAction::Ignored);
         assert_eq!(reader.line(), "draft");
         assert_eq!(reader.apply(control('n')), KeyAction::Escape);
-        assert_eq!(reader.apply(control('x')), KeyAction::Ignored);
+        assert_eq!(reader.apply(control('l')), KeyAction::Ignored);
         assert_eq!(reader.line(), "");
     }
 

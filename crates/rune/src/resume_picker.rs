@@ -309,6 +309,7 @@ pub fn pick_styled(
             | KeyAction::PasteImage
             | KeyAction::ExpandChip
             | KeyAction::PullQueued
+            | KeyAction::Agents
             | KeyAction::Queue => {}
             KeyAction::Ignored => picker.set_query(reader.line()),
         }

@@ -298,6 +298,26 @@ struct ApprovalRequest {
     answer: mpsc::SyncSender<ApprovalAnswer>,
 }
 
+/// Shows a subagent as waiting for approval until dropped.
+struct AgentWaiting(Option<(Arc<crate::agent_board::Board>, u64)>);
+
+impl AgentWaiting {
+    fn begin(child: Option<(Arc<crate::agent_board::Board>, u64)>) -> Self {
+        if let Some((board, seq)) = &child {
+            board.set_waiting(*seq, true);
+        }
+        Self(child)
+    }
+}
+
+impl Drop for AgentWaiting {
+    fn drop(&mut self) {
+        if let Some((board, seq)) = &self.0 {
+            board.set_waiting(*seq, false);
+        }
+    }
+}
+
 /// What the user answered to an approval.
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct ApprovalAnswer {
@@ -2001,6 +2021,17 @@ impl SessionHost {
         else {
             return (Outcome::Ask, reason);
         };
+        // A subagent decides through this session's policy on its own thread,
+        // so the prompt names it and its row reads as waiting meanwhile.
+        let child = crate::subagent::acting_child().and_then(|seq| {
+            let board = self.agent_board()?;
+            Some((Arc::clone(board), seq, board.name(seq)?))
+        });
+        let child_header = child
+            .as_ref()
+            .map(|(_, _, name)| format!("agent {name} asks:"));
+        let header = header.or(child_header.as_deref());
+        let _waiting = AgentWaiting::begin(child.map(|(board, seq, _)| (board, seq)));
         self.notify("approval_needed", &format!("approve {tool}: {target}"));
         let (answer, response) = mpsc::sync_channel(1);
         let rememberable = rememberable(tool, target);
@@ -2971,6 +3002,7 @@ impl SessionHost {
         let retry_waiting = provider_retry.is_some_and(|retry| retry.delay.is_some());
         let approval_hint = *lock_value(&self.approval_hint);
         let offline = lock_value(&self.endpoint).offline;
+        let agents = self.footer_agents();
         let state = FooterState {
             provider_retry,
             model: lock_model(&self.model).clone(),
@@ -3020,6 +3052,9 @@ impl SessionHost {
                     hints.push("esc cancels");
                 }
                 hints.push("tab queue");
+                if agents > 0 {
+                    hints.push("ctrl-x agents");
+                }
                 if self.lanes_pending() {
                     hints.push("alt-up edit queued");
                 }
@@ -3039,6 +3074,7 @@ impl SessionHost {
             net: self.network.load(std::sync::atomic::Ordering::Relaxed) && !offline,
             mcp: self.mcp.as_ref().map(|client| client.server_count()),
             tasks: self.background_tasks().len(),
+            agents,
         };
         let layout = footer::solve(
             (
@@ -3332,6 +3368,33 @@ impl SessionHost {
         let _ = self
             .plan_visible
             .fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The subagents of the current turn, when the session can start any.
+    fn agent_board(&self) -> Option<&Arc<crate::agent_board::Board>> {
+        self.subagent.as_ref().map(|bridge| bridge.board())
+    }
+
+    /// How many subagents are still working.
+    fn running_agents(&self) -> usize {
+        self.agent_board().map_or(0, |board| board.running())
+    }
+
+    /// The subagents the footer chip counts. Accessible output announces each
+    /// child as a line instead.
+    fn footer_agents(&self) -> usize {
+        if self.accessible {
+            0
+        } else {
+            self.running_agents()
+        }
+    }
+
+    /// Forgets the subagents that ended, as a new turn starts.
+    fn clear_finished_agents(&self) {
+        if let Some(board) = self.agent_board() {
+            board.clear_finished();
+        }
     }
 
     /// Returns the commands the shell keeps running, oldest first.
@@ -4983,6 +5046,9 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     if !reuse_prefix {
         host.save_prefix();
     }
+    if let Some(board) = host.agent_board() {
+        board.set_announce(host.accessible);
+    }
     if let Ok(mut inline) = host.inline.lock() {
         inline.set_synchronized(host.caps.env.term.as_deref() != Some("dumb"));
     }
@@ -6590,6 +6656,7 @@ fn run_accessible<T: Send>(
 ) -> Steered<T> {
     host.cancellation.reset();
     host.fresh_turn_context();
+    host.clear_finished_agents();
     let (requests, pending) = mpsc::channel();
     *host
         .approval_requests
@@ -6912,6 +6979,7 @@ fn run_steerable<T: Send>(
     commands: Option<&TurnCommands<'_>>,
     work: impl FnOnce(&mut History) -> Result<T> + Send,
 ) -> Steered<T> {
+    host.clear_finished_agents();
     if !reader.is_active() {
         // Without a terminal there are no keys to read, so the work runs here
         // and the steering path is simply unused.
@@ -6940,7 +7008,17 @@ fn run_steerable<T: Send>(
     }
 
     host.arm_escape_hint(false);
-    let (result, diagnostic) = run_on_worker(history, work, || {
+    // Set when the work returns, however it returns, so a menu opened over
+    // the turn closes with it.
+    let finished = std::sync::atomic::AtomicBool::new(false);
+    let tracked = |taken: &mut History| {
+        let _finished = SetOnDrop(&finished);
+        work(taken)
+    };
+    // An approval that arrived while the subagent menu was open, answered as
+    // soon as the menu closes.
+    let mut stashed: Option<ApprovalRequest> = None;
+    let (result, diagnostic) = run_on_worker(history, tracked, || {
         // A cancellation raised elsewhere, such as by a signal, reaches the
         // running tool within one poll.
         if host.cancellation.is_cancelled() {
@@ -6949,7 +7027,7 @@ fn run_steerable<T: Send>(
         if !gesture.is_armed() {
             host.arm_escape_hint(false);
         }
-        if let Ok(request) = pending.try_recv() {
+        if let Some(request) = stashed.take().or_else(|| pending.try_recv().ok()) {
             gesture.disarm();
             host.arm_escape_hint(false);
             let answer = collect_approval(&request, host, reader);
@@ -7148,6 +7226,19 @@ fn run_steerable<T: Send>(
                 host.toggle_plan();
                 host.draw_stream_with(reader.line(), reader.column());
             }
+            // The menu gives way to an approval, which is answered first,
+            // and to the end of the turn.
+            KeyAction::Agents => {
+                gesture.disarm();
+                host.arm_escape_hint(false);
+                choose_agent(host, reader, &mut || {
+                    if stashed.is_none() {
+                        stashed = pending.try_recv().ok();
+                    }
+                    stashed.is_some() || finished.load(std::sync::atomic::Ordering::Relaxed)
+                });
+                host.draw_stream_with(reader.line(), reader.column());
+            }
             // The mode, effort and model change only at the idle prompt.
             KeyAction::ModeCycle | KeyAction::EffortCycle | KeyAction::ModelCycle => {}
             // Anything else is an edit, so a half-finished cancel gesture
@@ -7187,6 +7278,229 @@ fn run_steerable<T: Send>(
     steered.applied = submitted;
     steered.unsent = unsent;
     steered
+}
+
+/// Sets a flag when dropped.
+struct SetOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for SetOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// What the subagent menu says when the turn has started none.
+const NO_AGENTS: &str = "no subagents have run in this turn";
+
+/// The subagent menu's title.
+const AGENTS_TITLE: &str = "subagents";
+
+/// The subagent menu's keys, shown in the hint row.
+const AGENTS_HINT: &str = "enter view   k stop   s steer   esc close";
+
+/// Keeps streamed frames and committed rows off the screen while a menu is
+/// drawn over a running turn; rows committed meanwhile reach scrollback once
+/// it is dropped.
+struct ScreenHold<'a>(&'a SessionHost);
+
+impl<'a> ScreenHold<'a> {
+    fn take(host: &'a SessionHost) -> Self {
+        let _frame = host
+            .frame
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        host.transcript_open
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        Self(host)
+    }
+
+    /// Takes the screen again after something that releases it on its own,
+    /// such as the transcript viewer.
+    fn retake(&self) {
+        let _frame = self
+            .0
+            .frame
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.0
+            .transcript_open
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl Drop for ScreenHold<'_> {
+    fn drop(&mut self) {
+        {
+            let _frame = self
+                .0
+                .frame
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.0
+                .transcript_open
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.0.release_withheld();
+    }
+}
+
+/// The subagent menu over a running turn: each child's name, state, time,
+/// tokens and task, kept current while it is open. Enter shows the chosen
+/// child's transcript, `k` stops it and `s` sends it one line of steering.
+///
+/// Returns when the user closes it or `give_way` says something else needs
+/// the screen, such as an approval or the end of the turn.
+fn choose_agent(
+    host: &SessionHost,
+    reader: &mut rune_term::input::KeyReader,
+    give_way: &mut dyn FnMut() -> bool,
+) {
+    use rune_term::input::ChoiceKey;
+
+    let Some(board) = host.agent_board().map(Arc::clone) else {
+        host.draw_notice_with(NO_AGENTS, reader.line(), reader.column());
+        return;
+    };
+    if board.is_empty() {
+        host.draw_notice_with(NO_AGENTS, reader.line(), reader.column());
+        return;
+    }
+    let hold = ScreenHold::take(host);
+    reader.set_context(rune_term::keys::Context::Menu);
+    reader.discard_pending();
+    let mut cursor = 0_usize;
+    let mut said: Option<String> = None;
+    let mut paced = false;
+    loop {
+        if host.cancellation.is_cancelled() || give_way() {
+            break;
+        }
+        let rows = board.rows();
+        let Some(last) = rows.len().checked_sub(1) else {
+            break;
+        };
+        cursor = cursor.min(last);
+        let Some(chosen) = rows.get(cursor) else {
+            break;
+        };
+        let menu = agent_menu(host, &rows, cursor, said.as_deref());
+        *lock_value(&host.approval_hint) = Some(AGENTS_HINT);
+        if draw_choice(host, AGENTS_TITLE, &menu, &[], paced).is_err() {
+            break;
+        }
+        let key = reader.poll_choice_key(rune_term::shell::POLL_INTERVAL);
+        paced = key.is_none();
+        let Some(key) = key else {
+            continue;
+        };
+        said = None;
+        match key {
+            ChoiceKey::Action(KeyAction::Up) => cursor = cursor.saturating_sub(1),
+            ChoiceKey::Action(KeyAction::Down) => cursor = cursor.saturating_add(1).min(last),
+            ChoiceKey::Action(KeyAction::Submit) => {
+                let _ = view_agent(reader, host, &board, chosen.seq);
+                hold.retake();
+                reader.set_context(rune_term::keys::Context::Menu);
+            }
+            ChoiceKey::Char('k') => {
+                said = Some(if board.stop(chosen.seq) {
+                    format!("stopping {}", chosen.name)
+                } else {
+                    format!("{} already ended", chosen.name)
+                });
+            }
+            ChoiceKey::Char('s') if chosen.state.is_live() => {
+                let title = format!(
+                    "steer {}: one line, enter sends, esc goes back",
+                    chosen.name
+                );
+                said = read_line_field(host, reader, &title).map(|text| {
+                    match board.steer(chosen.seq, &text) {
+                        Ok(()) => format!("steering queued for {}", chosen.name),
+                        Err(err) => err.message().to_owned(),
+                    }
+                });
+                reader.set_context(rune_term::keys::Context::Menu);
+            }
+            ChoiceKey::Char('s') => said = Some(format!("{} already ended", chosen.name)),
+            ChoiceKey::Char('q')
+            | ChoiceKey::Action(
+                KeyAction::Escape | KeyAction::Cancel | KeyAction::Interrupt | KeyAction::Agents,
+            ) => break,
+            ChoiceKey::Action(KeyAction::Suspend) => rune_term::modes::suspend(),
+            ChoiceKey::Char(_) | ChoiceKey::Bound(_) | ChoiceKey::Action(_) => {}
+        }
+    }
+    lock_value(&host.approval_hint).take();
+    drop(hold);
+}
+
+/// The subagent menu's rows: one per child, the chosen one marked, and a
+/// line saying what the last key did.
+fn agent_menu(
+    host: &SessionHost,
+    rows: &[crate::agent_board::AgentRow],
+    cursor: usize,
+    said: Option<&str>,
+) -> Vec<String> {
+    let width = usize::from(host.width()).saturating_sub(2);
+    let items: Vec<String> = rows.iter().map(|row| row.text(width)).collect();
+    let mut picker =
+        rune_term::picker::Picker::new(AGENTS_TITLE, items, rune_term::picker::DEFAULT_WINDOW);
+    let room = host.menu_room().saturating_sub(1).max(1);
+    picker.set_window(menu_window(
+        rows.len(),
+        rune_term::picker::DEFAULT_WINDOW,
+        room,
+    ));
+    picker.to(cursor);
+    let mut menu = picker.rows(&host.theme(), host.depth);
+    menu.truncate(room);
+    if let Some(said) = said {
+        let dim = host.theme().sgr(Slot::Dim, host.depth);
+        menu.push(styled(&dim, &transcript::sanitize(said)));
+    }
+    menu
+}
+
+/// Reads one line in a field under the menu. Returns `None` when the user
+/// goes back or the turn is cancelled.
+fn read_line_field(
+    host: &SessionHost,
+    reader: &mut rune_term::input::KeyReader,
+    title: &str,
+) -> Option<String> {
+    let previous = lock_value(&host.approval_hint).replace(COMMENT_HINT);
+    reader.set_context(rune_term::keys::Context::Editor);
+    let line = reader.with_temporary_line(|field| {
+        loop {
+            if host.cancellation.is_cancelled() {
+                return None;
+            }
+            let (rows, caret) = transcript::render_draft_at(
+                rune_term::shell::prompt(),
+                field.line(),
+                field.column(),
+                usize::from(host.width()),
+            );
+            if draw_field(host, title, &rows, caret).is_err() {
+                return None;
+            }
+            match field.poll_key(rune_term::shell::POLL_INTERVAL) {
+                Some(KeyAction::Submit) => {
+                    let text = field.line().trim().to_owned();
+                    if !text.is_empty() {
+                        return Some(text);
+                    }
+                }
+                Some(KeyAction::Escape | KeyAction::Cancel | KeyAction::Interrupt) => return None,
+                Some(KeyAction::Suspend) => rune_term::modes::suspend(),
+                Some(_) | None => {}
+            }
+        }
+    });
+    *lock_value(&host.approval_hint) = previous;
+    line
 }
 
 /// Asks for a decision, with the window title saying the user is needed.
@@ -7833,6 +8147,7 @@ fn question_key(
         | KeyAction::PasteImage
         | KeyAction::ExpandChip
         | KeyAction::PullQueued
+        | KeyAction::Agents
         | KeyAction::Queue
         | KeyAction::Transcript
         | KeyAction::HistorySearch
@@ -8423,7 +8738,7 @@ fn pager_text(
 /// recall state and kill buffer survive intact.
 fn view_transcript(reader: &mut rune_term::input::KeyReader, host: &SessionHost) -> Result<()> {
     host.hint_used(crate::hints::Hint::Transcript);
-    view_with(reader, host, None)
+    view_with(reader, host, &ViewerSource::Session)
 }
 
 /// Opens fixed text in the viewer, from its top, such as `/help`.
@@ -8432,15 +8747,60 @@ fn view_text(
     host: &SessionHost,
     entries: Vec<Entry>,
 ) -> Result<()> {
-    view_with(reader, host, Some(entries))
+    view_with(reader, host, &ViewerSource::Fixed(entries))
 }
 
-/// The viewer over the live session, or over `fixed` entries that never
-/// change.
+/// Opens one subagent's transcript, read only, kept current while it works.
+fn view_agent(
+    reader: &mut rune_term::input::KeyReader,
+    host: &SessionHost,
+    board: &crate::agent_board::Board,
+    seq: u64,
+) -> Result<()> {
+    view_with(reader, host, &ViewerSource::Agent(board, seq))
+}
+
+/// What the viewer shows.
+enum ViewerSource<'a> {
+    /// The live session.
+    Session,
+    /// Entries that never change.
+    Fixed(Vec<Entry>),
+    /// One subagent's transcript, by its ordinal on the board.
+    Agent(&'a crate::agent_board::Board, u64),
+}
+
+impl ViewerSource<'_> {
+    /// Changes when anything the source shows may have changed.
+    fn signature(&self, host: &SessionHost) -> (usize, usize, usize) {
+        match self {
+            Self::Session => viewer_signature(host),
+            Self::Fixed(_) => (0, 0, 0),
+            Self::Agent(board, seq) => board.version(*seq).map_or((0, 0, 0), |(version, state)| {
+                (
+                    usize::try_from(version).unwrap_or(usize::MAX),
+                    usize::from(state.is_live()),
+                    0,
+                )
+            }),
+        }
+    }
+
+    /// The entries as they stand.
+    fn entries(&self, host: &SessionHost) -> Vec<Entry> {
+        match self {
+            Self::Session => viewer_entries(host),
+            Self::Fixed(entries) => entries.clone(),
+            Self::Agent(board, seq) => board.transcript(*seq),
+        }
+    }
+}
+
+/// The viewer over the live session, a subagent, or fixed entries.
 fn view_with(
     reader: &mut rune_term::input::KeyReader,
     host: &SessionHost,
-    fixed: Option<Vec<Entry>>,
+    source: &ViewerSource<'_>,
 ) -> Result<()> {
     use rune_term::input::TranscriptAction;
 
@@ -8449,12 +8809,12 @@ fn view_with(
         host.width(),
         host.height.load(std::sync::atomic::Ordering::Relaxed),
     );
-    let mut signature = viewer_signature(host);
-    let live = fixed.is_none();
-    let mut details = match fixed {
-        Some(entries) => transcript::ToolDetails::new(entries),
-        None => transcript::ToolDetails::new(viewer_entries(host))
+    let mut signature = source.signature(host);
+    let live = !matches!(source, ViewerSource::Fixed(_));
+    let mut details = match source {
+        ViewerSource::Session => transcript::ToolDetails::new(viewer_entries(host))
             .with_cache(Arc::clone(&host.viewer_cache)),
+        other => transcript::ToolDetails::new(other.entries(host)),
     };
     let style = host.diff_style();
     let display = |width: u16| Display {
@@ -8516,7 +8876,7 @@ fn view_with(
         );
         let resized = next_size != size;
         let next_signature = if live {
-            viewer_signature(host)
+            source.signature(host)
         } else {
             signature
         };
@@ -8525,7 +8885,7 @@ fn view_with(
             size = next_size;
             if grown {
                 signature = next_signature;
-                details.replace(viewer_entries(host));
+                details.replace(source.entries(host));
             }
             if resized {
                 // Expansions drawn as rows were cut to the old width.
@@ -9625,6 +9985,7 @@ fn idle_key(
         | KeyAction::PasteImage
         | KeyAction::ExpandChip
         | KeyAction::PullQueued
+        | KeyAction::Agents
         | KeyAction::Queue => Idle::Stay,
         KeyAction::Submit => {
             // Enter takes the highlighted completion when the list is open
@@ -9858,6 +10219,7 @@ fn confirm_choice(
                 | KeyAction::PasteImage
                 | KeyAction::ExpandChip
                 | KeyAction::PullQueued
+                | KeyAction::Agents
                 | KeyAction::Queue => {
                     let typed = answer.line().to_owned();
                     answer.clear();
@@ -9955,6 +10317,7 @@ fn run_picker(
             | KeyAction::PasteImage
             | KeyAction::ExpandChip
             | KeyAction::PullQueued
+            | KeyAction::Agents
             | KeyAction::Queue => {
                 picker.set_query(reader.line());
             }
@@ -10028,6 +10391,7 @@ fn search_prompt_history(
                 | KeyAction::PasteImage
                 | KeyAction::ExpandChip
                 | KeyAction::PullQueued
+                | KeyAction::Agents
                 | KeyAction::Queue => {
                     picker.set_query(query.line());
                 }
@@ -12700,6 +13064,7 @@ fn choose_theme(
             | KeyAction::PasteImage
             | KeyAction::ExpandChip
             | KeyAction::PullQueued
+            | KeyAction::Agents
             | KeyAction::Queue => {
                 picker.set_query(reader.line());
                 preview(&picker);
@@ -13037,6 +13402,7 @@ fn pick_index(
             | KeyAction::PasteImage
             | KeyAction::ExpandChip
             | KeyAction::PullQueued
+            | KeyAction::Agents
             | KeyAction::Queue => {
                 picker.set_query(reader.line());
             }
@@ -16072,6 +16438,7 @@ fn session_registry(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent_board::AgentState;
     use rune_term::shell::{ScriptedSource, Shell};
 
     #[test]
@@ -24821,7 +25188,7 @@ mod tests {
         assert_eq!(
             set_statusline(&host, Some("retry")),
             "unknown status field `retry`; fields: model, mode, unsandboxed, context, queued, \
-             effort, net, branch, mcp, cost, tasks, workspace, session"
+             agents, effort, net, branch, mcp, cost, tasks, workspace, session"
         );
     }
 
@@ -27007,6 +27374,286 @@ mod tests {
             expected.insert("src/main.rs".to_owned());
         }
         assert_eq!(*lock_value(&host.touched), expected);
+    }
+
+    /// A host whose `subagent` tool starts real children against `base_url`.
+    fn subagent_host(base_url: &str) -> SessionHost {
+        let mut host = test_host();
+        *lock_value(&host.endpoint) = Endpoint::new(base_url, "k");
+        let bridge = crate::subagent::Bridge::new(
+            rune_agent::Authority {
+                mode: PermissionMode::Auto,
+                rules: RuleSet::new(),
+                workspace: host.context.workspace.clone(),
+                roots: vec![host.context.workspace.clone()],
+                tools: vec!["read_file".to_owned(), "subagent".to_owned()],
+                mcp_view: None,
+                generation: 0,
+            },
+            None,
+        );
+        host.registry
+            .insert(bridge.registered())
+            .expect("subagent tool");
+        host.tools = host.registry.all_schemas();
+        host.subagent = Some(bridge);
+        lock_rules(&host.rules).push(rune_policy::rules::Rule::allow(
+            "subagent",
+            "*",
+            rune_policy::decision::Layer::User,
+        ));
+        host
+    }
+
+    /// Waits until `ready` holds, failing the test after a few seconds.
+    fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
+        let started = std::time::Instant::now();
+        while !ready() {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(20),
+                "timed out: {what}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn two_children_show_on_the_board_and_stopping_one_lets_the_other_finish() {
+        use rune_testkit::scripted::{ScriptedCall, ScriptedProvider, Turn};
+        let child_turn = |key: &str, text: &str, delay_ms: u64| Turn {
+            text: Some(text.to_owned()),
+            delay_ms,
+            match_text: Some(key.to_owned()),
+            ..Turn::default()
+        };
+        let provider = ScriptedProvider::start(vec![
+            Turn {
+                tool_calls: vec![
+                    ScriptedCall {
+                        id: "call_a".to_owned(),
+                        name: "subagent".to_owned(),
+                        arguments: serde_json::json!({"action": "run", "task": "SLOW-KEY scan"}),
+                    },
+                    ScriptedCall {
+                        id: "call_b".to_owned(),
+                        name: "subagent".to_owned(),
+                        arguments: serde_json::json!({"action": "run", "task": "QUICK-KEY scan"}),
+                    },
+                ],
+                ..Turn::default()
+            },
+            child_turn("QUICK-KEY", "quick findings", 0),
+            child_turn("SLOW-KEY", "slow findings", 4_000),
+            Turn::text("both reported"),
+        ]);
+        let host = subagent_host(&provider.base_url());
+        let board = Arc::clone(host.agent_board().expect("board"));
+        let mut history = History::new();
+        history.push_user("look around");
+        let outcome = std::thread::scope(|scope| {
+            let turn = scope.spawn(|| turn::run_turn(&mut history, &host));
+            wait_until("both children on the board", || board.rows().len() == 2);
+            let rows = board.rows();
+            let slow = rows
+                .iter()
+                .find(|row| row.task == "SLOW-KEY scan")
+                .expect("slow child")
+                .clone();
+            let quick = rows
+                .iter()
+                .find(|row| row.task == "QUICK-KEY scan")
+                .expect("quick child")
+                .clone();
+            // The slow child waits seconds for its reply, so it is still working.
+            assert_eq!(slow.state, AgentState::Running);
+            assert!(host.running_agents() >= 1);
+            assert!(slow.name.starts_with("child-"), "{}", slow.name);
+            assert!(quick.name.starts_with("child-"), "{}", quick.name);
+            assert_ne!(slow.name, quick.name);
+            wait_until("the quick child finished", || {
+                board
+                    .rows()
+                    .iter()
+                    .any(|row| row.seq == quick.seq && row.state == AgentState::Done)
+            });
+            assert!(board.stop(slow.seq));
+            let stopped = std::time::Instant::now();
+            let outcome = turn.join().expect("turn thread");
+            // The stop reaches a request still waiting for its reply.
+            assert!(
+                stopped.elapsed() < std::time::Duration::from_secs(3),
+                "{:?}",
+                stopped.elapsed()
+            );
+            outcome
+        })
+        .expect("turn");
+        assert_eq!(outcome.stop_reason, StopReason::Completed);
+        assert_eq!(host.running_agents(), 0);
+        let rows = board.rows();
+        let state_of = |key: &str| {
+            rows.iter()
+                .find(|row| row.task.starts_with(key))
+                .map(|row| row.state)
+        };
+        assert_eq!(state_of("QUICK-KEY"), Some(AgentState::Done));
+        assert_eq!(state_of("SLOW-KEY"), Some(AgentState::Stopped));
+        let quick = rows
+            .iter()
+            .find(|row| row.task.starts_with("QUICK"))
+            .expect("row");
+        let transcript: Vec<String> = board
+            .transcript(quick.seq)
+            .into_iter()
+            .map(|entry| entry.text)
+            .collect();
+        assert!(
+            transcript.iter().any(|text| text == "quick findings"),
+            "{transcript:?}"
+        );
+        // The parent heard one result and one stop, and its own turn went on.
+        let results: Vec<String> = history
+            .turns()
+            .iter()
+            .flat_map(|turn| turn.parts.iter())
+            .filter_map(|part| match part {
+                rune_net::message::ContentPart::ToolResult { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            results.iter().any(|text| text.contains("quick findings")),
+            "{results:?}"
+        );
+        assert!(
+            results
+                .iter()
+                .any(|text| text.contains("the user stopped child-")),
+            "{results:?}"
+        );
+        // A new turn starts with only the children still working.
+        host.clear_finished_agents();
+        assert!(board.is_empty());
+    }
+
+    #[test]
+    fn a_child_approval_is_labelled_and_shown_as_waiting() {
+        let mut host = test_host();
+        let bridge = crate::subagent::Bridge::new(
+            rune_agent::Authority {
+                mode: PermissionMode::Auto,
+                rules: RuleSet::new(),
+                workspace: host.context.workspace.clone(),
+                roots: vec![host.context.workspace.clone()],
+                tools: vec!["subagent".to_owned()],
+                mcp_view: None,
+                generation: 0,
+            },
+            None,
+        );
+        let shared = Arc::clone(bridge.board());
+        host.subagent = Some(bridge);
+        shared.start(
+            4,
+            "explore-4",
+            "look",
+            Cancellation::new(),
+            Arc::new(SteeringQueue::new(1)),
+        );
+        let (requests, pending) = mpsc::channel();
+        *host.approval_requests.lock().expect("lock") = Some(requests);
+        std::thread::scope(|scope| {
+            let asked = scope.spawn(|| {
+                crate::subagent::with_acting_child(4, || {
+                    host.request_approval("read_file", "/etc/hosts", "outside".to_owned())
+                })
+            });
+            let request: ApprovalRequest = pending
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("request");
+            assert_eq!(request.header.as_deref(), Some("agent explore-4 asks:"));
+            assert_eq!(shared.rows()[0].state, AgentState::Approval);
+            assert_eq!(
+                approval_lines(&request, 80).first().map(String::as_str),
+                Some("agent explore-4 asks:")
+            );
+            request
+                .answer
+                .send(ApprovalOutcome::RunOnce.into())
+                .expect("answer");
+            let (outcome, _) = asked.join().expect("thread");
+            assert_eq!(outcome, Outcome::Allow);
+        });
+        assert_eq!(shared.rows()[0].state, AgentState::Running);
+        // The parent's own approvals carry no label.
+        let (requests, pending) = mpsc::channel();
+        *host.approval_requests.lock().expect("lock") = Some(requests);
+        std::thread::scope(|scope| {
+            let asked =
+                scope.spawn(|| host.request_approval("read_file", "/etc/hosts", "x".to_owned()));
+            let request: ApprovalRequest = pending
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("request");
+            assert_eq!(request.header, None);
+            request
+                .answer
+                .send(ApprovalOutcome::Deny.into())
+                .expect("answer");
+            let _ = asked.join().expect("thread");
+        });
+    }
+
+    #[test]
+    fn accessible_output_announces_children_instead_of_a_chip() {
+        use rune_testkit::scripted::{ScriptedProvider, Turn};
+        let provider = ScriptedProvider::start(vec![
+            Turn::call(
+                "call_a",
+                "subagent",
+                r#"{"action":"run","task":"find the parser\nthen stop"}"#,
+            ),
+            Turn {
+                text: Some("in lex.rs".to_owned()),
+                match_text: Some("find the parser".to_owned()),
+                ..Turn::default()
+            },
+            Turn::text("done"),
+        ]);
+        let mut host = subagent_host(&provider.base_url());
+        host.accessible = true;
+        host.agent_board().expect("board").set_announce(true);
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        *host.live_out.lock().expect("lock") =
+            Some(Arc::new(Mutex::new(SharedSink(Arc::clone(&bytes)))));
+        let mut history = History::new();
+        history.push_user("look");
+        turn::run_turn(&mut history, &host).expect("turn");
+        let written = String::from_utf8_lossy(&bytes.lock().expect("lock")).into_owned();
+        let lines: Vec<&str> = written.lines().collect();
+        assert!(
+            lines.contains(&"Notice: agent child-1 started: find the parser"),
+            "{written}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("Notice: agent child-1 finished (")
+                    && line.ends_with(" tokens)")),
+            "{written}"
+        );
+        // No chip in accessible output, even while a child runs.
+        let board = Arc::clone(host.agent_board().expect("board"));
+        board.start(
+            9,
+            "child-9",
+            "x",
+            Cancellation::new(),
+            Arc::new(SteeringQueue::new(1)),
+        );
+        assert_eq!(host.running_agents(), 1);
+        assert_eq!(host.footer_agents(), 0);
+        host.accessible = false;
+        assert_eq!(host.footer_agents(), 1);
     }
 
     fn test_host() -> SessionHost {

@@ -10,6 +10,7 @@
 // shipped build, where a panic on user input is a defect.
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used, clippy::panic))]
 
+mod agent_board;
 mod agent_profiles;
 mod ask;
 mod attachments;

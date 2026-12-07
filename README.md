@@ -1363,6 +1363,15 @@ and its `model` and `effort` apply when the call names none; a child stays
 read-only whatever its permission mode says. When `reviewer.md` and
 `reviewer.json` both exist, the profile is used and a notice names both files.
 
+While children run, the status row shows `N agents` and Ctrl-X (the rebindable
+`agents` key) opens a list of the turn's children with each one's name, state,
+elapsed time, tokens and task. Enter shows the chosen child's transcript, kept
+current while it works; `k` stops that child alone, and the parent hears that
+it was stopped; `s` sends it one line of steering, read at its next step. An
+approval a child raises names it in the prompt. Accessible output has no chip
+or list; it prints `Notice: agent <name> started: <task>` and a line when the
+child finishes, fails or is stopped, with its time and tokens.
+
 A user-defined pre-tool hook can veto an otherwise policy-approved call in
 interactive sessions, `rune ask`, review, and delegated child calls. Configure
 one command in the user file; project `.rune.toml` cannot enable it:
