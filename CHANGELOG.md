@@ -63,6 +63,15 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - Accessible mode prints the plan as one line with every step, an edit's
   changed lines, and a `Summary:` line per turn, and offers only the hints that
   apply to typed lines.
+- A turn a killed run left unfinished can be continued: resuming the session
+  offers to continue it, and `rune ask --continue-turn <id|last>` does so
+  headless. Calls that finished are not run again, and a call that was running
+  is reported to the model as possibly unfinished. Sessions now save each
+  step's tool results as the step ends.
+- `rune acp` connects MCP servers a client declares over HTTP (with headers)
+  and SSE, besides stdio.
+- Four more themes, `ember`, `fjord`, `moss` and `dusk`, each with a dark and a
+  light variant that meet text contrast rules a test checks.
 - While an approval or a question waits, the terminal's progress indicator is
   set to paused, which Windows Terminal shows on the tab and the taskbar.
 - Prompt caching: Anthropic requests mark the tool list, the system text and the
