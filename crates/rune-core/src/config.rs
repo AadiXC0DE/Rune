@@ -285,11 +285,32 @@ impl<'de> Deserialize<'de> for Provider {
     }
 }
 
+/// The preset for OpenAI's own endpoint, which speaks the Responses dialect.
+pub const OPENAI_PRESET: &str = "openai";
+
 impl Provider {
     /// Returns true when a provider has been connected.
     #[must_use]
     pub const fn is_configured(&self) -> bool {
         !matches!(self, Self::Unconfigured)
+    }
+
+    /// Returns the wire dialect the provider speaks: `anthropic`,
+    /// `responses`, `gemini` or `chat_completions`.
+    ///
+    /// OpenAI's own preset speaks Responses, the only dialect in which its
+    /// reasoning models keep their reasoning between tool calls. Every other
+    /// named endpoint speaks Chat Completions, the format compatible servers
+    /// share.
+    #[must_use]
+    pub fn dialect(&self) -> &'static str {
+        match self {
+            Self::Anthropic => "anthropic",
+            Self::Responses => "responses",
+            Self::Gemini => "gemini",
+            Self::Named(name) if name == OPENAI_PRESET => "responses",
+            _ => "chat_completions",
+        }
     }
 
     /// Returns the wire representation.
@@ -2866,12 +2887,7 @@ fn apply_user(settings: &mut Settings, user: &UserConfig, layer: Layer) {
                 );
             }
         }
-        let key = provider_key(&settings.provider);
-        if let Some(model) = settings
-            .configured_models
-            .get(&key)
-            .or_else(|| settings.configured_models.get("default"))
-        {
+        if let Some(model) = configured_model(&settings.configured_models, &settings.provider) {
             model.id().clone_into(&mut settings.model);
             settings.sources.record("model", layer);
             // The declared capacity travels with the model it describes, so a
@@ -3316,12 +3332,7 @@ fn apply_environment(settings: &mut Settings, env: &EnvironmentOverrides) {
             for key in ["model", "context_window"] {
                 settings.sources.sources.remove(key);
             }
-            let key = provider_key(&provider);
-            if let Some(model) = settings
-                .configured_models
-                .get(&key)
-                .or_else(|| settings.configured_models.get("default"))
-            {
+            if let Some(model) = configured_model(&settings.configured_models, &provider) {
                 model.id().clone_into(&mut settings.model);
                 settings.sources.record("model", Layer::User);
                 settings.context_window = model.context_window();
@@ -3628,6 +3639,27 @@ pub fn apply_limit_string(
     }
 }
 
+/// The key a provider's settings were stored under by earlier builds, which
+/// read the `openai` preset as the generic Chat Completions dialect.
+#[must_use]
+pub fn legacy_provider_key(key: &str) -> Option<&'static str> {
+    (key == OPENAI_PRESET).then_some("chat_completions")
+}
+
+/// The declared model for a provider: its own entry, else the entry an
+/// earlier build stored it under, else the `default` entry.
+#[must_use]
+pub fn configured_model<'a>(
+    models: &'a BTreeMap<String, ModelEntry>,
+    provider: &Provider,
+) -> Option<&'a ModelEntry> {
+    let key = provider_key(provider);
+    models
+        .get(&key)
+        .or_else(|| legacy_provider_key(&key).and_then(|old| models.get(old)))
+        .or_else(|| models.get("default"))
+}
+
 /// Returns the settings key used for a provider's model.
 #[must_use]
 pub fn provider_key(provider: &Provider) -> String {
@@ -3649,7 +3681,7 @@ pub fn provider_key(provider: &Provider) -> String {
 #[must_use]
 pub fn parse_provider(raw: &str) -> Provider {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "chat_completions" | "chat-completions" | "openai" => Provider::ChatCompletions,
+        "chat_completions" | "chat-completions" => Provider::ChatCompletions,
         "responses" => Provider::Responses,
         "anthropic" => Provider::Anthropic,
         "gemini" | "google" => Provider::Gemini,
@@ -5722,7 +5754,9 @@ max_agent_steps = 50
 
             let settings = load(None, Some(&user), &env);
             assert!(settings.diagnostics.is_empty());
-            assert_eq!(settings.provider, Provider::ChatCompletions);
+            // The OpenAI preset finds the model an earlier build stored under
+            // the generic dialect's key.
+            assert_eq!(settings.provider, Provider::Named("openai".to_owned()));
             assert_eq!(settings.source_of("provider"), Layer::Environment);
             assert_eq!(settings.model, model.unwrap_or("chat"));
             assert_eq!(
@@ -5769,7 +5803,9 @@ max_agent_steps = 50
 
             let settings = load(None, Some(&user), &env);
             assert!(settings.diagnostics.is_empty());
-            assert_eq!(settings.provider, Provider::ChatCompletions);
+            // The OpenAI preset finds the model an earlier build stored under
+            // the generic dialect's key.
+            assert_eq!(settings.provider, Provider::Named("openai".to_owned()));
             assert_eq!(settings.model, model);
             assert_eq!(settings.context_window, window);
             assert_eq!(
@@ -6034,7 +6070,19 @@ max_agent_steps = 50
             parse_provider("my-local-llama"),
             Provider::Named("my-local-llama".to_owned())
         );
-        assert_eq!(parse_provider("openai"), Provider::ChatCompletions);
+        // OpenAI's preset is a named endpoint that speaks Responses.
+        assert_eq!(
+            parse_provider("openai"),
+            Provider::Named("openai".to_owned())
+        );
+        assert_eq!(parse_provider("openai").dialect(), "responses");
+        assert_eq!(
+            parse_provider("chat_completions").dialect(),
+            "chat_completions"
+        );
+        assert_eq!(parse_provider("deepseek").dialect(), "chat_completions");
+        assert_eq!(legacy_provider_key("openai"), Some("chat_completions"));
+        assert_eq!(legacy_provider_key("deepseek"), None);
         assert_eq!(parse_provider("ANTHROPIC"), Provider::Anthropic);
         assert_eq!(parse_provider("GOOGLE"), Provider::Gemini);
         assert_eq!(parse_provider("gemini"), Provider::Gemini);

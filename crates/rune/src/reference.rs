@@ -436,13 +436,7 @@ fn structured_type(key: &str) -> Option<&'static str> {
 
 /// Names the wire dialect a provider speaks.
 fn dialect(provider: &rune_core::config::Provider) -> &'static str {
-    use rune_core::config::Provider;
-    match provider {
-        Provider::Anthropic => "anthropic",
-        Provider::Responses => "responses",
-        Provider::Gemini => "gemini",
-        _ => "chat_completions",
-    }
+    provider.dialect()
 }
 
 /// Writes the reference to a file, for the documentation build.

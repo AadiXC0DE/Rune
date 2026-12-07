@@ -724,11 +724,8 @@ pub fn apply_to_settings(launch: &Launch, settings: &mut rune_core::config::Sett
             ] {
                 settings.sources.sources.remove(key);
             }
-            let key = rune_core::config::provider_key(&provider);
-            if let Some(model) = settings
-                .configured_models
-                .get(&key)
-                .or_else(|| settings.configured_models.get("default"))
+            if let Some(model) =
+                rune_core::config::configured_model(&settings.configured_models, &provider)
             {
                 model.id().clone_into(&mut settings.model);
                 settings.sources.record("model", Layer::User);
@@ -1301,7 +1298,8 @@ context_window = 64000
 
         for (provider, endpoint) in [
             ("anthropic", Some("https://api.anthropic.com")),
-            ("openai", None),
+            ("openai", Some("https://api.openai.com/v1")),
+            ("chat_completions", None),
             ("custom-provider", None),
         ] {
             let mut settings = load(None, Some(&path), &EnvironmentOverrides::default());

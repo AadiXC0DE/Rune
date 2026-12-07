@@ -2711,10 +2711,10 @@ fn run_acp(
         }
     };
 
-    let dialect = match settings.provider {
-        Provider::Anthropic => rune_acp::Dialect::Anthropic,
-        Provider::Responses => rune_acp::Dialect::Responses,
-        Provider::Gemini => rune_acp::Dialect::Gemini,
+    let dialect = match settings.provider.dialect() {
+        "anthropic" => rune_acp::Dialect::Anthropic,
+        "responses" => rune_acp::Dialect::Responses,
+        "gemini" => rune_acp::Dialect::Gemini,
         _ => rune_acp::Dialect::ChatCompletions,
     };
 

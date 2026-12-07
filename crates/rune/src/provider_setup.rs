@@ -370,10 +370,10 @@ pub fn catalog_for(settings: &Settings) -> Catalog {
 
 /// Selects the wire dialect used for this provider's requests and diagnostics.
 pub fn dialect_for(provider: &Provider) -> Box<dyn rune_net::provider::Provider> {
-    match provider {
-        Provider::Anthropic => Box::new(rune_net::anthropic::Anthropic),
-        Provider::Responses => Box::new(rune_net::responses::Responses),
-        Provider::Gemini => Box::new(rune_net::gemini::Gemini),
+    match provider.dialect() {
+        "anthropic" => Box::new(rune_net::anthropic::Anthropic),
+        "responses" => Box::new(rune_net::responses::Responses),
+        "gemini" => Box::new(rune_net::gemini::Gemini),
         _ => Box::new(rune_net::chat_completions::ChatCompletions),
     }
 }

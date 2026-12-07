@@ -456,11 +456,20 @@ pub fn resolve(
         }
     }
 
-    if let Some(credential) = from_system_store(provider) {
-        return Ok(Some(credential));
+    // A credential an earlier build stored under the generic name it gave
+    // the OpenAI preset is still found.
+    let legacy = rune_core::config::legacy_provider_key(provider);
+    for name in std::iter::once(provider).chain(legacy) {
+        if let Some(credential) = from_system_store(name) {
+            return Ok(Some(credential));
+        }
     }
-
-    from_file(paths, provider)
+    for name in std::iter::once(provider).chain(legacy) {
+        if let Some(credential) = from_file(paths, name)? {
+            return Ok(Some(credential));
+        }
+    }
+    Ok(None)
 }
 
 /// Returns the error used when no credential could be found.

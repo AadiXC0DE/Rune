@@ -1386,7 +1386,7 @@ opencode = "named-model"
     for (args, provider, provider_source, model, model_source, capacity, capacity_source, reset) in [
         (
             vec!["--provider", "openai", "config"],
-            "chat_completions",
+            "openai",
             "command_line",
             "chat-model",
             "user",
@@ -1442,7 +1442,7 @@ opencode = "named-model"
                 "explicit-model",
                 "config",
             ],
-            "chat_completions",
+            "openai",
             "command_line",
             "explicit-model",
             "command_line",
@@ -1458,7 +1458,7 @@ opencode = "named-model"
                 "--provider",
                 "openai",
             ],
-            "chat_completions",
+            "openai",
             "command_line",
             "explicit-model",
             "command_line",
@@ -1468,7 +1468,7 @@ opencode = "named-model"
         ),
         (
             vec!["--provider", "openai", "--model", "chat-model", "config"],
-            "chat_completions",
+            "openai",
             "command_line",
             "chat-model",
             "command_line",
