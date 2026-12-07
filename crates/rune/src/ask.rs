@@ -458,7 +458,11 @@ impl Write for JsonlBuffer {
     }
 }
 
+/// When the run's first record was written, which every record's `t_ms` counts from.
+static JSONL_STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
 fn write_jsonl(writer: &mut impl Write, event: &JsonlEvent<'_>) -> Result<()> {
+    let started = *JSONL_STARTED.get_or_init(std::time::Instant::now);
     let mut buffer = JsonlBuffer::default();
     if let Err(error) = serde_json::to_writer(&mut buffer, event) {
         return Err(if buffer.overflow {
@@ -470,6 +474,15 @@ fn write_jsonl(writer: &mut impl Write, event: &JsonlEvent<'_>) -> Result<()> {
         } else {
             RuneError::new(ErrorCode::Internal, error.to_string())
         });
+    }
+    // Every record is an object, so the elapsed time joins it before the
+    // closing brace; a reader can then time first output and each step.
+    if buffer.bytes.last() == Some(&b'}') {
+        buffer.bytes.pop();
+        let elapsed = started.elapsed().as_millis();
+        buffer
+            .bytes
+            .extend_from_slice(format!(",\"t_ms\":{elapsed}}}").as_bytes());
     }
     buffer.bytes.reserve_exact(1);
     buffer.bytes.push(b'\n');

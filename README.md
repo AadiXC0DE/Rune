@@ -795,8 +795,10 @@ for SIGTERM and SIGHUP. A second signal exits at once.
 `rune ask --jsonl "prompt"` streams one JSON object per stdout line, flushing
 each record as it arrives. `--jsonl` takes precedence over `--json`. The stream
 is enough to rebuild every step, tool call, result and its usage without reading
-the session log. Every record has a `type`; `ts` is UTC with milliseconds, such
-as `2026-11-10T09:12:03.123Z`, and a count the provider did not report is `null`.
+the session log. Every record has a `type` and `t_ms`, the milliseconds since the
+run's first record, which time the first output and each step; `ts` is UTC with
+milliseconds, such as `2026-11-10T09:12:03.123Z`, and a count the provider did
+not report is `null`.
 
 | `type` | Fields |
 | --- | --- |

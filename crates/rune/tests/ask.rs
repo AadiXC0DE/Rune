@@ -1687,6 +1687,12 @@ fn ask_jsonl_preserves_tool_steps_and_saved_exchange() {
             "final"
         ]
     );
+    // Every record says when it was written, never going back in time.
+    let times: Vec<u64> = events
+        .iter()
+        .map(|event| event["t_ms"].as_u64().expect("t_ms on every record"))
+        .collect();
+    assert!(times.windows(2).all(|pair| pair[0] <= pair[1]), "{times:?}");
     assert_eq!(events[3]["step"], 1);
     assert_eq!(events[3]["delta"], "Reading.");
     assert_eq!(events[5]["id"], events[6]["id"]);
