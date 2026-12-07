@@ -1,0 +1,47 @@
+# Attempts an issue when a maintainer adds the `rune` label, and opens a pull
+# request with the change. Copy to .github/workflows/, add the secret
+# RUNE_API_KEY, and allow workflows to create pull requests (Settings, Actions,
+# General, Workflow permissions).
+#
+# Only people with triage access or more can add a label, so only they can
+# start a run. The issue text still goes to the model as untrusted data.
+name: rune issue
+
+on:
+  issues:
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      number:
+        description: Issue number
+        required: true
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: rune-issue-${{ github.event.issue.number || inputs.number }}
+
+jobs:
+  attempt:
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'rune'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      # The token is not left in the checkout; the action passes it to the
+      # push itself, so commands the model runs cannot read it.
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # Pin to a release tag or a commit SHA in real use.
+      - uses: AadiXC0DE/Rune/packaging/github-action@main
+        with:
+          mode: issue
+          number: ${{ github.event.issue.number || inputs.number }}
+          provider: anthropic
+          model: claude-sonnet-4-5
+          api-key: ${{ secrets.RUNE_API_KEY }}
+          max-cost: "1.00"

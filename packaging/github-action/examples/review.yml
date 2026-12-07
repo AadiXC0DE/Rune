@@ -1,0 +1,40 @@
+# Reviews each pull request and leaves inline comments with severities.
+# Copy to .github/workflows/ and add the secret RUNE_API_KEY.
+#
+# Pull requests from forks are skipped: they get no secrets and a read-only
+# token. Do not switch this to pull_request_target, which runs with secrets
+# on code anyone can send.
+name: rune review
+
+on:
+  pull_request:
+    types: [opened, synchronize, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: rune-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    if: >-
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # Pin to a release tag or a commit SHA in real use.
+      - uses: AadiXC0DE/Rune/packaging/github-action@main
+        with:
+          mode: review
+          provider: anthropic
+          model: claude-sonnet-4-5
+          api-key: ${{ secrets.RUNE_API_KEY }}
+          max-cost: "0.50"
