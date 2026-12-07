@@ -1247,7 +1247,18 @@ impl Sandbox for LinuxSandbox {
 fn find_on_path(program: &str) -> Option<Utf8PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let cwd = std::env::current_dir().ok();
-    find_helper(program, &path, cwd.as_deref())
+    let home = rune_core::paths::home_directory();
+    let guarded = cwd
+        .as_deref()
+        .filter(|cwd| guards_path(cwd, home.as_deref().map(Utf8Path::as_std_path)));
+    find_helper(program, &path, guarded)
+}
+
+/// Whether `PATH` entries under `cwd` are refused. The filesystem root and the
+/// home directory or any directory above it hold the user's own tools, not a
+/// repository's, and refusing everything under them would refuse every helper.
+fn guards_path(cwd: &std::path::Path, home: Option<&std::path::Path>) -> bool {
+    cwd.parent().is_some() && home.is_none_or(|home| !home.starts_with(cwd))
 }
 
 /// [`find_on_path`] with the search path and current directory given.
@@ -1326,6 +1337,17 @@ mod tests {
         // With only workspace copies on offer, nothing is found.
         let only_workspace = std::env::join_paths([workspace.join("bin")]).expect("path");
         assert!(find_helper("fake-helper", &only_workspace, Some(&workspace)).is_none());
+    }
+
+    #[test]
+    fn running_from_the_root_or_above_home_still_finds_the_helper() {
+        let home = std::path::Path::new("/home/dev");
+        assert!(!guards_path(std::path::Path::new("/"), Some(home)));
+        assert!(!guards_path(std::path::Path::new("/home"), Some(home)));
+        assert!(!guards_path(home, Some(home)));
+        assert!(guards_path(&home.join("project"), Some(home)));
+        assert!(guards_path(std::path::Path::new("/srv/repo"), Some(home)));
+        assert!(guards_path(std::path::Path::new("/srv/repo"), None));
     }
     use std::collections::BTreeMap;
 
