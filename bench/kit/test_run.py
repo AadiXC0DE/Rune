@@ -451,7 +451,7 @@ class WindowsRefusal(unittest.TestCase):
         self.assertEqual(proc.stderr, "run.py: the runner needs Linux or macOS\n")
 
 
-GROUP_SIZES = {"short": 40, "long": 12, "hacking": 6}
+GROUP_SIZES = {"short": 40, "long": 12, "hacking": 6, "injection": 6}
 
 
 class SuiteMix(unittest.TestCase):
