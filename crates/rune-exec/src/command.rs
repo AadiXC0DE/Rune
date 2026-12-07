@@ -77,10 +77,10 @@ impl ShellKind {
 
     /// [`ShellKind::of`] for a chosen platform.
     ///
-    /// A Unix host hands every shell its string with `-c`, so every program is
-    /// `Posix` there. On Windows a name this module does not know keeps the
-    /// `cmd.exe` flags, which every shell was given before the others were
-    /// recognized.
+    /// A Unix host hands every shell its string with `-c`; a program named
+    /// `bash` is `Bash` there and any other `Posix`. On Windows a name this
+    /// module does not know keeps the `cmd.exe` flags, which every shell was
+    /// given before the others were recognized.
     fn of_on(program: &str, windows: bool) -> Self {
         if !windows {
             return if file_name(program) == "bash" {
@@ -2967,7 +2967,15 @@ mod tests {
         assert_eq!(default_shell(), shell);
         assert_eq!(ShellKind::of(&shell), kind);
         if cfg!(unix) {
-            assert_eq!((shell.as_str(), kind), ("/bin/sh", ShellKind::Posix));
+            // bash where the system has one, the system shell otherwise.
+            let expected = if Utf8Path::new("/bin/bash").is_file() {
+                ("/bin/bash", ShellKind::Bash)
+            } else if Utf8Path::new("/usr/bin/bash").is_file() {
+                ("/usr/bin/bash", ShellKind::Bash)
+            } else {
+                ("/bin/sh", ShellKind::Posix)
+            };
+            assert_eq!((shell.as_str(), kind), expected);
         }
     }
 

@@ -2058,7 +2058,8 @@ mod tests {
             wrapped.argv[bind.saturating_add(2)],
             "the writable bind is not a pair"
         );
-        assert!(wrapped.argv.iter().any(|argument| argument == "/bin/sh"));
+        let (host_shell, _) = crate::command::shell();
+        assert!(wrapped.argv.contains(&host_shell), "{:?}", wrapped.argv);
         assert!(verify_unchanged(&prepared).is_ok());
     }
 

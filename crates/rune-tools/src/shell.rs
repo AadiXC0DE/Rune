@@ -2330,7 +2330,8 @@ mod tests {
         match rune_exec::shell().1 {
             ShellKind::Posix => "pwd",
             // Git's bash prints `/c/...` unless asked for the Windows form.
-            ShellKind::Bash => "pwd -W",
+            ShellKind::Bash if cfg!(windows) => "pwd -W",
+            ShellKind::Bash => "pwd",
             ShellKind::PowerShell7 | ShellKind::WindowsPowerShell => "(Get-Location).ProviderPath",
             ShellKind::Cmd => "cd",
         }
