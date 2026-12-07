@@ -68,14 +68,27 @@ fn uninstall_never_removes_the_build_it_runs_from() {
     let built = dir.path().join("target").join("debug").join(&name);
     std::fs::create_dir_all(built.parent().expect("parent")).expect("dir");
     std::fs::copy(binary().with_file_name(&name), &built).expect("copy");
-    let output = Command::new(&built)
-        .args(["uninstall", "--json"])
-        .env("RUNE_RELEASES_API", support::NO_RELEASE_LOOKUP)
-        .env("RUNE_HOME", dir.path().join("state"))
-        .env("XDG_CONFIG_HOME", dir.path().join("config"))
-        .env("XDG_DATA_HOME", dir.path().join("data"))
-        .output()
-        .expect("run binary");
+    // A test forking at the same moment can hold the copy's write handle
+    // until its own exec, so running the copy may briefly fail as busy.
+    let mut attempts = 0;
+    let output = loop {
+        let run = Command::new(&built)
+            .args(["uninstall", "--json"])
+            .env("RUNE_RELEASES_API", support::NO_RELEASE_LOOKUP)
+            .env("RUNE_HOME", dir.path().join("state"))
+            .env("XDG_CONFIG_HOME", dir.path().join("config"))
+            .env("XDG_DATA_HOME", dir.path().join("data"))
+            .output();
+        match run {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 100 =>
+            {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            other => break other.expect("run binary"),
+        }
+    };
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "{stderr}");
     assert!(stderr.contains("development build"), "{stderr}");
