@@ -6,6 +6,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Added
 
+- `rune acp` answers an editor even before a provider is connected: the
+  handshake offers a login the editor runs in a terminal (`rune acp --login`
+  connects a provider and exits), and session requests are refused as needing
+  authentication until then. A configuration error still ends it at once.
 - `examples/hooks/notify.py`, a notification hook that shows a desktop
   notification when a turn needs approval or ends, or pushes to a phone through
   an ntfy topic or a chat webhook named in its argv.

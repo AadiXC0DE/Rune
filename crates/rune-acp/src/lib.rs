@@ -17,5 +17,6 @@ mod mcp;
 mod prompt;
 pub mod server;
 pub mod session;
+pub mod unconfigured;
 
 pub use server::{Dialect, Server, ServerConfig};

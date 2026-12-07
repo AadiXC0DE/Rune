@@ -1680,6 +1680,12 @@ commands a prompt can start with (`/name`), the change an edit, write or patch
 would make in each permission request, and the modes `ask`, `auto`,
 `full_access` and `plan`; in `plan` only reads and plan updates run.
 
+Started before any provider is connected, `rune acp` still answers: the
+handshake offers a login that an editor runs in a terminal (`rune acp
+--login`, which chooses a provider, saves its key and exits), and session
+requests are refused as needing authentication until then, so the editor can
+offer the login and reconnect.
+
 ### Zed
 
 Add Rune to Zed's `settings.json`:

@@ -64,7 +64,7 @@ Exit status:
   130  interrupted by SIGINT
   143  stopped by SIGTERM or SIGHUP
 ```
-### `rune acp [--log-file <path>]`
+### `rune acp [--log-file <path>] [--login]`
 
 Serve the Agent Client Protocol over standard input and output
 
@@ -75,6 +75,7 @@ Aliases:
 | Flag | Description |
 |---|---|
 | `--log-file <path>` | Write diagnostics to this file. |
+| `--login` | Choose a model provider and save its key, then exit; the login an editor runs in a terminal. |
 ### `rune review [context]`
 
 Review the pending changes in the workspace

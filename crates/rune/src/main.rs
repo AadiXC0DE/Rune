@@ -2670,9 +2670,35 @@ fn run_acp(
     workspace: &Utf8Path,
     launch: &Launch,
 ) -> Result<ExitCode> {
-    provider_setup::validate_selection(settings)?;
-
-    let endpoint = provider_setup::configured_endpoint(settings, paths)?;
+    // The login an editor runs in a terminal: connect a provider, then exit so
+    // the editor reconnects.
+    if launch.has_flag("--login") {
+        settings.require_valid_user_config()?;
+        let entry = connect_flow::choose_provider()?;
+        connect_flow::run(paths, settings, entry)?;
+        return Ok(ExitCode::from(EXIT_OK));
+    }
+    // A broken configuration or a setting the dialect cannot honour fails
+    // here, before the transport, as it always has.
+    settings.require_valid_user_config()?;
+    provider_setup::validate_controls(settings)?;
+    // With no model, endpoint or key the connection is still answered, so an
+    // editor that started Rune can offer the login instead of seeing it exit.
+    let endpoint = match settings
+        .require_model()
+        .and_then(|()| provider_setup::configured_endpoint(settings, paths))
+    {
+        Ok(endpoint) => endpoint,
+        Err(error) => {
+            eprintln!(
+                "rune: {}; answering until a provider is connected",
+                error.message()
+            );
+            let input = std::io::BufReader::new(std::io::stdin());
+            rune_acp::unconfigured::serve(input, std::io::stdout(), error.message())?;
+            return Ok(ExitCode::from(EXIT_OK));
+        }
+    };
 
     let dialect = match settings.provider {
         Provider::Anthropic => rune_acp::Dialect::Anthropic,

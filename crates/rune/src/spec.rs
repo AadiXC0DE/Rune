@@ -267,12 +267,14 @@ pub const RUN: &[CommandSpec] = &[
             "Same as `rune acp`; the protocol an embedding program drives a session with.",
         )],
         summary: "Serve the Agent Client Protocol over standard input and output",
-        usage: "rune acp [--log-file <path>]",
-        flags: &[option(
-            "--log-file",
-            "path",
-            "Write diagnostics to this file.",
-        )],
+        usage: "rune acp [--log-file <path>] [--login]",
+        flags: &[
+            option("--log-file", "path", "Write diagnostics to this file."),
+            flag(
+                "--login",
+                "Choose a model provider and save its key, then exit; the login an editor runs in a terminal.",
+            ),
+        ],
         requirements: Requirements::NETWORK,
         supports_json: false,
     },
