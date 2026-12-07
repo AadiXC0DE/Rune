@@ -1,0 +1,9 @@
+{
+  "description": "No verification reminder and no question nudge.",
+  "env": {
+    "RUNE_EXPERIMENT": "question_nudge=off",
+    "RUNE_LIMITS": "verification_reminders=0"
+  },
+  "flags": [],
+  "files": {}
+}
