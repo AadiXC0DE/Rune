@@ -1,7 +1,7 @@
 #![allow(clippy::expect_used)]
 
 const MANIFEST: &str = include_str!("../../Cargo.toml");
-const README: &str = include_str!("../../README.md");
+const README: &str = include_str!("../../REFERENCE.md");
 
 #[test]
 fn unsafe_lint_comment_scopes_the_single_site_to_the_native_binary() {

@@ -49,9 +49,9 @@ fn assert_prompt_claims(text: &str) {
 
 #[test]
 fn readme_distinguishes_the_measured_gnu_build_from_the_ceiling() {
-    assert_size_claims(include_str!("../../README.md"));
-    assert_startup_claims(include_str!("../../README.md"));
-    let readme = include_str!("../../README.md")
+    assert_size_claims(include_str!("../../REFERENCE.md"));
+    assert_startup_claims(include_str!("../../REFERENCE.md"));
+    let readme = include_str!("../../REFERENCE.md")
         .replace('`', "")
         .split_whitespace()
         .collect::<Vec<_>>()

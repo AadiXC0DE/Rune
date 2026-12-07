@@ -60,7 +60,7 @@ def smoke(archive):
     manifest = json.loads(archive.with_name("manifest.json").read_text())
     if manifest["archive"] != archive.name:
         raise RuntimeError("manifest names a different archive")
-    readme = (Path(__file__).resolve().parents[2] / "README.md").read_text()
+    readme = (Path(__file__).resolve().parents[2] / "REFERENCE.md").read_text()
     install = documented_commands(readme, "archive-install")
     uninstall = documented_commands(readme, "archive-uninstall")
 
