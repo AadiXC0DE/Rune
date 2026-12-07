@@ -10,6 +10,61 @@ Notable changes, newest first. Each entry describes what a user can observe.
   process: JSON-RPC messages go in through `rune_send` and come back through a
   callback, so C, C#, Swift, Go, Zig and Python `ctypes` hosts embed Rune with
   the same protocol `rune rpc` speaks.
+- Embedding over `rune rpc` (the same server as `rune acp`): a client can give a
+  session tools it runs itself (`_meta.rune.tools` on `session/new`,
+  `session/load` and `session/resume`, called back with `_rune/tool/call`),
+  steer a running turn (`_rune/session/steer`), read a session's state
+  (`_rune/session/state`) and fork it (`_rune/session/fork`); `initialize`
+  advertises these under `_meta.rune`. The Rust SDK steers a running turn and
+  runs a step's read-only host tools at the same time.
+- A Python package, `rune_agent` in `bindings/python`, and a Node session API
+  (`createRune`, `tool`) that hold sessions with tools written in Python or
+  JavaScript. `examples/` has working recipes: a CI job that fixes failing
+  tests, a review bot, a ticket bot, an advisory pre-commit check, editor
+  configurations for `rune acp`, and a loop over many repositories.
+- `rune mcp call <server> <tool> [arguments-json]` runs one MCP tool from the
+  shell with a session's configuration and trust rules. A server that stops is
+  reconnected on the next call, a call that never reached it is sent again, a
+  server that is gone is reported once and then skipped, and each server's tool
+  list is cached so a slow server's tools are offered from the first request.
+- Command tools: a program that reads its arguments as JSON on standard input
+  and writes its result, defined in `[tools.<name>]`, `<config>/tools/<name>.toml`
+  or, in a trusted project, `.rune/tools/<name>.toml`.
+- Agent profiles: `.rune/agents/<name>.md` or `<config>/agents/<name>.md` set a
+  model, effort, permission mode, tool allow list and instructions, chosen with
+  `--agent <name>` or `/agent <name>` and listed by `rune agents`; the same files
+  work as subagent roles.
+- `rune skills list`, `rune skills add <git-url-or-path>` (shallow clone with
+  hooks and filters off, `--ref`, `--project`, `--force`) and
+  `rune skills remove <name>`.
+- `rune session export <id> --html` and `/export html` write a session as one
+  self-contained page, with tool calls folded and credentials removed.
+- `@path#12-40` attaches those lines of a file, and `!!command` runs a command
+  and keeps its output on the screen without sending it.
+- Alt-E steps the effort through the levels the model accepts, and Ctrl-P
+  switches models through the `model_cycle` setting or back to the previous
+  model.
+- The shell tool's `interact` takes `wait_for`, a pattern it waits for in new
+  output, so a model starting a server waits for its ready line.
+- In `auto` mode `rune ask` sends an action no rule decides to the reviewer
+  model, which clears or holds it; a command that destroys data is never cleared
+  this way.
+- On Windows, commands run in Git Bash when Git for Windows is installed, else
+  PowerShell; the `shell` setting (or `RUNE_SHELL`) picks `powershell`, `cmd` or
+  a program. Commands handed to PowerShell or cmd are read by the permission
+  rules like any other, and read-only commands of every shell are allowed by the
+  built-in rules.
+- `rune ask --jsonl` stamps every record with `t_ms`, the time since the run
+  began; `--json` reports each tool call's `action` and counts the notes the
+  harness added as `notes`. `bench/overhead/overhead.py` measures first-output
+  latency and the time between steps from those stamps.
+- `RUNE_EXPERIMENT=meter=on` adds a line after each step's tool results with
+  the step, context, tokens, cost and time so far.
+- Accessible mode prints the plan as one line with every step, an edit's
+  changed lines, and a `Summary:` line per turn, and offers only the hints that
+  apply to typed lines.
+- While an approval or a question waits, the terminal's progress indicator is
+  set to paused, which Windows Terminal shows on the tab and the taskbar.
 - Prompt caching: Anthropic requests mark the tool list, the system text and the
   newest message with `cache_control`; Responses requests send a
   `prompt_cache_key` derived from the instructions and tools. The context meter
@@ -37,6 +92,20 @@ Notable changes, newest first. Each entry describes what a user can observe.
   `SSL_CERT_FILE`.
 
 ### Changed
+
+- Permission rules someone wrote (user, project, session and remembered grants)
+  now outrank the built-in rules, so a project rule that refuses a command wins
+  over a built-in rule that would allow it.
+- A refused call tells the model which part of the command no rule allows.
+- Menus and pickers match the letters typed in order, ranked by how well they
+  match, so `/ts` offers `/tasks` and `gpt5` finds `gpt-5.1`.
+- A user_prompt hook may rewrite the prompt with `{"prompt": "..."}`; later
+  hooks see the new text and the session names the hook that changed it.
+- `rune models --refresh` prints the refreshed list and `rune connect --json`
+  with no name lists the presets.
+- Paths are shown without the Windows `\\?\` prefix.
+- A connection refused by a local server fails at once with a hint instead of
+  retrying, and `rune ask` says on standard error when it retries a request.
 
 - `edit_file` writes inserted lines with the line ending of the line they land
   in, so an edit of a CRLF file no longer leaves LF lines in it; text that
@@ -141,6 +210,21 @@ Notable changes, newest first. Each entry describes what a user can observe.
   `write_file`, `edit_file` or `rename_file` changed something and ran no check
   is now asked once to verify, as elsewhere; `verification_reminders = 0` turns
   that off. Unknown tool names are reported as refused calls.
+
+### Fixed
+
+- Interrupting a turn while the provider has not answered yet stops it at
+  once.
+- A shell call that names a command but no `action` runs it, where the tool
+  takes an action.
+- MCP servers and plugins on Windows end with their whole process tree, even
+  when Rune itself is killed.
+- `rune doctor` reports update availability, network reachability under the
+  sandbox, and the state directory without creating it.
+- A sandbox refusal that carries guidance keeps the override hint.
+- `rune upgrade` on a Linux build linked against glibc installs the static
+  release archive.
+- A piped session keeps the script behaviour the terminal tests rely on.
 
 ## 0.1.17
 
