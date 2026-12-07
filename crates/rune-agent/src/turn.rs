@@ -549,6 +549,13 @@ pub trait Host {
     /// journals nothing.
     fn journal(&self, _entry: &JournalEntry) {}
 
+    /// Called once per step with that step's results exactly as the history
+    /// will hold them, after hooks, the appendix and the meter line, and
+    /// before the next request. A host that keeps a session writes them here,
+    /// so a run killed later still has every step it completed. The default
+    /// records nothing.
+    fn step_results(&self, _results: &[CallResult]) {}
+
     /// Records delegated provider usage without adding child conversation events.
     fn record_child_usage(&self, _model: &str, _usage: &Usage) {}
 
@@ -1770,6 +1777,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                 elapsed: started.elapsed(),
             }));
         }
+        host.step_results(&results);
         let mut result_parts = Vec::new();
         for result in &results {
             let id = match rune_core::id::ToolCallId::new(result.call.id.clone()) {
@@ -4051,8 +4059,9 @@ fn push_note(history: &mut History, host: &dyn Host, kind: &'static str, text: &
     });
 }
 
-/// Adds a harness note as its own user turn and journals it.
-fn push_user_note(history: &mut History, host: &dyn Host, kind: &'static str, text: &str) {
+/// Adds a harness note as its own user turn, journals it at its position and
+/// counts it under `kind`.
+pub fn push_user_note(history: &mut History, host: &dyn Host, kind: &'static str, text: &str) {
     host.note_added(kind);
     host.journal(&JournalEntry::Note {
         at: position(history.len()),

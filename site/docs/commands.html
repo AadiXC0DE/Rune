@@ -68,6 +68,7 @@
 <tr><td><code>--json</code></td><td>Print one JSON object instead of Markdown.</td></tr>
 <tr><td><code>--jsonl</code></td><td>Stream bounded JSONL events (takes precedence over --json); the records are listed in the README under Headless runs.</td></tr>
 <tr><td><code>--no-save</code></td><td>Do not create a session.</td></tr>
+<tr><td><code>--continue-turn &lt;id&gt;</code></td><td>Continue the last turn of this saved session, which stopped before it finished, instead of sending a prompt. Calls that finished are not run again. <code>last</code> is the latest session in this workspace.</td></tr>
 <tr><td><code>--checkpoints</code></td><td>Snapshot the workspace before and after the turn so it can be restored with rune session restore.</td></tr>
 <tr><td><code>--image &lt;path&gt;</code></td><td>Attach a PNG, JPEG, GIF, or WebP file. Repeatable; 8 MiB total, at most 16 images.</td></tr>
 <tr><td><code>--max-steps &lt;n&gt;</code></td><td>Stop after this many model steps; the last one answers without tools. 0 means no limit.</td></tr>

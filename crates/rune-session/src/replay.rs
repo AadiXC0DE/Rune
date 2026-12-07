@@ -35,9 +35,19 @@ pub fn replay_events(frames: &[EventFrame]) -> impl Iterator<Item = Cow<'_, Even
             _ => None,
         })
         .collect();
+    // A response saved while its turn still runs covers the text streamed
+    // before it, and the message written beside it is part of that response.
+    let saved = saved_responses(frames);
     let mut partials: BTreeMap<u64, (usize, String)> = BTreeMap::new();
+    let mut running = None;
     for (index, frame) in frames.iter().enumerate() {
         match &frame.event {
+            SessionEvent::TurnStarted { turn } => running = Some(*turn),
+            SessionEvent::AssistantContent { .. } => {
+                if let Some(turn) = running.filter(|turn| !settled.contains(turn)) {
+                    partials.remove(&turn);
+                }
+            }
             SessionEvent::AssistantDelta { turn, text } if !settled.contains(turn) => {
                 let partial = partials.entry(*turn).or_default();
                 partial.0 = index;
@@ -46,7 +56,9 @@ pub fn replay_events(frames: &[EventFrame]) -> impl Iterator<Item = Cow<'_, Even
             SessionEvent::AssistantReset { turn } if !settled.contains(turn) => {
                 partials.insert(*turn, (index, String::new()));
             }
-            SessionEvent::AssistantMessage { turn, text } if !settled.contains(turn) => {
+            SessionEvent::AssistantMessage { turn, text }
+                if !settled.contains(turn) && !saved.contains(&index) =>
+            {
                 partials.insert(*turn, (index, text.clone()));
             }
             _ => {}
@@ -59,9 +71,9 @@ pub fn replay_events(frames: &[EventFrame]) -> impl Iterator<Item = Cow<'_, Even
             | SessionEvent::AssistantMessage { turn, .. } => Some(turn),
             _ => None,
         };
-        let projected = if let Some(turn) =
-            turn.filter(|turn| partials.get(turn).is_some_and(|partial| partial.0 == index))
-        {
+        let projected = if let Some(turn) = turn.filter(|turn| {
+            !saved.contains(&index) && partials.get(turn).is_some_and(|partial| partial.0 == index)
+        }) {
             let text = partials
                 .remove(&turn)
                 .map(|partial| partial.1)
@@ -87,6 +99,24 @@ pub fn replay_events(frames: &[EventFrame]) -> impl Iterator<Item = Cow<'_, Even
         };
         projected.into_iter().flatten()
     })
+}
+
+/// Positions of the assistant messages written as part of a saved response:
+/// those that directly follow its `AssistantContent` record.
+fn saved_responses(frames: &[EventFrame]) -> BTreeSet<usize> {
+    frames
+        .windows(2)
+        .enumerate()
+        .filter_map(|(index, pair)| match pair {
+            [first, second]
+                if matches!(first.event, SessionEvent::AssistantContent { .. })
+                    && matches!(second.event, SessionEvent::AssistantMessage { .. }) =>
+            {
+                Some(index.saturating_add(1))
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -196,6 +226,61 @@ mod tests {
             vec![
                 message("final text"),
                 SessionEvent::TurnInterrupted { turn: 1 }
+            ]
+        );
+    }
+
+    fn content(text: &str) -> SessionEvent {
+        SessionEvent::AssistantContent {
+            message: format!("{{\"text\":\"{text}\"}}"),
+        }
+    }
+
+    #[test]
+    fn a_response_saved_mid_turn_covers_the_text_streamed_before_it() {
+        let events = replay(vec![
+            SessionEvent::TurnStarted { turn: 1 },
+            delta("STEP-ONE "),
+            content("STEP-ONE "),
+            message("STEP-ONE "),
+            SessionEvent::ToolResult {
+                call_id: "c1".to_owned(),
+                ok: true,
+                output: "done".to_owned(),
+            },
+            delta("STEP-TWO"),
+        ]);
+        assert_eq!(
+            events,
+            vec![
+                SessionEvent::TurnStarted { turn: 1 },
+                content("STEP-ONE "),
+                message("STEP-ONE "),
+                SessionEvent::ToolResult {
+                    call_id: "c1".to_owned(),
+                    ok: true,
+                    output: "done".to_owned(),
+                },
+                message("STEP-TWO"),
+                SessionEvent::TurnInterrupted { turn: 1 },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_turn_killed_between_saved_steps_has_no_partial_message() {
+        let events = replay(vec![
+            SessionEvent::TurnStarted { turn: 1 },
+            delta("only text"),
+            content("only text"),
+            message("only text"),
+        ]);
+        assert_eq!(
+            events,
+            vec![
+                SessionEvent::TurnStarted { turn: 1 },
+                content("only text"),
+                message("only text"),
             ]
         );
     }

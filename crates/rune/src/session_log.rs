@@ -127,6 +127,21 @@ impl Summary {
     }
 }
 
+/// What a running turn has written to the log as it went.
+#[derive(Debug, Default)]
+struct LiveTurn {
+    /// Whether any response was written as it arrived.
+    written: bool,
+    /// Visible text of the written responses, as the terminal showed it.
+    text: String,
+    /// Calls of the written responses.
+    calls: Vec<String>,
+    /// Calls whose results were written.
+    answered: std::collections::BTreeSet<String>,
+    /// Corrections written where they entered the conversation.
+    corrections: usize,
+}
+
 /// An open session log.
 #[derive(Debug)]
 pub struct Recorder {
@@ -136,7 +151,8 @@ pub struct Recorder {
     objective_tokens: u64,
     turn: u64,
     active_turn: bool,
-    responses: Vec<rune_agent::history::Turn>,
+    /// What this turn has already written as it ran.
+    live: LiveTurn,
     journal_error: Option<RuneError>,
     metadata_warning: std::cell::RefCell<Option<RuneError>>,
     /// Initial estimate and its source, populated only when resuming.
@@ -197,7 +213,7 @@ impl Recorder {
             objective_tokens: 0,
             turn: 0,
             active_turn: false,
-            responses: Vec::new(),
+            live: LiveTurn::default(),
             journal_error: None,
             metadata_warning: std::cell::RefCell::new(None),
             resumed_context: (0, None),
@@ -280,7 +296,7 @@ impl Recorder {
             objective_tokens,
             turn,
             active_turn: false,
-            responses: Vec::new(),
+            live: LiveTurn::default(),
             journal_error: None,
             metadata_warning: std::cell::RefCell::new(None),
             resumed_context: (0, None),
@@ -406,7 +422,7 @@ impl Recorder {
             self.append(SessionEvent::TurnStarted { turn })?;
             self.turn = turn;
             self.active_turn = true;
-            self.responses.clear();
+            self.live = LiveTurn::default();
         }
         Ok(())
     }
@@ -455,17 +471,57 @@ impl Recorder {
         self.journal_error.take().map_or(Ok(()), Err)
     }
 
-    /// Retains completed provider responses until their tool results are saved.
-    /// This is independent of model history, which can compact between steps.
+    /// Writes a completed provider response, with its calls, as it arrives,
+    /// so a turn killed later keeps every step it completed. This is
+    /// independent of model history, which can compact between steps.
     pub fn response(&mut self, outcome: &rune_net::transport::StreamOutcome) -> Result<()> {
         self.begin_turn()?;
         let (parts, _) = rune_agent::turn::assistant_parts(outcome);
         let mut message = rune_agent::history::Turn::assistant(0, parts);
         message.replay.clone_from(&outcome.replay);
-        if !message.parts.is_empty() {
-            self.responses.push(message);
+        if message.parts.is_empty() {
+            return Ok(());
+        }
+        for event in message_events(&message, self.turn)? {
+            self.append(event)?;
+        }
+        self.live
+            .text
+            .push_str(&rune_term::transcript::sanitize(&message.text()));
+        self.live.calls.extend(
+            message
+                .tool_calls()
+                .into_iter()
+                .map(|(id, _, _)| id.to_string()),
+        );
+        self.live.written = true;
+        Ok(())
+    }
+
+    /// Writes one step's results as the history holds them, in call order.
+    pub fn step_results(&mut self, results: &[rune_agent::turn::CallResult]) -> Result<()> {
+        for result in results {
+            self.append(SessionEvent::ToolResult {
+                call_id: result.call.id.clone(),
+                ok: !result.output.is_error,
+                output: result.output.text.clone(),
+            })?;
+            self.live.answered.insert(result.call.id.clone());
         }
         Ok(())
+    }
+
+    /// Writes a correction the running turn took in, where it entered the
+    /// conversation.
+    pub fn correction(&mut self, text: &str) -> Result<()> {
+        self.user_message(text)?;
+        self.live.corrections = self.live.corrections.saturating_add(1);
+        Ok(())
+    }
+
+    /// Corrections the running turn has already written.
+    pub const fn corrections_written(&self) -> usize {
+        self.live.corrections
     }
 
     /// Records a history change a resume must repeat, at its position.
@@ -482,7 +538,24 @@ impl Recorder {
         self.begin_turn()?;
         let turn = self.turn;
 
-        if self.responses.is_empty() {
+        if self.live.written {
+            // The responses and results were written as they arrived. A
+            // result that did not pass through `step_results` follows them.
+            for repair in &outcome.repairs {
+                self.append(repaired_event(repair))?;
+            }
+            for call in &outcome.calls {
+                if self.live.calls.contains(&call.call.id)
+                    && !self.live.answered.contains(&call.call.id)
+                {
+                    self.append(SessionEvent::ToolResult {
+                        call_id: call.call.id.clone(),
+                        ok: !call.output.is_error,
+                        output: call.output.text.clone(),
+                    })?;
+                }
+            }
+        } else {
             // The calls of one step are a batch, and their results follow the whole
             // batch. Writing them interleaved would leave a log that cannot be
             // replayed into the conversation the model actually saw.
@@ -509,34 +582,6 @@ impl Recorder {
                     turn,
                     text: outcome.text.clone(),
                 })?;
-            }
-        } else {
-            let mut results = outcome.calls.iter();
-            for message in std::mem::take(&mut self.responses) {
-                for event in message_events(&message, turn)? {
-                    self.append(event)?;
-                }
-                for (id, _, _) in message.tool_calls() {
-                    if let Some(repair) = outcome
-                        .repairs
-                        .iter()
-                        .find(|repair| repair.id == id.as_str())
-                    {
-                        self.append(repaired_event(repair))?;
-                    }
-                }
-                for (id, _, _) in message.tool_calls() {
-                    if let Some(result) = results
-                        .next()
-                        .filter(|result| result.call.id == id.as_str())
-                    {
-                        self.append(SessionEvent::ToolResult {
-                            call_id: result.call.id.clone(),
-                            ok: !result.output.is_error,
-                            output: result.output.text.clone(),
-                        })?;
-                    }
-                }
             }
         }
 
@@ -571,6 +616,7 @@ impl Recorder {
     pub fn cancelled_turn(&mut self, partial: &str) -> Result<()> {
         self.begin_turn()?;
         let turn = self.turn;
+        let partial = self.unwritten(partial);
         if !partial.trim().is_empty() {
             self.append(SessionEvent::AssistantMessage {
                 turn,
@@ -589,6 +635,7 @@ impl Recorder {
     pub fn failed_turn(&mut self, partial: &str, error: &RuneError) -> Result<()> {
         self.begin_turn()?;
         let turn = self.turn;
+        let partial = self.unwritten(partial);
         if !partial.trim().is_empty() {
             self.append(SessionEvent::AssistantMessage {
                 turn,
@@ -602,6 +649,11 @@ impl Recorder {
         })?;
         self.active_turn = false;
         Ok(())
+    }
+
+    /// The part of a turn's visible answer its saved responses do not hold.
+    fn unwritten<'a>(&self, partial: &'a str) -> &'a str {
+        partial.strip_prefix(&self.live.text).unwrap_or(partial)
     }
 
     /// Returns the session title, if it has one.
@@ -1231,7 +1283,12 @@ pub fn message_events(message: &rune_agent::history::Turn, turn: u64) -> Result<
 }
 
 /// The result a replayed call is given when the log holds none for it.
-const INTERRUPTED_CALL: &str = rune_net::normalize::NOT_RUN;
+///
+/// Calls are written when their response arrives and results when their step
+/// ends, so a call with no result may not have started, or may have finished
+/// without its result being saved. The model is told to check rather than
+/// assume either; nothing runs it again by itself.
+pub const INTERRUPTED_CALL: &str = "interrupted: the run stopped before this call's result was saved, so it may not have run, or may have run in part or in full. Check its effects before running it again.";
 
 /// Builds a conversation from a stored log.
 #[must_use]
@@ -1285,7 +1342,10 @@ pub fn history_from(state: &SessionState) -> History {
                     );
                 }
             }
-            SessionEvent::AssistantMessage { .. } if assistant.is_some() => {}
+            // The message written with a saved response repeats its text. A
+            // message after the response's results is new text, such as the
+            // partial answer of a step that never finished.
+            SessionEvent::AssistantMessage { .. } if assistant.is_some() && results.is_empty() => {}
             SessionEvent::AssistantMessage { text, .. } => {
                 flush(
                     &mut history,
@@ -1735,8 +1795,10 @@ mod tests {
                 ..Default::default()
             };
             recorder.response(&response).expect("response");
-            for (id, name, arguments) in response.tool_calls() {
-                completed.calls.push(rune_agent::turn::CallResult {
+            let results: Vec<_> = response
+                .tool_calls()
+                .into_iter()
+                .map(|(id, name, arguments)| rune_agent::turn::CallResult {
                     call: PreparedCall {
                         id,
                         name,
@@ -1744,8 +1806,10 @@ mod tests {
                     },
                     output: ToolOutput::success(format!("result-{step}")),
                     executed: true,
-                });
-            }
+                })
+                .collect();
+            recorder.step_results(&results).expect("results");
+            completed.calls.extend(results);
             native_parts.push(parts);
         }
         recorder.turn(&completed).expect("save");
@@ -3234,6 +3298,125 @@ mod tests {
         }
     }
 
+    fn read_result(id: &str, text: &str) -> rune_agent::turn::CallResult {
+        rune_agent::turn::CallResult {
+            call: PreparedCall {
+                id: id.to_owned(),
+                name: "read_file".to_owned(),
+                arguments: "{\"path\":\"a.rs\"}".to_owned(),
+            },
+            output: ToolOutput::success(text),
+            executed: true,
+        }
+    }
+
+    #[test]
+    fn a_turn_killed_after_a_step_keeps_the_step_in_its_log() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let paths = paths(Utf8Path::from_path(root.path()).expect("utf8"));
+        let key = id("livesteps001");
+        let mut recorder = Recorder::create(&paths, &key).expect("create");
+        recorder.user_message("read a.rs").expect("prompt");
+        recorder.begin_turn().expect("turn");
+        recorder
+            .response(&streamed("reading", Some("c1")))
+            .expect("response");
+        recorder
+            .step_results(&[read_result("c1", "file text")])
+            .expect("results");
+        recorder
+            .response(&streamed("and again", Some("c2")))
+            .expect("response");
+        // The process dies here: no results for c2 and no outcome.
+        drop(recorder);
+
+        let (_, history) = load(&paths, &key).expect("load");
+        history.validate().expect("a valid conversation");
+        let turns = history.turns();
+        assert_eq!(turns.len(), 5, "{turns:?}");
+        let results: Vec<(String, String)> = turns
+            .iter()
+            .flat_map(|turn| turn.parts.iter())
+            .filter_map(|part| match part {
+                ContentPart::ToolResult { id, content, .. } => {
+                    Some((id.to_string(), content.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            results,
+            [
+                ("c1".to_owned(), "file text".to_owned()),
+                ("c2".to_owned(), INTERRUPTED_CALL.to_owned())
+            ]
+        );
+    }
+
+    #[test]
+    fn a_finished_live_turn_is_written_once() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let paths = paths(Utf8Path::from_path(root.path()).expect("utf8"));
+        let key = id("livesteps002");
+        let mut recorder = Recorder::create(&paths, &key).expect("create");
+        recorder.user_message("read a.rs").expect("prompt");
+        recorder
+            .response(&streamed("reading", Some("c1")))
+            .expect("response");
+        recorder
+            .step_results(&[read_result("c1", "file text")])
+            .expect("results");
+        recorder
+            .response(&streamed("done", None))
+            .expect("response");
+        let mut finished = outcome("done");
+        finished.calls = vec![read_result("c1", "file text")];
+        recorder.turn(&finished).expect("turn");
+        let state = recorder.store.read().expect("state");
+        let results = state
+            .events
+            .iter()
+            .filter(|frame| matches!(frame.event, SessionEvent::ToolResult { .. }))
+            .count();
+        let contents = state
+            .events
+            .iter()
+            .filter(|frame| matches!(frame.event, SessionEvent::AssistantContent { .. }))
+            .count();
+        assert_eq!((results, contents), (1, 2));
+        assert!(matches!(
+            state.events.last().map(|frame| &frame.event),
+            Some(SessionEvent::TurnFinished { turn: 1 })
+        ));
+    }
+
+    #[test]
+    fn a_cancelled_live_turn_saves_only_the_text_its_steps_did_not() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let paths = paths(Utf8Path::from_path(root.path()).expect("utf8"));
+        let key = id("livesteps003");
+        let mut recorder = Recorder::create(&paths, &key).expect("create");
+        recorder.user_message("read a.rs").expect("prompt");
+        recorder
+            .response(&streamed("reading ", Some("c1")))
+            .expect("response");
+        recorder
+            .step_results(&[read_result("c1", "file text")])
+            .expect("results");
+        recorder
+            .cancelled_turn("reading half of the next")
+            .expect("cancelled");
+        drop(recorder);
+        let (_, history) = load(&paths, &key).expect("load");
+        let texts: Vec<String> = history
+            .turns()
+            .iter()
+            .filter(|turn| turn.role == rune_net::message::Role::Assistant)
+            .map(rune_agent::history::Turn::text)
+            .collect();
+        assert_eq!(texts, ["reading ", "half of the next"]);
+    }
+
     #[test]
     fn a_resumed_history_equals_the_one_in_memory() {
         use rune_agent::history::JournalQueue;
@@ -3262,6 +3445,18 @@ mod tests {
 
         // A turn that reads a file, answers, is reminded, and answers again.
         respond(&mut recorder, &mut live, streamed("reading", Some("c1")));
+        let read = rune_agent::turn::CallResult {
+            call: PreparedCall {
+                id: "c1".to_owned(),
+                name: "read_file".to_owned(),
+                arguments: "{\"path\":\"a.rs\"}".to_owned(),
+            },
+            output: ToolOutput::success("file text"),
+            executed: true,
+        };
+        recorder
+            .step_results(std::slice::from_ref(&read))
+            .expect("results");
         live.push_tool_results(vec![ContentPart::ToolResult {
             id: rune_core::id::ToolCallId::new("c1").expect("id"),
             name: "read_file".to_owned(),
@@ -3278,15 +3473,7 @@ mod tests {
         live.push_user("REMINDER");
         respond(&mut recorder, &mut live, streamed("checked", None));
         let mut first = outcome("checked");
-        first.calls = vec![rune_agent::turn::CallResult {
-            call: PreparedCall {
-                id: "c1".to_owned(),
-                name: "read_file".to_owned(),
-                arguments: "{\"path\":\"a.rs\"}".to_owned(),
-            },
-            output: ToolOutput::success("file text"),
-            executed: true,
-        }];
+        first.calls = vec![read];
         recorder.turn(&first).expect("turn");
 
         // The old result becomes a receipt, then a checkpoint replaces the

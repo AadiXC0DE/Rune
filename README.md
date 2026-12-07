@@ -1009,6 +1009,21 @@ Interactive assistant text is journalled in bounded, durable frames before it is
 displayed.
 After process death, resume replays the partial answer once with an
 `[interrupted]` boundary, without inventing a completed turn or token usage.
+
+Each response and each step's tool results are saved as they arrive, so a run
+killed mid-turn (a crash, a closed terminal, a machine that slept) can finish
+that same turn. When the last turn stopped before it finished, interactive
+resume says so after the restored conversation; Enter on an empty draft
+continues it, and typing a message moves on instead. Headless, `rune ask
+--continue-turn <id>` does the same without a prompt (`last` names the latest
+session in the workspace). A continued turn starts with one note saying where
+the run stopped: while an answer streamed, between steps, or while a tool call
+ran. Calls that finished are never run again; a call with no saved result is
+answered as interrupted, since it may or may not have finished, and the model is
+told to check its effects before running it again. Nothing earlier in the
+conversation is rewritten, so the provider's cached prefix still applies. A
+session whose last turn finished, failed or was cancelled has nothing to
+continue, and `--continue-turn` says which.
 Interactive resume replays the saved exchanges above the composer before you
 type. The footer and `/status` distinguish `provider-reported` counts from
 estimates. Fresh sessions and responses without complete token usage use a

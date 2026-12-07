@@ -26,6 +26,7 @@ mod completion;
 mod config_edit;
 mod connect_flow;
 mod context_watch;
+mod continue_turn;
 mod diagnostics;
 mod draft;
 mod file_index;
@@ -502,13 +503,22 @@ fn run_ask(
             "--checkpoints needs a saved session; drop --no-save",
         ));
     }
+    let submitted: String = launch.args.join(" ");
+    let continue_turn = match launch.flag("--continue-turn") {
+        Some(raw) => Some(continue_target(launch, paths, raw, &submitted)?),
+        None => None,
+    };
     // Chosen now so the stream's first record can name the saved session.
-    let session_id = (!launch.has_flag("--no-save")).then(rune_core::id::SessionId::generate);
+    let session_id = match &continue_turn {
+        Some(id) => Some(*id),
+        None => (!launch.has_flag("--no-save")).then(rune_core::id::SessionId::generate),
+    };
     if jsonl {
         ask::start_jsonl(settings, session_id.as_ref())?;
     }
-    let submitted: String = launch.args.join(" ");
-    let prompt = if submitted.trim().is_empty() {
+    let prompt = if continue_turn.is_some() {
+        String::new()
+    } else if submitted.trim().is_empty() {
         match ask::read_stdin_prompt() {
             Ok(prompt) => prompt,
             Err(err) => {
@@ -527,7 +537,7 @@ fn run_ask(
         submitted
     };
 
-    if prompt.trim().is_empty() {
+    if prompt.trim().is_empty() && continue_turn.is_none() {
         let err = RuneError::missing_field("prompt")
             .with_hint("pass the prompt as an argument, or pipe it on standard input");
         if jsonl || output.json {
@@ -596,6 +606,7 @@ fn run_ask(
         no_save: launch.has_flag("--no-save"),
         tool_loop: true,
         read_only: false,
+        continue_turn,
         goal,
         judge,
         context_report,
@@ -631,6 +642,39 @@ fn run_ask(
             Err(err)
         }
     }
+}
+
+/// Resolves the session `--continue-turn` names, refusing what it cannot be
+/// combined with: it continues a saved turn, so it takes no prompt, no images
+/// and needs the session to be saved to.
+fn continue_target(
+    launch: &Launch,
+    paths: &Paths,
+    raw: &str,
+    submitted: &str,
+) -> Result<rune_core::id::SessionId> {
+    let refuse = |message: &str, hint: &str| {
+        Err(RuneError::invalid_field("--continue-turn", message).with_hint(hint))
+    };
+    if !submitted.trim().is_empty() {
+        return refuse(
+            "--continue-turn continues the saved turn and takes no prompt",
+            "drop the prompt, or start a new run without --continue-turn",
+        );
+    }
+    if launch.has_flag("--no-save") {
+        return refuse(
+            "--continue-turn writes to the saved session; drop --no-save",
+            "run it again without --no-save",
+        );
+    }
+    if launch.has_flag("--image") {
+        return refuse(
+            "--continue-turn takes no images; the turn already has its message",
+            "drop --image",
+        );
+    }
+    session_log::resolve_target(&cli::classify_resume(raw), paths, &current_workspace()?)
 }
 
 /// Reviews the pending changes in the workspace.
@@ -693,6 +737,7 @@ fn run_review(
         max_cost_cents: None,
         session_id: None,
         images: Vec::new(),
+        continue_turn: None,
     };
 
     match ask::run(settings, paths, &options) {

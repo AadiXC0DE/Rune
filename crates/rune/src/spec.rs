@@ -214,6 +214,11 @@ pub const RUN: &[CommandSpec] = &[
                 "Stream bounded JSONL events (takes precedence over --json); the records are listed in the README under Headless runs.",
             ),
             flag("--no-save", "Do not create a session."),
+            option(
+                "--continue-turn",
+                "id",
+                "Continue the last turn of this saved session, which stopped before it finished, instead of sending a prompt. Calls that finished are not run again. `last` is the latest session in this workspace.",
+            ),
             flag(
                 "--checkpoints",
                 "Snapshot the workspace before and after the turn so it can be restored with rune session restore.",

@@ -491,6 +491,9 @@ struct SessionHost {
     /// The message of the last failed or interrupted turn and how it can be
     /// recovered, for `/retry` and Enter on an empty draft.
     last_failed: Mutex<Option<(String, Recovery)>>,
+    /// Where the resumed session's last turn stopped, while Enter on an empty
+    /// draft can still continue it.
+    continue_offer: Mutex<Option<crate::continue_turn::StopPoint>>,
     /// The newest plan the model reported, pinned above the prompt.
     plan: Mutex<Option<rune_tools::PlanUpdate>>,
     /// Whether the pinned plan is drawn; Ctrl+T flips it.
@@ -1150,6 +1153,17 @@ impl Host for SessionHost {
         }
     }
 
+    fn step_results(&self, results: &[turn::CallResult]) {
+        if let Some(recorder) = &self.recorder {
+            let mut recorder = recorder
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Err(error) = recorder.step_results(results) {
+                recorder.journal_failed(error);
+            }
+        }
+    }
+
     fn journal(&self, entry: &turn::JournalEntry) {
         if let Some(recorder) = &self.recorder {
             let mut recorder = recorder
@@ -1390,10 +1404,23 @@ impl Host for SessionHost {
             )),
             // A queued message is reported once the turn ends, from the events.
             // The drain takes every pending message, oldest first.
+            // Each correction is written where it entered the conversation,
+            // so a resumed session sees it before the steps that followed it.
             Event::SteeringApplied { count, .. } => {
                 let mut pending = lock_value(&self.pending_steer);
                 let taken = (*count).min(pending.len());
-                pending.drain(..taken);
+                let applied: Vec<String> = pending.drain(..taken).collect();
+                drop(pending);
+                if let Some(recorder) = &self.recorder {
+                    let mut recorder = recorder
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for text in &applied {
+                        if let Err(error) = recorder.correction(text) {
+                            recorder.journal_failed(error);
+                        }
+                    }
+                }
             }
             // The result ends with a note saying what ran.
             Event::CallRepaired { .. } | Event::ToolRewritten { .. } => {}
@@ -4643,15 +4670,16 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     let provider_name = config.settings.provider.to_string();
 
     let (initial_context, context_source) = recorder.resumed_context();
-    let (transcript, initial_totals, interrupted) = if let Some(id) = &config.resume {
+    let (transcript, initial_totals, interrupted, unfinished) = if let Some(id) = &config.resume {
         let state = session_log::inspect(&config.paths, id)?;
         (
             resumed_entries(&history, &state),
             Totals::from_saved(&state),
             interrupted_prompt(&state),
+            unfinished_stop(&state, &history),
         )
     } else {
-        (Vec::new(), Totals::default(), None)
+        (Vec::new(), Totals::default(), None, None)
     };
     let session_id = recorder.id();
     let recorder = Arc::new(Mutex::new(recorder));
@@ -4802,6 +4830,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         model_ids: Mutex::new(Vec::new()),
         recent_models: Mutex::new(vec![config.settings.model.clone()]),
         last_failed: Mutex::new(interrupted.map(|text| (text, Recovery::None))),
+        continue_offer: Mutex::new(unfinished),
         plan: Mutex::new(None),
         plan_visible: std::sync::atomic::AtomicBool::new(terminal_height() >= PLAN_PIN_MIN_HEIGHT),
         files: crate::file_index::SharedIndex::default(),
@@ -5166,6 +5195,13 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                             gesture: &mut rune_term::shell::EscapeGesture,
                             line_input: Option<&mut dyn InputSource>|
      -> Result<Step> {
+        // An empty line continues a resumed turn that stopped part way.
+        let input = match input {
+            Input::Empty if lock_value(&host.continue_offer).is_some() => {
+                Input::Prompt(String::new())
+            }
+            input => input,
+        };
         match input {
             Input::Command { name, arguments } => {
                 // Built here rather than captured, so the status a command
@@ -5754,6 +5790,10 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                 Ok(Step::Continue)
             }
             Input::Prompt(text) => {
+                // Enter on an empty draft after a resume continues the turn
+                // that stopped; any message sent instead withdraws the offer.
+                let offered = lock_value(&host.continue_offer).take();
+                let continuing = offered.filter(|_| text.trim().is_empty());
                 let retry_text = text.clone();
                 // Images are read before anything is sent, so a bad file
                 // keeps the draft and sends nothing.
@@ -5777,135 +5817,149 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                 // session model back.
                 let pending = lock_value(&host.pending_model).take();
                 let _turn_model = pending.map(|model| TurnModel::apply(&host, &model));
-                // The submitted line is committed to the flow before the turn
-                // runs, so what the user typed stays on screen once the reply
-                // replaces the region it was typed in.
-                let shown = lock_value(&host.echo_as)
-                    .take()
-                    .unwrap_or_else(|| text.clone());
-                let echo = host.echo_rows(&shown);
-                // The typed line is committed and an empty input row is drawn
-                // under it, so the caret has its own row from the moment the
-                // line is submitted rather than only once streaming starts.
-                let (prompt_row, caret) = host.idle_prompt();
-                let painted = host.paint(&echo, None, &prompt_row, &[], caret)?;
-                sink.write_all(&painted)?;
-                sink.flush()?;
-                host.hint_shown
-                    .store(false, std::sync::atomic::Ordering::Relaxed);
-                if names_a_file_without_a_mention(&text) {
-                    host.offer_hint(crate::hints::Hint::Mention);
-                }
+                if let Some(stop) = continuing {
+                    let notice = Entry::notice(CONTINUING_TURN);
+                    let echo = host.entry_rows(std::slice::from_ref(&notice));
+                    let (prompt_row, caret) = host.idle_prompt();
+                    let painted = host.paint(&echo, None, &prompt_row, &[], caret)?;
+                    sink.write_all(&painted)?;
+                    sink.flush()?;
+                    host.transcript
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(notice);
+                    crate::continue_turn::begin(&mut history, &host, stop);
+                } else {
+                    // The submitted line is committed to the flow before the turn
+                    // runs, so what the user typed stays on screen once the reply
+                    // replaces the region it was typed in.
+                    let shown = lock_value(&host.echo_as)
+                        .take()
+                        .unwrap_or_else(|| text.clone());
+                    let echo = host.echo_rows(&shown);
+                    // The typed line is committed and an empty input row is drawn
+                    // under it, so the caret has its own row from the moment the
+                    // line is submitted rather than only once streaming starts.
+                    let (prompt_row, caret) = host.idle_prompt();
+                    let painted = host.paint(&echo, None, &prompt_row, &[], caret)?;
+                    sink.write_all(&painted)?;
+                    sink.flush()?;
+                    host.hint_shown
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                    if names_a_file_without_a_mention(&text) {
+                        host.offer_hint(crate::hints::Hint::Mention);
+                    }
 
-                // Recorded before the turn runs, so a prompt that is interrupted
-                // or blocked is still recallable.
-                if let Some(history) = history_file.as_mut() {
-                    let entry = crate::prompt_history::Entry::new(text.clone()).located(
-                        &config.workspace,
+                    // Recorded before the turn runs, so a prompt that is interrupted
+                    // or blocked is still recallable.
+                    if let Some(history) = history_file.as_mut() {
+                        let entry = crate::prompt_history::Entry::new(text.clone()).located(
+                            &config.workspace,
+                            recorder
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .id()
+                                .as_str(),
+                        );
+                        let _ = history.record(entry);
+                    }
+                    // A fresh token: the last turn's may still be cancelled.
+                    let (text, hook_context) = match host
+                        .with_event_hooks(&Cancellation::new(), |hooks| hooks.user_prompt(&text))
+                    {
+                        crate::hooks::PromptOutcome::Send(context) => (text, context),
+                        crate::hooks::PromptOutcome::Rewritten {
+                            prompt,
+                            by,
+                            context,
+                        } => {
+                            // The model is sent the hook's text, so the user is
+                            // told it differs from what they typed.
+                            host.checkpoint_notice(format!("hook {by} rewrote the prompt"));
+                            (prompt, context)
+                        }
+                        crate::hooks::PromptOutcome::Blocked { hook, reason } => {
+                            return report(
+                                &host,
+                                sink,
+                                &format!("prompt blocked by hook {hook}: {reason}"),
+                            );
+                        }
+                    };
+                    if is_first_prompt {
                         recorder
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .id()
-                            .as_str(),
-                    );
-                    let _ = history.record(entry);
-                }
-                // A fresh token: the last turn's may still be cancelled.
-                let (text, hook_context) = match host
-                    .with_event_hooks(&Cancellation::new(), |hooks| hooks.user_prompt(&text))
-                {
-                    crate::hooks::PromptOutcome::Send(context) => (text, context),
-                    crate::hooks::PromptOutcome::Rewritten {
-                        prompt,
-                        by,
-                        context,
-                    } => {
-                        // The model is sent the hook's text, so the user is
-                        // told it differs from what they typed.
-                        host.checkpoint_notice(format!("hook {by} rewrote the prompt"));
-                        (prompt, context)
+                            .set_title(&session_log::derive_title(&text))?;
+                        is_first_prompt = false;
                     }
-                    crate::hooks::PromptOutcome::Blocked { hook, reason } => {
-                        return report(
-                            &host,
-                            sink,
-                            &format!("prompt blocked by hook {hook}: {reason}"),
-                        );
-                    }
-                };
-                if is_first_prompt {
+                    // Changes since the last request ride on this message, so
+                    // the prefix the provider has cached stays as it was.
+                    host.watch_before_prompt();
+                    let updates = host.take_updates();
                     recorder
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .set_title(&session_log::derive_title(&text))?;
-                    is_first_prompt = false;
-                }
-                // Changes since the last request ride on this message, so
-                // the prefix the provider has cached stays as it was.
-                host.watch_before_prompt();
-                let updates = host.take_updates();
-                recorder
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .user_message(&text)?;
-                // The notes are journaled apart from the user's words, so a
-                // resumed session rebuilds this exact message.
-                let at = u64::try_from(history.len()).unwrap_or(u64::MAX);
-                let mut composed = text.clone();
-                if let Some(context) = hook_context {
-                    composed = format!("{composed}\n\n{context}");
-                    host.journal(&turn::JournalEntry::Note {
-                        at,
-                        placement: turn::NotePlacement::PromptSuffix,
-                        text: context,
-                    });
-                }
-                if let Some(shell) = host.take_user_shell() {
-                    composed = format!("{shell}\n\n{composed}");
-                    host.journal(&turn::JournalEntry::Note {
-                        at,
-                        placement: turn::NotePlacement::PromptPrefix,
-                        text: shell,
-                    });
-                }
-                if !updates.is_empty() {
-                    let update = turn::context_update(&updates);
-                    composed = format!("{composed}\n\n{update}");
-                    host.journal(&turn::JournalEntry::Note {
-                        at,
-                        placement: turn::NotePlacement::PromptSuffix,
-                        text: update,
-                    });
-                }
-                if host.planning.load(std::sync::atomic::Ordering::Relaxed) {
-                    composed = format!("{PLAN_MODE_NOTE}\n\n{composed}");
-                    host.journal(&turn::JournalEntry::Note {
-                        at,
-                        placement: turn::NotePlacement::PromptPrefix,
-                        text: PLAN_MODE_NOTE.to_owned(),
-                    });
-                }
-                match &attached {
-                    Some(attached) => {
-                        lock_value(&host.images).extend(
-                            attached
-                                .data()
-                                .iter()
-                                .map(|(id, data)| (*id, Arc::clone(data))),
-                        );
-                        let mut parts =
-                            vec![rune_net::message::ContentPart::Text { text: composed }];
-                        parts.extend(attached.parts());
-                        history.push_user_parts(parts);
+                        .user_message(&text)?;
+                    // The notes are journaled apart from the user's words, so a
+                    // resumed session rebuilds this exact message.
+                    let at = u64::try_from(history.len()).unwrap_or(u64::MAX);
+                    let mut composed = text.clone();
+                    if let Some(context) = hook_context {
+                        composed = format!("{composed}\n\n{context}");
+                        host.journal(&turn::JournalEntry::Note {
+                            at,
+                            placement: turn::NotePlacement::PromptSuffix,
+                            text: context,
+                        });
                     }
-                    None => {
-                        history.push_user(composed);
+                    if let Some(shell) = host.take_user_shell() {
+                        composed = format!("{shell}\n\n{composed}");
+                        host.journal(&turn::JournalEntry::Note {
+                            at,
+                            placement: turn::NotePlacement::PromptPrefix,
+                            text: shell,
+                        });
                     }
+                    if !updates.is_empty() {
+                        let update = turn::context_update(&updates);
+                        composed = format!("{composed}\n\n{update}");
+                        host.journal(&turn::JournalEntry::Note {
+                            at,
+                            placement: turn::NotePlacement::PromptSuffix,
+                            text: update,
+                        });
+                    }
+                    if host.planning.load(std::sync::atomic::Ordering::Relaxed) {
+                        composed = format!("{PLAN_MODE_NOTE}\n\n{composed}");
+                        host.journal(&turn::JournalEntry::Note {
+                            at,
+                            placement: turn::NotePlacement::PromptPrefix,
+                            text: PLAN_MODE_NOTE.to_owned(),
+                        });
+                    }
+                    match &attached {
+                        Some(attached) => {
+                            lock_value(&host.images).extend(
+                                attached
+                                    .data()
+                                    .iter()
+                                    .map(|(id, data)| (*id, Arc::clone(data))),
+                            );
+                            let mut parts =
+                                vec![rune_net::message::ContentPart::Text { text: composed }];
+                            parts.extend(attached.parts());
+                            history.push_user_parts(parts);
+                        }
+                        None => {
+                            history.push_user(composed);
+                        }
+                    }
+                    host.transcript
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(Entry::user(text));
                 }
-                host.transcript
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(Entry::user(text));
                 // The turn runs on its own thread so this one keeps reading
                 // keys. A turn that ran inline made the keyboard dead for as
                 // long as the model took, which is the difference between
@@ -5942,12 +5996,15 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .check_journal()?;
                 // A correction the turn took in is part of the conversation the
-                // model saw, so a resumed session must see it too.
-                for correction in &steered.applied {
-                    recorder
+                // model saw, so a resumed session must see it too. Those
+                // written as they were applied are not written again.
+                {
+                    let recorder = recorder
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .user_message(correction)?;
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for correction in steered.applied.iter().skip(recorder.corrections_written()) {
+                        recorder.user_message(correction)?;
+                    }
                 }
                 let outcome = match steered.outcome {
                     Ok(outcome) => {
@@ -6016,7 +6073,10 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                         } else {
                             recovery(&err, &provider_name)
                         };
-                        *lock_value(&host.last_failed) = Some((retry_text.clone(), recovery));
+                        // A continued turn has no message to send again;
+                        // what it did is saved, so a resume can continue it.
+                        *lock_value(&host.last_failed) =
+                            (!retry_text.is_empty()).then(|| (retry_text.clone(), recovery));
                         host.clear_events();
                         host.clear_streaming();
                         host.clear_provider_retry();
@@ -8626,11 +8686,26 @@ fn resumed_entries(history: &History, state: &rune_session::store::SessionState)
             entries.push(Entry::notice("interrupted"));
         }
     }
-    if interrupted_prompt(state).is_some() {
+    if let Some(stop) = unfinished_stop(state, history) {
+        entries.push(Entry::notice(crate::continue_turn::offer(stop)));
+    } else if interrupted_prompt(state).is_some() {
         entries.push(Entry::notice(INTERRUPTED_LAST_TURN));
     }
     entries
 }
+
+/// Where the session's last turn stopped, when it can be continued.
+fn unfinished_stop(
+    state: &rune_session::store::SessionState,
+    history: &History,
+) -> Option<crate::continue_turn::StopPoint> {
+    crate::continue_turn::classify(state, history)
+        .ok()
+        .map(|unfinished| unfinished.stop)
+}
+
+/// Said when Enter continues a resumed turn that stopped part way.
+const CONTINUING_TURN: &str = "continuing the turn that stopped";
 
 /// Said on resume when the session's last turn never finished.
 const INTERRUPTED_LAST_TURN: &str =
@@ -8951,6 +9026,17 @@ fn await_submission(
         if key == KeyAction::CycleReasoning {
             host.cycle_reasoning();
             continue;
+        }
+        // After a resume that found the last turn unfinished, Enter on an
+        // empty draft continues it and Escape dismisses the offer.
+        if reader.line().trim().is_empty() && lock_value(&host.continue_offer).is_some() {
+            if key == KeyAction::Submit {
+                return Ok(Some(Input::Prompt(String::new())));
+            }
+            if key == KeyAction::Escape {
+                lock_value(&host.continue_offer).take();
+                continue;
+            }
         }
         // After a retryable failure, Enter on an empty draft sends the message
         // again and Escape dismisses the offer.
@@ -13961,6 +14047,7 @@ fn adopt_session(
     *history = resumed;
     let entries = resumed_entries(history, state);
     *lock_value(&host.last_failed) = interrupted_prompt(state).map(|text| (text, Recovery::None));
+    *lock_value(&host.continue_offer) = unfinished_stop(state, history);
     *lock_value(&host.results) = Some(history.result_store().clone());
     host.transcript_history_len
         .store(history.len(), std::sync::atomic::Ordering::Relaxed);
@@ -26874,6 +26961,7 @@ mod tests {
             model_ids: Mutex::new(Vec::new()),
             recent_models: Mutex::new(vec!["test".to_owned()]),
             last_failed: Mutex::new(None),
+            continue_offer: Mutex::new(None),
             plan: Mutex::new(None),
             plan_visible: std::sync::atomic::AtomicBool::new(true),
             files: crate::file_index::SharedIndex::default(),

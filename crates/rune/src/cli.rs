@@ -660,7 +660,7 @@ fn undeclared_flag(raw: &str, command: Command) -> RuneError {
 }
 
 /// Classifies a resume argument as the latest session or an exact identifier.
-fn classify_resume(raw: &str) -> ResumeTarget {
+pub(crate) fn classify_resume(raw: &str) -> ResumeTarget {
     if raw == "last" || raw.is_empty() {
         ResumeTarget::Latest
     } else {
