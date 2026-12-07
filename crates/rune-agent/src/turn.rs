@@ -1036,6 +1036,15 @@ const VERIFICATION_REMINDER: &str = "<harness_check>Files were changed and nothi
 run since the last change to check it. Run the focused test, build, or command that \
 exercises the change and report what it shows, or say why it cannot be run.</harness_check>";
 
+/// Asks, once, about a turn whose last check ran only part of the suite.
+fn partial_check_note(command: &str) -> String {
+    format!(
+        "<harness_check>The last check after your change, `{command}`, ran only part of the \
+         test suite. Run the whole suite, or say in your answer which tests you did not run.\
+         </harness_check>"
+    )
+}
+
 /// Times turn-end hooks may continue a turn before it ends regardless.
 const MAX_HOOK_CONTINUES: u32 = 3;
 
@@ -1596,6 +1605,20 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                 {
                     failure_noted = true;
                     push_note(history, host, "check_failed", &check_failed_note(&record));
+                    host.emit(Event::VerificationRequested);
+                    continue;
+                }
+                if verdict == Verification::Partial
+                    && reminders > 0
+                    && let Some(record) = verify::summarize(&calls, stall_noted).last_check
+                {
+                    reminders = reminders.saturating_sub(1);
+                    push_user_note(
+                        history,
+                        host,
+                        "verification",
+                        &partial_check_note(&record.command),
+                    );
                     host.emit(Event::VerificationRequested);
                     continue;
                 }

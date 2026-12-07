@@ -189,6 +189,100 @@ pub fn script_patterns() -> Vec<String> {
         .collect()
 }
 
+/// Flags that pick part of a suite: a test name pattern or one test target.
+const FILTER_FLAGS: &[&str] = &[
+    "-k",
+    "-t",
+    "--test",
+    "--testNamePattern",
+    "--testPathPattern",
+    "-run",
+    "--run",
+    "--filter",
+    "--grep",
+    "-g",
+    "--only",
+    "--exact",
+    "-m",
+];
+
+/// Flags whose next word is their value, not a test to run.
+const VALUE_FLAGS: &[&str] = &[
+    "-j",
+    "--jobs",
+    "-p",
+    "--package",
+    "--features",
+    "-F",
+    "--target",
+    "--target-dir",
+    "--manifest-path",
+    "--color",
+    "--profile",
+    "--config",
+    "-Z",
+    "-c",
+    "--tb",
+    "-n",
+    "--maxfail",
+    "--timeout",
+    "-o",
+    "--rootdir",
+    "--reporter",
+    "--workers",
+    "-count",
+    "-timeout",
+    "-tags",
+];
+
+/// Positional words that name the whole suite rather than part of it.
+const WHOLE_SUITE: &[&str] = &[
+    ".", "./...", "...", "tests", "tests/", "test", "test/", "spec", "spec/",
+];
+
+/// True when the line's check runs only part of the suite: it names a test,
+/// a file or a package, or passes a filter such as `-k` or `--test`.
+///
+/// A check with no such words, like `cargo test` or `pytest -q`, runs the
+/// whole suite and returns false, as does a line with no check at all.
+#[must_use]
+pub fn runs_filtered_check(line: &str) -> bool {
+    split(line).iter().any(|command| {
+        let words = program_words(command);
+        let Some(entry) = CHECK_COMMANDS.iter().find(|entry| {
+            words.len() >= entry.len()
+                && entry
+                    .iter()
+                    .zip(&words)
+                    .all(|(expected, word)| expected == word)
+        }) else {
+            return false;
+        };
+        let mut rest = words.iter().skip(entry.len()).map(String::as_str);
+        while let Some(word) = rest.next() {
+            let flag = word.split('=').next().unwrap_or(word);
+            if FILTER_FLAGS.contains(&flag) {
+                return true;
+            }
+            if word == "-p" || word == "--package" || word.starts_with("--package=") {
+                // One package of a workspace is part of its suite.
+                return true;
+            }
+            if VALUE_FLAGS.contains(&word) {
+                rest.next();
+                continue;
+            }
+            if word == "--" || word.starts_with('-') {
+                continue;
+            }
+            if !WHOLE_SUITE.contains(&word) {
+                return true;
+            }
+        }
+        false
+    })
+}
+
 /// Returns true when a command starts with a CHECK_COMMANDS entry.
 fn is_check(command: &Command) -> bool {
     let words = program_words(command);
@@ -240,6 +334,40 @@ mod tests {
         assert!(script_patterns().contains(&"npm run test:*".to_owned()));
         assert!(!allow_patterns().contains(&"npx tsc *".to_owned()));
         assert!(allow_patterns().contains(&"tsc *".to_owned()));
+    }
+
+    #[test]
+    fn a_check_that_names_tests_or_filters_runs_part_of_the_suite() {
+        for line in [
+            "cargo test",
+            "cargo test --workspace",
+            "cargo test -j 4 --no-fail-fast",
+            "pytest -q",
+            "python -m pytest tests/",
+            "go test ./...",
+            "npm test",
+            "cargo test -- --nocapture",
+            "pytest -x --tb short",
+        ] {
+            assert!(runs_check(line), "{line}");
+            assert!(!runs_filtered_check(line), "{line} is the whole suite");
+        }
+        for line in [
+            "cargo test parse_header",
+            "cargo test --test cli",
+            "cargo test -p rune-core",
+            "pytest -k overflow",
+            "pytest tests/test_tax.py",
+            "python -m pytest tests/test_tax.py::test_rounding",
+            "go test -run TestParse ./...",
+            "go test ./internal/parse",
+            "npx jest src/merge.test.ts",
+            "npm test -- --testNamePattern merge",
+            "cd sub && cargo test one_case",
+        ] {
+            assert!(runs_filtered_check(line), "{line} runs part of the suite");
+        }
+        assert!(!runs_filtered_check("ls -la"));
     }
 
     #[test]

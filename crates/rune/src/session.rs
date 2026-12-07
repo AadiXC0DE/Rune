@@ -15802,6 +15802,7 @@ fn summary_segments(
     match outcome.verification {
         turn::Verification::NotApplicable => {}
         turn::Verification::Verified => push!(3, "verified".to_owned(), None),
+        turn::Verification::Partial => push!(3, "partial check".to_owned(), Some(Slot::Warning)),
         turn::Verification::Checked => push!(3, "checked".to_owned(), None),
         turn::Verification::Failed => push!(3, "check failed".to_owned(), Some(Slot::Error)),
         turn::Verification::Unverified => push!(3, "unverified".to_owned(), Some(Slot::Warning)),

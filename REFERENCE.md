@@ -838,9 +838,13 @@ A turn that wrote, edited or renamed a file and then stops with no command run
 since the last change is asked once to check it, by running a test, build or
 other command, or to say why it cannot. A plain read such as `cat` or
 `git diff` is not a check. The reminder costs one model step and no other
-request; set `verification_reminders = 0` in `[limits]` to turn it off. JSON
-reports `verification` as `verified`, `unverified`, or `not_applicable` when
-nothing changed.
+request; set `verification_reminders = 0` in `[limits]` to turn it off. A turn
+whose last check ran only part of the suite (it named tests, files or a package,
+or used a filter such as `-k`, `--test` or `-run`) is asked once to run the whole
+suite or say which tests it did not run. JSON reports `verification` as
+`verified` (a whole-suite check passed after the last change), `partial` (only
+a filtered check did), `checked` (another command succeeded), `failed`,
+`unverified`, or `not_applicable` when nothing changed.
 Completed exchanges are saved as sessions for the current workspace, and
 `--json` reports their `session_id`. Pass `--no-save` to create no session and
 return an empty ID.

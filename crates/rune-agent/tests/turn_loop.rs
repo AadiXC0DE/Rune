@@ -5500,6 +5500,111 @@ fn an_unchecked_change_is_sent_back_once_for_verification() {
 }
 
 #[test]
+fn a_filtered_check_is_partial_and_asked_about_once() {
+    use rune_agent::turn::{CallResult, PreparedCall, Verification};
+    let passed = |id: &str, command: &str| {
+        let mut result = CallResult {
+            call: PreparedCall {
+                id: id.to_owned(),
+                name: "shell".to_owned(),
+                arguments: serde_json::json!({"action": "run", "command": command}).to_string(),
+            },
+            output: ToolOutput::success("ok"),
+            executed: true,
+        };
+        result.output.check = Some(rune_tools::CheckRun {
+            exit_code: Some(0),
+            ..rune_tools::CheckRun::default()
+        });
+        result
+    };
+    let edit = CallResult {
+        call: PreparedCall {
+            id: "e".to_owned(),
+            name: "edit_file".to_owned(),
+            arguments: "{}".to_owned(),
+        },
+        output: ToolOutput::success("ok"),
+        executed: true,
+    };
+    assert_eq!(
+        Verification::of(&[edit.clone(), passed("t", "pytest -k rounding")]),
+        Verification::Partial
+    );
+    assert_eq!(
+        Verification::of(&[edit.clone(), passed("t", "pytest -q")]),
+        Verification::Verified
+    );
+    // A full run after the filtered one settles it.
+    assert_eq!(
+        Verification::of(&[
+            edit,
+            passed("t1", "pytest -k rounding"),
+            passed("t2", "pytest"),
+        ]),
+        Verification::Verified
+    );
+    assert_eq!(Verification::Partial.as_str(), "partial");
+}
+
+#[test]
+fn a_turn_ending_on_a_partial_check_is_asked_once_what_did_not_run() {
+    let endpoint = MockEndpoint::start(vec![
+        Script::tool_call("w", "write_file", "{\"path\":\"a.py\",\"content\":\"x\"}"),
+        Script::tool_call(
+            "t",
+            "shell",
+            &serde_json::json!({"action": "run", "command": "pytest -k rounding"}).to_string(),
+        ),
+        Script::text("Done."),
+        Script::text("Only the rounding tests ran; the rest of the suite did not."),
+    ]);
+    let mut output = ToolOutput::success("ok");
+    output.check = Some(rune_tools::CheckRun {
+        exit_code: Some(0),
+        ..rune_tools::CheckRun::default()
+    });
+    let tool = |name: &str| ToolSpec {
+        name: name.to_owned(),
+        description: name.to_owned(),
+        input_schema: serde_json::json!({"type": "object"}),
+    };
+    let mut host = TestHost::new(endpoint)
+        .with_tools(vec![tool("write_file"), tool("shell")])
+        .with_tool_response(output);
+    host.limits
+        .set(
+            rune_core::LimitName::VerificationReminders,
+            rune_core::budget::Budget::Bounded(1),
+            rune_core::config::Layer::User,
+        )
+        .expect("reminder limit");
+    let mut history = rune_agent::History::new();
+    history.push_user("fix the rounding");
+    let outcome = run_turn(&mut history, &host).expect("turn");
+    assert_eq!(
+        outcome.verification,
+        rune_agent::turn::Verification::Partial
+    );
+    assert_eq!(host.server.as_ref().expect("server").request_count(), 4);
+    let body = host
+        .server
+        .as_ref()
+        .expect("server")
+        .last_body()
+        .expect("body");
+    assert!(body.to_string().contains("ran only part of the"), "{body}");
+    let asked = host
+        .events
+        .lock()
+        .expect("events")
+        .iter()
+        .filter(|event| matches!(event, Event::VerificationRequested))
+        .count();
+    assert_eq!(asked, 1);
+}
+
+#[test]
 fn a_command_after_the_last_change_counts_as_a_check() {
     use rune_agent::turn::{CallResult, PreparedCall, Verification};
     let call = |name: &str, arguments: &str| CallResult {

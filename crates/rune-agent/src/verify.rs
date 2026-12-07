@@ -12,8 +12,12 @@ use crate::turn::CallResult;
 pub enum Verification {
     /// The turn changed no file.
     NotApplicable,
-    /// A listed check ran after the last change and passed.
+    /// A listed check ran after the last change and passed, and it ran the
+    /// whole suite.
     Verified,
+    /// A listed check ran after the last change and passed, but it ran only
+    /// part of the suite: it named tests, files or a package, or a filter.
+    Partial,
     /// No listed check ran after the last change, but another command did and
     /// exited 0.
     Checked,
@@ -30,6 +34,7 @@ impl Verification {
         match self {
             Self::NotApplicable => "not_applicable",
             Self::Verified => "verified",
+            Self::Partial => "partial",
             Self::Checked => "checked",
             Self::Failed => "failed",
             Self::Unverified => "unverified",
@@ -54,10 +59,10 @@ impl Verification {
                 .rev()
         };
         if let Some(record) = after().find_map(|(index, call)| check_record(index, call)) {
-            return if record.passed {
-                Self::Verified
-            } else {
-                Self::Failed
+            return match (record.passed, record.filtered) {
+                (true, false) => Self::Verified,
+                (true, true) => Self::Partial,
+                (false, _) => Self::Failed,
             };
         }
         let other = after().map(|(_, call)| call).find(|call| {
@@ -84,6 +89,8 @@ pub struct CheckRecord {
     pub command: String,
     /// Whether the check passed.
     pub passed: bool,
+    /// Whether it ran only part of the suite.
+    pub filtered: bool,
     /// Exit status, when the command exited.
     pub exit_code: Option<i32>,
     /// Failing test names, in order, at most ten.
@@ -177,6 +184,7 @@ pub fn check_record(index: usize, call: &CallResult) -> Option<CheckRecord> {
             call_id: call.call.id.clone(),
             command: format!("syntax_diagnostics {}", field("path").unwrap_or_default()),
             passed: !call.output.is_error,
+            filtered: false,
             exit_code: None,
             failing: Vec::new(),
             signature: String::new(),
@@ -200,11 +208,13 @@ pub fn check_record(index: usize, call: &CallResult) -> Option<CheckRecord> {
                 return None;
             }
             let passed = check.failed_tests.unwrap_or(0) == 0 && check.exit_code == Some(0);
+            let filtered = checks::runs_filtered_check(&command);
             Some(CheckRecord {
                 index,
                 call_id: call.call.id.clone(),
                 command,
                 passed,
+                filtered,
                 exit_code: check.exit_code,
                 failing: check.failing.clone(),
                 signature: check.signature.clone(),

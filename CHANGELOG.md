@@ -155,6 +155,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Changed
 
+- A passing check after the last change counts as `verified` only when it ran
+  the whole suite. One that named tests, files or a package, or used a filter
+  such as `pytest -k`, reports `partial`, and the turn is asked once to run the
+  whole suite or say which tests it did not run.
 - An existing test file cannot be overwritten until it has been read in the
   session; sending the refused write again no longer gets through. A turn that
   changed lines of existing tests is asked once to put them back unless the task
