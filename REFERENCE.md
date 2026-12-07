@@ -1556,7 +1556,11 @@ reviewer answers that question; a rule such as `allow write_file
 rule cannot set `workspace` or `saved`, and an empty `match` is reported and the
 rule ignored. `rune permissions --explain shell:'npm test'` names the deciding
 rule and where it came from: the user file, a prompt, the project file or the
-built-in set.
+built-in set. The file tools also ask before reading or writing credential locations in
+the home directory (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.azure`, `~/.kube`, the
+cloud and GitHub CLI configuration, `.netrc`, `.git-credentials`, `.npmrc`,
+`.pypirc`, Docker and Cargo credentials), since they run inside Rune and no
+command sandbox covers them; a command that names one of those paths asks too.
 
 ## Hooks
 

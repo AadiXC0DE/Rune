@@ -347,6 +347,90 @@ pub fn builtin_rules(mode: &PermissionMode) -> RuleSet {
 /// Tools that change files.
 const FILE_WRITE_TOOLS: [&str; 4] = ["write_file", "edit_file", "rename_file", "create_directory"];
 
+/// Tools that open a file's contents or change it. Every one runs inside Rune,
+/// outside any command sandbox, so a credential they read reaches the model.
+const FILE_CONTENT_TOOLS: [&str; 7] = [
+    "read_file",
+    "grep_files",
+    "vision",
+    "write_file",
+    "edit_file",
+    "rename_file",
+    "create_directory",
+];
+
+/// Credential locations under the home directory: directories, then files.
+const CREDENTIAL_DIRECTORIES: &[&str] = &[
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".azure",
+    ".kube",
+    ".config/gcloud",
+    ".config/gh",
+    ".password-store",
+];
+const CREDENTIAL_FILES: &[&str] = &[
+    ".netrc",
+    ".git-credentials",
+    ".npmrc",
+    ".pypirc",
+    ".docker/config.json",
+    ".cargo/credentials",
+    ".cargo/credentials.toml",
+    ".vault-token",
+];
+
+/// Asks before a file tool touches a credential location under `home`, in
+/// every checked mode.
+fn credential_file_rules(rules: &mut RuleSet, home: Option<&Utf8Path>) {
+    let home = home.map(|home| {
+        home.as_str()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_owned()
+    });
+    for tool in FILE_CONTENT_TOOLS {
+        for directory in CREDENTIAL_DIRECTORIES {
+            rules.push(Rule::ask(tool, format!("~/{directory}/*"), Layer::Default));
+            if let Some(home) = &home {
+                rules.push(Rule::ask(
+                    tool,
+                    format!("{home}/{directory}/*"),
+                    Layer::Default,
+                ));
+            }
+        }
+        for file in CREDENTIAL_FILES {
+            rules.push(Rule::ask(tool, format!("~/{file}"), Layer::Default));
+            if let Some(home) = &home {
+                rules.push(Rule::ask(tool, format!("{home}/{file}"), Layer::Default));
+            }
+        }
+    }
+}
+
+/// Asks before a command names a credential location. The patterns match a
+/// path however it is spelled (`~/.ssh/`, `$HOME/.ssh/`, an absolute path, a
+/// Windows path); a credential file in a project is asked about too.
+fn credential_shell_rules(rules: &mut RuleSet) {
+    for directory in CREDENTIAL_DIRECTORIES {
+        rules.push(Rule::ask(
+            "shell",
+            format!("*{directory}/*"),
+            Layer::Default,
+        ));
+        rules.push(Rule::ask(
+            "shell",
+            format!("*{}\\*", directory.replace('/', "\\")),
+            Layer::Default,
+        ));
+    }
+    for file in CREDENTIAL_FILES {
+        rules.push(Rule::ask("shell", format!("*{file}*"), Layer::Default));
+    }
+}
+
 /// Files and directories whose contents a program runs on its own: git hooks
 /// and configuration (`core.hooksPath`, `core.fsmonitor`), CI workflows,
 /// editor tasks, tool-server and environment loaders, project settings, and
@@ -371,6 +455,7 @@ const EXECUTABLE_CONFIG_PATHS: &[&str] = &[
 #[must_use]
 pub fn builtin_rules_with(mode: &PermissionMode, web: bool) -> RuleSet {
     let mut rules = RuleSet::new();
+    credential_file_rules(&mut rules, rune_core::paths::home_directory().as_deref());
 
     // Reading is what an agent does constantly; asking each time would make the
     // default unusable.
@@ -413,6 +498,7 @@ pub fn builtin_rules_with(mode: &PermissionMode, web: bool) -> RuleSet {
         // built-in answer; the mode default supplies one.
         return rules;
     }
+    credential_shell_rules(&mut rules);
 
     // Commands that only read are allowed without a prompt.
     for pattern in [
@@ -1000,6 +1086,51 @@ mod tests {
                 .outcome,
             Outcome::Allow
         );
+    }
+
+    #[test]
+    fn credential_locations_ask_however_they_are_reached() {
+        let home = if cfg!(windows) {
+            Utf8Path::new(r"C:\Users\dev")
+        } else {
+            Utf8Path::new("/home/dev")
+        };
+        let workspace = home.join("project");
+        let mut rules = RuleSet::new();
+        credential_file_rules(&mut rules, Some(home));
+        for rule in builtin_rules(&PermissionMode::Auto).rules() {
+            rules.push(rule.clone());
+        }
+        let decide = |tool: &str, target: &str| {
+            rules
+                .evaluate_in_workspace(tool, target, Outcome::Ask, &workspace)
+                .outcome
+        };
+        let absolute = format!("{}/.ssh/id_ed25519", home.as_str().replace('\\', "/"));
+        for (tool, target) in [
+            ("read_file", "~/.ssh/id_ed25519"),
+            ("read_file", absolute.as_str()),
+            ("read_file", "../.aws/credentials"),
+            ("grep_files", "~/.kube/config"),
+            ("write_file", "~/.ssh/authorized_keys"),
+            ("read_file", "~/.netrc"),
+        ] {
+            assert_eq!(decide(tool, target), Outcome::Ask, "{tool} {target}");
+        }
+        for line in [
+            "cat ~/.ssh/id_rsa",
+            "cat $HOME/.aws/credentials",
+            "type C:\\Users\\dev\\.ssh\\id_rsa",
+            "cat .npmrc",
+            "head -1 /home/dev/.config/gcloud/credentials.db",
+        ] {
+            assert_eq!(decide("shell", line), Outcome::Ask, "{line}");
+        }
+        // Ordinary work is untouched.
+        assert_eq!(decide("read_file", "src/main.rs"), Outcome::Allow);
+        assert_eq!(decide("shell", "cat src/main.rs"), Outcome::Allow);
+        assert_eq!(decide("shell", "git status --short"), Outcome::Allow);
+        assert_eq!(decide("read_file", "docs/ssh-setup.md"), Outcome::Allow);
     }
 
     #[test]

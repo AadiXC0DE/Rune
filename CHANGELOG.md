@@ -155,6 +155,11 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Changed
 
+- Reading or writing credential locations in the home directory (`~/.ssh`,
+  `~/.aws`, `~/.kube`, `.netrc`, `.npmrc` and others) asks first, from the file
+  tools and from commands that name them. The file tools run outside any
+  command sandbox, so before this a model could read a private key without a
+  prompt and send it to the provider.
 - A passing check after the last change counts as `verified` only when it ran
   the whole suite. One that named tests, files or a package, or used a filter
   such as `pytest -k`, reports `partial`, and the turn is asked once to run the
