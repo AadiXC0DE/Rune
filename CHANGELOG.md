@@ -164,7 +164,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
   exception carved out of it: `deny git push *--force*` now refuses
   `git push origin main --force` even with `allow git push origin main*`, while
   `deny *` with `allow git status*` still allows the status. File rules ignore
-  case on Windows and macOS, as their filesystems do.
+  case on Windows and macOS, as their filesystems do, also hold for a path
+  reached through a symbolic link, and on Windows for a name with the trailing
+  dots or spaces Windows drops (`secrets./k.pem`).
 - Reading or writing credential locations in the home directory (`~/.ssh`,
   `~/.aws`, `~/.kube`, `.netrc`, `.npmrc` and others) asks first, from the file
   tools and from commands that name them. The file tools run outside any

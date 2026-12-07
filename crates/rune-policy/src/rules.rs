@@ -310,6 +310,11 @@ fn is_file_path_tool(tool: &str) -> bool {
 struct FileTargets {
     absolute: Utf8PathBuf,
     relative: Option<Utf8PathBuf>,
+    /// Where the path leads once links are followed, when that differs:
+    /// a rule about `secrets/*` also holds for a link `s` into it.
+    real: Option<Utf8PathBuf>,
+    /// The real path inside the real workspace, when it is inside.
+    real_relative: Option<Utf8PathBuf>,
 }
 
 impl FileTargets {
@@ -337,15 +342,54 @@ impl FileTargets {
                 path.to_owned()
             }
         });
-        Some(Self { absolute, relative })
+        let real = real_path(&absolute).filter(|real| *real != absolute);
+        let real_relative = real.as_ref().and_then(|real| {
+            let workspace = real_path(&workspace).unwrap_or(workspace);
+            real.strip_prefix(&workspace).ok().map(Utf8Path::to_owned)
+        });
+        Some(Self {
+            absolute,
+            relative,
+            real,
+            real_relative,
+        })
     }
 
     fn matches(&self, rule: &Rule) -> bool {
-        rule.matches_path(self.absolute.as_str())
-            || self
-                .relative
-                .as_ref()
-                .is_some_and(|path| rule.matches_path(path.as_str()))
+        [
+            Some(&self.absolute),
+            self.relative.as_ref(),
+            self.real.as_ref(),
+            self.real_relative.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|path| !path.as_str().is_empty() && rule.matches_path(path.as_str()))
+    }
+}
+
+/// The path with every link in its existing part followed: the deepest
+/// ancestor that exists is resolved, and the rest is joined back on. `None`
+/// when nothing along it can be resolved.
+fn real_path(path: &Utf8Path) -> Option<Utf8PathBuf> {
+    let mut existing = path;
+    let mut rest = Vec::new();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(existing) {
+            let real = Utf8PathBuf::from_path_buf(real).ok()?;
+            // Windows names a resolved path in its verbatim form, which a
+            // rule written as `C:/...` would never match.
+            let mut real = match real.as_str().strip_prefix(r"\\?\") {
+                Some(plain) if !plain.starts_with("UNC") => Utf8PathBuf::from(plain),
+                _ => real,
+            };
+            for part in rest.iter().rev() {
+                real.push(part);
+            }
+            return Some(real);
+        }
+        rest.push(existing.file_name()?);
+        existing = existing.parent()?;
     }
 }
 
@@ -364,7 +408,16 @@ fn normalize_file_path(path: &Utf8Path) -> Utf8PathBuf {
             Utf8Component::ParentDir => {
                 let _ = out.pop();
             }
-            Utf8Component::Normal(part) => out.push(part),
+            Utf8Component::Normal(part) => {
+                // Windows drops trailing dots and spaces from a name, so
+                // `secrets./k.pem` opens `secrets/k.pem`.
+                let trimmed = part.trim_end_matches(['.', ' ']);
+                if cfg!(windows) && !trimmed.is_empty() {
+                    out.push(trimmed);
+                } else {
+                    out.push(part);
+                }
+            }
         }
     }
     out
@@ -991,6 +1044,44 @@ mod tests {
             set.evaluate_in_workspace("read_file", "secrets/k.pem", Outcome::Ask, workspace)
                 .outcome,
             Outcome::Deny
+        );
+        // Windows opens `secrets./k.pem` as `secrets/k.pem`.
+        let dotted = set
+            .evaluate_in_workspace("read_file", "secrets./k.pem", Outcome::Ask, workspace)
+            .outcome;
+        assert_eq!(
+            dotted,
+            if cfg!(windows) {
+                Outcome::Deny
+            } else {
+                Outcome::Allow
+            }
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_rule_holds_for_a_link_into_what_it_names() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = Utf8PathBuf::from_path_buf(dir.path().to_owned()).expect("UTF-8");
+        std::fs::create_dir(workspace.join("secrets")).expect("secrets");
+        std::fs::write(workspace.join("secrets/k.pem"), "key").expect("key");
+        std::os::unix::fs::symlink(workspace.join("secrets"), workspace.join("s")).expect("link");
+        let mut set = RuleSet::new();
+        set.push(Rule::allow("read_file", "*", Layer::User));
+        set.push(Rule::deny("read_file", "secrets/*", Layer::User));
+        for target in ["s/k.pem", "s/not-yet-written.pem"] {
+            assert_eq!(
+                set.evaluate_in_workspace("read_file", target, Outcome::Ask, &workspace)
+                    .outcome,
+                Outcome::Deny,
+                "{target}"
+            );
+        }
+        assert_eq!(
+            set.evaluate_in_workspace("read_file", "src/main.rs", Outcome::Ask, &workspace)
+                .outcome,
+            Outcome::Allow
         );
     }
 
