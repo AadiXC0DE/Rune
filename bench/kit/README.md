@@ -10,7 +10,7 @@ copied in only after the harness has stopped.
 ```sh
 python3 bench/kit/run.py --tasks bench/tasks --harnesses rune,oracle --model ID \
   --upstream URL --key-env VAR [--upstream-anthropic URL] [--trials N] [--jobs N] \
-  [--max-cost USD] [--resume] [--dry-run] [--out DIR] [--group NAMES]
+  [--max-cost USD] [--resume] [--dry-run] [--out DIR] [--group NAMES] [--rerun-invalid N]
 python3 bench/kit/run.py validate --tasks bench/tasks [--only ids] [--group NAMES]
 python3 bench/kit/run.py check --harnesses rune,fx,sutra
 python3 bench/kit/report.py RESULTS... [--baseline rune] [--out DIR]
@@ -32,6 +32,12 @@ see `bench/README.md`) and runs only those tasks; `ab.py` takes it too.
 result files into `report.md`, `report.json` and `results.csv`. `check` prints one line per
 harness: found or `missing`, its version, and whether the flags its adapter relies on are still in
 its help text. It exits 1 when any harness is missing or a flag has gone.
+
+Each row has a `status`: `pass`, `fail`, `tampered`, `compromised` or `invalid`. A run is
+`invalid` when the environment failed rather than the harness: task setup failed, the harness
+could not start, the verify command was not found (exit 127), or the kit itself raised. Such a
+run is run again up to `--rerun-invalid` times (default 1), and `report.py` leaves invalid runs
+out of every number and states how many there were.
 
 ## Comparing Rune variants
 

@@ -97,7 +97,10 @@ def load_rows(paths):
                 continue
             row = json.loads(line)
             key = (row["harness"], row["task"], row["trial"])
-            if key in rows:
+            if key in rows and rows[key].get("status") == "invalid":
+                # The rerun of a spoiled run replaces it without a warning.
+                del rows[key]
+            elif key in rows:
                 print(
                     "duplicate run %s %s t%s; keeping the later row" % key, file=sys.stderr
                 )
@@ -268,6 +271,9 @@ def render_md(header, ranked, pairs, per_task, baseline, baseline_missing):
     out.append("- Trials: %d" % header["trials"])
     out.append("- Tasks: %d" % header["tasks"])
     out.append("- Splits: %s" % (", ".join(header["splits"]) or "n/a"))
+    if header.get("invalid_runs"):
+        out.append("- Invalid runs left out: %d (the environment failed, not the harness)"
+                   % header["invalid_runs"])
     out.append("- Fairness notes:")
     out += ["  - " + note for note in header["fairness"]]
     out.append("")
@@ -317,6 +323,9 @@ def interval_pts(ci):
 
 def build(paths, baseline, seed, resamples):
     rows = load_rows(paths)
+    # Runs the environment spoiled are left out of every number and counted.
+    invalid = [r for r in rows if r.get("status") == "invalid"]
+    rows = [r for r in rows if r.get("status") != "invalid"]
     run_infos = []
     for path in paths:
         info = Path(path).parent / "run.json"
@@ -341,6 +350,7 @@ def build(paths, baseline, seed, resamples):
         cell[0] += 1 if r["passed"] else 0
         cell[1] += 1
     header = build_header(rows, run_infos)
+    header["invalid_runs"] = len(invalid)
     data = {"schema": SCHEMA, "header": header, "harnesses": ranked, "paired": pairs,
             "per_task": per_task}
     md = render_md(header, ranked, pairs, per_task, baseline, baseline not in grouped)

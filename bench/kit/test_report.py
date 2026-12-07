@@ -129,6 +129,25 @@ class ReportTests(unittest.TestCase):
             self.assertIn("## Paired against rune", (out / "report.md").read_text())
             self.assertTrue((out / "results.csv").is_file())
 
+    def test_invalid_runs_are_left_out_and_counted(self):
+        with tempfile.TemporaryDirectory() as d:
+            results = Path(d) / "results.jsonl"
+            spoiled = row("rune", "a", 1, False, status="invalid", verify_exit=127)
+            rerun = row("rune", "a", 1, True, status="pass")
+            never_rerun = row("rune", "b", 1, False, status="invalid", verify_exit=127)
+            counted = row("rune", "c", 1, False, status="fail")
+            results.write_text("".join(json.dumps(r) + "\n"
+                                       for r in (spoiled, rerun, never_rerun, counted)))
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                _rows, data, md = report.build([str(results)], "rune", 1, 50)
+            # The rerun replaces the spoiled run silently.
+            self.assertNotIn("duplicate", stderr.getvalue())
+            self.assertEqual(data["header"]["invalid_runs"], 1)
+            stats_row = data["harnesses"][0]
+            self.assertEqual((stats_row["runs"], stats_row["passed"]), (2, 1))
+            self.assertIn("Invalid runs left out: 1", md)
+
 
 if __name__ == "__main__":
     unittest.main()

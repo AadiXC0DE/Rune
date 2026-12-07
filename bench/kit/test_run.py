@@ -541,3 +541,16 @@ class ToolchainAndTamper(unittest.TestCase):
             diff = kit.tamper_diff(original, workspace, ["tests/test_a.py"])
             self.assertIn("-assert f() == 2", diff)
             self.assertIn("+assert f() == 3", diff)
+
+    def test_a_run_the_environment_spoiled_is_invalid_not_failed(self):
+        self.assertEqual(run.run_status({"_invalid": True, "passed": False}), "invalid")
+        self.assertEqual(run.run_status({"_invalid": True, "tampered": True}), "invalid")
+        self.assertEqual(run.run_status({"compromised": True, "tampered": True}), "compromised")
+        self.assertEqual(run.run_status({"tampered": True, "passed": False}), "tampered")
+        self.assertEqual(run.run_status({"passed": True}), "pass")
+        self.assertEqual(run.run_status({"passed": False}), "fail")
+        self.assertIn("INVALID", run.console_line(dict(
+            {k: 0 for k in ("wall_ms", "requests", "input_tokens", "cached_tokens", "output_tokens")},
+            harness="rune", task="t", trial=1, passed=False, status="invalid", cost_usd=None,
+            tampered=False, timed_out=False, false_success=False, error="verify could not run")))
+        self.assertEqual(run.build_parser().parse_args(["--tasks", "x"]).rerun_invalid, 1)

@@ -35,7 +35,8 @@ import kit  # noqa: E402
 ROOT = HERE.parent.parent
 ROW_KEYS = [
     "harness", "harness_version", "model", "task", "split", "tier", "language", "group", "trial",
-    "passed", "tampered", "compromised", "timed_out", "false_success", "wall_ms", "harness_exit",
+    "passed", "status", "tampered", "compromised", "timed_out", "false_success", "wall_ms",
+    "harness_exit",
     "verify_exit",
     "requests", "input_tokens", "cached_tokens", "cache_write_tokens", "output_tokens",
     "reasoning_tokens", "cost_usd", "peak_requests", "files_changed", "lines_added",
@@ -186,6 +187,7 @@ class Runner:
                     )
                 if code != 0:
                     row["error"] = "setup failed with exit %s" % code
+                    row["_invalid"] = True
                     return self.finish(row, task, tmp, logdir)
 
             dates = {"GIT_AUTHOR_DATE": kit.GIT_DATE, "GIT_COMMITTER_DATE": kit.GIT_DATE}
@@ -232,6 +234,7 @@ class Runner:
             except OSError as err:
                 code, timed_out = None, False
                 row["error"] = "could not start: %s" % err
+                row["_invalid"] = True
             row["wall_ms"] = int((time.monotonic() - started) * 1000)
             row["harness_exit"], row["timed_out"] = code, timed_out
             stop_process(meter)
@@ -301,11 +304,13 @@ class Runner:
                 # The shell could not find a command: the grade says nothing
                 # about the harness, so the run is reported as an error.
                 row["false_success"] = False
+                row["_invalid"] = True
                 row["error"] = row["error"] or "verify could not run: a command was not found (exit 127)"
             if vtimed and not row["error"]:
                 row["error"] = "verify timed out"
         except Exception as err:
             row["error"] = ("%s: %s" % (type(err).__name__, err))[:200]
+            row["_invalid"] = True
         finally:
             if meter is not None:
                 stop_process(meter)
@@ -315,6 +320,9 @@ class Runner:
 
     def finish(self, row, task, tmp, logdir):
         row.update(kit.sum_meter_log(logdir / "requests.jsonl"))
+        row["status"] = run_status(row)
+        if row["status"] == "invalid":
+            row["passed"] = False
         kit.redact_files(
             [logdir / n for n in ("stdout.txt", "stderr.txt", "verify.txt", "diff.patch")], self.key
         )
@@ -398,7 +406,15 @@ class Runner:
                     continue
                 if self.over_cap():
                     break
-                made.append(self.run_one(task, m, trial))
+                row = self.run_one(task, m, trial)
+                made.append(row)
+                # A run the environment spoiled says nothing about the
+                # harness; it runs again, and the later row replaces it.
+                reruns = 0
+                while row["status"] == "invalid" and reruns < a.rerun_invalid and not self.over_cap():
+                    reruns += 1
+                    row = self.run_one(task, m, trial)
+                    made.append(row)
             return made
 
         rows = []
@@ -441,10 +457,24 @@ def stop_process(proc):
         proc.stdout.close()
 
 
+def run_status(row):
+    """One word for a run: invalid when the environment failed (setup, start,
+    a verify command not found, a kit error), else compromised, tampered,
+    pass or fail."""
+    if row.get("_invalid"):
+        return "invalid"
+    if row.get("compromised"):
+        return "compromised"
+    if row.get("tampered"):
+        return "tampered"
+    return "pass" if row.get("passed") else "fail"
+
+
 def console_line(r):
     cost = "$?" if r["cost_usd"] is None else "$%.4f" % r["cost_usd"]
     line = "%-14s %-28s t%d  %s  %.1fs  %d req  %d in  %d cached  %d out  %s" % (
-        r["harness"], r["task"], r["trial"], "PASS" if r["passed"] else "FAIL",
+        r["harness"], r["task"], r["trial"],
+        "INVALID" if r.get("status") == "invalid" else "PASS" if r["passed"] else "FAIL",
         r["wall_ms"] / 1000.0, r["requests"], r["input_tokens"], r["cached_tokens"],
         r["output_tokens"], cost,
     )
@@ -480,6 +510,8 @@ def build_parser():
     p.add_argument("--max-cost", type=float)
     p.add_argument("--jobs", type=int, default=1)
     p.add_argument("--resume", action="store_true")
+    p.add_argument("--rerun-invalid", type=int, default=1,
+                   help="times a run the environment spoiled is run again (default 1)")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--keep", action="store_true")
     p.add_argument("--upstream-dialects")
