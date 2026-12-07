@@ -1236,16 +1236,14 @@ impl Sandbox for LinuxSandbox {
     }
 }
 
-/// Directories a system's own copy of the namespace helper is installed in,
-/// tried before `PATH`.
-const SYSTEM_HELPER_DIRS: &[&str] = &["/usr/bin", "/bin", "/usr/local/bin"];
-
 /// Looks the sandbox helper up, refusing any copy a repository could supply.
 ///
 /// The helper runs outside the sandbox it builds, so a program named `bwrap`
 /// in the workspace would run with the user's full authority the moment a
-/// command is wrapped. Only absolute directories outside the current directory
-/// are searched, and the system directories come first.
+/// command is wrapped. Only absolute `PATH` directories outside the current
+/// directory are searched: a relative entry such as `.` names whatever
+/// directory Rune runs in. The rest of `PATH` is the user's own, so it
+/// decides as it does in their shell.
 fn find_on_path(program: &str) -> Option<Utf8PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let cwd = std::env::current_dir().ok();
@@ -1258,9 +1256,7 @@ fn find_helper(
     path: &std::ffi::OsStr,
     cwd: Option<&std::path::Path>,
 ) -> Option<Utf8PathBuf> {
-    let system = SYSTEM_HELPER_DIRS.iter().map(std::path::PathBuf::from);
-    system
-        .chain(std::env::split_paths(path))
+    std::env::split_paths(path)
         .filter(|dir| dir.is_absolute())
         .filter(|dir| cwd.is_none_or(|cwd| !dir.starts_with(cwd)))
         .find_map(|dir| {
