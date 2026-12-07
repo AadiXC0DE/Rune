@@ -2,7 +2,7 @@
 
 # Documentation
 
-Generated from `rune reference --json` of rune 0.1.17, so these pages describe what the binary does.
+The reference pages are generated from `rune reference --json` of rune 0.1.17, so they describe what the binary does. Embedding and Use cases are written by hand in `site/pages`.
 
 - [Commands](commands.html): Every command and flag the binary accepts.
 - [Configuration](configuration.html): Every setting with its type, default and variable, and every limit.
@@ -10,6 +10,8 @@ Generated from `rune reference --json` of rune 0.1.17, so these pages describe w
 - [Key bindings](keys.html): Every action and the keys it has by default.
 - [Troubleshooting](troubleshooting.html): What `rune doctor` checks and how to fix each problem.
 - [Benchmarks](benchmarks.html): Published benchmark results.
+- [Embedding](embedding.html): Running Rune inside other programs: commands, the protocol, Python, Node, Rust and C.
+- [Use cases](use-cases.html): What Rune is used for, each with a working example.
 
 <!-- https://rune.heyaadi.com/docs/commands.html -->
 
@@ -910,4 +912,114 @@ The keys each action has when the key file does not name it. `rune keys` lists t
 # Benchmarks
 
 No results are published yet.
+
+<!-- https://rune.heyaadi.com/docs/embedding.html -->
+
+# Embedding
+
+Rune runs inside other programs as well as in a terminal. Every route below runs the same turn loop, tools, permission rules and session records as the `rune` command, so what a program gets is what a person at the prompt gets.
+
+| Route | For | Speaks |
+|---|---|---|
+| `rune ask --json` or `--jsonl` | Scripts, CI jobs, batch runs | One JSON result, or one JSON record per event |
+| `rune rpc` (also `rune acp`) | Editors and programs in any language | JSON-RPC 2.0 over standard input and output |
+| Python package `rune_agent` | Python programs with tools written in Python | `rune rpc` underneath |
+| Node session API | JavaScript programs with tools written in JavaScript | `rune rpc` underneath |
+| Rust crate `rune-sdk` | Rust programs, in process | Rust types |
+| C library `rune_capi` | C, C#, Swift, Go, Zig, Python `ctypes`, in process | The `rune rpc` messages, through a callback |
+
+## One command per job
+
+`rune ask` runs one prompt and exits. `--json` prints one result with the answer, the steps, the tokens, the cost when prices are known, each tool call with its status, and whether a check ran after the last change. `--jsonl` prints a record per event as it happens, each stamped with `t_ms`. Exit status 0 means the model finished, 3 means a limit ended the run with usable output, 1 means it failed.
+
+```text
+rune ask --json --max-steps 40 --max-cost 0.50 "Fix the failing test in tests/test_parser.py"
+```
+
+## A protocol for any language
+
+`rune rpc` serves the Agent Client Protocol, version 1. A client opens sessions, sends prompts, receives `session/update` notifications as text, tool calls and plans arrive, and answers `session/request_permission`. Rune adds a few methods under `_rune/`:
+
+- tools the client runs itself, declared in `_meta.rune.tools` on `session/new`, `session/load` or `session/resume` and called back with `_rune/tool/call`;
+- `_rune/session/steer` to add a message to a running turn;
+- `_rune/session/state` to read a session's messages, usage and mode;
+- `_rune/session/fork` to start a new session from an existing one.
+
+`initialize` lists these under `_meta.rune`, so a client can check before it relies on them. MCP servers the client declares, over stdio, HTTP or SSE, are connected for that session.
+
+## Python
+
+```text
+from rune_agent import Rune, tool
+
+@tool(read_only=True)
+def lookup_ticket(id: str) -> str:
+    """Look a ticket up by its id, such as T-7, and return its status and summary."""
+    return TICKETS[id]
+
+with Rune() as rune:
+    session = rune.session(tools=[lookup_ticket])
+    result = session.prompt("Is T-7 still open?")
+    print(result.text)
+```
+
+The decorator builds the tool's schema from the function's signature and docstring. A read-only tool may run alongside other reads; any other tool asks for approval the way built-in tools do.
+
+## Node
+
+```text
+import { createRune, tool } from "@rune-sh/node";
+
+const postComment = tool({
+  name: "postComment",
+  description: "Leave a review comment on one line of a changed file.",
+  parameters: { type: "object", properties: { file: { type: "string" }, line: { type: "integer" },
+    body: { type: "string" } }, required: ["file", "line", "body"] },
+  readOnly: true,
+  execute: ({ file, line, body }) => comments.push({ file, line, body }),
+});
+
+const rune = await createRune({ cwd: repository });
+const session = await rune.session({ cwd: repository, tools: [postComment] });
+const result = await session.prompt("Review the pending changes and comment on each defect.");
+await rune.close();
+```
+
+## In process
+
+`rune-sdk` gives a Rust program an `Agent` with host tools, streamed events, steering of a running turn and the same permission rules. `rune_capi` builds a shared and a static library from the same server `rune rpc` runs: `rune_open` takes the provider settings as JSON, `rune_send` hands it one message, and a callback receives every message it writes. `include/rune.h` documents who owns each pointer.
+
+## Extending without a plugin runtime
+
+Rune has no plugin runtime inside the binary. It is extended at process boundaries: MCP servers, command tools (a program that reads its arguments as JSON on standard input and writes its result), hooks that run at points of a session, skills, agent profiles, and the protocol above.
+
+<!-- https://rune.heyaadi.com/docs/use-cases.html -->
+
+# Use cases
+
+Each of these runs as written; the ones in `examples/` are run by Rune's test suite against a scripted endpoint.
+
+| Use | How | Where |
+|---|---|---|
+| Fix failing tests in CI | `rune ask --json` in a workflow, the session record uploaded | `examples/ci/fix-failing-tests.yml` |
+| Review changes before a commit | An advisory git hook that runs `rune review` with a spending limit | `examples/hooks/pre-commit` |
+| A review bot | A Node program with a `postComment` tool that prints the comments as JSON | `examples/node/review-bot.mjs` |
+| A support bot | A Python session with a `lookup_ticket` tool | `examples/python/ticket_bot.py` |
+| Fix tests from a script | A Python session with a read-only notes tool, streaming its answer | `examples/python/fix_tests.py` |
+| The same change across many repositories | One bounded `rune ask --json` per repository | `examples/batch/each-repo.sh` |
+| The agent inside an editor | `rune acp` as an Agent Client Protocol agent | `examples/acp/` |
+| An agent inside your own program | The Rust SDK with a host tool | `crates/rune-sdk/examples/host_tool.rs` |
+| An agent from C, C#, Swift or Go | The C library and its header | `crates/rune-capi/include/rune.h` |
+
+## Bounding a run
+
+Unattended runs set their own limits: `--max-steps N`, `--max-cost DOLLARS`, `--timeout SECONDS`. A run stopped by a limit exits 3 and still reports what it did. In `auto` mode an action no rule decides goes to a reviewer model that clears or holds it, and a command that destroys data is never cleared that way.
+
+## Reading what a run did
+
+`--json` reports the steps, the tokens and cost, every tool call with its status and action, the notes the harness added, whether a check ran after the last change, and the files changed. A saved session can be exported as one HTML page with `rune session export <id> --html` and attached to an issue.
+
+## Continuing after an interruption
+
+A run killed part way can be continued: `rune ask --continue-turn last` finishes the turn without running finished tool calls again.
 

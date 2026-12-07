@@ -9,6 +9,7 @@ python3 -m http.server 8099 --directory site
 | Path | What it is |
 |---|---|
 | `index.html` | The page: markup, styles, and the small scripts for the install tabs, the cards and the mark |
+| `pages/` | The hand-written documentation pages in Markdown; `cargo xtask site` renders them into `docs/` with the generated ones |
 | `og.png` | The share image, 1200 by 630, with the mark drawn in dots |
 | `robots.txt` | Crawler access and the canonical sitemap URL |
 | `sitemap.xml` | The site's single canonical page; demo and install are sections on it |

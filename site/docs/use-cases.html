@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Use cases · Rune</title>
+<meta name="description" content="What Rune is used for, each with a working example.">
+<link rel="canonical" href="https://rune.heyaadi.com/docs/use-cases.html">
+<link rel="stylesheet" href="docs.css">
+</head>
+<body>
+
+<header class="top">
+  <div class="wrap">
+    <a class="brand" href="/" aria-label="Rune home"><svg width="20" height="20" viewBox="0 0 32 32" aria-hidden="true"><path d="M7 4V28M7 9.5L18.5 16L7 22.5M20.5 26.5H26.5" fill="none" stroke="#ffb454" stroke-width="3"/></svg> rune</a>
+    <nav>
+      <a href="index.html">documentation</a>
+      <a href="commands.html">commands</a>
+      <a href="configuration.html">configuration</a>
+      <a href="providers.html">providers</a>
+      <a href="keys.html">key bindings</a>
+      <a href="troubleshooting.html">troubleshooting</a>
+      <a href="benchmarks.html">benchmarks</a>
+      <a href="embedding.html">embedding</a>
+      <a href="use-cases.html" aria-current="page">use cases</a>
+    </nav>
+  </div>
+</header>
+
+<main class="wrap">
+<h1>Use cases</h1>
+<p>Each of these runs as written; the ones in <code>examples/</code> are run by Rune&#39;s test suite against a scripted endpoint.</p>
+<div class="table"><table>
+<thead><tr><th>Use</th><th>How</th><th>Where</th></tr></thead>
+<tbody>
+<tr><td>Fix failing tests in CI</td><td><code>rune ask --json</code> in a workflow, the session record uploaded</td><td><code>examples/ci/fix-failing-tests.yml</code></td></tr>
+<tr><td>Review changes before a commit</td><td>An advisory git hook that runs <code>rune review</code> with a spending limit</td><td><code>examples/hooks/pre-commit</code></td></tr>
+<tr><td>A review bot</td><td>A Node program with a <code>postComment</code> tool that prints the comments as JSON</td><td><code>examples/node/review-bot.mjs</code></td></tr>
+<tr><td>A support bot</td><td>A Python session with a <code>lookup_ticket</code> tool</td><td><code>examples/python/ticket_bot.py</code></td></tr>
+<tr><td>Fix tests from a script</td><td>A Python session with a read-only notes tool, streaming its answer</td><td><code>examples/python/fix_tests.py</code></td></tr>
+<tr><td>The same change across many repositories</td><td>One bounded <code>rune ask --json</code> per repository</td><td><code>examples/batch/each-repo.sh</code></td></tr>
+<tr><td>The agent inside an editor</td><td><code>rune acp</code> as an Agent Client Protocol agent</td><td><code>examples/acp/</code></td></tr>
+<tr><td>An agent inside your own program</td><td>The Rust SDK with a host tool</td><td><code>crates/rune-sdk/examples/host_tool.rs</code></td></tr>
+<tr><td>An agent from C, C#, Swift or Go</td><td>The C library and its header</td><td><code>crates/rune-capi/include/rune.h</code></td></tr>
+</tbody>
+</table></div>
+<h2>Bounding a run</h2>
+<p>Unattended runs set their own limits: <code>--max-steps N</code>, <code>--max-cost DOLLARS</code>, <code>--timeout SECONDS</code>. A run stopped by a limit exits 3 and still reports what it did. In <code>auto</code> mode an action no rule decides goes to a reviewer model that clears or holds it, and a command that destroys data is never cleared that way.</p>
+<h2>Reading what a run did</h2>
+<p><code>--json</code> reports the steps, the tokens and cost, every tool call with its status and action, the notes the harness added, whether a check ran after the last change, and the files changed. A saved session can be exported as one HTML page with <code>rune session export &lt;id&gt; --html</code> and attached to an issue.</p>
+<h2>Continuing after an interruption</h2>
+<p>A run killed part way can be continued: <code>rune ask --continue-turn last</code> finishes the turn without running finished tool calls again.</p>
+</main>
+
+</body>
+</html>

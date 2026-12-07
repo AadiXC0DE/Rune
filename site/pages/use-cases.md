@@ -1,0 +1,35 @@
+# Use cases
+
+Each of these runs as written; the ones in `examples/` are run by Rune's test suite against a
+scripted endpoint.
+
+| Use | How | Where |
+|---|---|---|
+| Fix failing tests in CI | `rune ask --json` in a workflow, the session record uploaded | `examples/ci/fix-failing-tests.yml` |
+| Review changes before a commit | An advisory git hook that runs `rune review` with a spending limit | `examples/hooks/pre-commit` |
+| A review bot | A Node program with a `postComment` tool that prints the comments as JSON | `examples/node/review-bot.mjs` |
+| A support bot | A Python session with a `lookup_ticket` tool | `examples/python/ticket_bot.py` |
+| Fix tests from a script | A Python session with a read-only notes tool, streaming its answer | `examples/python/fix_tests.py` |
+| The same change across many repositories | One bounded `rune ask --json` per repository | `examples/batch/each-repo.sh` |
+| The agent inside an editor | `rune acp` as an Agent Client Protocol agent | `examples/acp/` |
+| An agent inside your own program | The Rust SDK with a host tool | `crates/rune-sdk/examples/host_tool.rs` |
+| An agent from C, C#, Swift or Go | The C library and its header | `crates/rune-capi/include/rune.h` |
+
+## Bounding a run
+
+Unattended runs set their own limits: `--max-steps N`, `--max-cost DOLLARS`, `--timeout SECONDS`.
+A run stopped by a limit exits 3 and still reports what it did. In `auto` mode an action no rule
+decides goes to a reviewer model that clears or holds it, and a command that destroys data is never
+cleared that way.
+
+## Reading what a run did
+
+`--json` reports the steps, the tokens and cost, every tool call with its status and action, the
+notes the harness added, whether a check ran after the last change, and the files changed. A saved
+session can be exported as one HTML page with `rune session export <id> --html` and attached to an
+issue.
+
+## Continuing after an interruption
+
+A run killed part way can be continued: `rune ask --continue-turn last` finishes the turn without
+running finished tool calls again.

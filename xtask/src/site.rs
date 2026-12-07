@@ -106,6 +106,7 @@ pub struct Generated {
 }
 
 /// One piece of a page.
+#[derive(Debug, PartialEq, Eq)]
 enum Block {
     /// A heading of level 1 to 3.
     Heading(u8, String),
@@ -116,7 +117,12 @@ enum Block {
     /// A bulleted list; backtick spans become code.
     List(Vec<String>),
     /// A table with a header row; backtick spans become code.
-    Table(Vec<&'static str>, Vec<Vec<String>>),
+    Table(Vec<String>, Vec<Vec<String>>),
+}
+
+/// A table's header row.
+fn heads(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| (*name).to_owned()).collect()
 }
 
 /// One page of the documentation.
@@ -222,7 +228,7 @@ fn commands_page(reference: &Value) -> Result<Page, String> {
             text(flag, "description")?.to_owned(),
         ]);
     }
-    blocks.push(Block::Table(vec!["Flag", "Description"], rows));
+    blocks.push(Block::Table(heads(&["Flag", "Description"]), rows));
     let mut group = String::new();
     for command in items(reference, "commands")? {
         let this = text(command, "group")?;
@@ -253,7 +259,7 @@ fn commands_page(reference: &Value) -> Result<Page, String> {
                     text(flag, "description")?.to_owned(),
                 ]);
             }
-            blocks.push(Block::Table(vec!["Flag", "Description"], rows));
+            blocks.push(Block::Table(heads(&["Flag", "Description"]), rows));
         }
         let notes = text(command, "notes")?;
         if !notes.is_empty() {
@@ -320,7 +326,7 @@ fn configuration_page(reference: &Value) -> Result<Page, String> {
             ),
             Block::Heading(2, "Settings".to_owned()),
             Block::Table(
-                vec!["Setting", "Type", "Default", "Variable", "Description"],
+                heads(&["Setting", "Type", "Default", "Variable", "Description"]),
                 rows,
             ),
             Block::Heading(2, "Limits".to_owned()),
@@ -330,7 +336,7 @@ fn configuration_page(reference: &Value) -> Result<Page, String> {
                     .to_owned(),
             ),
             Block::Table(
-                vec!["Limit", "Default", "Unit", "Range", "Description"],
+                heads(&["Limit", "Default", "Unit", "Range", "Description"]),
                 limits,
             ),
         ],
@@ -411,7 +417,7 @@ fn keys_page(reference: &Value) -> Result<Page, String> {
                  lists the bindings in force."
                     .to_owned(),
             ),
-            Block::Table(vec!["Action", "Where", "Keys", "Does"], rows),
+            Block::Table(heads(&["Action", "Where", "Keys", "Does"]), rows),
         ],
     })
 }
@@ -437,7 +443,7 @@ fn troubleshooting_page(reference: &Value) -> Result<Page, String> {
                  `problem` or `skipped` for each, with a fix for anything wrong."
                     .to_owned(),
             ),
-            Block::Table(vec!["Check", "Looks at", "Fix"], rows),
+            Block::Table(heads(&["Check", "Looks at", "Fix"]), rows),
         ],
     })
 }
@@ -511,14 +517,14 @@ fn benchmarks_page(root: &Path) -> Result<Page, String> {
             ]);
         }
         blocks.push(Block::Table(
-            vec![
+            heads(&[
                 "Harness",
                 "Runs",
                 "Pass@1",
                 "Verify passed",
                 "Cost per solved (USD)",
                 "Median wall (s)",
-            ],
+            ]),
             rows,
         ));
         blocks.push(Block::Para(format!("Source: `{shown_path}`.")));
@@ -531,6 +537,121 @@ fn benchmarks_page(root: &Path) -> Result<Page, String> {
     })
 }
 
+/// Pages written by hand in `site/pages/`, after the generated ones.
+const WRITTEN: &[(&str, &str, &str, &str)] = &[
+    (
+        "embedding.html",
+        "Embedding",
+        "Running Rune inside other programs: commands, the protocol, Python, Node, Rust and C.",
+        "embedding.md",
+    ),
+    (
+        "use-cases.html",
+        "Use cases",
+        "What Rune is used for, each with a working example.",
+        "use-cases.md",
+    ),
+];
+
+/// Reads one hand-written page.
+fn written_page(
+    root: &Path,
+    (file, title, summary, source): (&'static str, &'static str, &'static str, &str),
+) -> Result<Page, String> {
+    let path = root.join("site").join("pages").join(source);
+    let text = std::fs::read_to_string(&path)
+        .map_err(|err| format!("could not read site/pages/{source}: {err}"))?
+        .replace("\r\n", "\n");
+    Ok(Page {
+        file,
+        title,
+        summary,
+        blocks: markdown_blocks(&text),
+    })
+}
+
+/// Reads the small part of Markdown the hand-written pages use: `#` to `###`
+/// headings, fenced code, `- ` lists, tables with a header and a rule, and
+/// paragraphs of consecutive lines.
+fn markdown_blocks(text: &str) -> Vec<Block> {
+    fn cells(line: &str) -> Vec<String> {
+        line.trim()
+            .trim_matches('|')
+            .split('|')
+            .map(|cell| cell.trim().to_owned())
+            .collect()
+    }
+    let mut blocks = Vec::new();
+    let mut lines = text.lines().peekable();
+    while let Some(line) = lines.next() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if line.starts_with("```") {
+            let mut code = Vec::new();
+            for next in lines.by_ref() {
+                if next.starts_with("```") {
+                    break;
+                }
+                code.push(next);
+            }
+            blocks.push(Block::Code(code.join("\n")));
+            continue;
+        }
+        let level = line.chars().take_while(|ch| *ch == '#').count();
+        if (1..=3).contains(&level) && line[level..].starts_with(' ') {
+            let level = u8::try_from(level).unwrap_or(3);
+            blocks.push(Block::Heading(
+                level,
+                line[usize::from(level)..].trim().to_owned(),
+            ));
+            continue;
+        }
+        if line.starts_with('|') {
+            let header = cells(line);
+            // The rule under the header.
+            lines.next();
+            let mut rows = Vec::new();
+            while let Some(row) = lines.next_if(|next| next.starts_with('|')) {
+                rows.push(cells(row));
+            }
+            blocks.push(Block::Table(header, rows));
+            continue;
+        }
+        if let Some(first) = line.strip_prefix("- ") {
+            let mut items = vec![first.to_owned()];
+            while let Some(next) =
+                lines.next_if(|next| !next.trim().is_empty() && !next.starts_with("```"))
+            {
+                match next.strip_prefix("- ") {
+                    Some(item) => items.push(item.to_owned()),
+                    None => {
+                        if let Some(last) = items.last_mut() {
+                            last.push(' ');
+                            last.push_str(next.trim());
+                        }
+                    }
+                }
+            }
+            blocks.push(Block::List(items));
+            continue;
+        }
+        let mut paragraph = line.trim().to_owned();
+        while let Some(next) = lines.next_if(|next| {
+            !next.trim().is_empty()
+                && !next.starts_with('#')
+                && !next.starts_with("```")
+                && !next.starts_with('|')
+                && !next.starts_with("- ")
+        }) {
+            paragraph.push(' ');
+            paragraph.push_str(next.trim());
+        }
+        blocks.push(Block::Para(paragraph));
+    }
+    blocks
+}
+
 /// The page that lists the others.
 fn index_page(pages: &[Page], version: &str) -> Page {
     let list = pages
@@ -540,12 +661,13 @@ fn index_page(pages: &[Page], version: &str) -> Page {
     Page {
         file: "index.html",
         title: "Documentation",
-        summary: "Reference pages generated from the binary.",
+        summary: "Reference pages generated from the binary, and guides.",
         blocks: vec![
             Block::Heading(1, "Documentation".to_owned()),
             Block::Para(format!(
-                "Generated from `rune reference --json` of rune {version}, so these pages \
-                 describe what the binary does."
+                "The reference pages are generated from `rune reference --json` of rune \
+                 {version}, so they describe what the binary does. Embedding and Use cases are \
+                 written by hand in `site/pages`."
             )),
             Block::List(list),
         ],
@@ -735,6 +857,9 @@ pub fn generate(root: &Path, reference: &Value) -> Result<Vec<Generated>, String
         troubleshooting_page(reference)?,
         benchmarks_page(root)?,
     ];
+    for written in WRITTEN {
+        pages.push(written_page(root, *written)?);
+    }
     pages.insert(0, index_page(&pages, version));
     let nav: Vec<(&str, &str)> = pages.iter().map(|page| (page.file, page.title)).collect();
 
@@ -952,6 +1077,11 @@ mod tests {
                 "# Rune\n\n> One line.\n\n## Website\n\n- [Home](/): Home.\n",
             ),
             ("scripts/install.sh", "#!/bin/sh\necho install\n"),
+            (
+                "site/pages/embedding.md",
+                "# Embedding\n\nRun it `inside` programs.\n",
+            ),
+            ("site/pages/use-cases.md", "# Use cases\n\n- one\n- two\n"),
             ("scripts/install.ps1", "Write-Output install\n"),
         ] {
             let path = dir.path().join(path);
@@ -989,6 +1119,41 @@ mod tests {
     }
 
     #[test]
+    fn hand_written_markdown_becomes_page_blocks() {
+        let blocks = markdown_blocks(
+            "# Title\n\nOne line\nand its continuation.\n\n## Part\n\n\
+             | A | B |\n|---|---|\n| `x` | y |\n\n- first\n  wrapped\n- second\n\n\
+             ```\ncode line\n  indented\n```\n",
+        );
+        assert_eq!(
+            blocks,
+            vec![
+                Block::Heading(1, "Title".to_owned()),
+                Block::Para("One line and its continuation.".to_owned()),
+                Block::Heading(2, "Part".to_owned()),
+                Block::Table(
+                    heads(&["A", "B"]),
+                    vec![vec!["`x`".to_owned(), "y".to_owned()]]
+                ),
+                Block::List(vec!["first wrapped".to_owned(), "second".to_owned()]),
+                Block::Code("code line\n  indented".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn hand_written_pages_are_listed_and_rendered() {
+        let root = root();
+        let files = generate(root.path(), &reference()).expect("generate");
+        let index = file(&files, "site/docs/index.html");
+        assert!(index.contains("embedding.html"), "{index}");
+        assert!(index.contains("use-cases.html"), "{index}");
+        let page = file(&files, "site/docs/embedding.html");
+        assert!(page.contains("<code>inside</code>"), "{page}");
+        assert!(file(&files, "site/sitemap.xml").contains("/docs/use-cases.html"));
+    }
+
+    #[test]
     fn pages_are_deterministic() {
         let first = root();
         let second = root();
@@ -1019,7 +1184,7 @@ mod tests {
             .iter()
             .filter(|file| file.path.to_ascii_lowercase().ends_with(".html"))
             .collect();
-        assert_eq!(pages.len(), 7);
+        assert_eq!(pages.len(), 9);
         for page in pages {
             let html = std::str::from_utf8(&page.bytes).expect("utf8");
             assert!(html.contains("<header class=\"top\">"), "{}", page.path);
