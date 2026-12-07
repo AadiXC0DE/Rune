@@ -763,6 +763,16 @@ retain the prompt and response text; image bytes are not retained for replay.
 `rune ask` sends the resolved instructions shown by `rune prompt --show`, including
 workspace instruction files and the configured system prompt, on every request.
 
+Instruction files are named `AGENTS.md`; a directory without one is read for
+`CLAUDE.md` instead, so a repository set up for another agent works unchanged.
+They are read from the configuration root (rules for every workspace), each
+directory above the workspace up to the home directory, and the workspace root,
+all sent with the first request; a file in a subdirectory is added when a tool
+first touches that directory, after the wider ones, so a package can add rules
+for its own subtree. Only the primary workspace is read, hidden directories and
+symlinked directories are skipped, a symlinked file must resolve inside the
+directory it was found in, and `context = false` turns reading off.
+
 Workspaces containing `Cargo.toml` also receive a Rust repository symbol map with
 declaration locations and lexical identifier references. The map is built at the
 first request of a session and kept until the conversation is compacted, so an
