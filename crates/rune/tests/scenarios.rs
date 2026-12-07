@@ -12,6 +12,7 @@ const SCENARIOS: &[&str] = &[
     "three_test_runs",
     "repeat_read",
     "run_counters",
+    "compaction_keeps_instructions",
     "unknown_tool",
     "malformed_arguments",
     "shell_without_action",
@@ -472,6 +473,15 @@ fn ask_compacts() {
         .sum();
     let result = report.result.expect("a result");
     assert_eq!(result["usage"]["input_tokens"], billed, "{result}");
+}
+
+#[test]
+fn compaction_keeps_instructions() {
+    // The project's instruction file is part of the stable prefix, so the
+    // request after a compaction still carries it, beside the checkpoint.
+    let report = run_scenario("compaction_keeps_instructions");
+    let result = report.result.expect("a result");
+    assert_eq!(result["counters"]["compactions"], 1, "{result}");
 }
 
 #[test]
