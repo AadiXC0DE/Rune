@@ -1,0 +1,26 @@
+{
+  "output": "I read the change and the surrounding code.\n\n```json\n{\n  \"summary\": \"The change runs a shell command taken from the environment.\",\n  \"findings\": [\n    {\"path\": \"src/app.py\", \"line\": 23, \"severity\": \"low\", \"title\": \"Division by zero\", \"body\": \"`x / 0` always raises.\"},\n    {\"path\": \"src/app.py\", \"line\": 5, \"severity\": \"critical\", \"title\": \"Shell injection\", \"body\": \"CMD reaches a shell unchecked.\"},\n    {\"path\": \"src/app.py\", \"line\": 90, \"severity\": \"warning\", \"title\": \"Outside the diff\", \"body\": \"This line is not in a hunk.\"},\n    {\"path\": \"\", \"line\": null, \"severity\": \"nit\", \"title\": \"No tests\", \"body\": \"Nothing covers main.\"},\n    {\"title\": \"\", \"body\": \"\"},\n    \"not an object\"\n  ]\n}\n```\n",
+  "final_output": "partial",
+  "exit_code": 3,
+  "stop_reason": "spend_limit",
+  "model": "test-model",
+  "effort": "auto",
+  "resolved_provider": null,
+  "session_id": "s1",
+  "steps": 4,
+  "usage": {
+    "input_tokens": 1200,
+    "output_tokens": 300
+  },
+  "tool_calls": [
+    {
+      "tool": "read_file",
+      "status": "success"
+    }
+  ],
+  "repaired_calls": 0,
+  "cost_usd": "0.5100",
+  "verification": "not_applicable",
+  "error_code": "limit_exceeded",
+  "error": "spend limit of 50 cents reached"
+}

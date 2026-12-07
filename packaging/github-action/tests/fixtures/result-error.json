@@ -1,0 +1,16 @@
+{
+  "output": "",
+  "final_output": "",
+  "exit_code": 1,
+  "stop_reason": null,
+  "model": "test-model",
+  "effort": "auto",
+  "resolved_provider": null,
+  "session_id": "",
+  "steps": 0,
+  "usage": {},
+  "tool_calls": [],
+  "repaired_calls": 0,
+  "error": "the provider rejected the credential",
+  "error_code": "auth"
+}

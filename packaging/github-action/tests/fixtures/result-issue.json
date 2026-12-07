@@ -1,0 +1,29 @@
+{
+  "output": "Changed the loader.",
+  "final_output": "Fixed the empty config crash by returning defaults. Ran the tests; they pass.",
+  "exit_code": 0,
+  "stop_reason": "end_turn",
+  "model": "test-model",
+  "effort": "auto",
+  "resolved_provider": null,
+  "session_id": "s1",
+  "steps": 9,
+  "usage": {
+    "input_tokens": 1200,
+    "output_tokens": 300
+  },
+  "tool_calls": [
+    {
+      "tool": "edit_file",
+      "status": "success"
+    },
+    {
+      "tool": "shell",
+      "status": "success"
+    }
+  ],
+  "repaired_calls": 0,
+  "cost_usd": "0.21",
+  "verification": "verified",
+  "changed_files": 2
+}
