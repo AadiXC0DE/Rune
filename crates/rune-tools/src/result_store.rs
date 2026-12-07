@@ -320,6 +320,26 @@ impl Store {
             .into_iter()
             .filter(|handle| !self.entries.contains_key(handle))
             .collect();
+        // Text kept only in a different earlier directory is read back, so it
+        // can be written to this one rather than claimed to be there.
+        if let Some(earlier) = self
+            .directory
+            .clone()
+            .filter(|earlier| *earlier != directory)
+        {
+            let budget = u64::try_from(self.budget).unwrap_or(u64::MAX);
+            for entry in self.entries.values_mut() {
+                if entry.content.is_none()
+                    && !on_disk.contains(&entry.handle)
+                    && let Ok(Some(text)) = rune_core::paths::read_private(
+                        &content_path(&earlier, &entry.handle),
+                        budget,
+                    )
+                {
+                    entry.content = Some(text.into());
+                }
+            }
+        }
         self.total_bytes = self.entries.values().map(|entry| entry.len).sum();
         self.resident = self
             .entries
@@ -465,8 +485,10 @@ impl Store {
         let Some(directory) = &self.directory else {
             return false;
         };
+        // Text that is not in memory cannot be written here; it is in this
+        // directory only if it was already persisted to it.
         let Some(content) = &entry.content else {
-            return entry.persisted;
+            return false;
         };
         if rune_core::paths::write_private(&content_path(directory, &entry.handle), content).is_ok()
         {
@@ -1221,6 +1243,33 @@ mod tests {
         assert_eq!(found.matches.len(), 1);
         // The newest is still in memory.
         assert!(store.entries[&handles[11]].content.is_some());
+    }
+
+    #[test]
+    fn text_held_only_in_an_earlier_directory_moves_to_the_next() {
+        let first = tempfile::tempdir().expect("tempdir");
+        let second = tempfile::tempdir().expect("tempdir");
+        let mut store = Store::new("session-moved");
+        store.attach_directory(directory(&first)).expect("attached");
+        let chunk = 1024 * 1024;
+        let mut handles = Vec::new();
+        for index in 0..12 {
+            let text = format!("{index:02}") + &"m".repeat(chunk);
+            let preview = store
+                .spill("shell", &format!("call-{index}"), text, false, 8)
+                .expect("spilled");
+            handles.push(preview.handle);
+        }
+        assert!(store.entries[&handles[0]].content.is_none());
+        store
+            .attach_directory(directory(&second))
+            .expect("attached again");
+        // The oldest was only in the first directory; it is written to the
+        // second, and reads keep working once the first is gone.
+        drop(first);
+        let read = store.read(&handles[0], 0, 2).expect("read back");
+        assert_eq!(read.text, "00");
+        assert!(store.resident <= RESIDENT_BYTES, "{}", store.resident);
     }
 
     #[test]
