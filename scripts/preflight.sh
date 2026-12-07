@@ -51,6 +51,9 @@ if [[ "${1:-}" != "--quick" ]]; then
     step "python package tests (against the debug binary the suite built)"
     "$python" -m unittest discover -s bindings/python/tests -p 'test_*.py'
 
+    step "C library smoke test (ctypes, against the library the suite built)"
+    "$python" crates/rune-capi/tests/ctypes_smoke.py
+
     if command -v node >/dev/null 2>&1; then
         step "node session tests (against the same debug binary)"
         node --test bindings/node/session.test.mjs

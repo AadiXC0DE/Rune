@@ -39,10 +39,12 @@ def library_path() -> Optional[Path]:
     else:
         name = "librune_capi.so"
     target = Path(os.environ.get("CARGO_TARGET_DIR") or ROOT / "target")
+    # A plain build puts the library in the profile directory; `cargo test`
+    # leaves it in the profile's deps directory only.
     for profile in ("debug", "release"):
-        candidate = target / profile / name
-        if candidate.is_file():
-            return candidate
+        for candidate in (target / profile / name, target / profile / "deps" / name):
+            if candidate.is_file():
+                return candidate
     return None
 
 
