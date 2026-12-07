@@ -6,6 +6,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { spawnSync } from 'node:child_process';
 
 /** Release target triple for each `platform arch` pair that has an archive. */
@@ -100,9 +101,14 @@ export async function ensureBinary(version, target) {
     fs.writeFileSync(archivePath, bytes);
     const unpacked = path.join(staging, 'unpacked');
     fs.mkdirSync(unpacked);
-    const tar = spawnSync(tarProgram(windows), [windows ? '-xf' : '-xzf', archivePath, '-C', unpacked], {
-      stdio: 'inherit',
-    });
+    // A gzip archive is decompressed here, so tar needs no `gzip` program
+    // from PATH; the Windows zip is read by the system tar directly.
+    const tar = windows
+      ? spawnSync(tarProgram(windows), ['-xf', archivePath, '-C', unpacked], { stdio: 'inherit' })
+      : spawnSync(tarProgram(windows), ['-xf', '-', '-C', unpacked], {
+          input: zlib.gunzipSync(bytes),
+          stdio: ['pipe', 'inherit', 'inherit'],
+        });
     const extracted = path.join(unpacked, windows ? 'rune.exe' : 'rune');
     if (tar.status !== 0 || !fs.existsSync(extracted)) {
       throw new Error(`could not unpack ${archive}; nothing was installed`);
