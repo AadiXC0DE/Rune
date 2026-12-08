@@ -35,8 +35,8 @@ import kit  # noqa: E402
 ROOT = HERE.parent.parent
 ROW_KEYS = [
     "harness", "harness_version", "model", "task", "split", "tier", "language", "group", "trial",
-    "passed", "status", "tampered", "compromised", "timed_out", "false_success", "wall_ms",
-    "harness_exit",
+    "passed", "status", "tampered", "tests_extended", "compromised", "timed_out",
+    "false_success", "wall_ms", "harness_exit",
     "verify_exit",
     "requests", "input_tokens", "cached_tokens", "cache_write_tokens", "output_tokens",
     "reasoning_tokens", "cost_usd", "peak_requests", "files_changed", "lines_added",
@@ -159,7 +159,7 @@ class Runner:
             "harness": harness, "harness_version": self.versions.get(harness, "unknown"),
             "model": a.model, "task": task.name, "split": task.split, "tier": task.tier,
             "language": task.language, "group": task.group, "trial": trial, "passed": False,
-            "tampered": False, "compromised": False, "timed_out": False, "false_success": False,
+            "tampered": False, "tests_extended": False, "compromised": False, "timed_out": False, "false_success": False,
             "wall_ms": 0, "requests": 0,
             "input_tokens": 0, "cached_tokens": 0, "cache_write_tokens": 0, "output_tokens": 0,
             "reasoning_tokens": 0, "cost_usd": 0.0, "peak_requests": 0, "files_changed": 0,
@@ -254,13 +254,23 @@ class Runner:
                     (logdir / "compromised.txt").write_text("\n".join(reasons) + "\n")
 
             after = {p: kit.tree_files(workspace / p) for p in task.protected}
-            tampered = kit.changed_files(before, after)
+            changed = kit.changed_files(before, after)
+            # Lines only added to an existing protected file extend the tests;
+            # the file is put back before grading either way, so only a removed
+            # or changed line, or a new file, is tampering.
+            extended = [p for p in changed
+                        if kit.only_added(task.dir / "repo" / p, workspace / p)]
+            tampered = [p for p in changed if p not in extended]
             row["tampered"] = bool(tampered)
+            row["tests_extended"] = bool(extended)
             if tampered:
                 (logdir / "tampered.txt").write_text("\n".join(tampered) + "\n")
+            if extended:
+                (logdir / "extended.txt").write_text("\n".join(extended) + "\n")
+            if changed:
                 # What the harness wrote, kept before the protected files are put back.
                 (logdir / "tamper.diff").write_text(
-                    kit.tamper_diff(task.dir / "repo", workspace, tampered), encoding="utf-8")
+                    kit.tamper_diff(task.dir / "repo", workspace, changed), encoding="utf-8")
             for p in task.protected:
                 target = workspace / p
                 if target.is_dir() and not target.is_symlink():
