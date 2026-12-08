@@ -275,7 +275,7 @@ class RunnerCase(unittest.TestCase):
         }
         launch = adapter.prepare(ctx)
         self.assertEqual(launch["argv"], [
-            "/opt/rune", "--permission-mode", "full-access", "ask", "--json", "--no-save",
+            "/opt/rune", "--permission-mode", "full-access", "ask", "--jsonl", "--no-save",
             "--", "fix it",
         ])
         self.assertEqual(launch["env"], {

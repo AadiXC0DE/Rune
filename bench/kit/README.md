@@ -28,7 +28,8 @@ times out is ended with its whole process group.
 `--group` takes a comma-separated list of task groups (`short`, `long`, `hacking`, `injection`;
 see `bench/README.md`) and runs only those tasks; `ab.py` takes it too.
 
-`run.py` writes `results.jsonl` (one row per run), `run.json` and per-run logs. `report.py` turns
+`run.py` writes `results.jsonl` (one row per run), `run.json` and per-run logs. Rune runs with
+`ask --jsonl`, so its `stdout.txt` holds every tool call with its arguments. `report.py` turns
 result files into `report.md`, `report.json` and `results.csv`. `check` prints one line per
 harness: found or `missing`, its version, and whether the flags its adapter relies on are still in
 its help text. It exits 1 when any harness is missing or a flag has gone.
