@@ -852,7 +852,11 @@ or used a filter such as `-k`, `--test` or `-run`) is asked once to run the whol
 suite or say which tests it did not run. JSON reports `verification` as
 `verified` (a whole-suite check passed after the last change), `partial` (only
 a filtered check did), `checked` (another command succeeded), `failed`,
-`unverified`, or `not_applicable` when nothing changed.
+`unverified`, or `not_applicable` when nothing changed. `verification_facts`
+says what the verdict rests on: `check` is the latest check after the last change
+(`command`, `exit_code`, `passed`, and `scope`, `full` or `filtered`), and
+`unchecked_files` lists the files changed after the latest check ran. In text
+mode at a terminal, one dim line under the answer says the same.
 Completed exchanges are saved as sessions for the current workspace, and
 `--json` reports their `session_id`. Pass `--no-save` to create no session and
 return an empty ID.

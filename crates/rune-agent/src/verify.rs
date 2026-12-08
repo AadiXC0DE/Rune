@@ -108,6 +108,9 @@ pub struct CheckSummary {
     pub changed_files: Vec<String>,
     /// The latest check after the last change.
     pub last_check: Option<CheckRecord>,
+    /// Paths changed after the latest check of the turn ran, or every changed
+    /// path when no check ran; empty when a check came after the last change.
+    pub unchecked_files: Vec<String>,
     /// Notes the harness added because a check kept failing, 0 or 1.
     pub stall_notes: u32,
 }
@@ -352,10 +355,23 @@ pub fn summarize(calls: &[CallResult], stall_noted: bool) -> CheckSummary {
         .skip(start)
         .rev()
         .find_map(|(index, call)| check_record(index, call));
+    let latest_check = calls
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(index, call)| check_record(index, call))
+        .map_or(0, |record| record.index.saturating_add(1));
+    let mut unchecked_files: Vec<String> = Vec::new();
+    for path in calls.iter().skip(latest_check).flat_map(changed_paths) {
+        if !unchecked_files.contains(&path) {
+            unchecked_files.push(path);
+        }
+    }
     CheckSummary {
         tests_modified: changed_files.iter().any(|path| is_test_path(path)),
         changed_files,
         last_check,
+        unchecked_files,
         stall_notes: u32::from(stall_noted),
     }
 }
@@ -654,6 +670,17 @@ mod tests {
         let summary = summarize(&calls, false);
         assert_eq!(summary.last_check, None);
         assert_eq!(summary.changed_files, vec!["src/a.rs", "src/b.rs"]);
+        // Only the change the check never saw is unchecked.
+        assert_eq!(summary.unchecked_files, vec!["src/b.rs"]);
+        assert_eq!(
+            summarize(&[edit("src/a.rs"), edit("src/b.rs")], false).unchecked_files,
+            vec!["src/a.rs", "src/b.rs"]
+        );
+        assert!(
+            summarize(&[edit("src/a.rs"), run("cargo test", 0, Some(0))], false)
+                .unchecked_files
+                .is_empty()
+        );
 
         // A check still running has no outcome yet.
         let mut running = run("cargo test", 0, None);
