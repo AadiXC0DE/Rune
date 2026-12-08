@@ -50,18 +50,40 @@ fn frames(bytes: &[u8]) -> Vec<&[u8]> {
         .collect()
 }
 
+/// The frames drawn while the text streams: those after the frame that titles
+/// the turn working and before the one that titles it idle. The line sent and
+/// the turn's start and end are drawn at once, so they are not paced.
+fn streamed<'a>(frames: &[&'a [u8]]) -> Vec<&'a [u8]> {
+    let titled = |frame: &[u8], state: &str| {
+        let mark = format!(" \u{b7} {state}\u{1b}\\");
+        frame
+            .windows(mark.len())
+            .any(|window| window == mark.as_bytes())
+    };
+    let start = frames
+        .iter()
+        .position(|frame| titled(frame, "working"))
+        .expect("a frame that starts the turn");
+    let end = frames
+        .iter()
+        .rposition(|frame| titled(frame, "idle"))
+        .expect("a frame that ends the turn");
+    frames[start.saturating_add(1)..end].to_vec()
+}
+
 #[test]
 fn streamed_deltas_are_drawn_in_whole_synchronized_frames_at_a_bounded_rate() {
     let paced = run("count");
     let frames = frames(&paced.bytes);
+    let streamed = streamed(&frames);
     let limit = paced.elapsed_ms / 16.0 + 2.0;
     assert!(
-        (frames.len() as f64) <= limit,
-        "{} frames in {:.0} ms, limit {limit:.1}",
-        frames.len(),
+        (streamed.len() as f64) <= limit,
+        "{} streamed frames in {:.0} ms, limit {limit:.1}",
+        streamed.len(),
         paced.elapsed_ms
     );
-    assert!(!frames.is_empty());
+    assert!(!streamed.is_empty());
     for frame in &frames {
         assert!(
             frame.ends_with(END_SYNC),
