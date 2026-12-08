@@ -1190,8 +1190,26 @@ fn a_server_whose_command_disappears_fails_at_once_after_one_notice() {
         operation_timeout_ms: 10_000,
         restart_limit: 1,
     };
-    let client = Client::new(&budget());
-    client.connect_all(&[config]).expect("connected");
+    // A program copied a moment ago can fail to start with "text file busy"
+    // while a process another test forked still holds the copy open for
+    // writing; that start is tried again.
+    let mut attempts = 0_u32;
+    let client = loop {
+        let client = Client::new(&budget());
+        let report = client
+            .connect_all(std::slice::from_ref(&config))
+            .expect("connected");
+        let Some(failed) = report.failed.first() else {
+            break client;
+        };
+        client.shutdown();
+        assert!(
+            failed.error.message().contains("busy") && attempts < 100,
+            "{report:?}"
+        );
+        attempts = attempts.saturating_add(1);
+        std::thread::sleep(Duration::from_millis(20));
+    };
     client
         .call("mcp_vanished_greet", &json!({ "who": "world" }))
         .expect("called");
