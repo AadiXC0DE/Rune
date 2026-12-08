@@ -147,7 +147,7 @@ char *rune_last_error(void);
 void rune_free_string(char *text);
 
 /*
- * Returns the library version, such as "0.1.17". The string is static: do
+ * Returns the library version, such as "0.1.18". The string is static: do
  * not free it.
  */
 const char *rune_version(void);

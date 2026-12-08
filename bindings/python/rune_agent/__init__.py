@@ -16,7 +16,7 @@ from ._client import (
 )
 from ._tools import Tool, schema_of, tool
 
-__version__ = "0.1.17"
+__version__ = "0.1.18"
 
 __all__ = [
     "Approval",

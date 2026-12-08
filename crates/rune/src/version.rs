@@ -4,7 +4,7 @@
 ///
 /// This is the single source of truth. The build script and the release
 /// pipeline read it from here rather than restating it.
-pub const VERSION: &str = "0.1.17";
+pub const VERSION: &str = "0.1.18";
 
 /// The release channel this build came from, `dev` unless the release build sets one.
 pub const CHANNEL: &str = match option_env!("RUNE_CHANNEL") {

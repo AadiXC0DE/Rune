@@ -125,7 +125,7 @@ class RuneProcess {
     this.info = await this.request("initialize", {
       protocolVersion: PROTOCOL_VERSION,
       clientCapabilities: {},
-      clientInfo: { name: "rune-node", version: "0.1.17" },
+      clientInfo: { name: "rune-node", version: "0.1.18" },
     });
   }
 

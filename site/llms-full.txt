@@ -2,7 +2,7 @@
 
 # Documentation
 
-The reference pages are generated from `rune reference --json` of rune 0.1.17, so they describe what the binary does. Embedding and Use cases are written by hand in `site/pages`.
+The reference pages are generated from `rune reference --json` of rune 0.1.18, so they describe what the binary does. Embedding and Use cases are written by hand in `site/pages`.
 
 - [Commands](commands.html): Every command and flag the binary accepts.
 - [Configuration](configuration.html): Every setting with its type, default and variable, and every limit.
