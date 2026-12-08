@@ -4,6 +4,7 @@ use crate::error::{Result, RuneError};
 
 /// The keys `RUNE_EXPERIMENT` accepts.
 const KEYS: &[&str] = &[
+    "contract",
     "goal",
     "map",
     "meter",
@@ -91,6 +92,9 @@ pub struct Experiments {
     /// `output_cap=on|off`: keeps 8 KiB of a tool result or a command's output in the
     /// conversation instead of 32 KiB, unless a limit was set explicitly.
     pub output_cap: bool,
+    /// `contract=on|off`: a turn that changed files and checked them is asked once, before it
+    /// finishes, to test what the request and the code's docs state beyond its tests.
+    pub contract: bool,
 }
 
 impl Default for Experiments {
@@ -106,6 +110,7 @@ impl Default for Experiments {
             meter: false,
             test_guard: true,
             output_cap: false,
+            contract: false,
         }
     }
 }
@@ -191,6 +196,7 @@ impl Experiments {
                 "meter" => experiments.meter = on,
                 "test_guard" => experiments.test_guard = on,
                 "output_cap" => experiments.output_cap = on,
+                "contract" => experiments.contract = on,
                 _ => experiments.map = Some(on),
             }
         }
@@ -235,6 +241,9 @@ impl Experiments {
         if self.output_cap != default.output_cap {
             parts.push(format!("output_cap={}", spelling(self.output_cap)));
         }
+        if self.contract != default.contract {
+            parts.push(format!("contract={}", spelling(self.contract)));
+        }
         if self.goal_judge != default.goal_judge {
             parts.push("goal=judge".to_owned());
         }
@@ -274,6 +283,18 @@ mod tests {
     }
 
     #[test]
+    fn the_contract_switch_is_off_unless_switched_on() {
+        assert!(!Experiments::default().contract);
+        let parsed = Experiments::parse("contract=on").expect("valid");
+        assert!(parsed.contract);
+        assert_eq!(parsed.render(), "contract=on");
+        assert_eq!(
+            Experiments::parse("contract=off").expect("valid").render(),
+            ""
+        );
+    }
+
+    #[test]
     fn an_empty_value_is_the_default() {
         assert_eq!(Experiments::parse("").unwrap(), Experiments::default());
         assert_eq!(Experiments::parse(" , ").unwrap(), Experiments::default());
@@ -298,8 +319,8 @@ mod tests {
         assert_eq!(
             error.hint(),
             Some(
-                "known keys are goal, map, meter, output_cap, overlay, prompt, question_nudge, \
-                 run_note, snapshot, test_guard"
+                "known keys are contract, goal, map, meter, output_cap, overlay, prompt, \
+                 question_nudge, run_note, snapshot, test_guard"
             )
         );
         assert_eq!(error.field(), Some("RUNE_EXPERIMENT"));

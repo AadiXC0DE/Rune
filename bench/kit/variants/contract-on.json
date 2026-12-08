@@ -1,0 +1,8 @@
+{
+  "description": "Ask a checked turn once to check the request and the code docs beyond its tests.",
+  "env": {
+    "RUNE_EXPERIMENT": "contract=on"
+  },
+  "flags": [],
+  "files": {}
+}

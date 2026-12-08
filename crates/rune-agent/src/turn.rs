@@ -536,6 +536,13 @@ pub trait Host {
         false
     }
 
+    /// Whether a turn that changed files and checked them is asked, once,
+    /// before it finishes, to test what the request and the code's docs state
+    /// beyond what the tests it ran cover. False by default.
+    fn checks_contract(&self) -> bool {
+        false
+    }
+
     /// Whether each step's tool results end with the run's meter line.
     fn meters_steps(&self) -> bool {
         false
@@ -1036,6 +1043,13 @@ const VERIFICATION_REMINDER: &str = "<harness_check>Files were changed and nothi
 run since the last change to check it. Run the focused test, build, or command that \
 exercises the change and report what it shows, or say why it cannot be run.</harness_check>";
 
+/// Asked once before a checked turn finishes, when the host checks the contract.
+const CONTRACT_NOTE: &str = "<harness_check>Passing tests show only what they cover. Before \
+you finish, read the request again and the comments and docs of the code you changed, list \
+each behaviour they state (error cases, boundaries, signs, empty and absent values), and \
+check every one that no test you ran covers, for example with a one-line command. Fix what \
+does not hold, then give your final answer.</harness_check>";
+
 /// Asks, once, about a turn whose last check ran only part of the suite.
 fn partial_check_note(command: &str) -> String {
     format!(
@@ -1259,6 +1273,8 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
     let mut failure_noted = false;
     // Changed existing tests are pointed out once per turn.
     let mut tests_noted = false;
+    // The contract beyond the tests is asked about once per turn.
+    let mut contract_noted = false;
     // A stall is pointed out once per turn.
     let mut stall_noted = false;
     // A headless question is answered with the nudge once per turn.
@@ -1625,6 +1641,18 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                 if verdict == Verification::Unverified && reminders > 0 {
                     reminders = reminders.saturating_sub(1);
                     push_user_note(history, host, "verification", VERIFICATION_REMINDER);
+                    host.emit(Event::VerificationRequested);
+                    continue;
+                }
+                if !contract_noted
+                    && host.checks_contract()
+                    && matches!(
+                        verdict,
+                        Verification::Verified | Verification::Partial | Verification::Checked
+                    )
+                {
+                    contract_noted = true;
+                    push_user_note(history, host, "contract", CONTRACT_NOTE);
                     host.emit(Event::VerificationRequested);
                     continue;
                 }

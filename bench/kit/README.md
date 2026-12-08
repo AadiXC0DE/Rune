@@ -94,7 +94,9 @@ Experiment keys (`RUNE_EXPERIMENT`, comma-separated `key=value`, values `on` or 
 | `prompt` | `v1` | `v2-min` or `v2-structured`: the system text with a final-answer contract and one guidance line per offered tool. |
 | `overlay` | `default` | `on` sends the notes for the model's family (`gpt`, `claude`, `gemini`, `open_weight`) after the tool guidance; `off` sends none; `default` sends only adopted notes. |
 | `meter` | `off` | A line after each step's tool results: `[run] step N \| context X tokens \| in Y (cached Z) out W \| $C \| T min`, leaving out counts the provider did not report. Appended to the newest result, so the cached prefix is unchanged. |
-| `test_guard` | `off` | A turn that removed or changed lines of an existing test file is asked once to put them back unless the task asked for it (`notes.tests_changed` counts it). |
+| `test_guard` | `on` | A turn that removed or changed lines of an existing test file is asked once to put them back unless the task asked for it (`notes.tests_changed` counts it). |
+| `output_cap` | `off` | Keeps 8 KiB of a tool result or a command's output in the conversation instead of 32 KiB, unless a limit was set explicitly. |
+| `contract` | `off` | A turn that changed files and checked them is asked once, before it finishes, to check what the request and the code's comments and docs state beyond the tests it ran (`notes.contract` counts it). |
 
 ## Reading an A/B comparison
 
