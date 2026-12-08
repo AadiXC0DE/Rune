@@ -196,7 +196,7 @@
     background: var(--raised);
     overflow: hidden;
   }
-  .install [role="tablist"] { display: flex; gap: .2rem; padding: .35rem .35rem 0; border-bottom: 1px solid var(--rule); }
+  .install [role="tablist"] { display: flex; gap: .2rem; padding: .35rem .35rem 0; border-bottom: 1px solid var(--rule); overflow-x: auto; scrollbar-width: none; }
   .install [role="tab"] {
     appearance: none;
     background: none;
@@ -205,29 +205,63 @@
     margin-bottom: -1px;
     padding: .45rem .7rem .55rem;
     font: 500 .8rem var(--mono);
+    white-space: nowrap;
     color: var(--ink-3);
     cursor: pointer;
   }
   .install [role="tab"]:hover { color: var(--ink); }
   .install [role="tab"][aria-selected="true"] { color: var(--ink); border-bottom-color: var(--accent); }
-  .line { display: flex; align-items: center; gap: .75rem; padding: .85rem .9rem .85rem 1rem; font-family: var(--mono); font-size: .9rem; }
-  .line[hidden] { display: none; }
+  .panel[hidden] { display: none; }
+  .line { display: flex; align-items: center; gap: .7rem; padding: .7rem .55rem .7rem 1rem; font-family: var(--mono); font-size: .88rem; }
   .ps { color: var(--ink-3); user-select: none; }
   .line code { flex: 1; min-width: 0; font-size: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .hint { margin: 0; padding: .6rem 1rem .7rem; border-top: 1px dashed var(--rule); font-size: .8rem; line-height: 1.5; color: var(--ink-3); text-wrap: pretty; }
+  .hint code { font-size: .95em; color: var(--ink-2); overflow-wrap: anywhere; }
+  .sr { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+  /* Copy: an icon that turns into a check, with the result spelled out beside
+     it, so the click is never silent. */
   .copy {
     flex: none;
+    position: relative;
+    display: grid;
+    place-items: center;
+    width: 2rem;
+    height: 2rem;
     appearance: none;
-    border: 1px solid var(--rule);
-    border-radius: 6px;
-    background: var(--surface);
-    color: var(--ink-2);
-    font: 500 .74rem var(--mono);
-    padding: .3rem .6rem;
+    border: 0;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--ink-3);
     cursor: pointer;
-    transition: color .15s, border-color .15s;
+    transition: color .15s, background-color .15s;
   }
-  .copy:hover { color: var(--ink); border-color: var(--rule-2); }
-  .copy[data-done] { color: var(--ok); border-color: currentColor; }
+  .copy:empty { display: none; }
+  .copy:hover { color: var(--ink); background: var(--surface); box-shadow: inset 0 0 0 1px var(--rule); }
+  .copy:active svg { transform: scale(.88); }
+  .copy:focus-visible { outline-offset: 1px; border-radius: 7px; }
+  .copy svg { grid-area: 1 / 1; width: 1rem; height: 1rem; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; transition: opacity .18s, transform .18s cubic-bezier(.2, .8, .3, 1.2); }
+  .copy .done { opacity: 0; transform: scale(.5); }
+  .copy[data-state="done"] { color: var(--ok); }
+  .copy[data-state="done"] .idle { opacity: 0; transform: scale(.5); }
+  .copy[data-state="done"] .done { opacity: 1; transform: none; }
+  .copy .tip {
+    position: absolute;
+    right: calc(100% + .35rem);
+    top: 50%;
+    padding: .22rem .5rem;
+    border-radius: 5px;
+    background: var(--ink);
+    color: var(--bg);
+    font: 500 .72rem/1.3 var(--sans);
+    white-space: nowrap;
+    pointer-events: none;
+    opacity: 0;
+    transform: translate(.3rem, -50%);
+    transition: opacity .15s, transform .2s ease-out;
+  }
+  .copy[data-state] .tip { opacity: 1; transform: translate(0, -50%); }
+  @media (prefers-reduced-motion: reduce) { .copy svg, .copy .tip { transition: opacity .01s; } }
   .fineprint { margin: 1.1rem 0 0; font-size: .86rem; color: var(--ink-3); }
 
   .glyph { position: relative; aspect-ratio: 1; width: 100%; max-width: 440px; justify-self: end; margin: 0; }
@@ -413,11 +447,11 @@
 
   /* ---------- install ---------- */
 
-  .get { border-top: 1px solid var(--ink); padding-top: 1.4rem; }
-  .get .line { padding: 0; gap: 1.25rem; font-size: clamp(1.05rem, 2.1vw, 1.55rem); letter-spacing: -.02em; }
-  .get .line code { white-space: nowrap; overflow-x: auto; scrollbar-width: none; }
-  .get .ps { color: var(--rule-2); }
-  .get .copy { font-size: .74rem; letter-spacing: 0; }
+  .get { margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--ink); }
+  .get li { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 9fr); gap: .3rem 2rem; align-items: center; padding: .55rem 0; border-bottom: 1px solid var(--rule); }
+  .get b { font-size: .95rem; letter-spacing: -.01em; font-weight: 650; }
+  .get .line { padding: 0; gap: 1rem; font-size: .9rem; }
+  .get .line code { white-space: nowrap; overflow-x: auto; scrollbar-width: none; color: var(--ink); }
   .then { margin: 1.4rem 0 0; max-width: 46rem; color: var(--ink-2); font-size: .98rem; text-wrap: pretty; }
   .then code { white-space: nowrap; }
 
@@ -471,6 +505,7 @@
     .providers p { padding-right: 0; }
     .table li { grid-template-columns: minmax(0, 1fr); }
     .table code { justify-self: start; }
+    .get li { grid-template-columns: minmax(0, 1fr); padding: .75rem 0 .5rem; }
     .get .line code { white-space: pre-wrap; overflow-wrap: anywhere; }
     .endpoint { grid-template-columns: minmax(0, 1fr); }
   }
@@ -479,6 +514,8 @@
     .measured dl > div { border-left: 0; padding-left: 0; }
     .links { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .term { border-radius: 10px; }
+    .install [role="tablist"] { gap: 0; }
+    .install [role="tab"] { padding-inline: .42rem; font-size: .76rem; }
   }
 </style>
 </head>
@@ -511,24 +548,30 @@
         <h1 class="rise">Rune is a coding agent for the terminal, editors and CI.</h1>
         <p class="lede rise">It is a single native binary for macOS, Linux and Windows. Commands run in an OS sandbox, edits to files that run on their own need approval, and any provider works, hosted or local. It has no account and sends no telemetry.</p>
         <div class="install rise">
-          <div role="tablist" aria-label="Install with">
-            <button role="tab" aria-selected="true" data-target="brew">brew</button>
-            <button role="tab" aria-selected="false" data-target="cargo">cargo</button>
-            <button role="tab" aria-selected="false" data-target="source">source</button>
+          <div role="tablist" aria-label="Install on">
+            <button role="tab" id="tab-unix" aria-controls="panel-unix" aria-selected="true" data-target="unix">macOS, Linux</button>
+            <button role="tab" id="tab-windows" aria-controls="panel-windows" aria-selected="false" tabindex="-1" data-target="windows">Windows</button>
+            <button role="tab" id="tab-brew" aria-controls="panel-brew" aria-selected="false" tabindex="-1" data-target="brew">Homebrew</button>
+            <button role="tab" id="tab-cargo" aria-controls="panel-cargo" aria-selected="false" tabindex="-1" data-target="cargo">Cargo</button>
           </div>
-          <div class="line" data-panel-name="brew">
-            <span class="ps">$</span><code id="cmd-brew">brew install aadixc0de/tap/rune</code>
-            <button class="copy" data-copy="cmd-brew">copy</button>
+          <div class="panel" role="tabpanel" id="panel-unix" aria-labelledby="tab-unix" data-panel-name="unix">
+            <div class="line"><span class="ps">$</span><code id="cmd-unix">curl -fsSL https://rune.heyaadi.com/install.sh | sh</code><button class="copy" type="button" data-copy="cmd-unix" aria-label="Copy command"></button></div>
+            <p class="hint">Installs to <code>~/.local/bin</code> after checking the release checksum. Never uses sudo.</p>
           </div>
-          <div class="line" data-panel-name="cargo" hidden>
-            <span class="ps">$</span><code id="cmd-cargo">cargo install --git https://github.com/AadiXC0DE/Rune rune</code>
-            <button class="copy" data-copy="cmd-cargo">copy</button>
+          <div class="panel" role="tabpanel" id="panel-windows" aria-labelledby="tab-windows" data-panel-name="windows" hidden>
+            <div class="line"><span class="ps">&gt;</span><code id="cmd-windows">irm https://rune.heyaadi.com/install.ps1 | iex</code><button class="copy" type="button" data-copy="cmd-windows" aria-label="Copy command"></button></div>
+            <p class="hint">In PowerShell. Installs to <code>%LOCALAPPDATA%\Programs\rune</code> after checking the release checksum.</p>
           </div>
-          <div class="line" data-panel-name="source" hidden>
-            <span class="ps">$</span><code id="cmd-source">git clone https://github.com/AadiXC0DE/Rune &amp;&amp; cd Rune &amp;&amp; cargo build --release</code>
-            <button class="copy" data-copy="cmd-source">copy</button>
+          <div class="panel" role="tabpanel" id="panel-brew" aria-labelledby="tab-brew" data-panel-name="brew" hidden>
+            <div class="line"><span class="ps">$</span><code id="cmd-brew">brew install aadixc0de/tap/rune</code><button class="copy" type="button" data-copy="cmd-brew" aria-label="Copy command"></button></div>
+            <p class="hint">macOS. The tap prefix matters: a bare <code>brew install rune</code> gets an unrelated language.</p>
+          </div>
+          <div class="panel" role="tabpanel" id="panel-cargo" aria-labelledby="tab-cargo" data-panel-name="cargo" hidden>
+            <div class="line"><span class="ps">$</span><code id="cmd-cargo">cargo install --locked --git https://github.com/AadiXC0DE/Rune rune</code><button class="copy" type="button" data-copy="cmd-cargo" aria-label="Copy command"></button></div>
+            <p class="hint">Any platform with a Rust toolchain. Builds from the latest source.</p>
           </div>
         </div>
+        <p class="sr" aria-live="polite" id="copy-status"></p>
         <p class="fineprint rise">Apache-2.0. Version 0.1, under active development.</p>
       </div>
       <figure class="glyph" aria-hidden="true">
@@ -693,10 +736,13 @@ shell `pwd`: <span class="ok">allowed</span> (allow: matched `shell pwd` at the 
         <p>A new install has no provider configured.</p>
       </div>
       <div>
-        <div class="get">
-          <div class="line"><span class="ps">$</span><code id="step-install">brew install aadixc0de/tap/rune</code><button class="copy" data-copy="step-install">copy</button></div>
-        </div>
-        <p class="then">Then run <code>rune connect</code> to choose a provider and paste its key, and <code>rune</code> to start a session in the current directory. Without Homebrew, use <code>cargo install</code> or a <a href="https://github.com/AadiXC0DE/Rune/releases">release archive</a>.</p>
+        <ul class="get">
+          <li><b>macOS, Linux</b><div class="line"><code id="get-unix">curl -fsSL https://rune.heyaadi.com/install.sh | sh</code><button class="copy" type="button" data-copy="get-unix" aria-label="Copy the macOS and Linux command"></button></div></li>
+          <li><b>Windows</b><div class="line"><code id="get-windows">irm https://rune.heyaadi.com/install.ps1 | iex</code><button class="copy" type="button" data-copy="get-windows" aria-label="Copy the Windows command"></button></div></li>
+          <li><b>Homebrew</b><div class="line"><code id="get-brew">brew install aadixc0de/tap/rune</code><button class="copy" type="button" data-copy="get-brew" aria-label="Copy the Homebrew command"></button></div></li>
+          <li><b>Cargo</b><div class="line"><code id="get-cargo">cargo install --locked --git https://github.com/AadiXC0DE/Rune rune</code><button class="copy" type="button" data-copy="get-cargo" aria-label="Copy the Cargo command"></button></div></li>
+        </ul>
+        <p class="then">The scripts check the download against the release's checksums and never ask for admin rights. Archives for every platform are on the <a href="https://github.com/AadiXC0DE/Rune/releases">releases page</a>. Then run <code>rune connect</code> to choose a provider and paste its key, and <code>rune</code> to start a session in the current directory.</p>
       </div>
     </div>
   </section>
@@ -739,30 +785,72 @@ shell `pwd`: <span class="ok">allowed</span> (allow: matched `shell pwd` at the 
 </footer>
 
 <script>
-  // Install tabs, copy buttons and the header rule: the only state the page holds.
-  const tabs = document.querySelectorAll('.install [role="tab"]');
-  tabs.forEach((tab) => tab.addEventListener('click', () => {
-    tabs.forEach((other) => other.setAttribute('aria-selected', String(other === tab)));
-    document.querySelectorAll('.install .line').forEach((line) => {
-      line.hidden = line.dataset.panelName !== tab.dataset.target;
+// Install tabs, copy buttons and the header rule: the only state the page holds.
+// Scoped, so no name here can collide with a window global (a top-level
+// `const top` once stopped the whole script).
+(() => {
+  const tabs = [...document.querySelectorAll('.install [role="tab"]')];
+  const select = (tab, focus) => {
+    tabs.forEach((other) => {
+      const on = other === tab;
+      other.setAttribute('aria-selected', String(on));
+      other.tabIndex = on ? 0 : -1;
     });
-  }));
-  document.querySelectorAll('.copy').forEach((button) => button.addEventListener('click', async () => {
-    const source = document.getElementById(button.dataset.copy);
-    try {
-      await navigator.clipboard.writeText(source.textContent.trim());
-      button.textContent = 'copied';
-      button.dataset.done = '';
-    } catch {
-      getSelection().selectAllChildren(source);
-      button.textContent = 'selected';
-    }
-    setTimeout(() => { button.textContent = 'copy'; delete button.dataset.done; }, 1600);
-  }));
-  const top = document.querySelector('.top');
-  const mark = () => top.toggleAttribute('data-scrolled', scrollY > 8);
+    document.querySelectorAll('.install .panel').forEach((panel) => {
+      panel.hidden = panel.dataset.panelName !== tab.dataset.target;
+    });
+    if (focus) tab.focus();
+  };
+  tabs.forEach((tab, index) => {
+    tab.addEventListener('click', () => select(tab));
+    tab.addEventListener('keydown', (event) => {
+      const step = { ArrowRight: 1, ArrowLeft: -1 }[event.key];
+      if (step) select(tabs[(index + step + tabs.length) % tabs.length], true);
+      else if (event.key === 'Home') select(tabs[0], true);
+      else if (event.key === 'End') select(tabs[tabs.length - 1], true);
+      else return;
+      event.preventDefault();
+    });
+  });
+  // Open on the visitor's own platform.
+  const platform = navigator.userAgentData?.platform || navigator.platform || '';
+  if (/^win/i.test(platform)) select(document.getElementById('tab-windows'));
+
+  const status = document.getElementById('copy-status');
+  const isMac = /mac|iphone|ipad/i.test(platform);
+  document.querySelectorAll('.copy').forEach((button) => {
+    button.innerHTML =
+      '<svg class="idle" viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 3.5v-.5a1 1 0 0 0-1-1h-6a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h.5"/></svg>' +
+      '<svg class="done" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.5l3 3 6-7"/></svg>' +
+      '<span class="tip" aria-hidden="true"></span>';
+    const tip = button.querySelector('.tip');
+    let timer;
+    button.addEventListener('click', async () => {
+      const source = document.getElementById(button.dataset.copy);
+      let message;
+      try {
+        await navigator.clipboard.writeText(source.textContent.trim());
+        button.dataset.state = 'done';
+        message = 'Copied';
+      } catch {
+        // No clipboard access (an insecure origin or a denied permission):
+        // select the command so one keystroke copies it.
+        getSelection().selectAllChildren(source);
+        button.dataset.state = 'selected';
+        message = isMac ? 'Selected, press ⌘C' : 'Selected, press Ctrl+C';
+      }
+      tip.textContent = message;
+      status.textContent = '';
+      status.textContent = message;
+      clearTimeout(timer);
+      timer = setTimeout(() => { delete button.dataset.state; }, 1800);
+    });
+  });
+  const bar = document.querySelector('.top');
+  const mark = () => bar.toggleAttribute('data-scrolled', scrollY > 8);
   addEventListener('scroll', mark, { passive: true });
   mark();
+})();
 </script>
 
 <script>

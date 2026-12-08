@@ -2,7 +2,7 @@
 
 Notable changes, newest first. Each entry describes what a user can observe.
 
-## Unreleased
+## 0.1.18
 
 ### Added
 

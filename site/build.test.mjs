@@ -51,3 +51,29 @@ test('a checkout served from the repository root loads the same graph', async ()
   const loaded = await graph('/site/demo/demo.js', (path) => join(REPOSITORY, path));
   for (const name of PACKAGE_MODULES) assert.ok(loaded.has(`/packaging/wasm/${name}`), name);
 });
+
+// A browser defines `window`, `document`, `location` and `top` on the global
+// object as non-configurable, and a classic script that declares one of those
+// names with let, const or class at its top level is rejected before it runs.
+// Each inline script of the page must survive the same check here.
+test('no inline script of the page declares a name the browser reserves', async () => {
+  const { createContext, Script } = await import('node:vm');
+  const page = await readFile(join(REPOSITORY, 'site/index.html'), 'utf8');
+  const scripts = [...page.matchAll(/<script(?![^>]*\b(?:type|src)=)[^>]*>([\s\S]*?)<\/script>/g)]
+    .map((match) => match[1]);
+  assert.ok(scripts.length > 0, 'the page has inline scripts');
+  for (const source of scripts) {
+    const context = createContext({});
+    // Defined from inside the context, so they land on its real global object.
+    new Script(`for (const name of ['window', 'document', 'location', 'top']) {
+      Object.defineProperty(globalThis, name, { value: {}, configurable: false });
+    }`).runInContext(context);
+    try {
+      new Script(source).runInContext(context);
+    } catch (error) {
+      // Only the declaration check fails as a SyntaxError; anything else is the
+      // stub standing in for the DOM.
+      assert.notEqual(error?.name, 'SyntaxError', `${error}\n${source.slice(0, 120)}`);
+    }
+  }
+});
