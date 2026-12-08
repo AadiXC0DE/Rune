@@ -258,17 +258,22 @@
 
   /* ---------- sections ---------- */
 
-  section { padding: clamp(4rem, 9vw, 7rem) 0; }
-  .section-head { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 1rem 4rem; align-items: end; margin-bottom: clamp(2rem, 4vw, 3rem); }
+  section { padding: clamp(3.5rem, 7vw, 5.5rem) 0; }
+  section + section { border-top: 1px solid var(--rule); }
+  .section-head { max-width: 46rem; margin-bottom: clamp(1.75rem, 3.5vw, 2.5rem); }
   h2 {
-    font-size: clamp(1.9rem, 3.6vw, 2.9rem);
-    line-height: 1.04;
-    letter-spacing: -.035em;
+    font-size: clamp(1.6rem, 2.6vw, 2.1rem);
+    line-height: 1.1;
+    letter-spacing: -.03em;
     font-weight: 650;
-    margin: 0;
+    margin: 0 0 .7rem;
     text-wrap: balance;
   }
-  .section-head p { margin: 0; color: var(--ink-2); max-width: 40rem; text-wrap: pretty; }
+  .section-head p { margin: 0; color: var(--ink-2); font-size: 1.02rem; text-wrap: pretty; }
+
+  /* A ruled grid: cells on the page colour, hairlines from the gaps. */
+  .ruled { display: grid; gap: 1px; background: var(--rule); border: 1px solid var(--rule); border-radius: 12px; overflow: hidden; }
+  .ruled > * { background: var(--bg); }
 
   /* ---------- demo ---------- */
 
@@ -304,7 +309,7 @@
   }
   .chip::after { content: " \25BE"; color: var(--term-faint); }
   .chip:hover { border-color: var(--term-accent); }
-  .screen { height: clamp(20rem, 52vh, 30rem); overflow-y: auto; padding: 1rem 1.1rem .4rem; scrollbar-width: thin; scrollbar-color: var(--term-edge) transparent; overscroll-behavior: contain; }
+  .screen { height: clamp(20rem, 52vh, 30rem); overflow-y: auto; padding: 1rem 1.1rem .4rem; scrollbar-width: thin; scrollbar-color: var(--term-edge) transparent; }
   .row { white-space: pre-wrap; overflow-wrap: anywhere; min-height: 1.6em; }
   .row.gap { min-height: .8em; }
   .answer { color: var(--term-text); }
@@ -356,27 +361,22 @@
 
   /* ---------- features ---------- */
 
-  .features { border-top: 1px solid var(--rule); }
-  .feature {
-    display: grid;
-    grid-template-columns: minmax(0, .95fr) minmax(0, 1.05fr);
-    gap: 1.5rem clamp(2rem, 5vw, 4.5rem);
-    padding: clamp(1.8rem, 3.5vw, 2.6rem) 0;
-    border-bottom: 1px solid var(--rule);
-    align-items: start;
-  }
-  .feature h3 { font-size: clamp(1.15rem, 1.8vw, 1.35rem); letter-spacing: -.02em; line-height: 1.25; font-weight: 650; margin: 0 0 .6rem; }
-  .feature p { margin: 0; color: var(--ink-2); max-width: 36rem; text-wrap: pretty; }
-  .feature p + p { margin-top: .7rem; }
+  .features { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .feature { display: flex; flex-direction: column; gap: 1.1rem; padding: clamp(1.4rem, 2.6vw, 1.9rem); }
+  .feature.wide { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(0, .9fr) minmax(0, 1.1fr); gap: 1.1rem clamp(2rem, 4vw, 3.5rem); align-items: center; }
+  .feature h3 { font-size: 1.08rem; letter-spacing: -.015em; line-height: 1.3; font-weight: 650; margin: 0 0 .45rem; }
+  .feature p { margin: 0; color: var(--ink-2); font-size: .95rem; text-wrap: pretty; }
+  .feature p + p { margin-top: .6rem; }
+  .feature > :last-child:not(:first-child) { margin-top: auto; }
   .shot {
     margin: 0;
-    padding: .95rem 1.1rem;
+    padding: .85rem 1rem;
     background: var(--term-bg);
     color: var(--term-dim);
     border: 1px solid var(--term-edge);
-    border-radius: 10px;
+    border-radius: 8px;
     font-family: var(--mono);
-    font-size: .78rem;
+    font-size: .74rem;
     line-height: 1.7;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
@@ -385,39 +385,40 @@
   .shot .ok { color: var(--term-ok); }
   .shot .ask { color: var(--term-accent); }
   .shot .faint { color: var(--term-faint); }
-  .tags { display: flex; flex-wrap: wrap; gap: .45rem; margin: 0; padding: 0; list-style: none; }
-  .tags li { font-family: var(--mono); font-size: .78rem; padding: .3rem .6rem; border: 1px solid var(--rule-2); border-radius: 6px; color: var(--ink-2); background: var(--raised); }
-  kbd { font-size: .78rem; border: 1px solid var(--rule-2); border-bottom-width: 2px; border-radius: 5px; padding: .08rem .45rem; color: var(--ink); background: var(--raised); }
-  .keys { display: grid; gap: .65rem; font-size: .9rem; color: var(--ink-2); }
-  .keys div { display: flex; align-items: center; gap: .9rem; }
-  .keys span:first-child { display: flex; gap: .3rem; min-width: 7.5rem; }
+  .tags { display: flex; flex-wrap: wrap; gap: .4rem; margin: 0; padding: 0; list-style: none; }
+  .tags li { font-family: var(--mono); font-size: .76rem; padding: .25rem .55rem; border: 1px solid var(--rule-2); border-radius: 6px; color: var(--ink-2); background: var(--surface); }
+  kbd { font-size: .76rem; border: 1px solid var(--rule-2); border-bottom-width: 2px; border-radius: 5px; padding: .08rem .45rem; color: var(--ink); background: var(--raised); }
+  .keys { display: grid; border: 1px solid var(--rule); border-radius: 8px; font-size: .88rem; color: var(--ink-2); }
+  .keys div { display: flex; align-items: center; gap: .9rem; padding: .6rem .9rem; }
+  .keys div + div { border-top: 1px solid var(--rule); }
+  .keys span:first-child { display: flex; gap: .3rem; min-width: 6.5rem; }
 
   /* ---------- hosts ---------- */
 
-  .hosts { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border: 1px solid var(--rule); border-radius: 12px; background: var(--surface); overflow: hidden; }
-  .host { padding: 1.5rem 1.4rem 1.6rem; border-left: 1px solid var(--rule); display: flex; flex-direction: column; gap: .55rem; }
-  .host:first-child { border-left: 0; }
+  .hosts { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .host { padding: 1.4rem 1.35rem 1.3rem; display: flex; flex-direction: column; gap: .5rem; }
   .host b { font-size: 1rem; letter-spacing: -.01em; }
   .host p { margin: 0; font-size: .9rem; color: var(--ink-2); text-wrap: pretty; }
-  .host code { margin-top: auto; padding-top: .8rem; font-size: .78rem; color: var(--ink-3); }
+  .host code { margin-top: auto; padding-top: .9rem; font-size: .8rem; color: var(--ink); }
+  .host code::before { content: "$ "; color: var(--accent); }
 
   /* ---------- start ---------- */
 
-  .steps { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1.25rem; counter-reset: step; }
-  .steps li { counter-increment: step; }
-  .steps li::before { content: counter(step); display: grid; place-items: center; width: 1.7rem; height: 1.7rem; margin-bottom: .9rem; border: 1px solid var(--rule-2); border-radius: 50%; font: 500 .78rem var(--mono); color: var(--ink-2); }
-  .steps .line { border: 1px solid var(--rule-2); border-radius: 10px; background: var(--raised); }
-  .steps p { margin: .75rem 0 0; color: var(--ink-2); font-size: .92rem; }
+  .steps { list-style: none; margin: 0; padding: 0; counter-reset: step; }
+  .steps li { counter-increment: step; display: grid; grid-template-columns: 2.25rem minmax(0, 1.25fr) minmax(0, 1fr); align-items: center; gap: 1.25rem; padding: .9rem 1.25rem; }
+  .steps li::before { content: counter(step, decimal-leading-zero); font: 500 .78rem var(--mono); color: var(--ink-3); }
+  .steps .line { padding: 0; gap: .7rem; }
+  .steps .line code { white-space: nowrap; overflow-x: auto; scrollbar-width: none; }
+  .steps p { margin: 0; color: var(--ink-2); font-size: .9rem; }
 
-  /* ---------- closing ---------- */
+  /* ---------- footer ---------- */
 
-  .closing { border-top: 1px solid var(--rule); }
-  .closing .wrap { display: grid; grid-template-columns: minmax(0, 1.2fr) auto; gap: 2rem; align-items: end; }
-  .closing p { margin: 1rem 0 0; color: var(--ink-2); max-width: 36rem; }
-  .actions { display: flex; flex-wrap: wrap; gap: .7rem; }
-
-  footer { border-top: 1px solid var(--rule); }
-  footer .wrap { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 1rem 2rem; padding-top: 1.8rem; padding-bottom: 2.4rem; font-size: .84rem; color: var(--ink-3); }
+  footer { border-top: 1px solid var(--rule); background: var(--surface); }
+  .foot-main { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 1.5rem 3rem; align-items: center; padding-top: clamp(2.5rem, 5vw, 3.5rem); padding-bottom: clamp(2rem, 4vw, 2.75rem); }
+  .foot-main .brand { margin-bottom: .6rem; }
+  .foot-main p { margin: 0; color: var(--ink-2); max-width: 38rem; font-size: .95rem; }
+  .actions { display: flex; flex-wrap: wrap; gap: .6rem; }
+  .foot-base { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 1rem 2rem; padding-top: 1.2rem; padding-bottom: 1.8rem; background: linear-gradient(var(--rule), var(--rule)) center top / calc(100% - 2 * var(--gutter)) 1px no-repeat; font-size: .84rem; color: var(--ink-3); }
   footer nav { display: flex; flex-wrap: wrap; gap: 1.4rem; color: var(--ink-2); }
   footer a:hover { color: var(--ink); }
 
@@ -444,23 +445,21 @@
     .measured dl { grid-template-columns: repeat(2, minmax(0, 1fr)); row-gap: 1.6rem; }
     .measured dl > div:nth-child(odd) { border-left: 0; padding-left: 0; }
     .hosts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    .host:nth-child(3) { border-left: 0; }
-    .host:nth-child(n+3) { border-top: 1px solid var(--rule); }
   }
   @media (max-width: 860px) {
     .hero .wrap { grid-template-columns: minmax(0, 1fr); padding-top: 2rem; }
     .glyph { justify-self: center; max-width: 300px; order: -1; }
     .top nav .optional { display: none; }
-    .section-head, .feature, .closing .wrap { grid-template-columns: minmax(0, 1fr); }
-    .steps { grid-template-columns: minmax(0, 1fr); }
+    .features, .feature.wide, .foot-main { grid-template-columns: minmax(0, 1fr); }
+    .steps li { grid-template-columns: 2rem minmax(0, 1fr); row-gap: .35rem; }
+    .steps p { grid-column: 2; }
+    .steps .line code { white-space: pre-wrap; overflow-wrap: anywhere; }
     .endpoint { grid-template-columns: minmax(0, 1fr); }
   }
   @media (max-width: 560px) {
     .measured dl { grid-template-columns: minmax(0, 1fr); }
     .measured dl > div { border-left: 0; padding-left: 0; }
     .hosts { grid-template-columns: minmax(0, 1fr); }
-    .host { border-left: 0; border-top: 1px solid var(--rule); }
-    .host:first-child { border-top: 0; }
     .term { border-radius: 10px; }
   }
 </style>
@@ -542,9 +541,7 @@
   <section id="demo">
     <div class="wrap">
       <div class="section-head">
-        <div>
-          <h2>Demo</h2>
-        </div>
+        <h2>Demo</h2>
         <p>The harness compiled to WebAssembly (<span data-harness-size>one module</span>), running in this tab with an in-memory project. It fixes a failing test on its own, then takes your requests. Choose a model from the menu in the corner.</p>
       </div>
 
@@ -602,16 +599,14 @@
     </div>
   </section>
 
-  <section id="features" style="padding-top:0">
+  <section id="features">
     <div class="wrap">
       <div class="section-head">
-        <div>
-          <h2>Features</h2>
-        </div>
+        <h2>Features</h2>
         <p>Reads and edits inside the project run without prompts. Each example is output from the binary.</p>
       </div>
 
-      <div class="features">
+      <div class="ruled features">
         <article class="feature">
           <div>
             <h3>Commands run in a sandbox</h3>
@@ -643,15 +638,6 @@ shell `cargo test --lib`: <span class="ok">allowed</span> <span class="faint">(m
 shell `pwd`: <span class="ok">allowed</span> (allow: matched `shell pwd` at the default layer); source: built in</pre>
         </article>
 
-        <article class="feature">
-          <div>
-            <h3>Providers</h3>
-            <p>Anthropic, OpenAI, Gemini, DeepSeek, Kimi, GLM, MiniMax, Mistral, xAI, Groq, OpenRouter, OpenCode and any OpenAI-compatible endpoint, hosted or local. Each family gets the request shape it expects, including its reasoning sent back between steps.</p>
-          </div>
-          <ul class="tags" aria-label="Providers">
-            <li>anthropic</li><li>openai</li><li>gemini</li><li>deepseek</li><li>moonshot</li><li>zai</li><li>minimax</li><li>mistral</li><li>xai</li><li>groq</li><li>openrouter</li><li>opencode</li><li>vercel</li><li>ollama</li><li>llama.cpp</li><li>lm studio</li>
-          </ul>
-        </article>
 
         <article class="feature">
           <div>
@@ -664,19 +650,27 @@ shell `pwd`: <span class="ok">allowed</span> (allow: matched `shell pwd` at the 
             <div><span><kbd>/undo</kbd></span>put the files back</div>
           </div>
         </article>
+
+        <article class="feature wide">
+          <div>
+            <h3>Providers</h3>
+            <p>Anthropic, OpenAI, Gemini, DeepSeek, Kimi, GLM, MiniMax, Mistral, xAI, Groq, OpenRouter, OpenCode and any OpenAI-compatible endpoint, hosted or local. Each family gets the request shape it expects, including its reasoning sent back between steps.</p>
+          </div>
+          <ul class="tags" aria-label="Providers">
+            <li>anthropic</li><li>openai</li><li>gemini</li><li>deepseek</li><li>moonshot</li><li>zai</li><li>minimax</li><li>mistral</li><li>xai</li><li>groq</li><li>openrouter</li><li>opencode</li><li>vercel</li><li>ollama</li><li>llama.cpp</li><li>lm studio</li>
+          </ul>
+        </article>
       </div>
     </div>
   </section>
 
-  <section id="hosts" style="padding-top:0">
+  <section id="hosts">
     <div class="wrap">
       <div class="section-head">
-        <div>
-          <h2>Hosts</h2>
-        </div>
+        <h2>Hosts</h2>
         <p>Every host uses the same loop, tools and permission rules, so a project's configuration applies everywhere.</p>
       </div>
-      <div class="hosts">
+      <div class="ruled hosts">
         <div class="host"><b>Terminal</b><p>An inline session that keeps your scrollback, with approvals, diffs and a live plan.</p><code>rune</code></div>
         <div class="host"><b>Scripts and CI</b><p>Headless runs with JSON output, cost limits and exit codes, plus a GitHub action for reviews and issues.</p><code>rune ask --json</code></div>
         <div class="host"><b>Editors</b><p>Any editor that speaks the Agent Client Protocol runs Rune as its agent.</p><code>rune acp</code></div>
@@ -685,15 +679,13 @@ shell `pwd`: <span class="ok">allowed</span> (allow: matched `shell pwd` at the 
     </div>
   </section>
 
-  <section id="start" style="padding-top:0">
+  <section id="start">
     <div class="wrap">
       <div class="section-head">
-        <div>
-          <h2>Install</h2>
-        </div>
+        <h2>Install</h2>
         <p>A new install has no provider configured; <code>rune connect</code> lists them and asks for a key.</p>
       </div>
-      <ol class="steps">
+      <ol class="ruled steps">
         <li>
           <div class="line"><span class="ps">$</span><code id="step-install">brew install aadixc0de/tap/rune</code><button class="copy" data-copy="step-install">copy</button></div>
           <p>Or <code>cargo install</code>, or a release archive.</p>
@@ -710,23 +702,20 @@ shell `pwd`: <span class="ok">allowed</span> (allow: matched `shell pwd` at the 
     </div>
   </section>
 
-  <section class="closing">
-    <div class="wrap">
-      <div>
-        <h2>Source</h2>
-        <p>Rune is written in Rust and licensed under Apache-2.0. Issues and pull requests are welcome.</p>
-      </div>
-      <div class="actions">
-        <a class="button primary" href="https://github.com/AadiXC0DE/Rune">GitHub repository</a>
-        <a class="button" href="docs/">Documentation</a>
-      </div>
-    </div>
-  </section>
-
 </main>
 
 <footer>
-  <div class="wrap">
+  <div class="wrap foot-main">
+    <div>
+      <a class="brand" href="/" aria-label="Rune home"><svg width="20" height="20" viewBox="0 0 32 32" aria-hidden="true"><path d="M8 5V27M8 10L19 16L8 22M21 25.5H26" fill="none" stroke="currentColor" stroke-width="3"/></svg>Rune</a>
+      <p>Written in Rust and licensed under Apache-2.0. Issues and pull requests are welcome.</p>
+    </div>
+    <div class="actions">
+      <a class="button primary" href="https://github.com/AadiXC0DE/Rune">GitHub repository</a>
+      <a class="button" href="docs/">Documentation</a>
+    </div>
+  </div>
+  <div class="wrap foot-base">
     <nav>
       <a href="https://github.com/AadiXC0DE/Rune">Source</a>
       <a href="https://github.com/AadiXC0DE/Rune/releases">Releases</a>
