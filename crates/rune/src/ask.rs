@@ -704,6 +704,10 @@ pub struct JsonResult {
     /// nothing changed. Absent when the run failed before finishing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verification: Option<&'static str>,
+    /// What `verification` rests on. Absent when `verification` is absent or
+    /// nothing changed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification_facts: Option<VerificationFacts>,
     /// Whether any changed path looks like a test file. Absent when `verification` is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tests_modified: Option<bool>,
@@ -809,6 +813,51 @@ fn is_zero_u64(value: &u64) -> bool {
     *value == 0
 }
 
+/// What a run's verification verdict rests on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct VerificationFacts {
+    /// The latest check after the last change, when one ran.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check: Option<CheckFact>,
+    /// Files changed after the latest check ran, relative to the workspace, or
+    /// every changed file when no check ran. Absent when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unchecked_files: Vec<String>,
+}
+
+impl VerificationFacts {
+    fn of(checks: &rune_agent::verify::CheckSummary, workspace: &camino::Utf8Path) -> Self {
+        Self {
+            check: checks.last_check.as_ref().map(|record| CheckFact {
+                command: record.command.clone(),
+                exit_code: record.exit_code,
+                passed: record.passed,
+                scope: if record.filtered { "filtered" } else { "full" },
+            }),
+            unchecked_files: checks
+                .unchecked_files
+                .iter()
+                .map(|path| workspace_relative(workspace, path))
+                .collect(),
+        }
+    }
+}
+
+/// One check as the verification verdict saw it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CheckFact {
+    /// The command that ran.
+    pub command: String,
+    /// Exit status, when the command exited.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// Whether the check passed.
+    pub passed: bool,
+    /// `full` when it ran the whole suite, `filtered` when it named tests,
+    /// files, a package or a filter.
+    pub scope: &'static str,
+}
+
 /// What the goal judge did during a run.
 #[derive(Clone, Debug, Serialize)]
 pub struct JudgeJson {
@@ -877,6 +926,7 @@ impl JsonResult {
             context: None,
             experiment: None,
             verification: None,
+            verification_facts: None,
             tests_modified: None,
             notes: std::collections::BTreeMap::new(),
             changed_files: None,
@@ -1409,6 +1459,10 @@ impl Host for AskHost<'_> {
 
     fn guards_tests(&self) -> bool {
         self.settings.experiments.test_guard
+    }
+
+    fn checks_contract(&self) -> bool {
+        self.settings.experiments.contract
     }
 
     fn note_added(&self, kind: &'static str) {
@@ -2483,6 +2537,9 @@ pub fn run(
         }),
         experiment: Some(settings.experiments.render()).filter(|keys| !keys.is_empty()),
         verification: error.is_none().then(|| outcome.verification.as_str()),
+        verification_facts: (error.is_none()
+            && outcome.verification != rune_agent::verify::Verification::NotApplicable)
+            .then(|| VerificationFacts::of(&outcome.checks, &workspace)),
         tests_modified: error.is_none().then(|| {
             outcome.checks.tests_modified
                 || command_changes
@@ -2848,8 +2905,84 @@ pub fn report(result: &JsonResult, options: &Options) -> Result<u8> {
         let mut stderr = std::io::stderr().lock();
         let _ = writeln!(stderr, "rune: {error}");
     }
+    // Scripts read the facts from the JSON; a person at a terminal gets them
+    // in one quiet line under the answer.
+    if !options.jsonl
+        && !options.json
+        && std::io::IsTerminal::is_terminal(&std::io::stderr())
+        && let Some(line) = verification_line(result)
+    {
+        let plain = std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
+        let mut stderr = std::io::stderr().lock();
+        let _ = if plain {
+            writeln!(stderr, "{line}")
+        } else {
+            writeln!(stderr, "[2m{line}[0m")
+        };
+    }
 
     Ok(code)
+}
+
+/// One line saying what the run's verification verdict rests on, or `None`
+/// when nothing changed or the run failed.
+fn verification_line(result: &JsonResult) -> Option<String> {
+    use std::fmt::Write as _;
+    const SHOWN_FILES: usize = 3;
+    const SHOWN_COMMAND: usize = 60;
+    let verdict = result.verification?;
+    let facts = result.verification_facts.as_ref()?;
+    let command = |check: &CheckFact| {
+        let mut shown: String = check.command.chars().take(SHOWN_COMMAND).collect();
+        if check.command.chars().count() > SHOWN_COMMAND {
+            shown.push_str("...");
+        }
+        shown
+    };
+    let files = || {
+        let mut shown = facts
+            .unchecked_files
+            .iter()
+            .take(SHOWN_FILES)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let rest = facts.unchecked_files.len().saturating_sub(SHOWN_FILES);
+        if rest > 0 {
+            let _ = write!(shown, " and {rest} more");
+        }
+        shown
+    };
+    let line = match (verdict, &facts.check) {
+        ("verified", Some(check)) => {
+            format!(
+                "verified: `{}` passed after the last change",
+                command(check)
+            )
+        }
+        ("partial", Some(check)) => format!(
+            "partly verified: `{}` passed but ran only part of the suite",
+            command(check)
+        ),
+        ("failed", Some(check)) => match check.exit_code {
+            Some(code) => format!(
+                "not verified: `{}` failed with exit {code} after the last change",
+                command(check)
+            ),
+            None => format!(
+                "not verified: `{}` failed after the last change",
+                command(check)
+            ),
+        },
+        ("checked", _) => {
+            "not verified: no test ran after the last change, though a command exited 0".to_owned()
+        }
+        _ if facts.unchecked_files.is_empty() => {
+            "not verified: nothing checked the last change".to_owned()
+        }
+        _ => format!("not verified: nothing checked {} after it changed", files()),
+    };
+    Some(line)
 }
 
 #[cfg(test)]
@@ -3204,6 +3337,118 @@ mod tests {
         assert!(json.get("output_tokens").is_none());
     }
 
+    fn verdict(verification: &'static str, facts: Option<VerificationFacts>) -> JsonResult {
+        let error = RuneError::new(ErrorCode::Internal, "unused");
+        JsonResult {
+            error: None,
+            error_code: None,
+            error_detail: None,
+            exit_code: 0,
+            verification: Some(verification),
+            verification_facts: facts,
+            ..JsonResult::failure("m", "auto", &error, 0)
+        }
+    }
+
+    fn check(command: &str, passed: bool, filtered: bool, exit_code: i32) -> Option<CheckFact> {
+        Some(CheckFact {
+            command: command.to_owned(),
+            exit_code: Some(exit_code),
+            passed,
+            scope: if filtered { "filtered" } else { "full" },
+        })
+    }
+
+    #[test]
+    fn the_verification_line_says_what_the_verdict_rests_on() {
+        let facts = |check, unchecked: &[&str]| {
+            Some(VerificationFacts {
+                check,
+                unchecked_files: unchecked.iter().map(|path| (*path).to_owned()).collect(),
+            })
+        };
+        let line = |verification, facts| verification_line(&verdict(verification, facts));
+        assert_eq!(
+            line("verified", facts(check("cargo test", true, false, 0), &[])).as_deref(),
+            Some("verified: `cargo test` passed after the last change")
+        );
+        assert_eq!(
+            line(
+                "partial",
+                facts(check("pytest -k parse", true, true, 0), &[])
+            )
+            .as_deref(),
+            Some("partly verified: `pytest -k parse` passed but ran only part of the suite")
+        );
+        assert_eq!(
+            line("failed", facts(check("npm test", false, false, 1), &[])).as_deref(),
+            Some("not verified: `npm test` failed with exit 1 after the last change")
+        );
+        assert_eq!(
+            line("checked", facts(None, &["a.py"])).as_deref(),
+            Some("not verified: no test ran after the last change, though a command exited 0")
+        );
+        assert_eq!(
+            line(
+                "unverified",
+                facts(None, &["a.py", "b.py", "c.py", "d.py", "e.py"])
+            )
+            .as_deref(),
+            Some("not verified: nothing checked a.py, b.py, c.py and 2 more after it changed")
+        );
+        let long = "x".repeat(80);
+        assert_eq!(
+            line("verified", facts(check(&long, true, false, 0), &[])),
+            Some(format!(
+                "verified: `{}...` passed after the last change",
+                "x".repeat(60)
+            ))
+        );
+        // Nothing changed, or the run failed: no line.
+        assert_eq!(line("not_applicable", None), None);
+        let failed =
+            JsonResult::failure("m", "auto", &RuneError::new(ErrorCode::Internal, "boom"), 1);
+        assert_eq!(verification_line(&failed), None);
+    }
+
+    #[test]
+    fn verification_facts_name_the_check_and_what_it_never_saw() {
+        let summary = rune_agent::verify::CheckSummary {
+            last_check: Some(rune_agent::verify::CheckRecord {
+                index: 1,
+                call_id: "c".to_owned(),
+                command: "pytest -k parse".to_owned(),
+                passed: true,
+                filtered: true,
+                exit_code: Some(0),
+                failing: Vec::new(),
+                signature: String::new(),
+            }),
+            unchecked_files: vec!["/w/src/b.py".to_owned()],
+            ..rune_agent::verify::CheckSummary::default()
+        };
+        let facts = VerificationFacts::of(&summary, camino::Utf8Path::new("/w"));
+        let value = serde_json::to_value(verdict("partial", Some(facts))).expect("json");
+        assert_eq!(
+            value["verification_facts"],
+            serde_json::json!({
+                "check": {
+                    "command": "pytest -k parse",
+                    "exit_code": 0,
+                    "passed": true,
+                    "scope": "filtered",
+                },
+                "unchecked_files": ["src/b.py"],
+            })
+        );
+        let empty = VerificationFacts {
+            check: None,
+            unchecked_files: Vec::new(),
+        };
+        let value = serde_json::to_value(verdict("unverified", Some(empty))).expect("json");
+        assert_eq!(value["verification_facts"], serde_json::json!({}));
+    }
+
     #[test]
     fn a_success_result_has_no_error_fields() {
         let result = JsonResult {
@@ -3225,6 +3470,7 @@ mod tests {
             context: None,
             experiment: None,
             verification: Some("not_applicable"),
+            verification_facts: None,
             tests_modified: Some(false),
             notes: std::collections::BTreeMap::new(),
             changed_files: Some(0),

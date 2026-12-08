@@ -23,7 +23,13 @@ export async function mount(root) {
 
   // ---------- drawing ----------
 
-  const scrollDown = () => { screen.scrollTop = screen.scrollHeight; };
+  // New output follows the bottom only while the reader is there, so scrolling
+  // back through the session is never pulled down again.
+  let pinned = true;
+  screen.addEventListener('scroll', () => {
+    pinned = screen.scrollHeight - screen.scrollTop - screen.clientHeight < 24;
+  }, { passive: true });
+  const scrollDown = () => { if (pinned) screen.scrollTop = screen.scrollHeight; };
 
   function row(className, ...parts) {
     const line = document.createElement('div');
@@ -237,6 +243,8 @@ export async function mount(root) {
     if (!state.harness) return;
     const trimmed = text.trim();
     if (!trimmed) return;
+    // Sending something means the reader wants to follow what comes back.
+    pinned = true;
     if (state.running) {
       const queued = state.harness.steer(trimmed);
       row('user steer', ['> ', 'accent'], trimmed);

@@ -5,7 +5,7 @@ BIN = "rune"
 VERSION_CMD = ["--version"]
 HELP_CMD = ["--help"]
 HELP_EXTRA_CMDS = [["ask", "--help"]]
-HELP_FLAGS = ["--permission-mode", "--json", "--no-save"]
+HELP_FLAGS = ["--permission-mode", "--jsonl", "--no-save"]
 DIALECTS = ["chat"]
 VERIFIED = True
 EXTRA_GLOBAL_FLAGS = []
@@ -15,7 +15,9 @@ def prepare(ctx):
     return {
         "argv": [
             ctx["bin"], "--permission-mode", "full-access", *EXTRA_GLOBAL_FLAGS,
-            "ask", "--json", "--no-save", "--", ctx["prompt"],
+            # The event stream keeps every tool call and its arguments in
+            # stdout.txt, so what a run wrote survives the kit restoring it.
+            "ask", "--jsonl", "--no-save", "--", ctx["prompt"],
         ],
         "env": {
             "RUNE_HOME": str(ctx["home"]) + "/.rune-state",

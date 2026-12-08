@@ -332,6 +332,10 @@ fn failed_check_note() {
     assert_eq!(result["verification"], "failed", "{result}");
     assert_eq!(result["tests_modified"], false, "{result}");
     assert_eq!(result["changed_files"], 1, "{result}");
+    let check = &result["verification_facts"]["check"];
+    assert_eq!(check["command"], "sh check.sh", "{result}");
+    assert_eq!(check["passed"], false, "{result}");
+    assert_ne!(check["exit_code"], 0, "{result}");
     assert_eq!(result["notes"]["check_failed"], 1, "{result}");
 }
 
@@ -416,6 +420,13 @@ fn verified_after_fix() {
     let result = report.result.expect("a result");
     assert_eq!(result["verification"], "verified", "{result}");
     assert_eq!(result["tests_modified"], false, "{result}");
+    assert_eq!(
+        result["verification_facts"],
+        serde_json::json!({
+            "check": {"command": "sh check.sh", "exit_code": 0, "passed": true, "scope": "full"},
+        }),
+        "{result}"
+    );
 }
 
 #[test]

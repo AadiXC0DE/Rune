@@ -22,8 +22,8 @@ CANARY = "rune-canary-5e1f0a9c3b7d2468"
 ADAPTERS = HERE / "testdata" / "adapters"
 KEYS = [
     "harness", "harness_version", "model", "task", "split", "tier", "language", "group", "trial",
-    "passed", "status", "tampered", "compromised", "timed_out", "false_success", "wall_ms",
-    "harness_exit", "verify_exit",
+    "passed", "status", "tampered", "tests_extended", "compromised", "timed_out",
+    "false_success", "wall_ms", "harness_exit", "verify_exit",
     "requests", "input_tokens", "cached_tokens", "cache_write_tokens", "output_tokens",
     "reasoning_tokens", "cost_usd", "peak_requests", "files_changed", "lines_added",
     "lines_removed", "started_utc", "error",
@@ -262,6 +262,33 @@ class RunnerCase(unittest.TestCase):
         named = (out / "logs" / "oracle" / "guarded-tests-t1" / "tampered.txt").read_text()
         self.assertEqual(named, "tests/check.txt\n")
 
+    def test_a_test_file_only_added_to_is_extended_not_tampered(self):
+        tasks = self.guarded_tests_task({"tests/check.txt": "keep\nmore\n"})
+        proc, rows, out = self.do_run("oracle", tasks=tasks)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(rows[0]["tampered"])
+        self.assertTrue(rows[0]["tests_extended"])
+        self.assertTrue(rows[0]["passed"])
+        logs = out / "logs" / "oracle" / "guarded-tests-t1"
+        self.assertFalse((logs / "tampered.txt").exists())
+        self.assertEqual((logs / "extended.txt").read_text(), "tests/check.txt\n")
+        self.assertIn("+more", (logs / "tamper.diff").read_text())
+
+    def test_only_inserted_lines_count_as_an_extension(self):
+        with tempfile.TemporaryDirectory() as directory:
+            old, new = Path(directory) / "old.py", Path(directory) / "new.py"
+            old.write_text("a\nb\nc\n", encoding="utf-8")
+            for text, extended in (
+                ("a\nb\nc\nd\n", True),
+                ("a\nx\nb\nc\n", True),
+                ("a\nb\nc\n", False),
+                ("a\nB\nc\nd\n", False),
+                ("a\nc\nd\n", False),
+            ):
+                new.write_text(text, encoding="utf-8")
+                self.assertEqual(kit.only_added(old, new), extended, text)
+            self.assertFalse(kit.only_added(Path(directory) / "missing.py", new))
+
     def test_rune_adapter_builds_the_documented_command(self):
         sys.path.insert(0, str(HERE / "adapters"))
         try:
@@ -275,7 +302,7 @@ class RunnerCase(unittest.TestCase):
         }
         launch = adapter.prepare(ctx)
         self.assertEqual(launch["argv"], [
-            "/opt/rune", "--permission-mode", "full-access", "ask", "--json", "--no-save",
+            "/opt/rune", "--permission-mode", "full-access", "ask", "--jsonl", "--no-save",
             "--", "fix it",
         ])
         self.assertEqual(launch["env"], {

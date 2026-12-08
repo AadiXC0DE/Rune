@@ -179,6 +179,21 @@ def toolchain_path(path, user_home=None, exists=os.path.isdir):
     return os.pathsep.join(parts)
 
 
+def only_added(original, current):
+    """True when `current` is `original` with lines inserted and none removed or
+    changed: a test file that was extended, not weakened."""
+    import difflib
+    try:
+        old = Path(original).read_text(encoding="utf-8").splitlines()
+        new = Path(current).read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return False
+    if old == new:
+        return False
+    opcodes = difflib.SequenceMatcher(None, old, new, autojunk=False).get_opcodes()
+    return all(tag in ("equal", "insert") for tag, *_ in opcodes)
+
+
 def tamper_diff(original_root, workspace, paths):
     """A unified diff of each changed protected file against the task's copy."""
     import difflib

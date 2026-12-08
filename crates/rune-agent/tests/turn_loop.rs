@@ -129,6 +129,8 @@ struct TestHost {
     turn_end_continues: bool,
     /// The `continues` count each turn-end call saw.
     turn_end_calls: Mutex<Vec<u32>>,
+    /// Whether a checked turn is asked once about the contract beyond its tests.
+    checks_contract: bool,
 }
 
 impl TestHost {
@@ -185,6 +187,7 @@ impl TestHost {
             cancel_before_judge: false,
             efforts: None,
             appendix: None,
+            checks_contract: false,
         }
     }
 
@@ -269,6 +272,10 @@ impl Host for TestHost {
 
     fn temperature(&self) -> Option<f64> {
         self.temperature
+    }
+
+    fn checks_contract(&self) -> bool {
+        self.checks_contract
     }
 
     fn compat(
@@ -5602,6 +5609,59 @@ fn a_turn_ending_on_a_partial_check_is_asked_once_what_did_not_run() {
         .filter(|event| matches!(event, Event::VerificationRequested))
         .count();
     assert_eq!(asked, 1);
+}
+
+#[test]
+fn a_checked_turn_is_asked_once_about_the_contract_when_the_host_checks_it() {
+    for checks_contract in [true, false] {
+        let mut scripts = vec![
+            Script::tool_call("w", "write_file", "{\"path\":\"a.py\",\"content\":\"x\"}"),
+            Script::tool_call(
+                "t",
+                "shell",
+                &serde_json::json!({"action": "run", "command": "pytest"}).to_string(),
+            ),
+            Script::text("Done."),
+        ];
+        if checks_contract {
+            scripts.push(Script::text("Checked the empty input too; it holds."));
+        }
+        let mut output = ToolOutput::success("ok");
+        output.check = Some(rune_tools::CheckRun {
+            exit_code: Some(0),
+            ..rune_tools::CheckRun::default()
+        });
+        let tool = |name: &str| ToolSpec {
+            name: name.to_owned(),
+            description: name.to_owned(),
+            input_schema: serde_json::json!({"type": "object"}),
+        };
+        let mut host = TestHost::new(MockEndpoint::start(scripts))
+            .with_tools(vec![tool("write_file"), tool("shell")])
+            .with_tool_response(output);
+        host.checks_contract = checks_contract;
+        let mut history = rune_agent::History::new();
+        history.push_user("fix the parser");
+        let outcome = run_turn(&mut history, &host).expect("turn");
+        assert_eq!(
+            outcome.verification,
+            rune_agent::turn::Verification::Verified
+        );
+        let server = host.server.as_ref().expect("server");
+        let body = server.last_body().expect("body").to_string();
+        if checks_contract {
+            // One note, then the answer after it ends the turn.
+            assert_eq!(server.request_count(), 4);
+            assert!(
+                body.contains("Passing tests show only what they cover"),
+                "{body}"
+            );
+            assert_eq!(outcome.text, "Checked the empty input too; it holds.");
+        } else {
+            assert_eq!(server.request_count(), 3);
+            assert!(!body.contains("Passing tests show only"), "{body}");
+        }
+    }
 }
 
 #[test]

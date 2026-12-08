@@ -6,6 +6,13 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Added
 
+- `RUNE_EXPERIMENT=contract=on` asks a turn that changed files and checked
+  them, once before it finishes, to check what the request and the code's
+  comments and docs state beyond the tests it ran.
+- `ask --json` reports `verification_facts`: the check the verdict rests on, its
+  exit status and whether it ran the whole suite, and the files changed after
+  the latest check. In text mode at a terminal, one dim line under the answer
+  says which check passed, failed or never ran.
 - `bindings/ai-sdk`, a harness adapter that lets an app built on the AI SDK's
   `HarnessAgent` run Rune over `rune acp`, with streamed output, approvals,
   app-defined tools, steering and cancellation.
