@@ -108,9 +108,85 @@ pub enum Incoming {
         /// Result, or the failure the server reported.
         outcome: std::result::Result<Value, RpcError>,
     },
-    /// A frame that needs no reply from this client: a notification, or a
-    /// request for a capability the client did not advertise.
+    /// A request from the server, which must be answered: the server waits
+    /// for the reply, and some wait before finishing the client's own call.
+    Request {
+        /// Identifier to answer with, a number or a string, kept as sent.
+        id: Value,
+        /// What the server asked for.
+        method: String,
+    },
+    /// A frame that needs no reply from this client: a notification.
     Ignored,
+}
+
+/// JSON-RPC code for a method the receiver does not offer.
+pub const METHOD_NOT_FOUND: i64 = -32601;
+
+/// The answer to a server request: a result, or a code and a message.
+///
+/// `ping` is answered with an empty result and `roots/list` with the
+/// directory the client runs in, which is the one the server was started
+/// in. Anything else was not advertised and is refused as an unknown method,
+/// so the server stops waiting instead of hanging the call it interrupted.
+pub fn answer(method: &str) -> std::result::Result<Value, (i64, String)> {
+    match method {
+        "ping" => Ok(serde_json::json!({})),
+        "roots/list" => {
+            let roots = std::env::current_dir()
+                .ok()
+                .map(|directory| {
+                    let name = directory
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    vec![serde_json::json!({ "uri": file_uri(&directory), "name": name })]
+                })
+                .unwrap_or_default();
+            Ok(serde_json::json!({ "roots": roots }))
+        }
+        other => Err((
+            METHOD_NOT_FOUND,
+            format!("this client does not offer `{other}`"),
+        )),
+    }
+}
+
+/// A `file://` URI for a local directory, with the characters a URI cannot
+/// hold percent-encoded.
+fn file_uri(path: &std::path::Path) -> String {
+    let text = path.to_string_lossy().replace('\\', "/");
+    let mut encoded = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            ' ' => encoded.push_str("%20"),
+            '%' => encoded.push_str("%25"),
+            '#' => encoded.push_str("%23"),
+            '?' => encoded.push_str("%3F"),
+            other => encoded.push(other),
+        }
+    }
+    if encoded.starts_with('/') {
+        format!("file://{encoded}")
+    } else {
+        format!("file:///{encoded}")
+    }
+}
+
+/// Renders the reply to a server request, with its trailing newline.
+#[must_use]
+pub fn reply(id: &Value, answer: std::result::Result<Value, (i64, String)>) -> String {
+    let frame = match answer {
+        Ok(result) => serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+        Err((code, message)) => serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": code, "message": message },
+        }),
+    };
+    let mut text = frame.to_string();
+    text.push('\n');
+    text
 }
 
 /// Parses one frame.
@@ -129,6 +205,17 @@ pub fn parse_incoming(text: &str) -> Result<Incoming> {
             ErrorCode::ProtocolViolation,
             "a frame does not declare JSON-RPC 2.0",
         ));
+    }
+    // A frame naming a method is a request or a notification, never a
+    // response, whatever its identifier looks like.
+    if let Some(method) = object.get("method").and_then(Value::as_str) {
+        return Ok(match object.get("id") {
+            Some(id) if !id.is_null() => Incoming::Request {
+                id: id.clone(),
+                method: method.to_owned(),
+            },
+            _ => Incoming::Ignored,
+        });
     }
     let Some(id) = object.get("id").and_then(Value::as_u64) else {
         return Ok(Incoming::Ignored);
@@ -278,6 +365,47 @@ fn unmatched(id: u64) -> RuneError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_frame_naming_a_method_is_a_request_whatever_its_id() {
+        for (frame, id) in [
+            (
+                r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#,
+                serde_json::json!(7),
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":"r1","method":"roots/list"}"#,
+                serde_json::json!("r1"),
+            ),
+        ] {
+            let Incoming::Request { id: got, method } = parse_incoming(frame).expect("parsed")
+            else {
+                panic!("{frame} is a request");
+            };
+            assert_eq!(got, id);
+            assert!(!method.is_empty());
+        }
+        let notification = r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#;
+        assert_eq!(
+            parse_incoming(notification).expect("parsed"),
+            Incoming::Ignored
+        );
+    }
+
+    #[test]
+    fn server_requests_get_a_result_or_method_not_found() {
+        assert_eq!(answer("ping"), Ok(serde_json::json!({})));
+        let roots = answer("roots/list").expect("roots");
+        let uri = roots["roots"][0]["uri"].as_str().expect("uri");
+        assert!(uri.starts_with("file:///"), "{uri}");
+        assert!(!uri.contains('\\') && !uri.contains(' '), "{uri}");
+        let (code, _) = answer("sampling/createMessage").expect_err("not offered");
+        assert_eq!(code, METHOD_NOT_FOUND);
+        let encoded: Value =
+            serde_json::from_str(&reply(&serde_json::json!("x"), answer("nope"))).expect("json");
+        assert_eq!(encoded["id"], "x");
+        assert_eq!(encoded["error"]["code"], METHOD_NOT_FOUND);
+    }
     use rune_core::error::ErrorCode;
     use std::io::Cursor;
 

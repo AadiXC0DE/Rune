@@ -323,7 +323,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -353,6 +353,12 @@ name = "fnv"
 version = "1.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
+
+[[package]]
+name = "foldhash"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "form_urlencoded"
@@ -985,13 +991,16 @@ dependencies = [
  "rune-policy",
  "rune-session",
  "rune-term",
+ "rune-testkit",
  "rune-tools",
  "serde",
  "serde_json",
  "sha2",
+ "signal-hook",
  "tempfile",
  "thiserror",
  "toml",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1029,6 +1038,21 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror",
+]
+
+[[package]]
+name = "rune-capi"
+version = "0.1.17"
+dependencies = [
+ "camino",
+ "rune-acp",
+ "rune-context",
+ "rune-core",
+ "rune-net",
+ "rune-testkit",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -1081,7 +1105,9 @@ version = "0.1.17"
 dependencies = [
  "camino",
  "jiff",
+ "regex",
  "rune-core",
+ "rune-testkit",
  "serde",
  "serde_json",
  "sha2",
@@ -1108,10 +1134,13 @@ dependencies = [
 name = "rune-sdk"
 version = "0.1.17"
 dependencies = [
+ "camino",
  "rune-agent",
  "rune-core",
  "rune-exec",
  "rune-net",
+ "rune-policy",
+ "rune-session",
  "rune-testkit",
  "rune-tools",
  "serde",
@@ -1128,6 +1157,8 @@ dependencies = [
  "jiff",
  "proptest",
  "rune-core",
+ "rune-exec",
+ "rune-policy",
  "serde",
  "serde_json",
  "sha2",
@@ -1143,10 +1174,13 @@ dependencies = [
  "crossterm",
  "insta",
  "rune-core",
+ "rustix",
  "serde",
  "serde_json",
+ "signal-hook",
  "tempfile",
  "thiserror",
+ "toml",
  "unicode-segmentation",
  "unicode-width",
 ]
@@ -1174,6 +1208,7 @@ dependencies = [
  "rune-core",
  "rune-exec",
  "rune-policy",
+ "rune-testkit",
  "rustix",
  "same-file",
  "serde",
@@ -1202,15 +1237,15 @@ dependencies = [
 
 [[package]]
 name = "rustix"
-version = "1.1.5"
+version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "891efababe418670775f199f0d233d84843c227a0949a883ce15b37c78d6629d"
+checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
 dependencies = [
  "bitflags 2.13.2",
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1313,10 +1348,11 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.151"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash",
  "indexmap",
  "itoa",
  "memchr",
@@ -1472,7 +1508,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1782,7 +1818,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1909,8 +1945,10 @@ version = "0.1.17"
 dependencies = [
  "flate2",
  "rune-core",
+ "rune-testkit",
  "serde_json",
  "sha2",
+ "tempfile",
 ]
 
 [[package]]
@@ -1926,9 +1964,9 @@ dependencies = [
 
 [[package]]
 name = "yoke-derive"
-version = "0.8.3"
+version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "33811428bee40dbceb6d545e95754741d17a6aef9a4849f0fd62e2ba4f412a78"
+checksum = "ec8ebde2db3681e8c9980cc27822030e68752690ddfa9473e739aeb4dbde6d71"
 dependencies = [
  "proc-macro2",
  "quote",

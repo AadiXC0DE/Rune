@@ -21,6 +21,8 @@ requests = []
 tool_results = []
 first_delta = threading.Event()
 release_reply = threading.Event()
+hold_started = threading.Event()
+release_hold = threading.Event()
 LONG_PROMPT = "W" * 300 + "-PROMPT-END"
 
 
@@ -76,6 +78,12 @@ class Provider(http.server.BaseHTTPRequestHandler):
                         "function": {"name": name, "arguments": json.dumps(arguments)},
                     }]}]
                     finish = "tool_calls"
+                elif prompt == "hold":
+                    # Streams a first delta, then waits until the test lets it
+                    # go, so the turn is still running when /cancel arrives.
+                    slow = "hold"
+                    deltas = [{"content": "HELD-"}, {"content": "NEVER-SHOWN"}]
+                    finish = "stop"
                 elif prompt == LONG_PROMPT:
                     slow = True
                     deltas = [
@@ -103,9 +111,17 @@ class Provider(http.server.BaseHTTPRequestHandler):
             for index, chunk in enumerate(chunks):
                 self.wfile.write(chunk)
                 self.wfile.flush()
-                if slow and index == 1:
+                if slow is True and index == 1:
                     first_delta.set()
                     assert release_reply.wait(10), "stream was not released"
+                if slow == "hold" and index == 0:
+                    hold_started.set()
+                    release_hold.wait(15)
+        except (BrokenPipeError, ConnectionResetError):
+            # The held reply is abandoned by the cancel, which closes the
+            # connection; any other reply losing its connection is a failure.
+            if slow != "hold":
+                errors.append("a reply lost its connection")
         except Exception as error:
             errors.append(repr(error))
             self.send_error(500)
@@ -154,12 +170,12 @@ class Terminal:
 
     def finish(self):
         self.send("/exit")
-        assert self.child.wait(timeout=5) == 0
+        assert drain_wait(self.child, self.master, 5, self.output) == 0
         self.drain()
         # CRLF is terminal newline translation, not an application cursor move.
         output = bytes(self.output).replace(b"\r\n", b"\n")
         assert not any(byte < 32 and byte not in (9, 10) for byte in output), repr(output)
-        assert b"ctrl-c cancel" not in output, "interactive footer leaked"
+        assert b"/ commands" not in output, "interactive footer leaked"
         assert b"ctx " not in output, "context status row leaked"
         return output
 
@@ -218,10 +234,12 @@ with tempfile.TemporaryDirectory(prefix="rune-r070-") as directory:
         assert b"User: " + LONG_PROMPT.encode() in terminal.output, "prompt truncated"
         assert terminal.output.count(b"Assistant: FIRST-REPLY") == 1
         assert b"Assistant:   preserved" in terminal.output
-        assert b"Reasoning: THINKING" in terminal.output
+        # Reasoning is collapsed by default: one labelled line, not the text.
+        assert b"Reasoning: thought for " in terminal.output
+        assert b"THINKING" not in terminal.output
 
         terminal.send("question")
-        terminal.wait_for('Permission request for "ask_user_question"')
+        terminal.wait_for("ask_user_question wants to use")
         terminal.send("yes")
         terminal.wait_for("Answer: enter an option number")
         assert not tool_results, "question selected an option automatically"
@@ -234,7 +252,7 @@ with tempfile.TemporaryDirectory(prefix="rune-r070-") as directory:
         for answer, allowed in [("", False), ("yes", True)]:
             start = len(terminal.output)
             terminal.send("permission")
-            terminal.wait_for("type yes to run once", start)
+            terminal.wait_for("type y to run once", start)
             assert not (root / "approved.txt").exists(), "shell ran before approval"
             terminal.send(answer)
             terminal.wait_for("Assistant: TOOL_REPLY", start)
@@ -244,15 +262,27 @@ with tempfile.TemporaryDirectory(prefix="rune-r070-") as directory:
 
         start = len(terminal.output)
         terminal.send("question")
-        terminal.wait_for('Permission request for "ask_user_question"', start)
+        terminal.wait_for("ask_user_question wants to use", start)
         terminal.send("yes")
         terminal.wait_for("Answer: enter an option number", start)
         terminal.send("/cancel")
-        terminal.wait_for("Notice: cancelled", start)
+        terminal.wait_for("Notice: interrupted", start)
+
+        # A turn still streaming stops on a typed /cancel.
+        start = len(terminal.output)
+        terminal.send("hold")
+        assert hold_started.wait(10), "provider did not start the held reply"
+        terminal.send("/cancel")
+        terminal.wait_for("Notice: cancelling the turn", start)
+        terminal.wait_for("Input: enter a prompt", start)
+        release_hold.set()
+        terminal.drain(0.3)
+        assert b"NEVER-SHOWN" not in terminal.output[start:], "cancelled reply printed"
 
         start = len(terminal.output)
         terminal.send("fail")
-        terminal.wait_for("Notice: the turn failed:", start)
+        terminal.wait_for("Error: the endpoint returned HTTP 400", start)
+        terminal.wait_for("Hint: provider `chat_completions` rejected the request", start)
         terminal.send("after-failure")
         terminal.wait_for("Assistant: SESSION_STILL_USABLE", start)
         terminal.send("/status")

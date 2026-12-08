@@ -22,6 +22,9 @@
   "files": [
     "index.js",
     "index.d.ts",
+    "download.js",
+    "errors.js",
+    "session.js",
     "README.md"
   ],
   "scripts": {

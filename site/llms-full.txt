@@ -1,0 +1,1156 @@
+<!-- https://rune.heyaadi.com/docs/index.html -->
+
+# Documentation
+
+The reference pages are generated from `rune reference --json` of rune 0.1.17, so they describe what the binary does. Embedding and Use cases are written by hand in `site/pages`.
+
+- [Commands](commands.html): Every command and flag the binary accepts.
+- [Configuration](configuration.html): Every setting with its type, default and variable, and every limit.
+- [Providers](providers.html): How to connect each provider preset.
+- [Key bindings](keys.html): Every action and the keys it has by default.
+- [Troubleshooting](troubleshooting.html): What `rune doctor` checks and how to fix each problem.
+- [Benchmarks](benchmarks.html): Published benchmark results.
+- [Embedding](embedding.html): Running Rune inside other programs: commands, the protocol, Python, Node, Rust and C.
+- [Use cases](use-cases.html): What Rune is used for, each with a working example.
+- [Network](network.html): Every host Rune can contact, when, what it sends, and how to turn it off.
+
+<!-- https://rune.heyaadi.com/docs/commands.html -->
+
+# Commands
+
+Generated from the command table the parser reads, so every entry here is a command the binary accepts.
+
+## Global flags
+
+Accepted anywhere on the command line.
+
+| Flag | Description |
+|---|---|
+| `--model <id>` | Override the model for this process. |
+| `--provider <name>` | Override the provider for this process. Run `rune connect` to list them. |
+| `--effort <level>` | Override the reasoning effort: auto, none, minimal, low, medium, high, xhigh, max. |
+| `--fast` | Request fast mode where the provider supports it. |
+| `--no-fast` | Disable fast mode for this process. |
+| `--permission-mode <mode>` | Override the permission mode: ask, auto, full-access. |
+| `--agent <name>` | Start with an agent profile from .rune/agents or the user agents directory. |
+| `--limit <name=value>` | Override one limit. Repeatable. Use off to disable a limit. |
+| `--add-dir <path>` | Add a workspace directory for this process. Repeatable. |
+| `--no-additional-dirs` | Ignore saved additional directories for this process. |
+| `--offline` | Refuse provider requests except to a model server on this machine, disable web tools, skip remote MCP checks and restrict sandboxed shell networking. Local MCP and unsandboxed commands can still use the network. |
+| `--allow-unsandboxed` | Run commands where the host has no sandbox backend. Without this, such a host refuses them. Also RUNE_ALLOW_UNSANDBOXED=1. |
+| `--network` | Let sandboxed shell commands use the network. --offline still wins. |
+| `--json` | Emit machine-readable output where supported. |
+| `--accessible` | Use append-only labelled session output and line input for screen readers. |
+| `--ascii` | Use ASCII terminal decorations, preserving message text. |
+| `--theme <name>` | Override the theme for this process. |
+| `--provider-order <a,b>` | Prefer these upstream providers in order. |
+| `--provider-strict` | Restrict requests to the listed providers. |
+| `--trace <dir>` | Write each provider request and response, redacted, to this directory. |
+| `-h, --help` | Print help. |
+| `-v, --version` | Print the version. |
+
+## Run
+
+### `rune resume [last|id]`
+
+Resume a saved session, defaulting to the latest in this workspace
+
+### `rune ask [flags] <prompt>`
+
+Run one bounded turn without an interactive session
+
+| Flag | Description |
+|---|---|
+| `--json` | Print one JSON object instead of Markdown. |
+| `--jsonl` | Stream bounded JSONL events (takes precedence over --json); the records are listed in the README under Headless runs. |
+| `--no-save` | Do not create a session. |
+| `--continue-turn <id>` | Continue the last turn of this saved session, which stopped before it finished, instead of sending a prompt. Calls that finished are not run again. `last` is the latest session in this workspace. |
+| `--checkpoints` | Snapshot the workspace before and after the turn so it can be restored with rune session restore. |
+| `--image <path>` | Attach a PNG, JPEG, GIF, or WebP file. Repeatable; 8 MiB total, at most 16 images. |
+| `--max-steps <n>` | Stop after this many model steps; the last one answers without tools. 0 means no limit. |
+| `--timeout <seconds>` | Stop the run after this many seconds and report what it did. |
+| `--max-cost <usd>` | Stop the run once its estimated cost reaches this many dollars. |
+| `--goal <objective>` | Work toward this objective; it is added to the instructions. |
+| `--judge` | With --goal, check the result against the objective before finishing. |
+| `--context-report` | Add a context object to the JSON result: the last request's estimated tokens by part. |
+
+```text
+Exit status:
+  0    the model finished (stop_reason end_turn)
+  1    the run failed: provider_error, refused, content_filter, stalled, or an error before the first request
+  3    a limit ended the run and its output is usable: max_model_turns, max_output_tokens, time_limit, spend_limit, objective_token_budget
+  130  interrupted by SIGINT
+  143  stopped by SIGTERM or SIGHUP
+```
+
+### `rune acp [--log-file <path>] [--login]`
+
+Serve the Agent Client Protocol over standard input and output
+
+- `rpc`: Same as `rune acp`; the protocol an embedding program drives a session with.
+
+| Flag | Description |
+|---|---|
+| `--log-file <path>` | Write diagnostics to this file. |
+| `--login` | Choose a model provider and save its key, then exit; the login an editor runs in a terminal. |
+
+### `rune review [context]`
+
+Review the pending changes in the workspace
+
+- `pr`: Same as `rune review`; reviews pending workspace changes with optional context.
+- `issue`: Same as `rune review`; reviews pending workspace changes with optional context.
+
+### `rune bench <tasks-dir> [--only <ids>] [--trials <n>] [--split <name>] [--jobs <n>] [--logs <dir>] [--json]`
+
+Measure the configured model and harness on coding tasks
+
+| Flag | Description |
+|---|---|
+| `--only <ids>` | Run only these comma-separated task identifiers. |
+| `--trials <n>` | Run each task this many times, 1 to 20. |
+| `--split <name>` | Run only tasks of this split: dev, heldout or all. |
+| `--jobs <n>` | Run this many tasks at once, 1 to 16. |
+| `--logs <dir>` | Keep each run's stderr and JSON report in this directory. |
+| `--json` | Print one JSON object with every run and the summary. |
+
+### `rune connect [<name>] [--json]`
+
+Connect a model provider, choosing from a list
+
+- `login`: Same as `rune connect`; connects a provider, choosing from a list when no name is given.
+- `setup`: Same as `rune connect`; connects a provider, choosing from a list when no name is given.
+- `provider`: Same as `rune connect`; connects a provider, choosing from a list when no name is given.
+
+| Flag | Description |
+|---|---|
+| `--json` | Emit JSON. |
+
+## Sessions and local records
+
+### `rune sessions [--all] [--search <text>] [--limit <n>] [--cursor <c>] | rune sessions prune --older-than <days> [--keep <n>] [--dry-run] [--json]`
+
+List sessions
+
+| Flag | Description |
+|---|---|
+| `--all` | Include sessions from every workspace. |
+| `--older-than <days>` | With prune: remove sessions last updated more than this many days ago. |
+| `--keep <n>` | With prune: never remove the n most recently updated sessions. |
+| `--dry-run` | With prune: list what would be removed and remove nothing. |
+| `--search <text>` | Match a case-insensitive literal fragment in titles or user messages. |
+| `--limit <n>` | Page size, 1 to 100. |
+| `--cursor <c>` | Continue from a previous page. |
+| `--json` | Emit JSON. |
+
+### `rune session <last|id> [--search <text> | --record <id|all>] [--json] | rune session --id <id> [--search <text> | --record <id|all>] [--json] | rune session export <last|id> [--html [path]] | rune session export --id <id> [--html [path]] | rune session fork <last|id> --at <seq> [--json] | rune session fork --id <id> --at <seq> [--json] | rune session migrate <id> | rune session recover <id> | rune session restore <last|id> --turn <n> [--dry-run] [--force] [--json]`
+
+Inspect, search, export, fork, migrate, or recover one session
+
+| Flag | Description |
+|---|---|
+| `--id <id>` | Inspect, search, export, or fork this exact session identifier, taking precedence over a positional selector. |
+| `--at <seq>` | Fork through this inclusive saved event sequence. All tool calls must have results. |
+| `--search <text>` | Search saved message, tool, and summary records, including compacted context, by a case-insensitive literal fragment. Return original records and sequence positions. |
+| `--allow-large` | Permit migrating an oversized session. |
+| `--turn <n>` | Restore the workspace to its state before this turn. |
+| `--dry-run` | List the files a restore would change and change nothing. |
+| `--force` | Restore even when files changed outside the session since its last checkpoint. |
+| `--record <id\|all>` | Retrieve exact original messages archived by manual compaction. IDs are stable within the session; all lists every archived record. |
+| `--html` | Export as one self-contained HTML page with secrets redacted, written to the path after the selector or to stdout. |
+| `--json` | Emit JSON. Export always emits ordered JSONL event records. |
+
+### `rune tree [last|id] [--json] | rune tree --id <id> [--json]`
+
+Show the branch structure of a session
+
+| Flag | Description |
+|---|---|
+| `--id <id>` | Show the tree of this exact session identifier, taking precedence over a positional selector. |
+| `--json` | Emit JSON. |
+
+### `rune usage [--period <24h|7d|30d>] [--json] | rune usage export [--period <24h|7d|30d>]`
+
+Report or export token usage recorded on this machine
+
+- `cost`: Same as `rune usage`; reports token usage recorded on this machine.
+
+| Flag | Description |
+|---|---|
+| `--period <span>` | One of 24h, 7d, or 30d. Export defaults to all retained records. |
+| `--json` | Emit JSON. Export always emits ordered JSONL usage records. |
+
+## Account and configuration
+
+### `rune auth [status|logout] [--json]`
+
+Show or manage stored credentials
+
+- `logout`: Same as `rune auth`; without an action, shows connection status. Use `rune auth logout` to remove the stored credential.
+
+| Flag | Description |
+|---|---|
+| `--json` | Emit JSON. |
+
+### `rune capabilities [--require-images] [--require-tool-streaming] [--json]`
+
+Check provider capabilities and context provenance before a turn
+
+| Flag | Description |
+|---|---|
+| `--require-images` | Require image content support in the dialect. |
+| `--require-tool-streaming` | Require incremental tool argument streaming. |
+| `--json` | Emit JSON. |
+
+### `rune models [--refresh] [--explain [<model>]] [--json]`
+
+List the models of the connected provider
+
+| Flag | Description |
+|---|---|
+| `--refresh` | Download the published model catalog now. |
+| `--explain` | Show how requests to this model are shaped, and why. |
+| `--json` | Emit JSON. |
+
+### `rune mcp list | check [server] | call <server> <tool> [arguments-json] | login <server> | logout <server> | import claude-desktop <file>`
+
+Manage MCP servers: mcp list, mcp check, mcp call, mcp login, mcp logout, mcp import
+
+| Flag | Description |
+|---|---|
+| `--json` | Emit JSON diagnostics without secrets. Call emits the tool result as {content, isError}. Import always emits full configuration JSON; save it as `.mcp.json` at the workspace root. |
+
+```text
+Exit status of mcp call:
+  0    the tool ran and did not report an error
+  1    the tool reported an error (isError), or the server could not be reached, approved or found
+  2    the arguments are wrong: a missing server or tool name, or arguments that are not one JSON object
+```
+
+### `rune skills list | add <git-url-or-path> [--ref <branch-or-tag>] [--project] [--force] | remove <name> [--project]`
+
+List skills, add them from a git repository, or remove added ones
+
+| Flag | Description |
+|---|---|
+| `--ref <ref>` | Add from this branch or tag instead of the default branch. |
+| `--project` | Use the workspace's skills folder, shared through the repository, instead of yours. |
+| `--force` | Replace a skill of the same name. |
+| `--json` | Emit JSON. |
+
+### `rune permissions [--explain <target> | --simulate <file>] [--json]`
+
+Show the permission mode and rules
+
+| Flag | Description |
+|---|---|
+| `--explain <target>` | Explain one tool:target action, such as shell:pwd. JSON includes the outcome, deciding rule and layer. |
+| `--simulate <file>` | Dry-run a JSON array of {tool, target} calls in order, without execution or approval writes. |
+| `--json` | Emit JSON. |
+
+### `rune sandbox [explain] [--external-access] [--json] [-- <command>]`
+
+Explain command policy: sandbox [explain] [-- <command>]
+
+| Flag | Description |
+|---|---|
+| `--external-access` | Preview an explicit external-access grant to the shell context. |
+| `--json` | Emit JSON. |
+
+### `rune projects [status|approve|reject|reset]`
+
+Inspect or change workspace trust
+
+| Flag | Description |
+|---|---|
+| `--json` | Emit JSON. |
+| `--yes` | Approve project hooks and rules without asking. |
+
+### `rune config [--explain] [--json] | rune config get <key> [--json] | rune config set <key> <value> | rune config unset <key> | rune config path [--json] | rune config edit`
+
+Show, read or change the configuration and where each value came from
+
+- `settings`: Same as `rune config`; shows resolved configuration and value sources.
+
+| Flag | Description |
+|---|---|
+| `--explain` | Show the source layer of every key. |
+| `--json` | Emit JSON. |
+
+### `rune keys [--json]`
+
+List the key actions, their keys, and the file that rebinds them
+
+| Flag | Description |
+|---|---|
+| `--json` | Emit JSON. |
+
+### `rune agents [--json]`
+
+List agent profiles and subagent roles with the file each comes from
+
+| Flag | Description |
+|---|---|
+| `--json` | Emit JSON. |
+
+### `rune limits [--json]`
+
+List every limit with its effective value and source
+
+| Flag | Description |
+|---|---|
+| `--json` | Emit JSON. |
+
+### `rune workspace <list|add <path>|remove <path>|clear>`
+
+Manage additional workspace directories
+
+| Flag | Description |
+|---|---|
+| `--json` | Emit JSON. |
+
+### `rune prompt [--show | --tools]`
+
+Show the assembled system prompt
+
+| Flag | Description |
+|---|---|
+| `--show` | Print the assembled prompt. |
+| `--tools` | Print each advertised tool schema as one JSON line. |
+
+## Diagnostics and maintenance
+
+### `rune status [--json]`
+
+Show the resolved configuration and runtime state
+
+| Flag | Description |
+|---|---|
+| `--json` | Emit JSON. |
+
+### `rune doctor [--provider <name>] [--json]`
+
+Check the local setup, or one provider with a short round trip
+
+| Flag | Description |
+|---|---|
+| `--provider <name>` | Send one short tool round trip to this provider and report what works. |
+| `--json` | Emit JSON. |
+
+### `rune upgrade [--check] [--json] | rune upgrade --from <path> --checksum <hex> [--target <path>] [--json]`
+
+Replace the installed binary with a verified artifact
+
+| Flag | Description |
+|---|---|
+| `--check` | Report whether a newer release exists and change nothing. |
+| `--from <path>` | Artifact to install. |
+| `--checksum <hex>` | Published checksum of that artifact. |
+| `--target <path>` | Binary to replace. Defaults to the running one. |
+| `--json` | Emit JSON. |
+
+### `rune uninstall [--target <path>] [--keep-state] [--yes] [--json]`
+
+Remove the installed binary and, on request, local state
+
+| Flag | Description |
+|---|---|
+| `--target <path>` | Binary to remove. Defaults to the running one. |
+| `--keep-state` | Leave the state directory in place. |
+| `--yes` | Confirm removal of the state directory. |
+| `--json` | Emit JSON. |
+
+### `rune completion <bash|zsh|fish|powershell>`
+
+Generate shell completion from the command table
+
+### `rune reference [--json] [--write <path>]`
+
+Print the generated command reference
+
+| Flag | Description |
+|---|---|
+| `--json` | Print every command, setting, limit, key, preset and doctor check as JSON. |
+| `--write <path>` | Write the reference to a file. |
+
+### `rune help [command]`
+
+Print help
+
+- `-h`: Same as `rune help`.
+- `--help`: Same as `rune help`.
+
+### `rune version`
+
+Print the version
+
+- `-v`: Same as `rune version`.
+- `--version`: Same as `rune version`.
+
+<!-- https://rune.heyaadi.com/docs/configuration.html -->
+
+# Configuration
+
+Settings are read from the user configuration file, the project's file, the environment and the command line. `rune config --explain` shows the value in force and where it came from, and `rune config set <key> <value>` writes one.
+
+## Settings
+
+| Setting | Type | Default | Variable | Description |
+|---|---|---|---|---|
+| `provider` | string | unconfigured | `RUNE_PROVIDER` | Provider requests are sent to; set with rune connect. |
+| `model` | string, in the models table under the provider's name | none | `RUNE_MODEL` | Model used for the active provider. |
+| `context_window` | number, in the models table entry of the model | 128000 | `RUNE_CONTEXT_WINDOW` | Input tokens the selected model accepts. |
+| `base_url` | string | default | `RUNE_BASE_URL` | Endpoint for the active provider. |
+| `api_key_env` | string | default | `RUNE_API_KEY_ENV` | Environment variable that holds the credential. |
+| `permission_mode` | one of ask, auto, full_access | auto | `RUNE_PERMISSION_MODE` | How tool calls are approved: ask, auto or full_access. |
+| `anonymous` | boolean | false | none | Connect to a loopback endpoint without a credential. |
+| `offline` | boolean | false | `RUNE_OFFLINE` | Refuse provider requests and keep tools off the network. |
+| `effort` | one of auto, none, minimal, low, medium, high, xhigh, max | auto | `RUNE_EFFORT` | Reasoning effort requested from the model. |
+| `temperature` | number | model default | `RUNE_TEMPERATURE` | Sampling temperature, 0 to 2, for models that accept one. |
+| `fast_mode` | boolean | false | `RUNE_FAST_MODE` | Request fast mode where the provider offers it. |
+| `theme` | string | auto | `RUNE_THEME` | Terminal theme name, or a light or dark pin. |
+| `color` | one of auto, truecolor, 256, 16, none | auto | none | Color depth: auto, truecolor, 256, 16 or none. |
+| `motion` | one of full, reduced | full | none | Spinner motion: full, or reduced for a static glyph. |
+| `reasoning` | one of collapsed, tail, full | collapsed | none | How reasoning is shown: collapsed to one line, tail with its newest line, or full. |
+| `hyperlinks` | one of auto, on, off | auto | none | Link file targets in tool rows: auto, on or off. |
+| `notify` | one of auto, bell, off | auto | none | Notify when a turn ends or input is needed while the terminal is unfocused: auto, bell or off. |
+| `terminal_title` | boolean | true | none | Show the session and whether it is idle, working or waiting in the window title. |
+| `statusline` | list of strings | model,mode,unsandboxed,context,queued,agents,effort,net,branch,mcp,cost,tasks,workspace,session | none | Status row fields to show, highest priority first. |
+| `ascii` | boolean | false | `RUNE_ASCII` | Draw terminal decorations with ASCII only. |
+| `web_tools` | boolean | true | `RUNE_WEB_TOOLS` | Let the web fetch and search tools reach the network. |
+| `edit_tool` | one of auto, replace, patch | auto | `RUNE_EDIT_TOOL` | File-edit tool offered to the model: auto, replace or patch. |
+| `mcp_tools` | one of auto, eager, deferred | auto | none | How MCP tools are offered: auto, eager or deferred. |
+| `shell_network` | boolean | false | none | Let sandboxed shell commands use the network. |
+| `allow_unsandboxed` | boolean | false (true on Windows) | `RUNE_ALLOW_UNSANDBOXED` | Run commands unsandboxed when no sandbox works on this machine. |
+| `sandbox_cache_roots` | list of strings | default | none | Directories commands may write besides the workspace. |
+| `post_tool_hook` | table | disabled | none | Command that observes each completed tool result. |
+| `pre_tool_hook` | table | disabled | none | Command that may veto a tool call before it runs. |
+| `hooks` | list of tables | none | none | Programs run at points of a session. |
+| `mcp_servers` | table of tables, one per server | none | none | MCP servers connected in every workspace. |
+| `tools` | table of tables, one per command tool | none | none | Command tools: programs that take JSON arguments on stdin. |
+| `vision_model` | string | unavailable | none | Model that describes images on the active provider. |
+| `review_model` | string | default | `RUNE_REVIEW_MODEL` | Model that reviews tool calls in auto permission mode. |
+| `compaction_model` | string | default | `RUNE_COMPACTION_MODEL` | Model that summarizes a conversation too large for its own. |
+| `auto_upgrade` | one of notify, off, install | notify | `RUNE_AUTO_UPGRADE` | Check for a newer release automatically. |
+| `collapse_tool_calls` | boolean | true | none | Collapse groups of tool calls in the transcript. |
+| `banner` | boolean | true | none | Open a session with the version line and a tip. |
+| `ambiguous_width` | number | 1 | none | Columns an East Asian ambiguous character takes, 1 or 2. |
+| `session_titles` | boolean | true | none | Name sessions from their first prompt. |
+| `checkpoints` | boolean | true | none | Snapshot the workspace at each turn so command changes can be undone. |
+| `cache_warming` | boolean | false | none | Keep the prompt cache warm while a session is idle. |
+| `model_catalog` | boolean | true | none | Refresh the published model catalog (prices, context windows) in the background. |
+| `context` | boolean | true | none | Load project instructions and workspace context. |
+| `additional_directories` | list of strings | none | none | Workspace roots besides the current directory. |
+| `provider_order` | list of strings | none | `RUNE_PROVIDER_ORDER` | Upstream providers to prefer, in order. |
+| `provider_strict` | boolean | false | `RUNE_PROVIDER_STRICT` | Send requests only to the listed upstream providers. |
+| `shell_env` | list of strings | none | `RUNE_SHELL_ENV` | Extra environment variables passed to shell commands. |
+| `shell` | string | auto | `RUNE_SHELL` | Shell for commands on Windows: auto, powershell, cmd, or a path. |
+| `model_cycle` | list of strings | none | none | Models the model key steps through; empty means the recent ones. |
+
+## Limits
+
+Every limit takes a count, or `off` to remove it. A hard ceiling still applies to a limit set to `off`.
+
+| Limit | Default | Unit | Range | Description |
+|---|---|---|---|---|
+| `max_agent_steps` | 0 | items | 0 to 10000 | Maximum model tool-loop steps per turn; zero means unlimited. |
+| `max_consecutive_tool_failures` | 3 | items | 1 to 10000 | Consecutive identical tool failures allowed before refusing the next duplicate. |
+| `verification_reminders` | 1 | items | 0 to 8 | Times a turn that changed files without a check afterwards is asked to verify. |
+| `session_spend_cents` | off | cents | 1 to unbounded | Estimated spend at which an interactive session stops sending requests. |
+| `max_tool_result_bytes` | 32768 | bytes | 0 to unbounded | Bytes retained from one tool result before spilling. |
+| `max_turn_result_bytes` | 8388608 | bytes | 0 to unbounded | Tool-result bytes one turn retains across its steps. |
+| `skill_catalog_bytes` | 32768 | bytes | 0 to unbounded | Combined size of the skill catalog placed in the prompt. |
+| `skill_description_bytes` | 256 | bytes | 0 to unbounded | Size of one skill description in the catalog. |
+| `skill_file_bytes` | 1048576 | bytes | 0 to unbounded | Largest skill file that may be loaded. |
+| `mcp_description_bytes` | 1024 | bytes | 0 to unbounded | Size of one MCP tool description. |
+| `mcp_search_result_bytes` | 1048576 | bytes | 0 to unbounded | Bytes of one MCP server's tool listing read at connection. |
+| `mcp_server_instructions_bytes` | 2048 | bytes | 0 to unbounded | Instructions accepted from one MCP server. |
+| `mcp_selected_schema_bytes` | 65536 | bytes | 0 to unbounded | Schema size for one explicitly selected MCP tool. |
+| `project_instruction_file_bytes` | 65536 | bytes | 0 to unbounded | Size of one project instruction file. |
+| `project_instructions_total_bytes` | 131072 | bytes | 0 to unbounded | Combined size of all applicable project instructions. |
+| `repository_map_bytes` | 4096 | bytes | 0 to unbounded | Rendered Rust repository symbol map bytes; zero disables it. |
+| `image_adapter_output_bytes` | 20480 | bytes | 0 to unbounded | Text produced by an image analysis adapter. |
+| `command_output_bytes` | 32768 | bytes | 0 to unbounded | Bytes retained from one command's output. |
+| `read_file_lines` | 2000 | items | 0 to unbounded | Lines returned by one file read. |
+| `read_file_line_bytes` | 2000 | bytes | 0 to unbounded | Bytes per line before truncation in a file read. |
+| `list_entries` | 1000 | items | 0 to unbounded | Entries returned by one listing or glob. |
+| `parallel_tool_calls` | 8 | items | 1 to 64 | Tool calls executed concurrently within one step. |
+| `subagent_children` | 256 | items | 0 to 4096 | Subagent children one parent session may register. |
+| `provider_head_timeout_ms` | 120000 | ms | 1000 to 3600000 | Time to wait for a model response head. |
+| `provider_idle_timeout_ms` | 300000 | ms | 1000 to 3600000 | Silence allowed once a model response has started streaming. |
+| `provider_request_timeout_ms` | 600000 | ms | 1000 to 7200000 | Total time allowed for one model request attempt. |
+| `provider_max_attempts` | 10 | items | 1 to 20 | Provider attempts before the turn fails. |
+| `acp_permission_timeout_ms` | 120000 | ms | 0 to unbounded | Time allowed for a client to answer an ACP permission request. |
+| `mcp_operation_timeout_ms` | 60000 | ms | 0 to unbounded | Time allowed for one MCP operation. |
+| `mcp_startup_timeout_ms` | 30000 | ms | 0 to unbounded | Time allowed for an MCP server to start and be discovered. |
+| `mcp_restart_limit` | 1 | items | 0 to 10 | Automatic restarts permitted for a local MCP server. |
+| `review_context_bytes` | 8192 | bytes | 0 to unbounded | Current-turn tool output shown to the safety reviewer. |
+| `review_holds_per_turn` | 64 | items | 0 to unbounded | Safety review holds permitted in one turn. |
+| `review_timeout_ms` | 30000 | ms | 0 to unbounded | Time allowed for one safety review request. |
+| `compaction_trigger_percent` | 80 | percent | 10 to 99 | Compaction trigger as a percentage of usable input. |
+| `context_cap_tokens` | 256000 | items | 0 to 100000000 | Largest context window used for the compaction ceiling, in tokens. Zero turns the cap off. |
+| `compaction_keep_tokens` | 20000 | items | 0 to 1000000 | Newest conversation kept verbatim by compaction, in estimated tokens. |
+| `web_fetch_redirects` | 5 | items | 0 to 20 | Redirects followed by one web fetch. |
+| `web_fetch_bytes` | 1048576 | bytes | 0 to unbounded | Bytes returned by one web fetch. |
+| `web_fetch_timeout_ms` | 30000 | ms | 0 to unbounded | Time allowed for one web fetch. |
+| `web_search_results` | 10 | items | 0 to unbounded | Sources returned by one web search. |
+| `vision_batch_images` | 8 | items | 1 to 16 | Images analysed in one vision request. |
+| `additional_directories` | 16 | items | 0 to 64 | Additional workspace roots permitted. |
+| `prompt_history_bytes` | 1048576 | bytes | 0 to unbounded | Prompt history size before compaction. |
+| `steering_queue_depth` | 64 | items | 0 to unbounded | Messages accepted into a steering queue for one turn. |
+
+<!-- https://rune.heyaadi.com/docs/providers.html -->
+
+# Providers
+
+Each preset names an endpoint and the variable its key is read from. `rune connect <name>` connects one; `rune connect` alone chooses from a list. The configuration shown is the smallest file that selects the preset.
+
+## anthropic
+
+Anthropic Messages API. Dialect: `anthropic`. Direct from the model vendor; API key.
+
+```text
+rune connect anthropic
+```
+
+- Endpoint: `https://api.anthropic.com`.
+- Key variable: `ANTHROPIC_API_KEY`.
+
+```text
+provider = "anthropic"
+
+[models]
+anthropic = "<model id>"
+```
+
+## openai
+
+OpenAI Responses API. Dialect: `responses`. Direct from the model vendor; API key.
+
+```text
+rune connect openai
+```
+
+- Endpoint: `https://api.openai.com/v1`.
+- Key variable: `OPENAI_API_KEY`.
+
+```text
+provider = "openai"
+
+[models]
+openai = "<model id>"
+```
+
+## gemini
+
+Google Gemini Generate Content API. Dialect: `gemini`. Direct from the model vendor; API key.
+
+```text
+rune connect gemini
+```
+
+- Endpoint: `https://generativelanguage.googleapis.com/v1beta`.
+- Key variable: `GEMINI_API_KEY`.
+
+```text
+provider = "gemini"
+
+[models]
+gemini = "<model id>"
+```
+
+## deepseek
+
+DeepSeek API, OpenAI-compatible. Dialect: `chat_completions`. Direct from the model vendor; API key.
+
+```text
+rune connect deepseek
+```
+
+- Endpoint: `https://api.deepseek.com`.
+- Key variable: `DEEPSEEK_API_KEY`.
+
+```text
+provider = "deepseek"
+
+[models]
+deepseek = "<model id>"
+```
+
+## zai
+
+Z.ai GLM models, OpenAI-compatible. Dialect: `chat_completions`. Direct from the model vendor; API key.
+
+```text
+rune connect zai
+```
+
+- Endpoint: `https://api.z.ai/api/paas/v4`.
+- Key variable: `ZAI_API_KEY`.
+
+```text
+provider = "zai"
+
+[models]
+zai = "<model id>"
+```
+
+## moonshot
+
+Moonshot Kimi models, OpenAI-compatible. Dialect: `chat_completions`. Direct from the model vendor; API key.
+
+```text
+rune connect moonshot
+```
+
+- Endpoint: `https://api.moonshot.ai/v1`.
+- Key variable: `MOONSHOT_API_KEY`.
+
+```text
+provider = "moonshot"
+
+[models]
+moonshot = "<model id>"
+```
+
+## minimax
+
+MiniMax models, OpenAI-compatible. Dialect: `chat_completions`. Direct from the model vendor; API key.
+
+```text
+rune connect minimax
+```
+
+- Endpoint: `https://api.minimax.io/v1`.
+- Key variable: `MINIMAX_API_KEY`.
+
+```text
+provider = "minimax"
+
+[models]
+minimax = "<model id>"
+```
+
+## xai
+
+xAI Grok models, OpenAI-compatible. Dialect: `chat_completions`. Direct from the model vendor; API key.
+
+```text
+rune connect xai
+```
+
+- Endpoint: `https://api.x.ai/v1`.
+- Key variable: `XAI_API_KEY`.
+
+```text
+provider = "xai"
+
+[models]
+xai = "<model id>"
+```
+
+## groq
+
+Groq hosted open models, OpenAI-compatible. Dialect: `chat_completions`. Direct from the model vendor; API key.
+
+```text
+rune connect groq
+```
+
+- Endpoint: `https://api.groq.com/openai/v1`.
+- Key variable: `GROQ_API_KEY`.
+
+```text
+provider = "groq"
+
+[models]
+groq = "<model id>"
+```
+
+## mistral
+
+Mistral models, OpenAI-compatible. Dialect: `chat_completions`. Direct from the model vendor; API key.
+
+```text
+rune connect mistral
+```
+
+- Endpoint: `https://api.mistral.ai/v1`.
+- Key variable: `MISTRAL_API_KEY`.
+
+```text
+provider = "mistral"
+
+[models]
+mistral = "<model id>"
+```
+
+## openrouter
+
+OpenRouter, many vendors behind one key. Dialect: `chat_completions`. Gateways; API key.
+
+```text
+rune connect openrouter
+```
+
+- Endpoint: `https://openrouter.ai/api/v1`.
+- Key variable: `OPENROUTER_API_KEY`.
+
+```text
+provider = "openrouter"
+
+[models]
+openrouter = "<model id>"
+```
+
+## vercel
+
+Vercel AI Gateway, OpenAI-compatible route. Dialect: `chat_completions`. Gateways; API key.
+
+```text
+rune connect vercel
+```
+
+- Endpoint: `https://ai-gateway.vercel.sh/v1`.
+- Key variable: `AI_GATEWAY_API_KEY`.
+
+```text
+provider = "vercel"
+
+[models]
+vercel = "<model id>"
+```
+
+## opencode
+
+OpenCode Zen, pay-per-use over the OpenAI-compatible route. Dialect: `chat_completions`. Gateways; API key.
+
+```text
+rune connect opencode
+```
+
+- Endpoint: `https://opencode.ai/zen/v1`.
+- Key variable: `OPENCODE_API_KEY`.
+
+```text
+provider = "opencode"
+
+[models]
+opencode = "<model id>"
+```
+
+## opencode-go
+
+OpenCode Go, a subscription over the OpenAI-compatible route. Dialect: `chat_completions`. Gateways; API key.
+
+```text
+rune connect opencode-go
+```
+
+- Endpoint: `https://opencode.ai/zen/go/v1`.
+- Key variable: `OPENCODE_API_KEY`.
+
+```text
+provider = "opencode-go"
+
+[models]
+opencode-go = "<model id>"
+```
+
+## chat_completions
+
+Any OpenAI-compatible Chat Completions endpoint. Dialect: `chat_completions`. Any compatible endpoint; API key.
+
+```text
+rune connect chat_completions
+```
+
+- Endpoint: none built in; set `base_url`.
+- Key variable: `OPENAI_API_KEY`.
+
+```text
+provider = "chat_completions"
+base_url = "<endpoint>"
+
+[models]
+chat_completions = "<model id>"
+```
+
+## ollama
+
+Local Ollama models, native discovery and Chat Completions requests. Dialect: `chat_completions`. Local servers; no credential (loopback only).
+
+```text
+rune connect ollama
+```
+
+- Endpoint: `http://127.0.0.1:11434/v1`.
+- No key: the server is reached on this machine only.
+
+```text
+provider = "ollama"
+anonymous = true
+
+[models]
+ollama = "<model id>"
+```
+
+## lmstudio
+
+Local LM Studio server. Dialect: `chat_completions`. Local servers; no credential (loopback only).
+
+```text
+rune connect lmstudio
+```
+
+- Endpoint: `http://127.0.0.1:1234/v1`.
+- No key: the server is reached on this machine only.
+
+```text
+provider = "lmstudio"
+anonymous = true
+
+[models]
+lmstudio = "<model id>"
+```
+
+## llamacpp
+
+Local llama.cpp server. Dialect: `chat_completions`. Local servers; no credential (loopback only).
+
+```text
+rune connect llamacpp
+```
+
+- Endpoint: `http://127.0.0.1:8080/v1`.
+- No key: the server is reached on this machine only.
+
+```text
+provider = "llamacpp"
+anonymous = true
+
+[models]
+llamacpp = "<model id>"
+```
+
+<!-- https://rune.heyaadi.com/docs/keys.html -->
+
+# Key bindings
+
+The keys each action has when the key file does not name it. `rune keys` lists the bindings in force.
+
+| Action | Where | Keys | Does |
+|---|---|---|---|
+| `submit` | editor | `enter` | send the draft |
+| `newline` | editor | `shift+enter`, `ctrl+j`, `alt+enter` | insert a newline |
+| `complete` | editor | `tab` | complete a command, value or path |
+| `queue` | turn | `tab` | queue the draft for after this turn |
+| `pull_queued` | turn | `alt+up` | edit the newest queued message |
+| `interrupt` | turn | `esc` | stop the running turn; with text, press twice |
+| `agents` | turn | `ctrl+x` | list running subagents to view, stop or steer one |
+| `clear` | editor | `esc` | clear the draft; up brings it back; twice when empty rewinds |
+| `history_search` | editor | `ctrl+r` | search earlier prompts |
+| `transcript` | editor | `ctrl+o` | open the transcript, or expand the paste at the caret |
+| `external_editor` | editor | `ctrl+g` | edit the draft in VISUAL, EDITOR, or vi |
+| `mode_cycle` | editor | `shift+tab` | cycle ask, auto and plan |
+| `paste_image` | editor | `ctrl+v`, `alt+v` | attach the image on the clipboard |
+| `help` | editor | `?` | show every key, on an empty draft |
+| `toggle_plan` | editor | `ctrl+t` | show or hide the plan above the prompt |
+| `effort_cycle` | editor | `alt+e` | step through the efforts the model accepts |
+| `model_cycle` | editor | `ctrl+p` | switch to the next model in model_cycle, else the one used before |
+| `word_left` | editor | `alt+b`, `ctrl+b`, `alt+left` | move one word left |
+| `word_right` | editor | `alt+f`, `ctrl+f`, `alt+right` | move one word right |
+| `kill_word_back` | editor | `ctrl+w`, `alt+backspace` | cut the word before the caret |
+| `kill_word_forward` | editor | `alt+d` | cut the word after the caret |
+| `kill_to_line_end` | editor | `ctrl+k` | cut to the end of the line |
+| `kill_to_line_start` | editor | `ctrl+u` | cut to the start of the line |
+| `yank` | editor | `ctrl+y` | insert the last cut text |
+| `yank_pop` | editor | `alt+y` | cycle earlier cuts after a yank |
+| `undo` | editor | `ctrl+_`, `ctrl+7` | undo a draft edit |
+| `redo` | editor | `alt+r` | redo a draft edit |
+| `line_start` | editor | `home`, `ctrl+a` | start of the line; again for the draft |
+| `line_end` | editor | `end`, `ctrl+e` | end of the line; again for the draft |
+| `viewer_close` | viewer | `q`, `esc`, `ctrl+o`, `ctrl+d` | close the transcript |
+| `approve_once` | approval | `y` | run the action once |
+| `approve_session` | approval | `a` | allow the action for this session |
+| `approve_always` | approval | `p` | always allow the action in this project |
+| `deny` | approval | `n`, `esc` | deny the action |
+| `deny_with_message` | approval | `tab` | deny and tell the model what to do instead |
+| `viewer_search` | viewer | `/` | search the transcript |
+| `viewer_next` | viewer | `n` | go to the next match |
+| `viewer_previous` | viewer | `shift+n` | go to the previous match |
+| `viewer_expand` | viewer | `e` | expand or collapse the selected entry |
+| `viewer_expand_all` | viewer | `shift+e` | expand every entry, or collapse them all |
+| `viewer_pager` | viewer | `v` | open the whole transcript in a pager |
+
+<!-- https://rune.heyaadi.com/docs/troubleshooting.html -->
+
+# Troubleshooting
+
+`rune doctor` runs these checks in this order and prints `ok`, `warning`, `problem` or `skipped` for each, with a fix for anything wrong.
+
+| Check | Looks at | Fix |
+|---|---|---|
+| version | the running binary | nothing to fix |
+| workspace | the directory rune runs in | run rune from a directory |
+| state root | where sessions and settings are kept | make the directory writable |
+| legacy state | an older state layout | move what you need into the state root |
+| update | whether a newer release exists | run rune upgrade |
+| terminal | colours, keys and clipboard of this terminal | use a terminal with the missing feature |
+| configuration | every configuration layer | fix or remove the named key |
+| provider | the endpoint, the key and the model | run rune connect |
+| limits | limits changed from their defaults | run rune limits to see each source |
+| reviewer | the model auto mode reviews actions with | set review_model to a served model |
+| sandbox | what can restrict commands on this host | install the named sandbox helper |
+| network | whether commands may use the network | set shell_network or use /network |
+| git | git, which undo of command changes needs | install git |
+| checkpoints | the checkpoint store for this workspace | run rune sessions prune |
+| mcp | every enabled MCP server | fix the server or run rune mcp login |
+| tools | command tools and the file each is defined in | fix the named definition or run rune projects approve |
+| shell | the shell commands run through | set SHELL |
+| disk | free space where sessions are kept | free space |
+| proxy | proxy variables in the environment | unset a proxy that is wrong |
+| certificates | the certificate roots requests trust | set SSL_CERT_FILE |
+
+<!-- https://rune.heyaadi.com/docs/benchmarks.html -->
+
+# Benchmarks
+
+No results are published yet.
+
+<!-- https://rune.heyaadi.com/docs/embedding.html -->
+
+# Embedding
+
+Rune runs inside other programs as well as in a terminal. Every route below runs the same turn loop, tools, permission rules and session records as the `rune` command, so what a program gets is what a person at the prompt gets.
+
+| Route | For | Speaks |
+|---|---|---|
+| `rune ask --json` or `--jsonl` | Scripts, CI jobs, batch runs | One JSON result, or one JSON record per event |
+| `rune rpc` (also `rune acp`) | Editors and programs in any language | JSON-RPC 2.0 over standard input and output |
+| Python package `rune_agent` | Python programs with tools written in Python | `rune rpc` underneath |
+| Node session API | JavaScript programs with tools written in JavaScript | `rune rpc` underneath |
+| Rust crate `rune-sdk` | Rust programs, in process | Rust types |
+| C library `rune_capi` | C, C#, Swift, Go, Zig, Python `ctypes`, in process | The `rune rpc` messages, through a callback |
+| `@rune-sh/web`, the browser package in `packaging/wasm` | Web pages and Node, with an in-memory workspace | JavaScript calls and events |
+
+## One command per job
+
+`rune ask` runs one prompt and exits. `--json` prints one result with the answer, the steps, the tokens, the cost when prices are known, each tool call with its status, and whether a check ran after the last change. `--jsonl` prints a record per event as it happens, each stamped with `t_ms`. Exit status 0 means the model finished, 3 means a limit ended the run with usable output, 1 means it failed.
+
+```text
+rune ask --json --max-steps 40 --max-cost 0.50 "Fix the failing test in tests/test_parser.py"
+```
+
+## A protocol for any language
+
+`rune rpc` serves the Agent Client Protocol, version 1. A client opens sessions, sends prompts, receives `session/update` notifications as text, tool calls and plans arrive, and answers `session/request_permission`. Rune adds a few methods under `_rune/`:
+
+- tools the client runs itself, declared in `_meta.rune.tools` on `session/new`, `session/load` or `session/resume` and called back with `_rune/tool/call`;
+- `_rune/session/steer` to add a message to a running turn;
+- `_rune/session/state` to read a session's messages, usage and mode;
+- `_rune/session/fork` to start a new session from an existing one.
+
+`initialize` lists these under `_meta.rune`, so a client can check before it relies on them. MCP servers the client declares, over stdio, HTTP or SSE, are connected for that session.
+
+## Python
+
+```text
+from rune_agent import Rune, tool
+
+@tool(read_only=True)
+def lookup_ticket(id: str) -> str:
+    """Look a ticket up by its id, such as T-7, and return its status and summary."""
+    return TICKETS[id]
+
+with Rune() as rune:
+    session = rune.session(tools=[lookup_ticket])
+    result = session.prompt("Is T-7 still open?")
+    print(result.text)
+```
+
+The decorator builds the tool's schema from the function's signature and docstring. A read-only tool may run alongside other reads; any other tool asks for approval the way built-in tools do.
+
+## Node
+
+```text
+import { createRune, tool } from "@rune-sh/node";
+
+const postComment = tool({
+  name: "postComment",
+  description: "Leave a review comment on one line of a changed file.",
+  parameters: { type: "object", properties: { file: { type: "string" }, line: { type: "integer" },
+    body: { type: "string" } }, required: ["file", "line", "body"] },
+  readOnly: true,
+  execute: ({ file, line, body }) => comments.push({ file, line, body }),
+});
+
+const rune = await createRune({ cwd: repository });
+const session = await rune.session({ cwd: repository, tools: [postComment] });
+const result = await session.prompt("Review the pending changes and comment on each defect.");
+await rune.close();
+```
+
+## In process
+
+`rune-sdk` gives a Rust program an `Agent` with host tools, streamed events, steering of a running turn and the same permission rules. `rune_capi` builds a shared and a static library from the same server `rune rpc` runs: `rune_open` takes the provider settings as JSON, `rune_send` hands it one message, and a callback receives every message it writes. `include/rune.h` documents who owns each pointer.
+
+## In the browser
+
+`@rune-sh/web` (in `packaging/wasm`) runs the same turn loop compiled to WebAssembly, about 2.2 MiB. `createAgent` takes a `fetch` for the model endpoint, the workspace files, tools written in JavaScript and extra instructions, and returns an agent whose `prompt` streams events and whose `files()` returns the workspace after the edits. Node needs WebAssembly promise integration (Node 24 with `--experimental-wasm-jspi`).
+
+## Extending without a plugin runtime
+
+Rune has no plugin runtime inside the binary. It is extended at process boundaries: MCP servers, command tools (a program that reads its arguments as JSON on standard input and writes its result), hooks that run at points of a session, skills, agent profiles, and the protocol above.
+
+<!-- https://rune.heyaadi.com/docs/use-cases.html -->
+
+# Use cases
+
+Each of these runs as written; the ones in `examples/` are run by Rune's test suite against a scripted endpoint.
+
+| Use | How | Where |
+|---|---|---|
+| Fix failing tests in CI | `rune ask --json` in a workflow, the session record uploaded | `examples/ci/fix-failing-tests.yml` |
+| Review changes before a commit | An advisory git hook that runs `rune review` with a spending limit | `examples/hooks/pre-commit` |
+| A review bot | A Node program with a `postComment` tool that prints the comments as JSON | `examples/node/review-bot.mjs` |
+| A support bot | A Python session with a `lookup_ticket` tool | `examples/python/ticket_bot.py` |
+| Fix tests from a script | A Python session with a read-only notes tool, streaming its answer | `examples/python/fix_tests.py` |
+| The same change across many repositories | One bounded `rune ask --json` per repository | `examples/batch/each-repo.sh` |
+| The agent inside an editor | `rune acp` as an Agent Client Protocol agent | `examples/acp/` |
+| An agent inside your own program | The Rust SDK with a host tool | `crates/rune-sdk/examples/host_tool.rs` |
+| An agent from C, C#, Swift or Go | The C library and its header | `crates/rune-capi/include/rune.h` |
+
+## Bounding a run
+
+Unattended runs set their own limits: `--max-steps N`, `--max-cost DOLLARS`, `--timeout SECONDS`. A run stopped by a limit exits 3 and still reports what it did. In `auto` mode an action no rule decides goes to a reviewer model that clears or holds it, and a command that destroys data is never cleared that way.
+
+## Reading what a run did
+
+`--json` reports the steps, the tokens and cost, every tool call with its status and action, the notes the harness added, whether a check ran after the last change, and the files changed. A saved session can be exported as one HTML page with `rune session export <id> --html` and attached to an issue.
+
+## Continuing after an interruption
+
+A run killed part way can be continued: `rune ask --continue-turn last` finishes the turn without running finished tool calls again.
+
+<!-- https://rune.heyaadi.com/docs/network.html -->
+
+# Network
+
+This page lists every network destination Rune can contact, when it does, what it sends, and the setting that turns it off. Rune has no telemetry and no analytics. It sends no usage reports, crash reports, identifiers or pings to its authors or to anyone else, and it has no account and no hosted service. Everything below happens because you configured it or because a model turn asked for it.
+
+| Destination | When | What is sent | Turn it off |
+|---|---|---|---|
+| The model provider you configured | Each model request | Prompts, the conversation, the files and command output the model reads, your key | `offline = true` (a loopback endpoint still works) |
+| `lite.duckduckgo.com` | The model calls `web_search` | The search query | `web_tools = false`, `RUNE_WEB_TOOLS=false`, or offline |
+| The URL the model names | The model calls `web_fetch`, after you approve its domain | A GET request for that URL | `web_tools = false`, `RUNE_WEB_TOOLS=false`, or offline |
+| `api.github.com`, `github.com` | Interactive sessions, at most once a day; `rune upgrade` | A GET request with Rune's version in the user agent | `auto_upgrade = "off"`, `RUNE_AUTO_UPGRADE=off`, or offline |
+| `models.dev` | No cached catalog, or the cache is a day old | A GET request for the public catalog | `model_catalog = false`, offline, or a provider the catalog does not describe |
+| MCP servers you configured | Starting, checking or calling an approved server | Tool calls and their arguments, and the server's credentials | Disable or remove the server; offline skips remote servers |
+| `rune.heyaadi.com`, `github.com` | You run an install script | Requests for the script, the archive and `SHA256SUMS` | Install from a downloaded archive or from source |
+
+Requests use the proxy named by `https_proxy`, `all_proxy` or `http_proxy` (or their upper-case spellings), except for hosts in `NO_PROXY` and loopback hosts. Requests that Rune makes for its own purposes (web tools, the update check, the catalog) send the user agent `Mozilla/5.0 (compatible; rune/<version>; +https://github.com/AadiXC0DE/Rune)`, which names the program and its version and nothing about you.
+
+## Model providers
+
+Rune talks to one provider: the one you connected with `rune connect` or named in the configuration. A fresh install has none and contacts no provider. The presets point at these hosts:
+
+| Preset | Host |
+|---|---|
+| `anthropic` | `api.anthropic.com` |
+| `openai` | `api.openai.com` |
+| `gemini` | `generativelanguage.googleapis.com` |
+| `deepseek` | `api.deepseek.com` |
+| `zai` | `api.z.ai` |
+| `moonshot` | `api.moonshot.ai` |
+| `minimax` | `api.minimax.io` |
+| `xai` | `api.x.ai` |
+| `groq` | `api.groq.com` |
+| `mistral` | `api.mistral.ai` |
+| `openrouter` | `openrouter.ai` |
+| `vercel` | `ai-gateway.vercel.sh` |
+| `opencode`, `opencode-go` | `opencode.ai` |
+| `chat_completions` | The `base_url` you set |
+| `ollama`, `lmstudio`, `llamacpp` | `127.0.0.1` on the server's usual port |
+
+A `base_url` in the configuration replaces the preset's host. Rune also recognizes a few regional hosts (`open.bigmodel.cn`, `api.moonshot.cn`, `dashscope.aliyuncs.com`, `dashscope-intl.aliyuncs.com`) to adjust the request format when you set one as `base_url`; it never contacts them otherwise.
+
+What the provider receives: the system prompt, the conversation, every tool result the model reads (file contents, command output, fetched pages), images you attach or ask the `vision` tool to read, and your key in a request header. The active key, and the credential variables withheld from commands, are replaced with `[redacted credential]` in tool output before it is sent. All of these go to the same configured endpoint:
+
+- Each turn of a session, `rune ask`, `rune rpc` and `rune acp`.
+- Helper requests: subagents, conversation compaction, the reviewing model in `auto` mode (`review_model`) and image analysis (`vision_model`).
+- `rune models` and `rune connect`, which ask the endpoint for its model list.
+- `rune doctor --provider NAME`, which sends one short tool call.
+- Cache warming, off by default. With `cache_warming = true`, an idle Claude session resends its last request with a one-token output limit every 270 seconds, at most six times, so the provider's prompt cache does not expire.
+
+To stop all provider traffic, set `offline = true`, pass `--offline` or set `RUNE_OFFLINE=true`. A provider at a loopback address (`127.0.0.1`, `localhost` or `::1`) is still reached offline, so a local model keeps working.
+
+## Web search
+
+The web tools are on by default. When the model calls `web_search`, Rune sends one GET request to `lite.duckduckgo.com` with the query in the URL and reads the results page. It runs without asking. The search page needs no key and receives no other data from Rune. A project file cannot turn the web tools on or off; only your user configuration can.
+
+Turn it off with `web_tools = false` in the user configuration, `RUNE_WEB_TOOLS=false`, or offline mode, which removes both web tools.
+
+## Web fetch
+
+When the model calls `web_fetch`, Rune sends a GET request to the URL the model chose. Before it reaches a domain the session has not approved, the terminal asks, because a URL can carry anything the turn has read. `rune ask` refuses it unless a rule allows it or the reviewing model clears it. Each redirect is checked before it is followed. Loopback, private and link-local addresses are refused unless the model asks for `allow_private` and you approve that separately.
+
+Turn it off the same way as search: `web_tools = false`, `RUNE_WEB_TOOLS=false`, or offline mode.
+
+## Update checks
+
+An interactive terminal session checks for a newer release at most once a day. The check is one GET request to `api.github.com` for the latest release of the repository, made in the background with a five second limit; the result is kept in `update-check.json` in the state directory. A newer release is named once. With `auto_upgrade = "install"`, the session downloads it from `github.com` when it ends (GitHub serves the files from its download hosts under `githubusercontent.com`), checks it against the release's `SHA256SUMS`, and replaces the binary.
+
+`rune upgrade` and `rune upgrade --check` make the same requests when you run them. `rune ask`, `rune rpc`, `rune acp` and the libraries never check.
+
+Turn it off with `auto_upgrade = "off"` (or `false`) in the user configuration, `RUNE_AUTO_UPGRADE=off`, or offline mode. Offline, `rune upgrade` refuses to download a release.
+
+## Model catalog
+
+Rune reads context windows, output limits and prices from the public catalog at `models.dev`. It is one GET request for `https://models.dev/api.json`, which carries nothing about you or your configuration. The document is cached as `models-dev.json` in the state directory and used whatever its age. Rune downloads it:
+
+- when it needs a model's limits or prices and nothing is cached, for example in `rune models`, `rune connect`, `rune capabilities` or the model picker;
+- in the background at the start of a session or a `rune ask` run, when the cache is more than a day old and the provider is one the catalog describes;
+- when you run `rune models --refresh`.
+
+A custom `chat_completions` endpoint and the local server presets are not in the catalog, so the background refresh never runs for them. `model_catalog = false` in the user configuration stops the background refresh and the download when nothing is cached; only `rune models --refresh` then fetches the catalog. Offline mode skips every catalog download and uses only the cached copy.
+
+## MCP servers
+
+Rune connects only to the MCP servers declared in your configuration or in a project's `.mcp.json`, and a project's servers only after you approve the project. A disabled server is never contacted.
+
+- A local server (stdio) is a program Rune starts on this machine. What it contacts is up to that program.
+- A remote server (HTTP) receives the requests Rune makes to list and call its tools, with the tool arguments the model chose and the credentials you configured for it.
+
+`rune mcp login <server>` signs in to a remote server that uses OAuth. It posts an initialize request to the server's URL, reads the protected resource metadata (the address the server names, or `/.well-known/oauth-protected-resource` on its origin), then the authorization server's `/.well-known/oauth-authorization-server` document. When the server allows dynamic registration, Rune registers a client at its registration endpoint. Your browser opens the authorization page, the answer comes back to a one-time listener on `127.0.0.1`, and Rune exchanges the code at the token endpoint. Later sessions refresh the token at the same endpoint when it expires. Every one of these addresses comes from the server you configured.
+
+Offline mode skips remote servers, including loopback ones. It does not stop local servers from starting.
+
+## Install scripts
+
+`curl -fsSL https://rune.heyaadi.com/install.sh | sh` and the PowerShell equivalent fetch the script from `rune.heyaadi.com`. The script then downloads the release archive and `SHA256SUMS` from `github.com` (with redirects to GitHub's download hosts), checks the archive, and installs the binary. The npm launcher and the Node binding download the same archive and `SHA256SUMS` from `github.com` the first time they run a version, and keep the binary in a cache. `RUNE_INSTALL_BASE_URL` (and `RUNE_NPM_BASE_URL` for npm and Node) point them at a mirror instead. Nothing else is contacted, and nothing is sent beyond the requests themselves.
+
+## What offline mode blocks
+
+Set `offline = true` in the user configuration, pass `--offline`, or set `RUNE_OFFLINE=true`. Offline mode blocks:
+
+- provider requests to any non-loopback endpoint, including helper requests and model listings;
+- both web tools and image analysis;
+- the update check and `rune upgrade`;
+- catalog downloads;
+- remote MCP servers;
+- network access for sandboxed commands and command tools, overriding `--network` and `shell_network = true`.
+
+It does not block:
+
+- a provider at a loopback address;
+- local MCP servers, which run as you outside the sandbox;
+- hooks you configured, which run as you outside the sandbox;
+- commands run without a sandbox (`--allow-unsandboxed`, `allow_unsandboxed = true`, and Windows, which has no sandbox backend).
+
+Offline mode is enforced where Rune makes each request; it is not a filter on the whole process. To isolate local MCP servers or unsandboxed commands, use an operating system or container network restriction.
+
+## Commands the model runs
+
+Sandboxed commands (macOS and Linux) have no network access unless you allow it with `--network`, `RUNE_NETWORK=1`, `shell_network = true` or `/network on`. Permission modes never grant it. When network access is allowed, or a command runs without a sandbox, it can reach whatever it chooses; those connections are the command's, not Rune's.
+

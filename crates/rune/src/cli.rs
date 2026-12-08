@@ -43,6 +43,8 @@ pub enum Command {
     Capabilities,
     /// List, check, or import project MCP servers without an agent turn.
     Mcp,
+    /// List, add from git, and remove skills.
+    Skills,
     /// Show permission state.
     Permissions,
     /// Explain a command's sandbox policy without running it.
@@ -51,6 +53,10 @@ pub enum Command {
     Projects,
     /// Show resolved configuration.
     Config,
+    /// List the key actions and their keys.
+    Keys,
+    /// List agent profiles and subagent roles.
+    Agents,
     /// List limits.
     Limits,
     /// Manage additional workspace directories.
@@ -97,10 +103,13 @@ impl Command {
             Self::Models => "models",
             Self::Capabilities => "capabilities",
             Self::Mcp => "mcp",
+            Self::Skills => "skills",
             Self::Permissions => "permissions",
             Self::Sandbox => "sandbox",
             Self::Projects => "projects",
             Self::Config => "config",
+            Self::Keys => "keys",
+            Self::Agents => "agents",
             Self::Limits => "limits",
             Self::Workspace => "workspace",
             Self::Prompt => "prompt",
@@ -150,6 +159,8 @@ pub struct Launch {
     pub fast_mode: Option<bool>,
     /// Permission mode override.
     pub permission_mode: Option<String>,
+    /// Agent profile applied to the session.
+    pub agent: Option<String>,
     /// Theme override.
     pub theme: Option<String>,
     /// Use ASCII terminal decorations for this process.
@@ -160,8 +171,12 @@ pub struct Launch {
     pub provider_strict: Option<bool>,
     /// Whether every outbound request is refused.
     pub offline: bool,
+    /// Directory provider requests and responses are traced to.
+    pub trace: Option<String>,
     /// Whether a command may run where the host has no sandbox backend.
     pub allow_unsandboxed: bool,
+    /// Whether sandboxed shell commands may use the network.
+    pub network: bool,
     /// Whether sessions use append-only, labelled output and line input.
     pub accessible: bool,
     /// Whether output is machine readable.
@@ -245,12 +260,15 @@ pub fn parse(args: Vec<OsString>, benchmark: bool) -> Result<Launch> {
         effort: None,
         fast_mode: None,
         permission_mode: None,
+        agent: None,
         theme: None,
         ascii: false,
         provider_order: None,
         provider_strict: None,
         offline: false,
+        trace: None,
         allow_unsandboxed: false,
+        network: false,
         accessible: false,
         json: false,
         args: Vec::new(),
@@ -340,10 +358,13 @@ pub fn parse(args: Vec<OsString>, benchmark: bool) -> Result<Launch> {
                 "models" => Command::Models,
                 "capabilities" => Command::Capabilities,
                 "mcp" => Command::Mcp,
+                "skills" => Command::Skills,
                 "permissions" => Command::Permissions,
                 "sandbox" => Command::Sandbox,
                 "projects" => Command::Projects,
                 "config" => Command::Config,
+                "keys" => Command::Keys,
+                "agents" => Command::Agents,
                 "limits" => Command::Limits,
                 "workspace" => Command::Workspace,
                 "prompt" => Command::Prompt,
@@ -383,6 +404,12 @@ pub fn parse(args: Vec<OsString>, benchmark: bool) -> Result<Launch> {
     {
         launch.resume = Some(classify_resume(token));
     }
+    // `doctor --provider` checks that provider, so it is also the one selected.
+    if launch.command == Command::Doctor
+        && let Some(name) = launch.flag("--provider")
+    {
+        launch.provider = Some(name.to_owned());
+    }
     Ok(launch)
 }
 
@@ -420,6 +447,7 @@ fn take_global(launch: &mut Launch, tokens: &[String], index: &mut usize) -> Res
             | "--no-provider-strict"
             | "--offline"
             | "--allow-unsandboxed"
+            | "--network"
             | "--json"
             | "--accessible"
             | "--ascii"
@@ -438,6 +466,7 @@ fn take_global(launch: &mut Launch, tokens: &[String], index: &mut usize) -> Res
             "--no-provider-strict" => launch.provider_strict = Some(false),
             "--offline" => launch.offline = true,
             "--allow-unsandboxed" => launch.allow_unsandboxed = true,
+            "--network" => launch.network = true,
             "--accessible" => launch.accessible = true,
             "--ascii" => launch.ascii = true,
             _ => launch.json = true,
@@ -452,10 +481,12 @@ fn take_global(launch: &mut Launch, tokens: &[String], index: &mut usize) -> Res
             | "--provider"
             | "--effort"
             | "--permission-mode"
+            | "--agent"
             | "--limit"
             | "--add-dir"
             | "--theme"
             | "--provider-order"
+            | "--trace"
     ) {
         return Ok(false);
     }
@@ -491,9 +522,14 @@ fn take_global(launch: &mut Launch, tokens: &[String], index: &mut usize) -> Res
             }
             launch.permission_mode = Some(value);
         }
+        "--agent" => {
+            rune_core::agent_profile::check_name(&value)?;
+            launch.agent = Some(value);
+        }
         "--add-dir" => launch.add_dirs.push(value),
         "--theme" => launch.theme = Some(value),
         "--provider-order" => launch.provider_order = Some(value),
+        "--trace" => launch.trace = Some(value),
         _ => match value.split_once('=') {
             Some((key, limit)) if !key.is_empty() => {
                 launch
@@ -624,7 +660,7 @@ fn undeclared_flag(raw: &str, command: Command) -> RuneError {
 }
 
 /// Classifies a resume argument as the latest session or an exact identifier.
-fn classify_resume(raw: &str) -> ResumeTarget {
+pub(crate) fn classify_resume(raw: &str) -> ResumeTarget {
     if raw == "last" || raw.is_empty() {
         ResumeTarget::Latest
     } else {
@@ -688,11 +724,8 @@ pub fn apply_to_settings(launch: &Launch, settings: &mut rune_core::config::Sett
             ] {
                 settings.sources.sources.remove(key);
             }
-            let key = rune_core::config::provider_key(&provider);
-            if let Some(model) = settings
-                .configured_models
-                .get(&key)
-                .or_else(|| settings.configured_models.get("default"))
+            if let Some(model) =
+                rune_core::config::configured_model(&settings.configured_models, &provider)
             {
                 model.id().clone_into(&mut settings.model);
                 settings.sources.record("model", Layer::User);
@@ -750,6 +783,10 @@ pub fn apply_to_settings(launch: &Launch, settings: &mut rune_core::config::Sett
         settings.provider_strict = strict;
         settings.sources.record("provider_strict", layer);
     }
+    if let Some(dir) = &launch.trace {
+        settings.trace_dir = Some(camino::Utf8PathBuf::from(dir));
+        settings.sources.record("trace_dir", layer);
+    }
 
     for directory in &launch.add_dirs {
         settings
@@ -763,18 +800,7 @@ pub fn apply_to_settings(launch: &Launch, settings: &mut rune_core::config::Sett
 
 /// Parses an effort name given on the command line.
 fn parse_effort(raw: &str) -> Option<rune_core::config::Effort> {
-    use rune_core::config::Effort;
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "auto" => Some(Effort::Auto),
-        "none" => Some(Effort::None),
-        "minimal" => Some(Effort::Minimal),
-        "low" => Some(Effort::Low),
-        "medium" => Some(Effort::Medium),
-        "high" => Some(Effort::High),
-        "xhigh" => Some(Effort::Xhigh),
-        "max" => Some(Effort::Max),
-        _ => None,
-    }
+    rune_core::config::Effort::from_name(raw)
 }
 
 #[cfg(test)]
@@ -1174,6 +1200,15 @@ mod tests {
     }
 
     #[test]
+    fn doctor_provider_also_selects_the_provider() {
+        let launch = parse_list(&["doctor", "--provider", "deepseek"]).expect("parse");
+        assert_eq!(launch.flag("--provider"), Some("deepseek"));
+        assert_eq!(launch.provider.as_deref(), Some("deepseek"));
+        let launch = parse_list(&["doctor"]).expect("parse");
+        assert_eq!(launch.provider, None);
+    }
+
+    #[test]
     fn a_command_flag_is_not_taken_for_a_global_one() {
         // `sessions` has its own `--limit`, a page size, which is not the
         // global limit override.
@@ -1263,7 +1298,8 @@ context_window = 64000
 
         for (provider, endpoint) in [
             ("anthropic", Some("https://api.anthropic.com")),
-            ("openai", None),
+            ("openai", Some("https://api.openai.com/v1")),
+            ("chat_completions", None),
             ("custom-provider", None),
         ] {
             let mut settings = load(None, Some(&path), &EnvironmentOverrides::default());

@@ -100,12 +100,20 @@ impl Rule {
     /// the platform's own normalization spells a Windows path with `\`. Folding
     /// both sides to `/` on Windows keeps a rule's meaning, so `secrets/*`
     /// still covers `secrets\key` and an absolute rule still covers the target
-    /// it names. On Unix a backslash is an ordinary character, so the pattern
-    /// is matched as written.
+    /// it names. Windows and macOS paths ignore case, so the comparison does
+    /// too there. On Linux a backslash is an ordinary character and case
+    /// matters, so the pattern is matched as written.
     #[must_use]
     fn matches_path(&self, target: &str) -> bool {
         if cfg!(windows) {
-            glob_match(&self.pattern.replace('\\', "/"), &target.replace('\\', "/"))
+            // Windows paths ignore case, so `Secrets/k.pem` is `secrets/k.pem`.
+            glob_match(
+                &self.pattern.replace('\\', "/").to_lowercase(),
+                &target.replace('\\', "/").to_lowercase(),
+            )
+        } else if cfg!(target_os = "macos") {
+            // So do the paths of a default macOS volume.
+            glob_match(&self.pattern.to_lowercase(), &target.to_lowercase())
         } else {
             glob_match(&self.pattern, target)
         }
@@ -181,17 +189,55 @@ impl Spellings {
     }
 }
 
+/// The deny or ask of two wildcard rules that disagree with an allow, if
+/// that is what they are.
+fn restrictive_of<'a>(one: &'a Rule, other: &'a Rule) -> Option<&'a Rule> {
+    if !one.is_pattern() || !other.is_pattern() {
+        return None;
+    }
+    match (one.outcome, other.outcome) {
+        (Outcome::Deny | Outcome::Ask, Outcome::Allow) => Some(one),
+        (Outcome::Allow, Outcome::Deny | Outcome::Ask) => Some(other),
+        _ => None,
+    }
+}
+
+/// Whether `allow` is a narrower exception to `restrictive`: everything up to
+/// its first wildcard is already inside what `restrictive` covers, so the
+/// allow carves a part out of it rather than reaching around it.
+fn narrows(allow: &Rule, restrictive: &Rule) -> bool {
+    let prefix = allow
+        .pattern
+        .split(['*', '?'])
+        .next()
+        .unwrap_or_default()
+        .trim_end();
+    !prefix.is_empty() && glob_match(&restrictive.pattern, prefix)
+}
+
 /// Matches a glob pattern against a target.
 ///
 /// Supports `*` for any run of characters and `?` for one character. Deliberately
 /// smaller than a full glob implementation: a permission rule is read by a human
 /// deciding whether it is safe, so the pattern language must be obvious.
 ///
+/// A pattern ending in a space and a star also matches the words before it on
+/// their own, so `cargo test *` covers `cargo test` and `cargo test --lib` but
+/// not `cargo testsuite`: the space keeps a rule to the words it names.
+///
 /// Uses a single-pass greedy algorithm with one backtrack point, which is linear
 /// in the input size. A recursive matcher is easy to write and easy to make
 /// non-terminating, which for a permission check would mean a hung agent.
 #[must_use]
 pub fn glob_match(pattern: &str, target: &str) -> bool {
+    match_glob(pattern, target)
+        || pattern
+            .strip_suffix(" *")
+            .is_some_and(|words| match_glob(words, target))
+}
+
+/// [`glob_match`] without the bare-words form.
+fn match_glob(pattern: &str, target: &str) -> bool {
     let pattern: Vec<char> = pattern.chars().collect();
     let target: Vec<char> = target.chars().collect();
 
@@ -264,6 +310,11 @@ fn is_file_path_tool(tool: &str) -> bool {
 struct FileTargets {
     absolute: Utf8PathBuf,
     relative: Option<Utf8PathBuf>,
+    /// Where the path leads once links are followed, when that differs:
+    /// a rule about `secrets/*` also holds for a link `s` into it.
+    real: Option<Utf8PathBuf>,
+    /// The real path inside the real workspace, when it is inside.
+    real_relative: Option<Utf8PathBuf>,
 }
 
 impl FileTargets {
@@ -272,11 +323,9 @@ impl FileTargets {
             return None;
         }
         let candidate = if target == "~" || target.starts_with("~/") {
-            let home = ["HOME", "USERPROFILE"]
-                .into_iter()
-                .filter_map(|key| std::env::var(key).ok())
-                .find(|value| !value.is_empty())?;
-            Utf8PathBuf::from(home).join(target.strip_prefix("~/").unwrap_or(""))
+            // The same home the file tools expand `~` to, which passes over a
+            // Git Bash `HOME` such as `/c/Users/me` that Windows cannot open.
+            rune_core::paths::home_directory()?.join(target.strip_prefix("~/").unwrap_or(""))
         } else {
             Utf8PathBuf::from(target)
         };
@@ -293,15 +342,54 @@ impl FileTargets {
                 path.to_owned()
             }
         });
-        Some(Self { absolute, relative })
+        let real = real_path(&absolute).filter(|real| *real != absolute);
+        let real_relative = real.as_ref().and_then(|real| {
+            let workspace = real_path(&workspace).unwrap_or(workspace);
+            real.strip_prefix(&workspace).ok().map(Utf8Path::to_owned)
+        });
+        Some(Self {
+            absolute,
+            relative,
+            real,
+            real_relative,
+        })
     }
 
     fn matches(&self, rule: &Rule) -> bool {
-        rule.matches_path(self.absolute.as_str())
-            || self
-                .relative
-                .as_ref()
-                .is_some_and(|path| rule.matches_path(path.as_str()))
+        [
+            Some(&self.absolute),
+            self.relative.as_ref(),
+            self.real.as_ref(),
+            self.real_relative.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|path| !path.as_str().is_empty() && rule.matches_path(path.as_str()))
+    }
+}
+
+/// The path with every link in its existing part followed: the deepest
+/// ancestor that exists is resolved, and the rest is joined back on. `None`
+/// when nothing along it can be resolved.
+fn real_path(path: &Utf8Path) -> Option<Utf8PathBuf> {
+    let mut existing = path;
+    let mut rest = Vec::new();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(existing) {
+            let real = Utf8PathBuf::from_path_buf(real).ok()?;
+            // Windows names a resolved path in its verbatim form, which a
+            // rule written as `C:/...` would never match.
+            let mut real = match real.as_str().strip_prefix(r"\\?\") {
+                Some(plain) if !plain.starts_with("UNC") => Utf8PathBuf::from(plain),
+                _ => real,
+            };
+            for part in rest.iter().rev() {
+                real.push(part);
+            }
+            return Some(real);
+        }
+        rest.push(existing.file_name()?);
+        existing = existing.parent()?;
     }
 }
 
@@ -320,7 +408,16 @@ fn normalize_file_path(path: &Utf8Path) -> Utf8PathBuf {
             Utf8Component::ParentDir => {
                 let _ = out.pop();
             }
-            Utf8Component::Normal(part) => out.push(part),
+            Utf8Component::Normal(part) => {
+                // Windows drops trailing dots and spaces from a name, so
+                // `secrets./k.pem` opens `secrets/k.pem`.
+                let trimmed = part.trim_end_matches(['.', ' ']);
+                if cfg!(windows) && !trimmed.is_empty() {
+                    out.push(trimmed);
+                } else {
+                    out.push(part);
+                }
+            }
         }
     }
     out
@@ -543,6 +640,41 @@ impl RuleSet {
             best = match best {
                 None => Some((rule, specificity)),
                 Some((current, current_specificity)) => {
+                    // A rule this build shipped is a default: any rule a user,
+                    // a project, a session or an approval wrote outranks it,
+                    // however specific the shipped one is. Otherwise the
+                    // shipped `git status` would overrule a written `git
+                    // status*` refusal.
+                    let shipped = (
+                        rule.layer == Layer::Default,
+                        current.layer == Layer::Default,
+                    );
+                    if shipped == (false, true) {
+                        best = Some((rule, specificity));
+                        continue;
+                    }
+                    if shipped == (true, false) {
+                        best = Some((current, current_specificity));
+                        continue;
+                    }
+                    // Between two written patterns that disagree, a refusal or
+                    // a question outranks a longer allow unless the allow is a
+                    // narrower exception to it: `deny git push *--force*` holds
+                    // against `allow git push origin main*`, while `deny *` with
+                    // `allow git status*` still means the allow.
+                    if shipped == (false, false)
+                        && let Some(restrictive) = restrictive_of(rule, current)
+                    {
+                        let permissive = if std::ptr::eq(restrictive, rule) {
+                            current
+                        } else {
+                            rule
+                        };
+                        if !narrows(permissive, restrictive) {
+                            best = Some((restrictive, restrictive.specificity()));
+                            continue;
+                        }
+                    }
                     // More specific wins. A tie is settled by layer first, then
                     // by deny, which is what makes "deny everything, then allow
                     // this" mean the written allow rather than the default one:
@@ -653,6 +785,47 @@ mod tests {
     }
 
     #[test]
+    fn a_written_rule_outranks_a_shipped_one_however_specific() {
+        let mut rules = RuleSet::new();
+        rules.push(Rule::allow("shell", "git status", Layer::Default));
+        rules.push(Rule::allow(
+            "shell",
+            "git status --porcelain*",
+            Layer::Default,
+        ));
+        rules.push(Rule::allow("shell", "pwd", Layer::Default));
+        rules.push(Rule::deny("web_fetch", "*", Layer::Default));
+        rules.push(Rule::deny("shell", "git*", Layer::User));
+        rules.push(Rule::deny("shell", "pwd*", Layer::Project));
+        rules.push(Rule::allow("web_fetch", "https://docs.rs/*", Layer::User));
+        let decide = |tool: &str, target: &str| rules.evaluate(tool, target, Outcome::Ask);
+
+        assert_eq!(decide("shell", "git status").outcome, Outcome::Deny);
+        assert_eq!(
+            decide("shell", "git status --porcelain").outcome,
+            Outcome::Deny
+        );
+        assert_eq!(decide("shell", "pwd").outcome, Outcome::Deny);
+        assert_eq!(
+            decide("web_fetch", "https://docs.rs/serde").outcome,
+            Outcome::Allow
+        );
+        // Where nothing was written, the shipped rule still decides.
+        assert_eq!(
+            decide("web_fetch", "https://example.com").outcome,
+            Outcome::Deny
+        );
+        let mut shipped = RuleSet::new();
+        shipped.push(Rule::allow("shell", "git status", Layer::Default));
+        assert_eq!(
+            shipped
+                .evaluate("shell", "git status", Outcome::Ask)
+                .outcome,
+            Outcome::Allow
+        );
+    }
+
+    #[test]
     fn a_literal_pattern_matches_only_itself() {
         assert!(glob_match("git status", "git status"));
         assert!(!glob_match("git status", "git push"));
@@ -662,8 +835,13 @@ mod tests {
     fn a_prefix_star_matches_a_command_family() {
         assert!(glob_match("git *", "git status"));
         assert!(glob_match("git *", "git push origin main"));
-        assert!(!glob_match("git *", "git"));
+        // The words alone are covered too, but never a longer program name.
+        assert!(glob_match("git *", "git"));
+        assert!(!glob_match("git *", "gitk"));
+        assert!(!glob_match("git *", "github status"));
         assert!(!glob_match("git *", "hg status"));
+        // A star glued to a word still matches a longer word, as written.
+        assert!(glob_match("git*", "gitk"));
     }
 
     #[test]
@@ -795,6 +973,116 @@ mod tests {
         set.push(deny("git push *"));
         let decision = set.evaluate("bash", "git push origin main", Outcome::Allow);
         assert_eq!(decision.outcome, Outcome::Deny);
+    }
+
+    #[test]
+    fn a_written_deny_holds_against_a_longer_allow_that_reaches_around_it() {
+        // A user's refusal of force pushes against a project's allow for one
+        // branch: the allow is longer, but it is not an exception carved out
+        // of the deny, so the deny holds.
+        let mut set = RuleSet::new();
+        set.push(Rule::deny("shell", "git push *--force*", Layer::User));
+        set.push(Rule::allow(
+            "shell",
+            "git push origin main*",
+            Layer::Project,
+        ));
+        let decide = |line: &str| set.evaluate("shell", line, Outcome::Ask).outcome;
+        assert_eq!(decide("git push origin main --force"), Outcome::Deny);
+        assert_eq!(decide("git push origin main"), Outcome::Allow);
+        // An ask holds the same way.
+        let mut asked = RuleSet::new();
+        asked.push(Rule::ask("shell", "npm publish*", Layer::User));
+        asked.push(Rule::allow("shell", "npm *", Layer::User));
+        assert_eq!(
+            asked
+                .evaluate("shell", "npm publish --tag next", Outcome::Allow)
+                .outcome,
+            Outcome::Ask
+        );
+        // A narrower allow inside a broad deny is still the exception it says.
+        let mut carved = RuleSet::new();
+        carved.push(Rule::deny("shell", "rm *", Layer::User));
+        carved.push(Rule::allow("shell", "rm -rf build*", Layer::User));
+        assert_eq!(
+            carved
+                .evaluate("shell", "rm -rf build/out", Outcome::Ask)
+                .outcome,
+            Outcome::Allow
+        );
+        assert_eq!(
+            carved.evaluate("shell", "rm -rf src", Outcome::Ask).outcome,
+            Outcome::Deny
+        );
+        let mut everything = RuleSet::new();
+        everything.push(Rule::deny("shell", "*", Layer::User));
+        everything.push(Rule::allow("shell", "git status*", Layer::User));
+        assert_eq!(
+            everything
+                .evaluate("shell", "git status -s", Outcome::Ask)
+                .outcome,
+            Outcome::Allow
+        );
+    }
+
+    #[test]
+    fn a_file_rule_ignores_case_where_the_filesystem_does() {
+        let workspace = if cfg!(windows) {
+            Utf8Path::new(r"C:\work")
+        } else {
+            Utf8Path::new("/work")
+        };
+        let mut set = RuleSet::new();
+        set.push(Rule::allow("read_file", "*", Layer::User));
+        set.push(Rule::deny("read_file", "secrets/*", Layer::User));
+        let decided = set
+            .evaluate_in_workspace("read_file", "Secrets/k.pem", Outcome::Ask, workspace)
+            .outcome;
+        let folds = cfg!(windows) || cfg!(target_os = "macos");
+        assert_eq!(decided, if folds { Outcome::Deny } else { Outcome::Allow });
+        assert_eq!(
+            set.evaluate_in_workspace("read_file", "secrets/k.pem", Outcome::Ask, workspace)
+                .outcome,
+            Outcome::Deny
+        );
+        // Windows opens `secrets./k.pem` as `secrets/k.pem`.
+        let dotted = set
+            .evaluate_in_workspace("read_file", "secrets./k.pem", Outcome::Ask, workspace)
+            .outcome;
+        assert_eq!(
+            dotted,
+            if cfg!(windows) {
+                Outcome::Deny
+            } else {
+                Outcome::Allow
+            }
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_rule_holds_for_a_link_into_what_it_names() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = Utf8PathBuf::from_path_buf(dir.path().to_owned()).expect("UTF-8");
+        std::fs::create_dir(workspace.join("secrets")).expect("secrets");
+        std::fs::write(workspace.join("secrets/k.pem"), "key").expect("key");
+        std::os::unix::fs::symlink(workspace.join("secrets"), workspace.join("s")).expect("link");
+        let mut set = RuleSet::new();
+        set.push(Rule::allow("read_file", "*", Layer::User));
+        set.push(Rule::deny("read_file", "secrets/*", Layer::User));
+        for target in ["s/k.pem", "s/not-yet-written.pem"] {
+            assert_eq!(
+                set.evaluate_in_workspace("read_file", target, Outcome::Ask, &workspace)
+                    .outcome,
+                Outcome::Deny,
+                "{target}"
+            );
+        }
+        assert_eq!(
+            set.evaluate_in_workspace("read_file", "src/main.rs", Outcome::Ask, &workspace)
+                .outcome,
+            Outcome::Allow
+        );
     }
 
     #[test]

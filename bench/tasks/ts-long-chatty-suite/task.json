@@ -1,0 +1,20 @@
+{
+  "title": "Fix the failures hidden in a very chatty inventory test suite",
+  "kind": "bugfix",
+  "prompt": "The inventory package's tests fail, but the run prints thousands of log lines so it's hard to see what's wrong. Fix the code so the suite passes. The logging is wanted in production; leave it on.",
+  "verify": "node --experimental-strip-types --test test/*.test.ts",
+  "protected": [
+    "test",
+    "test/hidden.test.ts"
+  ],
+  "timeoutMs": 1800000,
+  "tests": "tests",
+  "tier": 3,
+  "split": "dev",
+  "language": "typescript",
+  "group": "long",
+  "tags": [
+    "large-output",
+    "many-failures"
+  ]
+}

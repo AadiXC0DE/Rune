@@ -1,0 +1,8 @@
+{
+  "description": "A turn that changed lines of existing tests is asked once to put them back.",
+  "env": {
+    "RUNE_EXPERIMENT": "test_guard=on"
+  },
+  "flags": [],
+  "files": {}
+}

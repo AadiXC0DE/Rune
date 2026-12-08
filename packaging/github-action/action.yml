@@ -1,0 +1,145 @@
+name: Rune
+description: Review a pull request with inline comments, or attempt an issue and open a pull request, with the Rune coding agent.
+author: AadiXC0DE
+branding:
+  icon: check-circle
+  color: gray-dark
+
+inputs:
+  mode:
+    description: "review: review the pull request and comment on it. issue: change the code for the issue and open a pull request."
+    required: true
+  provider:
+    description: Rune provider name, such as anthropic, openai, gemini or chat_completions.
+    required: true
+  model:
+    description: Model identifier for the provider.
+    required: true
+  api-key:
+    description: The provider's API key. Pass it from a secret; it reaches Rune only as an environment variable.
+    required: false
+    default: ""
+  base-url:
+    description: Endpoint for the provider, for chat_completions or a proxy.
+    required: false
+    default: ""
+  max-cost:
+    description: Stop the run once its estimated cost reaches this many US dollars. The model's prices must be known.
+    required: false
+    default: "0.50"
+  timeout:
+    description: Stop the run after this many seconds.
+    required: false
+    default: "900"
+  version:
+    description: Rune version to install, such as 0.2.0, or latest.
+    required: false
+    default: latest
+  instructions-file:
+    description: A file in the repository whose text is added to the prompt. In review mode REVIEW.md is used when this is empty and the file exists.
+    required: false
+    default: ""
+  permission-mode:
+    description: "Rune permission mode: ask, auto or full-access. Empty means ask for review (reads only, nothing that needs approval runs) and auto for issue."
+    required: false
+    default: ""
+  number:
+    description: The pull request or issue number. Empty means the one the triggering event is about.
+    required: false
+    default: ""
+  base-branch:
+    description: Issue mode only. The branch the pull request targets. Empty means the checked-out branch.
+    required: false
+    default: ""
+  sandbox:
+    description: On Linux, install bubblewrap so Rune can sandbox the commands it runs.
+    required: false
+    default: "true"
+  github-token:
+    description: Token used by gh to read the pull request or issue and to post comments, push and open the pull request.
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  stop-reason:
+    description: Why the run stopped, such as end_turn or spend_limit.
+    value: ${{ steps.run.outputs.stop-reason }}
+  exit-code:
+    description: The exit code of rune ask.
+    value: ${{ steps.run.outputs.exit-code }}
+  steps:
+    description: Model steps the run took.
+    value: ${{ steps.run.outputs.steps }}
+  cost:
+    description: Estimated cost in US dollars, empty when unknown.
+    value: ${{ steps.run.outputs.cost }}
+  pr-url:
+    description: Issue mode only. The pull request that was opened.
+    value: ${{ steps.run.outputs.pr-url }}
+
+runs:
+  using: composite
+  steps:
+    - name: Check the runner
+      shell: bash
+      env:
+        RUNE_ACTION_MODE: ${{ inputs.mode }}
+      run: |
+        case "$RUNNER_OS" in
+          Linux | macOS) ;;
+          *) echo "::error::the Rune action runs on Linux and macOS runners"; exit 1 ;;
+        esac
+        case "$RUNE_ACTION_MODE" in
+          review | issue) ;;
+          *) echo "::error::mode must be review or issue"; exit 1 ;;
+        esac
+
+    - name: Install the sandbox helper
+      if: runner.os == 'Linux' && inputs.sandbox == 'true'
+      shell: bash
+      run: |
+        if ! command -v bwrap >/dev/null 2>&1; then
+          sudo apt-get update -q && sudo apt-get install -y -q bubblewrap
+        fi
+        # Ubuntu's AppArmor rule against unprivileged user namespaces blocks
+        # the sandbox; the runner is discarded after the job.
+        if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+          sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0
+        fi
+
+    - name: Install Rune
+      shell: bash
+      env:
+        RUNE_ACTION_VERSION: ${{ inputs.version }}
+      run: |
+        dir="$RUNNER_TEMP/rune-bin"
+        set -- --dir "$dir"
+        if [ -n "$RUNE_ACTION_VERSION" ] && [ "$RUNE_ACTION_VERSION" != latest ]; then
+          set -- "$@" --version "$RUNE_ACTION_VERSION"
+        fi
+        # The install script checks the archive against the release's SHA256SUMS.
+        sh "$GITHUB_ACTION_PATH/../../scripts/install.sh" "$@"
+        echo "$dir" >> "$GITHUB_PATH"
+
+    - name: Run Rune
+      id: run
+      shell: bash
+      env:
+        RUNE_ACTION_MODE: ${{ inputs.mode }}
+        RUNE_ACTION_NUMBER: ${{ inputs.number }}
+        RUNE_ACTION_INSTRUCTIONS: ${{ inputs.instructions-file }}
+        RUNE_ACTION_PERMISSION_MODE: ${{ inputs.permission-mode }}
+        RUNE_ACTION_MAX_COST: ${{ inputs.max-cost }}
+        RUNE_ACTION_TIMEOUT: ${{ inputs.timeout }}
+        RUNE_ACTION_BASE_BRANCH: ${{ inputs.base-branch }}
+        RUNE_ACTION_API_KEY: ${{ inputs.api-key }}
+        RUNE_PROVIDER: ${{ inputs.provider }}
+        RUNE_MODEL: ${{ inputs.model }}
+        RUNE_BASE_URL: ${{ inputs.base-url }}
+        GH_TOKEN: ${{ inputs.github-token }}
+        GH_REPO: ${{ github.repository }}
+      run: |
+        if [ -n "$RUNE_ACTION_API_KEY" ]; then
+          echo "::add-mask::$RUNE_ACTION_API_KEY"
+        fi
+        bash "$GITHUB_ACTION_PATH/scripts/run.sh"

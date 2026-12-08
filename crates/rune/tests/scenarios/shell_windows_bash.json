@@ -1,0 +1,33 @@
+{
+  "prompt": "Shout hello from the shell.",
+  "workspace": "workspaces/readme_only.json",
+  "turns": [
+    {
+      "tool_calls": [
+        {
+          "id": "b1",
+          "name": "shell",
+          "arguments": {
+            "action": "run",
+            "command": "echo bash-ok | tr a-z A-Z"
+          }
+        }
+      ]
+    },
+    {
+      "text": "Shouted."
+    }
+  ],
+  "expect": {
+    "exit_code": 0,
+    "stop_reason": "end_turn",
+    "requests": 2,
+    "result_contains": [
+      {
+        "call": "b1",
+        "text": "BASH-OK"
+      }
+    ],
+    "any_request_contains": ["bash"]
+  }
+}

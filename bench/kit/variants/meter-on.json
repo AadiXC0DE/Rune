@@ -1,0 +1,8 @@
+{
+  "description": "A line after each step's tool results with the step, context, tokens, cost and time.",
+  "env": {
+    "RUNE_EXPERIMENT": "meter=on"
+  },
+  "flags": [],
+  "files": {}
+}

@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 use ureq::unversioned::transport::{Buffers, ConnectionDetails, Connector, NextTimeout, Transport};
 
 use super::{STREAM_CHUNK_BYTES, STREAM_CHUNKS_AHEAD, STREAM_POLL};
+use crate::error::{FailureKind, NetError, NetResult};
+use crate::fetch::{Fetch, FetchRequest, FetchResponse};
 
 #[derive(Debug, Default)]
 struct Control {
@@ -103,6 +105,55 @@ impl<T: Transport> Transport for StreamTransport<T> {
     fn is_tls(&self) -> bool {
         self.0.is_tls()
     }
+}
+
+/// Sends a request on a helper thread, so a cancellation is noticed while the
+/// response head is still awaited.
+///
+/// The helper installs the same control the body reader uses, so the socket
+/// wait below TLS returns within one poll once the caller cancels. A client
+/// that does not send through that socket transport cannot be interrupted, and
+/// its send is waited for as it always was. A response that arrives after the
+/// cancellation is discarded.
+pub(super) fn send_cancellable(
+    client: &dyn Fetch,
+    request: FetchRequest,
+    cancel: &dyn Fn() -> bool,
+) -> NetResult<FetchResponse> {
+    if cancel() {
+        return Err(super::cancelled());
+    }
+    let control = Arc::new(Control::default());
+    std::thread::scope(|scope| {
+        let (sender, result) = sync_channel(1);
+        let helper = control.clone();
+        std::thread::Builder::new()
+            .name("rune-request".to_owned())
+            .spawn_scoped(scope, move || {
+                READER_CONTROL.with(|slot| *slot.borrow_mut() = Some(helper));
+                let _ = sender.send(client.send(request));
+            })
+            .map_err(NetError::from)?;
+        let mut cancelled = false;
+        loop {
+            match result.recv_timeout(STREAM_POLL) {
+                Ok(_) if cancelled => return Err(super::cancelled()),
+                Ok(response) => return response,
+                Err(RecvTimeoutError::Timeout) => {
+                    if !cancelled && cancel() {
+                        control.stopped.store(true, Ordering::Release);
+                        cancelled = true;
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(NetError::new(
+                        FailureKind::Network,
+                        "the request ended without a response",
+                    ));
+                }
+            }
+        }
+    })
 }
 
 /// Owns the helper and the bounded handover until decoding ends.

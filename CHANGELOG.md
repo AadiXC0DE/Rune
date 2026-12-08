@@ -2,6 +2,414 @@
 
 Notable changes, newest first. Each entry describes what a user can observe.
 
+## Unreleased
+
+### Added
+
+- `bindings/ai-sdk`, a harness adapter that lets an app built on the AI SDK's
+  `HarnessAgent` run Rune over `rune acp`, with streamed output, approvals,
+  app-defined tools, steering and cancellation.
+- `model_catalog = false` in the user configuration stops the automatic
+  downloads of the public model catalog (the daily background refresh and the
+  fetch when nothing is cached); `rune models --refresh` still fetches it.
+- Each release renders an entry for the editor agent list (`acp/rune/agent.json`
+  and a monochrome icon) from its checksums, naming the archive for every
+  platform, ready to submit.
+- `rune acp` answers an editor even before a provider is connected: the
+  handshake offers a login the editor runs in a terminal (`rune acp --login`
+  connects a provider and exits), and session requests are refused as needing
+  authentication until then. A configuration error still ends it at once.
+- `examples/hooks/notify.py`, a notification hook that shows a desktop
+  notification when a turn needs approval or ends, or pushes to a phone through
+  an ntfy topic or a chat webhook named in its argv.
+- A tool call a model writes as text, which local servers return when their
+  parser does not match the model's template, now runs as a call instead of
+  ending the turn: a `<tool_call>` object or a `<function=...>` block, with
+  JSON arguments or `<parameter=...>` pairs, naming an offered tool. Prose
+  that only mentions a tool stays text.
+- A Network page in the documentation lists every host Rune can contact, when,
+  what it sends and the setting that turns it off, and a check fails when the
+  source names a host the page does not.
+- A GitHub action in `packaging/github-action`: `mode: review` posts a pull
+  request review with inline comments by severity, and `mode: issue` changes
+  the code for an issue and opens a pull request with the run's steps and cost.
+  Both run under `max-cost`, and a run that does not finish comments and fails.
+- `rune ask --json` reports `counters`: the first request's input tokens,
+  tool-result bytes, failed edits, refusals, polls of running commands,
+  subagents, compactions and cleared results, so two configurations can be
+  compared on what the harness did as well as on the outcome.
+- `@rune-sh/web`, a browser and Node package in `packaging/wasm` that runs the turn loop as
+  WebAssembly with no binary: `createAgent({ fetch, files, tools, model,
+  instructions })` mounts an in-memory workspace, sends model requests through
+  the given `fetch`, offers tools the caller runs (`name`, `description`,
+  `inputSchema`, `readOnly` and an async `handler`) and streams each turn's
+  events. The landing page's demo runs on the same modules. `cargo xtask web`
+  writes the module into the package and prints its size.
+- `rune-capi`, a C library (`include/rune.h`) that runs the protocol server in
+  process: JSON-RPC messages go in through `rune_send` and come back through a
+  callback, so C, C#, Swift, Go, Zig and Python `ctypes` hosts embed Rune with
+  the same protocol `rune rpc` speaks.
+- Embedding over `rune rpc` (the same server as `rune acp`): a client can give a
+  session tools it runs itself (`_meta.rune.tools` on `session/new`,
+  `session/load` and `session/resume`, called back with `_rune/tool/call`),
+  steer a running turn (`_rune/session/steer`), read a session's state
+  (`_rune/session/state`) and fork it (`_rune/session/fork`); `initialize`
+  advertises these under `_meta.rune`. The Rust SDK steers a running turn and
+  runs a step's read-only host tools at the same time.
+- A Python package, `rune_agent` in `bindings/python`, and a Node session API
+  (`createRune`, `tool`) that hold sessions with tools written in Python or
+  JavaScript. `examples/` has working recipes: a CI job that fixes failing
+  tests, a review bot, a ticket bot, an advisory pre-commit check, editor
+  configurations for `rune acp`, and a loop over many repositories.
+- `rune mcp call <server> <tool> [arguments-json]` runs one MCP tool from the
+  shell with a session's configuration and trust rules. A server that stops is
+  reconnected on the next call, a call that never reached it is sent again, a
+  server that is gone is reported once and then skipped, and each server's tool
+  list is cached so a slow server's tools are offered from the first request.
+- Command tools: a program that reads its arguments as JSON on standard input
+  and writes its result, defined in `[tools.<name>]`, `<config>/tools/<name>.toml`
+  or, in a trusted project, `.rune/tools/<name>.toml`.
+- Agent profiles: `.rune/agents/<name>.md` or `<config>/agents/<name>.md` set a
+  model, effort, permission mode, tool allow list and instructions, chosen with
+  `--agent <name>` or `/agent <name>` and listed by `rune agents`; the same files
+  work as subagent roles.
+- `rune skills list`, `rune skills add <git-url-or-path>` (shallow clone with
+  hooks and filters off, `--ref`, `--project`, `--force`) and
+  `rune skills remove <name>`.
+- `rune session export <id> --html` and `/export html` write a session as one
+  self-contained page, with tool calls folded and credentials removed.
+- `@path#12-40` attaches those lines of a file, and `!!command` runs a command
+  and keeps its output on the screen without sending it.
+- Alt-E steps the effort through the levels the model accepts, and Ctrl-P
+  switches models through the `model_cycle` setting or back to the previous
+  model.
+- The shell tool's `interact` takes `wait_for`, a pattern it waits for in new
+  output, so a model starting a server waits for its ready line.
+- In `auto` mode `rune ask` sends an action no rule decides to the reviewer
+  model, which clears or holds it; a command that destroys data is never cleared
+  this way.
+- On Windows, commands run in Git Bash when Git for Windows is installed, else
+  PowerShell; the `shell` setting (or `RUNE_SHELL`) picks `powershell`, `cmd` or
+  a program. Commands handed to PowerShell or cmd are read by the permission
+  rules like any other, and read-only commands of every shell are allowed by the
+  built-in rules.
+- `rune ask --jsonl` stamps every record with `t_ms`, the time since the run
+  began; `--json` reports each tool call's `action` and counts the notes the
+  harness added as `notes`. `bench/overhead/overhead.py` measures first-output
+  latency and the time between steps from those stamps.
+- `RUNE_EXPERIMENT=meter=on` adds a line after each step's tool results with
+  the step, context, tokens, cost and time so far.
+- `RUNE_EXPERIMENT=output_cap=on` keeps 8 KiB of a tool result or a command's
+  output in the conversation instead of 32 KiB, with the rest still readable
+  through its handle, unless a limit was configured. Off by default until a
+  comparison decides it.
+- `RUNE_EXPERIMENT=test_guard=on` asks a turn that removed or changed lines of
+  an existing test file, once, to put them back unless the task asked for it.
+- Accessible mode prints the plan as one line with every step, an edit's
+  changed lines, and a `Summary:` line per turn, and offers only the hints that
+  apply to typed lines.
+- A turn a killed run left unfinished can be continued: resuming the session
+  offers to continue it, and `rune ask --continue-turn <id|last>` does so
+  headless. Calls that finished are not run again, and a call that was running
+  is reported to the model as possibly unfinished. Sessions now save each
+  step's tool results as the step ends.
+- `rune acp` connects MCP servers a client declares over HTTP (with headers)
+  and SSE, besides stdio.
+- Four more themes, `ember`, `fjord`, `moss` and `dusk`, each with a dark and a
+  light variant that meet text contrast rules a test checks.
+- While subagents run, the status row shows `N agents`, and Ctrl-X lists them
+  with state, time, tokens and task: Enter shows a child's live transcript, `k`
+  stops that child alone and `s` sends it a steering line. A child's approval is
+  labelled with its name.
+- Custom commands fill `{{name}}` and `{{name:default}}` from `name=value`
+  arguments, and get an argument hint from them when they declare none.
+- `rune skills`, command tools and agent profiles are covered on the site's new
+  Embedding and Use cases pages.
+- While an approval or a question waits, the terminal's progress indicator is
+  set to paused, which Windows Terminal shows on the tab and the taskbar.
+- Prompt caching: Anthropic requests mark the tool list, the system text and the
+  newest message with `cache_control`; Responses requests send a
+  `prompt_cache_key` derived from the instructions and tools. The context meter
+  counts cached input.
+- Costs from the published prices of a cached models.dev catalog: the turn
+  summary, `/cost`, the status row, the usage ledger and `ask --json`
+  (`cost_usd`). `/budget <dollars>` and `session_spend_cents` stop a session at
+  a spend limit.
+- `rune bench` runs tasks in the Sutra task format and reports pass, time,
+  tokens, cache share and cost; `bench/tasks` holds six harder tasks in four
+  languages, each proven solvable by `python3 bench/kit/run.py validate`.
+- Live turn rendering: narration and one row per tool call in the order they
+  happened, a spinner with elapsed time, a summary line per turn, Markdown with
+  aligned tables, highlighted code fences, and the lines an edit changed under
+  its row.
+- `/plan` (read-only, enforced by the session), `/effort`, `/permissions`,
+  `/fork`, and an approval choice that remembers an exact, non-destructive
+  action for the session. An edit awaiting approval shows the lines it would
+  change.
+- A turn that changed files and ran nothing to check them is asked once to
+  verify; `ask --json` reports `verification` and an ordered `narration`.
+- `[providers.<name>.headers]` adds headers to every request to a provider.
+  Model and MCP requests use the proxy from `HTTPS_PROXY`, `ALL_PROXY` or
+  `HTTP_PROXY` (never for loopback), and trust the certificate authorities in
+  `SSL_CERT_FILE`.
+
+### Changed
+
+- `/quit` typed while a turn is still running or closing ends the session as
+  soon as the turn finishes, instead of waiting in the draft for a second Enter.
+- On Linux and macOS commands run through bash when it is installed, as the
+  `shell = "auto"` setting always described, instead of `/bin/sh`, which is a
+  smaller shell on Debian and Ubuntu where `[[`, arrays and `pipefail` fail.
+- A deny or ask rule you wrote holds against a longer allow that is not an
+  exception carved out of it: `deny git push *--force*` now refuses
+  `git push origin main --force` even with `allow git push origin main*`, while
+  `deny *` with `allow git status*` still allows the status. File rules ignore
+  case on Windows and macOS, as their filesystems do, also hold for a path
+  reached through a symbolic link, and on Windows for a name with the trailing
+  dots or spaces Windows drops (`secrets./k.pem`).
+- Reading or writing credential locations in the home directory (`~/.ssh`,
+  `~/.aws`, `~/.kube`, `.netrc`, `.npmrc` and others) asks first, from the file
+  tools and from commands that name them. The file tools run outside any
+  command sandbox, so before this a model could read a private key without a
+  prompt and send it to the provider.
+- A passing check after the last change counts as `verified` only when it ran
+  the whole suite. One that named tests, files or a package, or used a filter
+  such as `pytest -k`, reports `partial`, and the turn is asked once to run the
+  whole suite or say which tests it did not run.
+- An existing test file cannot be overwritten until it has been read in the
+  session; sending the refused write again no longer gets through. A turn that
+  changed lines of existing tests is asked once to put them back unless the task
+  asked for the change; this check is now on by default
+  (`RUNE_EXPERIMENT=test_guard=off` turns it off).
+- The `openai` preset speaks the Responses API, as documented, so GPT models
+  keep their reasoning between tool calls and fast mode is available. A model
+  or key stored for it by an earlier version is still found.
+  `chat_completions` remains the generic dialect for compatible endpoints.
+- Reasoning is sent back for DeepSeek, Kimi, GLM and MiniMax models on every
+  route, including gateways, generic endpoints and local servers, not only on
+  the vendor's own preset.
+- Command rules saved by "always allow", and the built-in check rules, end in a
+  space and `*`, and such a pattern also matches its words alone: `npx jest *`
+  covers `npx jest` and `npx jest --ci` but never `npx jestx`. `npx tsc` is no
+  longer allowed without asking.
+- File edits ask before changing files a program later runs on its own: git
+  hooks and configuration, CI workflows, editor and agent settings,
+  `.mcp.json`, `.envrc` and `.rune.toml`.
+- A project MCP server's approval covers its definition as it was approved; a
+  changed command, arguments, environment or URL leaves it pending until
+  `rune projects approve` runs again. An approval from an earlier version
+  recorded no definition, so it needs that command once; the warning says so
+  rather than calling the server changed.
+- Windows up to 64,000 tokens hold back a quarter of the window for output, so
+  a 32,000-token window compacts at 24,000 tokens instead of 16,000, and the
+  compaction point never falls as the window grows.
+- Old tool results kept for `read_tool_result` use less memory. A saved
+  session keeps about 8 MiB of them in memory and reads older ones back from
+  their files; a run that saves nothing keeps up to 16 MiB instead of 64 MiB.
+- The web tools are on by default. `web_search` runs without asking;
+  `web_fetch` asks before it reaches a domain the session has not approved,
+  since a fetch can carry what the turn has read to any host, and `rune ask`
+  refuses it unless a rule allows it. `web_tools = false` withdraws both, and a
+  written `web_fetch` allow rule restores fetching without a question. Both
+  descriptions are shorter, and the advertised schema ceiling is 9 KiB.
+- A command that changes things beyond undoing, such as a deletion or a push,
+  runs only after `y` and then Enter, so a held key cannot approve it.
+- Permission rules someone wrote (user, project, session and remembered grants)
+  now outrank the built-in rules, so a project rule that refuses a command wins
+  over a built-in rule that would allow it.
+- A refused call tells the model which part of the command no rule allows.
+- Menus and pickers match the letters typed in order, ranked by how well they
+  match, so `/ts` offers `/tasks` and `gpt5` finds `gpt-5.1`.
+- A user_prompt hook may rewrite the prompt with `{"prompt": "..."}`; later
+  hooks see the new text and the session names the hook that changed it.
+- `rune models --refresh` prints the refreshed list and `rune connect --json`
+  with no name lists the presets.
+- Paths are shown without the Windows `\\?\` prefix.
+- A connection refused by a local server fails at once with a hint instead of
+  retrying, and `rune ask` says on standard error when it retries a request.
+
+- `edit_file` writes inserted lines with the line ending of the line they land
+  in, so an edit of a CRLF file no longer leaves LF lines in it; text that
+  carries its own `\r` is written as given, and an edit that only changes line
+  endings must match exactly. A file's UTF-8 byte order mark is kept through
+  edits and `write_file`.
+- A missed `edit_file` says when `new_string` is already in the file, or quotes
+  the file's closest lines with line numbers so the next attempt can copy them,
+  with a note when the only difference is tabs against spaces; it quotes nothing
+  from a file the model could not read without approval. An ambiguous edit names
+  the line of each match and the line before it.
+- `edit_file` accepts an `old_string` that differs from the file only in line
+  endings, typographic punctuation and spaces (curly quotes, dashes, no-break
+  spaces) or, for whole lines, trailing whitespace or indentation, when it
+  matches exactly one place that way (an indentation match re-indents the
+  replacement to the file's indentation); the result names the
+  normalisation, and every byte outside the match is written as it was.
+- `rune ask` has no step cap unless one is set; `--max-steps N` sets one and `0`
+  removes it. A capped run's last request forbids tool calls and asks for a
+  final answer, which plain output now prints. A subagent that reports on its
+  last step returns that report instead of failing.
+- A run that fails after its first completed request reports its usage, steps,
+  tool calls and text in `ask --json` instead of zero steps and no cost.
+- `rune ask` compacts a long run before it reaches the context window, as the
+  interactive session does, and counts the summary requests in its usage and
+  cost.
+- Releases include static Linux binaries for x86_64 and aarch64 (musl), which
+  run on any distribution, including Alpine, and need no CA package.
+- Sandboxed commands can write the build tools' caches under the home
+  directory (`~/.cache`, `~/.cargo/registry`, `~/go/pkg/mod`, `~/.npm` and
+  others), replaceable with `sandbox_cache_roots`; protected and credential
+  directories are refused. `allow_unsandboxed = true` in the user configuration
+  replaces the per-run flag, and the footer and `rune status` show when
+  commands run without a sandbox.
+- A refused command in a container says it looks like a container and to pass
+  `--allow-unsandboxed`, and a missing or blocked bubblewrap is named in plain
+  words. `RUNE_ALLOW_UNSANDBOXED=1` is the environment form of the flag.
+- `--network`, `RUNE_NETWORK=1` or `shell_network = true` lets sandboxed shell
+  commands use the network, and `/network on|off` switches it in a session;
+  `--offline` still wins and a repository cannot grant it. A command that fails
+  on a blocked connection says how the user can allow it.
+- Shell commands receive the build and test variables a task sets (`CI`,
+  `PYTHONPATH`, `NODE_PATH`, `LD_LIBRARY_PATH` and more), `shell_env` and
+  `RUNE_SHELL_ENV` pass others by name or pattern, credentials stay withheld,
+  and pagers, git credential prompts and progress bars are off by default.
+- `rune ask --json` reports `stop_reason`, and a run ended by a limit (steps,
+  output tokens, time, spend, objective budget) now exits 3 with its answer,
+  not 1, so a script can tell a limit from a failure. `rune help ask` lists
+  the exit codes.
+- A signal stops `rune ask` cleanly: SIGINT, SIGTERM or SIGHUP cancels the
+  run, ends every shell session it started, records the session and prints the
+  result, exiting 130 or 143, instead of leaving commands running.
+- `rune ask` and `rune review` tell the model, after the prompt, that nobody can
+  answer questions in this run, so it decides and continues instead of waiting.
+  The system prompt is unchanged.
+- `rune ask` writes its session while it runs, so a run that is killed or
+  times out keeps every completed step for `rune session export`. Harness notes
+  such as the last-step note are no longer written to the saved session.
+- `rune ask` runs independent read-only calls in one reply at the same time, as
+  the interactive session does (`parallel_tool_calls` still caps them).
+- `rune ask --jsonl` streams tool calls, tool results, per-step usage and
+  cost, reasoning, retries and compactions with timestamps; the `start` record
+  gains `schema` 2, the session id, model, provider, workspace and version, and
+  a `prompt` record follows it.
+- `rune ask --timeout SECONDS` and `--max-cost USD` stop a run at a wall-clock
+  or estimated spend limit, reporting what it did so far. Models can declare
+  `prices` in configuration for endpoints the catalog does not price.
+- When a provider rejects a request as longer than the context window, the
+  interactive session, `rune ask`, the ACP server and an SDK agent with
+  `auto_compact` compact the conversation and send the step again, up to twice,
+  without using a provider attempt. Otherwise the error says to start a new
+  session or lower the size of tool results.
+- The ACP server compacts an editor session automatically before it outgrows
+  the model's window; images attached to the current prompt are kept. The SDK
+  offers the same as an option (`AgentOptions.auto_compact`, with
+  `context_window`), off by default.
+- A call that already failed the same way `max_consecutive_tool_failures` times
+  is refused with a nudge and the turn goes on; sending it again after two
+  refusals stops the run as `stalled`, instead of the turn ending at once.
+- A 1,000-step `rune ask` run uses about a quarter of the CPU it did: the saved
+  session is written with one sync instead of one per event, and each request is
+  serialized once instead of twice.
+- The startup work budgets for `--version` and `--help` are 2 ms each, down from
+  5 ms and 8 ms.
+- The tool schemas sent with each request fell from 17,379 to 9,154 bytes in
+  the interactive default, and tools this host cannot run are no longer offered.
+  The instructions are byte-stable for a session, so the cached prefix holds.
+- Shell output keeps its head and tail. A finished test run leads with its
+  parsed counts, and a repeat of the same test command shows only what changed
+  since the last run, with the full log one `read_tool_result` away.
+- A read, list or search repeated in a turn with nothing changed since is
+  answered from the earlier result instead of running again, and so is a test,
+  build or lint command. A file read again in a later turn is answered the same
+  way while the file is byte for byte unchanged. Asking a second time runs it.
+- Anthropic output is no longer capped at 8,192 tokens when the catalog knows
+  the model's limit, and a reply cut off before it said anything is asked for
+  once more.
+- In auto mode, routine test and build commands for common ecosystems run
+  inside the sandbox without a prompt, so a headless run can verify its work.
+- The embedding SDK runs the same turn loop as the terminal and `rune ask`,
+  through the embedder's `HostFetch` and tools. A turn whose host tools named
+  `write_file`, `edit_file` or `rename_file` changed something and ran no check
+  is now asked once to verify, as elsewhere; `verification_reminders = 0` turns
+  that off. Unknown tool names are reported as refused calls.
+
+### Fixed
+
+- On Windows under Git Bash, `~` in a file path or a file rule expanded to the
+  shell's `/c/Users/...` home, which Windows cannot open. It now expands to the
+  Windows home directory.
+- The OpenCode Go preset sent the same session header, `rune`, for every
+  conversation of every user, although the gateway routes and caches by it. Each
+  Rune process now sends its own random value.
+- An MCP server that stopped during startup or a call was reported without
+  its reason. The error now ends with the last of what the server printed, such
+  as a missing token, with configured secrets redacted as before.
+- A model response that started streaming and then went silent held the turn
+  until the total deadline, ten minutes by default. It is now cut after
+  `provider_idle_timeout_ms` (five minutes) without bytes, keeping what
+  arrived, and retried.
+- `rune connect openai --model <id>` failed with "this provider has no default
+  endpoint".
+- A long turn stopped getting tool results once it had used its result budget,
+  even after compaction had freed it; the model then saw empty results. Long
+  runs of small tool calls also compacted again at every step.
+- On Anthropic, compaction re-read the whole conversation at the full input
+  price instead of from the cache.
+- An MCP server that sent a request during a call (`ping`, `roots/list`)
+  aborted or stalled the call; over HTTP, servers that keep a session rejected
+  every request after the first.
+- A response whose tool call had no identifier, or named the tool only in a
+  later chunk, failed; so did a reply of reasoning alone.
+- An empty 400 response to a small request was treated as a context overflow,
+  compacting the conversation for nothing and shrinking the window used for
+  every later request.
+- `rune uninstall` removed the binary it was started from even for a
+  development build, and with `--yes` would remove whatever directory
+  `RUNE_HOME` named; it now refuses both.
+- On Linux, the sandbox helper (`bwrap`) is looked up only in absolute `PATH`
+  entries outside the workspace. A repository
+  that shipped its own `bwrap`, with `.` or a relative directory on `PATH`,
+  could otherwise have had it run outside the sandbox for every command.
+  Run from `/` or from the home directory, Rune still finds the system helper.
+- An ACP client that stopped sending while a prompt ran could miss that
+  prompt's answer: the server could stop before writing it. The answer is now
+  written first, and a prompt arriving meanwhile waits for it.
+- An editor or SDK connected over ACP now sees what a built-in tool returned
+  (a command's output, a file's text) on the call's completed update, as a
+  replayed session already showed, rather than only that the call completed.
+- In a small context window, a long turn no longer compacts at nearly every
+  step. A compaction kept a fixed 20,000-token tail, which in a 32,000-token
+  window left the conversation just under the trigger, so the next result
+  crossed it again; the kept tail is now at most 30% of the trigger, and a
+  scripted 60-step run in that window compacts 12 times instead of 49.
+- The release's npm package now carries `bin/download.mjs`, which its
+  launcher loads; the rendered package listed the file but left it out, so the
+  package would have failed on its first run.
+- "Always allow in this project" for an interpreter running a script saves a
+  rule that names the script, such as `python scripts/check.py*`, rather than
+  `python*`, which would also have allowed `python -c` with any code. `cmd /c`,
+  `powershell -Command` and `-EncodedCommand` and `php -r` save no rule at all.
+- On Windows with Git Bash, a command that discards output the `cmd.exe` way
+  (`2>nul`, `> NUL`) no longer leaves a file named `nul` in the project that
+  Explorer and `del` cannot remove. The redirect goes to `/dev/null`, and the
+  result says so, so the model writes it that way.
+- On Linux, a command a turn left running, such as a dev server or a watcher,
+  is no longer killed when the turn ends in the terminal. The sandbox asks for
+  the command to die with its parent, and Linux counts the thread that started
+  it as that parent; commands are now started from one thread that lives as
+  long as Rune.
+- Interrupting a turn while the provider has not answered yet stops it at
+  once.
+- A shell call that names a command but no `action` runs it, where the tool
+  takes an action.
+- MCP servers and plugins on Windows end with their whole process tree, even
+  when Rune itself is killed.
+- `rune doctor` reports update availability, network reachability under the
+  sandbox, and the state directory without creating it.
+- A sandbox refusal that carries guidance keeps the override hint.
+- `rune upgrade` on a Linux build linked against glibc installs the static
+  release archive.
+- A piped session keeps the script behaviour the terminal tests rely on.
+
 ## 0.1.17
 
 ### Changed

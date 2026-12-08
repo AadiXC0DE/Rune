@@ -1,0 +1,28 @@
+[package]
+name = "rune-capi"
+description = "C ABI for running Rune sessions in process over the protocol server."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+rune-acp = { workspace = true }
+rune-context = { workspace = true }
+rune-core = { workspace = true }
+rune-net = { workspace = true }
+camino = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+rune-testkit.workspace = true
+tempfile.workspace = true

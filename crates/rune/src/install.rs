@@ -145,7 +145,7 @@ pub fn digest_of(bytes: &[u8]) -> String {
 
 /// Decodes only the single-file archive formats used by release staging. No archive
 /// path is ever used as a filesystem destination.
-fn release_binary(bytes: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>> {
+pub(crate) fn release_binary(bytes: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>> {
     const MAX_TRAILER_BYTES: u64 = 20 * 512;
 
     if bytes.starts_with(b"PK") {
@@ -373,6 +373,73 @@ pub fn remove_binary(target: &Utf8Path) -> Result<bool> {
     }
 }
 
+/// Refuses to remove a binary that was not installed: a development build, or
+/// one inside a build output directory, unless the caller named it.
+///
+/// Uninstall removes the binary it was started from, so running it from a
+/// checkout would delete the build being worked on.
+pub fn check_removable_binary(target: &Utf8Path, named: bool, channel: &str) -> Result<()> {
+    if named {
+        return Ok(());
+    }
+    let parts: Vec<&str> = target.components().map(|part| part.as_str()).collect();
+    let in_build_output = parts.windows(2).any(|pair| pair[0] == "target");
+    if channel == "dev" || in_build_output {
+        return Err(RuneError::new(
+            ErrorCode::Unsupported,
+            format!("`{target}` is a development build, not an installed copy"),
+        )
+        .with_hint("pass `--target <path>` to remove that file anyway"));
+    }
+    Ok(())
+}
+
+/// Refuses to remove a state directory that may not be Rune's own.
+///
+/// `RUNE_HOME` names the state directory itself, so a mistaken value could
+/// point at a home directory or a filesystem root. Removal goes ahead only for
+/// a directory that is none of those and holds something Rune writes there,
+/// or that does not exist.
+pub fn check_removable_state(
+    paths: &rune_core::paths::Paths,
+    home: Option<&Utf8Path>,
+) -> Result<()> {
+    let root = paths.state_root.as_path();
+    if !root.exists() {
+        return Ok(());
+    }
+    let refuse = |why: &str| {
+        RuneError::new(
+            ErrorCode::UnsafePath,
+            format!("the state directory `{root}` {why}, so it was not removed"),
+        )
+        .with_hint("remove the directory yourself if it really holds only Rune's state")
+    };
+    if root
+        .parent()
+        .is_none_or(|parent| parent.as_str().is_empty())
+    {
+        return Err(refuse("is a filesystem root"));
+    }
+    if home.is_some_and(|home| home.starts_with(root)) {
+        return Err(refuse("is or contains the home directory"));
+    }
+    let written_by_rune = [
+        paths.trust_file(),
+        paths.sessions_dir(),
+        paths.usage_file(),
+        paths.history_file(),
+        paths.credentials_file(),
+        paths.logs_dir(),
+        paths.models_cache_file(),
+        paths.mcp_tools_dir(),
+    ];
+    if !written_by_rune.iter().any(|path| path.exists()) {
+        return Err(refuse("holds nothing Rune writes"));
+    }
+    Ok(())
+}
+
 /// Removes a directory and everything under it.
 ///
 /// Reports what was removed, so a caller can say what happened rather than
@@ -412,6 +479,47 @@ mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
     use super::*;
+
+    #[test]
+    fn uninstall_refuses_a_development_build_unless_it_is_named() {
+        let built = Utf8Path::new("/work/rune/target/debug/rune");
+        let installed = Utf8Path::new("/usr/local/bin/rune");
+        assert!(check_removable_binary(built, false, "stable").is_err());
+        assert!(check_removable_binary(installed, false, "dev").is_err());
+        assert!(check_removable_binary(installed, false, "stable").is_ok());
+        assert!(check_removable_binary(built, true, "dev").is_ok());
+    }
+
+    #[test]
+    fn uninstall_removes_only_a_state_directory_that_is_runes() {
+        let (_dir, root) = artifact_dir();
+        let paths = |state: &Utf8Path| {
+            rune_core::paths::Paths::resolve(
+                Some(root.as_str()),
+                None,
+                None,
+                None,
+                Some(state.as_str()),
+            )
+        };
+        // Missing: nothing to refuse.
+        assert!(check_removable_state(&paths(&root.join("absent")), Some(&root)).is_ok());
+        // The home directory itself, or a directory holding it.
+        let home = root.join("home");
+        std::fs::create_dir_all(home.join("sessions")).expect("home");
+        let err = check_removable_state(&paths(&home), Some(&home)).expect_err("home");
+        assert!(err.message().contains("home directory"), "{err}");
+        assert!(check_removable_state(&paths(&root), Some(&home)).is_err());
+        // A directory with nothing Rune writes.
+        let other = root.join("projects");
+        std::fs::create_dir_all(other.join("src")).expect("other");
+        let err = check_removable_state(&paths(&other), Some(&home)).expect_err("foreign");
+        assert!(err.message().contains("nothing Rune writes"), "{err}");
+        // Rune's own state.
+        let state = root.join("state");
+        std::fs::create_dir_all(state.join("sessions")).expect("state");
+        assert!(check_removable_state(&paths(&state), Some(&home)).is_ok());
+    }
 
     fn artifact_dir() -> (tempfile::TempDir, Utf8PathBuf) {
         let dir = tempfile::tempdir().expect("temp");

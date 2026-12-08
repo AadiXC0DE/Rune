@@ -1,0 +1,460 @@
+"""Drives Rune sessions over `rune rpc`: newline-delimited JSON-RPC on stdio."""
+
+from __future__ import annotations
+
+import itertools
+import json
+import os
+import queue
+import shutil
+import subprocess
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Union
+
+from ._tools import Tool
+
+PROTOCOL_VERSION = 1
+
+#: What an approval callback may answer: ``True`` or ``"once"`` allows this
+#: call, ``"always"`` allows it for the rest of the session, ``False`` or
+#: ``"reject"`` refuses it.
+Approval = Union[bool, str]
+
+
+class RuneError(Exception):
+    """A failure reported by Rune or by the connection to it."""
+
+    def __init__(self, message: str, code: Optional[int] = None, data: Any = None):
+        super().__init__(message)
+        self.code = code
+        self.data = data
+
+
+@dataclass
+class Event:
+    """One thing that happened during a turn.
+
+    ``kind`` is ``text``, ``thought``, ``tool_call``, ``tool_update``, ``plan``,
+    ``usage``, ``mode`` or ``other``; ``data`` is the update as Rune sent it.
+    """
+
+    kind: str
+    data: Dict[str, Any]
+
+    @property
+    def text(self) -> str:
+        """The text of a ``text`` or ``thought`` event, else an empty string."""
+        content = self.data.get("content")
+        if isinstance(content, dict) and content.get("type") == "text":
+            return str(content.get("text", ""))
+        return ""
+
+
+@dataclass
+class PermissionRequest:
+    """A call the model wants to make that needs this program's approval."""
+
+    session_id: str
+    tool: str
+    title: str
+    arguments: Dict[str, Any]
+
+
+@dataclass
+class TurnResult:
+    """How a prompt ended, with what the model said and did."""
+
+    stop_reason: str
+    text: str
+    events: List[Event] = field(default_factory=list)
+
+    @property
+    def tool_calls(self) -> List[Dict[str, Any]]:
+        """Every tool call the turn announced, as Rune reported it."""
+        return [event.data for event in self.events if event.kind == "tool_call"]
+
+
+_KINDS = {
+    "agent_message_chunk": "text",
+    "agent_thought_chunk": "thought",
+    "tool_call": "tool_call",
+    "tool_call_update": "tool_update",
+    "plan": "plan",
+    "usage_update": "usage",
+    "current_mode_update": "mode",
+}
+
+
+def find_binary(binary: Optional[str] = None) -> str:
+    """Returns the Rune program to run: ``binary``, ``RUNE_BINARY``, or ``rune`` on PATH."""
+    candidate = binary or os.environ.get("RUNE_BINARY") or shutil.which("rune")
+    if not candidate:
+        raise RuneError(
+            "rune was not found: install it, put it on PATH, or set RUNE_BINARY"
+        )
+    return candidate
+
+
+class Rune:
+    """One `rune rpc` process, which can hold several sessions.
+
+    Use it as a context manager, or call ``close`` when done::
+
+        with Rune() as rune:
+            session = rune.session(cwd="/work/app")
+            print(session.prompt("What does this project do?").text)
+    """
+
+    def __init__(
+        self,
+        binary: Optional[str] = None,
+        *,
+        args: Sequence[str] = (),
+        env: Optional[Dict[str, str]] = None,
+        cwd: Optional[str] = None,
+        timeout: float = 30.0,
+    ):
+        self._timeout = timeout
+        self._ids = itertools.count(1)
+        self._lock = threading.Lock()
+        self._write_lock = threading.Lock()
+        self._pending: Dict[int, "queue.Queue[Dict[str, Any]]"] = {}
+        self._sessions: Dict[str, "Session"] = {}
+        self._workers = ThreadPoolExecutor(max_workers=8, thread_name_prefix="rune-tool")
+        self._stderr: List[str] = []
+        self._closed = False
+        self._process = subprocess.Popen(
+            [find_binary(binary), *args, "rpc"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=cwd,
+            env=env,
+            text=True,
+            encoding="utf-8",
+            bufsize=1,
+        )
+        self._reader = threading.Thread(target=self._read, name="rune-read", daemon=True)
+        self._reader.start()
+        threading.Thread(target=self._drain_stderr, name="rune-stderr", daemon=True).start()
+        self.info = self.request(
+            "initialize",
+            {
+                "protocolVersion": PROTOCOL_VERSION,
+                "clientCapabilities": {},
+                "clientInfo": {"name": "rune-agent-python", "version": _version()},
+            },
+        )
+
+    def __enter__(self) -> "Rune":
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
+    def session(
+        self,
+        cwd: Optional[str] = None,
+        *,
+        tools: Iterable[Tool] = (),
+        approve: Optional[Callable[[PermissionRequest], Approval]] = None,
+        mcp_servers: Sequence[Dict[str, Any]] = (),
+    ) -> "Session":
+        """Opens a session in ``cwd`` (default: the directory Rune started in).
+
+        ``tools`` are offered to the model and run here. ``approve`` answers each
+        call that needs approval; without it every such call is refused.
+        """
+        tools = list(tools)
+        params: Dict[str, Any] = {"mcpServers": list(mcp_servers)}
+        if cwd is not None:
+            params["cwd"] = os.path.abspath(cwd)
+        if tools:
+            params["_meta"] = {"rune": {"tools": [tool.declaration() for tool in tools]}}
+        result = self.request("session/new", params)
+        session = Session(self, result["sessionId"], tools, approve)
+        with self._lock:
+            self._sessions[session.id] = session
+        return session
+
+    def request(self, method: str, params: Dict[str, Any], timeout: Optional[float] = None) -> Any:
+        """Sends a request and waits for its result, raising ``RuneError`` on an error."""
+        replies = self._send_request(method, params)
+        try:
+            reply = replies.get(timeout=self._timeout if timeout is None else timeout)
+        except queue.Empty:
+            raise RuneError(f"rune did not answer {method} in time") from None
+        return _result_of(reply)
+
+    def close(self) -> None:
+        """Ends the process and every session it holds."""
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self._process.stdin:
+                self._process.stdin.close()
+        except OSError:
+            pass
+        try:
+            self._process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self._process.kill()
+            self._process.wait()
+        # The readers end at the pipes' end of file; their streams close after.
+        self._reader.join(timeout=5)
+        for stream in (self._process.stdout, self._process.stderr):
+            try:
+                if stream is not None:
+                    stream.close()
+            except OSError:
+                pass
+        self._workers.shutdown(wait=False)
+
+    @property
+    def stderr(self) -> str:
+        """What Rune wrote to its standard error so far."""
+        return "".join(self._stderr)
+
+    # Internals.
+
+    def _send_request(self, method: str, params: Dict[str, Any]) -> "queue.Queue[Dict[str, Any]]":
+        if self._closed:
+            raise RuneError("this Rune process is closed")
+        identifier = next(self._ids)
+        replies: "queue.Queue[Dict[str, Any]]" = queue.Queue()
+        with self._lock:
+            self._pending[identifier] = replies
+        self._write({"jsonrpc": "2.0", "id": identifier, "method": method, "params": params})
+        return replies
+
+    def _notify(self, method: str, params: Dict[str, Any]) -> None:
+        self._write({"jsonrpc": "2.0", "method": method, "params": params})
+
+    def _write(self, frame: Dict[str, Any]) -> None:
+        line = json.dumps(frame, ensure_ascii=False, separators=(",", ":"))
+        with self._write_lock:
+            stdin = self._process.stdin
+            if stdin is None:
+                raise RuneError("rune's input is closed")
+            try:
+                stdin.write(line + "\n")
+                stdin.flush()
+            except (BrokenPipeError, OSError, ValueError) as error:
+                raise RuneError(f"rune is not running: {self.stderr.strip() or error}") from error
+
+    def _read(self) -> None:
+        stdout = self._process.stdout
+        assert stdout is not None
+        for line in stdout:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                frame = json.loads(line)
+            except ValueError:
+                continue
+            self._dispatch(frame)
+        # The process ended: every waiter gets an error instead of hanging.
+        ended = {"error": {"code": -32000, "message": "rune exited: " + self.stderr.strip()}}
+        with self._lock:
+            waiting = list(self._pending.values())
+            self._pending.clear()
+            sessions = list(self._sessions.values())
+        for replies in waiting:
+            replies.put(ended)
+        for session in sessions:
+            session._events.put(("ended", ended))
+
+    def _dispatch(self, frame: Dict[str, Any]) -> None:
+        method = frame.get("method")
+        if method is None:
+            identifier = frame.get("id")
+            with self._lock:
+                replies = self._pending.pop(identifier, None) if isinstance(identifier, int) else None
+            if replies is not None:
+                replies.put(frame)
+            return
+        params = frame.get("params") or {}
+        if "id" in frame:
+            self._workers.submit(self._answer, frame["id"], method, params)
+            return
+        if method == "session/update":
+            session = self._session(params.get("sessionId"))
+            if session is not None:
+                update = params.get("update") or {}
+                kind = _KINDS.get(update.get("sessionUpdate", ""), "other")
+                session._events.put(("event", Event(kind, update)))
+
+    def _answer(self, identifier: Any, method: str, params: Dict[str, Any]) -> None:
+        try:
+            result = self._handle(method, params)
+            reply: Dict[str, Any] = {"jsonrpc": "2.0", "id": identifier, "result": result}
+        except Exception as error:  # noqa: BLE001 - the server is always answered
+            reply = {
+                "jsonrpc": "2.0",
+                "id": identifier,
+                "error": {"code": -32603, "message": str(error) or type(error).__name__},
+            }
+        try:
+            self._write(reply)
+        except RuneError:
+            pass
+
+    def _handle(self, method: str, params: Dict[str, Any]) -> Any:
+        session = self._session(params.get("sessionId"))
+        if method == "_rune/tool/call":
+            if session is None:
+                raise RuneError("the call names no session this program opened")
+            return session._run_tool(params.get("name", ""), params.get("arguments") or {})
+        if method == "session/request_permission":
+            if session is None:
+                return {"outcome": {"outcome": "selected", "optionId": "reject_once"}}
+            return session._permission(params)
+        raise RuneError(f"this program does not handle {method}")
+
+    def _session(self, identifier: Any) -> Optional["Session"]:
+        with self._lock:
+            return self._sessions.get(identifier) if isinstance(identifier, str) else None
+
+    def _drain_stderr(self) -> None:
+        stderr = self._process.stderr
+        assert stderr is not None
+        for line in stderr:
+            self._stderr.append(line)
+
+
+class Session:
+    """A conversation in one workspace. Made by ``Rune.session``."""
+
+    def __init__(
+        self,
+        rune: Rune,
+        identifier: str,
+        tools: List[Tool],
+        approve: Optional[Callable[[PermissionRequest], Approval]],
+    ):
+        self._rune = rune
+        self.id = identifier
+        self._tools = {tool.name: tool for tool in tools}
+        self._approve = approve
+        self._events: "queue.Queue[Any]" = queue.Queue()
+        self._turn = threading.Lock()
+
+    def prompt(self, text: str, on_event: Optional[Callable[[Event], None]] = None) -> TurnResult:
+        """Sends a prompt and waits for the turn to end, returning its result."""
+        events: List[Event] = []
+        result: Optional[TurnResult] = None
+        for event in self.stream(text):
+            if isinstance(event, TurnResult):
+                result = event
+                break
+            events.append(event)
+            if on_event is not None:
+                on_event(event)
+        assert result is not None
+        return result
+
+    def stream(self, text: str) -> Iterator[Union[Event, TurnResult]]:
+        """Sends a prompt and yields each ``Event`` as it happens, then the ``TurnResult``."""
+        with self._turn:
+            # Updates from an earlier turn that arrived after it ended are dropped.
+            while not self._events.empty():
+                self._events.get_nowait()
+            replies = self._rune._send_request(
+                "session/prompt",
+                {"sessionId": self.id, "prompt": [{"type": "text", "text": text}]},
+            )
+            done = threading.Event()
+
+            def forward() -> None:
+                reply = replies.get()
+                self._events.put(("done", reply))
+                done.set()
+
+            threading.Thread(target=forward, name="rune-prompt", daemon=True).start()
+            collected: List[Event] = []
+            while True:
+                kind, payload = self._events.get()
+                if kind == "event":
+                    collected.append(payload)
+                    yield payload
+                    continue
+                reply = payload
+                break
+            outcome = _result_of(reply)
+            text_parts = [event.text for event in collected if event.kind == "text"]
+            yield TurnResult(
+                stop_reason=str(outcome.get("stopReason", "")),
+                text="".join(text_parts),
+                events=collected,
+            )
+
+    def steer(self, text: str) -> None:
+        """Hands text to the running turn at its next step; raises if none is running."""
+        self._rune.request("_rune/session/steer", {"sessionId": self.id, "text": text})
+
+    def cancel(self) -> None:
+        """Stops the running turn; its ``prompt`` returns with ``stop_reason`` ``cancelled``."""
+        self._rune._notify("session/cancel", {"sessionId": self.id})
+
+    def state(self) -> Dict[str, Any]:
+        """The model, mode, message count, token use and whether a turn runs."""
+        return self._rune.request("_rune/session/state", {"sessionId": self.id})
+
+    def fork(self) -> "Session":
+        """A new session that starts from a copy of this conversation."""
+        result = self._rune.request("_rune/session/fork", {"sessionId": self.id})
+        forked = Session(self._rune, result["sessionId"], list(self._tools.values()), self._approve)
+        with self._rune._lock:
+            self._rune._sessions[forked.id] = forked
+        return forked
+
+    def set_mode(self, mode: str) -> None:
+        """Switches the permission mode: ``ask``, ``auto``, ``full_access`` or ``plan``."""
+        self._rune.request("session/set_mode", {"sessionId": self.id, "modeId": mode})
+
+    def close(self) -> None:
+        """Closes the session; its saved record stays."""
+        self._rune.request("session/close", {"sessionId": self.id})
+        with self._rune._lock:
+            self._rune._sessions.pop(self.id, None)
+
+    def _run_tool(self, name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        tool = self._tools.get(name)
+        if tool is None:
+            return {"content": [{"type": "text", "text": f"no tool named {name}"}], "isError": True}
+        return tool.run(arguments)
+
+    def _permission(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        call = params.get("toolCall") or {}
+        request = PermissionRequest(
+            session_id=self.id,
+            tool=str(call.get("name", "")),
+            title=str(call.get("title", "")),
+            arguments=call.get("rawInput") or {},
+        )
+        answer: Approval = False if self._approve is None else self._approve(request)
+        option = {
+            True: "allow_once",
+            "once": "allow_once",
+            "always": "allow_always",
+            False: "reject_once",
+            "reject": "reject_once",
+        }.get(answer, "reject_once")
+        return {"outcome": {"outcome": "selected", "optionId": option}}
+
+
+def _result_of(reply: Dict[str, Any]) -> Any:
+    error = reply.get("error")
+    if error:
+        raise RuneError(str(error.get("message", "rune reported an error")), error.get("code"), error.get("data"))
+    return reply.get("result")
+
+
+def _version() -> str:
+    from . import __version__
+
+    return __version__

@@ -1,0 +1,225 @@
+// Sessions over `rune rpc`, against the built binary and a scripted endpoint.
+
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import { RuneRequestError, createRune, tool } from "./index.js";
+
+const root = resolve(fileURLToPath(new URL(".", import.meta.url)), "..", "..");
+const bin =
+  process.env.RUNE_BINARY ??
+  join(root, "target", "debug", process.platform === "win32" ? "rune.exe" : "rune");
+
+/** Serves one scripted turn per request; the last turn repeats. */
+async function scripted(turns) {
+  const requests = [];
+  const server = createServer((request, response) => {
+    if (request.method !== "POST") {
+      response.writeHead(404).end();
+      return;
+    }
+    let body = "";
+    request.setEncoding("utf8");
+    request.on("data", (chunk) => {
+      body += chunk;
+    });
+    request.on("end", () => {
+      requests.push(JSON.parse(body || "{}"));
+      const turn = turns[Math.min(requests.length, turns.length) - 1];
+      const events = [{ choices: [{ index: 0, delta: { role: "assistant" } }] }];
+      if (turn.text !== undefined) events.push({ choices: [{ index: 0, delta: { content: turn.text } }] });
+      const calls = turn.toolCalls ?? [];
+      calls.forEach((call, index) =>
+        events.push({
+          choices: [{ index: 0, delta: { tool_calls: [{ index, id: call.id, type: "function", function: { name: call.name, arguments: JSON.stringify(call.arguments ?? {}) } }] } }],
+        }),
+      );
+      events.push({ choices: [{ index: 0, delta: {}, finish_reason: calls.length ? "tool_calls" : "stop" }] });
+      events.push({ choices: [], usage: { prompt_tokens: 12, completion_tokens: 3 } });
+      const payload = events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("") + "data: [DONE]\n\n";
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      response.end(payload);
+    });
+  });
+  await new Promise((done) => server.listen(0, "127.0.0.1", done));
+  const { port } = server.address();
+  return { requests, baseUrl: `http://127.0.0.1:${port}/v1`, close: () => new Promise((done) => server.close(done)) };
+}
+
+/** An isolated home, workspace, endpoint and rune process for one test. */
+async function fixture(t, turns) {
+  const dir = mkdtempSync(join(tmpdir(), "rune-node-"));
+  const workspace = join(dir, "workspace");
+  mkdirSync(workspace);
+  writeFileSync(join(workspace, "notes.txt"), "alpha\n");
+  const provider = await scripted(turns);
+  const env = {
+    HOME: join(dir, "home"),
+    USERPROFILE: join(dir, "home"),
+    RUNE_HOME: join(dir, "state"),
+    XDG_CONFIG_HOME: join(dir, "config"),
+    XDG_DATA_HOME: join(dir, "data"),
+    APPDATA: join(dir, "appdata"),
+    LOCALAPPDATA: join(dir, "localappdata"),
+    RUNE_PROVIDER: "chat_completions",
+    RUNE_BASE_URL: provider.baseUrl,
+    RUNE_MODEL: "scripted",
+    RUNE_API_KEY_ENV: "RUNE_NODE_TEST_KEY",
+    RUNE_NODE_TEST_KEY: "test-key",
+    PATH: process.env.PATH ?? "",
+  };
+  for (const name of ["SystemRoot", "windir"]) {
+    if (process.env[name]) env[name] = process.env[name];
+  }
+  const rune = await createRune({ bin, env, cwd: workspace });
+  t.after(async () => {
+    await rune.close();
+    await provider.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  return { rune, provider, workspace };
+}
+
+test("a prompt resolves with the answer and streams it", async (t) => {
+  const { rune, workspace } = await fixture(t, [{ text: "hello from rune" }]);
+  assert.equal(rune.info._meta.rune.tools, true);
+  const session = await rune.session({ cwd: workspace });
+  const kinds = [];
+  const result = await session.prompt("say hello", { onEvent: (event) => kinds.push(event.kind) });
+  assert.equal(result.stopReason, "end_turn");
+  assert.equal(result.text, "hello from rune");
+  assert.ok(kinds.includes("text"), kinds.join(","));
+  const state = await session.state();
+  assert.equal(state.messages, 2);
+  assert.equal(state.running, false);
+});
+
+test("a JavaScript function is a tool the model can call", async (t) => {
+  const { rune, provider, workspace } = await fixture(t, [
+    { toolCalls: [{ id: "c1", name: "lookupTicket", arguments: { id: "T-7" } }] },
+    { text: "ticket checked" },
+  ]);
+  const calls = [];
+  const lookup = tool({
+    name: "lookupTicket",
+    description: "Look a ticket up in the tracker.",
+    parameters: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+    readOnly: true,
+    execute: async ({ id }) => {
+      calls.push(id);
+      return `${id} is open`;
+    },
+  });
+  const session = await rune.session({ cwd: workspace, tools: [lookup] });
+  const result = await session.prompt("check T-7");
+  assert.equal(result.stopReason, "end_turn");
+  assert.deepEqual(calls, ["T-7"]);
+  const offered = provider.requests[0].tools.map((entry) => entry.function.name);
+  assert.ok(offered.includes("lookupTicket"));
+  assert.match(JSON.stringify(provider.requests.at(-1).messages), /T-7 is open/);
+  assert.equal(result.toolCalls[0].name, "lookupTicket");
+});
+
+test("a tool that throws is a failed call", async (t) => {
+  const { rune, provider, workspace } = await fixture(t, [
+    { toolCalls: [{ id: "c1", name: "deploy", arguments: {} }] },
+    { text: "could not" },
+  ]);
+  const deploy = tool({
+    name: "deploy",
+    description: "Deploy the site.",
+    execute: () => {
+      throw new Error("the site is frozen");
+    },
+  });
+  const session = await rune.session({ cwd: workspace, tools: [deploy] });
+  const result = await session.prompt("deploy");
+  assert.equal(result.stopReason, "end_turn");
+  assert.match(JSON.stringify(provider.requests.at(-1).messages), /the site is frozen/);
+  const updates = result.events.filter((event) => event.kind === "tool_update");
+  assert.equal(updates.at(-1).data.status, "failed");
+});
+
+test("approval goes to the callback", async (t) => {
+  const { rune, provider, workspace } = await fixture(t, [
+    { toolCalls: [{ id: "c1", name: "read_file", arguments: { path: "notes.txt" } }] },
+    { text: "done" },
+  ]);
+  const asked = [];
+  const session = await rune.session({
+    cwd: workspace,
+    approve: async (request) => {
+      asked.push(request.tool);
+      return true;
+    },
+  });
+  await session.setMode("ask");
+  await session.prompt("read it");
+  assert.deepEqual(asked, ["read_file"]);
+  assert.match(JSON.stringify(provider.requests.at(-1).messages), /alpha/);
+});
+
+test("steering reaches a running turn", async (t) => {
+  const { rune, provider, workspace } = await fixture(t, [
+    { toolCalls: [{ id: "c1", name: "slow", arguments: {} }] },
+    { text: "finished" },
+  ]);
+  let release;
+  const released = new Promise((done) => {
+    release = done;
+  });
+  let started;
+  const running = new Promise((done) => {
+    started = done;
+  });
+  const slow = tool({
+    name: "slow",
+    description: "Wait for the test.",
+    readOnly: true,
+    execute: async () => {
+      started();
+      await released;
+      return "released";
+    },
+  });
+  const session = await rune.session({ cwd: workspace, tools: [slow] });
+  await assert.rejects(session.steer("too early"), (error) => {
+    assert.ok(error instanceof RuneRequestError);
+    assert.equal(error.data.code, "no_turn");
+    return true;
+  });
+  const turn = session.prompt("go");
+  await running;
+  await session.steer("also mention the release");
+  release();
+  const result = await turn;
+  assert.equal(result.stopReason, "end_turn");
+  assert.match(JSON.stringify(provider.requests.at(-1).messages), /also mention the release/);
+});
+
+test("fork starts a new session from the conversation", async (t) => {
+  const { rune, workspace } = await fixture(t, [{ text: "one" }]);
+  const session = await rune.session({ cwd: workspace });
+  await session.prompt("first");
+  const forked = await session.fork();
+  assert.notEqual(forked.id, session.id);
+  assert.equal((await forked.state()).messages, 2);
+  await forked.prompt("second");
+  assert.equal((await forked.state()).messages, 4);
+  assert.equal((await session.state()).messages, 2);
+});
+
+test("a malformed tool fails where it is written", () => {
+  assert.throws(() => tool({ name: "no spaces", description: "x", execute() {} }), /letters, digits/);
+  assert.throws(() => tool({ name: "ok", description: " ", execute() {} }), /description/);
+  assert.throws(() => tool({ name: "ok", description: "x" }), /execute/);
+  assert.throws(
+    () => tool({ name: "ok", description: "x", parameters: { type: "string" }, execute() {} }),
+    /type object/,
+  );
+});

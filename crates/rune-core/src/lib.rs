@@ -9,11 +9,15 @@
 // shipped build, where a panic on user input is a defect.
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used, clippy::panic))]
 
+pub mod agent_profile;
 pub mod budget;
 pub mod config;
 pub mod error;
+pub mod experiment;
+pub mod frontmatter;
 pub mod id;
 pub mod paths;
+pub mod tls;
 pub mod tool;
 
 pub use budget::{Budget, BudgetSet, LimitName};

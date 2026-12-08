@@ -1,0 +1,27 @@
+#!/bin/sh
+# Reviews the pending changes before each commit and prints the review.
+#
+# Advisory: `rune review` reports its findings as prose with no machine-readable
+# severity, so this hook never blocks a commit. It reviews what `git diff HEAD`
+# shows plus untracked files, which includes edits that are not staged.
+#
+#   cp examples/hooks/pre-commit .git/hooks/pre-commit
+#   chmod +x .git/hooks/pre-commit
+#
+# RUNE_REVIEW_CENTS caps the estimated spend in cents (default 25); it applies
+# when the model's prices are known. `git commit --no-verify` skips the hook.
+
+if ! command -v rune >/dev/null 2>&1; then
+    echo "pre-commit: rune is not on PATH, skipping the review" >&2
+    exit 0
+fi
+if git diff --cached --quiet; then
+    exit 0
+fi
+
+cents="${RUNE_REVIEW_CENTS:-25}"
+if ! rune --limit "session_spend_cents=$cents" --limit max_agent_steps=12 \
+    review "These changes are about to be committed."; then
+    echo "pre-commit: the review did not finish; the commit goes ahead" >&2
+fi
+exit 0

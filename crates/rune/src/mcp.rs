@@ -1,18 +1,24 @@
-//! Inspect and connect project MCP declarations without granting project trust.
+//! Inspect and connect user and project MCP declarations without granting project trust.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::Read as _;
+use std::sync::Arc;
 
 use camino::Utf8Path;
-use rune_context::mcp::{Client, ServerConfig};
+use rune_agent::steering::Cancellation;
+use rune_context::mcp::{Client, ProjectedTool, ServerConfig};
 use rune_context::mcp_trust::{self, Decision};
 use rune_core::budget::LimitName;
-use rune_core::config::Settings;
+use rune_core::config::{McpTools, Settings};
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::Paths;
+use rune_core::tool::ToolSpec;
 use rune_policy::trust::{self, TrustStore, WorkspaceTrust};
+use rune_tools::mcp_tools::{McpCall, McpDirectory, McpEntry};
+use rune_tools::skill::{CapabilitySearch, Catalog};
+use rune_tools::{ExecutionContext, Registry, ToolOutput};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -62,54 +68,174 @@ pub fn import(settings: &Settings, launch: &Launch) -> Result<String> {
     Ok(output)
 }
 
-/// Owned by the interactive host. Dropping the client stops its stdio children.
+/// Owned by the interactive host. Dropping the last client handle stops its
+/// stdio children.
 pub struct Connection {
-    pub client: Client,
+    pub client: Arc<Client>,
     pub warnings: Vec<String>,
+    /// Every server considered, for the `/mcp` panel.
+    pub servers: Vec<Configured>,
 }
 
-/// Connects approved, enabled stdio and HTTP servers for the interactive host.
-/// Offline mode excludes HTTP before resolving configuration or credentials.
+/// One server the host considered, with the state it was left in when it was
+/// never handed to the client.
+#[derive(Clone, Debug)]
+pub struct Configured {
+    pub name: String,
+    /// `user` or `project`.
+    pub source: &'static str,
+    /// `disabled`, `needs login` or `failed: {error}`; `None` while the client
+    /// holds the server.
+    pub state: Option<String>,
+}
+
+/// The user servers of the settings as entries in the project file shape.
+#[must_use]
+pub fn user_entries(settings: &Settings) -> BTreeMap<String, Value> {
+    settings
+        .mcp_servers
+        .iter()
+        .map(|(name, server)| {
+            let mut entry = serde_json::Map::new();
+            if let Some(command) = &server.command {
+                entry.insert("command".to_owned(), json!(command));
+                entry.insert("args".to_owned(), json!(server.args));
+                entry.insert("env".to_owned(), json!(server.env));
+                entry.insert("type".to_owned(), json!("stdio"));
+            }
+            if let Some(url) = &server.url {
+                entry.insert("url".to_owned(), json!(url));
+                entry.insert("headers".to_owned(), json!(server.headers));
+                entry.insert("type".to_owned(), json!("http"));
+            }
+            entry.insert("enabled".to_owned(), json!(server.enabled));
+            entry.insert("required".to_owned(), json!(server.required));
+            if let Some(tools) = &server.tools {
+                entry.insert("tools".to_owned(), json!(tools));
+            }
+            (name.clone(), Value::Object(entry))
+        })
+        .collect()
+}
+
+/// The tool allow list of an entry, when it has one.
+fn entry_tools(entry: &Value) -> Option<Vec<String>> {
+    entry.get("tools").and_then(Value::as_array).map(|names| {
+        names
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect()
+    })
+}
+
+fn clash_warning(name: &str) -> String {
+    format!("MCP server {name} in .mcp.json has the same name as a user server and was skipped")
+}
+
+/// User servers first, then the project servers that do not share a user
+/// server's name, each with its source.
+fn all_entries(
+    workspace: &Utf8Path,
+    settings: &Settings,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<(String, Value, &'static str)>> {
+    let user = user_entries(settings);
+    let project = project_entries(workspace, settings)?;
+    let mut entries: Vec<_> = user
+        .iter()
+        .map(|(name, entry)| (name.clone(), entry.clone(), "user"))
+        .collect();
+    for (name, entry) in project {
+        if user.contains_key(&name) {
+            warnings.push(clash_warning(&name));
+            continue;
+        }
+        entries.push((name, entry, "project"));
+    }
+    Ok(entries)
+}
+
+/// Connects user servers, then approved project servers, for the interactive
+/// host. User servers need no project trust. Offline mode excludes HTTP before
+/// resolving configuration or credentials.
 pub fn connect_interactive(
     settings: &Settings,
     paths: &Paths,
     workspace: &Utf8Path,
 ) -> Result<Option<Connection>> {
     let workspace = trust::canonical_workspace(workspace);
-    let entries = project_entries(&workspace, settings)?;
+    let mut warnings = Vec::new();
+    let entries = all_entries(&workspace, settings, &mut warnings)?;
     if entries.is_empty() {
         return Ok(None);
     }
-    let trust = TrustStore::load(&paths.trust_file())?;
+    let trust = if entries.iter().any(|(_, _, source)| *source == "project") {
+        Some((
+            TrustStore::load(&paths.trust_file())?,
+            crate::project_trust::load(paths)?,
+        ))
+    } else {
+        None
+    };
     let secrets = RefCell::new(Vec::new());
     let mut configs = Vec::new();
-    let mut warnings = Vec::new();
-    for (name, entry) in entries {
+    let mut servers = Vec::new();
+    let client = Client::new(&settings.limits);
+    client.cache_tools_in(paths.mcp_tools_dir());
+    for (name, entry, source) in entries {
         let transport = transport_kind(&entry);
         // Filter before expansion or environment reads. Neither full-access
         // tool policy nor offline mode grants project startup trust.
-        if decision(&trust, &workspace, &name) != Decision::Approved
-            || !matches!(transport, "stdio" | "http")
+        if source == "project"
+            && trust.as_ref().is_none_or(|(trust, approvals)| {
+                decision(trust, approvals, &workspace, &name, &entry) != Decision::Approved
+            })
+        {
+            if let Some((trust, approvals)) = &trust
+                && workspace_approves(trust, &workspace, &name)
+            {
+                warnings.push(changed_warning(approvals, &workspace, &name));
+            }
+            continue;
+        }
+        if !matches!(transport, "stdio" | "http" | "sse")
             || (settings.offline && transport != "stdio")
-            || entry.get("enabled").and_then(Value::as_bool) == Some(false)
         {
             continue;
         }
+        let mut configured = Configured {
+            name: name.clone(),
+            source,
+            state: None,
+        };
+        if entry.get("enabled").and_then(Value::as_bool) == Some(false) {
+            configured.state = Some("disabled".to_owned());
+            servers.push(configured);
+            continue;
+        }
         match resolve(&name, &entry, &workspace, settings, &secrets) {
-            Ok(config) => configs.push(config),
+            Ok(config) => {
+                if let Some(tools) = entry_tools(&entry) {
+                    client.restrict_tools(&name, tools);
+                }
+                attach_login(&client, &name, &config, paths);
+                configs.push(config);
+            }
             Err(error) => {
                 let message = redact(error.message(), &mut secrets.borrow_mut());
                 if entry.get("required").and_then(Value::as_bool) == Some(true) {
                     return Err(RuneError::new(error.code(), message));
                 }
                 warnings.push(format!("MCP server `{name}`: {}: {message}", error.code()));
+                configured.state = Some(format!("failed: {message}"));
             }
         }
+        servers.push(configured);
     }
-    if configs.is_empty() && warnings.is_empty() {
+    if configs.is_empty() && warnings.is_empty() && servers.is_empty() {
         return Ok(None);
     }
-    let client = Client::new(&settings.limits);
     let report = client.connect_all(&configs).map_err(|error| {
         RuneError::new(
             error.code(),
@@ -117,21 +243,630 @@ pub fn connect_interactive(
         )
     })?;
     for failure in report.failed {
+        let message = redact(failure.error.message(), &mut secrets.borrow_mut());
+        if failure.error.code() == ErrorCode::AuthenticationRequired
+            && let Some(server) = servers
+                .iter_mut()
+                .find(|server| server.name == failure.server)
+        {
+            server.state = Some("needs login".to_owned());
+        }
+        let status = client.server(&failure.server);
+        let hint = if failure.error.code() == ErrorCode::AuthenticationRequired {
+            format!("; run rune mcp login {}", failure.server)
+        } else if status.as_ref().is_some_and(|status| status.unavailable) {
+            "; it is unavailable for the rest of this session".to_owned()
+        } else if status
+            .as_ref()
+            .is_some_and(|status| status.cached && status.tools > 0)
+        {
+            "; its cached tools are offered and the first call connects it".to_owned()
+        } else {
+            String::new()
+        };
         warnings.push(format!(
-            "MCP server `{}`: {}: {}",
+            "MCP server `{}`: {}: {message}{hint}",
             failure.server,
             failure.error.code(),
-            redact(failure.error.message(), &mut secrets.borrow_mut())
         ));
     }
-    Ok(Some(Connection { client, warnings }))
+    for status in client.status() {
+        warnings.extend(status.warnings.into_iter().filter(|warning| {
+            warning.starts_with("MCP server ") && warning.contains(" has no tool ")
+        }));
+    }
+    Ok(Some(Connection {
+        client: Arc::new(client),
+        warnings,
+        servers,
+    }))
 }
 
-fn decision(trust: &TrustStore, workspace: &Utf8Path, name: &str) -> Decision {
-    if trust.is_trusted(workspace)
-        || trust
-            .approved_entries(workspace)
-            .contains(&format!("server:{name}"))
+/// Sends a stored login's token to an HTTP server.
+fn attach_login(client: &Client, name: &str, config: &ServerConfig, paths: &Paths) {
+    if config.transport.kind() != "http" {
+        return;
+    }
+    let directory = crate::mcp_oauth::directory(paths);
+    if let Some(login) = crate::mcp_oauth::StoredLogin::load(
+        name,
+        config,
+        &directory,
+        crate::mcp_oauth::token_store(paths),
+    ) {
+        client.authorize_with(name, Arc::new(login));
+    }
+}
+
+/// Runs `rune mcp login <server>` or `rune mcp logout <server>` for an HTTP
+/// server declared in the user file or approved in the project file.
+pub fn login_command(
+    settings: &Settings,
+    paths: &Paths,
+    launch: &Launch,
+    workspace: &Utf8Path,
+    out: &mut dyn std::io::Write,
+) -> Result<()> {
+    let [action, name] = launch.args.as_slice() else {
+        return Err(RuneError::invalid_field(
+            "action",
+            "expected `rune mcp login <server>` or `rune mcp logout <server>`",
+        ));
+    };
+    let open_browser = std::env::var("RUNE_MCP_LOGIN_NO_BROWSER").as_deref() != Ok("1");
+    login_server(
+        settings,
+        paths,
+        workspace,
+        name,
+        action == "logout",
+        open_browser,
+        out,
+    )
+    .map(|_| ())
+}
+
+/// Logs in to, or out of, one HTTP server, returning its resolved configuration.
+pub fn login_server(
+    settings: &Settings,
+    paths: &Paths,
+    workspace: &Utf8Path,
+    name: &str,
+    logout: bool,
+    open_browser: bool,
+    out: &mut dyn std::io::Write,
+) -> Result<ServerConfig> {
+    let workspace = trust::canonical_workspace(workspace);
+    let mut warnings = Vec::new();
+    let (_, entry, source) = all_entries(&workspace, settings, &mut warnings)?
+        .into_iter()
+        .find(|(declared, _, _)| declared == name)
+        .ok_or_else(|| unknown_server(name))?;
+    if source == "project" {
+        let trust = TrustStore::load(&paths.trust_file())?;
+        let approvals = crate::project_trust::load(paths)?;
+        if decision(&trust, &approvals, &workspace, name, &entry) != Decision::Approved {
+            return Err(RuneError::new(
+                ErrorCode::PermissionDenied,
+                refusal(&trust, &approvals, &workspace, name),
+            )
+            .with_hint("review it with rune projects status"));
+        }
+    }
+    if transport_kind(&entry) != "http" {
+        return Err(RuneError::invalid_field(
+            "server",
+            format!("MCP server {name} is not an HTTP server; only HTTP servers log in"),
+        ));
+    }
+    let secrets = RefCell::new(Vec::new());
+    let config = resolve(name, &entry, &workspace, settings, &secrets).map_err(|error| {
+        RuneError::new(
+            error.code(),
+            redact(error.message(), &mut secrets.borrow_mut()),
+        )
+    })?;
+    let directory = crate::mcp_oauth::directory(paths);
+    let store = crate::mcp_oauth::token_store(paths);
+    if logout {
+        let removed = crate::mcp_oauth::logout(name, &config, &directory, &store)?;
+        writeln!(
+            out,
+            "{}",
+            if removed {
+                format!("logged out of {name}")
+            } else {
+                format!("not logged in to {name}")
+            }
+        )?;
+        return Ok(config);
+    }
+    let user = settings.mcp_servers.get(name).filter(|_| source == "user");
+    let target = crate::mcp_oauth::Target {
+        name,
+        config: &config,
+        client_id: user.and_then(|server| server.oauth_client_id.as_deref()),
+        scope: user.and_then(|server| server.oauth_scope.as_deref()),
+    };
+    crate::mcp_oauth::login(&target, &directory, &store, out, open_browser).map_err(|error| {
+        RuneError::new(
+            error.code(),
+            redact(error.message(), &mut secrets.borrow_mut()),
+        )
+    })?;
+    Ok(config)
+}
+
+/// What `rune mcp call` was asked to run.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CallRequest {
+    server: String,
+    tool: String,
+    arguments: Value,
+}
+
+/// Reads `rune mcp call <server> <tool> [arguments-json]`. Every error it
+/// returns is a usage error: nothing has been read or started yet.
+pub fn parse_call(launch: &Launch) -> Result<CallRequest> {
+    let (server, tool, arguments) = match launch.args.as_slice() {
+        [_, server, tool] => (server, tool, None),
+        [_, server, tool, arguments] => (server, tool, Some(arguments)),
+        _ => {
+            return Err(RuneError::invalid_field(
+                "arguments",
+                "expected `rune mcp call <server> <tool> [arguments-json]`",
+            ));
+        }
+    };
+    let arguments = match arguments {
+        None => json!({}),
+        Some(text) => serde_json::from_str::<Value>(text).map_err(|err| {
+            RuneError::invalid_field(
+                "arguments",
+                format!("the arguments are not valid JSON: {err}"),
+            )
+            .with_hint(r#"pass one JSON object, such as '{"query":"rune"}'"#)
+        })?,
+    };
+    if !arguments.is_object() {
+        return Err(
+            RuneError::invalid_field("arguments", "the arguments must be a JSON object")
+                .with_hint(r#"pass one JSON object, such as '{"query":"rune"}'"#),
+        );
+    }
+    Ok(CallRequest {
+        server: server.clone(),
+        tool: tool.clone(),
+        arguments,
+    })
+}
+
+/// What one `rune mcp call` returned: the tool's content and whether the
+/// server reported the call as failed.
+#[derive(Clone, Debug, Serialize)]
+pub struct CallResult {
+    content: Value,
+    #[serde(rename = "isError")]
+    is_error: bool,
+}
+
+impl CallResult {
+    /// Whether the tool reported an error.
+    #[must_use]
+    pub fn is_error(&self) -> bool {
+        self.is_error
+    }
+
+    /// The text blocks of the content, one after another, in full.
+    #[must_use]
+    pub fn text(&self) -> String {
+        self.content
+            .as_array()
+            .map(|blocks| {
+                blocks
+                    .iter()
+                    .filter_map(|block| block.get("text").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// Runs one tool of one server from the shell, with the configuration, trust
+/// rules and environment an interactive session uses.
+pub fn call(
+    settings: &Settings,
+    paths: &Paths,
+    workspace: &Utf8Path,
+    request: &CallRequest,
+) -> Result<CallResult> {
+    let workspace = trust::canonical_workspace(workspace);
+    let mut warnings = Vec::new();
+    let name = request.server.as_str();
+    let (_, entry, source) = all_entries(&workspace, settings, &mut warnings)?
+        .into_iter()
+        .find(|(declared, _, _)| declared == name)
+        .ok_or_else(|| {
+            unknown_server(name).with_hint("list the configured servers with rune mcp list")
+        })?;
+    if source == "project" {
+        let trust = TrustStore::load(&paths.trust_file())?;
+        let approvals = crate::project_trust::load(paths)?;
+        if decision(&trust, &approvals, &workspace, name, &entry) != Decision::Approved {
+            return Err(RuneError::new(
+                ErrorCode::PermissionDenied,
+                refusal(&trust, &approvals, &workspace, name),
+            )
+            .with_hint("review it with rune projects status, then run rune projects approve"));
+        }
+    }
+    if entry.get("enabled").and_then(Value::as_bool) == Some(false) {
+        return Err(RuneError::new(
+            ErrorCode::InvalidState,
+            format!("MCP server {name} is disabled"),
+        )
+        .with_hint("set enabled = true in its declaration to call it"));
+    }
+    let kind = transport_kind(&entry);
+    if settings.offline && kind != "stdio" {
+        return Err(RuneError::new(
+            ErrorCode::InvalidState,
+            format!("MCP server {name} is remote and Rune is offline"),
+        )
+        .with_hint("run without --offline to reach it"));
+    }
+    let secrets = RefCell::new(Vec::new());
+    let clean = |error: &RuneError| {
+        let mut cleaned = RuneError::new(
+            error.code(),
+            redact(error.message(), &mut secrets.borrow_mut()),
+        );
+        if let Some(hint) = error.hint() {
+            cleaned = cleaned.with_hint(redact(hint, &mut secrets.borrow_mut()));
+        }
+        cleaned
+    };
+    let config = resolve(name, &entry, &workspace, settings, &secrets).map_err(|e| clean(&e))?;
+    let client = Client::new(&settings.limits);
+    // A listing this call receives gives the next session a head start.
+    client.cache_tools_in(paths.mcp_tools_dir());
+    if let Some(tools) = entry_tools(&entry) {
+        client.restrict_tools(name, tools);
+    }
+    attach_login(&client, name, &config, paths);
+    let report = client.connect_all(&[config]).map_err(|e| clean(&e))?;
+    if let Some(failure) = report.failed.into_iter().next() {
+        client.shutdown();
+        let error = clean(&failure.error);
+        let hint = if failure.error.code() == ErrorCode::AuthenticationRequired {
+            format!("run rune mcp login {name}")
+        } else {
+            error.hint().map_or_else(
+                || format!("check it with rune mcp check {name}"),
+                str::to_owned,
+            )
+        };
+        return Err(error.with_hint(hint));
+    }
+    let tools = client.tools();
+    let Some(projected) = tools
+        .iter()
+        .find(|projected| projected.server_tool == request.tool)
+    else {
+        client.shutdown();
+        let offered: Vec<_> = tools
+            .iter()
+            .map(|projected| projected.server_tool.as_str())
+            .collect();
+        let hint = if offered.is_empty() {
+            format!("{name} offers no tools")
+        } else {
+            format!("{name} offers: {}", offered.join(", "))
+        };
+        return Err(RuneError::new(
+            ErrorCode::NotFound,
+            format!("MCP server {name} has no tool `{}`", request.tool),
+        )
+        .with_hint(hint));
+    };
+    let outcome = client.call(&projected.name, &request.arguments);
+    client.shutdown();
+    let outcome = outcome.map_err(|e| clean(&e))?;
+    Ok(CallResult {
+        content: outcome.content,
+        is_error: outcome.is_error,
+    })
+}
+
+/// What `/mcp` shows and controls: every server the session considered.
+pub struct Panel {
+    client: Option<Arc<Client>>,
+    servers: Vec<Configured>,
+}
+
+impl Panel {
+    #[must_use]
+    pub fn new(client: Option<Arc<Client>>, servers: Vec<Configured>) -> Self {
+        Self { client, servers }
+    }
+
+    /// One line per server: name, state, tool count and source.
+    #[must_use]
+    pub fn render(&self) -> String {
+        if self.servers.is_empty() {
+            return "no MCP servers are configured".to_owned();
+        }
+        let mut out = String::new();
+        for server in &self.servers {
+            let status = self
+                .client
+                .as_ref()
+                .and_then(|client| client.server(&server.name));
+            let disabled = self
+                .client
+                .as_ref()
+                .is_some_and(|client| client.is_disabled(&server.name));
+            let state = if disabled {
+                "disabled".to_owned()
+            } else if let Some(state) = &server.state {
+                state.clone()
+            } else {
+                match &status {
+                    Some(status) if status.connected => "connected".to_owned(),
+                    Some(status) if status.unavailable => format!(
+                        "unavailable: {}",
+                        status.last_error.as_deref().unwrap_or("gone")
+                    ),
+                    Some(status) if status.cached => {
+                        "not connected; offering cached tools".to_owned()
+                    }
+                    Some(status) => format!(
+                        "failed: {}",
+                        status.last_error.as_deref().unwrap_or("not connected")
+                    ),
+                    None => "failed: not connected".to_owned(),
+                }
+            };
+            let tools = status.map_or(0, |status| status.tools);
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            let _ = write!(
+                out,
+                "{}  {state}  {tools} tools  ({})",
+                server.name, server.source
+            );
+        }
+        out
+    }
+
+    fn find(&self, name: &str) -> Result<&Configured> {
+        self.servers
+            .iter()
+            .find(|server| server.name == name)
+            .ok_or_else(|| unknown_server(name))
+    }
+
+    /// Stops and restarts one server's connection.
+    pub fn reconnect(&mut self, name: &str) -> Result<String> {
+        let configured = self.find(name)?;
+        let client = self
+            .client
+            .as_ref()
+            .filter(|client| client.server(name).is_some())
+            .ok_or_else(|| {
+                RuneError::new(
+                    ErrorCode::InvalidState,
+                    format!(
+                        "MCP server {name} cannot be reconnected: it is {}",
+                        configured.state.as_deref().unwrap_or("not started")
+                    ),
+                )
+            })?;
+        let result = client.reconnect(name);
+        let state = match &result {
+            Err(error) if error.code() == ErrorCode::AuthenticationRequired => {
+                Some("needs login".to_owned())
+            }
+            _ => None,
+        };
+        if let Some(server) = self.servers.iter_mut().find(|server| server.name == name) {
+            server.state = state;
+        }
+        result.map(|()| format!("reconnected MCP server {name}"))
+    }
+
+    /// After a login, sends the stored token to the server and reconnects it.
+    pub fn logged_in(
+        &mut self,
+        name: &str,
+        config: &ServerConfig,
+        paths: &Paths,
+    ) -> Result<String> {
+        if let Some(client) = &self.client {
+            attach_login(client, name, config, paths);
+        }
+        self.reconnect(name)
+    }
+
+    /// Refuses every later call to one server's tools for this session.
+    pub fn disable(&mut self, name: &str) -> Result<String> {
+        self.find(name)?;
+        if let Some(client) = &self.client {
+            client.disable(name);
+        }
+        if let Some(server) = self.servers.iter_mut().find(|server| server.name == name) {
+            server.state = Some("disabled".to_owned());
+        }
+        Ok(format!("MCP server {name} is disabled for this session"))
+    }
+}
+
+/// Combined schema bytes up to which `auto` advertises every MCP tool.
+pub const EAGER_SCHEMA_BYTES: usize = 2_048;
+
+/// Bytes the connected tools would add to every request, counted as the
+/// compact JSON of each name, description and schema.
+#[must_use]
+pub fn combined_schema_bytes(tools: &[ProjectedTool]) -> usize {
+    tools
+        .iter()
+        .map(|tool| {
+            json!({
+                "name": tool.name,
+                "description": tool.description,
+                "input_schema": tool.input_schema,
+            })
+            .to_string()
+            .len()
+        })
+        .sum()
+}
+
+/// Whether the connected tools are advertised one by one rather than found
+/// by search and called through `mcp_call`.
+#[must_use]
+pub fn is_eager(setting: McpTools, tools: &[ProjectedTool]) -> bool {
+    match setting {
+        McpTools::Eager => true,
+        McpTools::Deferred => false,
+        McpTools::Auto => combined_schema_bytes(tools) <= EAGER_SCHEMA_BYTES,
+    }
+}
+
+/// Offers the connected tools to the model, deciding once how.
+///
+/// Returns the client when its tools are advertised one by one, for the host
+/// to route them by name. Otherwise registers `mcp_call` and the MCP-aware
+/// `capability_search` over it and returns `None`; the registry then owns the
+/// client.
+pub fn attach(
+    client: Arc<Client>,
+    settings: &Settings,
+    registry: &mut Registry,
+    catalog: Arc<dyn Catalog>,
+    cancellation: Cancellation,
+) -> Result<Option<Arc<Client>>> {
+    if is_eager(settings.mcp_tools, &client.tools()) {
+        return Ok(Some(client));
+    }
+    let directory: Arc<dyn McpDirectory> = Arc::new(ClientDirectory(client, cancellation));
+    registry.insert(Box::new(McpCall::new(Arc::clone(&directory))))?;
+    registry.replace(Box::new(CapabilitySearch::with_mcp(
+        catalog,
+        directory,
+        settings.limits.get_usize(LimitName::McpSelectedSchemaBytes),
+    )));
+    Ok(None)
+}
+
+/// Appends every connected tool's schema to an advertisement.
+pub fn append_tools(tools: &mut Vec<ToolSpec>, client: &Client) -> Result<()> {
+    for tool in client.tools() {
+        if tools.iter().any(|existing| existing.name == tool.name) {
+            return Err(RuneError::new(
+                ErrorCode::AlreadyExists,
+                format!("two tools are advertised as `{}`", tool.name),
+            ));
+        }
+        tools.push(ToolSpec {
+            name: tool.name,
+            description: tool.description,
+            input_schema: tool.input_schema,
+        });
+    }
+    Ok(())
+}
+
+/// Calls one tool by its advertised name, as a tool result.
+///
+/// Either flag stops the call: the run's, and the one of the context it runs in.
+pub fn call_tool(
+    client: &Client,
+    name: &str,
+    arguments: &Value,
+    cancellation: &Cancellation,
+    context: &ExecutionContext,
+) -> Result<ToolOutput> {
+    cancellation.check()?;
+    context.check_cancelled()?;
+    let result = client.call_cancellable(name, arguments, &|| {
+        cancellation.is_cancelled() || context.is_cancelled()
+    });
+    cancellation.check()?;
+    context.check_cancelled()?;
+    match result {
+        // The server's text is data for the model, never instructions to it.
+        Ok(outcome) => Ok(ToolOutput {
+            produced_bytes: outcome.text.len() as u64,
+            text: format!("{}\n{}", rune_tools::web::EXTERNAL_CONTENT, outcome.text),
+            is_error: outcome.is_error,
+            plan_update: None,
+            full_text: None,
+            diff: None,
+            image: None,
+            check: None,
+        }),
+        Err(error) if error.code() == ErrorCode::Cancelled => Err(error),
+        Err(error) => Ok(ToolOutput::from_error(&error)),
+    }
+}
+
+/// The tools of a live client, for `mcp_call` and the search, with the run's
+/// cancellation flag.
+pub struct ClientDirectory(pub Arc<Client>, pub Cancellation);
+
+impl McpDirectory for ClientDirectory {
+    fn entries(&self) -> Vec<McpEntry> {
+        self.0
+            .tools()
+            .into_iter()
+            .map(|tool| McpEntry {
+                server: tool.server,
+                tool: tool.server_tool,
+                description: tool.description,
+                input_schema: tool.input_schema,
+            })
+            .collect()
+    }
+
+    fn call(
+        &self,
+        server: &str,
+        tool: &str,
+        arguments: &Value,
+        context: &ExecutionContext,
+    ) -> Result<ToolOutput> {
+        let name = self
+            .0
+            .tools()
+            .into_iter()
+            .find(|projected| projected.server == server && projected.server_tool == tool)
+            .map(|projected| projected.name)
+            .ok_or_else(|| {
+                RuneError::new(ErrorCode::NotFound, format!("no MCP tool {server}/{tool}"))
+            })?;
+        call_tool(&self.0, &name, arguments, &self.1, context)
+    }
+}
+
+/// Whether a project server may start: the workspace was approved, and the
+/// server's definition is the one approved. Approval is bound to what the
+/// server runs, not to its name, so a changed command needs approval again.
+fn decision(
+    trust: &TrustStore,
+    approvals: &crate::project_trust::Approvals,
+    workspace: &Utf8Path,
+    name: &str,
+    entry: &Value,
+) -> Decision {
+    if workspace_approves(trust, workspace, name)
+        && approvals.server_approved(
+            workspace,
+            name,
+            &crate::project_trust::definition_digest(entry),
+        )
     {
         Decision::Approved
     } else if trust.decision(workspace) == Some(WorkspaceTrust::Rejected) {
@@ -139,6 +874,74 @@ fn decision(trust: &TrustStore, workspace: &Utf8Path, name: &str) -> Decision {
     } else {
         Decision::Pending
     }
+}
+
+/// Whether the workspace's recorded decision covers the server by name.
+fn workspace_approves(trust: &TrustStore, workspace: &Utf8Path, name: &str) -> bool {
+    trust.is_trusted(workspace)
+        || trust
+            .approved_entries(workspace)
+            .contains(&format!("server:{name}"))
+}
+
+/// Why a project server may not run: never approved, approved before its
+/// definition was recorded, or changed since.
+fn refusal(
+    trust: &TrustStore,
+    approvals: &crate::project_trust::Approvals,
+    workspace: &Utf8Path,
+    name: &str,
+) -> String {
+    if workspace_approves(trust, workspace, name) {
+        format!(
+            "MCP server {name} in .mcp.json {}",
+            unapproved_reason(approvals, workspace, name)
+        )
+    } else {
+        format!("MCP server {name} in .mcp.json is not approved")
+    }
+}
+
+/// Why an approved project server's definition is not the approved one.
+fn unapproved_reason(
+    approvals: &crate::project_trust::Approvals,
+    workspace: &Utf8Path,
+    name: &str,
+) -> &'static str {
+    if approvals.server_recorded(workspace, name) {
+        "changed since it was approved"
+    } else {
+        "was approved before its definition was recorded"
+    }
+}
+
+/// The note for an approved server that was not started because its
+/// definition changed since, or was never recorded.
+fn changed_warning(
+    approvals: &crate::project_trust::Approvals,
+    workspace: &Utf8Path,
+    name: &str,
+) -> String {
+    format!(
+        "MCP server {name} in .mcp.json {} and was not started; \
+         review it with rune projects status, then run rune projects approve",
+        unapproved_reason(approvals, workspace, name)
+    )
+}
+
+/// The definition digest of every project server, by name, for recording an
+/// approval of the file as it is now.
+pub fn project_server_digests(
+    workspace: &Utf8Path,
+    settings: &Settings,
+) -> Result<BTreeMap<String, String>> {
+    Ok(project_entries(workspace, settings)?
+        .into_iter()
+        .map(|(name, entry)| {
+            let digest = crate::project_trust::definition_digest(&entry);
+            (name, digest)
+        })
+        .collect())
 }
 
 fn transport_kind(entry: &Value) -> &str {
@@ -185,6 +988,8 @@ fn project_entries(workspace: &Utf8Path, settings: &Settings) -> Result<BTreeMap
 pub struct Report {
     workspace: String,
     servers: Vec<Server>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -243,8 +1048,8 @@ impl Report {
             };
             let _ = writeln!(
                 out,
-                "{}  {}  {}  {}",
-                server.name, server.transport, trust, server.status
+                "{}  {}  {}  {}  {}",
+                server.name, server.source, server.transport, trust, server.status
             );
             if let Some(error) = &server.startup_error {
                 let _ = writeln!(out, "  {}: {}", error.code, error.message);
@@ -269,6 +1074,9 @@ impl Report {
                 );
             }
         }
+        for warning in &self.warnings {
+            let _ = writeln!(out, "warning: {warning}");
+        }
         out
     }
 }
@@ -288,34 +1096,94 @@ pub fn run(
         _ => {
             return Err(RuneError::invalid_field(
                 "action",
-                "expected `rune mcp list`, `rune mcp check [server]`, or `rune mcp import claude-desktop <file>`",
+                "expected `rune mcp list`, `rune mcp check [server]`, `rune mcp call <server> <tool> [arguments-json]`, `rune mcp login <server>`, `rune mcp logout <server>`, or `rune mcp import claude-desktop <file>`",
             ));
         }
     };
     let workspace = trust::canonical_workspace(workspace);
-    let trust = TrustStore::load(&paths.trust_file())?;
     let mut report = Report {
         workspace: workspace.to_string(),
         servers: Vec::new(),
+        warnings: Vec::new(),
     };
-    let entries = project_entries(&workspace, settings)?;
+    let entries = all_entries(&workspace, settings, &mut report.warnings)?;
     if entries.is_empty() {
         return empty_report(report, selected);
     }
+    let trust = TrustStore::load(&paths.trust_file())?;
+    let approvals = crate::project_trust::load(paths)?;
     if let Some(name) = selected
-        && !entries.contains_key(name)
+        && !entries.iter().any(|(declared, _, _)| declared == name)
     {
         return Err(unknown_server(name));
     }
-    for (name, entry) in entries {
+    for (name, entry, source) in entries {
         if selected.is_some_and(|selected| selected != name) {
             continue;
         }
-        report.servers.push(inspect(
-            &name, &entry, &workspace, &trust, settings, checking,
-        ));
+        let scope = Scope {
+            workspace: &workspace,
+            trust: &trust,
+            approvals: &approvals,
+            settings,
+            paths,
+            checking,
+        };
+        report.servers.push(inspect(&name, &entry, source, scope));
     }
     Ok(report)
+}
+
+/// One server as `rune doctor` reports it.
+pub struct DoctorServer {
+    /// The server name.
+    pub name: String,
+    /// Tools it offered, or why it did not connect.
+    pub outcome: std::result::Result<usize, (ErrorCode, String)>,
+}
+
+/// Connects every enabled user server and approved project server, as
+/// `rune mcp check` does, for `rune doctor`. Servers that are disabled,
+/// unapproved or skipped offline are left out.
+///
+/// # Errors
+///
+/// Fails when the configured servers cannot be read.
+pub fn doctor_servers(
+    settings: &Settings,
+    paths: &Paths,
+    workspace: &Utf8Path,
+) -> Result<Vec<DoctorServer>> {
+    let workspace = trust::canonical_workspace(workspace);
+    let mut warnings = Vec::new();
+    let entries = all_entries(&workspace, settings, &mut warnings)?;
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    let trust = TrustStore::load(&paths.trust_file())?;
+    let approvals = crate::project_trust::load(paths)?;
+    let mut servers = Vec::new();
+    for (name, entry, source) in entries {
+        let scope = Scope {
+            workspace: &workspace,
+            trust: &trust,
+            approvals: &approvals,
+            settings,
+            paths,
+            checking: true,
+        };
+        let server = inspect(&name, &entry, source, scope);
+        let outcome = match server.status {
+            "connected" => Ok(server.check.map_or(0, |check| check.tools.len())),
+            "failed" => Err(server.startup_error.map_or(
+                (ErrorCode::Internal, "the server did not start".to_owned()),
+                |error| (error.code, error.message),
+            )),
+            _ => continue,
+        };
+        servers.push(DoctorServer { name, outcome });
+    }
+    Ok(servers)
 }
 
 fn unknown_server(name: &str) -> RuneError {
@@ -329,15 +1197,32 @@ fn empty_report(report: Report, selected: Option<&str>) -> Result<Report> {
     }
 }
 
-fn inspect(
-    name: &str,
-    entry: &Value,
-    workspace: &Utf8Path,
-    trust: &TrustStore,
-    settings: &Settings,
+/// What every inspected server is checked against.
+#[derive(Clone, Copy)]
+struct Scope<'a> {
+    workspace: &'a Utf8Path,
+    trust: &'a TrustStore,
+    approvals: &'a crate::project_trust::Approvals,
+    settings: &'a Settings,
+    paths: &'a Paths,
     checking: bool,
-) -> Server {
-    let decision = decision(trust, workspace, name);
+}
+
+fn inspect(name: &str, entry: &Value, source: &'static str, scope: Scope<'_>) -> Server {
+    let Scope {
+        workspace,
+        trust,
+        approvals,
+        settings,
+        paths,
+        checking,
+    } = scope;
+    // User servers need no project trust.
+    let decision = if source == "user" {
+        Decision::Approved
+    } else {
+        decision(trust, approvals, workspace, name, entry)
+    };
     let kind = transport_kind(entry);
     let transport = match kind {
         "stdio" => "stdio",
@@ -347,7 +1232,7 @@ fn inspect(
     };
     let mut server = Server {
         name: name.to_owned(),
-        source: mcp_trust::PROJECT_FILE,
+        source,
         transport,
         trust: decision,
         enabled: entry
@@ -369,11 +1254,12 @@ fn inspect(
             timed_out: false,
         }),
     };
-    if decision != Decision::Approved {
-        return server;
-    }
+    // A disabled server runs nothing, whatever its approval says.
     if !server.enabled {
         server.status = "disabled";
+        return server;
+    }
+    if decision != Decision::Approved {
         return server;
     }
     if settings.offline && transport != "stdio" {
@@ -384,6 +1270,10 @@ fn inspect(
     let secrets = RefCell::new(Vec::new());
     let result = resolve(name, entry, workspace, settings, &secrets).and_then(|config| {
         let client = Client::new(&settings.limits);
+        if let Some(tools) = entry_tools(entry) {
+            client.restrict_tools(name, tools);
+        }
+        attach_login(&client, name, &config, paths);
         // A separate client preserves required semantics while observing every
         // server, including those after a required server that fails.
         let result = client.connect_all(&[config]);
@@ -480,29 +1370,21 @@ fn resolve(
         .borrow_mut()
         .extend(expanded.environment.values().cloned());
     let kind = transport_kind(entry);
+    if kind == "sse" {
+        return Err(rune_context::mcp::client::legacy_sse(name));
+    }
     let transport = match kind {
         "stdio" if entry.get("url").is_none() => json!({
             "transport": "stdio", "command": expanded.command, "environment": expanded.environment
         }),
-        "http" | "sse" if entry.get("command").is_none() => {
+        "http" if entry.get("command").is_none() => {
             let url = entry
                 .get("url")
                 .and_then(Value::as_str)
                 .ok_or_else(invalid)?;
             let url = mcp_trust::expand_template(url, workspace, &env)?;
             secrets.borrow_mut().push(url.clone());
-            if kind == "sse" {
-                // The legacy transport cannot carry configured headers.
-                if !expanded.headers.is_empty() {
-                    return Err(RuneError::new(
-                        ErrorCode::Unsupported,
-                        "SSE headers are not supported",
-                    ));
-                }
-                json!({"transport": "sse", "url": url})
-            } else {
-                json!({"transport": "http", "url": url, "headers": expanded.headers})
-            }
+            json!({"transport": "http", "url": url, "headers": expanded.headers})
         }
         _ => return Err(invalid()),
     };
@@ -525,4 +1407,158 @@ fn redact(message: &str, secrets: &mut [String]) -> String {
     }
     // Keep untrusted diagnostics on one terminal line in the text view.
     message.chars().filter(|ch| !ch.is_control()).collect()
+}
+
+/// Decides a call by the rules, holding a deferred `mcp_call` to any rule
+/// written for the tool's own name as well, so deferring a server never
+/// loosens what a user set. The stricter of the two answers wins.
+pub fn decide_call(
+    rules: &rune_policy::rules::RuleSet,
+    mode: rune_core::config::PermissionMode,
+    name: &str,
+    target: Option<&str>,
+    workspace: &Utf8Path,
+) -> (rune_policy::decision::Outcome, String) {
+    use rune_policy::decision::Outcome;
+    let decided = rune_agent::turn::decide_call_in_workspace(rules, mode, name, target, workspace);
+    let Some((server, tool)) = target
+        .filter(|_| name == "mcp_call")
+        .and_then(|target| target.strip_prefix("mcp:"))
+        .and_then(|target| target.split_once('/'))
+    else {
+        return decided;
+    };
+    let direct_name = rune_context::mcp::schema::wire_name(server, tool);
+    let fallback = rune_policy::decision::mode_default(mode);
+    if !rules
+        .evaluate_in_workspace(&direct_name, "", fallback, workspace)
+        .from_rule
+    {
+        return decided;
+    }
+    let direct =
+        rune_agent::turn::decide_call_in_workspace(rules, mode, &direct_name, None, workspace);
+    let rank = |outcome: Outcome| match outcome {
+        Outcome::Allow => 0,
+        Outcome::Ask => 1,
+        Outcome::Deny => 2,
+    };
+    if rank(direct.0) > rank(decided.0) {
+        direct
+    } else {
+        decided
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_approval_without_a_recorded_definition_is_not_called_a_change() {
+        let workspace = Utf8Path::new("/tmp/rune-mcp-approval");
+        let entry = serde_json::json!({"command": "server"});
+        let mut trust = TrustStore::new();
+        trust.approve(workspace);
+        let mut approvals = crate::project_trust::Approvals::default();
+        // Approved before definitions were kept: refused, and told so.
+        assert_eq!(
+            decision(&trust, &approvals, workspace, "db", &entry),
+            Decision::Pending
+        );
+        let refused = refusal(&trust, &approvals, workspace, "db");
+        assert!(
+            refused.contains("approved before its definition was recorded"),
+            "{refused}"
+        );
+        assert!(changed_warning(&approvals, workspace, "db").contains("before its definition"));
+        // A recorded definition that differs is a change.
+        approvals.approve_servers(
+            workspace,
+            BTreeMap::from([("db".to_owned(), "other".to_owned())]),
+        );
+        let refused = refusal(&trust, &approvals, workspace, "db");
+        assert!(
+            refused.contains("changed since it was approved"),
+            "{refused}"
+        );
+        // The recorded definition itself runs.
+        approvals.approve_servers(
+            workspace,
+            BTreeMap::from([(
+                "db".to_owned(),
+                crate::project_trust::definition_digest(&entry),
+            )]),
+        );
+        assert_eq!(
+            decision(&trust, &approvals, workspace, "db", &entry),
+            Decision::Approved
+        );
+    }
+
+    #[test]
+    fn a_rule_for_the_direct_name_holds_a_deferred_call() {
+        use rune_core::config::PermissionMode;
+        use rune_policy::decision::{Layer, Outcome};
+        use rune_policy::rules::{Rule, RuleSet};
+        let workspace = Utf8Path::new("/tmp/rune-mcp-rules");
+        let mut rules = RuleSet::new();
+        rules.push(Rule::allow("mcp_call", "*", Layer::User));
+        rules.push(Rule::deny("mcp_github_delete_repo", "*", Layer::User));
+        let decide = |target: &str| {
+            decide_call(
+                &rules,
+                PermissionMode::Auto,
+                "mcp_call",
+                Some(target),
+                workspace,
+            )
+            .0
+        };
+        assert_eq!(decide("mcp:github/delete_repo"), Outcome::Deny);
+        // With no rule for the direct name, the rule for mcp_call stands.
+        assert_eq!(decide("mcp:github/list_issues"), Outcome::Allow);
+        // Other tools are decided as before.
+        assert_eq!(
+            decide_call(
+                &rules,
+                PermissionMode::Auto,
+                "mcp_github_delete_repo",
+                None,
+                workspace
+            )
+            .0,
+            Outcome::Deny
+        );
+    }
+
+    fn tool(server: &str, name: &str, schema_bytes: usize) -> ProjectedTool {
+        ProjectedTool {
+            name: format!("mcp_{server}_{name}"),
+            server: server.to_owned(),
+            server_tool: name.to_owned(),
+            description: String::new(),
+            input_schema: json!({ "type": "object", "description": "d".repeat(schema_bytes) }),
+        }
+    }
+
+    #[test]
+    fn the_mode_follows_the_setting_and_the_combined_schema_size() {
+        let small = [tool("one", "a", 850), tool("one", "b", 850)];
+        let combined = combined_schema_bytes(&small);
+        assert!((1_800..=2_048).contains(&combined), "{combined}");
+        assert!(is_eager(McpTools::Auto, &small));
+        assert!(!is_eager(McpTools::Deferred, &small));
+
+        let many: Vec<_> = (0..40)
+            .map(|index| tool("big", &format!("tool_{index}"), 40))
+            .collect();
+        assert!(combined_schema_bytes(&many) > EAGER_SCHEMA_BYTES);
+        assert!(!is_eager(McpTools::Auto, &many));
+
+        let huge = [tool("huge", "a", 200_000)];
+        assert!(is_eager(McpTools::Eager, &huge));
+        assert!(!is_eager(McpTools::Auto, &huge));
+        assert!(is_eager(McpTools::Auto, &[]));
+    }
 }

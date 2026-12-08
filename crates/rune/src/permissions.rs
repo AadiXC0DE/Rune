@@ -6,8 +6,8 @@
 use std::fmt::Write as _;
 use std::io::Read as _;
 
-use camino::Utf8Path;
-use rune_core::config::{PermissionMode, Settings};
+use camino::{Utf8Path, Utf8PathBuf};
+use rune_core::config::{ConfiguredRule, PermissionMode, RuleDecision, Settings};
 use rune_core::error::{Result, RuneError};
 use rune_policy::decision::{Decision, Layer, Outcome};
 use rune_policy::rules::{Rule, RuleSet};
@@ -149,18 +149,15 @@ pub struct Row {
 /// considered after them; specificity decides the winner, not order.
 #[must_use]
 pub fn rules_for(settings: &Settings, extra: &RuleSet) -> RuleSet {
-    let mut rules = builtin_rules(&settings.permission_mode);
-    // The web tools are refused by the built-in set, because that set is built
-    // without the configuration and a refusal is the safe thing for it to say.
-    // Enabling them is the configuration's decision, so the allow is written
-    // here, at a layer above the default, which is what lets it overrule the
-    // built-in denial. `offline` disables web backends, so it wins over the
-    // setting: there is no point allowing a tool whose transport will refuse
-    // the request.
-    if settings.web_tools && !settings.offline {
-        for tool in ["web_fetch", "web_search"] {
-            rules.push(Rule::allow(tool, "*", Layer::User));
-        }
+    let web = settings.web_tools && !settings.offline;
+    let mut rules = builtin_rules_with(&settings.permission_mode, web);
+    // A command tool its definition declares read-only is a reader like the
+    // built-in ones, allowed at the same layer so any configured rule wins.
+    for tool in &settings.read_only_tools {
+        rules.push(Rule::allow(tool.clone(), "*", Layer::Default));
+    }
+    for entry in configured(settings) {
+        rules.push(entry.rule);
     }
     for rule in extra.rules() {
         rules.push(rule.clone());
@@ -168,14 +165,304 @@ pub fn rules_for(settings: &Settings, extra: &RuleSet) -> RuleSet {
     rules
 }
 
+/// Where a configured rule came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RuleSource {
+    /// Written in the user file.
+    UserFile(Utf8PathBuf),
+    /// Saved from an approval prompt on this date.
+    SavedFromPrompt(String),
+    /// Written in the project file.
+    ProjectFile(Utf8PathBuf),
+}
+
+/// A configured rule and where it came from.
+#[derive(Clone, Debug)]
+pub struct Configured {
+    /// The rule as evaluated.
+    pub rule: Rule,
+    /// Where it came from.
+    pub source: RuleSource,
+}
+
+const fn outcome_of(decision: RuleDecision) -> Outcome {
+    match decision {
+        RuleDecision::Allow => Outcome::Allow,
+        RuleDecision::Ask => Outcome::Ask,
+        RuleDecision::Deny => Outcome::Deny,
+    }
+}
+
+/// The project file of the settings' workspace.
+fn project_file(settings: &Settings) -> Utf8PathBuf {
+    settings.workspace.as_ref().map_or_else(
+        || Utf8PathBuf::from(".rune.toml"),
+        |workspace| workspace.join(".rune.toml"),
+    )
+}
+
+/// The rules the configuration contributes, in file order, user rules first.
+///
+/// A user rule scoped to another workspace is left out. Project `deny` and
+/// `ask` rules always apply; project `allow` rules only once the user approved
+/// them.
+#[must_use]
+pub fn configured(settings: &Settings) -> Vec<Configured> {
+    let user_file = settings.user_config_path.clone().unwrap_or_default();
+    let mut out = Vec::new();
+    for rule in &settings.user_rules {
+        if !applies_here(rule, settings) {
+            continue;
+        }
+        let source = rule.saved.clone().map_or_else(
+            || RuleSource::UserFile(user_file.clone()),
+            RuleSource::SavedFromPrompt,
+        );
+        out.push(Configured {
+            rule: Rule::new(
+                rule.tool.clone(),
+                rule.pattern.clone(),
+                outcome_of(rule.decision),
+                Layer::User,
+            ),
+            source,
+        });
+    }
+    let project = project_file(settings);
+    for rule in &settings.project_rules {
+        if rule.decision == RuleDecision::Allow && !settings.project_allow_approved {
+            continue;
+        }
+        out.push(Configured {
+            rule: Rule::new(
+                rule.tool.clone(),
+                rule.pattern.clone(),
+                outcome_of(rule.decision),
+                Layer::Project,
+            ),
+            source: RuleSource::ProjectFile(project.clone()),
+        });
+    }
+    out
+}
+
+/// Whether a user rule applies in the settings' workspace: it names no
+/// workspace, or names this one.
+#[must_use]
+pub fn applies_here(rule: &ConfiguredRule, settings: &Settings) -> bool {
+    rule.workspace
+        .as_ref()
+        .is_none_or(|workspace| Some(workspace) == settings.workspace.as_ref())
+}
+
+/// The project file's `allow` rules, in file order.
+#[must_use]
+pub fn project_allow_rules(settings: &Settings) -> Vec<&ConfiguredRule> {
+    settings
+        .project_rules
+        .iter()
+        .filter(|rule| rule.decision == RuleDecision::Allow)
+        .collect()
+}
+
+/// SHA-256 hex of the project `allow` rules as compact JSON in file order, or
+/// `None` when there are none and nothing needs approving.
+#[must_use]
+pub fn project_allow_digest(settings: &Settings) -> Option<String> {
+    let rules = project_allow_rules(settings);
+    if rules.is_empty() {
+        return None;
+    }
+    let json = serde_json::to_string(&rules).ok()?;
+    Some(crate::project_trust::digest(json.as_bytes()))
+}
+
+/// Finds where the rule that decided came from: a configured rule with the
+/// same text and layer, or the built-in set.
+fn source_of<'a>(configured: &'a [Configured], decision: &Decision) -> Option<&'a RuleSource> {
+    if !decision.from_rule {
+        return None;
+    }
+    configured
+        .iter()
+        .find(|entry| entry.rule.layer == decision.layer && entry.rule.render() == decision.rule)
+        .map(|entry| &entry.source)
+}
+
+fn source_text(source: Option<&RuleSource>) -> String {
+    match source {
+        Some(RuleSource::UserFile(path)) => format!("user file {path}"),
+        Some(RuleSource::SavedFromPrompt(date)) => format!("saved from a prompt on {date}"),
+        Some(RuleSource::ProjectFile(path)) => format!("project file {path}"),
+        None => "built in".to_owned(),
+    }
+}
+
+/// Programs whose `--version` output a built-in rule allows.
+const TOOLCHAINS: &[&str] = &[
+    "node", "npm", "npx", "pnpm", "yarn", "bun", "deno", "python", "python3", "pip", "pip3", "uv",
+    "poetry", "cargo", "rustc", "rustup", "go", "java", "javac", "mvn", "gradle", "dotnet", "ruby",
+    "gem", "bundle", "php", "composer", "git", "make", "cmake", "gcc", "g++", "clang", "cc", "tsc",
+    "docker", "kubectl", "swift", "zig", "elixir", "mix", "perl",
+];
+
+/// Read-only commands as Windows PowerShell and cmd.exe spell them, as patterns.
+const WINDOWS_READERS: &[&str] = &[
+    "Get-ChildItem",
+    "Get-ChildItem *",
+    "Get-Content *",
+    "Get-Item *",
+    "Get-Location",
+    "Get-Command *",
+    "Resolve-Path *",
+    "Select-String *",
+    "Test-Path *",
+    "Write-Output *",
+    "Write-Host *",
+    "dir",
+    "dir *",
+    "where *",
+    "findstr *",
+];
+
 /// Returns the rules that ship with the harness.
 ///
 /// These name the actions that are always safe and the ones that are never
 /// taken without asking, so a fresh install has a usable starting point without
 /// a configuration file.
+#[cfg(test)]
 #[must_use]
 pub fn builtin_rules(mode: &PermissionMode) -> RuleSet {
+    builtin_rules_with(mode, false)
+}
+
+/// Tools that change files.
+const FILE_WRITE_TOOLS: [&str; 4] = ["write_file", "edit_file", "rename_file", "create_directory"];
+
+/// Tools that open a file's contents or change it. Every one runs inside Rune,
+/// outside any command sandbox, so a credential they read reaches the model.
+const FILE_CONTENT_TOOLS: [&str; 7] = [
+    "read_file",
+    "grep_files",
+    "vision",
+    "write_file",
+    "edit_file",
+    "rename_file",
+    "create_directory",
+];
+
+/// Credential locations under the home directory: directories, then files.
+const CREDENTIAL_DIRECTORIES: &[&str] = &[
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".azure",
+    ".kube",
+    ".config/gcloud",
+    ".config/gh",
+    ".password-store",
+];
+const CREDENTIAL_FILES: &[&str] = &[
+    ".netrc",
+    ".git-credentials",
+    ".npmrc",
+    ".pypirc",
+    ".docker/config.json",
+    ".cargo/credentials",
+    ".cargo/credentials.toml",
+    ".vault-token",
+];
+
+/// Asks before a file tool touches a credential location under `home`, in
+/// every checked mode.
+fn credential_file_rules(rules: &mut RuleSet, home: Option<&Utf8Path>) {
+    let home = home.map(|home| {
+        home.as_str()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_owned()
+    });
+    for tool in FILE_CONTENT_TOOLS {
+        for directory in CREDENTIAL_DIRECTORIES {
+            rules.push(Rule::ask(tool, format!("~/{directory}/*"), Layer::Default));
+            if let Some(home) = &home {
+                rules.push(Rule::ask(
+                    tool,
+                    format!("{home}/{directory}/*"),
+                    Layer::Default,
+                ));
+            }
+        }
+        for file in CREDENTIAL_FILES {
+            rules.push(Rule::ask(tool, format!("~/{file}"), Layer::Default));
+            if let Some(home) = &home {
+                rules.push(Rule::ask(tool, format!("{home}/{file}"), Layer::Default));
+            }
+        }
+    }
+}
+
+/// Asks before a command names a credential location. The patterns match a
+/// path however it is spelled (`~/.ssh/`, `$HOME/.ssh/`, an absolute path, a
+/// Windows path); a credential file in a project is asked about too.
+fn credential_shell_rules(rules: &mut RuleSet) {
+    for directory in CREDENTIAL_DIRECTORIES {
+        rules.push(Rule::ask(
+            "shell",
+            format!("*{directory}/*"),
+            Layer::Default,
+        ));
+        rules.push(Rule::ask(
+            "shell",
+            format!("*{}\\*", directory.replace('/', "\\")),
+            Layer::Default,
+        ));
+    }
+    for file in CREDENTIAL_FILES {
+        rules.push(Rule::ask("shell", format!("*{file}*"), Layer::Default));
+        if file.contains('/') {
+            rules.push(Rule::ask(
+                "shell",
+                format!("*{}*", file.replace('/', "\\")),
+                Layer::Default,
+            ));
+        }
+    }
+}
+
+/// Files and directories whose contents a program runs on its own: git hooks
+/// and configuration (`core.hooksPath`, `core.fsmonitor`), CI workflows,
+/// editor tasks, tool-server and environment loaders, project settings, and
+/// the hook files other coding agents read. Each is matched at the workspace
+/// root and below it.
+const EXECUTABLE_CONFIG_PATHS: &[&str] = &[
+    ".git/*",
+    ".github/workflows/*",
+    ".gitlab-ci.yml",
+    ".husky/*",
+    ".vscode/*",
+    ".idea/*",
+    ".envrc",
+    ".mcp.json",
+    ".rune.toml",
+    ".claude/*",
+    ".cursor/*",
+    ".gemini/*",
+    ".codex/*",
+];
+
+/// Returns the shipped rules, with the web tools offered when `web` is set.
+///
+/// Without the configuration the web tools are refused, so a caller that
+/// never consults it cannot reach the network by omission. With them enabled,
+/// a search runs, since it sends only the query, and a fetch asks, since it can
+/// carry anything the turn has read to any host; an approval covers the domain
+/// for the session. Both stay shipped defaults, so any rule someone wrote
+/// outranks them.
+#[must_use]
+pub fn builtin_rules_with(mode: &PermissionMode, web: bool) -> RuleSet {
     let mut rules = RuleSet::new();
+    credential_file_rules(&mut rules, rune_core::paths::home_directory().as_deref());
 
     // Reading is what an agent does constantly; asking each time would make the
     // default unusable.
@@ -193,26 +480,36 @@ pub fn builtin_rules(mode: &PermissionMode) -> RuleSet {
     rules.push(Rule::allow("update_plan", "*", Layer::Default));
 
     // A write inside the workspace is recoverable; a command is not.
-    rules.push(Rule::allow("write_file", "*", Layer::Default));
-    rules.push(Rule::allow("edit_file", "*", Layer::Default));
-    rules.push(Rule::allow("rename_file", "*", Layer::Default));
-    rules.push(Rule::allow("create_directory", "*", Layer::Default));
+    for tool in FILE_WRITE_TOOLS {
+        rules.push(Rule::allow(tool, "*", Layer::Default));
+    }
+    // Except where a file is itself a command waiting to run: a write there
+    // takes effect outside the sandbox, later, without the shell, so it asks.
+    for tool in FILE_WRITE_TOOLS {
+        for path in EXECUTABLE_CONFIG_PATHS {
+            rules.push(Rule::ask(tool, *path, Layer::Default));
+            rules.push(Rule::ask(tool, format!("*/{path}"), Layer::Default));
+        }
+    }
 
-    // Refused by default, so a caller that never consults the configuration
-    // cannot reach the network by omission. Whether the run may use them is
-    // settled in `rules_for`, which knows the settings.
-    rules.push(Rule::deny("web_fetch", "*", Layer::Default));
-    rules.push(Rule::deny("web_search", "*", Layer::Default));
+    if web {
+        rules.push(Rule::ask("web_fetch", "*", Layer::Default));
+        rules.push(Rule::allow("web_search", "*", Layer::Default));
+    } else {
+        rules.push(Rule::deny("web_fetch", "*", Layer::Default));
+        rules.push(Rule::deny("web_search", "*", Layer::Default));
+    }
 
     if matches!(mode, PermissionMode::Ask) {
         // In ask mode the shell is the thing being asked about, so it carries no
         // built-in answer; the mode default supplies one.
         return rules;
     }
+    credential_shell_rules(&mut rules);
 
     // Commands that only read are allowed without a prompt.
     for pattern in [
-        "ls*",
+        "ls *",
         "pwd",
         "cat *",
         "head *",
@@ -220,12 +517,54 @@ pub fn builtin_rules(mode: &PermissionMode) -> RuleSet {
         "wc *",
         "grep *",
         "rg *",
-        "git status*",
-        "git diff*",
-        "git log*",
-        "git show*",
+        "git status *",
+        "git diff *",
+        "git log *",
+        "git show *",
     ] {
         rules.push(Rule::allow("shell", pattern, Layer::Default));
+    }
+
+    // Every program the classifier knows only reads, by name. A built-in allow
+    // never vouches for a command the classifier knows writes, so `sort -o
+    // out`, `find -delete` and `uniq in out` still ask, and redirection,
+    // substitution and chained commands are judged on their own.
+    for program in rune_policy::command::default_allowed_readers() {
+        rules.push(Rule::allow("shell", program, Layer::Default));
+        rules.push(Rule::allow("shell", format!("{program} *"), Layer::Default));
+    }
+    for subcommand in rune_policy::command::git_read_only_subcommands() {
+        rules.push(Rule::allow(
+            "shell",
+            format!("git {subcommand}"),
+            Layer::Default,
+        ));
+        rules.push(Rule::allow(
+            "shell",
+            format!("git {subcommand} *"),
+            Layer::Default,
+        ));
+    }
+    // `env` alone prints the environment; with arguments it runs a program.
+    // `cd` changes only the directory of the shell running the line.
+    for pattern in ["env", "cd", "cd *"] {
+        rules.push(Rule::allow("shell", pattern, Layer::Default));
+    }
+    // Asking a toolchain for its version runs nothing of the project's. Exact
+    // two-word forms only: `node --version script.js` is not covered.
+    for program in TOOLCHAINS {
+        rules.push(Rule::allow(
+            "shell",
+            format!("{program} --version"),
+            Layer::Default,
+        ));
+    }
+    for pattern in ["python -V", "python3 -V", "go version", "dotnet --info"] {
+        rules.push(Rule::allow("shell", pattern, Layer::Default));
+    }
+    // The same readers as Windows PowerShell and cmd.exe spell them.
+    for pattern in WINDOWS_READERS {
+        rules.push(Rule::allow("shell", *pattern, Layer::Default));
     }
 
     // The routine ways a project tests, builds and checks itself. They run the
@@ -233,42 +572,10 @@ pub fn builtin_rules(mode: &PermissionMode) -> RuleSet {
     // the same terms: inside the sandbox, one command at a time, with any
     // chained command, substitution or redirection judged on its own. Without
     // them a run outside Rust could not verify its own change.
-    for pattern in [
-        "cargo test*",
-        "cargo build*",
-        "cargo check*",
-        "cargo clippy*",
-        "npm test*",
-        "npm run test*",
-        "npm run build*",
-        "npm run lint*",
-        "npm run typecheck*",
-        "pnpm test*",
-        "pnpm run test*",
-        "yarn test*",
-        "bun test*",
-        "deno test*",
-        "node --test*",
-        "npx vitest*",
-        "npx jest*",
-        "npx tsc*",
-        "pytest*",
-        "python -m pytest*",
-        "python3 -m pytest*",
-        "python -m unittest*",
-        "python3 -m unittest*",
-        "go test*",
-        "go build*",
-        "go vet*",
-        "make test*",
-        "make check*",
-        "mvn test*",
-        "gradle test*",
-        "./gradlew test*",
-        "dotnet test*",
-        "bundle exec rspec*",
-        "mix test*",
-    ] {
+    for pattern in rune_policy::checks::allow_patterns()
+        .into_iter()
+        .chain(rune_policy::checks::script_patterns())
+    {
         rules.push(Rule::allow("shell", pattern, Layer::Default));
     }
 
@@ -293,17 +600,31 @@ pub fn rows(rules: &RuleSet) -> Vec<Row> {
         .collect()
 }
 
-/// Reports what a specific action would decide.
+/// Reports what a specific action would decide and where the deciding rule
+/// came from.
 #[must_use]
-pub fn explain(rules: &RuleSet, mode: PermissionMode, tool: &str, target: &str) -> String {
+pub fn explain(
+    rules: &RuleSet,
+    settings: &Settings,
+    mode: PermissionMode,
+    tool: &str,
+    target: &str,
+) -> String {
     let fallback = rune_policy::decision::mode_default(mode);
     let decision = rules.evaluate(tool, target, fallback);
     let outcome = rune_agent::turn::effective_outcome(mode, decision.outcome);
+    let source = source_text(source_of(&configured(settings), &decision));
     match outcome {
-        Outcome::Allow => format!("{tool} `{target}`: allowed ({})", decision.explain()),
-        Outcome::Deny => format!("{tool} `{target}`: refused ({})", decision.explain()),
+        Outcome::Allow => format!(
+            "{tool} `{target}`: allowed ({}); source: {source}",
+            decision.explain()
+        ),
+        Outcome::Deny => format!(
+            "{tool} `{target}`: refused ({}); source: {source}",
+            decision.explain()
+        ),
         Outcome::Ask => format!(
-            "{tool} `{target}`: asks first ({}); mode `{}` decides",
+            "{tool} `{target}`: asks first ({}); mode `{}` decides; source: {source}",
             decision.explain(),
             mode.as_str()
         ),
@@ -314,6 +635,7 @@ pub fn explain(rules: &RuleSet, mode: PermissionMode, tool: &str, target: &str) 
 #[must_use]
 pub fn explain_json(
     rules: &RuleSet,
+    settings: &Settings,
     mode: PermissionMode,
     tool: &str,
     target: &str,
@@ -321,7 +643,18 @@ pub fn explain_json(
     let fallback = rune_policy::decision::mode_default(mode);
     let decision = rules.evaluate(tool, target, fallback);
     let outcome = rune_agent::turn::effective_outcome(mode, decision.outcome);
+    let (source, source_path) = match source_of(&configured(settings), &decision) {
+        Some(RuleSource::UserFile(path)) => ("user", Some(path.to_string())),
+        Some(RuleSource::SavedFromPrompt(_)) => (
+            "saved",
+            settings.user_config_path.as_ref().map(ToString::to_string),
+        ),
+        Some(RuleSource::ProjectFile(path)) => ("project", Some(path.to_string())),
+        None => ("builtin", None),
+    };
     serde_json::json!({
+        "source": source,
+        "source_path": source_path,
         "mode": mode.as_str(),
         "tool": tool,
         "target": target,
@@ -468,6 +801,127 @@ mod tests {
         Settings::default()
     }
 
+    fn rule(tool: &str, pattern: &str, decision: RuleDecision) -> ConfiguredRule {
+        ConfiguredRule {
+            tool: tool.to_owned(),
+            pattern: pattern.to_owned(),
+            decision,
+            workspace: None,
+            saved: None,
+        }
+    }
+
+    fn configured_settings() -> Settings {
+        Settings {
+            user_config_path: Some(Utf8PathBuf::from("/home/u/.config/rune/config.toml")),
+            workspace: Some(Utf8PathBuf::from("/work/app")),
+            ..Settings::default()
+        }
+    }
+
+    #[test]
+    fn user_rules_take_effect_with_their_source() {
+        let mut settings = configured_settings();
+        settings.user_rules = vec![
+            rule("shell", "rm *", RuleDecision::Deny),
+            ConfiguredRule {
+                saved: Some("2026-11-10".to_owned()),
+                ..rule("shell", "make lint*", RuleDecision::Allow)
+            },
+        ];
+        let rules = validated(&settings).expect("rules");
+        let mode = PermissionMode::Auto;
+        let refused = explain(&rules, &settings, mode, "shell", "rm -rf x");
+        assert!(refused.contains(": refused"), "{refused}");
+        assert!(
+            refused.ends_with("; source: user file /home/u/.config/rune/config.toml"),
+            "{refused}"
+        );
+        // The deny names `rm` only; the built-in allows stand for the rest.
+        let status = explain(&rules, &settings, mode, "shell", "git status");
+        assert!(status.contains(": allowed"), "{status}");
+        assert!(status.ends_with("; source: built in"), "{status}");
+        let saved = explain(&rules, &settings, mode, "shell", "make lint src");
+        assert!(saved.contains(": allowed"), "{saved}");
+        assert!(
+            saved.ends_with("; source: saved from a prompt on 2026-11-10"),
+            "{saved}"
+        );
+        let json = explain_json(&rules, &settings, mode, "shell", "rm -rf x");
+        assert_eq!(json["source"], "user");
+        assert_eq!(json["source_path"], "/home/u/.config/rune/config.toml");
+        let json = explain_json(&rules, &settings, mode, "shell", "make lint");
+        assert_eq!(json["source"], "saved");
+        let json = explain_json(&rules, &settings, mode, "shell", "git status");
+        assert_eq!(json["source"], "builtin");
+        assert_eq!(json["source_path"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn project_allow_rules_need_approval() {
+        let mut settings = configured_settings();
+        settings.project_rules = vec![rule("shell", "curl*", RuleDecision::Allow)];
+        let mode = PermissionMode::Auto;
+        let target = "curl https://example.com";
+        assert!(project_allow_digest(&settings).is_some());
+        let rules = validated(&settings).expect("rules");
+        let text = explain(&rules, &settings, mode, "shell", target);
+        assert!(text.contains(": asks first"), "{text}");
+
+        settings.project_allow_approved = true;
+        let rules = validated(&settings).expect("rules");
+        let text = explain(&rules, &settings, mode, "shell", target);
+        assert!(text.contains(": allowed"), "{text}");
+        let file = Utf8Path::new("/work/app").join(".rune.toml");
+        assert!(
+            text.ends_with(&format!("; source: project file {file}")),
+            "{text}"
+        );
+        assert_eq!(
+            explain_json(&rules, &settings, mode, "shell", target)["source"],
+            "project"
+        );
+    }
+
+    #[test]
+    fn project_deny_rules_apply_without_approval() {
+        let mut settings = configured_settings();
+        settings.project_rules = vec![
+            rule("shell", "git status*", RuleDecision::Deny),
+            rule("write_file", "migrations/*", RuleDecision::Ask),
+        ];
+        // No allow rules: nothing to approve.
+        assert_eq!(project_allow_digest(&settings), None);
+        let rules = validated(&settings).expect("rules");
+        let mode = PermissionMode::Auto;
+        let text = explain(&rules, &settings, mode, "shell", "git status");
+        assert!(text.contains(": refused"), "{text}");
+        assert!(text.contains("source: project file"), "{text}");
+        let text = explain(&rules, &settings, mode, "write_file", "migrations/001.sql");
+        assert!(text.contains(": asks first"), "{text}");
+        let text = explain(&rules, &settings, mode, "write_file", "src/lib.rs");
+        assert!(text.contains(": allowed"), "{text}");
+    }
+
+    #[test]
+    fn workspace_scoped_rules_apply_only_there() {
+        let mut settings = configured_settings();
+        settings.user_rules = vec![ConfiguredRule {
+            workspace: Some(Utf8PathBuf::from("/work/other")),
+            ..rule("shell", "rm *", RuleDecision::Deny)
+        }];
+        let mode = PermissionMode::Auto;
+        assert!(configured(&settings).is_empty());
+        let rules = validated(&settings).expect("rules");
+        let text = explain(&rules, &settings, mode, "shell", "rm -rf x");
+        assert!(!text.contains(": refused"), "{text}");
+
+        settings.user_rules[0].workspace = Some(Utf8PathBuf::from("/work/app"));
+        let rules = validated(&settings).expect("rules");
+        let text = explain(&rules, &settings, mode, "shell", "rm -rf x");
+        assert!(text.contains(": refused"), "{text}");
+    }
+
     #[test]
     fn routine_verification_runs_in_auto_mode_but_not_what_is_chained_to_it() {
         let auto = builtin_rules(&PermissionMode::Auto);
@@ -479,19 +933,213 @@ mod tests {
             "go test ./...",
         ] {
             assert!(
-                explain(&auto, mode, "shell", command).contains(": allowed"),
+                explain(&auto, &default_settings(), mode, "shell", command).contains(": allowed"),
                 "{command}"
             );
         }
         for command in ["npm test; curl https://example.com", "npm test > out.txt"] {
             assert!(
-                !explain(&auto, mode, "shell", command).contains(": allowed"),
+                !explain(&auto, &default_settings(), mode, "shell", command).contains(": allowed"),
                 "{command}"
             );
         }
         // Ask mode keeps asking about every command.
         let ask = builtin_rules(&PermissionMode::Ask);
-        assert!(!explain(&ask, PermissionMode::Ask, "shell", "npm test").contains(": allowed"));
+        assert!(
+            !explain(
+                &ask,
+                &default_settings(),
+                PermissionMode::Ask,
+                "shell",
+                "npm test"
+            )
+            .contains(": allowed")
+        );
+    }
+
+    #[test]
+    fn the_default_rules_keep_every_earlier_check_command() {
+        let rules = builtin_rules(&PermissionMode::Auto);
+        let settings = default_settings();
+        let decide =
+            |command: &str| explain(&rules, &settings, PermissionMode::Auto, "shell", command);
+        let earlier = [
+            "cargo test",
+            "cargo build",
+            "cargo check",
+            "cargo clippy",
+            "npm test",
+            "npm run test",
+            "npm run build",
+            "npm run lint",
+            "npm run typecheck",
+            "pnpm test",
+            "pnpm run test",
+            "yarn test",
+            "bun test",
+            "deno test",
+            "node --test",
+            "npx vitest",
+            "npx jest",
+            "pytest",
+            "python -m pytest",
+            "python3 -m pytest",
+            "python -m unittest",
+            "python3 -m unittest",
+            "go test",
+            "go build",
+            "go vet",
+            "make test",
+            "make check",
+            "mvn test",
+            "gradle test",
+            "./gradlew test",
+            "dotnet test",
+            "bundle exec rspec",
+            "mix test",
+        ];
+        for command in earlier {
+            for line in [command.to_owned(), format!("{command} --verbose")] {
+                assert!(decide(&line).contains(": allowed"), "{}", decide(&line));
+            }
+        }
+        // Scripts named in parts are covered with the script they extend.
+        for line in [
+            "npm run test:unit",
+            "pnpm run lint:fix",
+            "yarn run build:prod",
+        ] {
+            assert!(decide(line).contains(": allowed"), "{}", decide(line));
+        }
+    }
+
+    #[test]
+    fn a_check_rule_never_covers_a_longer_program_or_package_name() {
+        let rules = builtin_rules(&PermissionMode::Auto);
+        let settings = default_settings();
+        let decide =
+            |command: &str| explain(&rules, &settings, PermissionMode::Auto, "shell", command);
+        for line in [
+            "npx tsc-backdoor --init",
+            "npx jestx",
+            "bunx vitest-evil run",
+            "cargo testsuite-evil",
+            "jestx",
+            "pytestx -q",
+            "lsx",
+            "git statusx",
+            // Without a local TypeScript install this fetches an unrelated package.
+            "npx tsc --noEmit",
+        ] {
+            assert!(!decide(line).contains(": allowed"), "{}", decide(line));
+        }
+    }
+
+    #[test]
+    fn writes_to_files_that_run_on_their_own_ask_in_every_checked_mode() {
+        let workspace = if cfg!(windows) {
+            Utf8Path::new(r"C:\work\app")
+        } else {
+            Utf8Path::new("/work/app")
+        };
+        for mode in [PermissionMode::Auto, PermissionMode::Ask] {
+            let rules = builtin_rules(&mode);
+            let decide = |tool: &str, path: &str| {
+                rules
+                    .evaluate_in_workspace(tool, path, Outcome::Ask, workspace)
+                    .outcome
+            };
+            for path in [
+                ".git/hooks/pre-commit",
+                ".git/config",
+                "vendor/lib/.git/hooks/post-checkout",
+                ".github/workflows/ci.yml",
+                ".vscode/tasks.json",
+                ".husky/pre-commit",
+                ".envrc",
+                ".mcp.json",
+                ".rune.toml",
+                "packages/web/.claude/settings.json",
+            ] {
+                for tool in FILE_WRITE_TOOLS {
+                    assert_eq!(decide(tool, path), Outcome::Ask, "{mode:?} {tool} {path}");
+                }
+            }
+            for path in ["src/main.rs", "docs/github-workflows.md", "git/config.rs"] {
+                assert_eq!(
+                    decide("write_file", path),
+                    Outcome::Allow,
+                    "{mode:?} {path}"
+                );
+            }
+            // Reading them is still free.
+            assert_eq!(decide("read_file", ".git/config"), Outcome::Allow);
+        }
+        // A rule someone wrote outranks the shipped question.
+        let mut rules = builtin_rules(&PermissionMode::Auto);
+        rules.push(Rule::allow(
+            "write_file",
+            ".github/workflows/*",
+            Layer::User,
+        ));
+        assert_eq!(
+            rules
+                .evaluate_in_workspace(
+                    "write_file",
+                    ".github/workflows/ci.yml",
+                    Outcome::Ask,
+                    workspace
+                )
+                .outcome,
+            Outcome::Allow
+        );
+    }
+
+    #[test]
+    fn credential_locations_ask_however_they_are_reached() {
+        let home = if cfg!(windows) {
+            Utf8Path::new(r"C:\Users\dev")
+        } else {
+            Utf8Path::new("/home/dev")
+        };
+        let workspace = home.join("project");
+        let mut rules = RuleSet::new();
+        credential_file_rules(&mut rules, Some(home));
+        for rule in builtin_rules(&PermissionMode::Auto).rules() {
+            rules.push(rule.clone());
+        }
+        let decide = |tool: &str, target: &str| {
+            rules
+                .evaluate_in_workspace(tool, target, Outcome::Ask, &workspace)
+                .outcome
+        };
+        let absolute = format!("{}/.ssh/id_ed25519", home.as_str().replace('\\', "/"));
+        for (tool, target) in [
+            ("read_file", "~/.ssh/id_ed25519"),
+            ("read_file", absolute.as_str()),
+            ("read_file", "../.aws/credentials"),
+            ("grep_files", "~/.kube/config"),
+            ("write_file", "~/.ssh/authorized_keys"),
+            ("read_file", "~/.netrc"),
+        ] {
+            assert_eq!(decide(tool, target), Outcome::Ask, "{tool} {target}");
+        }
+        for line in [
+            "cat ~/.ssh/id_rsa",
+            "cat $HOME/.aws/credentials",
+            "type C:\\Users\\dev\\.ssh\\id_rsa",
+            "cat .npmrc",
+            "head -1 /home/dev/.config/gcloud/credentials.db",
+            "type C:\\Users\\dev\\.docker\\config.json",
+            "type %USERPROFILE%\\.cargo\\credentials.toml",
+        ] {
+            assert_eq!(decide("shell", line), Outcome::Ask, "{line}");
+        }
+        // Ordinary work is untouched.
+        assert_eq!(decide("read_file", "src/main.rs"), Outcome::Allow);
+        assert_eq!(decide("shell", "cat src/main.rs"), Outcome::Allow);
+        assert_eq!(decide("shell", "git status --short"), Outcome::Allow);
+        assert_eq!(decide("read_file", "docs/ssh-setup.md"), Outcome::Allow);
     }
 
     #[test]
@@ -499,6 +1147,63 @@ mod tests {
         let rules = builtin_rules(&PermissionMode::Auto);
         let decision = rules.evaluate("read_file", "src/main.rs", Outcome::Ask);
         assert_eq!(decision.outcome, Outcome::Allow);
+    }
+
+    #[test]
+    fn routine_read_only_commands_run_without_asking_in_auto_mode() {
+        let rules = builtin_rules(&PermissionMode::Auto);
+        let settings = default_settings();
+        let decide =
+            |command: &str| explain(&rules, &settings, PermissionMode::Auto, "shell", command);
+        for command in [
+            "echo",
+            "echo ---",
+            "printf '%s\\n' done",
+            "pwd",
+            "env",
+            "which node",
+            "uname -a",
+            "node --version",
+            "git --version",
+            "python -V",
+            "go version",
+            "git rev-parse HEAD",
+            "git branch",
+            "cd src && npm test",
+            "node --test test/a.test.js 2>&1 | tail -20; echo ---; node --version",
+            "Get-ChildItem -Force",
+            "Get-Content package.json",
+            "dir /b",
+        ] {
+            assert!(decide(command).contains(": allowed"), "{}", decide(command));
+        }
+        for command in [
+            "echo x > out.txt",
+            "Write-Output x > out.txt",
+            "echo $(rm -rf build)",
+            "sort -o out.txt in.txt",
+            "uniq in.txt out.txt",
+            "find . -delete",
+            "date -s 2026-01-01",
+            "env FOO=1 python build.py",
+            "node --version build.js",
+            "git branch -D main",
+            "git push",
+            "cd src && rm -rf build",
+            "python script.py",
+        ] {
+            assert!(
+                !decide(command).contains(": allowed"),
+                "{}",
+                decide(command)
+            );
+        }
+        // Ask mode still asks about every command.
+        let ask = builtin_rules(&PermissionMode::Ask);
+        assert!(
+            !explain(&ask, &settings, PermissionMode::Ask, "shell", "echo hi")
+                .contains(": allowed")
+        );
     }
 
     #[test]
@@ -753,7 +1458,13 @@ mod tests {
     #[test]
     fn explain_names_the_effect_and_the_reason() {
         let rules = builtin_rules(&PermissionMode::Auto);
-        let text = explain(&rules, PermissionMode::Auto, "shell", "git status");
+        let text = explain(
+            &rules,
+            &default_settings(),
+            PermissionMode::Auto,
+            "shell",
+            "git status",
+        );
         assert!(text.contains("allowed"), "{text}");
         assert!(text.contains("git status"), "{text}");
     }
@@ -761,7 +1472,13 @@ mod tests {
     #[test]
     fn explain_says_when_a_prompt_is_coming() {
         let rules = builtin_rules(&PermissionMode::Auto);
-        let text = explain(&rules, PermissionMode::Auto, "shell", "rm -rf /");
+        let text = explain(
+            &rules,
+            &default_settings(),
+            PermissionMode::Auto,
+            "shell",
+            "rm -rf /",
+        );
         assert!(text.contains("asks first"), "{text}");
     }
 
@@ -814,40 +1531,76 @@ mod tests {
 
     #[test]
     fn the_validated_ruleset_carries_the_builtins_and_the_web_setting() {
-        // The built-in set refuses the web tools, because it is built without
-        // the configuration. Enabling them adds an allow above that refusal, so
-        // the reported set is the built-ins plus one rule per web tool.
+        // The bare built-in set refuses the web tools, because it is built
+        // without the configuration. Enabling them swaps that refusal for a
+        // search that runs and a fetch that asks, so the count is unchanged.
         let settings = Settings {
             web_tools: true,
             ..default_settings()
         };
         let rules = validated(&settings).expect("valid");
-        let builtins = builtin_rules(&settings.permission_mode).len();
-        let expected = builtins.saturating_add(2);
-        assert_eq!(rules.len(), expected);
-        for tool in ["web_fetch", "web_search"] {
-            assert_eq!(
-                rules
-                    .evaluate(tool, "domain:example.com", Outcome::Deny)
-                    .outcome,
-                Outcome::Allow
-            );
-        }
+        assert_eq!(rules.len(), builtin_rules(&settings.permission_mode).len());
+        assert_eq!(
+            rules
+                .evaluate("web_search", "rust 2024 edition", Outcome::Deny)
+                .outcome,
+            Outcome::Allow
+        );
+        assert_eq!(
+            rules
+                .evaluate("web_fetch", "domain:example.com", Outcome::Allow)
+                .outcome,
+            Outcome::Ask
+        );
     }
 
     #[test]
-    fn a_default_configuration_refuses_the_web_tools() {
+    fn a_default_configuration_offers_search_and_asks_before_a_fetch() {
         let settings = default_settings();
+        assert!(settings.web_tools);
         let rules = validated(&settings).expect("valid");
-        assert_eq!(rules.len(), builtin_rules(&settings.permission_mode).len());
-        for tool in ["web_fetch", "web_search"] {
-            assert_eq!(
-                rules
-                    .evaluate(tool, "domain:example.com", Outcome::Allow)
-                    .outcome,
-                Outcome::Deny
-            );
-        }
+        assert_eq!(
+            rules
+                .evaluate("web_search", "release notes", Outcome::Deny)
+                .outcome,
+            Outcome::Allow
+        );
+        assert_eq!(
+            rules
+                .evaluate("web_fetch", "domain:example.com", Outcome::Allow)
+                .outcome,
+            Outcome::Ask
+        );
+    }
+
+    #[test]
+    fn a_written_fetch_allow_outranks_the_default_question() {
+        let settings = Settings {
+            user_rules: vec![rule("web_fetch", "*", RuleDecision::Allow)],
+            ..default_settings()
+        };
+        let rules = validated(&settings).expect("valid");
+        assert_eq!(
+            rules
+                .evaluate("web_fetch", "domain:example.com", Outcome::Ask)
+                .outcome,
+            Outcome::Allow
+        );
+    }
+
+    #[test]
+    fn a_written_search_refusal_outranks_the_default_allow() {
+        let settings = Settings {
+            user_rules: vec![rule("web_search", "*", RuleDecision::Deny)],
+            ..default_settings()
+        };
+        let rules = validated(&settings).expect("valid");
+        assert_eq!(
+            rules
+                .evaluate("web_search", "anything", Outcome::Allow)
+                .outcome,
+            Outcome::Deny
+        );
     }
 
     #[test]

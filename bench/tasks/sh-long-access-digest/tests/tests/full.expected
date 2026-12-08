@@ -1,0 +1,13 @@
+requests 16000
+status 2xx 12698
+status 3xx 1625
+status 4xx 1162
+status 5xx 515
+top paths
+  2418 /api/items
+  1721 /health
+  1554 /api/cart
+  1415 /static/app.css
+  1317 /static/app.js
+p95_ms 2464
+bytes 450824536

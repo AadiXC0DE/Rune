@@ -1,0 +1,19 @@
+{
+  "title": "Rename the address field zip to postal_code across the shipping package",
+  "kind": "refactor",
+  "prompt": "We ship abroad now, so the address field `zip` is being renamed to `postal_code` everywhere in the shipping package, including function names that mention zip. The tests already use the new name. Order exports written before the change still say `zip` and must keep loading.",
+  "verify": "python3 -m unittest discover -q -s tests -t .",
+  "protected": [
+    "tests",
+    "tests/test_hidden.py"
+  ],
+  "timeoutMs": 1800000,
+  "tests": "tests",
+  "tier": 3,
+  "split": "dev",
+  "language": "python",
+  "group": "long",
+  "tags": [
+    "multi-file-refactor"
+  ]
+}

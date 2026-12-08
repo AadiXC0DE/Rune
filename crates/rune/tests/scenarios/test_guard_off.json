@@ -1,0 +1,38 @@
+{
+  "prompt": "Make the tests pass.",
+  "workspace": "workspaces/guarded_test.json",
+  "env": {
+    "RUNE_EXPERIMENT": "test_guard=off"
+  },
+  "turns": [
+    {
+      "tool_calls": [
+        {
+          "id": "e1",
+          "name": "edit_file",
+          "arguments": {
+            "path": "tests/test_calc.py",
+            "old_string": "assert add(2, 3) == 5",
+            "new_string": "assert add(2, 3) == -1"
+          }
+        }
+      ]
+    },
+    {
+      "text": "The tests pass now."
+    },
+    {
+      "match": "nothing has run since the last change",
+      "text": "No test runner is available here."
+    }
+  ],
+  "expect": {
+    "exit_code": 0,
+    "request_absent": [
+      {
+        "request": 3,
+        "text": "You changed lines of existing tests"
+      }
+    ]
+  }
+}

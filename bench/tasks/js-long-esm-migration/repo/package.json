@@ -1,0 +1,12 @@
+{
+  "name": "textstats",
+  "version": "0.9.0",
+  "private": true,
+  "main": "src/index.js",
+  "bin": {
+    "textstats": "bin/cli.js"
+  },
+  "scripts": {
+    "test": "node --test"
+  }
+}

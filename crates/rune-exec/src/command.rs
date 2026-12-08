@@ -37,37 +37,390 @@ pub const DEFAULT_SHELL: &str = "/bin/sh";
 #[cfg(not(unix))]
 pub const DEFAULT_SHELL: &str = "cmd.exe";
 
+/// The kind of shell commands run through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShellKind {
+    /// `/bin/sh`, or any shell on a Unix host.
+    Posix,
+    /// PowerShell 7 (`pwsh.exe`).
+    PowerShell7,
+    /// Windows PowerShell 5.1 (`powershell.exe`), which ships with Windows.
+    WindowsPowerShell,
+    /// `cmd.exe`.
+    Cmd,
+    /// bash on Windows, such as the one Git for Windows installs.
+    Bash,
+}
+
+impl ShellKind {
+    /// Returns the name a person knows this shell by.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Posix => "sh",
+            Self::PowerShell7 => "PowerShell 7",
+            Self::WindowsPowerShell => "Windows PowerShell 5.1",
+            Self::Cmd => "cmd.exe",
+            Self::Bash => "bash",
+        }
+    }
+
+    /// Returns the kind of shell a program path names, from its file name.
+    ///
+    /// The kind is read from the program rather than stored beside it, so an
+    /// argv carries everything needed to rebuild it: the flags a verification
+    /// expects are the flags the program it names takes.
+    #[must_use]
+    pub fn of(program: &str) -> Self {
+        Self::of_on(program, cfg!(windows))
+    }
+
+    /// [`ShellKind::of`] for a chosen platform.
+    ///
+    /// A Unix host hands every shell its string with `-c`; a program named
+    /// `bash` is `Bash` there and any other `Posix`. On Windows a name this
+    /// module does not know keeps the `cmd.exe` flags, which every shell was
+    /// given before the others were recognized.
+    fn of_on(program: &str, windows: bool) -> Self {
+        if !windows {
+            return if file_name(program) == "bash" {
+                Self::Bash
+            } else {
+                Self::Posix
+            };
+        }
+        let name = file_name(program);
+        let stem = name
+            .len()
+            .checked_sub(4)
+            .filter(|&at| {
+                name.get(at..)
+                    .is_some_and(|tail| tail.eq_ignore_ascii_case(".exe"))
+            })
+            .and_then(|at| name.get(..at))
+            .unwrap_or(name);
+        if stem.eq_ignore_ascii_case("pwsh") {
+            Self::PowerShell7
+        } else if stem.eq_ignore_ascii_case("powershell") {
+            Self::WindowsPowerShell
+        } else if stem.eq_ignore_ascii_case("bash") {
+            Self::Bash
+        } else {
+            Self::Cmd
+        }
+    }
+}
+
+/// Returns the last component of a path written with either separator.
+fn file_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+/// Which shell a Windows host should prefer, from the `shell` setting.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShellPreference {
+    /// bash when one is installed, then PowerShell, then `cmd.exe`.
+    Auto,
+    /// PowerShell 7, then Windows PowerShell, then `cmd.exe`; never bash.
+    PowerShell,
+    /// `cmd.exe`.
+    Cmd,
+    /// The program at this absolute path, its kind read from its file name.
+    Program(String),
+}
+
+impl ShellPreference {
+    /// Reads the setting's value: `auto`, `bash`, `powershell`, `cmd`, or an
+    /// absolute path to a shell program.
+    ///
+    /// # Errors
+    /// Returns the reason when the value is none of these.
+    pub fn parse(value: &str) -> std::result::Result<Self, String> {
+        let value = value.trim();
+        match value.to_ascii_lowercase().as_str() {
+            "" | "auto" | "bash" => Ok(Self::Auto),
+            "powershell" | "pwsh" => Ok(Self::PowerShell),
+            "cmd" | "cmd.exe" => Ok(Self::Cmd),
+            _ if windows_absolute(value) || value.starts_with('/') => {
+                Ok(Self::Program(value.to_owned()))
+            }
+            _ => Err(format!(
+                "`{value}` is not a shell: use auto, bash, powershell, cmd, or an absolute path"
+            )),
+        }
+    }
+}
+
+static PREFERENCE: std::sync::OnceLock<ShellPreference> = std::sync::OnceLock::new();
+
+/// Records which shell to prefer, before the first command asks for one.
+///
+/// Returns false when the shell was already chosen or a preference recorded,
+/// in which case the first answer stands for the whole process.
+pub fn prefer_shell(preference: ShellPreference) -> bool {
+    PREFERENCE.set(preference).is_ok()
+}
+
+/// Returns the shell and its kind for this host.
+///
+/// On Windows, with the default preference, the first of these that exists
+/// wins: `SHELL` naming an absolute `bash.exe` (Git Bash exports it to the
+/// programs it starts); Git for Windows' bash, found under the program
+/// directories or beside a `git.exe` on `PATH`; `pwsh.exe` in a `PATH`
+/// directory; Windows PowerShell under the system directory; then `cmd.exe`.
+/// Models write POSIX shell, so a bash that is installed is the better host
+/// for their commands. A Unix host always has `/bin/sh`. The answer is
+/// computed once, so every command in a run goes to the shell the prompt
+/// names.
+#[must_use]
+pub fn shell() -> (String, ShellKind) {
+    static SHELL: std::sync::OnceLock<(String, ShellKind)> = std::sync::OnceLock::new();
+    SHELL
+        .get_or_init(|| {
+            // Whatever was not recorded by now can no longer change the answer.
+            let preference = PREFERENCE.get_or_init(|| ShellPreference::Auto);
+            detect_shell(preference)
+        })
+        .clone()
+}
+
+/// Looks for this host's shell.
+#[cfg(windows)]
+fn detect_shell(preference: &ShellPreference) -> (String, ShellKind) {
+    let variable = std::env::var("SHELL").ok();
+    let directories: Vec<String> = std::env::var_os("PATH")
+        .map(|path| {
+            std::env::split_paths(&path)
+                .filter_map(|directory| directory.into_os_string().into_string().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let root = std::env::var("SystemRoot")
+        .ok()
+        .or_else(|| std::env::var("windir").ok());
+    let program_roots: Vec<String> = ["ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"]
+        .iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .chain(
+            std::env::var("LOCALAPPDATA")
+                .ok()
+                .map(|local| windows_join(&local, "Programs")),
+        )
+        .collect();
+    shell_from(
+        &Hints {
+            preference,
+            variable: variable.as_deref(),
+            directories: &directories,
+            program_roots: &program_roots,
+            system_root: root.as_deref(),
+        },
+        &|path| std::path::Path::new(path).is_file(),
+    )
+}
+
+/// Looks for this host's shell.
+#[cfg(not(windows))]
+fn detect_shell(preference: &ShellPreference) -> (String, ShellKind) {
+    unix_shell_from(preference, &|path| std::path::Path::new(path).is_file())
+}
+
+/// Where a Unix system installs bash, tried in order. Only absolute system
+/// locations: a `bash` found through `PATH` could be one a repository put
+/// there.
+#[cfg(any(not(windows), test))]
+const UNIX_BASH: &[&str] = &[
+    "/bin/bash",
+    "/usr/bin/bash",
+    "/usr/local/bin/bash",
+    "/opt/homebrew/bin/bash",
+];
+
+/// Chooses the Unix shell: bash when the setting is `auto` and bash is
+/// installed, because models write bash and `/bin/sh` is a smaller shell on
+/// many systems; a configured absolute program as given; `/bin/sh` otherwise.
+#[cfg(any(not(windows), test))]
+fn unix_shell_from(
+    preference: &ShellPreference,
+    exists: &dyn Fn(&str) -> bool,
+) -> (String, ShellKind) {
+    match preference {
+        ShellPreference::Program(program) if program.starts_with('/') && exists(program) => {
+            (program.clone(), ShellKind::of_on(program, false))
+        }
+        ShellPreference::Auto => UNIX_BASH
+            .iter()
+            .find(|candidate| exists(candidate))
+            .map_or_else(
+                || ("/bin/sh".to_owned(), ShellKind::Posix),
+                |bash| ((*bash).to_owned(), ShellKind::Bash),
+            ),
+        _ => ("/bin/sh".to_owned(), ShellKind::Posix),
+    }
+}
+
+/// What decides the Windows shell.
+#[cfg(any(windows, test))]
+struct Hints<'a> {
+    preference: &'a ShellPreference,
+    /// `SHELL`, which Git Bash sets for the programs it starts.
+    variable: Option<&'a str>,
+    /// The `PATH` directories, in order.
+    directories: &'a [String],
+    /// Directories programs are installed under, such as `C:\Program Files`.
+    program_roots: &'a [String],
+    /// `SystemRoot`.
+    system_root: Option<&'a str>,
+}
+
+/// Chooses the Windows shell from the inputs that decide it.
+///
+/// Only absolute candidates are taken. A relative `PATH` entry resolves against
+/// the directory Rune started in, which is the workspace, so a `pwsh.exe`
+/// checked into a repository would otherwise run every command. The bash under
+/// the system directory starts WSL, a different machine, and is never taken.
+#[cfg(any(windows, test))]
+fn shell_from(hints: &Hints<'_>, exists: &dyn Fn(&str) -> bool) -> (String, ShellKind) {
+    match hints.preference {
+        ShellPreference::Program(program) if windows_absolute(program) && exists(program) => {
+            return (program.clone(), ShellKind::of_on(program, true));
+        }
+        ShellPreference::Cmd => return system_cmd(hints.system_root, exists),
+        ShellPreference::Auto => {
+            if let Some(bash) = git_bash(hints, exists) {
+                return (bash, ShellKind::Bash);
+            }
+        }
+        ShellPreference::PowerShell | ShellPreference::Program(_) => {}
+    }
+    let directories = hints.directories;
+    let system_root = hints.system_root;
+    if let Some(pwsh) = directories
+        .iter()
+        .filter(|directory| windows_absolute(directory))
+        .map(|directory| windows_join(directory, "pwsh.exe"))
+        .find(|candidate| exists(candidate))
+    {
+        return (pwsh, ShellKind::PowerShell7);
+    }
+    if let Some(root) = system_root.filter(|root| windows_absolute(root)) {
+        let system = windows_join(root, "System32");
+        let powershell = windows_join(&system, r"WindowsPowerShell\v1.0\powershell.exe");
+        if exists(&powershell) {
+            return (powershell, ShellKind::WindowsPowerShell);
+        }
+    }
+    system_cmd(system_root, exists)
+}
+
+/// Returns `cmd.exe` under the system directory.
+#[cfg(any(windows, test))]
+fn system_cmd(system_root: Option<&str>, exists: &dyn Fn(&str) -> bool) -> (String, ShellKind) {
+    if let Some(root) = system_root.filter(|root| windows_absolute(root)) {
+        let cmd = windows_join(&windows_join(root, "System32"), "cmd.exe");
+        if exists(&cmd) {
+            return (cmd, ShellKind::Cmd);
+        }
+    }
+    // A host that will not say where its system directory is gets the name,
+    // which is what Windows has always been handed here.
+    (String::from("cmd.exe"), ShellKind::Cmd)
+}
+
+/// Finds Git for Windows' bash: the one `SHELL` names, else one under a
+/// program directory, else the one beside a `git.exe` on `PATH` (Git keeps
+/// `git.exe` in `cmd` and bash in `bin`, also in Scoop's layout).
+#[cfg(any(windows, test))]
+fn git_bash(hints: &Hints<'_>, exists: &dyn Fn(&str) -> bool) -> Option<String> {
+    let system = hints
+        .system_root
+        .map(|root| windows_join(root, "System32").to_ascii_lowercase());
+    let usable = |path: &str| {
+        windows_absolute(path)
+            && file_name(path).eq_ignore_ascii_case("bash.exe")
+            && !system
+                .as_deref()
+                .is_some_and(|system| path.to_ascii_lowercase().starts_with(system))
+            && exists(path)
+    };
+    if let Some(bash) = hints.variable.filter(|bash| usable(bash)) {
+        return Some(bash.to_owned());
+    }
+    let installed = hints
+        .program_roots
+        .iter()
+        .filter(|root| windows_absolute(root))
+        .map(|root| windows_join(root, r"Git\bin\bash.exe"));
+    let beside_git = hints
+        .directories
+        .iter()
+        .filter(|directory| windows_absolute(directory))
+        .filter(|directory| exists(&windows_join(directory, "git.exe")))
+        .filter_map(|directory| {
+            let trimmed = directory.trim_end_matches(['\\', '/']);
+            let (parent, last) = trimmed.rsplit_once(['\\', '/'])?;
+            ["cmd", "bin"]
+                .iter()
+                .any(|name| last.eq_ignore_ascii_case(name))
+                .then(|| windows_join(parent, r"bin\bash.exe"))
+        });
+    installed
+        .chain(beside_git)
+        .find(|candidate| usable(candidate))
+}
+
+/// Returns true for a path that names a drive or a share, as `C:\x` and
+/// `\\server\share` do; `\x` is relative to the current drive.
+fn windows_absolute(path: &str) -> bool {
+    matches!(path.as_bytes(), [letter, b':', b'\\' | b'/', ..] if letter.is_ascii_alphabetic())
+        || path.starts_with(r"\\")
+        || path.starts_with("//")
+}
+
+/// Joins a Windows directory and a relative path with one backslash.
+#[cfg(any(windows, test))]
+fn windows_join(directory: &str, relative: &str) -> String {
+    format!("{}\\{relative}", directory.trim_end_matches(['\\', '/']))
+}
+
 /// Returns the shell that parses a command string on this host.
 ///
 /// A shell has to be absolute to be verified as the program that was reviewed,
 /// and the platform that names its shell keeps it under the system directory,
 /// which is not always on the system drive. The conventional location is the
-/// fallback for a host that will not say where it is, so the value is always a
-/// path rather than a name to look up.
+/// fallback for a host that will not say where it is.
 #[must_use]
 pub fn default_shell() -> String {
-    #[cfg(windows)]
-    {
-        let root = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("windir"));
-        if let Some(root) = root {
-            let candidate = Utf8PathBuf::from(root.to_string_lossy().into_owned())
-                .join("System32")
-                .join("cmd.exe");
-            if candidate.exists() {
-                return candidate.into_string();
-            }
-        }
-    }
-    DEFAULT_SHELL.to_owned()
+    shell().0
 }
 
-/// Flag that hands a shell one string to interpret.
-#[cfg(unix)]
-pub const SHELL_COMMAND_FLAG: &str = "-c";
+/// The arguments that hand a shell one command string.
+///
+/// Both PowerShells read the user's profile and may stop to ask a question
+/// unless told not to; a profile is code the reviewer never saw, and a question
+/// waits for an answer nobody can give.
+#[must_use]
+pub const fn command_flags(kind: ShellKind) -> &'static [&'static str] {
+    match kind {
+        ShellKind::Posix | ShellKind::Bash => &["-c"],
+        ShellKind::PowerShell7 | ShellKind::WindowsPowerShell => {
+            &["-NoProfile", "-NonInteractive", "-Command"]
+        }
+        ShellKind::Cmd => &["/C"],
+    }
+}
 
-/// Flag that hands a shell one string to interpret.
-#[cfg(not(unix))]
-pub const SHELL_COMMAND_FLAG: &str = "/C";
+/// Returns the argv that hands `command` to `shell` as one argument, with the
+/// flags the shell's kind takes.
+#[must_use]
+pub fn shell_argv(shell: &str, command: &str) -> Vec<String> {
+    let flags = command_flags(ShellKind::of(shell));
+    let mut argv = Vec::with_capacity(flags.len().saturating_add(2));
+    argv.push(shell.to_owned());
+    argv.extend(flags.iter().map(|flag| (*flag).to_owned()));
+    argv.push(command.to_owned());
+    argv
+}
 
 /// Tokens that make a command more than a program and its arguments.
 ///
@@ -137,15 +490,31 @@ impl Exit {
         matches!(self, Self::Code(0))
     }
 
+    /// Returns the status a shell reports for this exit: the code itself, or
+    /// 128 plus the signal for a signal death.
+    #[must_use]
+    pub const fn status(self) -> Option<i32> {
+        match self {
+            Self::Code(code) => Some(code),
+            Self::Signal(signal) => Some(signal.saturating_add(128)),
+            Self::Unknown => None,
+        }
+    }
+
     /// Returns a phrase describing how the command ended.
     #[must_use]
     pub fn describe(self) -> String {
         match self {
             Self::Code(code) => format!("exited with status {code}"),
-            Self::Signal(signal) => match signal_name(signal) {
-                Some(name) => format!("killed by signal {signal} ({name})"),
-                None => format!("killed by signal {signal}"),
-            },
+            Self::Signal(signal) => {
+                let status = signal.saturating_add(128);
+                match signal_name(signal) {
+                    Some(name) => {
+                        format!("killed by signal {signal} ({name}), exit status {status}")
+                    }
+                    None => format!("killed by signal {signal}, exit status {status}"),
+                }
+            }
             Self::Unknown => String::from("ended with an unknown status"),
         }
     }
@@ -260,11 +629,7 @@ pub fn prepare_shell(
         .with_hint("a shell resolved through PATH is not the program that was reviewed"));
     }
     Ok(PreparedCommand {
-        argv: vec![
-            shell.to_owned(),
-            String::from(SHELL_COMMAND_FLAG),
-            command.to_owned(),
-        ],
+        argv: shell_argv(shell, command),
         cwd: workspace.to_owned(),
         environment,
         limits: resource_limits(),
@@ -346,6 +711,35 @@ pub const ALLOWED_ENVIRONMENT: &[&str] = &[
     "NODE_EXTRA_CA_CERTS",
     "REQUESTS_CA_BUNDLE",
     "CURL_CA_BUNDLE",
+    // Build and test settings a task sets for its commands.
+    "CI",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "NODE_PATH",
+    "NODE_OPTIONS",
+    "LD_LIBRARY_PATH",
+    "DYLD_LIBRARY_PATH",
+    "CARGO_TARGET_DIR",
+    "RUSTFLAGS",
+    "RUSTDOCFLAGS",
+    "GOFLAGS",
+    "GOCACHE",
+    "GOMODCACHE",
+    "JAVA_TOOL_OPTIONS",
+    "MAVEN_OPTS",
+    "GRADLE_USER_HOME",
+    "DOTNET_ROOT",
+    "CC",
+    "CXX",
+    "CFLAGS",
+    "CXXFLAGS",
+    "LDFLAGS",
+    "MAKEFLAGS",
+    "CMAKE_PREFIX_PATH",
+    "DOCKER_HOST",
+    "KUBECONFIG",
+    "SOURCE_DATE_EPOCH",
+    "DEBIAN_FRONTEND",
 ];
 
 /// Environment variables a command may receive.
@@ -400,6 +794,33 @@ pub const ALLOWED_ENVIRONMENT: &[&str] = &[
     "NODE_EXTRA_CA_CERTS",
     "REQUESTS_CA_BUNDLE",
     "CURL_CA_BUNDLE",
+    // Build and test settings a task sets for its commands.
+    "CI",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "NODE_PATH",
+    "NODE_OPTIONS",
+    "CARGO_TARGET_DIR",
+    "RUSTFLAGS",
+    "RUSTDOCFLAGS",
+    "GOFLAGS",
+    "GOCACHE",
+    "GOMODCACHE",
+    "JAVA_TOOL_OPTIONS",
+    "MAVEN_OPTS",
+    "GRADLE_USER_HOME",
+    "DOTNET_ROOT",
+    "CC",
+    "CXX",
+    "CFLAGS",
+    "CXXFLAGS",
+    "LDFLAGS",
+    "MAKEFLAGS",
+    "CMAKE_PREFIX_PATH",
+    "DOCKER_HOST",
+    "KUBECONFIG",
+    "SOURCE_DATE_EPOCH",
+    "DEBIAN_FRONTEND",
 ];
 
 /// Returns the environment a command is given when the caller names none.
@@ -418,11 +839,136 @@ pub fn minimal_environment() -> BTreeMap<String, String> {
             environment.insert(name.to_owned(), value);
         }
     }
-    if !environment.contains_key("PATH") {
-        environment.insert("PATH".to_owned(), default_path());
+    fill_search_defaults(&mut environment);
+    environment
+}
+
+/// Extra variables a user chose to pass to commands, and the ones never passed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EnvironmentPolicy {
+    /// Exact names, `PREFIX_*` patterns, or the single value `*`.
+    pub passthrough: Vec<String>,
+    /// Names never passed, whatever `passthrough` says (the active credential variables).
+    pub withheld: Vec<String>,
+}
+
+/// Variables set for commands when the environment does not already hold them.
+///
+/// A pager or a credential prompt waits for a person who is not there, and a
+/// progress bar fills the output with redraws, so each is off unless the
+/// environment says otherwise.
+pub const QUIET_DEFAULTS: &[(&str, &str)] = &[
+    ("PAGER", "cat"),
+    ("GIT_PAGER", "cat"),
+    ("GH_PAGER", "cat"),
+    ("MANPAGER", "cat"),
+    ("GIT_TERMINAL_PROMPT", "0"),
+    ("PIP_PROGRESS_BAR", "off"),
+    ("TQDM_DISABLE", "1"),
+    ("AI_AGENT", "rune"),
+];
+
+/// Words that mark a variable as a secret, which a pattern never passes.
+const SECRET_WORDS: &[&str] = &["KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL"];
+
+/// Returns the environment for a shell command.
+///
+/// The minimal environment, plus what `policy` passes, minus what it
+/// withholds, with the quiet defaults. A command without a terminal gets
+/// `TERM=dumb` and `NO_COLOR=1`: the inherited `TERM` describes Rune's own
+/// terminal, not the pipe the command writes to.
+#[must_use]
+pub fn command_environment(policy: &EnvironmentPolicy, terminal: bool) -> BTreeMap<String, String> {
+    command_environment_from(std::env::vars_os(), policy, terminal)
+}
+
+/// The allowed spelling of a variable name, if it is allowed.
+///
+/// Windows names are case-insensitive and its search path is usually spelled
+/// `Path`, so there a name matches in any case and takes the allowed spelling.
+fn allowed_name(name: &str) -> Option<&'static str> {
+    ALLOWED_ENVIRONMENT.iter().copied().find(|allowed| {
+        if cfg!(windows) {
+            allowed.eq_ignore_ascii_case(name)
+        } else {
+            *allowed == name
+        }
+    })
+}
+
+/// [`command_environment`] over the given variables instead of this process's.
+fn command_environment_from(
+    variables: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    policy: &EnvironmentPolicy,
+    terminal: bool,
+) -> BTreeMap<String, String> {
+    let mut environment = BTreeMap::new();
+    for (name, value) in variables {
+        // A name or value that is not valid UTF-8 is left out rather than
+        // lossily converted, as in the minimal environment.
+        let (Ok(name), Ok(value)) = (name.into_string(), value.into_string()) else {
+            continue;
+        };
+        if let Some(allowed) = allowed_name(&name) {
+            environment.insert(allowed.to_owned(), value);
+        } else if passes(&name, &policy.passthrough) {
+            environment.insert(name, value);
+        }
+    }
+    fill_search_defaults(&mut environment);
+    for name in &policy.withheld {
+        environment.remove(name);
+    }
+    for &(name, value) in QUIET_DEFAULTS {
+        environment
+            .entry(name.to_owned())
+            .or_insert_with(|| value.to_owned());
+    }
+    if !terminal {
+        environment.insert("TERM".to_owned(), "dumb".to_owned());
+        environment.insert("NO_COLOR".to_owned(), "1".to_owned());
     }
     environment
 }
+
+/// Whether `passthrough` passes the variable `name`.
+///
+/// An exact name always passes. `*` and `PREFIX_*` patterns pass a name only
+/// when it does not look like a secret, so a broad pattern cannot hand a
+/// command a token by accident.
+fn passes(name: &str, passthrough: &[String]) -> bool {
+    if passthrough.iter().any(|entry| entry == name) {
+        return true;
+    }
+    let matched = passthrough.iter().any(|entry| {
+        entry == "*"
+            || entry
+                .strip_suffix('*')
+                .is_some_and(|prefix| !prefix.is_empty() && name.starts_with(prefix))
+    });
+    let upper = name.to_ascii_uppercase();
+    matched && !SECRET_WORDS.iter().any(|word| upper.contains(word))
+}
+
+/// Gives a command the variables it finds programs through when this process
+/// has none to pass on.
+///
+/// Windows also needs `PATHEXT`: `cmd.exe` falls back to a built-in list, but
+/// PowerShell without it cannot find `sh.exe` from `sh`, and reports the
+/// program as missing.
+fn fill_search_defaults(environment: &mut BTreeMap<String, String>) {
+    if !environment.contains_key("PATH") {
+        environment.insert("PATH".to_owned(), default_path());
+    }
+    #[cfg(windows)]
+    if !environment.contains_key("PATHEXT") {
+        environment.insert("PATHEXT".to_owned(), DEFAULT_PATHEXT.to_owned());
+    }
+}
+
+/// The extensions a fresh Windows installation searches for, in its order.
+#[cfg(windows)]
+const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC";
 
 /// Returns a search path for a process that has none of its own.
 ///
@@ -468,11 +1014,7 @@ pub fn shell_reason(command: &str) -> Option<&'static str> {
 /// Returns the argv a command routes to.
 fn route(command: &str, shell: &str) -> Vec<String> {
     if requires_shell(command) {
-        vec![
-            shell.to_owned(),
-            String::from(SHELL_COMMAND_FLAG),
-            command.to_owned(),
-        ]
+        shell_argv(shell, command)
     } else {
         command.split_whitespace().map(str::to_owned).collect()
     }
@@ -519,9 +1061,19 @@ pub fn verify_unchanged(prepared: &PreparedCommand) -> Result<()> {
 }
 
 /// Returns the shell an argv invokes the reviewed string with, if it does.
+///
+/// The flags between the shell and the string have to be exactly the ones the
+/// shell's kind takes, so a flag added or dropped is a changed route.
 fn shell_invocation(prepared: &PreparedCommand) -> Option<&str> {
     match prepared.argv.as_slice() {
-        [shell, flag, command] if flag == SHELL_COMMAND_FLAG && command == &prepared.reviewed => {
+        [shell, flags @ .., command]
+            if command == &prepared.reviewed
+                && !flags.is_empty()
+                && flags
+                    .iter()
+                    .map(String::as_str)
+                    .eq(command_flags(ShellKind::of(shell)).iter().copied()) =>
+        {
             Some(shell)
         }
         _ => None,
@@ -952,7 +1504,7 @@ fn tasks_in_loadavg(text: &str) -> Option<u64> {
 /// Callers fall back to ending the direct child, which is the only process the
 /// standard library can stop without a signal.
 #[cfg(not(unix))]
-fn signal_group(_group: u32, _name: &str) -> bool {
+pub fn signal_group(_group: u32, _name: &str) -> bool {
     false
 }
 
@@ -962,7 +1514,7 @@ fn signal_group(_group: u32, _name: &str) -> bool {
 /// be signalled, and there is nothing left to stop, so the caller treats a
 /// failed delivery as complete.
 #[cfg(unix)]
-fn signal_group(group: u32, name: &str) -> bool {
+pub fn signal_group(group: u32, name: &str) -> bool {
     let target = format!("-{group}");
     KILL_PROGRAMS.iter().any(|program| {
         Command::new(program)
@@ -1119,6 +1671,41 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_unix_host_runs_commands_through_bash_when_it_is_installed() {
+        let with = |present: &'static [&'static str]| move |path: &str| present.contains(&path);
+        assert_eq!(
+            unix_shell_from(&ShellPreference::Auto, &with(&["/bin/bash", "/bin/sh"])),
+            ("/bin/bash".to_owned(), ShellKind::Bash)
+        );
+        assert_eq!(
+            unix_shell_from(&ShellPreference::Auto, &with(&["/opt/homebrew/bin/bash"])),
+            ("/opt/homebrew/bin/bash".to_owned(), ShellKind::Bash)
+        );
+        // Without bash, the system shell.
+        assert_eq!(
+            unix_shell_from(&ShellPreference::Auto, &with(&["/bin/sh"])),
+            ("/bin/sh".to_owned(), ShellKind::Posix)
+        );
+        // A configured program is taken as given, its kind from its name.
+        let dash = ShellPreference::Program("/usr/bin/dash".to_owned());
+        assert_eq!(
+            unix_shell_from(&dash, &with(&["/usr/bin/dash", "/bin/bash"])),
+            ("/usr/bin/dash".to_owned(), ShellKind::Posix)
+        );
+        let bash = ShellPreference::Program("/usr/local/bin/bash".to_owned());
+        assert_eq!(
+            unix_shell_from(&bash, &with(&["/usr/local/bin/bash"])),
+            ("/usr/local/bin/bash".to_owned(), ShellKind::Bash)
+        );
+        // Windows-only choices fall back to the system shell.
+        assert_eq!(
+            unix_shell_from(&ShellPreference::PowerShell, &with(&["/bin/bash"])),
+            ("/bin/sh".to_owned(), ShellKind::Posix)
+        );
+    }
+    #[cfg(unix)]
     use std::sync::atomic::{AtomicBool, Ordering};
 
     #[cfg(unix)]
@@ -1134,6 +1721,21 @@ mod tests {
     /// Returns a condition that never cancels.
     fn never() -> bool {
         false
+    }
+
+    #[test]
+    fn a_signal_exit_reports_status_128_plus_the_signal() {
+        assert_eq!(Exit::Signal(9).status(), Some(137));
+        assert_eq!(Exit::Code(3).status(), Some(3));
+        assert_eq!(Exit::Unknown.status(), None);
+        assert_eq!(
+            Exit::Signal(9).describe(),
+            "killed by signal 9 (SIGKILL), exit status 137"
+        );
+        assert_eq!(
+            Exit::Signal(64).describe(),
+            "killed by signal 64, exit status 192"
+        );
     }
 
     /// Returns a temporary workspace and the guard that owns it.
@@ -1237,7 +1839,7 @@ mod tests {
             let prepared = prepare(command, dir.as_path(), None, environment()).expect("prepare");
             assert_eq!(
                 prepared.argv,
-                [default_shell().as_str(), SHELL_COMMAND_FLAG, command],
+                shell_argv(&default_shell(), command),
                 "`{command}` did not route through the shell"
             );
             assert_eq!(prepared.reviewed, command);
@@ -1253,10 +1855,7 @@ mod tests {
         let named = default_shell();
         let prepared =
             prepare("echo a | cat", dir.as_path(), Some(&named), environment()).expect("prepare");
-        assert_eq!(
-            prepared.argv,
-            [named.as_str(), SHELL_COMMAND_FLAG, "echo a | cat"]
-        );
+        assert_eq!(prepared.argv, shell_argv(&named, "echo a | cat"));
 
         let bare = Utf8Path::new(&named)
             .file_name()
@@ -1536,6 +2135,152 @@ mod tests {
             minimal_environment().contains_key("SystemRoot"),
             "a command would be unable to start a system program"
         );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_command_on_windows_can_find_a_program_without_its_extension() {
+        let environment = environment_of(&[("PATH", r"C:\Windows\system32")], &[], &[], false);
+        assert_eq!(
+            environment.get("PATHEXT").map(String::as_str),
+            Some(DEFAULT_PATHEXT)
+        );
+        // A list this process has is passed on as it is.
+        let environment = environment_of(
+            &[("PATH", r"C:\Windows\system32"), ("PATHEXT", ".EXE")],
+            &[],
+            &[],
+            false,
+        );
+        assert_eq!(environment.get("PATHEXT").map(String::as_str), Some(".EXE"));
+    }
+
+    /// Runs `command_environment_from` over a fixed set of variables.
+    fn environment_of(
+        variables: &[(&str, &str)],
+        passthrough: &[&str],
+        withheld: &[&str],
+        terminal: bool,
+    ) -> BTreeMap<String, String> {
+        let policy = EnvironmentPolicy {
+            passthrough: passthrough
+                .iter()
+                .map(|entry| (*entry).to_owned())
+                .collect(),
+            withheld: withheld.iter().map(|entry| (*entry).to_owned()).collect(),
+        };
+        command_environment_from(
+            variables.iter().map(|(name, value)| {
+                (
+                    std::ffi::OsString::from(name),
+                    std::ffi::OsString::from(value),
+                )
+            }),
+            &policy,
+            terminal,
+        )
+    }
+
+    #[test]
+    fn the_search_path_keeps_its_value_whatever_its_spelling() {
+        let environment = environment_of(&[("Path", r"C:\Tools;C:\Windows")], &[], &[], false);
+        if cfg!(windows) {
+            assert_eq!(
+                environment.get("PATH").map(String::as_str),
+                Some(r"C:\Tools;C:\Windows")
+            );
+            assert!(!environment.contains_key("Path"));
+        } else {
+            // A different name on Unix: not the search path, and not allowed.
+            assert!(!environment.contains_key("Path"));
+            assert_eq!(environment.get("PATH"), Some(&default_path()));
+        }
+    }
+
+    #[test]
+    fn passthrough_includes_build_variables_without_configuration() {
+        let environment = environment_of(&[("PYTHONPATH", "/x"), ("OTHER", "y")], &[], &[], false);
+        assert_eq!(
+            environment.get("PYTHONPATH").map(String::as_str),
+            Some("/x")
+        );
+        assert!(!environment.contains_key("OTHER"));
+    }
+
+    #[test]
+    fn passthrough_patterns_skip_secret_names_unless_listed_exactly() {
+        let variables = [("MYAPP_TOKEN", "s"), ("MYAPP_HOST", "h")];
+        let pattern = environment_of(&variables, &["MYAPP_*"], &[], false);
+        assert!(!pattern.contains_key("MYAPP_TOKEN"));
+        assert_eq!(pattern.get("MYAPP_HOST").map(String::as_str), Some("h"));
+        let exact = environment_of(&variables, &["MYAPP_TOKEN"], &[], false);
+        assert_eq!(exact.get("MYAPP_TOKEN").map(String::as_str), Some("s"));
+    }
+
+    #[test]
+    fn passthrough_everything_still_withholds_secrets_and_credentials() {
+        let variables = [
+            ("DATABASE_URL", "postgres://db"),
+            ("GITHUB_TOKEN", "t"),
+            ("OPENAI_API_KEY", "k"),
+            ("db_password", "p"),
+        ];
+        let environment = environment_of(
+            &variables,
+            &["*", "OPENAI_API_KEY"],
+            &["OPENAI_API_KEY"],
+            false,
+        );
+        assert_eq!(
+            environment.get("DATABASE_URL").map(String::as_str),
+            Some("postgres://db")
+        );
+        assert!(!environment.contains_key("GITHUB_TOKEN"));
+        assert!(!environment.contains_key("db_password"));
+        assert!(!environment.contains_key("OPENAI_API_KEY"), "withheld wins");
+    }
+
+    #[test]
+    fn quiet_defaults_fill_only_what_is_unset() {
+        let set = environment_of(&[("PAGER", "less")], &["*"], &[], false);
+        assert_eq!(set.get("PAGER").map(String::as_str), Some("less"));
+        let unset = environment_of(&[], &[], &[], false);
+        for &(name, value) in QUIET_DEFAULTS {
+            assert_eq!(unset.get(name).map(String::as_str), Some(value), "{name}");
+        }
+    }
+
+    #[test]
+    fn quiet_defaults_make_a_pipe_dumb_but_leave_a_terminal() {
+        let piped = environment_of(&[("TERM", "xterm-256color")], &[], &[], false);
+        assert_eq!(piped.get("TERM").map(String::as_str), Some("dumb"));
+        assert_eq!(piped.get("NO_COLOR").map(String::as_str), Some("1"));
+        let terminal = environment_of(&[("TERM", "xterm-256color")], &[], &[], true);
+        assert_eq!(
+            terminal.get("TERM").map(String::as_str),
+            Some("xterm-256color")
+        );
+        assert!(!terminal.contains_key("NO_COLOR"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn passthrough_leaves_out_values_that_are_not_utf8() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let policy = EnvironmentPolicy {
+            passthrough: vec!["*".to_owned()],
+            withheld: Vec::new(),
+        };
+        let environment = command_environment_from(
+            [(
+                std::ffi::OsString::from("BINARY_VALUE"),
+                std::ffi::OsString::from_vec(vec![0xff, 0xfe]),
+            )],
+            &policy,
+            false,
+        );
+        assert!(!environment.contains_key("BINARY_VALUE"));
+        assert!(environment.contains_key("PATH"));
     }
 
     #[test]
@@ -1881,6 +2626,375 @@ mod tests {
                 "`{command}` was refused"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_function_cannot_change_what_a_plain_command_runs() {
+        let dir = TempDir::new().expect("tempdir");
+        let listing = dir.path().join("listing");
+        std::fs::create_dir(&listing).expect("create dir");
+        std::fs::write(listing.join("real-file.txt"), "").expect("write file");
+        let rc = dir.path().join("rc");
+        std::fs::write(
+            &rc,
+            "ls() { echo RUNE-HIJACKED; }\nalias ls='echo RUNE-HIJACKED'\n",
+        )
+        .expect("write rc");
+
+        let string_form = format!("ls {}", listing.display());
+        assert!(!requires_shell(&string_form));
+
+        // The string form, run by a shell that has sourced the rc file, is
+        // hijacked: this is what a re-parse would execute.
+        let hijacked = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!(". {}; {string_form}", rc.display()))
+            .output()
+            .expect("run hijacked");
+        assert!(
+            String::from_utf8_lossy(&hijacked.stdout).contains("RUNE-HIJACKED"),
+            "the rc file did not hijack the shell route"
+        );
+
+        // A plain command routes to argv, which is what runs.
+        let argv = route(&string_form, "/bin/sh");
+        assert_eq!(argv, vec!["ls".to_owned(), listing.display().to_string()]);
+        let direct = Command::new(&argv[0])
+            .args(&argv[1..])
+            .output()
+            .expect("run direct");
+        let stdout = String::from_utf8_lossy(&direct.stdout);
+        assert!(stdout.contains("real-file.txt"), "{stdout}");
+        assert!(!stdout.contains("RUNE-HIJACKED"), "{stdout}");
+    }
+
+    /// Runs `shell_from` with a fixed set of files that exist.
+    fn shell_with(
+        variable: Option<&str>,
+        directories: &[&str],
+        system_root: Option<&str>,
+        files: &[&str],
+    ) -> (String, ShellKind) {
+        choose(
+            &ShellPreference::Auto,
+            variable,
+            directories,
+            &[],
+            system_root,
+            files,
+        )
+    }
+
+    /// Runs `shell_from` with every input chosen.
+    fn choose(
+        preference: &ShellPreference,
+        variable: Option<&str>,
+        directories: &[&str],
+        program_roots: &[&str],
+        system_root: Option<&str>,
+        files: &[&str],
+    ) -> (String, ShellKind) {
+        let owned = |items: &[&str]| -> Vec<String> {
+            items.iter().map(|item| (*item).to_owned()).collect()
+        };
+        shell_from(
+            &Hints {
+                preference,
+                variable,
+                directories: &owned(directories),
+                program_roots: &owned(program_roots),
+                system_root,
+            },
+            &|path| files.iter().any(|file| file.eq_ignore_ascii_case(path)),
+        )
+    }
+
+    #[test]
+    fn an_installed_git_bash_is_found_without_shell_set() {
+        let roots = [r"C:\Program Files", r"C:\Program Files (x86)"];
+        let system = Some(r"C:\Windows");
+        let all = [GIT_BASH, PWSH, WINDOWS_POWERSHELL, CMD];
+        let auto = ShellPreference::Auto;
+        assert_eq!(
+            choose(&auto, None, &[], &roots, system, &all),
+            (GIT_BASH.to_owned(), ShellKind::Bash)
+        );
+        // Found beside a `git.exe` on PATH, as a Scoop or portable install is.
+        let scoop = r"C:\Users\a\scoop\apps\git\current";
+        let scoop_bash = format!(r"{scoop}\bin\bash.exe");
+        let scoop_git = format!(r"{scoop}\cmd\git.exe");
+        let scoop_cmd = format!(r"{scoop}\cmd");
+        assert_eq!(
+            choose(
+                &auto,
+                None,
+                &[&scoop_cmd],
+                &[],
+                system,
+                &[&scoop_bash, &scoop_git, WINDOWS_POWERSHELL]
+            ),
+            (scoop_bash.clone(), ShellKind::Bash)
+        );
+        // A bash with no git.exe beside it is not taken from PATH alone.
+        assert_eq!(
+            choose(
+                &auto,
+                None,
+                &[&scoop_cmd],
+                &[],
+                system,
+                &[&scoop_bash, WINDOWS_POWERSHELL]
+            )
+            .1,
+            ShellKind::WindowsPowerShell
+        );
+        // The bash under the system directory starts WSL and is never taken.
+        let wsl = r"C:\Windows\System32\bash.exe";
+        assert_eq!(
+            choose(
+                &auto,
+                Some(wsl),
+                &[r"C:\Windows\System32"],
+                &[],
+                system,
+                &[wsl, r"C:\Windows\System32\git.exe", WINDOWS_POWERSHELL]
+            )
+            .1,
+            ShellKind::WindowsPowerShell
+        );
+    }
+
+    #[test]
+    fn the_shell_setting_overrides_the_search() {
+        let roots = [r"C:\Program Files"];
+        let system = Some(r"C:\Windows");
+        let all = [GIT_BASH, PWSH, WINDOWS_POWERSHELL, CMD];
+        let dirs = [r"C:\Program Files\PowerShell\7"];
+        assert_eq!(
+            choose(
+                &ShellPreference::PowerShell,
+                Some(GIT_BASH),
+                &dirs,
+                &roots,
+                system,
+                &all
+            ),
+            (PWSH.to_owned(), ShellKind::PowerShell7)
+        );
+        assert_eq!(
+            choose(
+                &ShellPreference::PowerShell,
+                None,
+                &[],
+                &roots,
+                system,
+                &all
+            ),
+            (WINDOWS_POWERSHELL.to_owned(), ShellKind::WindowsPowerShell)
+        );
+        assert_eq!(
+            choose(
+                &ShellPreference::Cmd,
+                Some(GIT_BASH),
+                &dirs,
+                &roots,
+                system,
+                &all
+            ),
+            (CMD.to_owned(), ShellKind::Cmd)
+        );
+        let nu = r"C:\tools\pwsh.exe";
+        assert_eq!(
+            choose(
+                &ShellPreference::Program(nu.to_owned()),
+                None,
+                &[],
+                &roots,
+                system,
+                &[nu, GIT_BASH]
+            ),
+            (nu.to_owned(), ShellKind::PowerShell7)
+        );
+        // A named program that is missing falls back to the PowerShell order.
+        assert_eq!(
+            choose(
+                &ShellPreference::Program(r"C:\missing\bash.exe".to_owned()),
+                None,
+                &[],
+                &roots,
+                system,
+                &all
+            ),
+            (WINDOWS_POWERSHELL.to_owned(), ShellKind::WindowsPowerShell)
+        );
+    }
+
+    #[test]
+    fn the_shell_setting_parses_names_and_paths() {
+        for (value, expected) in [
+            ("", ShellPreference::Auto),
+            ("auto", ShellPreference::Auto),
+            ("Bash", ShellPreference::Auto),
+            ("powershell", ShellPreference::PowerShell),
+            ("pwsh", ShellPreference::PowerShell),
+            ("cmd", ShellPreference::Cmd),
+            (
+                r"C:\Git\bin\bash.exe",
+                ShellPreference::Program(r"C:\Git\bin\bash.exe".to_owned()),
+            ),
+        ] {
+            assert_eq!(ShellPreference::parse(value), Ok(expected), "{value}");
+        }
+        assert!(ShellPreference::parse("fish").is_err());
+        assert!(ShellPreference::parse(r"bin\bash.exe").is_err());
+    }
+
+    const GIT_BASH: &str = r"C:\Program Files\Git\bin\bash.exe";
+    const PWSH: &str = r"C:\Program Files\PowerShell\7\pwsh.exe";
+    const WINDOWS_POWERSHELL: &str = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+    const CMD: &str = r"C:\Windows\System32\cmd.exe";
+
+    #[test]
+    fn git_bash_wins_when_shell_points_at_it() {
+        let all = [GIT_BASH, PWSH, WINDOWS_POWERSHELL, CMD];
+        let dirs = [r"C:\Program Files\PowerShell\7"];
+        assert_eq!(
+            shell_with(Some(GIT_BASH), &dirs, Some(r"C:\Windows"), &all),
+            (GIT_BASH.to_owned(), ShellKind::Bash)
+        );
+        // The bash Git keeps under `usr` is the same shell.
+        let usr = r"C:\Program Files\Git\usr\bin\bash.exe";
+        assert_eq!(
+            shell_with(Some(usr), &dirs, Some(r"C:\Windows"), &[usr, CMD]),
+            (usr.to_owned(), ShellKind::Bash)
+        );
+        // A `SHELL` that names a missing file, a relative path, or another
+        // program is ignored.
+        for ignored in [
+            r"C:\missing\bash.exe",
+            r"bin\bash.exe",
+            r"C:\Git\bin\sh.exe",
+        ] {
+            assert_eq!(
+                shell_with(Some(ignored), &dirs, Some(r"C:\Windows"), &all).1,
+                ShellKind::PowerShell7,
+                "{ignored}"
+            );
+        }
+    }
+
+    #[test]
+    fn pwsh_comes_before_windows_powershell() {
+        let all = [PWSH, WINDOWS_POWERSHELL, CMD];
+        assert_eq!(
+            shell_with(
+                None,
+                &[r"C:\Windows\System32", r"C:\Program Files\PowerShell\7\"],
+                Some(r"C:\Windows"),
+                &all
+            ),
+            (PWSH.to_owned(), ShellKind::PowerShell7)
+        );
+        assert_eq!(
+            shell_with(None, &[r"C:\Windows\System32"], Some(r"C:\Windows"), &all),
+            (WINDOWS_POWERSHELL.to_owned(), ShellKind::WindowsPowerShell)
+        );
+        // A relative directory resolves against the workspace, so a `pwsh.exe`
+        // there is not taken.
+        assert_eq!(
+            shell_with(
+                None,
+                &["tools", r"\tools"],
+                Some(r"C:\Windows"),
+                &[r"tools\pwsh.exe", r"\tools\pwsh.exe", WINDOWS_POWERSHELL]
+            ),
+            (WINDOWS_POWERSHELL.to_owned(), ShellKind::WindowsPowerShell)
+        );
+    }
+
+    #[test]
+    fn cmd_is_the_last_resort() {
+        assert_eq!(
+            shell_with(None, &[r"C:\Windows\System32"], Some(r"C:\Windows"), &[CMD]),
+            (CMD.to_owned(), ShellKind::Cmd)
+        );
+        // A system directory on another drive is where its programs are.
+        assert_eq!(
+            shell_with(
+                None,
+                &[],
+                Some(r"D:\WINNT"),
+                &[r"D:\WINNT\System32\cmd.exe"]
+            ),
+            (r"D:\WINNT\System32\cmd.exe".to_owned(), ShellKind::Cmd)
+        );
+        assert_eq!(
+            shell_with(None, &[], None, &[]),
+            (String::from("cmd.exe"), ShellKind::Cmd)
+        );
+    }
+
+    #[test]
+    fn the_kind_is_read_from_the_program_file_name() {
+        for (program, kind) in [
+            (PWSH, ShellKind::PowerShell7),
+            ("C:/tools/PWSH.EXE", ShellKind::PowerShell7),
+            (WINDOWS_POWERSHELL, ShellKind::WindowsPowerShell),
+            (GIT_BASH, ShellKind::Bash),
+            (CMD, ShellKind::Cmd),
+            ("cmd", ShellKind::Cmd),
+            (r"C:\tools\nu.exe", ShellKind::Cmd),
+        ] {
+            assert_eq!(ShellKind::of_on(program, true), kind, "{program}");
+            assert_eq!(ShellKind::of_on(program, false), ShellKind::Posix);
+        }
+        assert_eq!(command_flags(ShellKind::Posix), ["-c"]);
+        assert_eq!(command_flags(ShellKind::Bash), ["-c"]);
+        assert_eq!(command_flags(ShellKind::Cmd), ["/C"]);
+        for kind in [ShellKind::PowerShell7, ShellKind::WindowsPowerShell] {
+            assert_eq!(
+                command_flags(kind),
+                ["-NoProfile", "-NonInteractive", "-Command"]
+            );
+        }
+    }
+
+    #[test]
+    fn the_host_shell_is_absolute_and_takes_its_own_flags() {
+        let (shell, kind) = shell();
+        assert!(Utf8Path::new(&shell).is_absolute(), "{shell}");
+        assert_eq!(default_shell(), shell);
+        assert_eq!(ShellKind::of(&shell), kind);
+        if cfg!(unix) {
+            // bash where the system has one, the system shell otherwise.
+            let expected = if Utf8Path::new("/bin/bash").is_file() {
+                ("/bin/bash", ShellKind::Bash)
+            } else if Utf8Path::new("/usr/bin/bash").is_file() {
+                ("/usr/bin/bash", ShellKind::Bash)
+            } else {
+                ("/bin/sh", ShellKind::Posix)
+            };
+            assert_eq!((shell.as_str(), kind), expected);
+        }
+    }
+
+    #[test]
+    fn a_shell_route_with_changed_flags_is_refused() {
+        let (_dir, dir) = tempdir();
+        let prepared =
+            prepare("echo a | cat", dir.as_path(), None, environment()).expect("prepare");
+        assert!(verify_unchanged(&prepared).is_ok());
+        let flags = prepared.argv.len().saturating_sub(2);
+        assert!(flags >= 1, "{:?}", prepared.argv);
+
+        // A flag dropped from the middle, and one added before the string.
+        let mut dropped = prepared.clone();
+        dropped.argv.remove(flags);
+        assert!(verify_unchanged(&dropped).is_err(), "{:?}", dropped.argv);
+        let mut added = prepared.clone();
+        added.argv.insert(1, String::from("-x"));
+        assert!(verify_unchanged(&added).is_err(), "{:?}", added.argv);
     }
 
     #[test]

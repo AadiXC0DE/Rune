@@ -18,7 +18,9 @@ export type RuneEffort =
 /**
  * Failure codes carried by `RuneError.code`.
  *
- * - `BINARY_NOT_FOUND`: no executable through the option, `RUNE_BIN`, or `PATH`.
+ * - `BINARY_NOT_FOUND`: no executable through the option, `RUNE_BIN`, or `PATH`,
+ *   and no release to download when `download` was set.
+ * - `OPTIONS`: options that cannot be combined, such as `checkpoints` with `noSave`.
  * - `EXIT`: the binary exited non-zero.
  * - `OUTPUT`: invalid result output or a malformed JSONL stream.
  * - `OUTPUT_LIMIT`: combined output exceeded `maxOutputBytes` or a record exceeded `maxEventBytes`.
@@ -28,6 +30,7 @@ export type RuneEffort =
  */
 export type RuneErrorCode =
   | "BINARY_NOT_FOUND"
+  | "OPTIONS"
   | "EXIT"
   | "OUTPUT"
   | "OUTPUT_LIMIT"
@@ -47,7 +50,22 @@ export interface BinaryCandidate {
 export interface AskUsage {
   input_tokens?: number;
   output_tokens?: number;
+  cache_read_tokens?: number;
 }
+
+/** How a run ended, as `rune ask --json` reports it. */
+export type AskStopReason =
+  | "end_turn"
+  | "max_model_turns"
+  | "max_output_tokens"
+  | "time_limit"
+  | "spend_limit"
+  | "objective_token_budget"
+  | "provider_error"
+  | "refused"
+  | "content_filter"
+  | "stalled"
+  | "cancelled";
 
 /** One tool call made during the run. */
 export interface AskToolCall {
@@ -80,10 +98,21 @@ export interface AskResult {
   usage: AskUsage;
   /** Tool calls made, in order. */
   tool_calls: AskToolCall[];
-  /** Failure detail, present only when the run failed. */
+  /** How the run ended; null for a failure before the first request. */
+  stop_reason?: AskStopReason | null;
+  /** Whether a check ran after the last change to a file, when files changed. */
+  verification?: string;
+  /** Files the run changed, when it changed any. */
+  changed_files?: number;
+  /** Whether the run changed test files, when files changed. */
+  tests_modified?: boolean;
+  /** Failure detail, present only when the run failed. Text, usage, steps and
+   * tool calls still describe everything that completed before it. */
   error?: string;
   /** Stable failure code from the binary, present only when the run failed. */
   error_code?: string;
+  /** Structured failure context, present when the binary has some. */
+  error_detail?: Record<string, unknown>;
 }
 
 /** Options for `ask`. */
@@ -110,6 +139,25 @@ export interface AskOptions {
   maxOutputBytes?: number;
   /** Kill the process when this signal aborts. */
   signal?: AbortSignal;
+  /** Pass `--network` so sandboxed shell commands may use the network. */
+  network?: boolean;
+  /**
+   * Pass `--checkpoints` so the workspace is snapshotted before and after the
+   * run; needs a saved session, so it cannot be combined with `noSave`.
+   */
+  checkpoints?: boolean;
+  /** Limit overrides, each passed as `--limit name=value`; a value is a non-negative integer or `"off"`. */
+  limits?: Record<string, number | "off">;
+  /** Pass `--allow-unsandboxed` so commands run where the host has no sandbox. */
+  allowUnsandboxed?: boolean;
+  /** Permission mode for the run, passed as `--permission-mode`. */
+  permissionMode?: "ask" | "auto" | "full-access";
+  /**
+   * When no executable is found through `bin`, `RUNE_BIN` or `PATH`, download
+   * the release archive of this package's version, check it against the
+   * release's `SHA256SUMS`, cache it, and run it. Defaults to false.
+   */
+  download?: boolean;
 }
 
 /** Options for the pull-based JSONL event iterator. */
@@ -211,3 +259,103 @@ export function ask(prompt: string, options?: AskOptions): Promise<AskResult>;
  * by maxEventBytes. Early return or a for-await loop break kills the child.
  */
 export function askStream(prompt: string, options?: AskStreamOptions): AsyncGenerator<AskEvent, void, unknown>;
+
+/** An error Rune answered a session request with; `data.code` names it when known. */
+export class RuneRequestError extends RuneError {
+  readonly rpcCode: number | undefined;
+  readonly data: { code?: string; [key: string]: unknown } | undefined;
+}
+
+/** A tool the model may call, run by this program. */
+export interface ToolDefinition {
+  /** 1 to 64 letters, digits, `_` or `-`; not a built-in or MCP tool name. */
+  name: string;
+  description: string;
+  /** A JSON schema of type object; defaults to no arguments. */
+  parameters?: { type: "object"; [key: string]: unknown };
+  /** Runs in plan mode and beside other reads. */
+  readOnly?: boolean;
+  /** Sends each call through `approve` first. */
+  requiresApproval?: boolean;
+  /** Returns the result; a non-string is sent as JSON, and a throw is a failed call. */
+  execute(args: Record<string, unknown>): unknown | Promise<unknown>;
+}
+
+/** Checks a tool definition and returns it. @throws {TypeError} When it is malformed. */
+export function tool(definition: ToolDefinition): Required<Omit<ToolDefinition, "execute">> & Pick<ToolDefinition, "execute">;
+
+/** A call the model wants to make that needs this program's approval. */
+export interface PermissionRequest {
+  sessionId: string;
+  tool: string;
+  title: string;
+  arguments: Record<string, unknown>;
+}
+
+/** `true` or `"once"` allows the call, `"always"` for the session, `false` or `"reject"` refuses it. */
+export type Approval = boolean | "once" | "always" | "reject";
+
+/** One thing that happened during a turn, with the update as Rune sent it. */
+export interface SessionEvent {
+  kind: "text" | "thought" | "tool_call" | "tool_update" | "plan" | "usage" | "mode" | "other";
+  data: Record<string, unknown>;
+}
+
+/** How a prompt ended. */
+export interface TurnResult {
+  stopReason: string;
+  text: string;
+  events: SessionEvent[];
+  toolCalls: Record<string, unknown>[];
+}
+
+export interface SessionState {
+  sessionId: string;
+  cwd: string;
+  model: string;
+  mode: string;
+  running: boolean;
+  messages: number;
+  usage: { inputTokens: number; outputTokens: number } | null;
+}
+
+/** A conversation in one workspace. */
+export interface Session {
+  readonly id: string;
+  prompt(text: string, options?: { onEvent?: (event: SessionEvent) => void }): Promise<TurnResult>;
+  /** Yields each event, then the TurnResult. One turn runs at a time. */
+  stream(text: string): AsyncGenerator<SessionEvent | TurnResult, void, unknown>;
+  /** Rejects with `data.code` `no_turn` when no turn is running. */
+  steer(text: string): Promise<Record<string, never>>;
+  cancel(): void;
+  state(): Promise<SessionState>;
+  fork(): Promise<Session>;
+  setMode(mode: "ask" | "auto" | "full_access" | "plan"): Promise<unknown>;
+  close(): Promise<void>;
+}
+
+export interface SessionOptions {
+  cwd?: string;
+  tools?: ToolDefinition[];
+  /** Answers each call that needs approval; without it every such call is refused. */
+  approve?: (request: PermissionRequest) => Approval | Promise<Approval>;
+  mcpServers?: Record<string, unknown>[];
+}
+
+/** One `rune rpc` process, which can hold several sessions. */
+export interface RuneProcess {
+  /** The `initialize` result; `_meta.rune` lists the extensions this binary has. */
+  readonly info: Record<string, unknown>;
+  readonly stderr: string;
+  session(options?: SessionOptions): Promise<Session>;
+  close(): Promise<void>;
+}
+
+/** Starts `rune rpc` and initializes it. */
+export function createRune(options?: {
+  bin?: string;
+  cwd?: string;
+  env?: Record<string, string>;
+  args?: string[];
+  timeoutMs?: number;
+}): Promise<RuneProcess>;

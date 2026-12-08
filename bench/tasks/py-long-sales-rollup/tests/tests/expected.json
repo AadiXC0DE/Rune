@@ -1,0 +1,197 @@
+{
+  "months": {
+    "2026-01": {
+      "central": {
+        "customers": 717,
+        "net_cents": 65066102,
+        "refunds_cents": 4978644,
+        "sales_cents": 70044746
+      },
+      "east": {
+        "customers": 718,
+        "net_cents": 64574074,
+        "refunds_cents": 6035430,
+        "sales_cents": 70609504
+      },
+      "north": {
+        "customers": 734,
+        "net_cents": 65071200,
+        "refunds_cents": 4872394,
+        "sales_cents": 69943594
+      },
+      "south": {
+        "customers": 697,
+        "net_cents": 57835614,
+        "refunds_cents": 6892668,
+        "sales_cents": 64728282
+      },
+      "west": {
+        "customers": 690,
+        "net_cents": 57993919,
+        "refunds_cents": 5942742,
+        "sales_cents": 63936661
+      }
+    },
+    "2026-02": {
+      "central": {
+        "customers": 726,
+        "net_cents": 64863221,
+        "refunds_cents": 6327690,
+        "sales_cents": 71190911
+      },
+      "east": {
+        "customers": 700,
+        "net_cents": 62475593,
+        "refunds_cents": 5647562,
+        "sales_cents": 68123155
+      },
+      "north": {
+        "customers": 758,
+        "net_cents": 65470408,
+        "refunds_cents": 7568424,
+        "sales_cents": 73038832
+      },
+      "south": {
+        "customers": 731,
+        "net_cents": 64048682,
+        "refunds_cents": 5545378,
+        "sales_cents": 69594060
+      },
+      "west": {
+        "customers": 716,
+        "net_cents": 64296064,
+        "refunds_cents": 6190528,
+        "sales_cents": 70486592
+      }
+    },
+    "2026-03": {
+      "central": {
+        "customers": 679,
+        "net_cents": 59586700,
+        "refunds_cents": 5668225,
+        "sales_cents": 65254925
+      },
+      "east": {
+        "customers": 774,
+        "net_cents": 66876207,
+        "refunds_cents": 5135472,
+        "sales_cents": 72011679
+      },
+      "north": {
+        "customers": 744,
+        "net_cents": 67373810,
+        "refunds_cents": 5314036,
+        "sales_cents": 72687846
+      },
+      "south": {
+        "customers": 735,
+        "net_cents": 70334876,
+        "refunds_cents": 5040797,
+        "sales_cents": 75375673
+      },
+      "west": {
+        "customers": 724,
+        "net_cents": 64047690,
+        "refunds_cents": 7949827,
+        "sales_cents": 71997517
+      }
+    },
+    "2026-04": {
+      "central": {
+        "customers": 724,
+        "net_cents": 66203121,
+        "refunds_cents": 6299400,
+        "sales_cents": 72502521
+      },
+      "east": {
+        "customers": 755,
+        "net_cents": 68921270,
+        "refunds_cents": 6011921,
+        "sales_cents": 74933191
+      },
+      "north": {
+        "customers": 699,
+        "net_cents": 59544338,
+        "refunds_cents": 6758871,
+        "sales_cents": 66303209
+      },
+      "south": {
+        "customers": 740,
+        "net_cents": 67386286,
+        "refunds_cents": 4890854,
+        "sales_cents": 72277140
+      },
+      "west": {
+        "customers": 686,
+        "net_cents": 57469582,
+        "refunds_cents": 8054001,
+        "sales_cents": 65523583
+      }
+    },
+    "2026-05": {
+      "central": {
+        "customers": 728,
+        "net_cents": 59485413,
+        "refunds_cents": 7445466,
+        "sales_cents": 66930879
+      },
+      "east": {
+        "customers": 707,
+        "net_cents": 65378888,
+        "refunds_cents": 5432168,
+        "sales_cents": 70811056
+      },
+      "north": {
+        "customers": 738,
+        "net_cents": 67182116,
+        "refunds_cents": 5023167,
+        "sales_cents": 72205283
+      },
+      "south": {
+        "customers": 755,
+        "net_cents": 64357375,
+        "refunds_cents": 7463651,
+        "sales_cents": 71821026
+      },
+      "west": {
+        "customers": 696,
+        "net_cents": 60088728,
+        "refunds_cents": 5770052,
+        "sales_cents": 65858780
+      }
+    },
+    "2026-06": {
+      "central": {
+        "customers": 729,
+        "net_cents": 68020950,
+        "refunds_cents": 5450563,
+        "sales_cents": 73471513
+      },
+      "east": {
+        "customers": 691,
+        "net_cents": 58304041,
+        "refunds_cents": 6517027,
+        "sales_cents": 64821068
+      },
+      "north": {
+        "customers": 767,
+        "net_cents": 69594776,
+        "refunds_cents": 5023201,
+        "sales_cents": 74617977
+      },
+      "south": {
+        "customers": 730,
+        "net_cents": 59789039,
+        "refunds_cents": 6693132,
+        "sales_cents": 66482171
+      },
+      "west": {
+        "customers": 679,
+        "net_cents": 63070426,
+        "refunds_cents": 5260747,
+        "sales_cents": 68331173
+      }
+    }
+  },
+  "total_net_cents": 1914710509
+}

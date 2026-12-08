@@ -1,0 +1,10 @@
+{
+  "agents": [
+    {
+      "name": "Rune",
+      "command": "rune",
+      "args": ["acp", "--log-file", "rune-acp.log"],
+      "env": {}
+    }
+  ]
+}

@@ -1,0 +1,215 @@
+"""The package against the real `rune` binary and a scripted provider."""
+
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from typing import List, Optional
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from rune_agent import Rune, RuneError, schema_of, tool  # noqa: E402
+from scripted_provider import ScriptedProvider  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[3]
+
+
+def binary() -> str:
+    """The binary under test: RUNE_BINARY, else the workspace's debug build."""
+    named = os.environ.get("RUNE_BINARY")
+    if named:
+        return named
+    suffix = ".exe" if os.name == "nt" else ""
+    return str(ROOT / "target" / "debug" / f"rune{suffix}")
+
+
+class Fixture:
+    """An isolated home, a workspace and a scripted provider for one test."""
+
+    def __init__(self, turns):
+        self.dir = tempfile.TemporaryDirectory()
+        root = Path(self.dir.name)
+        self.workspace = root / "workspace"
+        self.workspace.mkdir()
+        (self.workspace / "notes.txt").write_text("alpha\n", encoding="utf-8")
+        self.provider = ScriptedProvider(turns)
+        env = {
+            "HOME": str(root / "home"),
+            "USERPROFILE": str(root / "home"),
+            "RUNE_HOME": str(root / "state"),
+            "XDG_CONFIG_HOME": str(root / "config"),
+            "XDG_DATA_HOME": str(root / "data"),
+            "APPDATA": str(root / "appdata"),
+            "LOCALAPPDATA": str(root / "localappdata"),
+            "RUNE_PROVIDER": "chat_completions",
+            "RUNE_BASE_URL": self.provider.base_url,
+            "RUNE_MODEL": "scripted",
+            "RUNE_API_KEY_ENV": "RUNE_PYTHON_TEST_KEY",
+            "RUNE_PYTHON_TEST_KEY": "test-key",
+            "PATH": os.environ.get("PATH", ""),
+        }
+        for name in ("SystemRoot", "windir"):
+            if name in os.environ:
+                env[name] = os.environ[name]
+        self.rune = Rune(binary(), env=env, cwd=str(self.workspace))
+
+    def close(self) -> None:
+        self.rune.close()
+        self.provider.close()
+        self.dir.cleanup()
+
+
+class SessionTests(unittest.TestCase):
+    def fixture(self, turns) -> Fixture:
+        fixture = Fixture(turns)
+        self.addCleanup(fixture.close)
+        return fixture
+
+    def test_a_prompt_returns_the_answer_and_streams_it(self) -> None:
+        fixture = self.fixture([{"text": "hello from rune"}])
+        self.assertTrue(fixture.rune.info["_meta"]["rune"]["tools"])
+        session = fixture.rune.session(str(fixture.workspace))
+        seen: List[str] = []
+        result = session.prompt("say hello", on_event=lambda event: seen.append(event.kind))
+        self.assertEqual(result.stop_reason, "end_turn")
+        self.assertEqual(result.text, "hello from rune")
+        self.assertIn("text", seen)
+        state = session.state()
+        self.assertEqual(state["messages"], 2)
+        self.assertFalse(state["running"])
+
+    def test_a_python_function_is_a_tool_the_model_can_call(self) -> None:
+        fixture = self.fixture([
+            {"tool_calls": [{"id": "c1", "name": "lookup_ticket", "arguments": {"id": "T-7"}}]},
+            {"text": "ticket checked"},
+        ])
+        calls: List[str] = []
+
+        @tool(read_only=True)
+        def lookup_ticket(id: str, verbose: bool = False) -> str:
+            """Look a ticket up in the tracker.
+
+            Longer notes that stay out of the description.
+            """
+            calls.append(id)
+            return f"{id} is open"
+
+        self.assertEqual(lookup_ticket.description, "Look a ticket up in the tracker.")
+        session = fixture.rune.session(str(fixture.workspace), tools=[lookup_ticket])
+        result = session.prompt("check T-7")
+        self.assertEqual(result.stop_reason, "end_turn")
+        self.assertEqual(calls, ["T-7"])
+        offered = [t["function"]["name"] for t in fixture.provider.requests[0]["tools"]]
+        self.assertIn("lookup_ticket", offered)
+        self.assertIn("T-7 is open", str(fixture.provider.requests[-1]["messages"]))
+        self.assertEqual(result.tool_calls[0]["name"], "lookup_ticket")
+
+    def test_a_tool_that_raises_is_a_failed_call(self) -> None:
+        fixture = self.fixture([
+            {"tool_calls": [{"id": "c1", "name": "deploy", "arguments": {}}]},
+            {"text": "could not deploy"},
+        ])
+
+        @tool
+        def deploy() -> str:
+            """Deploy the site."""
+            raise RuntimeError("the site is frozen")
+
+        session = fixture.rune.session(str(fixture.workspace), tools=[deploy])
+        result = session.prompt("deploy")
+        self.assertEqual(result.stop_reason, "end_turn")
+        self.assertIn("the site is frozen", str(fixture.provider.requests[-1]["messages"]))
+        updates = [e.data for e in result.events if e.kind == "tool_update"]
+        self.assertEqual(updates[-1]["status"], "failed")
+
+    def test_approval_is_asked_of_the_callback_and_refused_without_one(self) -> None:
+        turns = [
+            {"tool_calls": [{"id": "c1", "name": "read_file", "arguments": {"path": "notes.txt"}}]},
+            {"text": "done"},
+        ]
+        fixture = self.fixture(turns)
+        asked: List[str] = []
+
+        def approve(request) -> bool:
+            asked.append(request.tool)
+            return True
+
+        session = fixture.rune.session(str(fixture.workspace), approve=approve)
+        session.set_mode("ask")
+        session.prompt("read it")
+        self.assertEqual(asked, ["read_file"])
+        self.assertIn("alpha", str(fixture.provider.requests[-1]["messages"]))
+
+    def test_steering_and_cancelling_reach_a_running_turn(self) -> None:
+        fixture = self.fixture([
+            {"tool_calls": [{"id": "c1", "name": "slow", "arguments": {}}]},
+            {"text": "finished"},
+        ])
+        release = threading.Event()
+        started = threading.Event()
+
+        @tool(read_only=True)
+        def slow() -> str:
+            """Wait for the test to release it."""
+            started.set()
+            release.wait(10)
+            return "released"
+
+        session = fixture.rune.session(str(fixture.workspace), tools=[slow])
+        with self.assertRaises(RuneError) as idle:
+            session.steer("nothing runs yet")
+        self.assertEqual(idle.exception.data["code"], "no_turn")
+
+        outcome: List[Optional[str]] = [None]
+        worker = threading.Thread(
+            target=lambda: outcome.__setitem__(0, session.prompt("go").stop_reason)
+        )
+        worker.start()
+        self.assertTrue(started.wait(10), "the tool never ran")
+        session.steer("also mention the release")
+        release.set()
+        worker.join(15)
+        self.assertEqual(outcome[0], "end_turn")
+        self.assertIn("also mention the release", str(fixture.provider.requests[-1]["messages"]))
+
+    def test_fork_starts_a_new_session_from_the_conversation(self) -> None:
+        fixture = self.fixture([{"text": "one"}])
+        session = fixture.rune.session(str(fixture.workspace))
+        session.prompt("first")
+        forked = session.fork()
+        self.assertNotEqual(forked.id, session.id)
+        self.assertEqual(forked.state()["messages"], 2)
+        forked.prompt("second")
+        self.assertEqual(forked.state()["messages"], 4)
+        self.assertEqual(session.state()["messages"], 2)
+
+
+class SchemaTests(unittest.TestCase):
+    def test_a_signature_becomes_a_json_schema(self) -> None:
+        def sample(name: str, count: int, ratio: float, flags: List[str],
+                   note: Optional[str] = None, loud: bool = False) -> str:
+            return ""
+
+        schema = schema_of(sample)
+        self.assertEqual(schema["properties"]["name"], {"type": "string"})
+        self.assertEqual(schema["properties"]["count"], {"type": "integer"})
+        self.assertEqual(schema["properties"]["ratio"], {"type": "number"})
+        self.assertEqual(schema["properties"]["flags"], {"type": "array", "items": {"type": "string"}})
+        self.assertEqual(schema["properties"]["note"], {"type": "string"})
+        self.assertEqual(schema["required"], ["name", "count", "ratio", "flags"])
+
+    def test_a_bad_name_or_an_empty_description_is_refused(self) -> None:
+        with self.assertRaises(ValueError):
+            tool(lambda: "", name="no spaces allowed", description="x")
+        with self.assertRaises(ValueError):
+            tool(lambda: "", name="ok", description="  ")
+
+
+if __name__ == "__main__":
+    unittest.main()

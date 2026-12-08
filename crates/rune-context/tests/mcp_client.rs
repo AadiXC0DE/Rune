@@ -241,6 +241,39 @@ fn a_stdio_server_connects_lists_tools_and_executes_one() {
 }
 
 #[test]
+fn requests_a_server_makes_during_a_call_are_answered() {
+    // `ping`, `roots/list` with a numeric and a string id, and a method the
+    // client does not offer: each gets its reply, and the call completes.
+    let fixture = Fixture::new("asks-back");
+    let client = Client::new(&budget());
+    client
+        .connect_all(&[fixture.config("fixture")])
+        .expect("connected");
+    let outcome = client
+        .call("mcp_fixture_greet", &json!({ "who": "world" }))
+        .expect("called");
+    assert_eq!(outcome.text, "answered");
+    assert!(!outcome.is_error);
+    client.shutdown();
+}
+
+#[test]
+fn a_server_that_exits_at_startup_is_reported_with_what_it_wrote() {
+    let fixture = Fixture::new("complains");
+    let client = Client::new(&budget());
+    let report = client
+        .connect_all(&[fixture.config("fixture")])
+        .expect("report");
+    assert_eq!(report.failed.len(), 1, "{report:?}");
+    let message = report.failed[0].error.message();
+    assert!(
+        message.contains("EXAMPLE_TOKEN is not set"),
+        "the server's own reason is missing: {message}"
+    );
+    client.shutdown();
+}
+
+#[test]
 fn a_server_paginating_its_tool_list_is_followed_to_the_end() {
     let scenario = "paged";
     let fixture = Fixture::new(scenario);
@@ -439,6 +472,31 @@ fn an_optional_server_that_fails_leaves_its_siblings_connected() {
     assert_eq!(report.failed[0].server, "missing");
     assert_eq!(client.tools().len(), 2);
     client.shutdown();
+}
+
+#[test]
+fn server_count_reports_connected_and_configured_servers() {
+    let fixture = Fixture::new("standard");
+    let client = Client::new(&budget());
+    let mut disabled = missing_config("disabled");
+    disabled.enabled = false;
+    client
+        .connect_all(&[
+            fixture.config("fixture"),
+            missing_config("missing"),
+            disabled,
+        ])
+        .expect("connected");
+    assert_eq!(client.server_count(), (1, 2));
+    client.shutdown();
+    assert_eq!(client.server_count(), (0, 2));
+    let mut required = missing_config("required");
+    required.required = true;
+    let failed = Client::new(&budget());
+    failed
+        .connect_all(&[fixture.config("fixture"), required])
+        .expect_err("refused");
+    assert_eq!(failed.server_count(), (0, 2));
 }
 
 #[test]
@@ -741,6 +799,29 @@ fn an_http_server_connects_lists_tools_and_executes_one() {
 }
 
 #[test]
+fn an_http_session_id_and_protocol_version_are_sent_after_initialization() {
+    let server = ScriptedHttp::start(healthy_steps("2025-11-25"));
+    let client = Client::new(&budget());
+    client
+        .connect_all(&[server.config("remote")])
+        .expect("connected");
+    client.call("mcp_remote_greet", &json!({})).expect("called");
+    let seen = server.session_headers();
+    let session = Some(SCRIPTED_SESSION.to_owned());
+    let version = Some("2025-11-25".to_owned());
+    // The first request opens the session, so it carries neither.
+    assert_eq!(seen[0], ("initialize".to_owned(), None, None), "{seen:?}");
+    for (method, held, spoken) in &seen[1..] {
+        assert_eq!((held, spoken), (&session, &version), "{method}: {seen:?}");
+    }
+    assert!(
+        seen.iter().any(|(method, _, _)| method == "tools/call"),
+        "{seen:?}"
+    );
+    client.shutdown();
+}
+
+#[test]
 fn an_http_server_that_never_answers_times_out() {
     let server = HangingHttp::start();
     let mut config = server.config("stuck");
@@ -918,6 +999,344 @@ fn a_credential_without_an_expiry_is_usable_at_any_clock_reading() {
     assert!(credential.is_usable(u64::MAX));
 }
 
+/// Waits for the marker a fixture writes just before it exits, then gives the
+/// process a moment to finish exiting.
+fn wait_for_exit(marker: &std::path::Path) {
+    let deadline = Instant::now()
+        .checked_add(Duration::from_secs(10))
+        .expect("deadline");
+    while !marker.exists() {
+        assert!(Instant::now() < deadline, "the fixture never exited");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::fs::remove_file(marker).expect("remove marker");
+    std::thread::sleep(Duration::from_millis(300));
+}
+
+#[test]
+fn a_stdio_server_that_exits_after_a_call_is_restarted_by_the_next_call() {
+    let mut fixture = Fixture::new("exit-after-call");
+    let marker = fixture.directory.path().join("exited");
+    fixture.marker = Some(marker.to_string_lossy().into_owned());
+    let client = Client::new(&budget());
+    client
+        .connect_all(&[fixture.config("fixture")])
+        .expect("connected");
+    // The restart limit is 1, and each call that succeeds restores it, so a
+    // server that exits after every call is restarted every time.
+    for round in 0..3_u32 {
+        let outcome = client
+            .call("mcp_fixture_greet", &json!({ "who": "world" }))
+            .expect("called");
+        assert_eq!(outcome.text, "hello from the fixture");
+        assert_eq!(client.server("fixture").expect("status").restarts, round);
+        wait_for_exit(&marker);
+        // The tools stay offered while the server is down.
+        assert_eq!(client.tools().len(), 2);
+    }
+    client.shutdown();
+}
+
+#[test]
+fn a_call_the_server_received_is_never_sent_twice() {
+    let fixture = Fixture::new("crash-on-call");
+    let client = Client::new(&budget());
+    client
+        .connect_all(&[fixture.config("fixture")])
+        .expect("connected");
+    // The server took the call and died: sending it again could run the tool
+    // twice, so the call fails and nothing is restarted.
+    let error = client
+        .call("mcp_fixture_greet", &json!({ "who": "world" }))
+        .expect_err("crashed");
+    assert_eq!(error.code(), ErrorCode::TransportFailure);
+    assert_eq!(client.server("fixture").expect("status").restarts, 0);
+    // The next call reconnects once before failing.
+    let error = client
+        .call("mcp_fixture_greet", &json!({ "who": "world" }))
+        .expect_err("crashed again");
+    assert_eq!(error.code(), ErrorCode::TransportFailure);
+    assert_eq!(client.server("fixture").expect("status").restarts, 1);
+    // With no call succeeding in between, the budget is spent.
+    let error = client
+        .call("mcp_fixture_greet", &json!({ "who": "world" }))
+        .expect_err("budget spent");
+    assert!(
+        error.message().contains("reconnect budget is spent"),
+        "{error}"
+    );
+    assert_eq!(client.server("fixture").expect("status").restarts, 1);
+    client.shutdown();
+}
+
+#[test]
+fn an_http_call_the_server_never_took_is_sent_again_on_a_new_session() {
+    // A server answers 404 to a request on a session it no longer holds.
+    let server = ScriptedHttp::start(vec![
+        step(
+            "initialize",
+            Scripted::Initialize {
+                version: "2025-11-25".to_owned(),
+            },
+        ),
+        step(
+            "tools/list",
+            Scripted::Tools(json!({
+                "tools": [{ "name": "greet", "inputSchema": { "type": "object" } }]
+            })),
+        ),
+        once("tools/call", Scripted::Status(404)),
+        step(
+            "tools/call",
+            Scripted::Call(json!({
+                "content": [{ "type": "text", "text": "recovered" }]
+            })),
+        ),
+    ]);
+    let client = Client::new(&budget());
+    client
+        .connect_all(&[server.config("remote")])
+        .expect("connected");
+    let outcome = client
+        .call("mcp_remote_greet", &json!({}))
+        .expect("recovered");
+    assert_eq!(outcome.text, "recovered");
+    let status = client.server("remote").expect("status");
+    assert_eq!(status.restarts, 1);
+    assert!(status.connected);
+    assert_eq!(server.count("initialize"), 2);
+    assert_eq!(server.count("tools/list"), 2);
+    assert_eq!(server.count("tools/call"), 2);
+    client.shutdown();
+}
+
+#[test]
+fn an_http_call_the_server_refused_is_not_sent_again() {
+    let server = ScriptedHttp::start(vec![
+        step(
+            "initialize",
+            Scripted::Initialize {
+                version: "2025-11-25".to_owned(),
+            },
+        ),
+        step(
+            "tools/list",
+            Scripted::Tools(json!({
+                "tools": [{ "name": "greet", "inputSchema": { "type": "object" } }]
+            })),
+        ),
+        once("tools/call", Scripted::Status(500)),
+        step(
+            "tools/call",
+            Scripted::Call(json!({ "content": [{ "type": "text", "text": "ok" }] })),
+        ),
+    ]);
+    let client = Client::new(&budget());
+    client
+        .connect_all(&[server.config("remote")])
+        .expect("connected");
+    let error = client
+        .call("mcp_remote_greet", &json!({}))
+        .expect_err("refused");
+    assert_eq!(error.code(), ErrorCode::RequestRejected);
+    assert_eq!(server.count("tools/call"), 1);
+    assert_eq!(server.count("initialize"), 1);
+    assert_eq!(client.server("remote").expect("status").restarts, 0);
+    client.shutdown();
+}
+
+#[test]
+fn a_missing_command_marks_the_server_unavailable() {
+    let client = Client::new(&budget());
+    let report = client
+        .connect_all(&[missing_config("missing")])
+        .expect("connected");
+    assert_eq!(report.failed.len(), 1, "{report:?}");
+    let error = &report.failed[0].error;
+    assert_eq!(error.code(), ErrorCode::TransportFailure);
+    assert!(
+        error
+            .message()
+            .starts_with("could not start server `missing`"),
+        "{error}"
+    );
+    let status = client.server("missing").expect("status");
+    assert!(status.unavailable);
+    assert!(!status.connected);
+    client.shutdown();
+}
+
+#[test]
+fn a_server_whose_command_disappears_fails_at_once_after_one_notice() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let program = directory
+        .path()
+        .join(format!("vanishing-server{}", std::env::consts::EXE_SUFFIX));
+    std::fs::copy(Fixture::binary(), &program).expect("copy fixture");
+    let marker = directory.path().join("exited");
+    let config = ServerConfig {
+        name: "vanished".to_owned(),
+        transport: Transport::Stdio {
+            command: vec![
+                program.to_string_lossy().into_owned(),
+                "exit-after-call".to_owned(),
+                marker.to_string_lossy().into_owned(),
+            ],
+            environment: BTreeMap::new(),
+        },
+        enabled: true,
+        required: false,
+        startup_timeout_ms: 10_000,
+        operation_timeout_ms: 10_000,
+        restart_limit: 1,
+    };
+    // A program copied a moment ago can fail to start with "text file busy"
+    // while a process another test forked still holds the copy open for
+    // writing; that start is tried again.
+    let mut attempts = 0_u32;
+    let client = loop {
+        let client = Client::new(&budget());
+        let report = client
+            .connect_all(std::slice::from_ref(&config))
+            .expect("connected");
+        let Some(failed) = report.failed.first() else {
+            break client;
+        };
+        client.shutdown();
+        assert!(
+            failed.error.message().contains("busy") && attempts < 100,
+            "{report:?}"
+        );
+        attempts = attempts.saturating_add(1);
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    client
+        .call("mcp_vanished_greet", &json!({ "who": "world" }))
+        .expect("called");
+    wait_for_exit(&marker);
+    // An exited process's program can be removed once the platform lets go.
+    let deadline = Instant::now()
+        .checked_add(Duration::from_secs(10))
+        .expect("deadline");
+    while std::fs::remove_file(&program).is_err() {
+        assert!(Instant::now() < deadline, "the program stayed in use");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let error = client
+        .call("mcp_vanished_greet", &json!({ "who": "world" }))
+        .expect_err("gone");
+    assert_eq!(error.code(), ErrorCode::TransportFailure);
+    assert!(
+        error
+            .message()
+            .contains("MCP server vanished is unavailable for the rest of this session"),
+        "{error}"
+    );
+    assert_eq!(client.server("vanished").expect("status").restarts, 1);
+    // Later calls fail at once, without trying to start it again.
+    let started = Instant::now();
+    let error = client
+        .call("mcp_vanished_greet", &json!({ "who": "world" }))
+        .expect_err("still gone");
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(error.code(), ErrorCode::InvalidState);
+    assert_eq!(
+        error.message(),
+        "MCP server vanished is unavailable for this session"
+    );
+    let status = client.server("vanished").expect("status");
+    assert!(status.unavailable);
+    assert_eq!(status.restarts, 1);
+    assert_eq!(client.tools().len(), 2);
+    client.shutdown();
+}
+
+#[test]
+fn an_http_server_answering_404_or_410_on_connect_is_unavailable() {
+    for code in [404, 410] {
+        let server = ScriptedHttp::start(vec![step("initialize", Scripted::Status(code))]);
+        let client = Client::new(&budget());
+        let report = client
+            .connect_all(&[server.config("remote")])
+            .expect("connected");
+        assert_eq!(report.failed.len(), 1, "{report:?}");
+        assert_eq!(report.failed[0].error.code(), ErrorCode::RequestRejected);
+        assert!(client.server("remote").expect("status").unavailable);
+        client.shutdown();
+    }
+    // A server that is only down is tried again later.
+    let server = ScriptedHttp::start(vec![step("initialize", Scripted::Status(503))]);
+    let client = Client::new(&budget());
+    let report = client
+        .connect_all(&[server.config("remote")])
+        .expect("connected");
+    assert_eq!(report.failed.len(), 1, "{report:?}");
+    assert!(!client.server("remote").expect("status").unavailable);
+    client.shutdown();
+}
+
+#[test]
+fn a_server_that_has_not_answered_offers_its_cached_tools_until_it_does() {
+    let mut fixture = Fixture::new("slow-once");
+    let control = fixture.directory.path().join("control");
+    fixture.marker = Some(control.to_string_lossy().into_owned());
+    let cache = camino::Utf8PathBuf::from_path_buf(fixture.directory.path().join("mcp-tools"))
+        .expect("utf8 cache path");
+    let mut config = fixture.config("fixture");
+    config.startup_timeout_ms = 500;
+
+    // A session whose server answers keeps its listing.
+    let first = Client::new(&budget());
+    first.cache_tools_in(cache.clone());
+    first.connect_all(&[config.clone()]).expect("connected");
+    let listed = first.tools();
+    first.shutdown();
+    assert_eq!(listed.len(), 2);
+    assert!(rune_context::mcp::cache::file(&cache, &config).exists());
+
+    // The next session's server is still starting: the cached tools are offered.
+    std::fs::write(&control, "slow").expect("slow start");
+    let second = Client::new(&budget());
+    second.cache_tools_in(cache.clone());
+    let report = second.connect_all(&[config.clone()]).expect("connected");
+    assert_eq!(report.failed.len(), 1, "{report:?}");
+    assert_eq!(report.failed[0].error.code(), ErrorCode::Timeout);
+    assert_eq!(second.tools(), listed);
+    let status = second.server("fixture").expect("status");
+    assert!(status.cached && !status.connected, "{status:?}");
+    // The first call connects it, and its own listing replaces the cache's.
+    let outcome = second
+        .call("mcp_fixture_greet", &json!({ "who": "world" }))
+        .expect("called");
+    assert_eq!(outcome.text, "hello from the fixture");
+    let status = second.server("fixture").expect("status");
+    assert!(!status.cached && status.connected, "{status:?}");
+    second.shutdown();
+
+    // The allow list applies to cached tools too.
+    std::fs::write(&control, "slow").expect("slow start");
+    let restricted = Client::new(&budget());
+    restricted.cache_tools_in(cache.clone());
+    restricted.restrict_tools("fixture", vec!["greet".to_owned()]);
+    restricted
+        .connect_all(&[config.clone()])
+        .expect("connected");
+    let names: Vec<_> = restricted
+        .tools()
+        .into_iter()
+        .map(|tool| tool.name)
+        .collect();
+    assert_eq!(names, ["mcp_fixture_greet"]);
+    restricted.shutdown();
+
+    // Without a cache, a server that has not answered offers nothing.
+    std::fs::write(&control, "slow").expect("slow start");
+    let uncached = Client::new(&budget());
+    uncached.connect_all(&[config]).expect("connected");
+    assert!(uncached.tools().is_empty());
+    uncached.shutdown();
+}
+
 // ---------------------------------------------------------------------------
 // Fixture servers
 // ---------------------------------------------------------------------------
@@ -1003,8 +1422,15 @@ struct ScriptedHttp {
     log: Arc<Mutex<Vec<String>>>,
     authorization: Arc<Mutex<Option<String>>>,
     steps: Arc<Mutex<Vec<Step>>>,
+    sessions: Arc<Mutex<Vec<SessionHeaders>>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
+
+/// A request's method with its session id and protocol version headers.
+type SessionHeaders = (String, Option<String>, Option<String>);
+
+/// The session id the scripted server hands out at initialization.
+const SCRIPTED_SESSION: &str = "scripted-session-1";
 
 impl ScriptedHttp {
     /// Starts a server that answers from the given steps.
@@ -1015,7 +1441,9 @@ impl ScriptedHttp {
         let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let authorization = Arc::new(Mutex::new(None));
         let steps = Arc::new(Mutex::new(steps));
+        let sessions = Arc::new(Mutex::new(Vec::new()));
 
+        let thread_sessions = Arc::clone(&sessions);
         let thread_shutdown = Arc::clone(&shutdown);
         let thread_log = Arc::clone(&log);
         let thread_auth = Arc::clone(&authorization);
@@ -1029,8 +1457,9 @@ impl ScriptedHttp {
                 let log = Arc::clone(&thread_log);
                 let auth = Arc::clone(&thread_auth);
                 let steps = Arc::clone(&thread_steps);
+                let sessions = Arc::clone(&thread_sessions);
                 std::thread::spawn(move || {
-                    let _ = serve_scripted(stream, &steps, &log, &auth);
+                    let _ = serve_scripted(stream, &steps, &log, &auth, &sessions);
                 });
             }
         });
@@ -1041,8 +1470,17 @@ impl ScriptedHttp {
             log,
             authorization,
             steps,
+            sessions,
             thread: Some(thread),
         }
+    }
+
+    /// Returns each request's method, session id and protocol version.
+    fn session_headers(&self) -> Vec<SessionHeaders> {
+        self.sessions
+            .lock()
+            .map(|seen| seen.clone())
+            .unwrap_or_default()
     }
 
     /// Returns the endpoint URL.
@@ -1093,10 +1531,11 @@ fn serve_scripted(
     steps: &Arc<Mutex<Vec<Step>>>,
     log: &Arc<Mutex<Vec<String>>>,
     authorization: &Arc<Mutex<Option<String>>>,
+    sessions: &Arc<Mutex<Vec<SessionHeaders>>>,
 ) -> std::io::Result<()> {
-    let (request, header) = read_request(stream.try_clone()?)?;
-    if let Some(value) = header {
-        *authorization.lock().expect("auth") = Some(value);
+    let (request, headers) = read_request(stream.try_clone()?)?;
+    if let Some(value) = headers.get("authorization") {
+        *authorization.lock().expect("auth") = Some(value.clone());
     }
     let id = request.get("id").and_then(Value::as_u64);
     let method = request
@@ -1104,6 +1543,11 @@ fn serve_scripted(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
+    sessions.lock().expect("sessions").push((
+        method.clone(),
+        headers.get("mcp-session-id").cloned(),
+        headers.get("mcp-protocol-version").cloned(),
+    ));
 
     // A notification carries no identifier and expects no reply.
     if id.is_none() {
@@ -1155,7 +1599,7 @@ fn serve_scripted(
             stream.write_all(body.as_bytes())?;
             stream.flush()
         }
-        Scripted::Initialize { version } => write_json(
+        Scripted::Initialize { version } => write_json_with(
             stream,
             &json!({
                 "jsonrpc": "2.0",
@@ -1166,6 +1610,7 @@ fn serve_scripted(
                     "_meta": { "expires_at_ms": null }
                 }
             }),
+            &format!("mcp-session-id: {SCRIPTED_SESSION}\r\n"),
         ),
         Scripted::Tools(result) | Scripted::Call(result) => write_json(
             stream,
@@ -1175,11 +1620,16 @@ fn serve_scripted(
 }
 
 /// Writes one JSON reply.
-fn write_json(mut stream: TcpStream, body: &Value) -> std::io::Result<()> {
+fn write_json(stream: TcpStream, body: &Value) -> std::io::Result<()> {
+    write_json_with(stream, body, "")
+}
+
+/// Writes one JSON reply with extra header lines, each ending in CRLF.
+fn write_json_with(mut stream: TcpStream, body: &Value, extra: &str) -> std::io::Result<()> {
     let text = body.to_string();
     stream.write_all(
         format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n{extra}connection: close\r\n\r\n",
             text.len()
         )
         .as_bytes(),
@@ -1188,11 +1638,12 @@ fn write_json(mut stream: TcpStream, body: &Value) -> std::io::Result<()> {
     stream.flush()
 }
 
-/// Reads one HTTP request, returning its JSON body and authorization header.
-fn read_request(stream: TcpStream) -> std::io::Result<(Value, Option<String>)> {
+/// Reads one HTTP request, returning its JSON body and its headers, with
+/// lower-case names.
+fn read_request(stream: TcpStream) -> std::io::Result<(Value, BTreeMap<String, String>)> {
     let mut reader = BufReader::new(stream);
     let mut content_length = 0_usize;
-    let mut authorization = None;
+    let mut headers = BTreeMap::new();
     let mut line = String::new();
     loop {
         line.clear();
@@ -1207,10 +1658,8 @@ fn read_request(stream: TcpStream) -> std::io::Result<(Value, Option<String>)> {
         if let Some(value) = lower.strip_prefix("content-length:") {
             content_length = value.trim().parse().unwrap_or(0);
         }
-        if lower.starts_with("authorization:")
-            && let Some((_, value)) = trimmed.split_once(':')
-        {
-            authorization = Some(value.trim().to_owned());
+        if let Some((name, value)) = trimmed.split_once(':') {
+            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
         }
     }
     let mut body = vec![0_u8; content_length];
@@ -1219,7 +1668,7 @@ fn read_request(stream: TcpStream) -> std::io::Result<(Value, Option<String>)> {
     }
     Ok((
         serde_json::from_slice(&body).unwrap_or(Value::Null),
-        authorization,
+        headers,
     ))
 }
 

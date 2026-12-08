@@ -1,0 +1,9 @@
+{
+  "agent_servers": {
+    "Rune": {
+      "command": "rune",
+      "args": ["acp"],
+      "env": {}
+    }
+  }
+}

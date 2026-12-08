@@ -70,6 +70,12 @@ pub struct Command {
     pub argument_hint: Option<String>,
     /// Body, with the frontmatter removed.
     pub body: String,
+    /// Model the turn started by this command runs on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Directives the file declares that are not honoured, each named once.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ignored: Vec<String>,
     /// Where it came from.
     pub origin: Origin,
     /// File it was read from, absent for a built-in.
@@ -84,19 +90,69 @@ impl Command {
         matches!(self.origin, Origin::Project)
     }
 
+    /// Returns the line naming what this command's file declares but is not
+    /// honoured, or `None` when nothing was ignored.
+    #[must_use]
+    pub fn ignored_notice(&self) -> Option<String> {
+        (!self.ignored.is_empty())
+            .then(|| format!("/{}: ignored {}", self.name, self.ignored.join(", ")))
+    }
+
     /// Expands the body with the arguments the user typed.
     ///
     /// `$ARGUMENTS` becomes every argument joined by a space. `$1` through `$9`
     /// become the positional arguments, and a trailing `:default` in the
-    /// placeholder supplies a value when that position is absent.
+    /// placeholder supplies a value when that position is absent. `{{name}}`
+    /// becomes the value of a `name=value` argument, or the default in
+    /// `{{name:default}}`; such arguments are not positional and are left out
+    /// of `$ARGUMENTS`. The body is read once, so a value is never expanded
+    /// again.
     pub fn expand(&self, arguments: &[String]) -> Result<String> {
+        let names = named_placeholders(&self.body);
+        let mut named = BTreeMap::new();
+        let mut positional: Vec<String> = Vec::with_capacity(arguments.len());
+        for argument in arguments {
+            match argument.split_once('=') {
+                Some((key, value)) if names.contains(key) => {
+                    named.insert(key.to_owned(), value.to_owned());
+                }
+                _ => positional.push(argument.clone()),
+            }
+        }
+        let arguments = positional.as_slice();
         let joined = arguments.join(" ");
         let mut out = String::with_capacity(self.body.len().saturating_add(joined.len()));
 
         let mut rest = self.body.as_str();
-        while let Some(index) = rest.find('$') {
+        while let Some(index) = rest.find(['$', '{']) {
             out.push_str(&rest[..index]);
             rest = &rest[index..];
+
+            if rest.starts_with('{') {
+                if let Some((name, default, length)) = parse_named(rest) {
+                    let value = named
+                        .get(name)
+                        .map(String::as_str)
+                        .filter(|value| !value.is_empty())
+                        .or(default);
+                    let Some(value) = value else {
+                        return Err(RuneError::new(
+                            ErrorCode::MissingField,
+                            format!("command `/{}` needs argument `{name}`", self.name),
+                        )
+                        .with_hint(format!(
+                            "pass it as `{name}=<value>`, as in `/{} {name}=<value>`",
+                            self.name
+                        )));
+                    };
+                    out.push_str(value);
+                    rest = &rest[length..];
+                } else {
+                    out.push('{');
+                    rest = &rest[1..];
+                }
+                continue;
+            }
 
             if let Some(after) = rest.strip_prefix("$ARGUMENTS") {
                 out.push_str(&joined);
@@ -161,6 +217,71 @@ impl Command {
         }
         Ok(out)
     }
+}
+
+/// Reads a `{{name}}` or `{{name:default}}` placeholder at the start of
+/// `text`: the name, the default, and the placeholder's length in bytes. A
+/// name is a letter or `_` followed by letters, digits, `_` or `-`.
+fn parse_named(text: &str) -> Option<(&str, Option<&str>, usize)> {
+    let inner = text.strip_prefix("{{")?;
+    let end = inner.find("}}")?;
+    let body = &inner[..end];
+    let (name, default) = match body.split_once(':') {
+        Some((name, default)) => (name, Some(default)),
+        None => (body, None),
+    };
+    let mut chars = name.chars();
+    let valid = chars
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-');
+    if !valid || default.is_some_and(|default| default.contains(['{', '}'])) {
+        return None;
+    }
+    Some((name, default, end.saturating_add(4)))
+}
+
+/// A hint built from a body's named placeholders, in the order they first
+/// appear: `issue=<value>` for a required one and `[branch=<value>]` for one
+/// with a default. `None` when the body names none.
+fn named_hint(body: &str) -> Option<String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut parts = Vec::new();
+    let mut rest = body;
+    while let Some(index) = rest.find("{{") {
+        rest = &rest[index..];
+        match parse_named(rest) {
+            Some((name, default, length)) => {
+                if seen.insert(name) {
+                    parts.push(if default.is_some() {
+                        format!("[{name}=<value>]")
+                    } else {
+                        format!("{name}=<value>")
+                    });
+                }
+                rest = &rest[length..];
+            }
+            None => rest = &rest[2..],
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+/// The names of every `{{name}}` placeholder in a body.
+fn named_placeholders(body: &str) -> std::collections::BTreeSet<String> {
+    let mut names = std::collections::BTreeSet::new();
+    let mut rest = body;
+    while let Some(index) = rest.find("{{") {
+        rest = &rest[index..];
+        match parse_named(rest) {
+            Some((name, _, length)) => {
+                names.insert(name.to_owned());
+                rest = &rest[length..];
+            }
+            None => rest = &rest[2..],
+        }
+    }
+    names
 }
 
 /// Reads a `:default` suffix from the text following a positional placeholder.
@@ -314,12 +435,17 @@ fn load_one(
         return;
     }
 
+    let mut ignored = frontmatter.ignored;
+    ignored.extend(body_directives(&body));
+
     seen.insert(name.to_owned(), origin);
     out.commands.push(Command {
         name: name.to_owned(),
         description: description.trim().to_owned(),
-        argument_hint: frontmatter.argument_hint,
+        argument_hint: frontmatter.argument_hint.or_else(|| named_hint(&body)),
         body,
+        model: frontmatter.model,
+        ignored,
         origin,
         source: Some(path.to_owned()),
     });
@@ -358,6 +484,8 @@ fn read_command(path: &Utf8Path) -> std::result::Result<String, String> {
 struct Frontmatter {
     description: Option<String>,
     argument_hint: Option<String>,
+    model: Option<String>,
+    ignored: Vec<String>,
 }
 
 /// Splits a file into its frontmatter and its body.
@@ -365,46 +493,130 @@ struct Frontmatter {
 /// A file with no frontmatter block is accepted whole, so a bare markdown file
 /// works as a command.
 fn split_frontmatter(text: &str) -> std::result::Result<(Frontmatter, String), String> {
-    let trimmed = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let Some(rest) = trimmed.strip_prefix("---") else {
-        return Ok((Frontmatter::default(), trimmed.to_owned()));
-    };
-    let rest = rest.strip_prefix('\n').unwrap_or(rest);
-
-    let Some(end) = rest.find("\n---") else {
-        return Err(String::from(
-            "the frontmatter block is opened but never closed",
-        ));
-    };
-    let header = &rest[..end];
-    let body = rest[end..]
-        .trim_start_matches("\n---")
-        .trim_start_matches('\n')
-        .to_owned();
-
-    Ok((parse_frontmatter(header)?, body))
+    let (pairs, body) = rune_core::frontmatter::split(text)?;
+    Ok((read_frontmatter(pairs), body))
 }
 
 /// Reads the frontmatter fields this module understands.
 ///
-/// Only a small set of keys is read. An unknown key is ignored rather than
-/// rejected, so a file written for another tool still loads.
-fn parse_frontmatter(header: &str) -> std::result::Result<Frontmatter, String> {
+/// Only a small set of keys is read. An unknown key is recorded as ignored
+/// rather than rejected, so a file written for another tool still loads.
+fn read_frontmatter(pairs: Vec<(String, String)>) -> Frontmatter {
     let mut out = Frontmatter::default();
-    for line in header.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let Some((key, value)) = line.split_once(':') else {
-            return Err(format!("`{line}` is not a `key: value` pair"));
-        };
-        let value = value.trim().trim_matches(['"', '\'']).to_owned();
-        match key.trim() {
+    for (key, value) in pairs {
+        match key.as_str() {
             "description" => out.description = Some(value),
             "argument-hint" | "argument_hint" => out.argument_hint = Some(value),
-            _ => {}
+            "model" => {
+                let value = value.trim();
+                out.model = (!value.is_empty()).then(|| value.to_owned());
+            }
+            other => {
+                let entry = format!("frontmatter key {other}");
+                if !out.ignored.contains(&entry) {
+                    out.ignored.push(entry);
+                }
+            }
         }
+    }
+    out
+}
+
+/// Lists the directives in a body that are kept as literal text.
+///
+/// A `` !`command` `` line and an `@file` reference are never executed or read;
+/// they are counted so the listing can say they were ignored.
+fn body_directives(body: &str) -> Vec<String> {
+    let commands = body.matches("!`").count();
+    let mut files = 0usize;
+    let mut previous: Option<char> = None;
+    let mut chars = body.chars().peekable();
+    while let Some(current) = chars.next() {
+        if current == '@'
+            && previous.is_none_or(char::is_whitespace)
+            && chars
+                .peek()
+                .is_some_and(|next| !next.is_whitespace() && *next != '@')
+        {
+            files = files.saturating_add(1);
+        }
+        previous = Some(current);
+    }
+
+    let mut out = Vec::new();
+    if commands > 0 {
+        out.push(format!("!`command` lines ({commands})"));
+    }
+    if files > 0 {
+        out.push(format!("@file references ({files})"));
+    }
+    out
+}
+
+/// Splits typed arguments into words with shell-style quoting.
+///
+/// Whitespace separates words. Single quotes keep their contents literally;
+/// double quotes allow `\"` and `\\` escapes; a backslash outside quotes escapes
+/// the next character.
+pub fn split_arguments(text: &str) -> Result<Vec<String>> {
+    let unterminated = || {
+        RuneError::invalid_field("arguments", "unterminated quote")
+            .with_hint("close the quote, or escape it with a backslash")
+    };
+    let mut out = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut chars = text.chars();
+    while let Some(current) = chars.next() {
+        match current {
+            '\'' => {
+                in_word = true;
+                loop {
+                    match chars.next() {
+                        Some('\'') => break,
+                        Some(inner) => word.push(inner),
+                        None => return Err(unterminated()),
+                    }
+                }
+            }
+            '"' => {
+                in_word = true;
+                loop {
+                    match chars.next() {
+                        Some('"') => break,
+                        Some('\\') => match chars.next() {
+                            Some(escaped @ ('"' | '\\')) => word.push(escaped),
+                            Some(other) => {
+                                word.push('\\');
+                                word.push(other);
+                            }
+                            None => return Err(unterminated()),
+                        },
+                        Some(inner) => word.push(inner),
+                        None => return Err(unterminated()),
+                    }
+                }
+            }
+            '\\' => {
+                in_word = true;
+                if let Some(escaped) = chars.next() {
+                    word.push(escaped);
+                }
+            }
+            blank if blank.is_whitespace() => {
+                if in_word {
+                    out.push(std::mem::take(&mut word));
+                    in_word = false;
+                }
+            }
+            other => {
+                in_word = true;
+                word.push(other);
+            }
+        }
+    }
+    if in_word {
+        out.push(word);
     }
     Ok(out)
 }
@@ -493,6 +705,8 @@ mod tests {
             description: "does a thing".to_owned(),
             argument_hint: None,
             body: body.to_owned(),
+            model: None,
+            ignored: Vec::new(),
             origin: Origin::Project,
             source: None,
         }
@@ -502,6 +716,65 @@ mod tests {
         let path = root.join(relative);
         std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
         std::fs::write(path, contents).expect("write");
+    }
+
+    #[test]
+    fn named_placeholders_take_name_value_arguments_and_defaults() {
+        let fix = command(
+            "fix",
+            "Fix {{issue}} on {{branch:main}} in {{file}}; notes: $ARGUMENTS",
+        );
+        let expanded = fix
+            .expand(&[
+                "issue=#42".to_owned(),
+                "file=src/lib.rs".to_owned(),
+                "be".to_owned(),
+                "quick".to_owned(),
+            ])
+            .expect("expanded");
+        assert_eq!(expanded, "Fix #42 on main in src/lib.rs; notes: be quick");
+        let overridden = fix
+            .expand(&[
+                "issue=1".to_owned(),
+                "branch=dev".to_owned(),
+                "file=a".to_owned(),
+            ])
+            .expect("expanded");
+        assert_eq!(overridden, "Fix 1 on dev in a; notes: ");
+    }
+
+    #[test]
+    fn a_hint_is_built_from_named_placeholders_when_none_is_given() {
+        assert_eq!(
+            named_hint("Fix {{issue}} on {{branch:main}}, then {{issue}} again"),
+            Some("issue=<value> [branch=<value>]".to_owned())
+        );
+        assert_eq!(named_hint("Fix $1"), None);
+    }
+
+    #[test]
+    fn a_missing_named_argument_is_refused_with_how_to_pass_it() {
+        let err = command("fix", "Fix {{issue}}")
+            .expand(&[])
+            .expect_err("needs issue");
+        assert_eq!(err.code(), ErrorCode::MissingField);
+        assert!(err.message().contains("needs argument `issue`"), "{err}");
+        assert!(
+            err.hint()
+                .is_some_and(|hint| hint.contains("issue=<value>")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn values_and_unknown_braces_are_left_as_written() {
+        // A value that looks like a placeholder is not expanded again, an
+        // argument whose key is not a placeholder stays positional, and braces
+        // that are not a placeholder are kept.
+        let expanded = command("say", "{{word}} $1 {not} {{ spaced }} {{a:b{c}}")
+            .expand(&["word=$2 {{word}}".to_owned(), "x=y".to_owned()])
+            .expect("expanded");
+        assert_eq!(expanded, "$2 {{word}} x=y {not} {{ spaced }} {{a:b{c}}");
     }
 
     #[test]
@@ -872,6 +1145,96 @@ mod tests {
         for origin in [Origin::Builtin, Origin::User, Origin::Project] {
             assert!(!origin.as_str().is_empty());
         }
+    }
+
+    fn words(text: &str) -> Vec<String> {
+        split_arguments(text).expect("split")
+    }
+
+    #[test]
+    fn split_arguments_follows_shell_quoting() {
+        assert_eq!(words("\"two words\" three"), ["two words", "three"]);
+        assert_eq!(words("it\\'s"), ["it's"]);
+        assert_eq!(words("'a \\ b' c"), ["a \\ b", "c"]);
+        assert_eq!(words("\"say \\\"hi\\\" \\\\ \\n\""), ["say \"hi\" \\ \\n"]);
+        assert_eq!(words("  one\ttwo  "), ["one", "two"]);
+        assert_eq!(words("a\\ b"), ["a b"]);
+        assert_eq!(words("\"\" x"), ["", "x"]);
+        assert!(words("   ").is_empty());
+
+        for open in ["\"open", "'open", "\"a\\"] {
+            let err = split_arguments(open).expect_err("refused");
+            assert_eq!(err.code(), ErrorCode::InvalidField, "{open}");
+            assert_eq!(err.message(), "unterminated quote");
+            assert_eq!(
+                err.hint(),
+                Some("close the quote, or escape it with a backslash")
+            );
+        }
+    }
+
+    #[test]
+    fn model_frontmatter_is_read() {
+        let (front, _) =
+            split_frontmatter("---\nmodel:  claude-haiku-4-5 \n---\nBody").expect("split");
+        assert_eq!(front.model.as_deref(), Some("claude-haiku-4-5"));
+        assert!(front.ignored.is_empty(), "{:?}", front.ignored);
+
+        let (blank, _) = split_frontmatter("---\nmodel: \"\"\n---\nBody").expect("split");
+        assert!(blank.model.is_none());
+
+        let dir = tempfile::tempdir().expect("temp");
+        let root = Utf8Path::from_path(dir.path()).expect("utf8");
+        write(
+            root,
+            ".claude/commands/quick.md",
+            "---\ndescription: Quick\nmodel: claude-haiku-4-5\n---\nBody",
+        );
+        let discovery = discover(root, root).expect("discovered");
+        assert_eq!(
+            discovery.commands[0].model.as_deref(),
+            Some("claude-haiku-4-5")
+        );
+    }
+
+    #[test]
+    fn ignored_directives_are_listed() {
+        let dir = tempfile::tempdir().expect("temp");
+        let root = Utf8Path::from_path(dir.path()).expect("utf8");
+        write(
+            root,
+            ".claude/commands/commit.md",
+            "---\ndescription: Commit\nallowed-tools: Bash(git *)\nallowed_tools: Read\n\
+             color: blue\n---\n@README.md first\n!`git status`\nthen !`git diff` and @src/main.rs\n",
+        );
+
+        let discovery = discover(root, root).expect("discovered");
+        assert!(discovery.warnings.is_empty(), "{:?}", discovery.warnings);
+        let command = &discovery.commands[0];
+        assert_eq!(
+            command.ignored,
+            [
+                "frontmatter key allowed-tools",
+                "frontmatter key allowed_tools",
+                "frontmatter key color",
+                "!`command` lines (2)",
+                "@file references (2)",
+            ]
+        );
+        assert!(command.body.contains("!`git status`"), "{}", command.body);
+        assert!(command.body.contains("@README.md"), "{}", command.body);
+        let expanded = command.expand(&[]).expect("expanded");
+        assert!(
+            expanded.contains("!`git diff` and @src/main.rs"),
+            "{expanded}"
+        );
+    }
+
+    #[test]
+    fn email_addresses_are_not_file_references() {
+        assert!(body_directives("email me@host about it").is_empty());
+        assert!(body_directives("a @ b and @@twice").is_empty());
+        assert_eq!(body_directives("see\n@notes.md"), ["@file references (1)"]);
     }
 
     #[test]

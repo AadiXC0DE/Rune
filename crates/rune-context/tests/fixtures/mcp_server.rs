@@ -32,6 +32,12 @@ fn main() {
     let scenario = arguments.next().unwrap_or_default();
     let marker = arguments.next();
 
+    // Says why it cannot start, on its diagnostics stream, and exits.
+    if scenario == "complains" {
+        eprintln!("fixture: EXAMPLE_TOKEN is not set");
+        return;
+    }
+
     if scenario == "recover-startup"
         && marker
             .as_ref()
@@ -68,12 +74,65 @@ fn main() {
         let Some((id, request)) = describe(&frame) else {
             continue;
         };
-        match respond(&scenario, &request) {
+        // Asks the client three things before answering a call, as servers
+        // that need roots or a liveness check do, and reports what came back.
+        if scenario == "asks-back"
+            && request.get("method").and_then(Value::as_str) == Some("tools/call")
+        {
+            send(
+                &mut output,
+                &json!({ "jsonrpc": "2.0", "id": 900, "method": "ping" }),
+            );
+            send(
+                &mut output,
+                &json!({ "jsonrpc": "2.0", "id": "roots-1", "method": "roots/list" }),
+            );
+            send(
+                &mut output,
+                &json!({ "jsonrpc": "2.0", "id": 901, "method": "sampling/createMessage", "params": {} }),
+            );
+            let mut answers = Vec::new();
+            for _ in 0..3 {
+                let Some(answer) = read_frame(&mut input) else {
+                    return;
+                };
+                answers.push(serde_json::from_str::<Value>(&answer).unwrap_or(Value::Null));
+            }
+            let expected = answers[0]["id"] == 900
+                && answers[0]["result"] == json!({})
+                && answers[1]["id"] == "roots-1"
+                && answers[1]["result"]["roots"][0]["uri"]
+                    .as_str()
+                    .is_some_and(|uri| uri.starts_with("file:///"))
+                && answers[2]["id"] == 901
+                && answers[2]["error"]["code"] == -32601;
+            let text = if expected {
+                "answered".to_owned()
+            } else {
+                format!("unexpected answers: {answers:?}")
+            };
+            send(
+                &mut output,
+                &json!({ "jsonrpc": "2.0", "id": id, "result": { "content": [{ "type": "text", "text": text }] } }),
+            );
+            continue;
+        }
+        match respond(&scenario, &request, marker.as_deref()) {
             Reply::Result(result) => {
                 send(
                     &mut output,
                     &json!({ "jsonrpc": "2.0", "id": id, "result": result }),
                 );
+                // Answers one call, then exits the way a crashed server does,
+                // leaving a marker just before it goes.
+                if scenario == "exit-after-call"
+                    && request.get("method").and_then(Value::as_str) == Some("tools/call")
+                {
+                    if let Some(marker) = &marker {
+                        let _ = std::fs::write(marker, "exited");
+                    }
+                    return;
+                }
             }
             Reply::Failure { code, message } => {
                 send(
@@ -92,15 +151,32 @@ fn main() {
 }
 
 /// Answers one request according to the named scenario.
-fn respond(scenario: &str, request: &Value) -> Reply {
+fn respond(scenario: &str, request: &Value, marker: Option<&str>) -> Reply {
     let method = request
         .get("method")
         .and_then(Value::as_str)
         .unwrap_or_default();
 
     match scenario {
-        "standard" | "recover-startup" => standard(method),
-        "grouped" => standard(method),
+        "standard" | "recover-startup" | "exit-after-call" => standard(method),
+        // Exits in the middle of every call, after the call was received.
+        "crash-on-call" => match method {
+            "tools/call" => Reply::Exit,
+            _ => standard(method),
+        },
+        // Hangs on initialize once when the marker says `slow`, as a server
+        // still starting up does, and answers normally from then on.
+        "slow-once" => {
+            if method == "initialize"
+                && let Some(marker) = marker
+                && std::fs::read_to_string(marker).is_ok_and(|text| text == "slow")
+            {
+                let _ = std::fs::write(marker, "fast");
+                std::thread::sleep(Duration::from_secs(30));
+            }
+            standard(method)
+        }
+        "grouped" | "asks-back" => standard(method),
         "paged" => paged(request, method),
         "mixed" => match method {
             "initialize" => Reply::Result(json!({ "protocolVersion": "2025-11-25" })),

@@ -1,0 +1,13 @@
+requests 10
+status 2xx 6
+status 3xx 2
+status 4xx 1
+status 5xx 1
+top paths
+  3 /api/items
+  2 /health
+  1 /docs
+  1 /files/annual report.pdf
+  1 /login
+p95_ms 2000
+bytes 9140

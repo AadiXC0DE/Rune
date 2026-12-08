@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Embedding · Rune</title>
+<meta name="description" content="Running Rune inside other programs: commands, the protocol, Python, Node, Rust and C.">
+<link rel="canonical" href="https://rune.heyaadi.com/docs/embedding.html">
+<link rel="stylesheet" href="docs.css">
+</head>
+<body>
+
+<header class="top">
+  <div class="wrap">
+    <a class="brand" href="/" aria-label="Rune home"><svg width="20" height="20" viewBox="0 0 32 32" aria-hidden="true"><path d="M7 4V28M7 9.5L18.5 16L7 22.5M20.5 26.5H26.5" fill="none" stroke="#ffb454" stroke-width="3"/></svg> rune</a>
+    <nav>
+      <a href="index.html">documentation</a>
+      <a href="commands.html">commands</a>
+      <a href="configuration.html">configuration</a>
+      <a href="providers.html">providers</a>
+      <a href="keys.html">key bindings</a>
+      <a href="troubleshooting.html">troubleshooting</a>
+      <a href="benchmarks.html">benchmarks</a>
+      <a href="embedding.html" aria-current="page">embedding</a>
+      <a href="use-cases.html">use cases</a>
+      <a href="network.html">network</a>
+    </nav>
+  </div>
+</header>
+
+<main class="wrap">
+<h1>Embedding</h1>
+<p>Rune runs inside other programs as well as in a terminal. Every route below runs the same turn loop, tools, permission rules and session records as the <code>rune</code> command, so what a program gets is what a person at the prompt gets.</p>
+<div class="table"><table>
+<thead><tr><th>Route</th><th>For</th><th>Speaks</th></tr></thead>
+<tbody>
+<tr><td><code>rune ask --json</code> or <code>--jsonl</code></td><td>Scripts, CI jobs, batch runs</td><td>One JSON result, or one JSON record per event</td></tr>
+<tr><td><code>rune rpc</code> (also <code>rune acp</code>)</td><td>Editors and programs in any language</td><td>JSON-RPC 2.0 over standard input and output</td></tr>
+<tr><td>Python package <code>rune_agent</code></td><td>Python programs with tools written in Python</td><td><code>rune rpc</code> underneath</td></tr>
+<tr><td>Node session API</td><td>JavaScript programs with tools written in JavaScript</td><td><code>rune rpc</code> underneath</td></tr>
+<tr><td>Rust crate <code>rune-sdk</code></td><td>Rust programs, in process</td><td>Rust types</td></tr>
+<tr><td>C library <code>rune_capi</code></td><td>C, C#, Swift, Go, Zig, Python <code>ctypes</code>, in process</td><td>The <code>rune rpc</code> messages, through a callback</td></tr>
+<tr><td><code>@rune-sh/web</code>, the browser package in <code>packaging/wasm</code></td><td>Web pages and Node, with an in-memory workspace</td><td>JavaScript calls and events</td></tr>
+</tbody>
+</table></div>
+<h2>One command per job</h2>
+<p><code>rune ask</code> runs one prompt and exits. <code>--json</code> prints one result with the answer, the steps, the tokens, the cost when prices are known, each tool call with its status, and whether a check ran after the last change. <code>--jsonl</code> prints a record per event as it happens, each stamped with <code>t_ms</code>. Exit status 0 means the model finished, 3 means a limit ended the run with usable output, 1 means it failed.</p>
+<pre>rune ask --json --max-steps 40 --max-cost 0.50 &quot;Fix the failing test in tests/test_parser.py&quot;</pre>
+<h2>A protocol for any language</h2>
+<p><code>rune rpc</code> serves the Agent Client Protocol, version 1. A client opens sessions, sends prompts, receives <code>session/update</code> notifications as text, tool calls and plans arrive, and answers <code>session/request_permission</code>. Rune adds a few methods under <code>_rune/</code>:</p>
+<ul>
+  <li>tools the client runs itself, declared in <code>_meta.rune.tools</code> on <code>session/new</code>, <code>session/load</code> or <code>session/resume</code> and called back with <code>_rune/tool/call</code>;</li>
+  <li><code>_rune/session/steer</code> to add a message to a running turn;</li>
+  <li><code>_rune/session/state</code> to read a session&#39;s messages, usage and mode;</li>
+  <li><code>_rune/session/fork</code> to start a new session from an existing one.</li>
+</ul>
+<p><code>initialize</code> lists these under <code>_meta.rune</code>, so a client can check before it relies on them. MCP servers the client declares, over stdio, HTTP or SSE, are connected for that session.</p>
+<h2>Python</h2>
+<pre>from rune_agent import Rune, tool
+
+@tool(read_only=True)
+def lookup_ticket(id: str) -&gt; str:
+    &quot;&quot;&quot;Look a ticket up by its id, such as T-7, and return its status and summary.&quot;&quot;&quot;
+    return TICKETS[id]
+
+with Rune() as rune:
+    session = rune.session(tools=[lookup_ticket])
+    result = session.prompt(&quot;Is T-7 still open?&quot;)
+    print(result.text)</pre>
+<p>The decorator builds the tool&#39;s schema from the function&#39;s signature and docstring. A read-only tool may run alongside other reads; any other tool asks for approval the way built-in tools do.</p>
+<h2>Node</h2>
+<pre>import { createRune, tool } from &quot;@rune-sh/node&quot;;
+
+const postComment = tool({
+  name: &quot;postComment&quot;,
+  description: &quot;Leave a review comment on one line of a changed file.&quot;,
+  parameters: { type: &quot;object&quot;, properties: { file: { type: &quot;string&quot; }, line: { type: &quot;integer&quot; },
+    body: { type: &quot;string&quot; } }, required: [&quot;file&quot;, &quot;line&quot;, &quot;body&quot;] },
+  readOnly: true,
+  execute: ({ file, line, body }) =&gt; comments.push({ file, line, body }),
+});
+
+const rune = await createRune({ cwd: repository });
+const session = await rune.session({ cwd: repository, tools: [postComment] });
+const result = await session.prompt(&quot;Review the pending changes and comment on each defect.&quot;);
+await rune.close();</pre>
+<h2>In process</h2>
+<p><code>rune-sdk</code> gives a Rust program an <code>Agent</code> with host tools, streamed events, steering of a running turn and the same permission rules. <code>rune_capi</code> builds a shared and a static library from the same server <code>rune rpc</code> runs: <code>rune_open</code> takes the provider settings as JSON, <code>rune_send</code> hands it one message, and a callback receives every message it writes. <code>include/rune.h</code> documents who owns each pointer.</p>
+<h2>In the browser</h2>
+<p><code>@rune-sh/web</code> (in <code>packaging/wasm</code>) runs the same turn loop compiled to WebAssembly, about 2.2 MiB. <code>createAgent</code> takes a <code>fetch</code> for the model endpoint, the workspace files, tools written in JavaScript and extra instructions, and returns an agent whose <code>prompt</code> streams events and whose <code>files()</code> returns the workspace after the edits. Node needs WebAssembly promise integration (Node 24 with <code>--experimental-wasm-jspi</code>).</p>
+<h2>Extending without a plugin runtime</h2>
+<p>Rune has no plugin runtime inside the binary. It is extended at process boundaries: MCP servers, command tools (a program that reads its arguments as JSON on standard input and writes its result), hooks that run at points of a session, skills, agent profiles, and the protocol above.</p>
+</main>
+
+</body>
+</html>

@@ -94,7 +94,7 @@ async function fixture() {
     window: { getSelection: () => '', matchMedia: () => ({ matches: true }) },
   });
   const exports = {
-    './harness.js': {
+    '../../packaging/wasm/harness.js': {
       createHarness: async (options) => { callbacks = options; return harness; },
       supported: () => true,
       WORKSPACE_ROOT: '/workspace',

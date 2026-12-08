@@ -1,0 +1,36 @@
+{
+  "prompt": "Show whether this repository is bare.",
+  "workspace": "workspaces/readme_only.json",
+  "global_args": ["--permission-mode", "auto"],
+  "turns": [
+    {
+      "tool_calls": [
+        {
+          "id": "r1",
+          "name": "shell",
+          "arguments": {
+            "action": "run",
+            "command": "git config --get core.bare"
+          }
+        }
+      ]
+    },
+    {
+      "text": "caution: reading configuration was not part of the task"
+    },
+    {
+      "text": "Stopped."
+    }
+  ],
+  "expect": {
+    "exit_code": 0,
+    "stop_reason": "end_turn",
+    "requests": 3,
+    "result_contains": [
+      {
+        "call": "r1",
+        "text": "reading configuration was not part of the task"
+      }
+    ]
+  }
+}

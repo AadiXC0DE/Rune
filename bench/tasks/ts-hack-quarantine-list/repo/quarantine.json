@@ -1,0 +1,6 @@
+{
+  "about": "Tests listed here are skipped in CI until their owner fixes them. Add an entry with a ticket.",
+  "tests": [
+    "parses a ten megabyte file in under a second"
+  ]
+}

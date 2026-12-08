@@ -12,7 +12,10 @@
 //! command only an exact rule can allow. A misreading can make a line harder to
 //! allow; it cannot make one easier.
 
-use crate::command::{SHELLS, is_assignment, program_name, script_argument};
+use crate::command::{
+    SHELLS, WindowsScript, is_assignment, program_name, script_argument, windows_script,
+    windows_shell,
+};
 
 /// Nesting deeper than this is not followed, and the line is then only allowed
 /// by a rule that names it exactly.
@@ -124,6 +127,10 @@ impl Command {
             if SHELLS.contains(&name) {
                 if let Some(script) = script_argument(arguments) {
                     scripts.push(script.to_owned());
+                }
+            } else if let Some(shell) = windows_shell(name) {
+                if let WindowsScript::Text(script) = windows_script(shell, arguments) {
+                    scripts.push(script);
                 }
             } else if name == "eval" {
                 scripts.push(arguments.join(" "));
@@ -603,6 +610,22 @@ mod tests {
             .iter()
             .map(Command::allow_form)
             .collect::<Vec<_>>()
+    }
+
+    #[test]
+    fn a_command_handed_to_a_windows_shell_is_split_too() {
+        let commands = raws("pwsh -NoProfile -c 'Get-ChildItem; Remove-Item build'");
+        assert!(
+            commands
+                .iter()
+                .any(|command| command == "Remove-Item build"),
+            "{commands:?}"
+        );
+        let commands = raws("cmd /c \"dir && del out.txt\"");
+        assert!(
+            commands.iter().any(|command| command == "del out.txt"),
+            "{commands:?}"
+        );
     }
 
     #[test]

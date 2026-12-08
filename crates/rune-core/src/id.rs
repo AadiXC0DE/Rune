@@ -187,6 +187,15 @@ impl ToolCallId {
         Ok(Self(raw))
     }
 
+    /// Generates an identifier for a call the provider sent without one.
+    ///
+    /// Random rather than numbered, so it cannot collide with a call made
+    /// earlier in the conversation or in a session resumed from disk.
+    #[must_use]
+    pub fn generate() -> Self {
+        Self(format!("call_{}", SessionId::generate().as_str()))
+    }
+
     /// Returns the identifier as a string slice.
     #[must_use]
     pub fn as_str(&self) -> &str {

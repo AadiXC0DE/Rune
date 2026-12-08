@@ -262,6 +262,15 @@ pub fn default_variables(provider: &str) -> &'static [&'static str] {
         "chat_completions" | "openai" => &["OPENAI_API_KEY"],
         "responses" => &["OPENAI_API_KEY"],
         "opencode" | "opencode-go" => &["OPENCODE_API_KEY"],
+        "deepseek" => &["DEEPSEEK_API_KEY"],
+        "zai" | "glm" | "z.ai" => &["ZAI_API_KEY", "ZHIPU_API_KEY"],
+        "moonshot" | "kimi" => &["MOONSHOT_API_KEY"],
+        "minimax" => &["MINIMAX_API_KEY"],
+        "xai" | "grok" => &["XAI_API_KEY"],
+        "groq" => &["GROQ_API_KEY"],
+        "mistral" => &["MISTRAL_API_KEY"],
+        "openrouter" => &["OPENROUTER_API_KEY"],
+        "vercel" | "ai-gateway" => &["AI_GATEWAY_API_KEY"],
         _ => &[],
     }
 }
@@ -404,6 +413,12 @@ pub fn store_in_system_store(_provider: &str, _value: &str) -> bool {
     false
 }
 
+/// Reads a value from the platform secret store, where one is available.
+#[must_use]
+pub fn lookup_in_system_store(account: &str) -> Option<String> {
+    keychain_lookup(account)
+}
+
 /// Removes a credential from the platform secret store.
 #[cfg(target_os = "macos")]
 pub fn remove_from_system_store(provider: &str) -> bool {
@@ -441,11 +456,20 @@ pub fn resolve(
         }
     }
 
-    if let Some(credential) = from_system_store(provider) {
-        return Ok(Some(credential));
+    // A credential an earlier build stored under the generic name it gave
+    // the OpenAI preset is still found.
+    let legacy = rune_core::config::legacy_provider_key(provider);
+    for name in std::iter::once(provider).chain(legacy) {
+        if let Some(credential) = from_system_store(name) {
+            return Ok(Some(credential));
+        }
     }
-
-    from_file(paths, provider)
+    for name in std::iter::once(provider).chain(legacy) {
+        if let Some(credential) = from_file(paths, name)? {
+            return Ok(Some(credential));
+        }
+    }
+    Ok(None)
 }
 
 /// Returns the error used when no credential could be found.

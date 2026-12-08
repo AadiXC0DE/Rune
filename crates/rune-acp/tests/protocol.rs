@@ -5,7 +5,6 @@
     clippy::panic,
     clippy::indexing_slicing
 )]
-#![cfg(unix)]
 
 //! End-to-end tests for the protocol server.
 //!
@@ -13,9 +12,13 @@
 //! client drives it over a socket pair. The property most often under test is
 //! that a second prompt arriving during a live turn is admitted rather than
 //! refused, so the client sends frames while a turn is genuinely in flight.
+//!
+//! The socket is a TCP connection on the loopback address, which every
+//! platform has; the tests that start a stdio MCP server use a shell script
+//! and run on Unix only.
 
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
+use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -33,6 +36,15 @@ use serde_json::{Value, json};
 /// Time a test waits for a frame before failing, so a defect reports rather
 /// than hangs.
 const FRAME_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Returns the two ends of a connected loopback socket: the server's, then the
+/// client's.
+fn socket_pair() -> (TcpStream, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a loopback listener");
+    let client = TcpStream::connect(listener.local_addr().expect("address")).expect("connect");
+    let (server, _) = listener.accept().expect("accept");
+    (server, client)
+}
 
 /// Builds a state layout rooted at a temporary directory.
 fn paths_for(root: &Path) -> Paths {
@@ -61,8 +73,8 @@ enum Approval {
 
 /// A client driving the server over a socket.
 struct Client {
-    to_server: UnixStream,
-    from_server: BufReader<UnixStream>,
+    to_server: TcpStream,
+    from_server: BufReader<TcpStream>,
     /// Responses that arrived before the test asked for them.
     responses: Vec<Value>,
     /// The order response identifiers were answered in.
@@ -75,10 +87,14 @@ struct Client {
     approvals: Vec<Value>,
     /// How to answer the next approval request.
     approval: Approval,
+    /// Every host tool call received.
+    tool_calls: Vec<Value>,
+    /// The result to answer a host tool call with; none leaves it unanswered.
+    tool_answer: Option<Value>,
 }
 
 impl Client {
-    fn new(stream: UnixStream) -> Self {
+    fn new(stream: TcpStream) -> Self {
         let to_server = stream.try_clone().expect("clone");
         Self {
             to_server,
@@ -89,6 +105,8 @@ impl Client {
             errors: Vec::new(),
             approvals: Vec::new(),
             approval: Approval::Once,
+            tool_calls: Vec::new(),
+            tool_answer: Some(json!({"content": [{"type": "text", "text": "host says hi"}]})),
         }
     }
 
@@ -151,6 +169,12 @@ impl Client {
 
     /// Returns the answer to send for an incoming approval request.
     fn answer_for(&mut self, frame: &Value) -> Option<Value> {
+        if frame.get("method").and_then(Value::as_str) == Some("_rune/tool/call") {
+            self.tool_calls.push(frame.clone());
+            let id = frame.get("id").cloned().expect("the request carries an id");
+            let result = self.tool_answer.clone()?;
+            return Some(json!({"jsonrpc": "2.0", "id": id, "result": result}));
+        }
         if frame.get("method").and_then(Value::as_str) != Some("session/request_permission") {
             return None;
         }
@@ -302,6 +326,18 @@ impl Harness {
         files: Vec<(&str, &str)>,
         dialect: Dialect,
     ) -> Self {
+        Self::start_windowed(scripts, mode, limits, files, dialect, None)
+    }
+
+    /// Starts a server whose model has the given context window.
+    fn start_windowed(
+        scripts: Vec<Script>,
+        mode: PermissionMode,
+        limits: BudgetSet,
+        files: Vec<(&str, &str)>,
+        dialect: Dialect,
+        window: Option<u64>,
+    ) -> Self {
         let root = tempfile::tempdir().expect("tempdir");
         let workspace =
             Utf8PathBuf::from_path_buf(root.path().join("workspace")).expect("utf8 workspace");
@@ -325,8 +361,12 @@ impl Harness {
         .with_limits(limits)
         .expect("limits")
         .with_log_file(Some(log_file.clone()));
+        let config = match window {
+            Some(tokens) => config.with_context_window(tokens),
+            None => config,
+        };
 
-        let (server_side, client_side) = UnixStream::pair().expect("socket pair");
+        let (server_side, client_side) = socket_pair();
         let output = server_side.try_clone().expect("clone");
         let server = Arc::new(Server::new(config, output).expect("server"));
         let join = std::thread::spawn(move || {
@@ -402,6 +442,7 @@ fn stdio_server(log: &Path, greeting: &str) -> Value {
     })
 }
 
+#[cfg(unix)]
 fn assert_mcp_stopped(log: &Path) {
     let pid = std::fs::read_to_string(log.with_extension("pid")).expect("fixture PID");
     let deadline = Instant::now()
@@ -634,6 +675,84 @@ fn images_survive_retries_and_tool_steps_but_are_not_replayed_on_later_prompts()
     assert!(!body.contains("image-ref:"));
 }
 
+/// A text reply with no usage frame.
+fn text_without_usage(answer: &str) -> Script {
+    match Script::text(answer) {
+        Script::Frames(frames) => Script::Frames(
+            frames
+                .into_iter()
+                .filter(|frame| !frame.contains("\"usage\""))
+                .collect(),
+        ),
+        status @ Script::Status { .. } => status,
+    }
+}
+
+#[test]
+fn a_long_prompt_turn_compacts() {
+    let mut limits = BudgetSet::new();
+    // Keep only the newest exchange, so the third prompt's request can drop
+    // the first exchange.
+    limits
+        .set(
+            LimitName::CompactionKeepTokens,
+            Budget::Bounded(0),
+            Layer::User,
+        )
+        .expect("tail budget");
+    // Replies report no usage, so the estimate counts request bytes, which is
+    // what the padding below is sized for.
+    let mut harness = Harness::start_windowed(
+        vec![
+            text_without_usage("first answer"),
+            text_without_usage("second answer"),
+            text_without_usage(
+                "## Goal\n- answer the questions\n## Constraints\n- none\n## Decisions\n- none\n## State\n### Done\n- the user asked two questions; both were answered in full\n### In progress\n- none\n### Blocked\n- none\n## Next steps\n- answer the next question\n## Files that matter\n- none\n## Facts to keep\n- none",
+            ),
+            text_without_usage("third answer"),
+        ],
+        PermissionMode::Auto,
+        limits,
+        Vec::new(),
+        Dialect::ChatCompletions,
+        Some(WINDOW),
+    );
+    let session = harness.open_session();
+    let padding = "first question padding ".repeat(300);
+    for (id, prompt_text) in [(3, padding.as_str()), (4, "second question")] {
+        let response = harness
+            .client()
+            .call(id, "session/prompt", &prompt(&session, prompt_text));
+        assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+    }
+    // About 3,800 tokens per request so far; the third prompt's own text lifts
+    // it past 80% of the window, and dropping the first prompt brings it back.
+    let third = format!("third question {}", "third padding ".repeat(300));
+    let response = harness.client().call(
+        5,
+        "session/prompt",
+        &json!({"sessionId": session, "prompt": [{"type": "text", "text": third}, image_block()]}),
+    );
+    assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+    assert_eq!(harness.mock.request_count(), 4);
+    let body = harness
+        .mock
+        .last_body()
+        .expect("request after compaction")
+        .to_string();
+    assert!(body.contains("<conversation-checkpoint>"), "{body}");
+    // The first prompt is carried into the checkpoint, cut, never whole.
+    assert!(body.contains("<user-messages>"), "{body}");
+    assert!(body.contains("more characters]"), "{body}");
+    assert!(!body.contains(padding.as_str()), "{body}");
+    assert!(body.contains("third padding"), "{body}");
+    // The image belongs to the prompt that survived the cut, at its new position.
+    assert!(body.contains(IMAGE), "{body}");
+}
+
+/// Context window of the compaction test's model, in tokens.
+const WINDOW: u64 = 5_500;
+
 #[test]
 fn malformed_image_blocks_reject_the_whole_prompt_before_provider_or_session_changes() {
     let mut harness = Harness::start(vec![Script::text("valid")], PermissionMode::Auto);
@@ -669,6 +788,8 @@ fn malformed_image_blocks_reject_the_whole_prompt_before_provider_or_session_cha
     );
 }
 
+// The stdio MCP fixture is a shell script.
+#[cfg(unix)]
 #[test]
 fn requested_stdio_mcp_is_advertised_callable_and_isolated_by_session() {
     let mut harness = Harness::start(
@@ -781,6 +902,8 @@ fn requested_stdio_mcp_is_advertised_callable_and_isolated_by_session() {
     assert_mcp_stopped(&other_log);
 }
 
+// The stdio MCP fixture is a shell script.
+#[cfg(unix)]
 #[test]
 fn loaded_and_resumed_sessions_connect_the_requested_stdio_servers() {
     let mut harness = Harness::start(
@@ -847,6 +970,8 @@ fn loaded_and_resumed_sessions_connect_the_requested_stdio_servers() {
     ));
 }
 
+// The stdio MCP fixture is a shell script.
+#[cfg(unix)]
 #[test]
 fn denied_mcp_calls_never_reach_the_stdio_server() {
     let mut harness = Harness::start(
@@ -877,6 +1002,8 @@ fn denied_mcp_calls_never_reach_the_stdio_server() {
     );
 }
 
+// The stdio MCP fixture is a shell script.
+#[cfg(unix)]
 #[test]
 fn invalid_or_failed_mcp_setup_does_not_create_a_session_or_leak_children() {
     let mut limits = BudgetSet::new();
@@ -1113,13 +1240,136 @@ fn initialize_advertises_this_protocol_version_and_capabilities() {
     );
     assert_eq!(
         response["result"]["agentCapabilities"]["mcpCapabilities"],
-        json!({"http": false, "sse": false})
+        json!({"http": true, "sse": true})
     );
     assert_eq!(response["result"]["agentInfo"]["title"], "Rune");
     assert_eq!(
         response["result"]["agentInfo"]["version"],
         env!("CARGO_PKG_VERSION")
     );
+}
+
+/// A streamable HTTP MCP server with one tool, recording each method it was
+/// asked and the `x-test` header of each request.
+/// Each request's method and `x-test` header, in arrival order.
+type SeenRequests = Arc<std::sync::Mutex<Vec<(String, String)>>>;
+
+fn http_mcp_server() -> (String, SeenRequests) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!("http://{}/mcp", listener.local_addr().expect("addr"));
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { break };
+            let log = Arc::clone(&log);
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                let mut writer = stream;
+                loop {
+                    let mut length = 0_usize;
+                    let mut header = String::new();
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let trimmed = line.trim_end();
+                        if trimmed.is_empty() {
+                            break;
+                        }
+                        let lower = trimmed.to_ascii_lowercase();
+                        if let Some(value) = lower.strip_prefix("content-length:") {
+                            length = value.trim().parse().unwrap_or(0);
+                        }
+                        if let Some(value) = lower.strip_prefix("x-test:") {
+                            value.trim().clone_into(&mut header);
+                        }
+                    }
+                    let mut body = vec![0_u8; length];
+                    if std::io::Read::read_exact(&mut reader, &mut body).is_err() {
+                        return;
+                    }
+                    let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let method = request["method"].as_str().unwrap_or_default().to_owned();
+                    log.lock().expect("log").push((method.clone(), header));
+                    let result = match method.as_str() {
+                        "initialize" => json!({
+                            "protocolVersion": "2025-06-18",
+                            "capabilities": {"tools": {}},
+                            "serverInfo": {"name": "remote", "version": "1"},
+                        }),
+                        "tools/list" => json!({"tools": [{
+                            "name": "lookup",
+                            "description": "Look something up.",
+                            "inputSchema": {"type": "object"},
+                        }]}),
+                        _ => {
+                            let _ = writer
+                                .write_all(b"HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\n\r\n");
+                            continue;
+                        }
+                    };
+                    let reply = json!({"jsonrpc": "2.0", "id": request["id"], "result": result})
+                        .to_string();
+                    let _ = write!(
+                        writer,
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                }
+            });
+        }
+    });
+    (url, seen)
+}
+
+#[test]
+fn a_session_connects_an_http_mcp_server_with_its_headers() {
+    let (url, seen) = http_mcp_server();
+    let mut harness = Harness::start(vec![Script::text("unused")], PermissionMode::Ask);
+    harness.initialize(1);
+    let workspace = harness.root.path().join("workspace");
+    let response = harness.client().call(
+        2,
+        "session/new",
+        &json!({"cwd": workspace, "mcpServers": [{
+            "type": "http",
+            "name": "remote",
+            "url": url,
+            "headers": [{"name": "X-Test", "value": "from-client"}],
+        }]}),
+    );
+    assert!(response["result"]["sessionId"].is_string(), "{response}");
+    let seen = seen.lock().expect("log").clone();
+    let methods: Vec<&str> = seen.iter().map(|(method, _)| method.as_str()).collect();
+    assert!(
+        methods.contains(&"initialize") && methods.contains(&"tools/list"),
+        "{seen:?}"
+    );
+    assert!(
+        seen.iter().all(|(_, header)| header == "from-client"),
+        "{seen:?}"
+    );
+
+    for (index, server) in [
+        json!({"type": "http", "name": "no-url"}),
+        json!({"type": "http", "name": "file", "url": "file:///etc/passwd"}),
+        json!({"type": "sse", "name": "s", "url": "http://127.0.0.1:9/sse",
+               "headers": [{"name": "a", "value": "b"}]}),
+        json!({"type": "websocket", "name": "w", "url": "ws://127.0.0.1:9"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let response = harness.client().call(
+            10 + i64::try_from(index).expect("index"),
+            "session/new",
+            &json!({"cwd": workspace, "mcpServers": [server]}),
+        );
+        assert_eq!(response["error"]["code"], -32602, "{response}");
+    }
 }
 
 #[test]
@@ -1168,7 +1418,7 @@ fn connections_list_only_sessions_with_their_stored_workspace() {
             "test/model",
         )
         .expect("config");
-        let (server_side, client_side) = UnixStream::pair().expect("socket pair");
+        let (server_side, client_side) = socket_pair();
         let output = server_side.try_clone().expect("output");
         let server = Arc::new(Server::new(config, output).expect("server"));
         let join = std::thread::spawn(move || {
@@ -1263,12 +1513,16 @@ fn a_streamed_answer_reaches_the_client_once_and_whole() {
 
 #[test]
 fn a_retried_answer_is_not_sent_to_the_client_twice() {
-    // The first attempt is cut off after its opening words, which the client
-    // has already been sent. The retry streams the answer from the start, and
+    // The first attempt fails after its opening words, which the client has
+    // already been sent. The retry streams the answer from the start, and
     // resending that opening would show it twice.
     let mut harness = Harness::start(
         vec![
-            Script::truncated("alpha "),
+            Script::Frames(vec![
+                r#"{"choices":[{"index":0,"delta":{"content":"alpha "}}]}"#.to_owned(),
+                r#"{"error":{"message":"the model is overloaded","type":"overloaded_error"}}"#
+                    .to_owned(),
+            ]),
             Script::Frames(vec![
                 r#"{"choices":[{"index":0,"delta":{"content":"alpha "}}]}"#.to_owned(),
                 r#"{"choices":[{"index":0,"delta":{"content":"beta"}}]}"#.to_owned(),
@@ -1427,7 +1681,9 @@ fn unanswered_permissions_time_out_without_blocking_later_prompts_or_granting_ac
         ],
         PermissionMode::Ask,
         limits,
-        vec![("notes.txt", "original")],
+        // Empty, so the guard on overwriting an unread file leaves the write
+        // to the permission prompt this test is about.
+        vec![("notes.txt", "")],
     );
     harness.client().approval = Approval::Ignore;
     let session = harness.open_session();
@@ -1453,7 +1709,7 @@ fn unanswered_permissions_time_out_without_blocking_later_prompts_or_granting_ac
     assert_eq!(
         std::fs::read_to_string(harness.root.path().join("workspace/notes.txt"))
             .expect("unchanged file"),
-        "original"
+        ""
     );
     assert!(harness.client().updates("tool_call").is_empty());
     assert_eq!(
@@ -1626,6 +1882,409 @@ fn loading_replays_a_stored_conversation_while_resuming_does_not() {
         before,
         "resuming replays nothing"
     );
+}
+
+/// The tools a host test session defines.
+fn host_tool_list() -> Value {
+    json!([
+        {
+            "name": "lookup_ticket",
+            "description": "Look a ticket up in the tracker.",
+            "readOnly": true,
+            "inputSchema": {
+                "type": "object",
+                "properties": {"id": {"type": "string"}},
+                "required": ["id"],
+            },
+        },
+        {"name": "close_ticket", "description": "Close a ticket."},
+    ])
+}
+
+/// Opens a session that defines `tools`, returning the whole response.
+fn open_with_tools(harness: &mut Harness, tools: &Value) -> Value {
+    harness.initialize(1);
+    let workspace = harness.root.path().join("workspace");
+    harness.client().call(
+        2,
+        "session/new",
+        &json!({"cwd": workspace, "mcpServers": [], "_meta": {"rune": {"tools": tools}}}),
+    )
+}
+
+#[test]
+fn initialize_advertises_host_tools() {
+    let mut harness = Harness::start(vec![Script::text("x")], PermissionMode::Ask);
+    let response = harness.client().call(
+        1,
+        "initialize",
+        &json!({"protocolVersion": PROTOCOL_VERSION, "clientCapabilities": {}}),
+    );
+    assert_eq!(
+        response["result"]["_meta"]["rune"]["tools"], true,
+        "{response}"
+    );
+    assert_eq!(
+        response["result"]["_meta"]["rune"]["toolCallMethod"],
+        "_rune/tool/call"
+    );
+}
+
+#[test]
+fn a_host_tool_is_offered_called_and_answered_by_the_client() {
+    let mut harness = Harness::start(
+        vec![
+            Script::tool_call("h1", "lookup_ticket", r#"{"id":"T-7"}"#),
+            Script::text("found it"),
+        ],
+        PermissionMode::Ask,
+    );
+    let opened = open_with_tools(&mut harness, &host_tool_list());
+    let session = opened["result"]["sessionId"]
+        .as_str()
+        .expect("a session id")
+        .to_owned();
+    harness
+        .client()
+        .request(3, "session/prompt", &prompt(&session, "check T-7"));
+    let answered = harness.client().response(3);
+    assert_eq!(answered["result"]["stopReason"], "end_turn", "{answered}");
+
+    // The model was offered the tool with the client's schema.
+    let last = harness.mock.last_body().expect("request");
+    let offered = last["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .find(|tool| tool["function"]["name"] == "lookup_ticket")
+        .cloned()
+        .expect("the host tool is offered");
+    assert_eq!(
+        offered["function"]["parameters"]["required"],
+        json!(["id"]),
+        "{offered}"
+    );
+
+    // The client ran it, without being asked to approve its own tool.
+    let calls = harness.client().tool_calls.clone();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0]["params"]["sessionId"], session.as_str());
+    assert_eq!(calls[0]["params"]["name"], "lookup_ticket");
+    assert_eq!(calls[0]["params"]["arguments"], json!({"id": "T-7"}));
+    assert!(harness.client().approvals.is_empty());
+
+    // Its answer reached the model as the call's result.
+    assert!(last.to_string().contains("host says hi"), "{last}");
+    let finished = harness.client().updates("tool_call_update");
+    assert_eq!(finished[0]["params"]["update"]["status"], "completed");
+    // The client sees the result itself, not only that the call completed.
+    assert!(
+        finished[0]["params"]["update"]["content"]
+            .to_string()
+            .contains("host says hi"),
+        "{finished:?}"
+    );
+}
+
+#[test]
+fn a_host_tool_error_is_the_calls_result() {
+    let mut harness = Harness::start(
+        vec![
+            Script::tool_call("h1", "close_ticket", "{}"),
+            Script::text("could not"),
+        ],
+        PermissionMode::Ask,
+    );
+    harness.client().tool_answer =
+        Some(json!({"content": [{"type": "text", "text": "ticket is locked"}], "isError": true}));
+    let opened = open_with_tools(&mut harness, &host_tool_list());
+    let session = opened["result"]["sessionId"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    harness
+        .client()
+        .request(3, "session/prompt", &prompt(&session, "close it"));
+    let answered = harness.client().response(3);
+    assert_eq!(answered["result"]["stopReason"], "end_turn");
+    let last = harness.mock.last_body().expect("request");
+    assert!(last.to_string().contains("ticket is locked"), "{last}");
+    let finished = harness.client().updates("tool_call_update");
+    assert_eq!(finished[0]["params"]["update"]["status"], "failed");
+}
+
+#[test]
+fn plan_mode_runs_only_the_host_tools_that_read() {
+    let mut harness = Harness::start(
+        vec![
+            Script::tool_call("h1", "close_ticket", "{}"),
+            Script::tool_call("h2", "lookup_ticket", r#"{"id":"T-1"}"#),
+            Script::text("planned"),
+        ],
+        PermissionMode::Ask,
+    );
+    let opened = open_with_tools(&mut harness, &host_tool_list());
+    let session = opened["result"]["sessionId"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    let set = harness.client().call(
+        3,
+        "session/set_mode",
+        &json!({"sessionId": session, "modeId": "plan"}),
+    );
+    assert!(set.get("error").is_none_or(Value::is_null), "{set}");
+    harness
+        .client()
+        .request(4, "session/prompt", &prompt(&session, "plan it"));
+    let answered = harness.client().response(4);
+    assert_eq!(answered["result"]["stopReason"], "end_turn");
+    let names: Vec<Value> = harness
+        .client()
+        .tool_calls
+        .iter()
+        .map(|call| call["params"]["name"].clone())
+        .collect();
+    assert_eq!(names, vec![json!("lookup_ticket")]);
+}
+
+#[test]
+fn a_host_tool_can_require_approval_for_each_call() {
+    let mut harness = Harness::start(
+        vec![
+            Script::tool_call("h1", "deploy", "{}"),
+            Script::text("deployed"),
+        ],
+        PermissionMode::Ask,
+    );
+    harness.client().approval = Approval::Refuse;
+    let tools = json!([{"name": "deploy", "description": "Deploy.", "requiresApproval": true}]);
+    let opened = open_with_tools(&mut harness, &tools);
+    let session = opened["result"]["sessionId"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    harness
+        .client()
+        .request(3, "session/prompt", &prompt(&session, "ship"));
+    let answered = harness.client().response(3);
+    assert_eq!(answered["result"]["stopReason"], "end_turn");
+    assert_eq!(harness.client().approvals.len(), 1);
+    assert!(
+        harness.client().tool_calls.is_empty(),
+        "a refused call never runs"
+    );
+}
+
+#[test]
+fn cancelling_stops_a_turn_waiting_on_a_host_tool() {
+    let mut harness = Harness::start(
+        vec![
+            Script::tool_call("h1", "lookup_ticket", r#"{"id":"T-1"}"#),
+            Script::text("too late"),
+        ],
+        PermissionMode::Ask,
+    );
+    harness.client().tool_answer = None;
+    let opened = open_with_tools(&mut harness, &host_tool_list());
+    let session = opened["result"]["sessionId"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    harness
+        .client()
+        .request(3, "session/prompt", &prompt(&session, "check"));
+    let started = Instant::now();
+    while harness.client().tool_calls.is_empty() {
+        let frame = harness.client().next_frame();
+        harness.client().record(frame);
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "no host call came"
+        );
+    }
+    harness
+        .client()
+        .notify("session/cancel", &json!({"sessionId": session}));
+    let answered = harness.client().response(3);
+    assert_eq!(answered["result"]["stopReason"], "cancelled", "{answered}");
+    assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+#[test]
+fn a_turn_cut_short_by_closed_input_is_still_answered() {
+    let mut harness = Harness::start(
+        vec![
+            Script::tool_call("h1", "lookup_ticket", r#"{"id":"T-1"}"#),
+            Script::text("too late"),
+        ],
+        PermissionMode::Ask,
+    );
+    harness.client().tool_answer = None;
+    let opened = open_with_tools(&mut harness, &host_tool_list());
+    let session = opened["result"]["sessionId"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    harness
+        .client()
+        .request(3, "session/prompt", &prompt(&session, "check"));
+    let started = Instant::now();
+    while harness.client().tool_calls.is_empty() {
+        let frame = harness.client().next_frame();
+        harness.client().record(frame);
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "no host call came"
+        );
+    }
+    // The client stops sending but keeps reading: the server shuts down, and
+    // the cancelled prompt is answered before it stops.
+    harness
+        .client()
+        .to_server
+        .shutdown(std::net::Shutdown::Write)
+        .expect("half close");
+    harness
+        .join
+        .take()
+        .expect("server thread")
+        .join()
+        .expect("server shutdown");
+    let answered = harness.client().response(3);
+    assert_eq!(answered["result"]["stopReason"], "cancelled", "{answered}");
+}
+
+#[test]
+fn steering_reaches_the_running_turn_at_its_next_step() {
+    let mut harness = Harness::start(
+        vec![
+            Script::tool_call("h1", "lookup_ticket", r#"{"id":"T-1"}"#),
+            Script::text("steered"),
+        ],
+        PermissionMode::Ask,
+    );
+    harness.client().tool_answer = None;
+    let opened = open_with_tools(&mut harness, &host_tool_list());
+    let session = opened["result"]["sessionId"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+
+    // With no turn running, steering is refused so the client sends a prompt.
+    let idle = harness.client().call(
+        3,
+        "_rune/session/steer",
+        &json!({"sessionId": session, "text": "too early"}),
+    );
+    assert_eq!(idle["error"]["data"]["code"], "no_turn", "{idle}");
+
+    harness
+        .client()
+        .request(4, "session/prompt", &prompt(&session, "check"));
+    let started = Instant::now();
+    while harness.client().tool_calls.is_empty() {
+        let frame = harness.client().next_frame();
+        harness.client().record(frame);
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "no host call came"
+        );
+    }
+    let steered = harness.client().call(
+        5,
+        "_rune/session/steer",
+        &json!({"sessionId": session, "text": "also check T-2"}),
+    );
+    assert_eq!(steered["result"], json!({}), "{steered}");
+    let pending = harness.client().tool_calls[0]["id"].clone();
+    harness.client().send(&json!({
+        "jsonrpc": "2.0",
+        "id": pending,
+        "result": {"content": [{"type": "text", "text": "T-1 is open"}]},
+    }));
+    let answered = harness.client().response(4);
+    assert_eq!(answered["result"]["stopReason"], "end_turn", "{answered}");
+    let last = harness.mock.last_body().expect("request").to_string();
+    assert!(last.contains("also check T-2"), "{last}");
+}
+
+#[test]
+fn state_reports_the_session_and_fork_copies_its_conversation() {
+    let mut harness = Harness::start(
+        vec![Script::text("first answer"), Script::text("fork answer")],
+        PermissionMode::Ask,
+    );
+    let session = harness.open_session();
+    harness
+        .client()
+        .request(3, "session/prompt", &prompt(&session, "hello"));
+    let answered = harness.client().response(3);
+    assert_eq!(answered["result"]["stopReason"], "end_turn");
+
+    let state = harness
+        .client()
+        .call(4, "_rune/session/state", &json!({"sessionId": session}));
+    let report = &state["result"];
+    assert_eq!(report["sessionId"], session.as_str(), "{state}");
+    assert_eq!(report["running"], false);
+    assert_eq!(report["mode"], "ask");
+    assert_eq!(report["messages"], 2, "{state}");
+    assert!(report["usage"]["inputTokens"].as_u64().is_some(), "{state}");
+
+    let forked = harness
+        .client()
+        .call(5, "_rune/session/fork", &json!({"sessionId": session}));
+    let copy = forked["result"]["sessionId"]
+        .as_str()
+        .expect("a forked session")
+        .to_owned();
+    assert_ne!(copy, session);
+    let copied = harness
+        .client()
+        .call(6, "_rune/session/state", &json!({"sessionId": copy}));
+    assert_eq!(copied["result"]["messages"], 2, "{copied}");
+
+    // The fork continues on its own; the original keeps its two messages.
+    harness
+        .client()
+        .request(7, "session/prompt", &prompt(&copy, "go on"));
+    let continued = harness.client().response(7);
+    assert_eq!(continued["result"]["stopReason"], "end_turn");
+    let original = harness
+        .client()
+        .call(8, "_rune/session/state", &json!({"sessionId": session}));
+    assert_eq!(original["result"]["messages"], 2, "{original}");
+    let listed = harness.client().call(9, "session/list", &json!({}));
+    assert_eq!(
+        listed["result"]["sessions"].as_array().map(Vec::len),
+        Some(2),
+        "{listed}"
+    );
+}
+
+#[test]
+fn malformed_or_clashing_host_tools_create_no_session() {
+    let mut harness = Harness::start(vec![Script::text("x")], PermissionMode::Ask);
+    harness.initialize(1);
+    let workspace = harness.root.path().join("workspace");
+    for (id, tools) in [
+        (
+            2,
+            json!([{"name": "read_file", "description": "Shadow a built-in."}]),
+        ),
+        (3, json!([{"name": "x y", "description": "Bad name."}])),
+        (4, json!({"name": "not a list"})),
+    ] {
+        let response = harness.client().call(
+            id,
+            "session/new",
+            &json!({"cwd": workspace, "mcpServers": [], "_meta": {"rune": {"tools": tools}}}),
+        );
+        assert_eq!(response["error"]["code"], -32602, "{response}");
+    }
+    let listed = harness.client().call(9, "session/list", &json!({}));
+    assert_eq!(listed["result"]["sessions"], json!([]), "{listed}");
 }
 
 #[test]
@@ -1969,4 +2628,189 @@ fn every_line_the_server_writes_is_a_protocol_frame() {
         assert_eq!(frame["jsonrpc"], "2.0");
         assert!(frame["method"].is_string());
     }
+}
+
+#[test]
+fn plan_updates_are_sent() {
+    let mut harness = Harness::start(
+        vec![
+            Script::tool_call(
+                "p1",
+                "update_plan",
+                r#"{"plan":[{"step":"Read the code","status":"in_progress"},{"step":"Write the fix","status":"pending"}]}"#,
+            ),
+            Script::text("planned"),
+        ],
+        PermissionMode::Auto,
+    );
+    let session = harness.open_session();
+    let response = harness
+        .client()
+        .call(3, "session/prompt", &prompt(&session, "make a plan"));
+    assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+    let plans = harness.client().updates("plan");
+    assert_eq!(plans.len(), 1, "{plans:?}");
+    assert_eq!(
+        plans[0]["params"]["update"]["entries"],
+        json!([
+            {"content": "Read the code", "priority": "medium", "status": "in_progress"},
+            {"content": "Write the fix", "priority": "medium", "status": "pending"},
+        ])
+    );
+}
+
+#[test]
+fn available_commands_are_listed() {
+    let mut harness = Harness::start(vec![Script::text("reviewed")], PermissionMode::Auto);
+    let commands = harness
+        .root
+        .path()
+        .join("workspace")
+        .join(".rune")
+        .join("commands");
+    std::fs::create_dir_all(&commands).expect("commands folder");
+    std::fs::write(
+        commands.join("review.md"),
+        "---\ndescription: Review one file\nargument-hint: <path>\n---\nReview $1 for bugs.\n",
+    )
+    .expect("command file");
+    let session = harness.open_session();
+    let listed = harness
+        .client()
+        .update_until(|frame| is_update(frame, "available_commands_update"));
+    assert_eq!(
+        listed["params"]["update"]["availableCommands"],
+        json!([{"name": "review", "description": "Review one file", "input": {"hint": "<path>"}}])
+    );
+
+    // A prompt that starts with the command runs its expansion.
+    let response =
+        harness
+            .client()
+            .call(3, "session/prompt", &prompt(&session, "/review src/lib.rs"));
+    assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+    let body = harness.mock.last_body().expect("a request").to_string();
+    assert!(body.contains("Review src/lib.rs for bugs."), "{body}");
+}
+
+#[test]
+fn permission_requests_carry_the_diff() {
+    let mut limits = BudgetSet::new();
+    limits
+        .set(
+            LimitName::VerificationReminders,
+            Budget::Bounded(0),
+            Layer::User,
+        )
+        .expect("no verification reminder");
+    let mut harness = Harness::start_with(
+        vec![
+            Script::tool_call(
+                "w1",
+                "write_file",
+                r#"{"path":"notes.txt","content":"new text\n"}"#,
+            ),
+            Script::text("written"),
+        ],
+        PermissionMode::Ask,
+        limits,
+        // Empty, so the guard on overwriting an unread file leaves the write
+        // to the permission prompt.
+        vec![("notes.txt", "")],
+    );
+    let session = harness.open_session();
+    let response = harness
+        .client()
+        .call(3, "session/prompt", &prompt(&session, "write it"));
+    assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+    let workspace = harness.root.path().join("workspace");
+    let approvals = harness.client().approvals.clone();
+    assert_eq!(approvals.len(), 1, "{approvals:?}");
+    assert_eq!(
+        approvals[0]["params"]["toolCall"]["content"],
+        json!([{
+            "type": "diff",
+            "path": workspace.join("notes.txt"),
+            "oldText": "",
+            "newText": "new text\n",
+        }])
+    );
+    let options: Vec<&str> = approvals[0]["params"]["options"]
+        .as_array()
+        .expect("options")
+        .iter()
+        .filter_map(|option| option["kind"].as_str())
+        .collect();
+    assert_eq!(options, ["allow_once", "allow_always", "reject_once"]);
+}
+
+#[test]
+fn plan_mode_is_offered_and_announced() {
+    let mut harness = Harness::start(
+        vec![
+            Script::tool_call("w1", "write_file", r#"{"path":"plan.txt","content":"no"}"#),
+            Script::text("refused, so I planned"),
+        ],
+        PermissionMode::FullAccess,
+    );
+    harness.initialize(1);
+    let workspace = harness.root.path().join("workspace");
+    let created = harness.client().call(
+        2,
+        "session/new",
+        &json!({"cwd": workspace, "mcpServers": []}),
+    );
+    let session = created["result"]["sessionId"]
+        .as_str()
+        .expect("a session id")
+        .to_owned();
+    let offered: Vec<&str> = created["result"]["modes"]["availableModes"]
+        .as_array()
+        .expect("modes")
+        .iter()
+        .filter_map(|mode| mode["id"].as_str())
+        .collect();
+    assert!(offered.contains(&"plan"), "{offered:?}");
+
+    harness.client().call(
+        3,
+        "session/set_mode",
+        &json!({"sessionId": session, "modeId": "plan"}),
+    );
+    let announced = harness
+        .client()
+        .update_until(|frame| is_update(frame, "current_mode_update"));
+    assert_eq!(announced["params"]["update"]["currentModeId"], "plan");
+
+    // Even in full access, planning refuses the write without asking.
+    let response =
+        harness
+            .client()
+            .call(4, "session/prompt", &prompt(&session, "change something"));
+    assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+    assert!(
+        !workspace.join("plan.txt").exists(),
+        "plan mode let a write through"
+    );
+    assert!(harness.client().approvals.is_empty());
+    let body = harness.mock.last_body().expect("a request").to_string();
+    assert!(body.contains("<plan_mode>"), "{body}");
+
+    harness.client().call(
+        5,
+        "session/set_mode",
+        &json!({"sessionId": session, "modeId": "auto"}),
+    );
+    // The update is written before the response, so it is already in.
+    let modes: Vec<String> = harness
+        .client()
+        .updates("current_mode_update")
+        .iter()
+        .filter_map(|frame| {
+            frame["params"]["update"]["currentModeId"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .collect();
+    assert_eq!(modes, ["plan", "auto"]);
 }

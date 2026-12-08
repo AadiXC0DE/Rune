@@ -1,0 +1,24 @@
+{
+  "output": "Looks fine overall. One concern: error handling in main.",
+  "final_output": "Looks fine overall. One concern: error handling in main.",
+  "exit_code": 0,
+  "stop_reason": "end_turn",
+  "model": "test-model",
+  "effort": "auto",
+  "resolved_provider": null,
+  "session_id": "s1",
+  "steps": 4,
+  "usage": {
+    "input_tokens": 1200,
+    "output_tokens": 300
+  },
+  "tool_calls": [
+    {
+      "tool": "read_file",
+      "status": "success"
+    }
+  ],
+  "repaired_calls": 0,
+  "cost_usd": "0.0123",
+  "verification": "not_applicable"
+}

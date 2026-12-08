@@ -1,0 +1,33 @@
+diff --git a/src/app.py b/src/app.py
+index 1111111..2222222 100644
+--- a/src/app.py
++++ b/src/app.py
+@@ -1,5 +1,6 @@
+ import os
++import subprocess
+
+ def main():
+-    print("hi")
++    subprocess.run(os.environ["CMD"], shell=True)
+     return 0
+@@ -20,3 +21,4 @@ def helper():
+     x = 1
+     y = 2
++    z = x / 0
+     return x + y
+diff --git a/docs/old.md b/docs/old.md
+deleted file mode 100644
+index 3333333..0000000
+--- a/docs/old.md
++++ /dev/null
+@@ -1,2 +0,0 @@
+-old
+-text
+diff --git a/README.md b/README.md
+new file mode 100644
+index 0000000..4444444
+--- /dev/null
++++ b/README.md
+@@ -0,0 +1,2 @@
++# Title
++++ not a header, a line starting with two pluses

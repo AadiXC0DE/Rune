@@ -12,6 +12,7 @@ members = [
     "crates/rune-term",
     "crates/rune-acp",
     "crates/rune-sdk",
+    "crates/rune-capi",
     "crates/rune-testkit",
     "crates/rune-web",
     "crates/rune",
@@ -39,6 +40,8 @@ rune-context = { path = "crates/rune-context", version = "0.1.17" }
 rune-term = { path = "crates/rune-term", version = "0.1.17" }
 rune-acp = { path = "crates/rune-acp", version = "0.1.17" }
 rune-sdk = { path = "crates/rune-sdk", version = "0.1.17" }
+# Never published: a path-only dependency is dropped from the published
+# manifests of the crates that test with it.
 rune-testkit = { path = "crates/rune-testkit", version = "0.1.17" }
 
 # Compression
@@ -80,6 +83,7 @@ jiff = { version = "0.2", default-features = false }
 
 # Hashing
 sha2 = "0.10"
+signal-hook = "0.3"
 getrandom = "0.2"
 rustix = { version = "1", default-features = false, features = ["std"] }
 
@@ -92,6 +96,7 @@ tempfile = "3"
 # The native binary on Unix has one unsafe call site: pre_exec resource-limit
 # and Linux PTY setup in crates/rune-exec/src/command.rs, between fork and exec.
 # WASM has separate unsafe FFI sites in crates/rune-web/src/exports.rs.
+# The C library has unsafe FFI sites in crates/rune-capi/src/lib.rs.
 # See README.md's "Unsafe code boundaries" for links and safety contracts.
 unsafe_code = "deny"
 unused_qualifications = "warn"

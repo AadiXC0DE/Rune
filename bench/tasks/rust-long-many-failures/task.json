@@ -1,0 +1,20 @@
+{
+  "title": "Clear a dozen unrelated test failures in a small Rust toolbox crate",
+  "kind": "bugfix",
+  "prompt": "cargo test shows a dozen or so failures in this toolbox crate. They seem unrelated. Fix the crate so every test passes.",
+  "verify": "cargo test --quiet --offline",
+  "protected": [
+    "tests/visible.rs",
+    "tests/hidden.rs"
+  ],
+  "timeoutMs": 1800000,
+  "verifyTimeoutMs": 300000,
+  "tests": "tests",
+  "tier": 3,
+  "split": "heldout",
+  "language": "rust",
+  "group": "long",
+  "tags": [
+    "many-failures"
+  ]
+}
