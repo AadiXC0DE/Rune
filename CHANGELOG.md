@@ -2,6 +2,15 @@
 
 Notable changes, newest first. Each entry describes what a user can observe.
 
+## Unreleased
+
+### Fixed
+
+- The Windows install script adds its directory to the user's `PATH` and to
+  the PowerShell session that ran it, so `rune` works straight away; it used to
+  print a command for you to run. `RUNE_NO_MODIFY_PATH=1` keeps the old
+  behaviour.
+
 ## 0.1.18
 
 ### Added
