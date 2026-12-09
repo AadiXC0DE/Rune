@@ -3,8 +3,10 @@
 #
 #   irm https://rune.heyaadi.com/install.ps1 | iex
 #
-# Settings: $env:RUNE_VERSION (default: the latest release) and
-# $env:RUNE_INSTALL_DIR (default: $env:LOCALAPPDATA\Programs\rune).
+# Settings: $env:RUNE_VERSION (default: the latest release),
+# $env:RUNE_INSTALL_DIR (default: $env:LOCALAPPDATA\Programs\rune) and
+# $env:RUNE_NO_MODIFY_PATH=1 (print the PATH command instead of adding the
+# directory to the user's PATH).
 $ErrorActionPreference = 'Stop'
 
 # Run as a file, a failure exits 1. Piped into iex, exit would close the
@@ -90,9 +92,22 @@ try {
 }
 
 Write-Output "installed rune $Version to $(Join-Path $Dir 'rune.exe')"
+# Put the directory on the user's PATH, for new windows, and on this session's,
+# so `rune` works in the window that ran the install. RUNE_NO_MODIFY_PATH=1
+# leaves both alone and prints the command instead.
 $UserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-if (-not (($UserPath -split ';') -contains $Dir)) {
-    Write-Output "[Environment]::SetEnvironmentVariable('Path', '$Dir;' + [Environment]::GetEnvironmentVariable('Path', 'User'), 'User')"
+$Entries = @(($UserPath -split ';') | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') })
+if ($Entries -notcontains $Dir.TrimEnd('\')) {
+    if ($env:RUNE_NO_MODIFY_PATH -eq '1') {
+        Write-Output "add it to PATH: [Environment]::SetEnvironmentVariable('Path', '$Dir;' + [Environment]::GetEnvironmentVariable('Path', 'User'), 'User')"
+    } else {
+        $NewPath = if ($UserPath) { "$Dir;$UserPath" } else { $Dir }
+        [Environment]::SetEnvironmentVariable('Path', $NewPath, 'User')
+        Write-Output "added $Dir to your PATH"
+    }
+}
+if (($env:RUNE_NO_MODIFY_PATH -ne '1') -and ((($env:Path -split ';') | ForEach-Object { $_.TrimEnd('\') }) -notcontains $Dir.TrimEnd('\'))) {
+    $env:Path = "$Dir;$env:Path"
 }
 Write-Output 'next: rune connect'
 Write-Output 'uninstall: rune uninstall'
