@@ -1,7 +1,7 @@
-//! Prompt validation and turn-scoped inline images.
+//! Prompt validation and the images a session's prompts attach.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 
 use rune_agent::history::History;
 use rune_core::error::{Result, RuneError};
@@ -13,7 +13,11 @@ use crate::jsonrpc::{MAX_FRAME_BYTES, RpcError};
 
 const MAX_IMAGES: usize = 16;
 
-/// Image bytes live only for this prompt, including retries and tool steps.
+/// Most encoded image bytes a session keeps for its prompts.
+pub(crate) const MAX_SESSION_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+
+/// A prompt as the client sent it. Its images carry ids local to the prompt
+/// until [`SessionImages::adopt`] gives them ids of the session.
 #[derive(Default)]
 pub(crate) struct Prompt {
     pub text: String,
@@ -144,28 +148,161 @@ impl Prompt {
             text: text.to_owned(),
         });
     }
+}
 
-    /// Project attachments onto the originating user turn without retaining
-    /// image references or bytes in session history. Later prompts cannot reuse IDs.
-    pub fn hydrate(&self, seq: u64, history: &History, plan: &mut RequestPlan) {
-        if self.data.is_empty() {
-            return;
+/// The images a session's prompts attached, kept for the life of the session.
+///
+/// An image stays in the conversation, and is sent with every request, until a
+/// compaction removes the turn that holds it. Dropping it any earlier would
+/// change bytes an earlier request already sent, which a provider's prompt
+/// cache charges for again from that point on. The bytes live in memory only;
+/// the session log keeps each prompt's text.
+#[derive(Debug, Default)]
+pub(crate) struct SessionImages {
+    state: Mutex<ImageState>,
+}
+
+#[derive(Debug, Default)]
+struct ImageState {
+    /// Ids handed out so far.
+    issued: u64,
+    data: BTreeMap<u64, Arc<str>>,
+}
+
+impl SessionImages {
+    /// Builds the user turn for `prompt`: `text` followed by its images, which
+    /// take ids no other image of the session has.
+    ///
+    /// Images whose turns `history` no longer holds are released first. The
+    /// prompt is refused when the images still held and its own would pass
+    /// [`MAX_SESSION_IMAGE_BYTES`].
+    pub fn adopt(
+        &self,
+        prompt: Prompt,
+        text: String,
+        history: &History,
+    ) -> Result<Vec<ContentPart>> {
+        self.adopt_within(prompt, text, history, MAX_SESSION_IMAGE_BYTES)
+    }
+
+    /// [`Self::adopt`] with the byte bound given.
+    fn adopt_within(
+        &self,
+        prompt: Prompt,
+        text: String,
+        history: &History,
+        cap: usize,
+    ) -> Result<Vec<ContentPart>> {
+        if prompt.data.is_empty() {
+            return Ok(vec![ContentPart::Text { text }]);
         }
-        // The pinned constraint message precedes every user turn, so pairing
-        // from the end preserves user sequence positions when it is present.
-        for (turn, message) in history
-            .turns()
-            .iter()
-            .rev()
-            .zip(plan.messages.iter_mut().rev())
-        {
-            if turn.seq == seq {
-                message.parts.clone_from(&self.parts);
-                plan.image_data.extend(self.data.clone());
-                break;
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let held = image_ids(history.turns().iter().flat_map(|turn| &turn.parts));
+        state.data.retain(|id, _| held.contains(id));
+        let kept: usize = state.data.values().map(|data| data.len()).sum();
+        let added: usize = prompt.data.values().map(|data| data.len()).sum();
+        let total = kept.saturating_add(added);
+        if total > cap {
+            return Err(RuneError::too_large("session images", total, cap)
+                .with_hint("start a new session, or compact this one to release earlier images"));
+        }
+        let mut parts = in_order(&prompt.text, prompt.parts, text);
+        for part in &mut parts {
+            let ContentPart::Image { image } = part else {
+                continue;
+            };
+            let Some(data) = prompt.data.get(&image.id) else {
+                continue;
+            };
+            state.issued = state.issued.saturating_add(1);
+            image.id = state.issued;
+            state.data.insert(image.id, Arc::clone(data));
+        }
+        Ok(parts)
+    }
+
+    /// Supplies the bytes of every image the request holds.
+    ///
+    /// An image the session holds no bytes for, as a conversation carried over
+    /// from elsewhere can, becomes a line saying so rather than a reference the
+    /// provider cannot resolve.
+    pub fn hydrate(&self, plan: &mut RequestPlan) {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for message in &mut plan.messages {
+            for part in &mut message.parts {
+                let ContentPart::Image { image } = part else {
+                    continue;
+                };
+                match state.data.get(&image.id) {
+                    Some(data) => {
+                        plan.image_data.insert(image.id, Arc::clone(data));
+                    }
+                    None if !plan.image_data.contains_key(&image.id) => {
+                        *part = ContentPart::Text {
+                            text: format!("[image {} is no longer available]", image.id),
+                        };
+                    }
+                    None => {}
+                }
             }
         }
     }
+
+    /// Encoded bytes held, for tests.
+    #[cfg(test)]
+    fn held_bytes(&self) -> usize {
+        self.state
+            .lock()
+            .map(|state| state.data.values().map(|data| data.len()).sum())
+            .unwrap_or_default()
+    }
+}
+
+/// The turn for a prompt whose blocks are `parts`, read as `raw`, now that
+/// the text the model reads is `text`.
+///
+/// The client's order of text and images is kept, since a prompt can say
+/// "compare this one with that one". A note put before the prompt, such as the
+/// plan mode note, goes first. When the text itself changed, as a custom
+/// command's expansion changes it, the new text replaces the prompt's text
+/// blocks and the images follow it in their order.
+fn in_order(raw: &str, parts: Vec<ContentPart>, text: String) -> Vec<ContentPart> {
+    let has_text = parts
+        .iter()
+        .any(|part| matches!(part, ContentPart::Text { .. }));
+    if text == raw && has_text {
+        return parts;
+    }
+    if has_text && let Some(note) = text.strip_suffix(raw) {
+        let mut turn = vec![ContentPart::Text {
+            text: note.trim_end().to_owned(),
+        }];
+        turn.extend(parts);
+        return turn;
+    }
+    let mut turn = vec![ContentPart::Text { text }];
+    turn.extend(
+        parts
+            .into_iter()
+            .filter(|part| matches!(part, ContentPart::Image { .. })),
+    );
+    turn
+}
+
+/// The ids of the images among `parts`.
+fn image_ids<'a>(parts: impl Iterator<Item = &'a ContentPart>) -> BTreeSet<u64> {
+    parts
+        .filter_map(|part| match part {
+            ContentPart::Image { image } => Some(image.id),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Validate canonical, padded standard base64 without a decoding allocation.
@@ -282,35 +419,183 @@ mod tests {
         assert_eq!(error.data.expect("code")["code"], "too_large");
     }
 
+    fn image_prompt(text: &str, images: &[&str]) -> Prompt {
+        let mut blocks = vec![json!({"type": "text", "text": text})];
+        blocks.extend(
+            images
+                .iter()
+                .map(|data| json!({"type": "image", "mimeType": "image/png", "data": data})),
+        );
+        Prompt::parse(&json!({ "prompt": blocks }), &ChatCompletions).expect("image prompt")
+    }
+
+    fn images_of(parts: &[ContentPart]) -> Vec<u64> {
+        parts
+            .iter()
+            .filter_map(|part| match part {
+                ContentPart::Image { image } => Some(image.id),
+                _ => None,
+            })
+            .collect()
+    }
+
     #[test]
-    fn hydration_targets_the_originating_turn_with_constraints_and_later_steering() {
-        let prompt = Prompt::parse(
-            &json!({"prompt": [{"type": "image", "mimeType": "image/png", "data": "AA=="}]}),
-            &ChatCompletions,
-        )
-        .expect("image prompt");
+    fn images_stay_in_the_conversation_with_ids_unique_to_the_session() {
+        let images = SessionImages::default();
         let mut history = History::new();
-        history.pin_constraint("keep this").expect("pin");
-        history.push_user("old");
-        let seq = history.push_user(&prompt.text);
-        history.push_user("later steering");
+        let first = images
+            .adopt(
+                image_prompt("one", &["AA==", "AAA="]),
+                "one".to_owned(),
+                &history,
+            )
+            .expect("first prompt");
+        assert_eq!(
+            first[0],
+            ContentPart::Text {
+                text: "one".to_owned()
+            }
+        );
+        assert_eq!(images_of(&first), vec![1, 2]);
+        history.push_user_parts(first);
+        history.push_assistant(vec![ContentPart::Text {
+            text: "seen".to_owned(),
+        }]);
+        let second = images
+            .adopt(image_prompt("two", &["AAAA"]), "two".to_owned(), &history)
+            .expect("second prompt");
+        assert_eq!(images_of(&second), vec![3]);
+        history.push_user_parts(second);
+
+        // Every request carries every image the conversation still holds.
         let mut plan = RequestPlan::new("selected");
         plan.messages = history.to_messages();
-        prompt.hydrate(seq, &history, &mut plan);
-        assert!(matches!(
-            plan.messages[2].parts[0],
-            ContentPart::Image { .. }
-        ));
-        assert_eq!(plan.messages[3], Message::user("later steering"));
+        images.hydrate(&mut plan);
         assert_eq!(
-            plan.image_data.get(&1).expect("inline bytes").as_ref(),
-            "AA=="
+            plan.image_data.keys().copied().collect::<Vec<_>>(),
+            vec![1, 2, 3]
         );
-        assert!(!history.to_messages().iter().any(|message| {
-            message
-                .parts
-                .iter()
-                .any(|part| matches!(part, ContentPart::Image { .. }))
-        }));
+        assert_eq!(plan.image_data[&2].as_ref(), "AAA=");
+        assert_eq!(images_of(&plan.messages[0].parts), vec![1, 2]);
+    }
+
+    #[test]
+    fn the_turn_keeps_the_clients_order_and_adds_notes_and_expansions_as_text() {
+        let image = |id| ContentPart::Image {
+            image: ImageRef {
+                id,
+                media_type: "image/png".to_owned(),
+                encoded_bytes: 3,
+            },
+        };
+        let text = |text: &str| ContentPart::Text {
+            text: text.to_owned(),
+        };
+        let blocks = vec![image(1), text("compare"), image(2)];
+        assert_eq!(
+            in_order("compare", blocks.clone(), "compare".to_owned()),
+            blocks
+        );
+        assert_eq!(
+            in_order("compare", blocks.clone(), "NOTE\n\ncompare".to_owned()),
+            vec![text("NOTE"), image(1), text("compare"), image(2)]
+        );
+        assert_eq!(
+            in_order(
+                "/review",
+                vec![text("/review"), image(1)],
+                "expanded".to_owned()
+            ),
+            vec![text("expanded"), image(1)]
+        );
+        assert_eq!(
+            in_order(
+                "[Image attached]",
+                vec![image(1)],
+                "[Image attached]".to_owned()
+            ),
+            vec![text("[Image attached]"), image(1)]
+        );
+    }
+
+    #[test]
+    fn images_a_compaction_removed_are_released() {
+        let images = SessionImages::default();
+        let mut history = History::new();
+        let parts = images
+            .adopt(image_prompt("one", &["AAAA"]), "one".to_owned(), &history)
+            .expect("first prompt");
+        history.push_user_parts(parts);
+        assert_eq!(images.held_bytes(), 4);
+        // A conversation that no longer holds the turn, as after a compaction.
+        let compacted = History::new();
+        images
+            .adopt(image_prompt("two", &["AA=="]), "two".to_owned(), &compacted)
+            .expect("second prompt");
+        assert_eq!(images.held_bytes(), 4, "only the new image is held");
+    }
+
+    #[test]
+    fn a_prompt_that_would_hold_too_many_image_bytes_is_refused_whole() {
+        let images = SessionImages::default();
+        let mut history = History::new();
+        let parts = images
+            .adopt_within(
+                image_prompt("one", &["AAAA"]),
+                "one".to_owned(),
+                &history,
+                8,
+            )
+            .expect("within the bound");
+        history.push_user_parts(parts);
+        let error = images
+            .adopt_within(
+                image_prompt("two", &["AAAA", "AAAA"]),
+                "two".to_owned(),
+                &history,
+                8,
+            )
+            .expect_err("over the bound");
+        assert_eq!(error.code(), rune_core::error::ErrorCode::TooLarge);
+        assert!(error.to_string().contains("session images"), "{error}");
+        assert_eq!(
+            images.held_bytes(),
+            4,
+            "nothing of the refused prompt is kept"
+        );
+        let text_only = images
+            .adopt_within(image_prompt("three", &[]), "three".to_owned(), &history, 8)
+            .expect("text needs no room");
+        assert_eq!(text_only.len(), 1);
+    }
+
+    #[test]
+    fn an_image_without_bytes_becomes_a_line_rather_than_a_dangling_reference() {
+        let images = SessionImages::default();
+        let mut plan = RequestPlan::new("selected");
+        plan.messages.push(Message::user_parts(vec![
+            ContentPart::Text {
+                text: "look".to_owned(),
+            },
+            ContentPart::Image {
+                image: ImageRef {
+                    id: 9,
+                    media_type: "image/png".to_owned(),
+                    encoded_bytes: 3,
+                },
+            },
+        ]));
+        images.hydrate(&mut plan);
+        assert_eq!(
+            plan.messages[0].parts[1],
+            ContentPart::Text {
+                text: "[image 9 is no longer available]".to_owned()
+            }
+        );
+        let body = ChatCompletions
+            .build_request(&plan)
+            .expect("a body")
+            .to_string();
+        assert!(!body.contains("image-ref:"), "{body}");
     }
 }

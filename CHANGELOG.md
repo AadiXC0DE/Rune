@@ -4,12 +4,23 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ## Unreleased
 
+### Changed
+
+- In an editor session (`rune acp`), images attached to a prompt stay in the
+  conversation for later prompts instead of being dropped after the turn, so
+  every request extends the one before it and the provider's prompt cache is
+  not invalidated from the image onward. A session keeps up to 64 MiB of image
+  bytes in memory; the session log still holds only text.
+
 ### Fixed
 
 - Pruning and compaction could edit earlier turns that carry signed reasoning
   (Anthropic, Gemini and Responses) in terminal sessions and in `ask` runs with
   `--image`, which those providers reject: the provider wrappers that add image
   bytes did not pass on whether a turn's reasoning is signed.
+- In an editor session, an image prompt that also used plan mode or a custom
+  command lost the plan mode note or the command's expansion for that turn.
+
 - The Windows install script adds its directory to the user's `PATH` and to
   the PowerShell session that ran it, so `rune` works straight away; it used to
   print a command for you to run. `RUNE_NO_MODIFY_PATH=1` keeps the old

@@ -1904,9 +1904,13 @@ image blocks with `data` containing standard base64 and `mimeType` set to
 `image/png`, `image/jpeg`, `image/gif`, or `image/webp`. Up to 16 images fit
 within the existing 8 MiB JSON frame limit, including base64 and framing.
 Images reach the session's selected model in block order, including retries
-and tool follow-ups. Image-only prompts are accepted. Image bytes are scoped
-to that prompt; later turns and loaded sessions retain only the prompt text
-(or `[Image attached]` for image-only prompts). Unsupported dialects return
+and tool follow-ups. Image-only prompts are accepted. Images stay in the
+conversation for later prompts, so each request repeats the bytes the one
+before it sent and a provider's prompt cache keeps working, until a compaction
+summarizes the turn that holds them. A session keeps at most 64 MiB of encoded
+image bytes; a prompt that would pass that is refused with `too_large`. The
+bytes live in memory only: the session log keeps the prompt text (or `[Image
+attached]` for image-only prompts), so a loaded session has none. Unsupported dialects return
 `data.code: "unsupported"` naming the dialect and `images` before submission.
 Audio, HTTP MCP, and SSE MCP support are false.
 Omitted client capabilities are treated as unsupported; Rune uses its own
