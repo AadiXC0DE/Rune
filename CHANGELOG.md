@@ -15,6 +15,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Changed
 
+- An error for something too large now says by how much, such as "`content`
+  holds 5000 bytes, 904 over the limit of 4096", so the model knows how much to
+  cut. Limits on a number of things (questions, edits, plan steps, tool calls,
+  servers) count them in their own unit; they used to be reported as bytes.
 - In an editor session (`rune acp`), images attached to a prompt stay in the
   conversation for later prompts instead of being dropped after the turn, so
   every request extends the one before it and the provider's prompt cache is

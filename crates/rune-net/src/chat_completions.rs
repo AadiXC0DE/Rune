@@ -1006,10 +1006,11 @@ impl Reducer {
         };
 
         if index >= self.limits.max_tool_calls {
-            return Err(RuneError::too_large(
+            return Err(RuneError::too_many(
                 "stream.tool_calls",
                 index.saturating_add(1),
                 self.limits.max_tool_calls,
+                "tool calls",
             ));
         }
 

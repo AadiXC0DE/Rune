@@ -621,11 +621,13 @@ impl Theme {
         }
         if let Some(rules) = value.get("tokenColors").and_then(Value::as_array) {
             if rules.len() > MAX_THEME_RULES {
-                return Err(
-                    RuneError::too_large("theme_rules", rules.len(), MAX_THEME_RULES).with_hint(
-                        "a theme colors scopes, it does not list every file in a project",
-                    ),
-                );
+                return Err(RuneError::too_many(
+                    "theme_rules",
+                    rules.len(),
+                    MAX_THEME_RULES,
+                    "rules",
+                )
+                .with_hint("a theme colors scopes, it does not list every file in a project"));
             }
             for rule in rules {
                 apply_rule(rule, &mut theme);

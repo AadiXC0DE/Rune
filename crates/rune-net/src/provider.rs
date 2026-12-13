@@ -449,10 +449,11 @@ pub fn validate_slug(slug: &str) -> Result<()> {
 /// Validates a whole provider order.
 pub fn validate_order(order: &[String]) -> Result<()> {
     if order.len() > MAX_PROVIDER_ORDER {
-        return Err(RuneError::too_large(
+        return Err(RuneError::too_many(
             "provider_order",
             order.len(),
             MAX_PROVIDER_ORDER,
+            "entries",
         ));
     }
     let mut seen = std::collections::HashSet::new();

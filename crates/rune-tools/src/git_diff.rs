@@ -232,7 +232,12 @@ fn pathspecs(
         }
     };
     if entries.len() > MAX_PATHS {
-        return Err(RuneError::too_large("paths", entries.len(), MAX_PATHS));
+        return Err(RuneError::too_many(
+            "paths",
+            entries.len(),
+            MAX_PATHS,
+            "paths",
+        ));
     }
     let mut specs = Vec::with_capacity(entries.len().max(1));
     for entry in entries {
