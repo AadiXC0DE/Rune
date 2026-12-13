@@ -33,6 +33,11 @@ Notable changes, newest first. Each entry describes what a user can observe.
   bytes did not pass on whether a turn's reasoning is signed.
 - In an editor session, an image prompt that also used plan mode or a custom
   command lost the plan mode note or the command's expansion for that turn.
+- Session exports, hook payloads and crash messages replaced every git commit
+  hash and SHA-256 digest with `[redacted]`, taking them for keys. Forty and
+  sixty-four digit lowercase hexadecimal names are now kept; keys found by
+  prefix, by name or header, by their shape (32 hexadecimal digits included),
+  and the configured credentials themselves are still redacted.
 - `rune ask` kept the instruction files it started with after compacting the
   conversation, even when they had changed since: the lines saying they changed
   went with the summarized turns, so the model went on with the old rules. A
