@@ -289,17 +289,28 @@ impl RuneError {
         }
     }
 
-    /// Builds an error for a value that is too large.
+    /// Builds an error for a value with more bytes than `limit`.
+    ///
+    /// The message says how far over the limit the value is, so whoever sent
+    /// it knows how much to cut rather than guessing.
     #[must_use]
     pub fn too_large(field: impl Into<String>, observed: usize, limit: usize) -> Self {
+        Self::too_many(field, observed, limit, "bytes")
+    }
+
+    /// Builds an error for a value holding more of `unit` than `limit`, such
+    /// as `questions` or `tool calls`.
+    #[must_use]
+    pub fn too_many(field: impl Into<String>, observed: usize, limit: usize, unit: &str) -> Self {
         let field = field.into();
+        let over = observed.saturating_sub(limit);
         Self {
             code: ErrorCode::TooLarge,
-            message: format!("`{field}` holds {observed} bytes, limit is {limit}"),
+            message: format!("`{field}` holds {observed} {unit}, {over} over the limit of {limit}"),
             detail: Box::new(ErrorDetail {
                 field: Some(field),
                 observed: Some(observed.to_string()),
-                hint: Some(format!("reduce to at most {limit} bytes")),
+                hint: Some(format!("reduce to at most {limit} {unit}")),
                 ..ErrorDetail::none()
             }),
             io_source: None,
@@ -514,11 +525,34 @@ mod tests {
     }
 
     #[test]
-    fn too_large_reports_observed_and_limit() {
+    fn too_large_reports_observed_limit_and_excess() {
         let err = RuneError::too_large("content", 5000, 4096);
         assert_eq!(err.code(), ErrorCode::TooLarge);
         assert_eq!(err.detail().observed.as_deref(), Some("5000"));
-        assert!(err.detail().hint.is_some());
+        assert_eq!(
+            err.message(),
+            "`content` holds 5000 bytes, 904 over the limit of 4096"
+        );
+        assert_eq!(
+            err.detail().hint.as_deref(),
+            Some("reduce to at most 4096 bytes")
+        );
+    }
+
+    #[test]
+    fn too_many_counts_in_its_own_unit() {
+        let err = RuneError::too_many("questions", 5, 4, "questions");
+        assert_eq!(err.code(), ErrorCode::TooLarge);
+        assert_eq!(err.field(), Some("questions"));
+        assert_eq!(
+            err.message(),
+            "`questions` holds 5 questions, 1 over the limit of 4"
+        );
+        assert_eq!(
+            err.detail().hint.as_deref(),
+            Some("reduce to at most 4 questions")
+        );
+        assert!(!err.to_string().contains("bytes"), "{err}");
     }
 
     #[test]

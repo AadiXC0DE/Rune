@@ -739,10 +739,11 @@ impl Reducer {
                     .and_then(serde_json::Value::as_str)
                     .ok_or_else(|| protocol_violation("a tool use block carried no name"))?;
                 if self.blocks.len() >= self.limits.max_tool_calls {
-                    return Err(RuneError::too_large(
+                    return Err(RuneError::too_many(
                         "stream.tool_calls",
                         self.blocks.len().saturating_add(1),
                         self.limits.max_tool_calls,
+                        "tool calls",
                     ));
                 }
                 let call_id = ToolCallId::new(id)?;

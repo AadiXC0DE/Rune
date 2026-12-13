@@ -30,6 +30,7 @@ use rune_tools::contract::ExecutionContext;
 use serde_json::{Value, json};
 
 use crate::jsonrpc::Notification;
+use crate::prompt::SessionImages;
 
 /// Longest accepted model identifier.
 pub const MAX_MODEL_BYTES: usize = 256;
@@ -127,6 +128,8 @@ pub struct Session {
     mcp: Option<Arc<Client>>,
     /// Tools the client runs for this session.
     host_tools: Arc<Vec<HostTool>>,
+    /// Images its prompts attached, kept in memory for the session's life.
+    images: Arc<SessionImages>,
     store: SessionStore,
 }
 
@@ -191,6 +194,8 @@ pub struct Snapshot {
     pub mcp: Option<Arc<Client>>,
     /// Tools the client runs for this session.
     pub host_tools: Arc<Vec<HostTool>>,
+    /// The session's attached images, shared with the turn.
+    pub(crate) images: Arc<SessionImages>,
 }
 
 /// The sessions held by one connection.
@@ -289,6 +294,7 @@ impl Sessions {
                             additional_roots,
                             mcp: None,
                             host_tools: Arc::default(),
+                            images: Arc::default(),
                             store,
                         },
                     );
@@ -443,6 +449,7 @@ impl Sessions {
                 additional_roots,
                 mcp: None,
                 host_tools: Arc::default(),
+                images: Arc::default(),
                 store,
             },
         );
@@ -583,8 +590,12 @@ impl Sessions {
         let Some(session) = self.entries.get(&key) else {
             return Err(unknown_session(id));
         };
+        // The connection's tools serve every session, so each call names its
+        // session: a command one session left running is out of another's
+        // reach, and only its own session hears that it ended.
         let mut context = ExecutionContext::new(session.workspace.clone())
-            .with_output_cap(self.limits.get_usize(LimitName::MaxToolResultBytes));
+            .with_output_cap(self.limits.get_usize(LimitName::MaxToolResultBytes))
+            .with_owner(&session.id);
         for root in &session.additional_roots {
             context = context.with_root(root.clone());
         }
@@ -596,6 +607,7 @@ impl Sessions {
             steering: Arc::new(SteeringQueue::from_limits(&self.limits)),
             mcp: session.mcp.clone(),
             host_tools: Arc::clone(&session.host_tools),
+            images: Arc::clone(&session.images),
         })
     }
 
@@ -1269,6 +1281,14 @@ mod tests {
         let snapshot = sessions.snapshot(&id).expect("snapshot");
         assert!(snapshot.history.is_empty());
         assert_eq!(snapshot.config.model, "test/model");
+        // The connection's tools are shared, so each session's calls carry its
+        // id and a command one session runs stays out of another's reach.
+        assert_eq!(snapshot.context.owner(), Some(id.as_str()));
+        let other = sessions.create(Vec::new()).expect("a second session");
+        assert_eq!(
+            sessions.snapshot(&other).expect("snapshot").context.owner(),
+            Some(other.as_str())
+        );
     }
 
     #[test]

@@ -458,7 +458,12 @@ pub fn prepare_edits_with(
         return Err(RuneError::invalid_field("edits", "must not be empty"));
     }
     if edits.len() > MAX_EDIT_HUNKS {
-        return Err(RuneError::too_large("edits", edits.len(), MAX_EDIT_HUNKS));
+        return Err(RuneError::too_many(
+            "edits",
+            edits.len(),
+            MAX_EDIT_HUNKS,
+            "edits",
+        ));
     }
     for (index, edit) in edits.iter().enumerate() {
         validate_edit(edit.old, edit.new).map_err(|err| hunk_error(err, index, edits.len()))?;

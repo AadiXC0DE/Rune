@@ -247,6 +247,8 @@ pub struct ExecutionContext {
     live_plan: Arc<std::sync::Mutex<crate::update_plan::PlanUpdate>>,
     /// Composite cancellation flag, checked between steps of long work.
     cancelled: Arc<AtomicBool>,
+    /// The conversation the calls belong to, where one tool serves several.
+    owner: Option<Arc<str>>,
     /// What shell commands receive beyond the minimal environment.
     pub environment: Arc<rune_exec::EnvironmentPolicy>,
     /// Whether sandboxed shell commands may use the network.
@@ -282,6 +284,7 @@ impl ExecutionContext {
             result_store: None,
             live_plan: Arc::default(),
             cancelled: Arc::new(AtomicBool::new(false)),
+            owner: None,
             environment: Arc::default(),
             network: false,
             cache_roots: Vec::new(),
@@ -387,6 +390,23 @@ impl ExecutionContext {
         self
     }
 
+    /// Names the conversation these calls belong to.
+    ///
+    /// A tool shared by several conversations, as one editor connection shares
+    /// its tools between sessions, keeps what one conversation started, such
+    /// as a running command, out of the others' reach.
+    #[must_use]
+    pub fn with_owner(mut self, owner: &str) -> Self {
+        self.owner = Some(Arc::from(owner));
+        self
+    }
+
+    /// The conversation these calls belong to, when one was named.
+    #[must_use]
+    pub fn owner(&self) -> Option<&str> {
+        self.owner.as_deref()
+    }
+
     /// Supplies the conversation's retained output for `read_tool_result`.
     #[must_use]
     pub fn with_result_store(mut self, store: Arc<crate::result_store::Store>) -> Self {
@@ -441,6 +461,7 @@ impl ExecutionContext {
             result_store: self.result_store.clone(),
             live_plan: Arc::clone(&self.live_plan),
             cancelled: Arc::clone(&self.cancelled),
+            owner: self.owner.clone(),
             environment: Arc::clone(&self.environment),
             network: self.network,
             cache_roots: self.cache_roots.clone(),
@@ -600,6 +621,15 @@ pub trait Tool: Send + Sync {
     /// without consuming it.
     fn background_tail(&self, _id: &str, _lines: usize) -> Option<String> {
         None
+    }
+
+    /// Returns lines about things this tool started that the model has not
+    /// heard about yet, such as a command left running that has since ended.
+    ///
+    /// Each line is returned once, and only to the conversation `context`
+    /// belongs to.
+    fn notices(&self, _context: &ExecutionContext) -> Vec<String> {
+        Vec::new()
     }
 
     fn validate(&self, arguments: &serde_json::Value) -> Result<()> {

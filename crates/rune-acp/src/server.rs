@@ -19,7 +19,7 @@ use std::fmt;
 use std::fs::OpenOptions;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -47,7 +47,7 @@ use rune_tools::workspace::FileLimits;
 use serde_json::{Value, json};
 
 use crate::jsonrpc::{FrameError, Id, Message, Request, Response, RpcError, Writer};
-use crate::prompt::Prompt;
+use crate::prompt::{Prompt, SessionImages};
 use crate::session::{
     HostTool, SessionConfig, Sessions, available_commands_update, config_options,
     current_mode_update, kind_for_name, message_chunk, modes, plan_update, tool_call,
@@ -1273,6 +1273,27 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
         }
     };
 
+    // A custom command is recorded as its expansion, which is what the model
+    // reads, so a loaded session continues from the same conversation.
+    let expanded = expand_command(server, snapshot.context.workspace(), &queued.prompt.text);
+    let shown = queued.prompt.text.clone();
+    let text = if snapshot.config.planning {
+        format!("{PLAN_MODE_NOTE}\n\n{expanded}")
+    } else {
+        expanded.clone()
+    };
+    // The prompt's images join the session here, so a prompt that would hold
+    // too many is refused before the turn starts or anything is recorded.
+    let parts = match snapshot
+        .images
+        .adopt(queued.prompt, text, &snapshot.history)
+    {
+        Ok(parts) => parts,
+        Err(err) => {
+            return Message::Response(Response::failed(Some(queued.id), RpcError::from_rune(&err)));
+        }
+    };
+
     let cancellation = {
         // The tool handle is registered here, because this is the point a tool
         // can first be running.
@@ -1295,9 +1316,6 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
             .unwrap_or_default()
     };
 
-    // A custom command is recorded as its expansion, which is what the model
-    // reads, so a loaded session continues from the same conversation.
-    let expanded = expand_command(server, snapshot.context.workspace(), &queued.prompt.text);
     server.record(
         &session,
         SessionEvent::UserMessage {
@@ -1307,7 +1325,7 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
     server.send(&Message::Notification(message_chunk(
         &session,
         "user_message_chunk",
-        &queued.prompt.text,
+        &shown,
     )));
 
     let mut tools = server.config.registry.all_schemas();
@@ -1324,17 +1342,14 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
         input_schema: tool.input_schema.clone(),
     }));
     let mut history = snapshot.history;
-    let text = if snapshot.config.planning {
-        format!("{PLAN_MODE_NOTE}\n\n{expanded}")
-    } else {
-        expanded
-    };
-    let prompt_seq = history.push_user(text);
+    history.push_user_parts(parts);
     let host = TurnHost {
         server: Arc::clone(server),
-        prompt: queued.prompt,
-        prompt_seq: AtomicU64::new(prompt_seq),
-        prompt_from_end: AtomicUsize::new(usize::MAX),
+        images: Arc::clone(&snapshot.images),
+        dialect: WithImages {
+            dialect: server.config.dialect.provider(),
+            images: Arc::clone(&snapshot.images),
+        },
         session: session.clone(),
         context_window: server.context_window(&snapshot.config.model),
         config: snapshot.config.clone(),
@@ -1496,14 +1511,64 @@ impl<W: Write + Send + 'static> Server<W> {
     }
 }
 
+/// The connection's dialect with the session's image bytes put into every
+/// request it builds, including the summarizer's and the judge's, which do
+/// not pass through `prepare_request`. Every other answer is the dialect's.
+struct WithImages {
+    dialect: &'static dyn Provider,
+    images: Arc<SessionImages>,
+}
+
+impl Provider for WithImages {
+    fn name(&self) -> &'static str {
+        self.dialect.name()
+    }
+    fn build_request(&self, plan: &RequestPlan) -> Result<Value> {
+        let mut hydrated = plan.clone();
+        self.images.hydrate(&mut hydrated);
+        self.dialect.build_request(&hydrated)
+    }
+    fn request_path(&self) -> &'static str {
+        self.dialect.request_path()
+    }
+    fn completion_path(&self, plan: &RequestPlan) -> Result<String> {
+        self.dialect.completion_path(plan)
+    }
+    fn models_path(&self) -> Option<&'static str> {
+        self.dialect.models_path()
+    }
+    fn reducer(&self) -> Box<dyn rune_net::stream::StreamReducer> {
+        self.dialect.reducer()
+    }
+    fn reducer_for(&self, plan: &RequestPlan) -> Box<dyn rune_net::stream::StreamReducer> {
+        self.dialect.reducer_for(plan)
+    }
+    fn extra_headers(&self) -> Vec<(&'static str, String)> {
+        self.dialect.extra_headers()
+    }
+    fn capabilities(&self) -> rune_net::provider::ProviderCapabilities {
+        self.dialect.capabilities()
+    }
+    fn validate(&self, plan: &RequestPlan) -> Result<()> {
+        self.dialect.validate(plan)
+    }
+    fn limits(&self) -> rune_net::stream::Limit {
+        self.dialect.limits()
+    }
+    fn routing(&self) -> rune_net::provider::Routing {
+        self.dialect.routing()
+    }
+    fn replay_is_signed(&self, replay: &str) -> bool {
+        self.dialect.replay_is_signed(replay)
+    }
+}
+
 /// The host a turn runs against.
 struct TurnHost<W: Write + Send + 'static> {
-    prompt: Prompt,
-    /// Position of this turn's prompt, which compaction renumbers.
-    prompt_seq: AtomicU64,
-    /// The prompt's distance from the end of the history while a compaction
-    /// is applied, which the retained tail preserves; `usize::MAX` otherwise.
-    prompt_from_end: AtomicUsize,
+    /// The session's attached images, which every request carries.
+    images: Arc<SessionImages>,
+    /// The connection's dialect, given the session's image bytes.
+    dialect: WithImages,
     server: Arc<Server<W>>,
     session: String,
     config: SessionConfig,
@@ -1652,15 +1717,12 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
         plan: &mut RequestPlan,
         client: &dyn rune_net::fetch::Fetch,
     ) -> Result<()> {
-        // Attachments are projected first so the size estimate counts them.
-        self.prompt
-            .hydrate(self.prompt_seq.load(Ordering::Relaxed), history, plan);
+        // Image bytes are supplied first so the size estimate counts them.
+        self.images.hydrate(plan);
         let window = rune_agent::compaction::Window(self.context_window);
         if rune_agent::compaction::auto_compact(history, plan, self, client, window)?.is_some() {
-            // The request was rebuilt from the compacted history, so the
-            // prompt's attachments are projected again at its new position.
-            self.prompt
-                .hydrate(self.prompt_seq.load(Ordering::Relaxed), history, plan);
+            // The request was rebuilt from the compacted history.
+            self.images.hydrate(plan);
         }
         Ok(())
     }
@@ -1675,32 +1737,8 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
         rune_agent::compaction::compact_now(history, self, client, target_tokens)
     }
 
-    fn before_compaction(&self, history: &History) {
-        let seq = self.prompt_seq.load(Ordering::Relaxed);
-        let from_end = history
-            .turns()
-            .iter()
-            .rev()
-            .position(|turn| turn.seq == seq)
-            .unwrap_or(usize::MAX);
-        self.prompt_from_end.store(from_end, Ordering::Relaxed);
-    }
-
-    fn context_replaced(&self, report: &rune_agent::compaction::CompactionReport) {
-        // Turns are numbered from one after a compaction, with the summary
-        // first. A prompt inside the retained tail keeps its distance from the
-        // end; one in the removed prefix has no position left.
-        let from_end = self.prompt_from_end.swap(usize::MAX, Ordering::Relaxed);
-        let seq = if from_end.saturating_add(1) < report.remaining_turns {
-            u64::try_from(report.remaining_turns.saturating_sub(from_end)).unwrap_or(0)
-        } else {
-            0
-        };
-        self.prompt_seq.store(seq, Ordering::Relaxed);
-    }
-
     fn dialect(&self) -> &dyn Provider {
-        self.server.config.dialect.provider()
+        &self.dialect
     }
 
     fn endpoint(&self) -> std::borrow::Cow<'_, Endpoint> {
@@ -2135,6 +2173,19 @@ mod output_failure_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_image_wrapper_forwards_every_provider_method() {
+        let dropped = rune_net::provider::forwarding::unforwarded(|dialect| {
+            // The probe outlives the check, as a connection's dialect outlives
+            // its turns.
+            Box::new(WithImages {
+                dialect: Box::leak(dialect),
+                images: Arc::default(),
+            })
+        });
+        assert!(dropped.is_empty(), "WithImages drops {dropped:?}");
+    }
 
     #[test]
     fn an_expired_permission_is_removed_from_pending_requests() {

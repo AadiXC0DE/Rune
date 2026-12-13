@@ -77,7 +77,11 @@ impl Tool for CreateDirectory {
         if raw.len() > MAX_PATH_BYTES {
             return Err(RuneError::new(
                 ErrorCode::LimitExceeded,
-                format!("directory path exceeds {MAX_PATH_BYTES} bytes"),
+                format!(
+                    "the directory path is {} bytes, {} over the limit of {MAX_PATH_BYTES}",
+                    raw.len(),
+                    raw.len().saturating_sub(MAX_PATH_BYTES)
+                ),
             )
             .with_hint("use a shorter directory path"));
         }

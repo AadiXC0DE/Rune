@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -70,6 +70,9 @@ const MAX_INPUT_WINDOW: Duration = Duration::from_secs(10);
 /// target names the action rather than the command, and one rule can answer
 /// for every stop.
 pub const STOP_TARGET: &str = "stop";
+
+/// Characters of a command quoted in the notice that its session ended.
+const NOTICE_COMMAND_CHARS: usize = 80;
 
 /// The command each live session runs, by session id, across every instance
 /// of the tool in this process.
@@ -292,6 +295,26 @@ struct Session {
     idle_polls: AtomicU32,
     /// When the command started.
     started: Instant,
+    /// The conversation that started it, where the tool serves several.
+    owner: Option<Arc<str>>,
+    /// Whether the model has been told this session ended.
+    reported: AtomicBool,
+}
+
+impl Session {
+    /// Whether a call made for `owner` may reach this session. A call that
+    /// names no conversation reaches every session, as a tool serving one
+    /// conversation always has.
+    fn visible_to(&self, owner: Option<&str>) -> bool {
+        owner.is_none_or(|owner| self.owner.as_deref() == Some(owner))
+    }
+
+    /// Retained output bytes the model has not read yet. Standard error shares
+    /// the standard output stream, whose position is the first of `seen`.
+    fn unread(&self) -> usize {
+        let read = lock(&self.seen).0;
+        self.process.stdout().totals().0.saturating_sub(read)
+    }
 }
 
 impl Session {
@@ -315,6 +338,8 @@ impl Session {
             timeout_ms: None,
             idle_polls: AtomicU32::new(0),
             started: Instant::now(),
+            owner: None,
+            reported: AtomicBool::new(false),
         }
     }
 
@@ -538,6 +563,7 @@ impl Shell {
         }
         let mut session = Session::new(id.clone(), command, process, seen, input, network_denied);
         session.timeout_ms = timeout;
+        session.owner = context.owner().map(Arc::from);
         let session = Arc::new(session);
         watch(Watched::Session(Arc::downgrade(&session)));
         slot.hand_over(id, session);
@@ -557,9 +583,16 @@ impl Shell {
         let chars = string_arg(arguments, "chars")?;
         let dimensions = terminal_dimensions(arguments)?;
         let pattern = wait_pattern(arguments)?;
+        let until_exit = until_exit(arguments)?;
+        if until_exit && pattern.is_some() {
+            return Err(RuneError::invalid_field(
+                "until",
+                "`exit` waits for the command to end, so it cannot be combined with `wait_for`",
+            ));
+        }
         let window = yield_window(
             arguments,
-            if pattern.is_some() {
+            if pattern.is_some() || until_exit {
                 DEFAULT_RUN_YIELD_MS
             } else {
                 DEFAULT_INTERACT_MS
@@ -571,8 +604,9 @@ impl Shell {
             state
                 .sessions
                 .get(&id)
+                .filter(|session| session.visible_to(context.owner()))
                 .map(Arc::clone)
-                .ok_or_else(|| unknown_session(&state, &id))?
+                .ok_or_else(|| unknown_session(&state, &id, context.owner()))?
         };
         let session = held.as_ref();
         // The baseline is taken before the input is written, so a command that
@@ -619,7 +653,13 @@ impl Shell {
                     context,
                 )?);
             } else if session.process.exit().is_none() {
-                wait_for_progress(&session.process, window, baseline, context)?;
+                if until_exit {
+                    // Output arriving meanwhile does not end the wait, so a
+                    // chatty build costs one call rather than one per burst.
+                    wait_for_exit(&session.process, window, context)?;
+                } else {
+                    wait_for_progress(&session.process, window, baseline, context)?;
+                }
             }
             if matches!(session.input, Input::Pty { .. }) {
                 context.check_cancelled()?;
@@ -708,10 +748,17 @@ impl Shell {
         let cap = self.limits.output_cap(context);
         let held = {
             let mut state = lock(&self.state);
+            if !state
+                .sessions
+                .get(&id)
+                .is_some_and(|session| session.visible_to(context.owner()))
+            {
+                return Err(unknown_session(&state, &id, context.owner()));
+            }
             state
                 .sessions
                 .remove(&id)
-                .ok_or_else(|| unknown_session(&state, &id))?
+                .ok_or_else(|| unknown_session(&state, &id, context.owner()))?
         };
         // The session is no longer reachable, so a concurrent call that already
         // took it finishes before this one waits for the group to end.
@@ -893,6 +940,11 @@ impl Tool for Shell {
                     "type": "string",
                     "description": "Return once output matches this regex.",
                 },
+                "until": {
+                    "type": "string",
+                    "enum": ["output", "exit"],
+                    "description": "`exit`: wait for the command to end, not for new output.",
+                },
                 "force": {
                     "type": "boolean",
                     "description": "Kill at once.",
@@ -933,6 +985,35 @@ impl Tool for Shell {
         }
     }
 
+    fn notices(&self, context: &ExecutionContext) -> Vec<String> {
+        // A session that ended while no call was waiting on it is kept, with
+        // its output, until the model reads it; it is mentioned once.
+        let state = lock(&self.state);
+        state
+            .sessions
+            .values()
+            .filter(|session| session.visible_to(context.owner()))
+            .filter_map(|session| {
+                let exit = session.process.exit()?;
+                if session.reported.swap(true, Ordering::Relaxed) {
+                    return None;
+                }
+                let command: String = session.command.chars().take(NOTICE_COMMAND_CHARS).collect();
+                let cut = if command.len() < session.command.len() {
+                    "..."
+                } else {
+                    ""
+                };
+                Some(format!(
+                    "shell {} (`{command}{cut}`); {} bytes of its output are unread: read them \
+                     with action \"interact\" and its session_id",
+                    session.ended_state(exit),
+                    session.unread()
+                ))
+            })
+            .collect()
+    }
+
     fn call(
         &self,
         arguments: &serde_json::Value,
@@ -950,6 +1031,12 @@ impl Tool for Shell {
             return Err(RuneError::invalid_field(
                 "timeout_ms",
                 "applies only to `run`",
+            ));
+        }
+        if action != Action::Interact && arguments.get("until").is_some() {
+            return Err(RuneError::invalid_field(
+                "until",
+                "applies only to `interact`",
             ));
         }
         if action != Action::Interact && arguments.get("wait_for").is_some() {
@@ -1384,11 +1471,12 @@ pub(crate) fn marker(kept: usize, total: usize, cap: usize) -> String {
 }
 
 /// Returns the error for a session id the tool does not hold.
-fn unknown_session(state: &State, id: &str) -> RuneError {
+fn unknown_session(state: &State, id: &str, owner: Option<&str>) -> RuneError {
     let known = state
         .sessions
-        .keys()
-        .map(String::as_str)
+        .iter()
+        .filter(|(_, session)| session.visible_to(owner))
+        .map(|(key, _)| key.as_str())
         .collect::<Vec<_>>()
         .join(", ");
     let hint = if known.is_empty() {
@@ -1645,6 +1733,19 @@ pub(crate) fn wait_for_exit(
 /// Waiting on output rather than on the clock is what makes an observation
 /// cheap: a command that has already answered returns at once, and one that has
 /// not returns when its window elapses.
+/// Reads `until`: whether an `interact` waits for the command to end rather
+/// than for its next output.
+fn until_exit(arguments: &serde_json::Value) -> Result<bool> {
+    match string_arg(arguments, "until")? {
+        None | Some("output") => Ok(false),
+        Some("exit") => Ok(true),
+        Some(other) => Err(RuneError::invalid_field(
+            "until",
+            format!("`{other}` is not a wait; use `output` or `exit`"),
+        )),
+    }
+}
+
 /// Reads `wait_for`, refusing an empty or invalid pattern.
 fn wait_pattern(arguments: &serde_json::Value) -> Result<Option<regex::Regex>> {
     let Some(raw) = string_arg(arguments, "wait_for")? else {
@@ -4769,5 +4870,148 @@ mod tests {
         assert_eq!(window, Duration::from_millis(MAX_YIELD_MS));
         let default = yield_window(&serde_json::json!({}), DEFAULT_INTERACT_MS).expect("a window");
         assert_eq!(default, Duration::from_millis(DEFAULT_INTERACT_MS));
+    }
+
+    /// Polls `notices` until the tool has one, returning what it said.
+    fn notices_within(tool: &Shell, context: &ExecutionContext, timeout: Duration) -> Vec<String> {
+        let deadline = Instant::now().checked_add(timeout);
+        loop {
+            let notices = tool.notices(context);
+            if !notices.is_empty() || deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return notices;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// A command that writes a line, pauses, writes another and ends.
+    fn chatty_then_done() -> String {
+        spelled(
+            "echo tick 1; sleep 1; echo tick 2; sleep 1; echo all done",
+            "Write-Output 'tick 1'; Start-Sleep -Seconds 1; Write-Output 'tick 2'; \
+             Start-Sleep -Seconds 1; Write-Output 'all done'",
+            "echo tick 1 & ping -n 2 127.0.0.1 >nul & echo tick 2 & ping -n 2 127.0.0.1 >nul \
+             & echo all done",
+        )
+    }
+
+    #[test]
+    fn until_exit_waits_through_new_output_for_the_end() {
+        let tool = Shell::default();
+        let (_dir, context) = workspace();
+        let started = text(
+            &tool,
+            &context,
+            &serde_json::json!({ "action": "run", "command": chatty_then_done(), "yield_time_ms": 0 }),
+        );
+        let (id, _group) = running(&started);
+        let ended = text(
+            &tool,
+            &context,
+            &serde_json::json!({
+                "action": "interact",
+                "session_id": id,
+                "until": "exit",
+                "yield_time_ms": 60_000,
+            }),
+        );
+        // One call saw the whole run: every line and the end, not the first
+        // burst of output.
+        assert!(ended.contains("all done"), "{ended}");
+        assert!(ended.contains("ended"), "{ended}");
+        assert_eq!(tool.live_sessions(), 0);
+    }
+
+    #[test]
+    fn until_is_checked_before_anything_runs() {
+        let tool = Shell::default();
+        let (_dir, context) = workspace();
+        let refused = |arguments: serde_json::Value| {
+            tool.call(&arguments, &context)
+                .expect_err("refused")
+                .to_string()
+        };
+        assert!(
+            refused(serde_json::json!({"action": "run", "command": "echo x", "until": "exit"}))
+                .contains("applies only to `interact`")
+        );
+        assert!(
+            refused(serde_json::json!({"action": "interact", "session_id": "s", "until": "soon"}))
+                .contains("not a wait")
+        );
+        assert!(
+            refused(serde_json::json!({
+                "action": "interact", "session_id": "s", "until": "exit", "wait_for": "ready"
+            }))
+            .contains("cannot be combined")
+        );
+    }
+
+    #[test]
+    fn a_session_that_ends_unwatched_is_announced_once_and_keeps_its_output() {
+        let tool = Shell::default();
+        let (_dir, context) = workspace();
+        let started = text(
+            &tool,
+            &context,
+            &serde_json::json!({ "action": "run", "command": chatty_then_done(), "yield_time_ms": 0 }),
+        );
+        let (id, _group) = running(&started);
+        let notices = notices_within(&tool, &context, Duration::from_secs(60));
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].contains(&id), "{notices:?}");
+        assert!(notices[0].contains("ended"), "{notices:?}");
+        assert!(notices[0].contains("unread"), "{notices:?}");
+        assert!(tool.notices(&context).is_empty(), "said once");
+        let read = text(
+            &tool,
+            &context,
+            &serde_json::json!({ "action": "interact", "session_id": id, "yield_time_ms": 0 }),
+        );
+        assert!(read.contains("all done"), "{read}");
+    }
+
+    #[test]
+    fn a_conversation_cannot_reach_or_hear_about_another_ones_sessions() {
+        let tool = Shell::default();
+        let (_dir, context) = workspace();
+        let mine = context.fork().with_owner("first");
+        let theirs = context.fork().with_owner("second");
+        let started = text(
+            &tool,
+            &mine,
+            &serde_json::json!({ "action": "run", "command": chatty_then_done(), "yield_time_ms": 0 }),
+        );
+        let (id, _group) = running(&started);
+        let refused = tool
+            .call(
+                &serde_json::json!({ "action": "interact", "session_id": id, "yield_time_ms": 0 }),
+                &theirs,
+            )
+            .expect_err("another conversation's session");
+        assert!(refused.to_string().contains("no session"), "{refused}");
+        // The id named in the call is echoed back; no session is offered.
+        assert!(
+            format!("{refused:?}").contains("no session is running"),
+            "{refused:?}"
+        );
+        assert!(
+            tool.call(
+                &serde_json::json!({ "action": "stop", "session_id": id }),
+                &theirs
+            )
+            .is_err()
+        );
+        let notices = notices_within(&tool, &mine, Duration::from_secs(60));
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(tool.notices(&theirs).is_empty());
+        // A call that names no conversation, as a tool serving one makes,
+        // still reaches the session.
+        let read = text(
+            &tool,
+            &context,
+            &serde_json::json!({ "action": "interact", "session_id": id, "yield_time_ms": 0 }),
+        );
+        assert!(read.contains("all done"), "{read}");
     }
 }

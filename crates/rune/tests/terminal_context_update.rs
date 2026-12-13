@@ -29,6 +29,8 @@ fn a_permission_switch_rides_on_the_next_prompt_without_a_prefix_break() {
     let requests = provider.requests();
     assert_eq!(requests.len(), 2);
     assert_eq!(provider.prefix_breaks(), 0);
+    let rewrites = provider.prefix_rewrites();
+    assert!(rewrites.is_empty(), "{rewrites:?}");
     assert!(requests[1].body.contains("Permission mode is now auto."));
     let messages = |index: usize| -> Vec<serde_json::Value> {
         let body: serde_json::Value =

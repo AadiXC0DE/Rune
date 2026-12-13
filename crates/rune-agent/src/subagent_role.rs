@@ -111,10 +111,11 @@ impl SubagentRole {
             ));
         }
         if role.tools.len() > MAX_ROLE_TOOLS {
-            return Err(RuneError::too_large(
+            return Err(RuneError::too_many(
                 "role tools",
                 role.tools.len(),
                 MAX_ROLE_TOOLS,
+                "tools",
             ));
         }
         for (index, tool) in role.tools.iter().enumerate() {

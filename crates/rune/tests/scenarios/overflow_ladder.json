@@ -1,6 +1,6 @@
 {
   "prompt": "Read a.txt, b.txt, c.txt, d.txt and e.txt, one at a time.",
-  "workspace": "workspaces/six_files.json",
+  "workspace": "workspaces/six_large_files.json",
   "env": {
     "RUNE_CONTEXT_WINDOW": "200000"
   },
@@ -86,6 +86,7 @@
   ],
   "expect": {
     "exit_code": 0,
+    "prefix_rewrites": 3,
     "final_output": "Finished after compacting twice.",
     "any_request_contains": [
       "<conversation-checkpoint>"

@@ -4,7 +4,48 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ## Unreleased
 
+### Added
+
+- `shell` `interact` takes `until: "exit"` to wait for a running command to end
+  however much it prints meanwhile, instead of returning at its next output, so
+  a long build costs one call rather than one per burst of output.
+- A command left running as a shell session that ends while nothing waits on it
+  is announced to the model once, after its next tool result, with how much of
+  its output is unread.
+
+### Changed
+
+- An error for something too large now says by how much, such as "`content`
+  holds 5000 bytes, 904 over the limit of 4096", so the model knows how much to
+  cut. Limits on a number of things (questions, edits, plan steps, tool calls,
+  servers) count them in their own unit; they used to be reported as bytes.
+- In an editor session (`rune acp`), images attached to a prompt stay in the
+  conversation for later prompts instead of being dropped after the turn, so
+  every request extends the one before it and the provider's prompt cache is
+  not invalidated from the image onward. A session keeps up to 64 MiB of image
+  bytes in memory; the session log still holds only text.
+
 ### Fixed
+
+- Pruning and compaction could edit earlier turns that carry signed reasoning
+  (Anthropic, Gemini and Responses) in terminal sessions and in `ask` runs with
+  `--image`, which those providers reject: the provider wrappers that add image
+  bytes did not pass on whether a turn's reasoning is signed.
+- In an editor session, an image prompt that also used plan mode or a custom
+  command lost the plan mode note or the command's expansion for that turn.
+- Session exports, hook payloads and crash messages replaced every git commit
+  hash and SHA-256 digest with `[redacted]`, taking them for keys. Forty and
+  sixty-four digit lowercase hexadecimal names are now kept; keys found by
+  prefix, by name or header, by their shape (32 hexadecimal digits included),
+  and the configured credentials themselves are still redacted.
+- `rune ask` kept the instruction files it started with after compacting the
+  conversation, even when they had changed since: the lines saying they changed
+  went with the summarized turns, so the model went on with the old rules. A
+  compaction now reads them again, as an interactive session already did.
+- In an editor connection, one session could read, give input to or stop a
+  shell command another session had left running, and its error for an unknown
+  session listed the other sessions' commands. Each session now reaches only
+  its own.
 
 - The Windows install script adds its directory to the user's `PATH` and to
   the PowerShell session that ran it, so `rune` works straight away; it used to

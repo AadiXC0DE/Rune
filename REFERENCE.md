@@ -457,6 +457,16 @@ command that is only `apply_patch <<'EOF'` ... `EOF` (optionally after
 `cd <dir> && `) is applied as a patch, under the same policy as the edit
 tools, whichever tool is offered.
 
+A `shell` command still running when its call stops waiting (30 s by default,
+`yield_time_ms` up to 600 s) keeps running as a session the model can read
+with `action: "interact"`, give input, or stop. `wait_for` returns once the
+output matches a pattern, and `until: "exit"` waits for the command to end
+however much it prints meanwhile, so a long build costs one call. A session
+that ends while no call is waiting on it is announced once, in a
+`<context-update>` after the next tool result, with how much of its output is
+unread. In an editor connection each session's commands are its own: another
+session can neither read nor stop them.
+
 Models whose vendors publish sampling values get them: Qwen, Gemini, GLM 4.6
 and later, and MiniMax. Set `temperature` (0 to 2) in the user configuration
 (or `RUNE_TEMPERATURE`) to replace the default temperature. Claude, GPT and
@@ -1904,9 +1914,13 @@ image blocks with `data` containing standard base64 and `mimeType` set to
 `image/png`, `image/jpeg`, `image/gif`, or `image/webp`. Up to 16 images fit
 within the existing 8 MiB JSON frame limit, including base64 and framing.
 Images reach the session's selected model in block order, including retries
-and tool follow-ups. Image-only prompts are accepted. Image bytes are scoped
-to that prompt; later turns and loaded sessions retain only the prompt text
-(or `[Image attached]` for image-only prompts). Unsupported dialects return
+and tool follow-ups. Image-only prompts are accepted. Images stay in the
+conversation for later prompts, so each request repeats the bytes the one
+before it sent and a provider's prompt cache keeps working, until a compaction
+summarizes the turn that holds them. A session keeps at most 64 MiB of encoded
+image bytes; a prompt that would pass that is refused with `too_large`. The
+bytes live in memory only: the session log keeps the prompt text (or `[Image
+attached]` for image-only prompts), so a loaded session has none. Unsupported dialects return
 `data.code: "unsupported"` naming the dialect and `images` before submission.
 Audio, HTTP MCP, and SSE MCP support are false.
 Omitted client capabilities are treated as unsupported; Rune uses its own

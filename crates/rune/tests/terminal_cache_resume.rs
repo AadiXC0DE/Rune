@@ -29,6 +29,8 @@ fn a_resume_after_an_edit_keeps_the_cached_prefix() {
     let requests = provider.requests();
     assert_eq!(requests.len(), 2);
     assert_eq!(provider.prefix_breaks(), 0);
+    let rewrites = provider.prefix_rewrites();
+    assert!(rewrites.is_empty(), "{rewrites:?}");
     assert!(requests[1].body.contains("AGENTS.md changed on disk"));
     let messages = |index: usize| -> Vec<serde_json::Value> {
         let body: serde_json::Value =

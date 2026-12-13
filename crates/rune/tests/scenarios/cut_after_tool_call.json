@@ -1,0 +1,35 @@
+{
+  "prompt": "Bump the count in counter.txt.",
+  "workspace": "workspaces/counter.json",
+  "turns": [
+    {
+      "text": "Updating the count.",
+      "tool_calls": [
+        {
+          "id": "call_1",
+          "name": "edit_file",
+          "arguments": {
+            "path": "counter.txt",
+            "old_string": "count: 0",
+            "new_string": "count: 1"
+          }
+        }
+      ],
+      "cut_stream": {
+        "before_finish": true
+      }
+    },
+    {
+      "text": "The count is 1."
+    },
+    {
+      "text": "No check applies."
+    }
+  ],
+  "expect": {
+    "exit_code": 0,
+    "files": {
+      "counter.txt": "count: 1\n"
+    }
+  }
+}
