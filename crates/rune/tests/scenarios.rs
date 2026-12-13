@@ -550,7 +550,11 @@ fn question_nudge_off() {
 #[test]
 fn overflow_ladder() {
     // Two rejections in a row: each compacts toward a smaller target and the
-    // step is sent again.
+    // step is sent again. Each rejection teaches a window as large as the
+    // request it refused, so the files are large enough that the fixed part of
+    // a request (instructions and tool schemas) stays well under that window:
+    // with small files a few more schema bytes pushed the request after the
+    // second compaction past the early-compaction line, and a third followed.
     run_scenario("overflow_ladder");
 }
 
