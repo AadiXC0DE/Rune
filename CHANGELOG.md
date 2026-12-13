@@ -4,6 +4,15 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ## Unreleased
 
+### Added
+
+- `shell` `interact` takes `until: "exit"` to wait for a running command to end
+  however much it prints meanwhile, instead of returning at its next output, so
+  a long build costs one call rather than one per burst of output.
+- A command left running as a shell session that ends while nothing waits on it
+  is announced to the model once, after its next tool result, with how much of
+  its output is unread.
+
 ### Changed
 
 - In an editor session (`rune acp`), images attached to a prompt stay in the
@@ -20,6 +29,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
   bytes did not pass on whether a turn's reasoning is signed.
 - In an editor session, an image prompt that also used plan mode or a custom
   command lost the plan mode note or the command's expansion for that turn.
+- In an editor connection, one session could read, give input to or stop a
+  shell command another session had left running, and its error for an unknown
+  session listed the other sessions' commands. Each session now reaches only
+  its own.
 
 - The Windows install script adds its directory to the user's `PATH` and to
   the PowerShell session that ran it, so `rune` works straight away; it used to

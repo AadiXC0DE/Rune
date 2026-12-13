@@ -227,14 +227,46 @@ impl Registry {
             return Ok(ToolOutput::from_error(&err));
         }
 
-        match tool.call(arguments, context) {
-            Ok(output) => Ok(output),
+        let mut output = match tool.call(arguments, context) {
+            Ok(output) => output,
             // A tool that fails for an operational reason is also a tool error:
             // a missing file or a failed command is information the model needs.
-            Err(err) if !matches!(err.code(), ErrorCode::Cancelled) => {
-                Ok(ToolOutput::from_error(&err))
+            Err(err) if !matches!(err.code(), ErrorCode::Cancelled) => ToolOutput::from_error(&err),
+            Err(err) => return Err(err),
+        };
+        self.add_notices(&mut output, context);
+        Ok(output)
+    }
+
+    /// Ends `output` with what any tool has to tell the model, such as a
+    /// command left running that has since ended.
+    ///
+    /// The lines join the newest result, which keeps every earlier byte of
+    /// the conversation as it was, so the provider's cached prefix survives.
+    fn add_notices(&self, output: &mut ToolOutput, context: &ExecutionContext) {
+        let lines: Vec<String> = self
+            .tools
+            .values()
+            .flat_map(|tool| tool.notices(context))
+            .collect();
+        if lines.is_empty() {
+            return;
+        }
+        let mut block = String::from("<context-update>\n");
+        for line in &lines {
+            block.push_str(line);
+            block.push('\n');
+        }
+        block.push_str("</context-update>");
+        let append = |text: &mut String| {
+            if !text.is_empty() {
+                text.push_str("\n\n");
             }
-            Err(err) => Err(err),
+            text.push_str(&block);
+        };
+        append(&mut output.text);
+        if let Some(full) = output.full_text.as_mut() {
+            append(full);
         }
     }
 
@@ -294,6 +326,66 @@ mod tests {
             assert!(!self.fail_validation, "invalid calls must not execute");
             Err(self.error.clone())
         }
+    }
+
+    /// A tool with lines to report, each once, to the conversation named.
+    struct Announcing {
+        pending: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl Tool for Announcing {
+        fn name(&self) -> &'static str {
+            "announcing"
+        }
+        fn description(&self) -> &'static str {
+            "Answer ok."
+        }
+        fn input_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+        fn activity(&self) -> Activity {
+            Activity::Read
+        }
+        fn call(
+            &self,
+            _arguments: &serde_json::Value,
+            _context: &ExecutionContext,
+        ) -> Result<ToolOutput> {
+            Ok(ToolOutput::success("ok"))
+        }
+        fn notices(&self, context: &ExecutionContext) -> Vec<String> {
+            if context.owner() == Some("other") {
+                return Vec::new();
+            }
+            std::mem::take(&mut *self.pending.lock().expect("pending"))
+        }
+    }
+
+    #[test]
+    fn a_notice_joins_the_next_result_once_and_only_for_its_conversation() {
+        let mut registry = Registry::new();
+        registry
+            .insert(Box::new(Announcing {
+                pending: std::sync::Mutex::new(vec!["session 3 ended: exit 0".to_owned()]),
+            }))
+            .expect("register");
+        let context = ExecutionContext::new(camino::Utf8PathBuf::from("."));
+        let other = context.fork().with_owner("other");
+        let quiet = registry
+            .call("announcing", &serde_json::json!({}), &other)
+            .expect("a result");
+        assert_eq!(quiet.text, "ok");
+        let told = registry
+            .call("announcing", &serde_json::json!({}), &context)
+            .expect("a result");
+        assert_eq!(
+            told.text,
+            "ok\n\n<context-update>\nsession 3 ended: exit 0\n</context-update>"
+        );
+        let again = registry
+            .call("announcing", &serde_json::json!({}), &context)
+            .expect("a result");
+        assert_eq!(again.text, "ok");
     }
 
     #[test]

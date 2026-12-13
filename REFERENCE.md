@@ -457,6 +457,16 @@ command that is only `apply_patch <<'EOF'` ... `EOF` (optionally after
 `cd <dir> && `) is applied as a patch, under the same policy as the edit
 tools, whichever tool is offered.
 
+A `shell` command still running when its call stops waiting (30 s by default,
+`yield_time_ms` up to 600 s) keeps running as a session the model can read
+with `action: "interact"`, give input, or stop. `wait_for` returns once the
+output matches a pattern, and `until: "exit"` waits for the command to end
+however much it prints meanwhile, so a long build costs one call. A session
+that ends while no call is waiting on it is announced once, in a
+`<context-update>` after the next tool result, with how much of its output is
+unread. In an editor connection each session's commands are its own: another
+session can neither read nor stop them.
+
 Models whose vendors publish sampling values get them: Qwen, Gemini, GLM 4.6
 and later, and MiniMax. Set `temperature` (0 to 2) in the user configuration
 (or `RUNE_TEMPERATURE`) to replace the default temperature. Claude, GPT and

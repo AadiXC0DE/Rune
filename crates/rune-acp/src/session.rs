@@ -590,8 +590,12 @@ impl Sessions {
         let Some(session) = self.entries.get(&key) else {
             return Err(unknown_session(id));
         };
+        // The connection's tools serve every session, so each call names its
+        // session: a command one session left running is out of another's
+        // reach, and only its own session hears that it ended.
         let mut context = ExecutionContext::new(session.workspace.clone())
-            .with_output_cap(self.limits.get_usize(LimitName::MaxToolResultBytes));
+            .with_output_cap(self.limits.get_usize(LimitName::MaxToolResultBytes))
+            .with_owner(&session.id);
         for root in &session.additional_roots {
             context = context.with_root(root.clone());
         }
@@ -1277,6 +1281,14 @@ mod tests {
         let snapshot = sessions.snapshot(&id).expect("snapshot");
         assert!(snapshot.history.is_empty());
         assert_eq!(snapshot.config.model, "test/model");
+        // The connection's tools are shared, so each session's calls carry its
+        // id and a command one session runs stays out of another's reach.
+        assert_eq!(snapshot.context.owner(), Some(id.as_str()));
+        let other = sessions.create(Vec::new()).expect("a second session");
+        assert_eq!(
+            sessions.snapshot(&other).expect("snapshot").context.owner(),
+            Some(other.as_str())
+        );
     }
 
     #[test]
