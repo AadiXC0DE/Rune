@@ -17,7 +17,7 @@ def run_fixture(ask, mode):
     expected_error = {
         "absent": "there is no tool named `vision`",
         "outside": "path_outside_workspace",
-        "oversized": "limit is 8388608",
+        "oversized": "1 over the limit of 8388608",
         "attached": "session image IDs are unavailable",
         "incomplete": "did not complete",
     }.get(mode)
