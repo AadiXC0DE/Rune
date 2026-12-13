@@ -6,6 +6,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Fixed
 
+- Pruning and compaction could edit earlier turns that carry signed reasoning
+  (Anthropic, Gemini and Responses) in terminal sessions and in `ask` runs with
+  `--image`, which those providers reject: the provider wrappers that add image
+  bytes did not pass on whether a turn's reasoning is signed.
 - The Windows install script adds its directory to the user's `PATH` and to
   the PowerShell session that ran it, so `rune` works straight away; it used to
   print a command for you to run. `RUNE_NO_MODIFY_PATH=1` keeps the old

@@ -248,6 +248,14 @@ impl Provider for ImageRequest {
         self.dialect.validate(plan)
     }
 
+    fn models_path(&self) -> Option<&'static str> {
+        self.dialect.models_path()
+    }
+
+    fn replay_is_signed(&self, replay: &str) -> bool {
+        self.dialect.replay_is_signed(replay)
+    }
+
     fn build_request(&self, plan: &RequestPlan) -> Result<serde_json::Value> {
         let mut body = self.dialect.build_request(plan)?;
         let url = format!("data:{};base64,{}", self.image.media_type, self.image.data);
@@ -291,6 +299,20 @@ impl Provider for ImageRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_image_request_forwards_every_method_but_the_body_it_rewrites() {
+        let dropped = rune_net::provider::forwarding::unforwarded(|dialect| {
+            Box::new(ImageRequest {
+                dialect,
+                image: EncodedImage {
+                    media_type: "image/png".to_owned(),
+                    data: "AAAA".to_owned(),
+                },
+            })
+        });
+        assert_eq!(dropped, vec!["build_request"]);
+    }
 
     #[test]
     fn helper_requests_embed_real_image_bytes_in_each_provider_dialect() {

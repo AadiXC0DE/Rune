@@ -160,6 +160,9 @@ impl Provider for AttachedProvider {
     fn validate(&self, plan: &RequestPlan) -> Result<()> {
         self.dialect.validate(plan)
     }
+    fn replay_is_signed(&self, replay: &str) -> bool {
+        self.dialect.replay_is_signed(replay)
+    }
     fn build_request(&self, plan: &RequestPlan) -> Result<serde_json::Value> {
         let mut hydrated = plan.clone();
         hydrated.image_data.extend(self.data.clone());
@@ -210,6 +213,9 @@ impl Provider for SharedImages {
     }
     fn validate(&self, plan: &RequestPlan) -> Result<()> {
         self.dialect.validate(plan)
+    }
+    fn replay_is_signed(&self, replay: &str) -> bool {
+        self.dialect.replay_is_signed(replay)
     }
     fn build_request(&self, plan: &RequestPlan) -> Result<serde_json::Value> {
         let data = self
@@ -288,6 +294,24 @@ impl ToolImages {
 mod tests {
     use super::*;
     use rune_net::message::Message;
+
+    #[test]
+    fn the_attachment_wrappers_forward_every_provider_method() {
+        let attached = rune_net::provider::forwarding::unforwarded(|dialect| {
+            Box::new(AttachedProvider {
+                dialect,
+                data: BTreeMap::new(),
+            })
+        });
+        assert!(attached.is_empty(), "AttachedProvider drops {attached:?}");
+        let shared = rune_net::provider::forwarding::unforwarded(|dialect| {
+            Box::new(SharedImages {
+                dialect,
+                data: SessionImages::default(),
+            })
+        });
+        assert!(shared.is_empty(), "SharedImages drops {shared:?}");
+    }
 
     const PNG: &[u8] = include_bytes!("../tests/fixtures/attachment.png");
 

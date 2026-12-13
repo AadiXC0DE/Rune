@@ -514,6 +514,231 @@ pub fn summarize_plan(plan: &RequestPlan) -> serde_json::Value {
     })
 }
 
+/// A check that a provider wrapper forwards every method to the dialect it
+/// wraps.
+///
+/// A wrapper that only adds request data, such as image bytes, must answer
+/// every other question exactly as its dialect does. A method it does not
+/// forward falls back to the trait's default without any error: a wrapper
+/// that missed `replay_is_signed` once let signed reasoning be edited. The
+/// probe answers each method in a way no default does, so a missed method is
+/// named here.
+#[doc(hidden)]
+pub mod forwarding {
+    use super::{Effort, Limit, Provider, ProviderCapabilities, RequestPlan, Result, Routing};
+    use super::{RuneError, StreamReducer, ToolStreaming};
+    use crate::stream::{FinishReason, ProviderEvent, Usage};
+
+    /// The reply the probe's reducers give, which names the reducer.
+    struct ProbeReducer(&'static str);
+
+    impl StreamReducer for ProbeReducer {
+        fn apply(&mut self, _payload: Option<&str>, _out: &mut Vec<ProviderEvent>) -> Result<()> {
+            Ok(())
+        }
+        fn is_finished(&self) -> bool {
+            true
+        }
+        fn usage(&self) -> Usage {
+            Usage::default()
+        }
+        fn finish(&self) -> Result<FinishReason> {
+            Err(RuneError::new(super::ErrorCode::Internal, self.0))
+        }
+    }
+
+    /// A dialect whose every answer differs from the trait's default.
+    struct Probe;
+
+    const SIGNED: &str = "probe-signed-replay";
+
+    impl Provider for Probe {
+        fn name(&self) -> &'static str {
+            "probe"
+        }
+        fn build_request(&self, plan: &RequestPlan) -> Result<serde_json::Value> {
+            Ok(serde_json::json!({ "probe": plan.model }))
+        }
+        fn request_path(&self) -> &'static str {
+            "/probe/request"
+        }
+        fn completion_path(&self, plan: &RequestPlan) -> Result<String> {
+            Ok(format!("/probe/completion/{}", plan.model))
+        }
+        fn models_path(&self) -> Option<&'static str> {
+            Some("/probe/models")
+        }
+        fn reducer(&self) -> Box<dyn StreamReducer> {
+            Box::new(ProbeReducer("probe reducer"))
+        }
+        fn reducer_for(&self, _plan: &RequestPlan) -> Box<dyn StreamReducer> {
+            Box::new(ProbeReducer("probe reducer for a plan"))
+        }
+        fn extra_headers(&self) -> Vec<(&'static str, String)> {
+            vec![("x-probe", "1".to_owned())]
+        }
+        fn capabilities(&self) -> ProviderCapabilities {
+            ProviderCapabilities {
+                efforts: &[Effort::Auto, Effort::High],
+                images: true,
+                tool_streaming: ToolStreaming::CompleteCalls,
+                fast_mode: true,
+                requires_output_ceiling: true,
+            }
+        }
+        fn validate(&self, _plan: &RequestPlan) -> Result<()> {
+            Err(RuneError::new(
+                super::ErrorCode::Internal,
+                "probe validation",
+            ))
+        }
+        fn limits(&self) -> Limit {
+            let mut limit = Limit::default();
+            limit.max_events = limit.max_events.saturating_add(7);
+            limit
+        }
+        fn routing(&self) -> Routing {
+            Routing::Supported
+        }
+        fn replay_is_signed(&self, replay: &str) -> bool {
+            replay == SIGNED
+        }
+    }
+
+    /// Every observable answer of a provider, for one plan.
+    fn answers(provider: &dyn Provider) -> Vec<(&'static str, String)> {
+        let plan = RequestPlan::new("probe-model");
+        let reducer = |reducer: Box<dyn StreamReducer>| format!("{:?}", reducer.finish().err());
+        vec![
+            ("name", provider.name().to_owned()),
+            (
+                "build_request",
+                format!("{:?}", provider.build_request(&plan).ok()),
+            ),
+            ("request_path", provider.request_path().to_owned()),
+            (
+                "completion_path",
+                format!("{:?}", provider.completion_path(&plan).ok()),
+            ),
+            ("models_path", format!("{:?}", provider.models_path())),
+            ("reducer", reducer(provider.reducer())),
+            ("reducer_for", reducer(provider.reducer_for(&plan))),
+            ("extra_headers", format!("{:?}", provider.extra_headers())),
+            ("capabilities", format!("{:?}", provider.capabilities())),
+            ("validate", format!("{:?}", provider.validate(&plan).err())),
+            ("limits", format!("{:?}", provider.limits())),
+            ("routing", format!("{:?}", provider.routing())),
+            (
+                "replay_is_signed",
+                format!("{:?}", provider.replay_is_signed(SIGNED)),
+            ),
+        ]
+    }
+
+    /// Returns the methods `wrap` answers differently from the dialect it
+    /// wraps, which is empty for a wrapper that forwards everything.
+    pub fn unforwarded(
+        wrap: impl FnOnce(Box<dyn Provider>) -> Box<dyn Provider>,
+    ) -> Vec<&'static str> {
+        let wrapped = wrap(Box::new(Probe));
+        answers(&Probe)
+            .into_iter()
+            .zip(answers(wrapped.as_ref()))
+            .filter(|((_, direct), (_, through))| direct != through)
+            .map(|((method, _), _)| method)
+            .collect()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Forwards everything but one method, as a wrapper might by mistake.
+        struct Forgetful(Box<dyn Provider>);
+
+        impl Provider for Forgetful {
+            fn name(&self) -> &'static str {
+                self.0.name()
+            }
+            fn build_request(&self, plan: &RequestPlan) -> Result<serde_json::Value> {
+                self.0.build_request(plan)
+            }
+            fn request_path(&self) -> &'static str {
+                self.0.request_path()
+            }
+            fn completion_path(&self, plan: &RequestPlan) -> Result<String> {
+                self.0.completion_path(plan)
+            }
+            fn models_path(&self) -> Option<&'static str> {
+                self.0.models_path()
+            }
+            fn reducer(&self) -> Box<dyn StreamReducer> {
+                self.0.reducer()
+            }
+            fn reducer_for(&self, plan: &RequestPlan) -> Box<dyn StreamReducer> {
+                self.0.reducer_for(plan)
+            }
+            fn extra_headers(&self) -> Vec<(&'static str, String)> {
+                self.0.extra_headers()
+            }
+            fn capabilities(&self) -> ProviderCapabilities {
+                self.0.capabilities()
+            }
+            fn validate(&self, plan: &RequestPlan) -> Result<()> {
+                self.0.validate(plan)
+            }
+            fn limits(&self) -> Limit {
+                self.0.limits()
+            }
+            fn routing(&self) -> Routing {
+                self.0.routing()
+            }
+        }
+
+        #[test]
+        fn a_wrapper_that_forgets_a_method_is_named() {
+            assert_eq!(
+                unforwarded(|inner| Box::new(Forgetful(inner))),
+                vec!["replay_is_signed"]
+            );
+        }
+
+        #[test]
+        fn every_defaulted_method_is_detected() {
+            struct Same(Box<dyn Provider>);
+            impl Provider for Same {
+                fn name(&self) -> &'static str {
+                    "probe"
+                }
+                fn build_request(&self, plan: &RequestPlan) -> Result<serde_json::Value> {
+                    self.0.build_request(plan)
+                }
+                fn request_path(&self) -> &'static str {
+                    self.0.request_path()
+                }
+                fn reducer(&self) -> Box<dyn StreamReducer> {
+                    self.0.reducer()
+                }
+            }
+            // Every defaulted method differs from the probe's answer.
+            assert_eq!(
+                unforwarded(|inner| Box::new(Same(inner))),
+                vec![
+                    "completion_path",
+                    "models_path",
+                    "reducer_for",
+                    "extra_headers",
+                    "capabilities",
+                    "validate",
+                    "limits",
+                    "routing",
+                    "replay_is_signed",
+                ]
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod routing_tests {
     use super::*;
