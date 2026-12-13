@@ -20099,13 +20099,28 @@ mod tests {
         *host.approval_requests.lock().expect("lock") = Some(requests);
         std::thread::scope(|scope| {
             let worker = scope.spawn(|| host.decide("shell", Some("touch AUDIT_SHELL_OK")));
-            let _request = pending
+            let request = pending
                 .recv_timeout(std::time::Duration::from_secs(2))
                 .expect("approval request");
             host.cancellation.cancel();
             let (answer, reason) = worker.join().expect("worker");
             assert_eq!(answer, Outcome::Deny);
             assert!(reason.contains("cancelled"), "{reason}");
+            // An answer given after the cancel reaches nothing: each request
+            // has its own reply channel, so it can never approve a later call.
+            assert!(
+                request
+                    .answer
+                    .send(ApprovalOutcome::RememberForSession.into())
+                    .is_err()
+            );
+            assert!(
+                !host
+                    .grants
+                    .lock()
+                    .expect("grants")
+                    .allows("shell", "touch AUDIT_SHELL_OK")
+            );
         });
     }
 
