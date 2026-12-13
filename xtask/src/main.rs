@@ -46,6 +46,9 @@ mod targets {
     /// Largest accepted advertised tool schema set, in bytes.
     pub const MAX_TOOL_BYTES: usize = rune_core::budget::TOOL_SCHEMA_CEILING_BYTES;
 
+    /// Largest accepted schema of a single advertised tool, in bytes.
+    pub const MAX_SINGLE_TOOL_BYTES: usize = rune_core::budget::TOOL_SCHEMA_SINGLE_CEILING_BYTES;
+
     /// Divisor used to turn prompt bytes into an estimated token count.
     ///
     /// Four is the estimator's working bytes-per-token figure, not a tokenizer:
@@ -1093,13 +1096,57 @@ fn check_tools(binary: &Path) -> Result<(), String> {
         "tool bytes    {bytes} bytes over {count} tools ({tokens} estimated tokens, budget {})",
         targets::MAX_TOOL_BYTES
     );
+    let largest = largest_tools(&text);
+    let shown: Vec<String> = largest
+        .iter()
+        .take(5)
+        .map(|(name, size)| format!("{name} {size}"))
+        .collect();
+    println!(
+        "largest tools {} (budget {} each)",
+        shown.join(", "),
+        targets::MAX_SINGLE_TOOL_BYTES
+    );
     if bytes > targets::MAX_TOOL_BYTES {
         return Err(format!(
             "advertised tool schemas exceed the {} byte ceiling",
             targets::MAX_TOOL_BYTES
         ));
     }
+    let over: Vec<String> = largest
+        .iter()
+        .filter(|(_, size)| *size > targets::MAX_SINGLE_TOOL_BYTES)
+        .map(|(name, size)| {
+            format!(
+                "`{name}` is {size} bytes, {} over",
+                size.saturating_sub(targets::MAX_SINGLE_TOOL_BYTES)
+            )
+        })
+        .collect();
+    if !over.is_empty() {
+        return Err(format!(
+            "tool schemas exceed the {} byte ceiling for one tool: {}",
+            targets::MAX_SINGLE_TOOL_BYTES,
+            over.join("; ")
+        ));
+    }
     Ok(())
+}
+
+/// Each tool's name and schema size, largest first, from one schema per line.
+fn largest_tools(text: &str) -> Vec<(String, usize)> {
+    let mut sizes: Vec<(String, usize)> = text
+        .lines()
+        .map(|line| {
+            let name = serde_json::from_str::<serde_json::Value>(line)
+                .ok()
+                .and_then(|value| value.get("name")?.as_str().map(str::to_owned))
+                .unwrap_or_else(|| "unnamed".to_owned());
+            (name, line.len())
+        })
+        .collect();
+    sizes.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+    sizes
 }
 
 /// Replays the `fix_one_file` scenario and enforces the request-shape ceilings.
@@ -1875,6 +1922,15 @@ mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
     use super::*;
+
+    #[test]
+    fn tools_are_listed_largest_first_by_name() {
+        let text = "{\"name\":\"small\"}\n{\"name\":\"larger_one\",\"x\":1}\nnot json\n";
+        let sizes = largest_tools(text);
+        assert_eq!(sizes[0].0, "larger_one");
+        assert_eq!(sizes[1].0, "small");
+        assert_eq!(sizes[2], ("unnamed".to_owned(), "not json".len()));
+    }
 
     #[test]
     fn cache_failures_name_each_mismatch() {

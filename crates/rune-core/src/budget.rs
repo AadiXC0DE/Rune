@@ -691,6 +691,13 @@ pub const PROMPT_CEILING_BYTES: usize = 6 * 1024;
 /// The web tools, offered by default, take about 840 bytes of it.
 pub const TOOL_SCHEMA_CEILING_BYTES: usize = 9 * 1024;
 
+/// Largest accepted size of one advertised tool schema, in bytes.
+///
+/// The total ceiling lets one tool grow while others shrink; this keeps any
+/// single tool's description and schema short, with longer guidance left to
+/// the result of a call, which joins the conversation only when it is used.
+pub const TOOL_SCHEMA_SINGLE_CEILING_BYTES: usize = 1536;
+
 /// Share of a model's context window the skill catalog may occupy, as a percent.
 const SKILL_CATALOG_WINDOW_PERCENT: u64 = 2;
 
