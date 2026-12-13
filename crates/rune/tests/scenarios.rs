@@ -14,6 +14,7 @@ const SCENARIOS: &[&str] = &[
     "run_counters",
     "text_tool_call",
     "compaction_keeps_instructions",
+    "compaction_latest_instructions",
     "unknown_tool",
     "malformed_arguments",
     "shell_without_action",
@@ -494,6 +495,29 @@ fn ask_compacts() {
         .sum();
     let result = report.result.expect("a result");
     assert_eq!(result["usage"]["input_tokens"], billed, "{result}");
+}
+
+#[test]
+fn compaction_latest_instructions() {
+    // The instruction file is changed twice during the run. Before the
+    // compaction the prefix keeps the version the run started with, so the
+    // cache survives, and each change arrives as a line saying the file
+    // changed. After it, the request carries the latest version only: no
+    // earlier version and no line about a change the prefix now holds.
+    let report = run_scenario("compaction_latest_instructions");
+    let result = report.result.expect("a result");
+    assert_eq!(result["counters"]["compactions"], 1, "{result}");
+    let first = &report.requests[0].body;
+    assert!(
+        first.contains("rule-version-one"),
+        "the run starts with the first version"
+    );
+    let last = &report.requests.last().expect("a request").body;
+    assert!(last.contains("<conversation-checkpoint>"), "{last}");
+    assert!(last.contains("rule-version-three"), "{last}");
+    assert!(!last.contains("rule-version-one"), "{last}");
+    assert!(!last.contains("rule-version-two"), "{last}");
+    assert!(!last.contains("AGENTS.md changed on disk"), "{last}");
 }
 
 #[test]

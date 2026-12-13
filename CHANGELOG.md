@@ -29,6 +29,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
   bytes did not pass on whether a turn's reasoning is signed.
 - In an editor session, an image prompt that also used plan mode or a custom
   command lost the plan mode note or the command's expansion for that turn.
+- `rune ask` kept the instruction files it started with after compacting the
+  conversation, even when they had changed since: the lines saying they changed
+  went with the summarized turns, so the model went on with the old rules. A
+  compaction now reads them again, as an interactive session already did.
 - In an editor connection, one session could read, give input to or stop a
   shell command another session had left running, and its error for an unknown
   session listed the other sessions' commands. Each session now reaches only
