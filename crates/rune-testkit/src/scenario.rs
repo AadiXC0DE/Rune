@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-use crate::scripted::{RecordedRequest, ScriptedProvider, Turn};
+use crate::scripted::{RecordedRequest, Rewrite, ScriptedProvider, Turn};
 
 /// A loaded scenario.
 #[derive(Clone, Debug)]
@@ -85,6 +85,12 @@ pub struct Expect {
     /// Exact prefix break count.
     #[serde(default)]
     pub prefix_breaks: Option<usize>,
+    /// Exact count of requests that did more than append to the previous one.
+    /// Absent means none: every request must extend the one before it, and a
+    /// scenario whose run rewrites the conversation on purpose, such as by
+    /// compacting it, states how many times.
+    #[serde(default)]
+    pub prefix_rewrites: Option<usize>,
     /// Text that a request body must contain.
     #[serde(default)]
     pub request_contains: Vec<RequestContains>,
@@ -208,6 +214,8 @@ pub struct Report {
     pub requests: Vec<RecordedRequest>,
     /// The provider's prefix break count.
     pub prefix_breaks: usize,
+    /// Every request that did more than append to the previous one.
+    pub prefix_rewrites: Vec<Rewrite>,
     /// Contents of every path named in `expect.files`.
     pub files: BTreeMap<String, Option<String>>,
     /// The workspace path the child ran in.
@@ -390,6 +398,7 @@ pub fn run_wrapped(
 
     let requests = provider.requests();
     let prefix_breaks = provider.prefix_breaks();
+    let prefix_rewrites = provider.prefix_rewrites();
     drop(provider);
 
     Report {
@@ -399,6 +408,7 @@ pub fn run_wrapped(
         stderr,
         requests,
         prefix_breaks,
+        prefix_rewrites,
         files,
         workspace_dir: workspace.to_string_lossy().into_owned(),
         timed_out,
@@ -543,6 +553,19 @@ pub fn check(scenario: &Scenario, report: &Report) -> Vec<String> {
         failures.push(format!(
             "prefix_breaks: expected {want}, found {}",
             report.prefix_breaks
+        ));
+    }
+    let want = expect.prefix_rewrites.unwrap_or(0);
+    if report.prefix_rewrites.len() != want {
+        let found: Vec<String> = report
+            .prefix_rewrites
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        failures.push(format!(
+            "prefix_rewrites: expected {want}, found {}\n{}",
+            report.prefix_rewrites.len(),
+            found.join("\n")
         ));
     }
     for text in &expect.any_request_contains {
@@ -705,6 +728,30 @@ mod tests {
     }
 
     #[test]
+    fn a_prefix_rewrite_fails_unless_the_scenario_declares_it() {
+        let rewrite = Rewrite {
+            request: 2,
+            offset: 7,
+            before: "was".to_owned(),
+            after: "now".to_owned(),
+        };
+        let report = Report {
+            prefix_rewrites: vec![rewrite],
+            ..Report::default()
+        };
+        let strict = load_inline(r#"{"prompt":"p","turns":[]}"#);
+        let failures = check(&strict, &report);
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(
+            failures[0].contains("request 2 rewrote the prefix"),
+            "{failures:?}"
+        );
+        let declared = load_inline(r#"{"prompt":"p","turns":[],"expect":{"prefix_rewrites":1}}"#);
+        assert!(check(&declared, &report).is_empty());
+        assert_eq!(check(&declared, &Report::default()).len(), 1);
+    }
+
+    #[test]
     fn any_request_contains_needs_one_matching_body() {
         let mut scenario = load_inline(
             r#"{"prompt":"p","turns":[],"expect":{"any_request_contains":["needle"]}}"#,
@@ -716,6 +763,7 @@ mod tests {
             prompt_tokens: 0,
             cached_tokens: 0,
             completion_tokens: 0,
+            rewrite: None,
         };
         let mut report = Report {
             requests: vec![request("hay"), request("more hay")],
@@ -740,6 +788,7 @@ mod tests {
             prompt_tokens,
             cached_tokens: 0,
             completion_tokens: 0,
+            rewrite: None,
         };
         let mut report = Report {
             requests: vec![request(90), request(100)],
@@ -766,6 +815,7 @@ mod tests {
             prompt_tokens: 0,
             cached_tokens: 0,
             completion_tokens: 0,
+            rewrite: None,
         };
         let other = r#"{"messages":[{"role":"tool","tool_call_id":"w2","content":"refused"}]}"#;
         let mut report = Report {
@@ -790,6 +840,7 @@ mod tests {
             prompt_tokens: 0,
             cached_tokens: 0,
             completion_tokens: 0,
+            rewrite: None,
         };
         let mut report = Report {
             requests: vec![request("nothing to see")],
@@ -820,6 +871,7 @@ mod tests {
             prompt_tokens: 0,
             cached_tokens: 0,
             completion_tokens: 0,
+            rewrite: None,
         };
         let mut report = Report {
             requests: vec![request(r#"{"messages":[{"reasoning_content":"look"}]}"#)],

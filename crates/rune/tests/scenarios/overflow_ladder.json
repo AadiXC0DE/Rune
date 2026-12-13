@@ -86,6 +86,7 @@
   ],
   "expect": {
     "exit_code": 0,
+    "prefix_rewrites": 3,
     "final_output": "Finished after compacting twice.",
     "any_request_contains": [
       "<conversation-checkpoint>"

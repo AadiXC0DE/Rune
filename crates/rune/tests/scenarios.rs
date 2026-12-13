@@ -1098,6 +1098,9 @@ fn prune_long_run() {
                 request: 61,
                 text: "removed to save context".to_owned(),
             }],
+            // Old reads become receipts once, in one batch, and the run
+            // appends from there: one rewrite, not one per step.
+            prefix_rewrites: Some(1),
             ..Expect::default()
         },
     };
@@ -1196,6 +1199,8 @@ fn checkpoint_same_prefix() {
                     text: "<conversation-checkpoint>".to_owned(),
                 },
             ],
+            // Request 7 starts from the checkpoint: the one rewrite, on purpose.
+            prefix_rewrites: Some(1),
             ..Expect::default()
         },
     };

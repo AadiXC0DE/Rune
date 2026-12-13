@@ -82,6 +82,7 @@
   ],
   "expect": {
     "exit_code": 0,
+    "prefix_rewrites": 1,
     "prefix_breaks": 1,
     "any_request_contains": [
       "<conversation-checkpoint>"

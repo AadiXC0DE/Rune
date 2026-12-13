@@ -20,6 +20,9 @@
 //!   capped at `prompt_tokens`. The first request has none.
 //! - A prefix break is a request whose predecessor had at least 1,000 prompt
 //!   tokens and whose cached share is under one half.
+//! - A prefix rewrite is stricter: a request whose key does not start with the
+//!   previous key less its closing bracket, so it did more than append to the
+//!   conversation the previous request sent. Size does not matter.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -180,6 +183,31 @@ pub struct RecordedRequest {
     pub cached_tokens: u64,
     /// Completion tokens reported for this request.
     pub completion_tokens: u64,
+    /// Where this request stopped appending to the previous one, if it did.
+    pub rewrite: Option<Rewrite>,
+}
+
+/// A request that changed bytes the previous request had already sent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rewrite {
+    /// The request's position, counting from one.
+    pub request: usize,
+    /// Byte offset of the first difference in the prefix key.
+    pub offset: usize,
+    /// The previous key from shortly before the difference.
+    pub before: String,
+    /// This request's key from the same place.
+    pub after: String,
+}
+
+impl std::fmt::Display for Rewrite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "request {} rewrote the prefix at byte {}:\n  was: {}\n  now: {}",
+            self.request, self.offset, self.before, self.after
+        )
+    }
 }
 
 #[derive(Debug, Default)]
@@ -189,6 +217,8 @@ struct State {
     used: Vec<bool>,
     requests: Vec<RecordedRequest>,
     previous_key: Option<String>,
+    /// The tools part and the prefix key of every request so far, in order.
+    earlier_keys: Vec<(String, String)>,
     keep_bodies: bool,
 }
 
@@ -272,6 +302,15 @@ impl ScriptedProvider {
             .map_or_else(|_| Vec::new(), |state| state.requests.clone())
     }
 
+    /// Every request that did more than append to the previous one.
+    #[must_use]
+    pub fn prefix_rewrites(&self) -> Vec<Rewrite> {
+        self.requests()
+            .into_iter()
+            .filter_map(|request| request.rewrite)
+            .collect()
+    }
+
     /// How many requests broke the prefix after a large one.
     #[must_use]
     pub fn prefix_breaks(&self) -> usize {
@@ -315,6 +354,81 @@ fn prefix_key(body: &str) -> String {
 
 fn common_prefix(a: &str, b: &str) -> usize {
     a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count()
+}
+
+/// Bytes of context shown on each side of a rewrite.
+const REWRITE_CONTEXT: usize = 120;
+
+/// The rewrite `current` makes of `previous`, if it does more than append.
+///
+/// The previous key ends with the closing bracket of its message list, which
+/// an appended message replaces with a comma, so that bracket is not counted.
+fn rewrite_of(previous: &str, current: &str, request: usize) -> Option<Rewrite> {
+    let kept = previous.strip_suffix(']').unwrap_or(previous);
+    if current.starts_with(kept) {
+        return None;
+    }
+    let offset = common_prefix(kept, current);
+    let start = floor_boundary(previous, offset.saturating_sub(REWRITE_CONTEXT / 2));
+    let excerpt = |text: &str| {
+        let end = floor_boundary(text, start.saturating_add(REWRITE_CONTEXT).min(text.len()));
+        text.get(start..end).unwrap_or_default().to_owned()
+    };
+    Some(Rewrite {
+        request,
+        offset,
+        before: excerpt(previous),
+        after: excerpt(current),
+    })
+}
+
+/// The rewrite `current` makes of its own stream, if it does more than append.
+///
+/// A stream is the requests that advertise the same tools. A side request with
+/// a tool list of its own, such as a summarizer or a reviewer, starts a stream
+/// rather than rewriting the conversation.
+///
+/// Within a stream a request must extend the one before it. The one exception
+/// is a fork: when the previous request was itself one step branched off the
+/// request before it, such as a check sent between two steps, the conversation
+/// may continue from that earlier request, whose bytes are still cached.
+/// Extending some older request is not enough, since every request extends the
+/// first one.
+fn rewrite_in_stream(
+    earlier: &[(String, String)],
+    tools: &str,
+    current: &str,
+    request: usize,
+) -> Option<Rewrite> {
+    let mut stream = earlier
+        .iter()
+        .rev()
+        .filter(|(earlier_tools, _)| earlier_tools == tools)
+        .map(|(_, key)| key);
+    let previous = stream.next()?;
+    let rewrite = rewrite_of(previous, current, request)?;
+    let forked = stream.next().is_some_and(|before| {
+        rewrite_of(before, previous, request).is_none()
+            && rewrite_of(before, current, request).is_none()
+    });
+    (!forked).then_some(rewrite)
+}
+
+/// The compact JSON of a body's `tools`, or `[]`, which names its stream.
+fn tools_key(body: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| value.get("tools").map(serde_json::Value::to_string))
+        .unwrap_or_else(|| "[]".to_owned())
+}
+
+/// The largest character boundary of `text` at or below `index`.
+fn floor_boundary(text: &str, index: usize) -> usize {
+    let mut index = index.min(text.len());
+    while !text.is_char_boundary(index) {
+        index = index.saturating_sub(1);
+    }
+    index
 }
 
 /// Serves one connection.
@@ -396,6 +510,14 @@ fn serve(stream: TcpStream, state: &Arc<Mutex<State>>) -> std::io::Result<()> {
         let cached_tokens = guard.previous_key.as_ref().map_or(0, |previous| {
             ceil_quarter(common_prefix(previous, &key)).min(prompt_tokens)
         });
+        let tools = tools_key(&body);
+        let rewrite = rewrite_in_stream(
+            &guard.earlier_keys,
+            &tools,
+            &key,
+            guard.requests.len().saturating_add(1),
+        );
+        guard.earlier_keys.push((tools, key.clone()));
         guard.previous_key = Some(key);
         let kept = if guard.keep_bodies {
             body
@@ -409,6 +531,7 @@ fn serve(stream: TcpStream, state: &Arc<Mutex<State>>) -> std::io::Result<()> {
             prompt_tokens,
             cached_tokens,
             completion_tokens,
+            rewrite,
         });
         match turn {
             Some(turn) => (Ok(turn), (prompt_tokens, completion_tokens, cached_tokens)),
@@ -664,5 +787,126 @@ mod tests {
         let (_, body) = post(&provider, "{}");
         assert!(body.contains("first"), "{body}");
         assert_eq!(provider.request_count(), 1);
+    }
+
+    #[test]
+    fn appending_a_message_is_not_a_rewrite() {
+        let previous = r#"[][{"role":"user","content":"a"}]"#;
+        let current = r#"[][{"role":"user","content":"a"},{"role":"assistant","content":"b"}]"#;
+        assert_eq!(rewrite_of(previous, current, 2), None);
+        assert_eq!(rewrite_of(previous, previous, 2), None);
+    }
+
+    #[test]
+    fn changing_an_earlier_byte_is_a_rewrite_that_says_where() {
+        let previous =
+            r#"[][{"role":"system","content":"rules v1"},{"role":"user","content":"a"}]"#;
+        let current = r#"[][{"role":"system","content":"rules v2"},{"role":"user","content":"a"}]"#;
+        let rewrite = rewrite_of(previous, current, 3).expect("a rewrite");
+        assert_eq!(rewrite.request, 3);
+        assert_eq!(rewrite.offset, previous.find("v1").expect("v1") + 1);
+        assert!(rewrite.before.contains("rules v1"), "{rewrite}");
+        assert!(rewrite.after.contains("rules v2"), "{rewrite}");
+        assert!(
+            rewrite
+                .to_string()
+                .starts_with("request 3 rewrote the prefix at byte")
+        );
+    }
+
+    #[test]
+    fn dropping_a_message_is_a_rewrite() {
+        let previous = r#"[][{"role":"user","content":"a"},{"role":"user","content":"image"}]"#;
+        let current = r#"[][{"role":"user","content":"a"}]"#;
+        assert!(rewrite_of(previous, current, 2).is_some());
+    }
+
+    #[test]
+    fn excerpts_stay_on_character_boundaries() {
+        let previous = format!("[][{{\"content\":\"{}x\"}}]", "\u{e9}".repeat(100));
+        let current = format!("[][{{\"content\":\"{}y\"}}]", "\u{e9}".repeat(100));
+        let rewrite = rewrite_of(&previous, &current, 2).expect("a rewrite");
+        assert!(rewrite.before.contains('x'), "{rewrite}");
+        assert!(rewrite.after.contains('y'), "{rewrite}");
+    }
+
+    #[test]
+    fn a_side_request_with_other_tools_starts_its_own_stream() {
+        let main = |messages: &str| {
+            (
+                r#"[{"name":"read"}]"#.to_owned(),
+                format!(r#"[{{"name":"read"}}]{messages}"#),
+            )
+        };
+        let first = main(r#"[{"role":"user","content":"a"}]"#);
+        let side = (
+            "[]".to_owned(),
+            r#"[][{"role":"user","content":"summarize"}]"#.to_owned(),
+        );
+        assert_eq!(
+            rewrite_in_stream(std::slice::from_ref(&first), &side.0, &side.1, 2),
+            None
+        );
+        let next = main(r#"[{"role":"user","content":"a"},{"role":"assistant","content":"b"}]"#);
+        assert_eq!(
+            rewrite_in_stream(&[first.clone(), side], &next.0, &next.1, 3),
+            None
+        );
+        let compacted = main(r#"[{"role":"user","content":"checkpoint"}]"#);
+        let rewrite = rewrite_in_stream(&[first, next], &compacted.0, &compacted.1, 4)
+            .expect("a compaction rewrites its stream");
+        assert_eq!(rewrite.request, 4);
+    }
+
+    #[test]
+    fn a_step_after_a_fork_extends_the_request_before_the_fork() {
+        let tools = r#"[{"name":"read"}]"#.to_owned();
+        let key = |messages: &str| format!("{tools}{messages}");
+        let base = key(r#"[{"role":"user","content":"a"},{"role":"assistant","content":"b"}]"#);
+        let judge = key(
+            r#"[{"role":"user","content":"a"},{"role":"assistant","content":"b"},{"role":"user","content":"judge"}]"#,
+        );
+        let next = key(
+            r#"[{"role":"user","content":"a"},{"role":"assistant","content":"b"},{"role":"user","content":"check"}]"#,
+        );
+        let earlier = [(tools.clone(), base), (tools.clone(), judge)];
+        assert_eq!(rewrite_in_stream(&earlier, &tools, &next, 3), None);
+    }
+
+    #[test]
+    fn rewriting_an_old_step_is_caught_though_the_first_request_is_still_extended() {
+        let tools = r#"[{"name":"read"}]"#.to_owned();
+        let key = |messages: &str| format!("{tools}{messages}");
+        let one = key(r#"[{"role":"user","content":"a"}]"#);
+        let two = key(r#"[{"role":"user","content":"a"},{"role":"tool","content":"long result"}]"#);
+        let three = key(
+            r#"[{"role":"user","content":"a"},{"role":"tool","content":"long result"},{"role":"tool","content":"r2"}]"#,
+        );
+        let pruned = key(
+            r#"[{"role":"user","content":"a"},{"role":"tool","content":"[removed]"},{"role":"tool","content":"r2"},{"role":"tool","content":"r3"}]"#,
+        );
+        let earlier = [
+            (tools.clone(), one),
+            (tools.clone(), two),
+            (tools.clone(), three),
+        ];
+        let rewrite = rewrite_in_stream(&earlier, &tools, &pruned, 4).expect("pruning rewrites");
+        assert!(rewrite.after.contains("[removed]"), "{rewrite}");
+    }
+
+    #[test]
+    fn the_provider_records_a_rewrite_between_two_requests() {
+        let provider = ScriptedProvider::start(vec![Turn::text("one"), Turn::text("two")]);
+        let _ = post(
+            &provider,
+            r#"{"messages":[{"role":"system","content":"v1"}]}"#,
+        );
+        let _ = post(
+            &provider,
+            r#"{"messages":[{"role":"system","content":"v2"}]}"#,
+        );
+        let rewrites = provider.prefix_rewrites();
+        assert_eq!(rewrites.len(), 1, "{rewrites:?}");
+        assert_eq!(rewrites[0].request, 2);
     }
 }
