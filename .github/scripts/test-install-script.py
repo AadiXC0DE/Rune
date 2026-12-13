@@ -179,10 +179,13 @@ def powershell_cases(base_url, scratch):
         print("skipped powershell: neither pwsh nor powershell is on PATH")
         return
 
-    def run_ps(version, directory, arch="AMD64"):
+    def run_ps(version, directory, arch="AMD64", modify_path=False):
         environment = dict(os.environ, RUNE_INSTALL_BASE_URL=base_url,
                            RUNE_INSTALL_DIR=str(directory), RUNE_INSTALL_ARCH=arch)
         environment.pop("RUNE_VERSION", None)
+        environment.pop("RUNE_NO_MODIFY_PATH", None)
+        if not modify_path:
+            environment["RUNE_NO_MODIFY_PATH"] = "1"
         if version:
             environment["RUNE_VERSION"] = version
         return subprocess.run(
@@ -190,14 +193,50 @@ def powershell_cases(base_url, scratch):
             capture_output=True, text=True, env=environment, timeout=120,
         )
 
+    def user_path():
+        return subprocess.run(
+            [shell, "-NoProfile", "-NonInteractive", "-Command",
+             "[Console]::Out.Write([Environment]::GetEnvironmentVariable('Path', 'User'))"],
+            capture_output=True, text=True, check=True, timeout=60,
+        ).stdout
+
+    def set_user_path(value):
+        subprocess.run(
+            [shell, "-NoProfile", "-NonInteractive", "-Command",
+             "$v = $env:RUNE_TEST_SAVED_PATH; if (-not $v) { $v = $null }; "
+             "[Environment]::SetEnvironmentVariable('Path', $v, 'User')"],
+            env=dict(os.environ, RUNE_TEST_SAVED_PATH=value), check=True, timeout=60,
+        )
+
+    saved_path = user_path()
+
     target = scratch / "ps-good"
     result = run_ps(f"v{VERSION}", target)
     if result.returncode != 0 or (target / "rune.exe").read_bytes() != FAKE_RUNE:
         fail("powershell: good digest installs", result)
-    if "[Environment]::SetEnvironmentVariable('Path'" not in result.stdout:
-        fail("powershell: the PATH hint is printed", result)
+    if "add it to PATH: [Environment]::SetEnvironmentVariable('Path'" not in result.stdout \
+            or user_path() != saved_path:
+        fail("powershell: RUNE_NO_MODIFY_PATH prints the command and leaves PATH alone", result)
     print("ok powershell: good digest installs")
-    print("ok powershell: the PATH hint is printed")
+    print("ok powershell: RUNE_NO_MODIFY_PATH prints the command and leaves PATH alone")
+
+    # The default puts the directory on the user's PATH, once. The user's PATH is
+    # restored afterwards, whatever happens.
+    target = scratch / "ps-path"
+    try:
+        first = run_ps(VERSION, target, modify_path=True)
+        added = user_path().split(";")
+        second = run_ps(VERSION, target, modify_path=True)
+        again = user_path().split(";")
+    finally:
+        set_user_path(saved_path)
+    if first.returncode != 0 or f"added {target} to your PATH" not in first.stdout \
+            or added[0] != str(target):
+        fail("powershell: the install adds its directory to the user's PATH", first)
+    if second.returncode != 0 or "to your PATH" in second.stdout or again.count(str(target)) != 1:
+        fail("powershell: a second install does not add the directory again", second)
+    print("ok powershell: the install adds its directory to the user's PATH")
+    print("ok powershell: a second install does not add the directory again")
 
     target = scratch / "ps-bad"
     result = run_ps(BAD_VERSION, target)
