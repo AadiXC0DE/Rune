@@ -73,7 +73,12 @@ pub struct Turn {
 #[serde(deny_unknown_fields)]
 pub struct CutStream {
     /// Bytes of the body to write before closing.
+    #[serde(default)]
     pub after_bytes: usize,
+    /// Cut just before the frame that finishes the reply, after every text
+    /// and tool call frame, in place of `after_bytes`.
+    #[serde(default)]
+    pub before_finish: bool,
 }
 
 /// A plain HTTP error reply.
@@ -559,7 +564,12 @@ fn serve(stream: TcpStream, state: &Arc<Mutex<State>>) -> std::io::Result<()> {
 
     let mut payload = stream_body(&turn, usage);
     if let Some(cut) = &turn.cut_stream {
-        payload.truncate(cut.after_bytes);
+        let at = if cut.before_finish {
+            finish_offset(&payload).unwrap_or(payload.len())
+        } else {
+            cut.after_bytes
+        };
+        payload.truncate(at);
     }
     stream.write_all(
         b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\nconnection: close\r\n\r\n",
@@ -588,6 +598,13 @@ fn write_error(
 }
 
 /// Builds the server-sent event body for a turn.
+/// Where the frame carrying `finish_reason` starts in a stream body.
+fn finish_offset(payload: &[u8]) -> Option<usize> {
+    let text = std::str::from_utf8(payload).ok()?;
+    let at = text.find("\"finish_reason\"")?;
+    text[..at].rfind("data: ")
+}
+
 fn stream_body(turn: &Turn, usage: (u64, u64, u64)) -> Vec<u8> {
     use serde_json::json;
 
@@ -755,11 +772,38 @@ mod tests {
     #[test]
     fn a_cut_stream_stops_after_the_given_bytes() {
         let mut turn = Turn::text("hello");
-        turn.cut_stream = Some(CutStream { after_bytes: 40 });
+        turn.cut_stream = Some(CutStream {
+            after_bytes: 40,
+            before_finish: false,
+        });
         let provider = ScriptedProvider::start(vec![turn]);
         let (status, body) = post(&provider, "{}");
         assert_eq!(status, 200);
         assert_eq!(body.len(), 40);
+    }
+
+    #[test]
+    fn a_cut_before_the_finish_keeps_every_complete_call() {
+        let mut turn = Turn {
+            text: Some("Updating.".to_owned()),
+            tool_calls: vec![ScriptedCall {
+                id: "call_1".to_owned(),
+                name: "edit_file".to_owned(),
+                arguments: serde_json::json!({"path": "a.txt"}),
+            }],
+            ..Turn::default()
+        };
+        turn.cut_stream = Some(CutStream {
+            after_bytes: 0,
+            before_finish: true,
+        });
+        let provider = ScriptedProvider::start(vec![turn]);
+        let (status, body) = post(&provider, "{}");
+        assert_eq!(status, 200);
+        assert!(body.contains("\"call_1\""), "{body}");
+        assert!(body.ends_with("\n\n"), "whole frames only: {body}");
+        assert!(!body.contains("finish_reason"), "{body}");
+        assert!(!body.contains("[DONE]"), "{body}");
     }
 
     #[test]
