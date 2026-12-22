@@ -223,6 +223,7 @@ fn run_with(
     let sandboxed = sandbox.outcome == Outcome::Ok;
     checks.push(sandbox);
     checks.push(network_check(settings, sandboxed));
+    checks.push(web_search_check(settings, paths));
     checks.push(git_check());
     checks.push(checkpoints_check(crate::checkpoint::store_size(
         paths, workspace,
@@ -316,6 +317,11 @@ pub fn catalogue() -> Vec<(&'static str, &'static str, &'static str)> {
             "network",
             "whether commands may use the network",
             "set shell_network or use /network",
+        ),
+        (
+            "web search",
+            "the service web_search asks",
+            "run rune connect brave or rune connect tavily to use a key",
         ),
         (
             "git",
@@ -545,6 +551,29 @@ fn network_check(settings: &Settings, sandboxed: bool) -> Check {
         detail.push_str("; offline mode");
     }
     Check::ok("network", detail)
+}
+
+/// What `web_search` asks, from what is known without searching.
+fn web_search_check(settings: &Settings, paths: &Paths) -> Check {
+    if settings.offline || !settings.web_tools {
+        let because = if settings.offline {
+            "offline mode"
+        } else {
+            "web_tools is off"
+        };
+        return Check::skipped("web search", because);
+    }
+    if let Some((service, key)) = crate::search_service::configured(paths) {
+        return Check::ok(
+            "web search",
+            format!(
+                "{}, with the key from {}",
+                service.label(),
+                crate::provider_setup::source_name(key.source())
+            ),
+        );
+    }
+    Check::ok("web search", "the search page that needs no key")
 }
 
 /// The shell commands run through, named by its kind where the path alone

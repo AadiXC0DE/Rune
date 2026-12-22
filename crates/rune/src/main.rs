@@ -51,6 +51,7 @@ mod provider_setup;
 mod reference;
 mod resume_picker;
 mod sandbox;
+mod search_service;
 mod session;
 mod session_log;
 mod session_prefix;
@@ -1127,7 +1128,8 @@ fn run_auth(
     let action = launch.args.first().map(String::as_str);
     match action {
         Some("remove" | "logout") => {
-            let provider = settings.provider.to_string();
+            let named = launch.args.get(1).map(String::as_str);
+            let provider = search_service::credential_named(settings, named)?;
             let removed = provider_setup::disconnect(paths, &provider)?;
             if output.json {
                 let value = serde_json::json!({ "provider": provider, "removed": removed });
@@ -1180,6 +1182,14 @@ fn run_connect(
     output: &OutputFlags,
 ) -> Result<ExitCode> {
     settings.require_valid_user_config()?;
+    if let Some(service) = launch
+        .args
+        .first()
+        .and_then(|name| search_service::Service::named(name))
+    {
+        search_service::connect(settings, paths, service, output.json)?;
+        return Ok(ExitCode::from(EXIT_OK));
+    }
     let named = launch
         .args
         .first()
@@ -2860,7 +2870,7 @@ fn run_acp(
         &rune_tools::workspace::FileLimits::from_budget(&settings.limits),
         &settings.limits,
         &paths.managed_skills_dir(),
-        web_client::backends(settings),
+        web_client::backends(settings, paths),
         std::sync::Arc::new(rune_tools::ask_user::Unavailable),
         std::sync::Arc::new(rune_tools::skill::Empty),
         vision_client::backend(settings, paths, None)?,

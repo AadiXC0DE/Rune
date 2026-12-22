@@ -98,7 +98,7 @@ Measure the configured model and harness on coding tasks
 | `--jobs <n>` | Run this many tasks at once, 1 to 16. |
 | `--logs <dir>` | Keep each run's stderr and JSON report in this directory. |
 | `--json` | Print one JSON object with every run and the summary. |
-### `rune connect [<name>] [--json]`
+### `rune connect [<name> | brave | tavily] [--json]`
 
 Connect a model provider, choosing from a list
 
@@ -167,7 +167,7 @@ Aliases:
 
 ## Account and configuration
 
-### `rune auth [status|logout] [--json]`
+### `rune auth [status | logout [brave|tavily]] [--json]`
 
 Show or manage stored credentials
 

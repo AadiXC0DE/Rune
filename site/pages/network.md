@@ -8,7 +8,8 @@ service. Everything below happens because you configured it or because a model t
 | Destination | When | What is sent | Turn it off |
 |---|---|---|---|
 | The model provider you configured | Each model request | Prompts, the conversation, the files and command output the model reads, your key | `offline = true` (a loopback endpoint still works) |
-| `lite.duckduckgo.com` | The model calls `web_search` | The search query | `web_tools = false`, `RUNE_WEB_TOOLS=false`, or offline |
+| `lite.duckduckgo.com` | The model calls `web_search` and there is no search key | The search query | `web_tools = false`, `RUNE_WEB_TOOLS=false`, or offline |
+| `api.search.brave.com` or `api.tavily.com` | The model calls `web_search` and you gave a key for that service; `rune connect brave` or `rune connect tavily` | The search query, the domains to keep or leave out, your key | `rune auth logout brave` or `tavily`, unset its variable, or as above |
 | The URL the model names | The model calls `web_fetch`, after you approve its domain | A GET request for that URL | `web_tools = false`, `RUNE_WEB_TOOLS=false`, or offline |
 | `api.github.com`, `github.com` | Interactive sessions, at most once a day; `rune upgrade` | A GET request with Rune's version in the user agent | `auto_upgrade = "off"`, `RUNE_AUTO_UPGRADE=off`, or offline |
 | `models.dev` | No cached catalog, or the cache is a day old | A GET request for the public catalog | `model_catalog = false`, offline, or a provider the catalog does not describe |
@@ -76,8 +77,16 @@ local model keeps working.
 
 The web tools are on by default. When the model calls `web_search`, Rune sends one GET request to
 `lite.duckduckgo.com` with the query in the URL and reads the results page. It runs without asking.
-The search page needs no key and receives no other data from Rune. A project file cannot turn the
-web tools on or off; only your user configuration can.
+The search page needs no key and receives no other data from Rune. It refuses requests it takes for
+automated ones; Rune does not disguise itself and reports the refusal.
+
+With a key for Brave Search or Tavily, from `rune connect brave`, `rune connect tavily`,
+`BRAVE_API_KEY` or `TAVILY_API_KEY`, the query goes to that service instead and the search page is
+not contacted. The key is sent in a request header. Connecting makes one search to check the key.
+`rune connect` names `api-dashboard.search.brave.com` and `app.tavily.com` as the pages where you make
+a key; Rune never contacts them.
+
+A project file cannot turn the web tools on or off; only your user configuration can.
 
 Turn it off with `web_tools = false` in the user configuration, `RUNE_WEB_TOOLS=false`, or offline
 mode, which removes both web tools.

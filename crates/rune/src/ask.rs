@@ -2098,7 +2098,7 @@ pub fn run(
             &rune_tools::FileLimits::from_budget(&limits),
             &limits,
             &paths.managed_skills_dir(),
-            crate::web_client::backends(settings),
+            crate::web_client::backends(settings, paths),
             std::sync::Arc::new(rune_tools::ask_user::Unavailable),
             std::sync::Arc::clone(&catalog),
             crate::vision_client::backend(settings, paths, Some(helper_usage.clone()))?,

@@ -1,5 +1,5 @@
-//! What `web_search` tells the model when it is refused and when it finds
-//! nothing.
+//! What `web_search` tells the model when it is refused, finds nothing, or is
+//! given a key.
 
 #![allow(clippy::expect_used, clippy::panic)]
 
@@ -9,7 +9,7 @@ use support::CommandExt as _;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output};
 use std::sync::{Arc, Mutex};
 
 use rune_testkit::scripted::{ScriptedProvider, Turn};
@@ -173,6 +173,10 @@ fn offers(searched: &Searched, name: &str) -> bool {
     offered[0]
 }
 
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
 #[test]
 fn a_refused_search_says_so() {
     let root = tempfile::tempdir().expect("temporary directory");
@@ -180,7 +184,11 @@ fn a_refused_search_says_so() {
     let first = search_once(root.path(), &search, &json!({"query": "rust"}), &[]);
     assert!(offers(&first, "web_search"));
     assert!(first.result.contains("refused"), "{}", first.result);
-    assert!(first.result.contains("web_fetch"), "{}", first.result);
+    assert!(
+        first.result.contains("rune connect brave"),
+        "{}",
+        first.result
+    );
     assert!(!first.result.contains("no results"), "{}", first.result);
     // The page was asked once, by a program that says which one it is.
     let asked = search.asked();
@@ -210,4 +218,119 @@ fn a_page_without_results_is_no_results_and_the_tool_stays() {
         );
         assert!(!searched.result.contains("refused"), "{}", searched.result);
     }
+}
+
+#[test]
+fn an_exported_key_searches_with_its_service_and_stays_out_of_the_address() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let key = "fixture-search-key";
+    let answer = json!({"type": "search", "web": {"results": [
+        {"title": "Rust", "url": "https://rust-lang.org/", "description": format!("said {key} aloud")},
+        {"title": "Other", "url": "https://other.example/", "description": "elsewhere"},
+    ]}});
+    let search = FakeSearch::start("200 OK", &answer.to_string());
+    let searched = search_once(
+        root.path(),
+        &search,
+        &json!({"query": "rust & c", "allowed_domains": ["rust-lang.org"]}),
+        &[("BRAVE_API_KEY", key)],
+    );
+    assert!(
+        searched.result.contains("https://rust-lang.org/"),
+        "{}",
+        searched.result
+    );
+    assert!(
+        !searched.result.contains("other.example"),
+        "{}",
+        searched.result
+    );
+    // What the service says goes to the provider without the key.
+    assert!(!searched.result.contains(key), "{}", searched.result);
+    let asked = search.asked();
+    assert_eq!(asked.len(), 1);
+    assert!(
+        asked[0]
+            .line
+            .starts_with("GET /res/v1/web/search?q=rust+%26+c"),
+        "{}",
+        asked[0].line
+    );
+    assert!(!asked[0].line.contains(key), "{}", asked[0].line);
+    assert!(
+        asked[0]
+            .headers
+            .contains(&format!("x-subscription-token: {key}")),
+        "{}",
+        asked[0].headers
+    );
+}
+
+#[test]
+fn a_connected_service_is_used_without_the_variable_and_can_be_removed() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let key = "fixture-tavily-key";
+    let answer = json!({"query": "q", "results": [
+        {"title": "Rust", "url": "https://rust-lang.org/", "content": "A language."},
+    ]});
+    let search = FakeSearch::start("200 OK", &answer.to_string());
+    let output = rune(root.path(), &search)
+        .env("TAVILY_API_KEY", key)
+        .args(["connect", "tavily"])
+        .output()
+        .expect("run rune");
+    assert!(output.status.success(), "{output:?}");
+    assert!(!stdout(&output).contains(key), "{output:?}");
+
+    let searched = search_once(
+        root.path(),
+        &search,
+        &json!({"query": "rust", "blocked_domains": ["spam.example"], "max_results": 3}),
+        &[],
+    );
+    assert!(
+        searched.result.contains("A language."),
+        "{}",
+        searched.result
+    );
+    let asked = search.asked();
+    let last = asked.last().expect("a search");
+    assert!(last.line.starts_with("POST /search "), "{}", last.line);
+    assert!(
+        last.headers
+            .contains(&format!("authorization: bearer {key}")),
+        "{}",
+        last.headers
+    );
+    let body: Value = serde_json::from_str(&last.body).expect("JSON");
+    assert_eq!(body["query"], "rust");
+    assert_eq!(body["max_results"], 3);
+    assert_eq!(body["exclude_domains"], json!(["spam.example"]));
+
+    let logout = |name: &str| {
+        rune(root.path(), &search)
+            .args(["auth", "logout", name])
+            .output()
+            .expect("run rune")
+    };
+    assert!(!logout("tavly").status.success(), "a mistyped name passed");
+    assert!(stdout(&logout("tavily")).contains("removed the stored credential for tavily"));
+}
+
+#[test]
+fn a_key_the_service_refuses_is_not_stored() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let answer = json!({"type": "ErrorResponse", "error": {
+        "code": "SUBSCRIPTION_TOKEN_INVALID", "detail": "The provided token is invalid.", "status": 422,
+    }});
+    let search = FakeSearch::start("422 Unprocessable Entity", &answer.to_string());
+    let output = rune(root.path(), &search)
+        .env("BRAVE_API_KEY", "fixture-search-key")
+        .args(["connect", "brave"])
+        .output()
+        .expect("run rune");
+    assert!(!output.status.success(), "{output:?}");
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(said.contains("refused the key"), "{said}");
+    assert!(!root.path().join("state/credentials.json").exists());
 }

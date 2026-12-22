@@ -19,6 +19,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - Every preset has a default model, so connecting always ends with a model chosen
   and named: the one saved for that provider, the default if the account lists it,
   or the first listed model that can call tools.
+- `web_search` can use your own key for a search service: `rune connect brave` or
+  `rune connect tavily` stores one, or export `BRAVE_API_KEY` or `TAVILY_API_KEY`.
+  `rune auth logout <service>` removes it, and `rune doctor` shows which is used.
 - `rune models` and the model picker list Anthropic's models. Listings that come in
   pages, from Anthropic and Gemini, are read to the end.
 - `rune "fix the bug"` starts a session with that prompt, and `rune -p "..."`

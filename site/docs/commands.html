@@ -119,7 +119,7 @@
 <tr><td><code>--json</code></td><td>Print one JSON object with every run and the summary.</td></tr>
 </tbody>
 </table></div>
-<h3><code>rune connect [&lt;name&gt;] [--json]</code></h3>
+<h3><code>rune connect [&lt;name&gt; | brave | tavily] [--json]</code></h3>
 <p>Connect a model provider, choosing from a list</p>
 <ul>
   <li><code>login</code>: Same as <code>rune connect</code>; connects a provider, choosing from a list when no name is given.</li>
@@ -187,7 +187,7 @@
 </tbody>
 </table></div>
 <h2>Account and configuration</h2>
-<h3><code>rune auth [status|logout] [--json]</code></h3>
+<h3><code>rune auth [status | logout [brave|tavily]] [--json]</code></h3>
 <p>Show or manage stored credentials</p>
 <ul>
   <li><code>logout</code>: Same as <code>rune auth</code>; without an action, shows connection status. Use <code>rune auth logout</code> to remove the stored credential.</li>

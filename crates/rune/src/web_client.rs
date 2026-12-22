@@ -10,31 +10,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rune_core::error::{ErrorCode, Result, RuneError};
+use rune_core::paths::Paths;
 use rune_tools::inventory::WebBackends;
 use rune_tools::web::{FetchBackend, Fetched, SearchBackend, SearchFilters, SearchResult};
 
-/// Longest a search may take.
-const SEARCH_TIMEOUT: Duration = Duration::from_secs(20);
+use crate::search_service::{self, Service};
 
 /// The host of the search page that needs no key.
-///
-/// A hosted search API needs an account and a key before the tool can be used at
-/// all, which is a tool most people never enable. This page answers HTML and
-/// needs neither.
 const SEARCH_PAGE: &str = "https://lite.duckduckgo.com";
-
-/// The search page's address. Debug builds read `RUNE_WEB_SEARCH_URL`, so a
-/// test can answer in its place.
-fn search_page() -> String {
-    #[cfg(debug_assertions)]
-    if let Some(url) = std::env::var("RUNE_WEB_SEARCH_URL")
-        .ok()
-        .filter(|url| !url.is_empty())
-    {
-        return format!("{url}/lite/");
-    }
-    format!("{SEARCH_PAGE}/lite/")
-}
 
 /// Fetches a URL over the network.
 #[derive(Debug, Default)]
@@ -79,19 +62,49 @@ impl FetchBackend for NetworkFetch {
     }
 }
 
-/// Searches the web through an HTML results endpoint.
+/// Searches the web: with the service the user has a key for, and through the
+/// keyless search page otherwise.
 #[derive(Debug)]
 pub struct NetworkSearch {
-    endpoint: String,
-    timeout: Duration,
+    paths: Paths,
 }
 
-impl Default for NetworkSearch {
-    fn default() -> Self {
+impl NetworkSearch {
+    /// Builds the backend, which finds the user's key under `paths`.
+    #[must_use]
+    pub fn new(paths: &Paths) -> Self {
         Self {
-            endpoint: search_page(),
-            timeout: SEARCH_TIMEOUT,
+            paths: paths.clone(),
         }
+    }
+
+    fn search_page(query: &str, filters: &SearchFilters, max: usize) -> Result<Vec<SearchResult>> {
+        let endpoint = search_service::address(SEARCH_PAGE, "/lite/");
+        let page =
+            rune_net::transport::search_html(query, &endpoint, search_service::SEARCH_TIMEOUT)
+                .map_err(|err| err.to_rune_error())?;
+        let text = String::from_utf8_lossy(&page.body);
+        if is_refusal(page.status, &text) {
+            return Err(RuneError::new(
+                ErrorCode::RequestRejected,
+                "the search service refused this request because it looks automated; that says \
+                 nothing about whether results exist, and another search now would be refused too",
+            )
+            .with_hint(format!(
+                "tell the user that web search needs a key here: `rune connect {}` or `rune \
+                 connect {}` stores one, and the next search uses it. A page whose address is \
+                 known can still be read with web_fetch",
+                Service::Brave.name(),
+                Service::Tavily.name(),
+            )));
+        }
+        if page.status != 200 {
+            return Err(RuneError::new(
+                ErrorCode::TransportFailure,
+                format!("the search page answered HTTP {}", page.status),
+            ));
+        }
+        Ok(rune_tools::web::parse_results(&text, filters, max))
     }
 }
 
@@ -102,27 +115,12 @@ impl SearchBackend for NetworkSearch {
         filters: &SearchFilters,
         max: usize,
     ) -> Result<Vec<SearchResult>> {
-        let page = rune_net::transport::search_html(query, &self.endpoint, self.timeout)
-            .map_err(|err| err.to_rune_error())?;
-        let text = String::from_utf8_lossy(&page.body);
-        if is_refusal(page.status, &text) {
-            return Err(RuneError::new(
-                ErrorCode::RequestRejected,
-                "the search service refused this request because it looks automated; that says \
-                 nothing about whether results exist, and another search now would be refused too",
-            )
-            .with_hint(
-                "tell the user that web search does not work from here at the moment. A page \
-                 whose address is known can still be read with web_fetch",
-            ));
+        // Looked up for each search, so a key stored after a refusal is used
+        // without starting a new session.
+        match search_service::configured(&self.paths) {
+            Some((service, key)) => service.search(key.expose().trim(), query, filters, max),
+            None => Self::search_page(query, filters, max),
         }
-        if page.status != 200 {
-            return Err(RuneError::new(
-                ErrorCode::TransportFailure,
-                format!("the search page answered HTTP {}", page.status),
-            ));
-        }
-        Ok(rune_tools::web::parse_results(&text, filters, max))
     }
 }
 
@@ -139,13 +137,13 @@ fn is_refusal(status: u16, page: &str) -> bool {
 /// Returns `None` when the run is offline or the web tools are not enabled, so
 /// the registry keeps both tools refusing every call.
 #[must_use]
-pub fn backends(settings: &rune_core::config::Settings) -> Option<WebBackends> {
+pub fn backends(settings: &rune_core::config::Settings, paths: &Paths) -> Option<WebBackends> {
     if settings.offline || !settings.web_tools {
         return None;
     }
     Some(WebBackends {
         fetch: Arc::new(NetworkFetch),
-        search: Arc::new(NetworkSearch::default()),
+        search: Arc::new(NetworkSearch::new(paths)),
     })
 }
 
@@ -158,6 +156,14 @@ mod tests {
     use rune_core::config::{EnvironmentOverrides, Settings, load};
     use rune_policy::decision::Outcome;
     use rune_tools::contract::ExecutionContext;
+
+    fn paths_in(root: &Utf8Path) -> Paths {
+        Paths {
+            config_root: root.join("config"),
+            state_root: root.join("state"),
+            data_root: root.join("data"),
+        }
+    }
 
     #[test]
     fn a_hostname_resolving_to_loopback_is_refused_before_http() {
@@ -182,6 +188,7 @@ mod tests {
     fn a_fixture_fetch_is_refused_with_the_web_tools_off() {
         let dir = tempfile::tempdir().expect("tempdir");
         let workspace = Utf8Path::from_path(dir.path()).expect("utf8 path");
+        let paths = paths_in(workspace);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fixture");
         listener.set_nonblocking(true).expect("nonblocking fixture");
         let url = format!("http://{}/fixture", listener.local_addr().expect("address"));
@@ -200,12 +207,12 @@ mod tests {
                 .outcome,
             Outcome::Deny
         );
-        assert!(backends(&settings).is_none());
+        assert!(backends(&settings, &paths).is_none());
         let registry = rune_tools::inventory::builtin_with_web(
             &rune_tools::workspace::FileLimits::default(),
             &settings.limits,
             workspace,
-            backends(&settings),
+            backends(&settings, &paths),
         )
         .expect("registry");
         // Even a caller that already permitted the tool cannot bypass the setting.
@@ -248,7 +255,7 @@ mod tests {
             &rune_tools::workspace::FileLimits::default(),
             &settings.limits,
             workspace,
-            backends(&settings),
+            backends(&settings, &paths),
         )
         .expect("registry");
         let error = registry
@@ -323,16 +330,21 @@ mod tests {
 
     #[test]
     fn an_offline_run_gets_no_clients() {
+        let paths = paths_in(Utf8Path::new("/nonexistent/rune-web"));
         let settings = Settings {
             web_tools: true,
             offline: true,
             ..Settings::default()
         };
-        assert!(backends(&settings).is_none(), "offline reached the network");
+        assert!(
+            backends(&settings, &paths).is_none(),
+            "offline reached the network"
+        );
     }
 
     #[test]
     fn a_run_without_the_web_tools_gets_no_clients() {
+        let paths = paths_in(Utf8Path::new("/nonexistent/rune-web"));
         // The setting is the switch: a default run must not be able to fetch,
         // whatever the policy layer would have said.
         let settings = Settings {
@@ -340,17 +352,18 @@ mod tests {
             offline: false,
             ..Settings::default()
         };
-        assert!(backends(&settings).is_none());
+        assert!(backends(&settings, &paths).is_none());
     }
 
     #[test]
     fn an_enabled_run_gets_both_clients() {
+        let paths = paths_in(Utf8Path::new("/nonexistent/rune-web"));
         let settings = Settings {
             web_tools: true,
             offline: false,
             ..Settings::default()
         };
-        let built = backends(&settings).expect("clients");
+        let built = backends(&settings, &paths).expect("clients");
         // Both are present, so neither tool is left refusing.
         let _ = &built.fetch;
         let _ = &built.search;
@@ -371,7 +384,10 @@ mod tests {
         // cannot catch the endpoint changing its markup. This reaches the real
         // one, and is ignored by default because the suite must not need the
         // network.
-        let backend = NetworkSearch::default();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend = NetworkSearch::new(&paths_in(
+            Utf8Path::from_path(dir.path()).expect("utf8 path"),
+        ));
         let results = backend
             .search("rust programming language", &SearchFilters::default(), 3)
             .expect("the live search ran");

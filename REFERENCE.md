@@ -457,9 +457,20 @@ discovery, client registration, browser launch and token refresh itself; the
 CLI does this for a configured HTTP server with `rune mcp login <server>` and
 `rune mcp logout <server>`.
 
-The web tools are on by default. `web_search` sends the query to a keyless
-search page and runs without asking. `web_fetch` asks before it reaches a domain
-the session has not approved, because a fetch can carry anything the turn has
+The web tools are on by default. `web_search` runs without asking. It sends the
+query to a search page that needs no key, which refuses requests it takes for
+automated ones, on some networks every one. The model is then told that the
+search was refused, not that nothing was found. A key makes search dependable:
+`rune connect brave` ([Brave Search](https://api-dashboard.search.brave.com/app/keys))
+or `rune connect tavily` ([Tavily](https://app.tavily.com)) asks for one, checks it
+with one search and stores it with the provider keys; an exported `BRAVE_API_KEY`
+or `TAVILY_API_KEY` works without storing anything. A stored key is used before an
+exported one of the other service, and Brave before Tavily. The key is sent in a
+header, is removed from tool output, and is deleted with `rune auth logout brave`
+or `rune auth logout tavily`. `rune doctor` shows what `web_search` asks.
+
+`web_fetch` asks before it reaches a domain the session has not approved,
+because a fetch can carry anything the turn has
 read to any host; `rune ask` refuses it unless a rule allows it or the safety
 reviewer clears it. In `auto` mode an address you wrote in your message is
 fetched without asking, that exact address only. To fetch freely, or to turn both off, write one of these in

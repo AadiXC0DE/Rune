@@ -1050,13 +1050,37 @@ fn fetch_over(
     timeout: Duration,
     follow_redirects: bool,
 ) -> NetResult<Fetched> {
-    let response = client.send(
+    send_for_tool(
+        client,
         FetchRequest::get(url)
             .with_header("user-agent", TOOL_USER_AGENT)
             .with_header("accept", accept)
             .with_timeout(Some(timeout))
             .with_redirects(follow_redirects),
-    )?;
+    )
+}
+
+/// Sends one request to a service's API for a tool and holds the answer,
+/// whatever its status.
+///
+/// The request names this program and never follows a redirect: it may carry a
+/// key in a header, which belongs to the address it was made for and no other.
+#[cfg(not(target_family = "wasm"))]
+pub fn call_service(request: FetchRequest) -> NetResult<Fetched> {
+    validate_url(&request.url)
+        .map_err(|err| NetError::new(FailureKind::InvalidRequest, err.message().to_owned()))?;
+    send_for_tool(
+        &UreqFetch::new(),
+        request
+            .with_header("user-agent", TOOL_USER_AGENT)
+            .with_redirects(false),
+    )
+}
+
+/// Performs one bounded request and holds its body.
+#[cfg(not(target_family = "wasm"))]
+fn send_for_tool(client: &dyn Fetch, request: FetchRequest) -> NetResult<Fetched> {
+    let response = client.send(request)?;
 
     let mut body = Vec::new();
     // One byte past the bound, so an oversized body is refused rather than

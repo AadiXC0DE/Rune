@@ -4,6 +4,8 @@
 //! credential. A credential reaching standard output or a log file is treated as
 //! a defect, so this runs on the way out rather than at each call site.
 
+use std::sync::{Mutex, PoisonError};
+
 /// What a known credential value is replaced with in tool output.
 pub const REDACTED_CREDENTIAL: &str = "[redacted credential]";
 
@@ -26,12 +28,29 @@ pub fn redact_credentials<'a>(text: &'a str, secrets: &[String]) -> std::borrow:
     out
 }
 
-/// The credential values a process knows: `credential` and the values of the
-/// `withheld` variables in its environment.
+/// Keys in use besides the provider's, kept by [`remember_secret`].
+static REMEMBERED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Adds a key this process uses for a service that is not the model provider,
+/// so tool output is cleaned of it too.
+pub fn remember_secret(value: &str) {
+    let mut remembered = REMEMBERED.lock().unwrap_or_else(PoisonError::into_inner);
+    if !remembered.iter().any(|known| known == value) {
+        remembered.push(value.to_owned());
+    }
+}
+
+/// The credential values a process knows: `credential`, the values of the
+/// `withheld` variables in its environment, and every remembered key.
 #[must_use]
 pub fn known_secrets(credential: &str, withheld: &[String]) -> Vec<String> {
+    let remembered = REMEMBERED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
     std::iter::once(credential.to_owned())
         .chain(withheld.iter().filter_map(|name| std::env::var(name).ok()))
+        .chain(remembered)
         .filter(|value| value.len() >= MIN_CREDENTIAL_BYTES)
         .collect()
 }
@@ -79,6 +98,8 @@ const SECRET_PREFIXES: &[&str] = &[
     "AKIA",
     "AIza",
     "eyJ",
+    "bsk_live_",
+    "tvly-",
 ];
 
 /// Whether a header carries a credential, so its value must never be shown.

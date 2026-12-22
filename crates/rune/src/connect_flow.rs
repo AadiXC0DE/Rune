@@ -189,7 +189,7 @@ pub fn ask_credential(name: &str) -> Result<String> {
 ///
 /// An echoed key stays on screen and in the terminal's scrollback. Piped input
 /// is read as one line, as every other answer in the flow is.
-fn read_credential(prompt: &str) -> Result<String> {
+pub fn read_credential(prompt: &str) -> Result<String> {
     use std::io::IsTerminal as _;
 
     if !std::io::stdin().is_terminal() {

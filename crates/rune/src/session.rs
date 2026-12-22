@@ -16507,7 +16507,7 @@ fn session_registry(
         &rune_tools::workspace::FileLimits::from_budget(&settings.limits),
         &settings.limits,
         &paths.managed_skills_dir(),
-        crate::web_client::backends(settings),
+        crate::web_client::backends(settings, paths),
         questions.clone(),
         Arc::clone(&catalog),
         crate::vision_client::backend(settings, paths, Some(helper_usage.clone()))?,
