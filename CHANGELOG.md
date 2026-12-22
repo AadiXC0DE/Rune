@@ -59,8 +59,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
   is documented as "go on". Exit status 2 now refuses a call or a prompt with the
   reason the hook wrote, and the error of a hook that breaks says what it printed.
 - On Linux and macOS, Rune would not start when its configuration folder had been
-  made by hand with the usual permissions. A folder only its owner can write to is
-  now closed to others instead; one that others can write to is still refused.
+  made by hand with the usual permissions. That folder is now closed to others
+  instead, unless others could write to it. Folders that hold credentials are
+  still refused when they are open to anyone else.
 - The safety reviewer of `auto` mode was sent only a command, a path or a domain,
   and for MCP tools, skills, subagents and `stop` only the tool's name, so it
   refused what it could not judge and could clear a fetch or a write it had not

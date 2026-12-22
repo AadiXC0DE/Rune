@@ -305,12 +305,24 @@ impl Paths {
     /// Creates the state and data roots with restrictive permissions.
     ///
     /// Idempotent. Existing directories are verified rather than changed, so a
-    /// widened directory is reported instead of silently trusted.
+    /// widened directory is reported instead of silently trusted. The one
+    /// exception is described at [`Paths::ensure_config_root`].
     pub fn ensure_roots(&self) -> Result<()> {
-        for root in [&self.config_root, &self.state_root, &self.data_root] {
+        self.ensure_config_root()?;
+        for root in [&self.state_root, &self.data_root] {
             create_dir_private(root)?;
         }
         Ok(())
+    }
+
+    /// Creates the configuration root with restrictive permissions.
+    ///
+    /// People make this directory by hand, with the usual mode. When others
+    /// could only read it, it is closed to them and then used. It holds settings;
+    /// credentials and tokens are kept elsewhere, where any wider mode is refused.
+    pub fn ensure_config_root(&self) -> Result<()> {
+        close_readable_dir(&self.config_root);
+        create_dir_private(&self.config_root)
     }
 
     /// Returns true when a legacy directory exists and the new layout is unused.
@@ -532,8 +544,32 @@ pub fn create_dir_private(path: &Utf8Path) -> Result<()> {
     }
 }
 
-/// Verifies that a directory has no group or other bits set, clearing them when
-/// nobody else could have written to it.
+/// Clears the group and other bits of a directory that others could read but
+/// not write to. Nobody else could have put anything in it.
+///
+/// Anything else is left as it is, for [`create_dir_private`] to judge.
+#[cfg(unix)]
+fn close_readable_dir(path: &Utf8Path) {
+    use std::os::unix::fs::MetadataExt;
+
+    /// Bits that let someone else change what is in the directory.
+    const WRITABLE_BY_OTHERS: u32 = 0o022;
+
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    let mode = meta.mode() & 0o777;
+    if meta.is_dir() && mode & !DIR_MODE != 0 && mode & WRITABLE_BY_OTHERS == 0 {
+        // Only its owner can do this. When it fails the check reports the mode.
+        let _ = set_mode(path, mode & DIR_MODE);
+    }
+}
+
+/// Leaves directories alone on platforms without POSIX modes.
+#[cfg(not(unix))]
+fn close_readable_dir(_path: &Utf8Path) {}
+
+/// Verifies that a directory has no group or other bits set.
 ///
 /// Directory link counts are not checked: a directory's link count is at least
 /// two by definition, so a link check belongs on files only.
@@ -541,18 +577,7 @@ pub fn create_dir_private(path: &Utf8Path) -> Result<()> {
 fn verify_dir_mode(path: &Utf8Path, meta: &std::fs::Metadata) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
 
-    /// Bits that let someone else change what is in the directory.
-    const WRITABLE_BY_OTHERS: u32 = 0o022;
-
     let mode = meta.mode() & 0o777;
-    // A directory made by hand has the usual 755. Nobody else could have put
-    // anything in it, so closing it is enough. Only its owner can.
-    if mode & !DIR_MODE != 0
-        && mode & WRITABLE_BY_OTHERS == 0
-        && set_mode(path, mode & DIR_MODE).is_ok()
-    {
-        return Ok(());
-    }
     if mode & !DIR_MODE != 0 {
         return Err(RuneError::new(
             ErrorCode::UnsafePath,
@@ -1118,37 +1143,58 @@ mod tests {
         }
     }
 
+    /// Makes a directory below `root` with exactly `mode`.
+    #[cfg(unix)]
+    fn directory_with_mode(root: &tempfile::TempDir, name: &str, mode: u32) -> Utf8PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = Utf8PathBuf::from_path_buf(root.path().join(name)).expect("utf8");
+        std::fs::create_dir(&path).expect("create");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        path
+    }
+
+    #[cfg(unix)]
+    fn mode_of(path: &Utf8Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).expect("meta").permissions().mode() & 0o777
+    }
+
     #[cfg(unix)]
     #[test]
-    fn a_directory_others_could_write_to_is_refused() {
-        use std::os::unix::fs::PermissionsExt;
-        for mode in [0o775, 0o757, 0o777, 0o720] {
+    fn widened_directory_is_refused_and_left_as_it_was() {
+        for mode in [0o755, 0o750, 0o775, 0o777] {
             let dir = tempfile::TempDir::new().expect("tempdir");
-            let target = Utf8PathBuf::from_path_buf(dir.path().join("state")).expect("utf8");
-            std::fs::create_dir(&target).expect("create");
-            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode))
-                .expect("chmod");
+            let target = directory_with_mode(&dir, "state", mode);
 
             let err = create_dir_private(&target).expect_err("refused");
             assert_eq!(err.code(), ErrorCode::UnsafePath, "{mode:o}");
             assert!(err.detail().hint.is_some());
+            assert_eq!(mode_of(&target), mode);
         }
     }
 
     #[cfg(unix)]
     #[test]
-    fn a_directory_others_could_only_read_is_closed_to_them() {
-        use std::os::unix::fs::PermissionsExt;
+    fn only_a_readable_configuration_directory_is_closed_to_others() {
+        let roots = |dir: &tempfile::TempDir, config: u32, state: u32| Paths {
+            config_root: directory_with_mode(dir, "config", config),
+            state_root: directory_with_mode(dir, "state", state),
+            data_root: directory_with_mode(dir, "data", 0o700),
+        };
         for mode in [0o755, 0o750, 0o711] {
             let dir = tempfile::TempDir::new().expect("tempdir");
-            let target = Utf8PathBuf::from_path_buf(dir.path().join("state")).expect("utf8");
-            std::fs::create_dir(&target).expect("create");
-            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode))
-                .expect("chmod");
-
-            create_dir_private(&target).expect("made by hand");
-            let now = std::fs::metadata(&target).expect("meta").permissions();
-            assert_eq!(now.mode() & 0o777, DIR_MODE, "{mode:o}");
+            let paths = roots(&dir, mode, 0o700);
+            paths.ensure_roots().expect("made by hand");
+            assert_eq!(mode_of(&paths.config_root), DIR_MODE, "{mode:o}");
+        }
+        // Others could have changed the first; the second holds credentials.
+        for (config, state) in [(0o775, 0o700), (0o757, 0o700), (0o700, 0o755)] {
+            let dir = tempfile::TempDir::new().expect("tempdir");
+            let paths = roots(&dir, config, state);
+            let err = paths.ensure_roots().expect_err("refused");
+            assert_eq!(err.code(), ErrorCode::UnsafePath, "{config:o} {state:o}");
+            assert_eq!(mode_of(&paths.config_root), config);
+            assert_eq!(mode_of(&paths.state_root), state);
         }
     }
 

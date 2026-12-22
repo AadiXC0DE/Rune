@@ -180,7 +180,12 @@ fn print_diagnostic(diagnostic: &Diagnostic) {
 
 fn create_parent(path: &Utf8Path) -> Result<()> {
     if let Some(parent) = path.parent().filter(|parent| !parent.as_str().is_empty()) {
-        rune_core::paths::create_dir_private(parent)?;
+        let paths = rune_core::paths::Paths::from_process();
+        if parent == paths.config_root {
+            paths.ensure_config_root()?;
+        } else {
+            rune_core::paths::create_dir_private(parent)?;
+        }
     }
     Ok(())
 }
