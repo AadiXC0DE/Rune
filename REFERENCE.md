@@ -809,7 +809,9 @@ They are read from the configuration root (rules for every workspace), each
 directory above the workspace up to the home directory, and the workspace root,
 all sent with the first request; a file in a subdirectory is added when a tool
 first touches that directory, after the wider ones, so a package can add rules
-for its own subtree. Only the primary workspace is read, hidden directories and
+for its own subtree. Such a file is looked for only then, in the directories
+between the workspace root and the path the tool named, and is sent as it reads
+at that moment. Only the primary workspace is read, hidden directories and
 symlinked directories are skipped, a symlinked file must resolve inside the
 directory it was found in, and `context = false` turns reading off.
 

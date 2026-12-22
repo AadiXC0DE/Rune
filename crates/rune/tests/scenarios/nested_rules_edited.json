@@ -1,0 +1,40 @@
+{
+  "prompt": "Switch the rule in a to spaces, then read a/x.txt.",
+  "workspace": "workspaces/nested_rules.json",
+  "turns": [
+    {
+      "tool_calls": [
+        {
+          "id": "call_1",
+          "name": "edit_file",
+          "arguments": {
+            "path": "a/AGENTS.md",
+            "old_string": "Use tabs in a.",
+            "new_string": "Use spaces in a."
+          }
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "call_2",
+          "name": "read_file",
+          "arguments": {
+            "path": "a/x.txt"
+          }
+        }
+      ]
+    },
+    {
+      "text": "The rule now says spaces."
+    },
+    {
+      "text": "No check applies."
+    }
+  ],
+  "expect": {
+    "exit_code": 0,
+    "prefix_breaks": 0
+  }
+}

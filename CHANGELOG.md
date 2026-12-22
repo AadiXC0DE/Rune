@@ -55,6 +55,12 @@ Notable changes, newest first. Each entry describes what a user can observe.
   opened one file at a time while the virus scanner read each. It now reads up to
   16 at once, fewer on a machine with fewer processors. Results, their order
   and their pages are the same.
+- Every start, and every request of an editor session, walked the whole project,
+  `node_modules` included, to find `AGENTS.md` files in subdirectories. Rune now
+  looks for them only on the way to a path a tool touches. One beyond the first
+  thousand directories is no longer missed, one added or edited during a session
+  is sent as it is when its directory is first touched, and on Windows and macOS a
+  path in another letter case finds it too.
 - The safety reviewer of `auto` mode held git steps that keep your work, such as a
   rebase, and held discarding changes when you had asked for exactly that.
 - The context window a vLLM or llama.cpp server states in its model list is used

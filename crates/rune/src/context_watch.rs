@@ -39,7 +39,6 @@ impl Watched {
             rune_context::instructions::Options::new(workspace, home.as_deref(), config_root)
                 .discover()
                 .unwrap_or_default()
-                .upfront
                 .into_iter()
                 .map(|file| {
                     let metadata = std::fs::metadata(&file.path).ok();
@@ -291,25 +290,17 @@ fn rules_key(file: &rune_context::InstructionFile, workspace: &Utf8Path) -> Stri
 pub fn scoped_rules(
     history: &rune_agent::History,
     results: &[rune_agent::turn::CallResult],
-    nested: &[rune_context::InstructionFile],
     workspace: &Utf8Path,
     limits: &rune_core::budget::BudgetSet,
 ) -> Option<rune_agent::turn::Appendix> {
     use rune_core::budget::LimitName;
-    if nested.is_empty() {
-        return None;
-    }
-    let mut chosen: Vec<&rune_context::InstructionFile> = Vec::new();
-    for result in results.iter().filter(|result| result.executed) {
-        for target in call_targets(&result.call.name, &result.call.arguments, workspace) {
-            for file in rune_context::resolve_for_target(nested, &target) {
-                let delivered = history.is_delivered(&rules_key(file, workspace));
-                if !delivered && !chosen.iter().any(|known| known.path == file.path) {
-                    chosen.push(file);
-                }
-            }
-        }
-    }
+    let targets: Vec<Utf8PathBuf> = results
+        .iter()
+        .filter(|result| result.executed)
+        .flat_map(|result| call_targets(&result.call.name, &result.call.arguments, workspace))
+        .collect();
+    let mut chosen = rune_context::instructions::nested(workspace, &targets);
+    chosen.retain(|file| !history.is_delivered(&rules_key(file, workspace)));
     let cap = limits.get_usize(LimitName::ProjectInstructionFileBytes);
     let mut room = limits.get_usize(LimitName::ProjectInstructionsTotalBytes);
     let rendered: Vec<String> = chosen
@@ -427,15 +418,10 @@ mod tests {
             std::fs::create_dir_all(path.parent().expect("parent")).expect("dirs");
             std::fs::write(path, text).expect("write");
         }
-        let nested =
-            rune_context::instructions::Options::new(&workspace, None, &base.join("config"))
-                .discover()
-                .expect("discover")
-                .nested;
         let limits = rune_core::budget::BudgetSet::new();
         let history = rune_agent::History::new();
         let deliver = |results: &[rune_agent::turn::CallResult]| {
-            scoped_rules(&history, results, &nested, &workspace, &limits)
+            scoped_rules(&history, results, &workspace, &limits)
         };
 
         // Two reads in one directory deliver its rules once.

@@ -464,8 +464,6 @@ struct SessionHost {
     user_shell: Mutex<Vec<String>>,
     /// What the instructions were built from, to notice when it changes.
     watched: Mutex<context_watch::Watched>,
-    /// Instruction files below the workspace root, sent on first touch.
-    nested_rules: Mutex<Vec<rune_context::InstructionFile>>,
     /// Bytes of each instruction section, for the context breakdown.
     instruction_sizes: Mutex<rune_agent::tokens::InstructionSizes>,
     /// The instructions with the repository map, fixed until compaction.
@@ -882,13 +880,8 @@ impl Host for SessionHost {
     ) -> Option<turn::Appendix> {
         self.watch_instruction_files();
         let lines = self.take_updates();
-        let rules = context_watch::scoped_rules(
-            history,
-            results,
-            &lock_value(&self.nested_rules),
-            self.context.workspace(),
-            &self.limits,
-        );
+        let rules =
+            context_watch::scoped_rules(history, results, self.context.workspace(), &self.limits);
         let mut appendix = rules.unwrap_or_default();
         if !lines.is_empty() {
             let update = turn::context_update(&lines);
@@ -1982,7 +1975,6 @@ impl SessionHost {
         *lock_value(&self.instructions) = base.instructions;
         self.stable_instructions_len
             .store(base.stable_len, std::sync::atomic::Ordering::Relaxed);
-        *lock_value(&self.nested_rules) = base.nested;
         *lock_value(&self.watched) = context_watch::Watched::of(&workspace, &paths.config_root);
         lock_value(&self.pending_updates).retain(|update| update.kind == UpdateKind::Other);
         self.save_prefix();
@@ -4684,7 +4676,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         crate::mcp::append_tools(&mut tools, client)?;
     }
     let compat = crate::provider_setup::CompatSource::from_settings(&config.settings);
-    let mut prompt = build_prompt(
+    let prompt = build_prompt(
         &config.workspace,
         &config.paths.config_root,
         &limits,
@@ -4695,7 +4687,6 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
             overlay_switch: config.settings.experiments.overlay,
         },
     );
-    let nested_rules = std::mem::take(&mut prompt.nested);
     let instruction_sizes = crate::ask::instruction_sizes(&prompt);
 
     // A resumed session continues its stored conversation; a new one starts
@@ -4904,7 +4895,6 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         pending_updates: Mutex::new(Vec::new()),
         user_shell: Mutex::new(Vec::new()),
         watched: Mutex::new(opening.watched),
-        nested_rules: Mutex::new(nested_rules),
         instruction_sizes: Mutex::new(instruction_sizes),
         mapped: opening.mapped,
         tools: opening.tools,
@@ -27948,7 +27938,6 @@ mod tests {
             pending_updates: Mutex::new(Vec::new()),
             user_shell: Mutex::new(Vec::new()),
             watched: Mutex::new(context_watch::Watched::default()),
-            nested_rules: Mutex::new(Vec::new()),
             instruction_sizes: Mutex::new(rune_agent::tokens::InstructionSizes::default()),
             tools: Vec::new(),
             rules: Mutex::new(crate::permissions::validated(&Settings::default()).expect("rules")),

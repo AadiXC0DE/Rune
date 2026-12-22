@@ -63,6 +63,7 @@ const SCENARIOS: &[&str] = &[
     "stall_same_file",
     "checkpoint_same_prefix",
     "nested_rules",
+    "nested_rules_edited",
     "cache_long_ask",
     "cache_skill",
     "cache_edited_agents",
@@ -203,6 +204,18 @@ fn nested_rules() {
     let report = run_scenario("nested_rules");
     let third = &report.requests[2].body;
     assert_eq!(third.matches("Use tabs in a.").count(), 1, "{third}");
+}
+
+#[test]
+fn nested_rules_edited() {
+    // Rules are sent as they read when their directory is first touched, and
+    // stay as they were sent.
+    let report = run_scenario("nested_rules_edited");
+    let rules = r#"applies-to=\"a/\">\nUse spaces in a.\n</scoped-rules>"#;
+    let second = &report.requests[1].body;
+    assert_eq!(second.matches(rules).count(), 1, "{second}");
+    let third = &report.requests[2].body;
+    assert_eq!(third.matches("<scoped-rules").count(), 1, "{third}");
 }
 
 #[test]

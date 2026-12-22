@@ -1042,8 +1042,6 @@ struct AskPrefix {
     instructions: String,
     /// Leading bytes of the instructions that are the same in every workspace.
     stable_len: usize,
-    /// Instruction files below the workspace root, sent on first touch.
-    nested: Vec<rune_context::InstructionFile>,
     /// Bytes of each section of `instructions`, without the map.
     sizes: rune_agent::tokens::InstructionSizes,
 }
@@ -1073,7 +1071,6 @@ impl AskPrefix {
         Self {
             instructions: base.instructions,
             stable_len: base.stable_len,
-            nested: base.nested,
             sizes,
         }
     }
@@ -1404,15 +1401,9 @@ impl Host for AskHost<'_> {
             .into_iter()
             .map(|(_, line)| line)
             .collect();
-        let nested = lock(&self.prefix).nested.clone();
-        let mut appendix = crate::context_watch::scoped_rules(
-            history,
-            results,
-            &nested,
-            workspace,
-            &self.settings.limits,
-        )
-        .unwrap_or_default();
+        let mut appendix =
+            crate::context_watch::scoped_rules(history, results, workspace, &self.settings.limits)
+                .unwrap_or_default();
         if !lines.is_empty() {
             let update = turn::context_update(&lines);
             appendix.text = if appendix.text.is_empty() {

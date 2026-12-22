@@ -11,10 +11,11 @@
 //! because instructions steer the agent and a repository that is merely open in
 //! the session must not be able to supply them.
 //!
-//! Discovery walks the workspace subtree so the chain for any target is already
-//! known when a tool call arrives. The walk is capped at `list_entries`
-//! directories, skips hidden directories, and never follows a symlinked
-//! directory, so a large or hostile tree cannot make it unbounded.
+//! Nothing searches ahead for files below the workspace root. A run never needs
+//! most of them, and a project can hold tens of thousands of directories, so
+//! [`nested`] looks only in the directories between the workspace root and a
+//! path a tool touched, when it is touched. It stops at a hidden directory and
+//! never follows a symlinked one.
 //!
 //! An instruction file that is a symlink is followed only when its resolved
 //! target stays inside the directory the file was found under: the workspace
@@ -22,10 +23,9 @@
 //! configuration root for the user file. A link that leaves it would put a file
 //! from elsewhere, such as a private key, into the prompt sent to the provider.
 
-use std::collections::VecDeque;
 use std::fmt::Write as _;
 
-use camino::{Utf8Path, Utf8PathBuf};
+use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 
 use rune_core::budget::LimitName;
 use rune_core::error::Result;
@@ -82,56 +82,24 @@ impl Options {
         self
     }
 
-    /// Discovers every candidate file, with the widest scope first.
+    /// Reads the files every request opens with, the widest scope first: the
+    /// user file, the ancestors and the workspace root file.
     ///
-    /// The user file, the ancestors and the workspace root file are sent up
-    /// front; files below the root wait until their directory is touched.
-    pub fn discover(&self) -> Result<Discovery> {
+    /// Files below the root wait until their directory is touched, and are
+    /// found then by [`nested`].
+    pub fn discover(&self) -> Result<Vec<InstructionFile>> {
+        let mut files = Vec::new();
         if !self.enabled {
-            return Ok(Discovery::default());
+            return Ok(files);
         }
-        let mut upfront = Vec::new();
-        Self::push_file(
-            &mut upfront,
+        files.extend(file_in(
             &self.config_root,
             &self.workspace,
             &self.config_root,
-        );
-        self.push_ancestors(&mut upfront);
-        let mut tree = Vec::new();
-        self.push_tree(&mut tree);
-        let (root, nested): (Vec<_>, Vec<_>) = tree
-            .into_iter()
-            .partition(|file| file.scope == self.workspace);
-        upfront.extend(root);
-        Ok(Discovery { upfront, nested })
-    }
-
-    /// Reads one candidate, recording it when it exists and is usable.
-    ///
-    /// `root` is the directory a symlinked file must resolve inside.
-    fn push_file(
-        out: &mut Vec<InstructionFile>,
-        directory: &Utf8Path,
-        scope: &Utf8Path,
-        root: &Utf8Path,
-    ) {
-        let primary = directory.join(names::INSTRUCTIONS_FILE);
-        let path = match std::fs::symlink_metadata(&primary) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                directory.join(names::FALLBACK_INSTRUCTIONS_FILE)
-            }
-            _ => primary,
-        };
-        let Some((content, declared_bytes)) = read_candidate(&path, root) else {
-            return;
-        };
-        out.push(InstructionFile {
-            path,
-            scope: scope.to_owned(),
-            content,
-            declared_bytes,
-        });
+        ));
+        self.push_ancestors(&mut files);
+        files.extend(file_in(&self.workspace, &self.workspace, &self.workspace));
+        Ok(files)
     }
 
     /// Records every ancestor of the workspace below the home directory.
@@ -147,55 +115,113 @@ impl Options {
             if !below(home, directory) {
                 break;
             }
-            Self::push_file(out, directory, directory, directory);
+            out.extend(file_in(directory, directory, directory));
             current = directory.parent();
         }
     }
+}
 
-    /// Records the workspace root and every file below it, breadth first.
-    fn push_tree(&self, out: &mut Vec<InstructionFile>) {
-        let cap = resolve_limit(LimitName::ListEntries);
-        let mut queue = VecDeque::new();
-        queue.push_back(self.workspace.clone());
-        let mut visited = 0_usize;
-        while let Some(directory) = queue.pop_front() {
-            visited = visited.saturating_add(1);
-            Self::push_file(out, &directory, &directory, &self.workspace);
-            for child in child_directories(&directory) {
-                if visited.saturating_add(queue.len()) >= cap {
-                    break;
-                }
-                queue.push_back(child);
+/// Reads the instruction files below the workspace root that apply to
+/// `targets`, in the order the targets name them and the widest scope first.
+///
+/// Only the directories on the way from the root to each target are looked at,
+/// each of them once, and none is listed. A target outside the workspace has
+/// no such directory. The root's own file is not among the results: every
+/// request already opens with it.
+#[must_use]
+pub fn nested(workspace: &Utf8Path, targets: &[Utf8PathBuf]) -> Vec<InstructionFile> {
+    let mut looked_in = std::collections::BTreeSet::new();
+    let mut files: Vec<InstructionFile> = Vec::new();
+    for target in targets {
+        let target = lexical(target);
+        let Ok(below) = endpoint(&target).strip_prefix(workspace) else {
+            continue;
+        };
+        let mut directory = workspace.to_owned();
+        for name in below.components() {
+            directory.push(name.as_str());
+            if name.as_str().starts_with('.')
+                || !std::fs::symlink_metadata(&directory).is_ok_and(|meta| meta.is_dir())
+            {
+                break;
+            }
+            if !looked_in.insert(directory.clone()) {
+                continue;
+            }
+            let Some(file) = file_in(&directory, &directory, workspace) else {
+                continue;
+            };
+            let file = as_on_disk(file, workspace);
+            if !files.iter().any(|known| known.path == file.path) {
+                files.push(file);
             }
         }
     }
+    files
 }
 
-/// Instruction files split by when they reach the model.
-#[derive(Clone, PartialEq, Eq, Debug, Default)]
-pub struct Discovery {
-    /// The user file, the ancestors and the workspace root file, sent up front.
-    pub upfront: Vec<InstructionFile>,
-    /// Files below the workspace root, sent when their directory is first touched.
-    pub nested: Vec<InstructionFile>,
+/// Reads the instruction file of one directory, when it has a usable one.
+///
+/// `root` is the directory a symlinked file must resolve inside.
+fn file_in(directory: &Utf8Path, scope: &Utf8Path, root: &Utf8Path) -> Option<InstructionFile> {
+    #[cfg(test)]
+    LOOKED_IN.with(|looked| looked.borrow_mut().push(directory.to_owned()));
+    let primary = directory.join(names::INSTRUCTIONS_FILE);
+    let path = match std::fs::symlink_metadata(&primary) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            directory.join(names::FALLBACK_INSTRUCTIONS_FILE)
+        }
+        _ => primary,
+    };
+    let (content, declared_bytes) = read_candidate(&path, root)?;
+    Some(InstructionFile {
+        path,
+        scope: scope.to_owned(),
+        content,
+        declared_bytes,
+    })
 }
 
-impl Discovery {
-    /// Returns every file, the ones sent up front first.
-    #[must_use]
-    pub fn all(self) -> Vec<InstructionFile> {
-        let mut files = self.upfront;
-        files.extend(self.nested);
-        files
+/// Names a file by its directory's spelling on disk.
+///
+/// Where names ignore case, a call may spell a directory in several ways, and
+/// a file is delivered once per path, so each must lead to the same one.
+fn as_on_disk(file: InstructionFile, workspace: &Utf8Path) -> InstructionFile {
+    let spelled = (|| {
+        let root = workspace.canonicalize_utf8().ok()?;
+        let scope = file.scope.canonicalize_utf8().ok()?;
+        Some(workspace.join(scope.strip_prefix(&root).ok()?))
+    })();
+    let (Some(scope), Some(name)) = (spelled, file.path.file_name()) else {
+        return file;
+    };
+    InstructionFile {
+        path: scope.join(name),
+        scope,
+        ..file
     }
+}
+
+/// Removes `.` and `..` from a path without asking the filesystem, as the
+/// tools do before they open one.
+fn lexical(path: &Utf8Path) -> Utf8PathBuf {
+    let mut out = Utf8PathBuf::new();
+    for component in path.components() {
+        match component {
+            Utf8Component::CurDir => {}
+            Utf8Component::ParentDir => {
+                let _ = out.pop();
+            }
+            other => out.push(other.as_str()),
+        }
+    }
+    out
 }
 
 /// Discovers instructions for a workspace, using the process configuration root.
 pub fn discover(workspace: &Utf8Path, home: Option<&Utf8Path>) -> Result<Vec<InstructionFile>> {
     let config_root = Paths::from_process().config_root;
-    Options::new(workspace, home, &config_root)
-        .discover()
-        .map(Discovery::all)
+    Options::new(workspace, home, &config_root).discover()
 }
 
 /// A path as a scoped rules block names it: relative to the workspace when it
@@ -242,30 +268,7 @@ pub fn scoped_rules(file: &InstructionFile, workspace: &Utf8Path, cap: usize) ->
     text
 }
 
-/// Returns the files that apply to a target, widest scope first.
-///
-/// A file applies when its scope is the target's own directory or an ancestor of
-/// it, so a call outside a nested package never receives that package's rules.
-/// Files are ranked by their distance from the target: the narrowest comes last,
-/// and files at equal distance keep discovery order, which places the user-wide
-/// file before the workspace root file.
-#[must_use]
-pub fn resolve_for_target<'a>(
-    files: &'a [InstructionFile],
-    target: &Utf8Path,
-) -> Vec<&'a InstructionFile> {
-    let anchor = endpoint(target);
-    let mut ranked: Vec<(usize, &InstructionFile)> = files
-        .iter()
-        .filter_map(|file| distance(&file.scope, anchor).map(|distance| (distance, file)))
-        .collect();
-    // Farthest scope first, so the narrowest rules are read last and win. A
-    // stable sort keeps discovery order between scopes at the same distance.
-    ranked.sort_by_key(|(distance, _)| std::cmp::Reverse(*distance));
-    ranked.into_iter().map(|(_, file)| file).collect()
-}
-
-/// Renders a resolved chain into the prompt.
+/// Renders instruction files into the prompt, the widest scope first.
 ///
 /// Each file becomes a section labelled with its scope and path. A file over
 /// `project_instruction_file_bytes` is shortened at a line boundary and marked
@@ -357,18 +360,12 @@ fn omission(file: &InstructionFile, reason: &str) -> String {
     )
 }
 
-/// Returns the directory a target's rules are ranked against.
+/// Returns the directory whose rules apply to a target.
 fn endpoint(target: &Utf8Path) -> &Utf8Path {
     match std::fs::metadata(target) {
         Ok(meta) if meta.is_dir() => target,
         _ => target.parent().unwrap_or(target),
     }
-}
-
-/// Returns how many path components separate a scope from a target directory.
-fn distance(scope: &Utf8Path, anchor: &Utf8Path) -> Option<usize> {
-    let rest = anchor.strip_prefix(scope).ok()?;
-    Some(rest.components().count())
 }
 
 /// Returns true when `path` is strictly below `home`.
@@ -452,30 +449,22 @@ fn read_candidate(path: &Utf8Path, root: &Utf8Path) -> Option<(String, u64)> {
     Some((content, meta.len()))
 }
 
-/// Returns the immediate subdirectories of `directory`, in name order.
-///
-/// Hidden directories are skipped and symlinked directories are never followed,
-/// so the subtree walk cannot wander into a build cache or leave the workspace.
-fn child_directories(directory: &Utf8Path) -> Vec<Utf8PathBuf> {
-    let Ok(entries) = std::fs::read_dir(directory) else {
-        return Vec::new();
-    };
-    let mut out: Vec<Utf8PathBuf> = entries
-        .flatten()
-        .filter_map(|entry| Utf8PathBuf::from_path_buf(entry.path()).ok())
-        .filter(|path| {
-            path.file_name().is_some_and(|name| !name.starts_with('.'))
-                && std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
-        })
-        .collect();
-    out.sort();
-    out
+#[cfg(test)]
+thread_local! {
+    /// Every directory looked in, so a test can show that no other one was.
+    static LOOKED_IN: std::cell::RefCell<Vec<Utf8PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    /// Returns the directories looked in on this thread since the last call.
+    fn looked_in() -> Vec<Utf8PathBuf> {
+        LOOKED_IN.with(std::cell::RefCell::take)
+    }
 
     /// Creates a fixture tree and returns its root.
     fn tree() -> (TempDir, Utf8PathBuf) {
@@ -512,12 +501,29 @@ mod tests {
     ) -> Vec<InstructionFile> {
         Options::new(workspace, Some(home), config_root)
             .discover()
-            .map(Discovery::all)
             .expect("discover")
     }
 
-    /// Returns the scopes of a resolved chain.
-    fn scopes(chain: &[&InstructionFile]) -> Vec<String> {
+    /// Everything that applies to `target`: what is sent up front, then what
+    /// touching the target adds.
+    fn chain_of(
+        workspace: &Utf8Path,
+        home: &Utf8Path,
+        config_root: &Utf8Path,
+        target: &Utf8Path,
+    ) -> Vec<InstructionFile> {
+        let mut files = files_of(workspace, home, config_root);
+        files.extend(nested(workspace, &[target.to_owned()]));
+        files
+    }
+
+    /// Borrows each file, as rendering takes them.
+    fn refs(files: &[InstructionFile]) -> Vec<&InstructionFile> {
+        files.iter().collect()
+    }
+
+    /// Returns the scopes of a chain.
+    fn scopes(chain: &[InstructionFile]) -> Vec<String> {
         chain.iter().map(|file| file.scope.to_string()).collect()
     }
 
@@ -530,8 +536,12 @@ mod tests {
         write(&workspace.join("AGENTS.md"), "root rules\n");
         write(&under(&workspace, "pkg/nested/AGENTS.md"), "nested rules\n");
 
-        let files = files_of(&workspace, &home, &config);
-        let chain = resolve_for_target(&files, &under(&workspace, "pkg/nested/src/lib.rs"));
+        let chain = chain_of(
+            &workspace,
+            &home,
+            &config,
+            &under(&workspace, "pkg/nested/src/lib.rs"),
+        );
 
         assert_eq!(
             scopes(&chain),
@@ -552,8 +562,12 @@ mod tests {
         write(&workspace.join("AGENTS.md"), "root rules\n");
         write(&under(&workspace, "pkg/nested/AGENTS.md"), "nested rules\n");
 
-        let files = files_of(&workspace, &home, &config);
-        let chain = resolve_for_target(&files, &under(&workspace, "other/main.rs"));
+        let chain = chain_of(
+            &workspace,
+            &home,
+            &config,
+            &under(&workspace, "other/main.rs"),
+        );
 
         assert_eq!(scopes(&chain), vec![workspace.to_string()]);
         assert_eq!(chain[0].content, "root rules\n");
@@ -569,8 +583,7 @@ mod tests {
         write(&under(&workspace, "pkg/AGENTS.md"), "package rules\n");
         std::fs::create_dir_all(under(&workspace, "pkg/src")).expect("create dir");
 
-        let files = files_of(&workspace, &home, &config);
-        let chain = resolve_for_target(&files, &under(&workspace, "pkg/src"));
+        let chain = chain_of(&workspace, &home, &config, &under(&workspace, "pkg/src"));
 
         assert_eq!(
             scopes(&chain),
@@ -590,10 +603,15 @@ mod tests {
         let files = files_of(&workspace, &home, &config);
         assert_eq!(files[0].path, config.join("AGENTS.md"));
 
-        let chain = resolve_for_target(&files, &under(&workspace, "src/main.rs"));
+        let chain = chain_of(
+            &workspace,
+            &home,
+            &config,
+            &under(&workspace, "src/main.rs"),
+        );
         assert_eq!(chain[0].path, config.join("AGENTS.md"));
         assert_eq!(chain[1].path, workspace.join("AGENTS.md"));
-        assert!(render(&chain).contains("user rules"));
+        assert!(render(&refs(&chain)).contains("user rules"));
     }
 
     #[test]
@@ -620,8 +638,12 @@ mod tests {
         write(&under(&home, "work/AGENTS.md"), "work rules\n");
         write(&workspace.join("AGENTS.md"), "root rules\n");
 
-        let files = files_of(&workspace, &home, &root.join("config"));
-        let chain = resolve_for_target(&files, &under(&workspace, "src/main.rs"));
+        let chain = chain_of(
+            &workspace,
+            &home,
+            &root.join("config"),
+            &under(&workspace, "src/main.rs"),
+        );
 
         assert_eq!(
             scopes(&chain),
@@ -638,12 +660,12 @@ mod tests {
 
         let files = Options::new(&workspace, None, &root.join("config"))
             .discover()
-            .map(Discovery::all)
             .expect("discover");
-        assert_eq!(files.len(), 2);
+        assert_eq!(scopes(&files), vec![workspace.to_string()]);
 
-        let chain = resolve_for_target(&files, &under(&workspace, "other/main.rs"));
-        assert_eq!(scopes(&chain), vec![workspace.to_string()]);
+        assert!(nested(&workspace, &[under(&workspace, "other/main.rs")]).is_empty());
+        let below = nested(&workspace, &[under(&workspace, "pkg/main.rs")]);
+        assert_eq!(scopes(&below), vec![workspace.join("pkg").to_string()]);
     }
 
     #[test]
@@ -655,14 +677,14 @@ mod tests {
         write(&under(&workspace, "b/CLAUDE.md"), "claude rules in b\n");
         write(&workspace.join("CLAUDE.md"), "root claude rules\n");
 
-        let found = Options::new(&workspace, None, &root.join("config"))
+        let upfront = Options::new(&workspace, None, &root.join("config"))
             .discover()
             .expect("discover");
-        let names: Vec<String> = found
-            .nested
-            .iter()
-            .map(|file| file.path.to_string())
-            .collect();
+        let below = nested(
+            &workspace,
+            &[under(&workspace, "a/x.rs"), under(&workspace, "b/x.rs")],
+        );
+        let names: Vec<String> = below.iter().map(|file| file.path.to_string()).collect();
         assert_eq!(
             names,
             vec![
@@ -670,9 +692,9 @@ mod tests {
                 under(&workspace, "b/CLAUDE.md").to_string(),
             ]
         );
-        assert_eq!(found.upfront.len(), 1);
-        assert_eq!(found.upfront[0].path, workspace.join("CLAUDE.md"));
-        assert_eq!(found.upfront[0].content, "root claude rules\n");
+        assert_eq!(upfront.len(), 1);
+        assert_eq!(upfront[0].path, workspace.join("CLAUDE.md"));
+        assert_eq!(upfront[0].content, "root claude rules\n");
     }
 
     #[test]
@@ -681,15 +703,16 @@ mod tests {
         let workspace = root.join("proj");
         write(&workspace.join("AGENTS.md"), "root rules\n");
         write(&under(&workspace, "pkg/AGENTS.md"), "package rules\n");
-        let found = Options::new(&workspace, None, &root.join("config"))
+        let upfront = Options::new(&workspace, None, &root.join("config"))
             .discover()
             .expect("discover");
-        assert_eq!(found.upfront.len(), 1);
-        assert_eq!(found.upfront[0].content, "root rules\n");
-        assert_eq!(found.nested.len(), 1);
-        assert_eq!(found.nested[0].content, "package rules\n");
+        assert_eq!(upfront.len(), 1);
+        assert_eq!(upfront[0].content, "root rules\n");
+        let below = nested(&workspace, &[under(&workspace, "pkg/lib.rs")]);
+        assert_eq!(below.len(), 1);
+        assert_eq!(below[0].content, "package rules\n");
 
-        let file = &found.nested[0];
+        let file = &below[0];
         let rendered = scoped_rules(file, &workspace, 1_000);
         assert!(
             rendered.starts_with(
@@ -709,7 +732,6 @@ mod tests {
         let files = Options::new(&workspace, Some(&root), &root.join("config"))
             .disabled()
             .discover()
-            .map(Discovery::all)
             .expect("discover");
         assert!(files.is_empty());
         assert!(render(&[]).is_empty());
@@ -814,10 +836,15 @@ mod tests {
             .expect("symlink");
         write(&workspace.join("AGENTS.md"), "root rules\n");
 
-        let files = files_of(&workspace, &home, &root.join("config"));
+        let files = chain_of(
+            &workspace,
+            &home,
+            &root.join("config"),
+            &under(&workspace, "pkg/lib.rs"),
+        );
 
         assert_eq!(paths_of(&files), vec![workspace.join("AGENTS.md")]);
-        assert!(render(&files.iter().collect::<Vec<_>>()).contains("root rules"));
+        assert!(render(&refs(&files)).contains("root rules"));
     }
 
     #[cfg(unix)]
@@ -831,7 +858,12 @@ mod tests {
         std::os::unix::fs::symlink("../shared/rules.md", under(&workspace, "pkg/AGENTS.md"))
             .expect("symlink");
 
-        let files = files_of(&workspace, &home, &root.join("config"));
+        let files = chain_of(
+            &workspace,
+            &home,
+            &root.join("config"),
+            &under(&workspace, "pkg/lib.rs"),
+        );
 
         assert_eq!(paths_of(&files), vec![under(&workspace, "pkg/AGENTS.md")]);
         assert_eq!(files[0].content, "shared rules\n");
@@ -865,9 +897,13 @@ mod tests {
         write(&wide, &"wide rule\n".repeat(20_000));
         write(&narrow, &"narrow rule\n".repeat(20_000));
 
-        let files = files_of(&workspace, &home, &root.join("config"));
-        let chain = resolve_for_target(&files, &under(&workspace, "pkg/nested/src/lib.rs"));
-        let rendered = render(&chain);
+        let chain = chain_of(
+            &workspace,
+            &home,
+            &root.join("config"),
+            &under(&workspace, "pkg/nested/src/lib.rs"),
+        );
+        let rendered = render(&refs(&chain));
 
         assert!(rendered.len() <= resolve_limit(LimitName::ProjectInstructionsTotalBytes));
         assert!(rendered.contains("narrow rule"));
@@ -895,24 +931,43 @@ mod tests {
     }
 
     #[test]
-    fn the_subtree_walk_is_bounded() {
+    fn only_the_directories_on_the_way_to_a_target_are_looked_in() {
         let (_dir, root) = tree();
         let home = root.join("home");
         let workspace = home.join("proj");
-        let first = workspace.join("d0000");
-        let last = workspace.join("d1499");
+        let config = root.join("config");
         for index in 0..1500 {
-            std::fs::create_dir_all(workspace.join(format!("d{index:04}"))).expect("create dir");
+            std::fs::create_dir_all(under(&workspace, &format!("node_modules/d{index:04}")))
+                .expect("create dir");
         }
-        write(&first.join("AGENTS.md"), "first\n");
-        write(&last.join("AGENTS.md"), "last\n");
+        write(&under(&workspace, "node_modules/d1499/AGENTS.md"), "last\n");
+        write(&under(&workspace, "src/ui/button.rs"), "\n");
+        let _ = looked_in();
 
-        let files = files_of(&workspace, &home, &root.join("config"));
-        let paths: Vec<String> = files.iter().map(|file| file.path.to_string()).collect();
+        assert!(files_of(&workspace, &home, &config).is_empty());
+        assert_eq!(looked_in(), [config, workspace.clone()]);
 
-        assert!(paths.contains(&first.join("AGENTS.md").to_string()));
-        assert!(!paths.contains(&last.join("AGENTS.md").to_string()));
-        assert!(files.len() <= resolve_limit(LimitName::ListEntries));
+        // A folder two calls of a step touch is looked in once.
+        let target = under(&workspace, "src/ui/button.rs");
+        assert!(nested(&workspace, &[target.clone(), target]).is_empty());
+        assert_eq!(
+            looked_in(),
+            [workspace.join("src"), under(&workspace, "src/ui")]
+        );
+
+        // However many directories there are, the touched one is not missed.
+        let last = nested(
+            &workspace,
+            &[under(&workspace, "node_modules/d1499/index.js")],
+        );
+        assert_eq!(last[0].content, "last\n");
+        assert_eq!(
+            looked_in(),
+            [
+                workspace.join("node_modules"),
+                under(&workspace, "node_modules/d1499"),
+            ]
+        );
     }
 
     #[test]
@@ -921,12 +976,62 @@ mod tests {
         let home = root.join("home");
         let workspace = home.join("proj");
         write(&under(&workspace, ".cache/AGENTS.md"), "cache rules\n");
+        write(
+            &under(&workspace, ".cache/pkg/AGENTS.md"),
+            "cached package\n",
+        );
         write(&workspace.join("AGENTS.md"), "root rules\n");
 
-        let files = files_of(&workspace, &home, &root.join("config"));
+        let files = chain_of(
+            &workspace,
+            &home,
+            &root.join("config"),
+            &under(&workspace, ".cache/pkg/lib.rs"),
+        );
         let paths: Vec<String> = files.iter().map(|file| file.path.to_string()).collect();
 
         assert_eq!(paths, vec![workspace.join("AGENTS.md").to_string()]);
+    }
+
+    #[test]
+    fn a_target_is_followed_to_where_its_dots_lead() {
+        let (_dir, root) = tree();
+        let workspace = root.join("proj");
+        write(&under(&workspace, "a/AGENTS.md"), "rules in a\n");
+        write(&under(&workspace, "b/AGENTS.md"), "rules in b\n");
+        write(&root.join("AGENTS.md"), "outside\n");
+
+        let found = nested(&workspace, &[under(&workspace, "a/../b/./x.rs")]);
+        assert_eq!(scopes(&found), vec![workspace.join("b").to_string()]);
+        assert!(nested(&workspace, &[under(&workspace, "a/../../x.rs")]).is_empty());
+    }
+
+    #[test]
+    fn a_directory_is_named_as_it_is_spelled_on_disk() {
+        let (_dir, root) = tree();
+        let workspace = root.join("proj");
+        write(&under(&workspace, "Pkg/AGENTS.md"), "package rules\n");
+        if !workspace.join("pKG").is_dir() {
+            return; // Names differ by case here, so there is one spelling only.
+        }
+
+        let found = nested(
+            &workspace,
+            &[under(&workspace, "pKG/a.rs"), under(&workspace, "Pkg/b.rs")],
+        );
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, under(&workspace, "Pkg/AGENTS.md"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_directory_on_the_way_is_not_followed() {
+        let (_dir, root) = tree();
+        let workspace = root.join("proj");
+        write(&under(&workspace, "real/AGENTS.md"), "real rules\n");
+        std::os::unix::fs::symlink("real", workspace.join("linked")).expect("symlink");
+
+        assert!(nested(&workspace, &[under(&workspace, "linked/a.rs")]).is_empty());
     }
 
     #[test]
@@ -937,7 +1042,12 @@ mod tests {
         std::fs::create_dir_all(workspace.join("AGENTS.md")).expect("create dir named like a file");
         write(&under(&workspace, "pkg/AGENTS.md"), "package rules\n");
 
-        let files = files_of(&workspace, &home, &root.join("config"));
+        let files = chain_of(
+            &workspace,
+            &home,
+            &root.join("config"),
+            &under(&workspace, "pkg/lib.rs"),
+        );
         let paths: Vec<String> = files.iter().map(|file| file.path.to_string()).collect();
 
         assert_eq!(paths, vec![under(&workspace, "pkg/AGENTS.md").to_string()]);

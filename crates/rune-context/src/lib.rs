@@ -26,7 +26,7 @@ pub mod symbol_map;
 pub use catalog::{CatalogOutput, read_body, render_catalog};
 // `discover` exists in both modules with a different signature, so each stays
 // reachable through its module rather than being re-exported bare.
-pub use instructions::{InstructionFile, Options, render, resolve_for_target};
+pub use instructions::{InstructionFile, Options, render};
 pub use limits::{LimitRow, Limits, describe, effective};
 pub use skill_invocation::{LoadedSkill, load_by_location, load_whole, resolve_reference};
 pub use skills::{Discovery, SKILL_FILE, Skill, USER_ROOTS, WORKSPACE_ROOTS, Warning};
