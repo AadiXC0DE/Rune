@@ -5235,7 +5235,8 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     };
 
     // A resumed session keeps the title it was given.
-    let mut is_first_prompt = config.resume.is_none()
+    let mut is_first_prompt = config.settings.session_titles
+        && config.resume.is_none()
         && recorder
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

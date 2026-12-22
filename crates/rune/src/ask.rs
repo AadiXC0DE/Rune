@@ -2322,7 +2322,10 @@ pub fn run(
         )?))
     } else {
         Some(std::sync::Arc::new(LiveLog::open(
-            paths, session_id, &sent_text,
+            paths,
+            session_id,
+            &sent_text,
+            settings.session_titles,
         )?))
     };
     let host = AskHost {
@@ -2899,21 +2902,24 @@ struct LiveLog {
 
 impl LiveLog {
     /// Creates the session and records what the run starts from.
-    fn open(paths: &Paths, id: SessionId, prompt: &str) -> Result<Self> {
+    ///
+    /// `titled` names the session from the prompt, as `session_titles` asks.
+    fn open(paths: &Paths, id: SessionId, prompt: &str, titled: bool) -> Result<Self> {
         let workspace = crate::current_workspace()?;
         let store = SessionStore::create(paths, &id)?;
-        store.append_unsynced([
-            SessionEvent::WorkspaceSet {
-                workspace: rune_policy::trust::canonical_workspace(&workspace).to_string(),
-            },
-            SessionEvent::TitleSet {
+        let mut events = vec![SessionEvent::WorkspaceSet {
+            workspace: rune_policy::trust::canonical_workspace(&workspace).to_string(),
+        }];
+        if titled {
+            events.push(SessionEvent::TitleSet {
                 title: crate::session_log::derive_title(prompt),
-            },
-            SessionEvent::UserMessage {
-                text: prompt.to_owned(),
-            },
-            SessionEvent::TurnStarted { turn: 1 },
-        ])?;
+            });
+        }
+        events.push(SessionEvent::UserMessage {
+            text: prompt.to_owned(),
+        });
+        events.push(SessionEvent::TurnStarted { turn: 1 });
+        store.append_unsynced(events)?;
         Ok(Self {
             store: std::sync::Mutex::new(store),
             id,
@@ -3238,7 +3244,7 @@ mod tests {
             is_error: false,
         }]);
         let saved = SessionId::generate();
-        let log = LiveLog::open(&paths, saved, "lookup").expect("open");
+        let log = LiveLog::open(&paths, saved, "lookup", true).expect("open");
         for turn in history.turns().iter().skip(1) {
             log.message(turn).expect("message");
         }

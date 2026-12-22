@@ -199,6 +199,35 @@ fn an_effort_the_model_does_not_take_is_changed_out_loud() {
     assert!(!out.stderr.contains("effort"), "{}", out.stderr);
 }
 
+#[test]
+fn project_instructions_and_titles_are_left_out_when_they_are_turned_off() {
+    for (on, settings) in [
+        (true, ""),
+        (false, "context = false\nsession_titles = false\n"),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("user.toml"), settings).expect("settings");
+        std::fs::write(dir.path().join("AGENTS.md"), "Say FIXTURE-RULE often.\n").expect("rules");
+        let provider = ScriptedProvider::start(vec![Turn::text("ok")]);
+        let out = ran(&mut connected(dir.path(), &provider, &["ask", "name me"]));
+        assert_eq!(out.code, Some(0), "{}", out.stderr);
+        assert_eq!(
+            provider.requests()[0].body.contains("FIXTURE-RULE"),
+            on,
+            "context"
+        );
+        let shown = ran(&mut rune(dir.path(), &["prompt", "--show"])).stdout;
+        assert_eq!(shown.contains("FIXTURE-RULE"), on, "prompt --show");
+        let listed = ran(&mut rune(dir.path(), &["sessions", "--json"])).stdout;
+        let listed: serde_json::Value = serde_json::from_str(&listed).expect("listing");
+        assert_eq!(
+            listed["sessions"][0]["title"].as_str(),
+            on.then_some("name me"),
+            "{listed}"
+        );
+    }
+}
+
 /// What each problem with an account tells the person to do.
 const REFUSALS: &[(u16, &str, &str, &str)] = &[
     (

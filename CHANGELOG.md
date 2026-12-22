@@ -94,6 +94,7 @@ Notable changes, newest first. Each entry describes what a user can observe.
   under `[providers.<name>.compat]`.
 - A stream with `"audio": null` in it ended the turn.
 - Hooks saw `max_tokens`, `input_tokens` and other counts as `[redacted]`.
+- `session_titles = false` still named sessions.
 - Help and hints pointed at sections of the README that had moved to REFERENCE.md.
 - In a program that embeds Rune, a tool that panics is a failed result and the
   turn goes on.
