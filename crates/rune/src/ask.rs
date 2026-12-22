@@ -88,6 +88,9 @@ pub const MAX_STDIN_PROMPT_BYTES: usize = 8 * 1024 * 1024;
 pub struct Options {
     /// The prompt text.
     pub prompt: String,
+    /// What was piped in beside the prompt, sent with it but kept apart from it:
+    /// it is material to work on, not the user's own words.
+    pub piped: Option<String>,
     /// Explicit local image paths to attach to the user prompt.
     pub images: Vec<std::path::PathBuf>,
     /// Emit one JSON object instead of Markdown.
@@ -969,6 +972,68 @@ pub fn read_stdin_prompt() -> Result<String> {
     }
 
     Ok(String::from_utf8_lossy(&buffer).trim_end().to_owned())
+}
+
+/// How long standard input has to start before a prompt goes on without it.
+///
+/// A program that runs Rune and leaves the pipe open without writing to it
+/// must not hang the run.
+const PIPED_START: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Reads what was piped in beside a prompt given as an argument.
+///
+/// Nothing is read from a terminal. Once the first byte arrives the rest is
+/// waited for, however slow the program writing it is.
+pub fn read_piped_input() -> Result<Option<String>> {
+    use std::io::{IsTerminal as _, Read as _};
+
+    if std::io::stdin().is_terminal() {
+        return Ok(None);
+    }
+    let (started, first) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
+        let mut input = std::io::stdin().lock();
+        let mut buffer = vec![0; 1];
+        let read = input.read(&mut buffer);
+        let _ = started.send(());
+        // A process started without a usable standard input has none to read.
+        if !matches!(read, Ok(1)) {
+            return Ok(Vec::new());
+        }
+        input
+            .take(MAX_STDIN_PROMPT_BYTES as u64)
+            .read_to_end(&mut buffer)?;
+        Ok(buffer)
+    });
+    if first.recv_timeout(PIPED_START).is_err() {
+        eprintln!(
+            "rune: nothing arrived on standard input, so the prompt goes without it; to wait for a slow program, let it write to a file first"
+        );
+        return Ok(None);
+    }
+    let buffer = reader.join().map_err(|_| {
+        RuneError::new(
+            ErrorCode::Internal,
+            "standard input could not be read to its end",
+        )
+    })??;
+    if buffer.len() > MAX_STDIN_PROMPT_BYTES {
+        return Err(
+            RuneError::too_large("standard input", buffer.len(), MAX_STDIN_PROMPT_BYTES).with_hint(
+                "name the file in the prompt instead, so the model reads the parts it needs",
+            ),
+        );
+    }
+    let text = String::from_utf8_lossy(&buffer).trim_end().to_owned();
+    Ok((!text.is_empty()).then_some(text))
+}
+
+/// Joins a prompt and what was piped in beside it.
+fn with_piped(prompt: &str, piped: Option<&str>) -> String {
+    piped.map_or_else(
+        || prompt.to_owned(),
+        |piped| format!("{prompt}\n\n<standard-input>\n{piped}\n</standard-input>"),
+    )
 }
 
 /// Noninteractive composition of the shared agent loop and built-in tools.
@@ -2151,9 +2216,11 @@ pub fn run(
             ));
         }
     };
+    // Kept apart from `prompt_text`, which stands for what the user asked.
+    let sent_text = with_piped(&prompt_text, options.piped.as_deref());
     let prompt = match &hook_context {
-        Some(context) => format!("{prompt_text}\n\n{context}"),
-        None => prompt_text.clone(),
+        Some(context) => format!("{sent_text}\n\n{context}"),
+        None => sent_text.clone(),
     };
     let (mut history, unfinished, continued_prompt) = if let Some(continuation) = continuation {
         (
@@ -2244,9 +2311,7 @@ pub fn run(
         )?))
     } else {
         Some(std::sync::Arc::new(LiveLog::open(
-            paths,
-            session_id,
-            &prompt_text,
+            paths, session_id, &sent_text,
         )?))
     };
     let host = AskHost {

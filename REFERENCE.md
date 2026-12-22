@@ -832,6 +832,12 @@ entries, 128 source files, 128 KiB per file, 1 MiB of total source, 1024
 declarations, depth 32, and eight reference locations per symbol. These work caps
 remain in force when the output limit is raised or set to `off`.
 
+What is piped in beside a prompt is sent with it, so
+`cargo test 2>&1 | rune ask "why does this fail?"` works; without a prompt, standard
+input is the prompt. If nothing arrives within a second the prompt goes without
+it, and standard error says so. In a shell loop that reads a list, give each run
+`< /dev/null`, or the first one reads the rest of the list.
+
 `rune ask` runs a bounded turn with the built-in host tools. Allowed calls run
 under the configured permission mode and workspace boundaries; calls requiring
 interactive approval return an error to the model without waiting for input.
@@ -1690,7 +1696,10 @@ working directory), `turn`, and the event's own fields:
 | `notification` | `kind` (`approval_needed`, `turn_finished` or `turn_failed`), `message` | ignored |
 | `session_end` | `reason` (`exit` or `error`) | ignored |
 
-An empty reply is the same as `{}`. A reply is at most 16 KiB; `context`,
+An empty reply is the same as `{}`, which lets a call or a prompt go on. A
+`pre_tool` or `user_prompt` hook may also refuse by exiting with status 2: the
+reason is the one in its JSON reply, else the last line it wrote to standard
+error, else to standard output. A reply is at most 16 KiB; `context`,
 `append` and the `turn_end` message are at most 4 KiB each. `user_prompt`
 context from every hook is added to the prompt in a `<hook-context>` block
 named for the hook; a block stops the prompt, and `rune ask` then exits with
@@ -1705,8 +1714,8 @@ background in an interactive session, so a slow one never delays the terminal.
 turn waits for approval or ends, or a phone push through an ntfy topic or a
 chat webhook when its argv names one.
 
-A hook fails when it cannot start, passes its deadline, exits nonzero, prints
-something that is not an accepted reply, or prints too much. A failure denies
+A hook fails when it cannot start, passes its deadline, exits with any other
+nonzero status, prints something that is not an accepted reply, or prints too much. A failure denies
 the call or blocks the prompt when `on_error` is `deny`, the default for
 `pre_tool` and `user_prompt`; for every other event the default is `allow`,
 and a failure only shows a warning.

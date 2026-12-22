@@ -48,6 +48,9 @@ pub trait CommandExt {
 
 impl CommandExt for Command {
     fn isolated_env(&mut self) -> &mut Self {
+        // Not what the test runner happens to have: a pipe nobody writes to would
+        // be waited for. A test with input sets its own.
+        self.stdin(std::process::Stdio::null());
         // A debug build reads the release lookup's address from here, and an
         // address that is not http fails before any connection is attempted.
         self.env_clear()

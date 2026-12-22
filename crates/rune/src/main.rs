@@ -582,6 +582,29 @@ fn run_ask(
         return Err(err);
     }
 
+    // A prompt given as an argument leaves standard input for what it is about.
+    let piped = if continue_turn.is_none() && !launch.args.is_empty() {
+        match ask::read_piped_input() {
+            Ok(piped) => piped,
+            Err(err) => {
+                let result = ask::JsonResult::failure(
+                    &settings.model,
+                    settings.effort.as_str(),
+                    &err,
+                    i32::from(EXIT_FAILURE),
+                );
+                if jsonl {
+                    ask::final_jsonl(&result)?;
+                } else if output.json {
+                    println!("{}", result.render()?);
+                }
+                return Err(err);
+            }
+        }
+    } else {
+        None
+    };
+
     let goal = launch.flag("--goal").map(ToOwned::to_owned);
     let judge = launch.has_flag("--judge");
     if judge && goal.is_none() {
@@ -623,6 +646,7 @@ fn run_ask(
 
     let options = ask::Options {
         prompt,
+        piped,
         json: output.json,
         jsonl,
         max_steps,
@@ -749,6 +773,7 @@ fn run_review(
 
     let options = ask::Options {
         prompt,
+        piped: None,
         json: output.json,
         jsonl: false,
         no_save: false,
