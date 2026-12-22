@@ -19,6 +19,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - Every preset has a default model, so connecting always ends with a model chosen
   and named: the one saved for that provider, the default if the account lists it,
   or the first listed model that can call tools.
+- `rune mcp add <name> <url>` and `rune mcp add <name> -- <command> [args...]` declare
+  an MCP server in your configuration, and `rune mcp remove <name>` takes it out. Only
+  the lines of that server change.
 - `web_search` can use your own key for a search service: `rune connect brave` or
   `rune connect tavily` stores one, or export `BRAVE_API_KEY` or `TAVILY_API_KEY`.
   `rune auth logout <service>` removes it, and `rune doctor` shows which is used.

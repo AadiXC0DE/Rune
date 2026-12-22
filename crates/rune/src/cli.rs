@@ -690,6 +690,8 @@ fn undeclared_flag(raw: &str, command: Command) -> RuneError {
     );
     if command == Command::Sandbox {
         err.with_hint("put `--` before the command, as in `rune sandbox -- rm -rf /`; run `rune help sandbox` for flags")
+    } else if command == Command::Mcp {
+        err.with_hint("put `--` before a server's command, as in `rune mcp add files -- npx -y some-server`; run `rune help mcp` for flags")
     } else if matches!(command, Command::Ask | Command::Review) {
         err.with_hint(format!(
             "run `rune help {name}` for its flags, or put `--` before text that starts with a dash"

@@ -41,6 +41,7 @@ mod html_export;
 mod install;
 mod keys_file;
 mod mcp;
+mod mcp_edit;
 mod mcp_oauth;
 mod model_limits;
 mod path_completion;
@@ -348,6 +349,26 @@ fn run(launch: &Launch) -> Result<ExitCode> {
         Command::Mcp => {
             if launch.args.first().is_some_and(|action| action == "import") {
                 println!("{}", mcp::import(&settings, launch)?);
+                return Ok(ExitCode::from(EXIT_OK));
+            }
+            if let Some(action @ ("add" | "remove")) = launch.args.first().map(String::as_str) {
+                let changed = if action == "add" {
+                    mcp_edit::add(&settings, &paths, launch, &workspace)?
+                } else {
+                    mcp_edit::remove(&settings, &paths, launch, &workspace)?
+                };
+                if output_flags.json {
+                    let value = serde_json::json!({
+                        "action": action, "server": changed.name, "path": changed.file,
+                    });
+                    println!("{}", serde_json::to_string_pretty(&value)?);
+                } else {
+                    let done = if action == "add" { "added" } else { "removed" };
+                    println!("{done} {} in {}", changed.name, changed.file);
+                    for note in &changed.notes {
+                        println!("{note}");
+                    }
+                }
                 return Ok(ExitCode::from(EXIT_OK));
             }
             if launch

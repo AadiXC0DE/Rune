@@ -1171,7 +1171,7 @@ pub fn run(
         _ => {
             return Err(RuneError::invalid_field(
                 "action",
-                "expected `rune mcp list`, `rune mcp check [server]`, `rune mcp call <server> <tool> [arguments-json]`, `rune mcp login <server>`, `rune mcp logout <server>`, or `rune mcp import claude-desktop <file>`",
+                "expected `rune mcp add <name> <url or command>`, `rune mcp remove <name>`, `rune mcp list`, `rune mcp check [server]`, `rune mcp call <server> <tool> [arguments-json]`, `rune mcp login <server>`, `rune mcp logout <server>`, or `rune mcp import claude-desktop <file>`",
             ));
         }
     };

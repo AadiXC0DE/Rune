@@ -534,12 +534,24 @@ pub const ACCOUNT: &[CommandSpec] = &[
     CommandSpec {
         name: "mcp",
         aliases: &[],
-        summary: "Manage MCP servers: mcp list, mcp check, mcp call, mcp login, mcp logout, mcp import",
-        usage: "rune mcp list | check [server] | call <server> <tool> [arguments-json] | login <server> | logout <server> | import claude-desktop <file>",
-        flags: &[flag(
-            "--json",
-            "Emit JSON diagnostics without secrets. Call emits the tool result as {content, isError}. Import always emits full configuration JSON; save it as `.mcp.json` at the workspace root.",
-        )],
+        summary: "Manage MCP servers: mcp add, mcp remove, mcp list, mcp check, mcp call, mcp login, mcp logout, mcp import",
+        usage: "rune mcp list | check [server] | call <server> <tool> [arguments-json] | login <server> | logout <server> | import claude-desktop <file> | add <name> <url> | add <name> -- <command> [args...] | remove <name>",
+        flags: &[
+            option(
+                "--env",
+                "name=value",
+                "Set a variable for the server `mcp add` declares. A name alone refers to your variable of that name instead of storing its value. Repeatable.",
+            ),
+            option(
+                "--header",
+                "name:value",
+                "Send this header to the server `mcp add` declares by address. `${VAR}` in the value is read from your environment. Repeatable.",
+            ),
+            flag(
+                "--json",
+                "Emit JSON diagnostics without secrets. Call emits the tool result as {content, isError}. Import always emits full configuration JSON; save it as `.mcp.json` at the workspace root.",
+            ),
+        ],
         requirements: Requirements::NETWORK,
         supports_json: true,
     },

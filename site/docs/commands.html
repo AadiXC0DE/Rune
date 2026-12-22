@@ -218,11 +218,13 @@
 <tr><td><code>--json</code></td><td>Emit JSON.</td></tr>
 </tbody>
 </table></div>
-<h3><code>rune mcp list | check [server] | call &lt;server&gt; &lt;tool&gt; [arguments-json] | login &lt;server&gt; | logout &lt;server&gt; | import claude-desktop &lt;file&gt;</code></h3>
-<p>Manage MCP servers: mcp list, mcp check, mcp call, mcp login, mcp logout, mcp import</p>
+<h3><code>rune mcp list | check [server] | call &lt;server&gt; &lt;tool&gt; [arguments-json] | login &lt;server&gt; | logout &lt;server&gt; | import claude-desktop &lt;file&gt; | add &lt;name&gt; &lt;url&gt; | add &lt;name&gt; -- &lt;command&gt; [args...] | remove &lt;name&gt;</code></h3>
+<p>Manage MCP servers: mcp add, mcp remove, mcp list, mcp check, mcp call, mcp login, mcp logout, mcp import</p>
 <div class="table"><table>
 <thead><tr><th>Flag</th><th>Description</th></tr></thead>
 <tbody>
+<tr><td><code>--env &lt;name=value&gt;</code></td><td>Set a variable for the server <code>mcp add</code> declares. A name alone refers to your variable of that name instead of storing its value. Repeatable.</td></tr>
+<tr><td><code>--header &lt;name:value&gt;</code></td><td>Send this header to the server <code>mcp add</code> declares by address. <code>${VAR}</code> in the value is read from your environment. Repeatable.</td></tr>
 <tr><td><code>--json</code></td><td>Emit JSON diagnostics without secrets. Call emits the tool result as {content, isError}. Import always emits full configuration JSON; save it as <code>.mcp.json</code> at the workspace root.</td></tr>
 </tbody>
 </table></div>

@@ -322,6 +322,22 @@ accepts only `127.0.0.1`, `localhost`, or `::1`; project config cannot enable it
 The Rust SDK exposes `Agent::new_anonymous` with an empty `api_key` for the same
 explicit loopback mode. `Agent::new` continues to require a credential.
 
+`rune mcp add` declares a server of your own, for every workspace, in the user
+configuration; `rune mcp remove <name>` takes it out again, with the login stored for
+it. Only the lines of that server change, so comments and layout stay:
+
+```sh
+rune mcp add files -- npx -y @modelcontextprotocol/server-filesystem .
+rune mcp add github --env GITHUB_TOKEN -- github-mcp-server stdio
+rune mcp add docs https://mcp.example.com/v1 --header 'X-Team: ${TEAM}'
+```
+
+Put `--` before a command that has flags of its own. `--env NAME` refers to your
+variable of that name, and `--env NAME=VALUE` stores the value in the file; a header
+value may use `${VAR}` too. A name that is taken is refused. Neither command writes a
+project's `.mcp.json`, and the servers it declares still start only after
+`rune projects approve`.
+
 `rune mcp import claude-desktop <file>` converts Claude Desktop's local stdio
 `mcpServers` JSON into a validated Rune project configuration printed to stdout.
 Save the reviewed JSON as `.mcp.json` at the workspace root to configure those servers.
