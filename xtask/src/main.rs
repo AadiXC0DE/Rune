@@ -1048,6 +1048,7 @@ fn budget() -> Result<(), String> {
     check_scripted_session(&binary)?;
     check_cache_scenarios(&binary)?;
     check_duplicate_dependencies()?;
+    check_keyboard_imports()?;
     Ok(())
 }
 
@@ -1914,6 +1915,34 @@ fn check_duplicate_dependencies() -> Result<(), String> {
             duplicates.join("\n  ")
         ))
     }
+}
+
+/// The feature of `windows-sys` that imports the keyboard functions the terminal
+/// library already imports in another way.
+const KEYBOARD_FEATURE: &str = "windows-sys feature \"Win32_UI_Input_KeyboardAndMouse\"";
+
+/// Fails when a dependency imports the Windows keyboard functions a second time.
+///
+/// Linked beside the import of the terminal library, a call to one of them ends
+/// the program with an access violation, so every Control key does. A test-only
+/// dependency is enough: tests link it into the binary they run.
+fn check_keyboard_imports() -> Result<(), String> {
+    let output = Command::new("cargo")
+        .args(["tree", "--workspace", "--target", "x86_64-pc-windows-msvc"])
+        .args(["--edges", "normal,dev,features", "--prefix", "none"])
+        .output()
+        .map_err(|err| format!("could not run cargo tree: {err}"))?;
+    if !output.status.success() {
+        return Err("cargo tree failed for Windows".to_owned());
+    }
+    if String::from_utf8_lossy(&output.stdout).contains(KEYBOARD_FEATURE) {
+        return Err(format!(
+            "a dependency turns on {KEYBOARD_FEATURE}, which breaks every Control key on Windows; \
+             find it with `cargo tree --target x86_64-pc-windows-msvc -e features -i windows-sys`"
+        ));
+    }
+    println!("dependencies  the keyboard functions are imported once on Windows");
+    Ok(())
 }
 
 #[cfg(test)]

@@ -89,7 +89,9 @@ getrandom = "0.2"
 rustix = { version = "1", default-features = false, features = ["std"] }
 
 # Dev
-insta = { version = "1", features = ["json"] }
+# Without its colours, which pull in a second import of the console keyboard
+# functions on Windows: linked beside the first, a call to one crashes.
+insta = { version = "1", default-features = false, features = ["json"] }
 tempfile = "3"
 
 [workspace.lints.rust]
