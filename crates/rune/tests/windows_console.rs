@@ -91,8 +91,13 @@ fn expect_screen(console: &mut ConPty, needle: &str) -> String {
 }
 
 /// Types `text`, then presses Enter once the keys no longer look like a paste.
+///
+/// Waits for the text to be drawn first: on a busy machine the keys can still
+/// be unread after any fixed pause, and Enter read together with them is part
+/// of a paste.
 fn submit(console: &mut ConPty, text: &str) {
     console.write(text.as_bytes()).expect("type");
+    expect_screen(console, text);
     std::thread::sleep(Duration::from_millis(300));
     console.write(b"\r").expect("enter");
 }
