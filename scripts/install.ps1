@@ -109,5 +109,5 @@ if ($Entries -notcontains $Dir.TrimEnd('\')) {
 if (($env:RUNE_NO_MODIFY_PATH -ne '1') -and ((($env:Path -split ';') | ForEach-Object { $_.TrimEnd('\') }) -notcontains $Dir.TrimEnd('\'))) {
     $env:Path = "$Dir;$env:Path"
 }
-Write-Output 'next: rune connect'
+Write-Output 'next: rune'
 Write-Output 'uninstall: rune uninstall'
