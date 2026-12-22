@@ -56,6 +56,7 @@
 <tr><td><code>--provider-order &lt;a,b&gt;</code></td><td>Prefer these upstream providers in order.</td></tr>
 <tr><td><code>--provider-strict</code></td><td>Restrict requests to the listed providers.</td></tr>
 <tr><td><code>--trace &lt;dir&gt;</code></td><td>Write each provider request and response, redacted, to this directory.</td></tr>
+<tr><td><code>-p, --print</code></td><td>Run the prompt once and print the answer, like <code>rune ask</code>.</td></tr>
 <tr><td><code>-h, --help</code></td><td>Print help.</td></tr>
 <tr><td><code>-v, --version</code></td><td>Print the version.</td></tr>
 </tbody>
@@ -69,7 +70,7 @@
 <thead><tr><th>Flag</th><th>Description</th></tr></thead>
 <tbody>
 <tr><td><code>--json</code></td><td>Print one JSON object instead of Markdown.</td></tr>
-<tr><td><code>--jsonl</code></td><td>Stream bounded JSONL events (takes precedence over --json); the records are listed in the README under Headless runs.</td></tr>
+<tr><td><code>--jsonl</code></td><td>Stream bounded JSONL events (takes precedence over --json); the records are listed in REFERENCE.md under Headless runs.</td></tr>
 <tr><td><code>--no-save</code></td><td>Do not create a session.</td></tr>
 <tr><td><code>--continue-turn &lt;id&gt;</code></td><td>Continue the last turn of this saved session, which stopped before it finished, instead of sending a prompt. Calls that finished are not run again. <code>last</code> is the latest session in this workspace.</td></tr>
 <tr><td><code>--checkpoints</code></td><td>Snapshot the workspace before and after the turn so it can be restored with rune session restore.</td></tr>
@@ -148,8 +149,8 @@
 <tr><td><code>--json</code></td><td>Emit JSON.</td></tr>
 </tbody>
 </table></div>
-<h3><code>rune session &lt;last|id&gt; [--search &lt;text&gt; | --record &lt;id|all&gt;] [--json] | rune session --id &lt;id&gt; [--search &lt;text&gt; | --record &lt;id|all&gt;] [--json] | rune session export &lt;last|id&gt; [--html [path]] | rune session export --id &lt;id&gt; [--html [path]] | rune session fork &lt;last|id&gt; --at &lt;seq&gt; [--json] | rune session fork --id &lt;id&gt; --at &lt;seq&gt; [--json] | rune session migrate &lt;id&gt; | rune session recover &lt;id&gt; | rune session restore &lt;last|id&gt; --turn &lt;n&gt; [--dry-run] [--force] [--json]</code></h3>
-<p>Inspect, search, export, fork, migrate, or recover one session</p>
+<h3><code>rune session &lt;last|id&gt; [--search &lt;text&gt; | --record &lt;id|all&gt;] [--json] | rune session --id &lt;id&gt; [--search &lt;text&gt; | --record &lt;id|all&gt;] [--json] | rune session export &lt;last|id&gt; [--html [path]] | rune session export --id &lt;id&gt; [--html [path]] | rune session fork &lt;last|id&gt; --at &lt;seq&gt; [--json] | rune session fork --id &lt;id&gt; --at &lt;seq&gt; [--json] | rune session migrate &lt;id&gt; | rune session recover &lt;id&gt; | rune session restore &lt;last|id&gt; --turn &lt;n&gt; [--dry-run] [--force] [--json] | rune session delete &lt;id&gt; [--dry-run] [--json]</code></h3>
+<p>Inspect, search, export, fork, migrate, recover, or delete one session</p>
 <div class="table"><table>
 <thead><tr><th>Flag</th><th>Description</th></tr></thead>
 <tbody>
@@ -158,7 +159,7 @@
 <tr><td><code>--search &lt;text&gt;</code></td><td>Search saved message, tool, and summary records, including compacted context, by a case-insensitive literal fragment. Return original records and sequence positions.</td></tr>
 <tr><td><code>--allow-large</code></td><td>Permit migrating an oversized session.</td></tr>
 <tr><td><code>--turn &lt;n&gt;</code></td><td>Restore the workspace to its state before this turn.</td></tr>
-<tr><td><code>--dry-run</code></td><td>List the files a restore would change and change nothing.</td></tr>
+<tr><td><code>--dry-run</code></td><td>List the files a restore would change, or the session a delete would remove, and change nothing.</td></tr>
 <tr><td><code>--force</code></td><td>Restore even when files changed outside the session since its last checkpoint.</td></tr>
 <tr><td><code>--record &lt;id|all&gt;</code></td><td>Retrieve exact original messages archived by manual compaction. IDs are stable within the session; all lists every archived record.</td></tr>
 <tr><td><code>--html</code></td><td>Export as one self-contained HTML page with secrets redacted, written to the path after the selector or to stdout.</td></tr>
@@ -344,6 +345,9 @@
 </table></div>
 <h3><code>rune upgrade [--check] [--json] | rune upgrade --from &lt;path&gt; --checksum &lt;hex&gt; [--target &lt;path&gt;] [--json]</code></h3>
 <p>Replace the installed binary with a verified artifact</p>
+<ul>
+  <li><code>update</code>: Same as <code>rune upgrade</code>; installs the newest release.</li>
+</ul>
 <div class="table"><table>
 <thead><tr><th>Flag</th><th>Description</th></tr></thead>
 <tbody>
