@@ -34,6 +34,7 @@ use rune_core::config::{Effort, PermissionMode};
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::Paths;
 use rune_net::catalog::Catalog;
+use rune_net::compat::{EndpointCompat, ModelTraits};
 use rune_net::message::ToolSpec;
 use rune_net::provider::{Provider, RequestPlan};
 use rune_net::stream::Usage;
@@ -47,6 +48,7 @@ use rune_tools::workspace::FileLimits;
 use serde_json::{Value, json};
 
 use crate::jsonrpc::{FrameError, Id, Message, Request, Response, RpcError, Writer};
+use crate::models::{ModelProfile, Models, RequestSettings};
 use crate::prompt::{Prompt, SessionImages};
 use crate::session::{
     HostTool, SessionConfig, Sessions, available_commands_update, config_options,
@@ -176,8 +178,13 @@ pub struct ServerConfig {
     pub limits: BudgetSet,
     /// Where diagnostics go. Standard output is never used for them.
     pub log_file: Option<Utf8PathBuf>,
-    /// Usable context size of the default model, reported in usage updates.
+    /// Context size of the default model when nothing states one.
     pub context_window: u64,
+    /// What is known about each model. Without it, requests take the shape the
+    /// dialect, the endpoint and the model's name call for.
+    pub models: Option<Arc<dyn Models>>,
+    /// Settings of every request.
+    pub requests: RequestSettings,
     /// Directories every session may reach in addition to the workspace.
     pub additional_roots: Vec<Utf8PathBuf>,
     /// What shell commands receive beyond the minimal environment.
@@ -245,6 +252,8 @@ impl ServerConfig {
             limits,
             log_file: None,
             context_window,
+            models: None,
+            requests: RequestSettings::default(),
             additional_roots: Vec::new(),
             environment: Arc::default(),
             network: false,
@@ -1366,6 +1375,8 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
         },
         session: session.clone(),
         context_window: server.context_window(&snapshot.config.model),
+        profile: server.profile(&snapshot.config.model),
+        cache_key: OnceLock::new(),
         config: snapshot.config.clone(),
         rules: Mutex::new(snapshot.rules),
         context: snapshot
@@ -1471,13 +1482,35 @@ pub const fn stop_reason(reason: StopReason) -> &'static str {
 }
 
 impl<W: Write + Send + 'static> Server<W> {
+    /// Describes a model, from its name and endpoint when the embedding program
+    /// supplied nothing better.
+    fn profile(&self, model: &str) -> ModelProfile {
+        if let Some(models) = &self.config.models {
+            return models.profile(model);
+        }
+        let (endpoint, traits) = rune_net::compat::resolve(
+            self.config.dialect.name(),
+            Some(&self.config.endpoint.base_url),
+            model,
+        );
+        ModelProfile {
+            endpoint,
+            traits,
+            ..ModelProfile::default()
+        }
+    }
+
     /// Resolves capacity for the model captured at the start of a turn.
     ///
-    /// The default model retains its configured capacity. Changed models use
+    /// What is known about the model decides. Without that, the default model
+    /// retains its configured capacity, and changed models use
     /// the endpoint's listing, or the conservative default when no capacity is
     /// available. Discovery is deferred so startup and unchanged sessions do
     /// not need an extra network request, and never holds the session lock.
     fn context_window(&self, model: &str) -> u64 {
+        if let Some(known) = self.profile(model).context_window {
+            return known;
+        }
         if model == self.config.model {
             return self.config.context_window;
         }
@@ -1607,6 +1640,10 @@ struct TurnHost<W: Write + Send + 'static> {
     config: SessionConfig,
     /// Capacity belonging to this turn's model, unaffected by later changes.
     context_window: u64,
+    /// How requests to this turn's model are shaped.
+    profile: ModelProfile,
+    /// The key that routes this turn's requests to the same cache.
+    cache_key: OnceLock<String>,
     rules: Mutex<RuleSet>,
     context: ExecutionContext,
     cancellation: Cancellation,
@@ -1897,7 +1934,70 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
     }
 
     fn effort(&self) -> Effort {
-        self.config.effort
+        self.profile.effort(self.config.effort)
+    }
+
+    fn compat(&self, model: &str) -> (EndpointCompat, ModelTraits) {
+        if model == self.config.model {
+            return (self.profile.endpoint, self.profile.traits);
+        }
+        // Another model, such as the one that writes summaries.
+        let profile = self.server.profile(model);
+        (profile.endpoint, profile.traits)
+    }
+
+    fn context_window(&self) -> Option<u64> {
+        Some(self.context_window)
+    }
+
+    fn max_output_tokens(&self) -> Option<u64> {
+        self.profile.max_output
+    }
+
+    fn lowest_effort(&self) -> Effort {
+        turn::lowest_accepted_effort(self)
+    }
+
+    fn compaction_model(&self) -> Option<String> {
+        self.server.config.requests.compaction_model.clone()
+    }
+
+    fn compaction_window(&self) -> Option<u64> {
+        let model = self.compaction_model()?;
+        self.server.profile(&model).context_window
+    }
+
+    fn observed_overflow(&self, model: &str, tokens: u64) {
+        if let Some(models) = &self.server.config.models {
+            models.observed_overflow(model, tokens);
+        }
+    }
+
+    fn provider_order(&self) -> Vec<String> {
+        self.server.config.requests.provider_order.clone()
+    }
+
+    fn provider_strict(&self) -> bool {
+        self.server.config.requests.provider_strict
+    }
+
+    fn fast_mode(&self) -> bool {
+        self.server.config.requests.fast_mode
+    }
+
+    fn temperature(&self) -> Option<f64> {
+        self.server.config.requests.temperature
+    }
+
+    fn provider_head_timeout_ms(&self) -> Option<u64> {
+        self.server.config.requests.head_timeout_ms
+    }
+
+    fn cache_key(&self) -> Option<String> {
+        let key = self.cache_key.get_or_init(|| {
+            rune_net::provider::prefix_cache_key(&self.instructions(), &self.tools)
+        });
+        Some(key.clone())
     }
 
     fn observe_response(&self, outcome: &rune_net::transport::StreamOutcome) {

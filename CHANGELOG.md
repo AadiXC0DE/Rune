@@ -44,6 +44,11 @@ Notable changes, newest first. Each entry describes what a user can observe.
   and correction is now saved as it happens, so a reopened session continues the
   same conversation, even after the server was killed during a command. Sessions
   saved before this change stay as they were written.
+- Editor sessions sent every provider the same plain request. Choosing a
+  reasoning level with a current Claude model failed, DeepSeek and Kimi did not
+  get their reasoning back, and provider routing, fast mode, temperature and the
+  model's real context window were ignored. Requests now have the shape
+  `rune ask` gives them.
 - Editor sessions ignored permission rules. The shipped rules, your
   `[[permission.rules]]` and the project's now apply, so reads and safe commands
   no longer ask and a `deny` holds. The rules follow the mode the client picks.

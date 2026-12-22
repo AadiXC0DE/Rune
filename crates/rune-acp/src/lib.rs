@@ -14,6 +14,7 @@
 pub mod host_tools;
 pub mod jsonrpc;
 mod mcp;
+pub mod models;
 mod prompt;
 pub mod server;
 pub mod session;

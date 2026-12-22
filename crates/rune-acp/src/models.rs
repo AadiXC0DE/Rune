@@ -1,0 +1,55 @@
+//! What the server asks about a model before it sends a request to it.
+
+use rune_core::config::Effort;
+use rune_net::compat::{EndpointCompat, ModelTraits};
+
+/// How requests to one model are shaped, and what it can take and give.
+#[derive(Clone, Debug, Default)]
+pub struct ModelProfile {
+    /// How the endpoint wants its requests.
+    pub endpoint: EndpointCompat,
+    /// How the model behaves.
+    pub traits: ModelTraits,
+    /// Input capacity in tokens, when known.
+    pub context_window: Option<u64>,
+    /// Largest answer in tokens, when known.
+    pub max_output: Option<u64>,
+}
+
+impl ModelProfile {
+    /// Returns the effort to send for the one asked for: the model's own
+    /// default when none was, then the nearest level it accepts.
+    #[must_use]
+    pub fn effort(&self, requested: Effort) -> Effort {
+        rune_net::compat::effective_effort(requested, requested != Effort::Auto, &self.traits)
+    }
+}
+
+/// Answers what the server needs to know about models.
+///
+/// A client changes the model of a running session, so this is asked for the
+/// model a turn uses rather than answered once.
+pub trait Models: Send + Sync {
+    /// Describes a model of the configured provider. Never reaches the network.
+    fn profile(&self, model: &str) -> ModelProfile;
+
+    /// Learns that the provider refused a request of this size as too long.
+    fn observed_overflow(&self, _model: &str, _tokens: u64) {}
+}
+
+/// Settings of every request, whichever model it goes to.
+#[derive(Clone, Debug, Default)]
+pub struct RequestSettings {
+    /// Upstream providers to prefer, in order.
+    pub provider_order: Vec<String>,
+    /// Whether requests are restricted to those.
+    pub provider_strict: bool,
+    /// Whether fast mode is requested.
+    pub fast_mode: bool,
+    /// Sampling temperature, when one is set.
+    pub temperature: Option<f64>,
+    /// How long a response may take to start, in milliseconds.
+    pub head_timeout_ms: Option<u64>,
+    /// The model that summarizes a conversation, when it is not the session's.
+    pub compaction_model: Option<String>,
+}

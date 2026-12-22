@@ -10,6 +10,7 @@
 // shipped build, where a panic on user input is a defect.
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used, clippy::panic))]
 
+mod acp_models;
 mod agent_board;
 mod agent_profiles;
 mod ask;
@@ -2793,9 +2794,18 @@ fn run_acp(
         effort: settings.effort,
         limits: settings.limits.clone(),
         log_file,
-        context_window: settings
-            .context_window
-            .unwrap_or(rune_net::catalog::DEFAULT_CONTEXT_WINDOW),
+        context_window: rune_net::catalog::DEFAULT_CONTEXT_WINDOW,
+        models: Some(std::sync::Arc::new(acp_models::ConfiguredModels::new(
+            settings, paths,
+        ))),
+        requests: rune_acp::models::RequestSettings {
+            provider_order: settings.provider_order.clone(),
+            provider_strict: settings.provider_strict,
+            fast_mode: settings.fast_mode,
+            temperature: settings.temperature,
+            head_timeout_ms: provider_setup::provider_head_timeout_ms(settings),
+            compaction_model: settings.compaction_model.clone(),
+        },
         additional_roots: settings.additional_directories.clone(),
         environment: provider_setup::command_environment(settings),
         network: settings.shell_network,

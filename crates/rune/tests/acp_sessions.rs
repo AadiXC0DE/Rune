@@ -28,6 +28,16 @@ struct Editor {
 
 impl Editor {
     fn start(root: &Path, provider: &ScriptedProvider, user_config: &str) -> Self {
+        Self::start_with(root, provider, user_config, &[])
+    }
+
+    /// Starts the server with these variables added to the fixture's own.
+    fn start_with(
+        root: &Path,
+        provider: &ScriptedProvider,
+        user_config: &str,
+        variables: &[(&str, &str)],
+    ) -> Self {
         let config = root.join("config.toml");
         std::fs::write(&config, user_config).expect("user configuration");
         let mut command = Command::new(env!("CARGO_BIN_EXE_rune"));
@@ -47,6 +57,7 @@ impl Editor {
             .env("RUNE_MODEL", "fixture-model")
             .env("RUNE_API_KEY_ENV", "RUNE_ACP_TEST_KEY")
             .env("RUNE_ACP_TEST_KEY", "fixture-key")
+            .envs(variables.iter().copied())
             .current_dir(root)
             .arg("acp")
             .stdin(Stdio::piped())
@@ -291,4 +302,78 @@ fn a_session_killed_during_a_command_can_be_continued() {
     let results = results(&provider);
     assert!(results[0].contains("note text"), "{results:?}");
     assert!(results[1].contains("interrupted"), "{results:?}");
+}
+
+/// The parts of the newest request that say how the model is to answer, and the
+/// fields of the assistant message it sent back.
+fn shape(provider: &ScriptedProvider) -> Value {
+    let requests = provider.requests();
+    let body: Value =
+        serde_json::from_str(&requests.last().expect("a request").body).expect("request body");
+    let mut shape = serde_json::Map::new();
+    for (key, value) in body.as_object().expect("an object") {
+        // Each host has its own instructions and tools, and the key names them.
+        if !["messages", "system", "tools", "prompt_cache_key"].contains(&key.as_str()) {
+            shape.insert(key.clone(), value.clone());
+        }
+    }
+    let assistant = body["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .find(|message| message["role"] == "assistant");
+    let fields: Vec<&String> = assistant
+        .and_then(Value::as_object)
+        .map(|message| message.keys().collect())
+        .unwrap_or_default();
+    shape.insert("assistant fields".to_owned(), json!(fields));
+    Value::Object(shape)
+}
+
+#[test]
+fn an_editor_shapes_each_providers_requests_as_a_headless_run_does() {
+    for (preset, model, effort) in [
+        ("deepseek", "deepseek-v4.1-flash", "high"),
+        ("zai", "glm-5.3", "high"),
+        ("moonshot", "kimi-k3", "auto"),
+        ("mistral", "devstral-3", "auto"),
+        ("openrouter", "anthropic/claude-sonnet-5.6", "high"),
+    ] {
+        let root = tempfile::tempdir().expect("temporary directory");
+        let workspace = root.path().join("project");
+        std::fs::create_dir(&workspace).expect("workspace");
+        let turns = || {
+            let mut call = Turn::call("list", "glob_files", r#"{"pattern":"*"}"#);
+            call.reasoning = Some("thinking about it".to_owned());
+            ScriptedProvider::start(vec![call, Turn::text("done")])
+        };
+        let variables = [
+            ("RUNE_PROVIDER", preset),
+            ("RUNE_MODEL", model),
+            ("RUNE_EFFORT", effort),
+        ];
+
+        let edited = turns();
+        let mut editor = Editor::start_with(root.path(), &edited, "", &variables);
+        let session = editor.open(&workspace);
+        editor.prompt(3, &session);
+        drop(editor);
+
+        let headless = turns();
+        let output = Command::new(env!("CARGO_BIN_EXE_rune"))
+            .isolated_env()
+            .env("HOME", root.path())
+            .env("RUNE_HOME", root.path().join("state"))
+            .env("RUNE_CONFIG", root.path().join("config.toml"))
+            .env("RUNE_BASE_URL", headless.base_url())
+            .env("RUNE_API_KEY_ENV", "RUNE_ACP_TEST_KEY")
+            .env("RUNE_ACP_TEST_KEY", "fixture-key")
+            .envs(variables)
+            .current_dir(&workspace)
+            .args(["ask", "go"])
+            .output()
+            .expect("headless run");
+        assert!(output.status.success(), "{preset}: {output:?}");
+        assert_eq!(shape(&edited), shape(&headless), "{preset}");
+    }
 }
