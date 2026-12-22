@@ -24,8 +24,10 @@ program and its version and nothing about you.
 
 ## Model providers
 
-Rune talks to one provider: the one you connected with `rune connect` or named in the
-configuration. A fresh install has none and contacts no provider. The presets point at these
+Rune talks to the provider you chose in a session, connected with `rune connect` or named in the
+configuration. If you connected several, opening the `/model` list asks each of them for its
+models, with its own key; everything else goes to the one in use. A fresh install has none and
+contacts no provider. The presets point at these
 hosts:
 
 | Preset | Host |

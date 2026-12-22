@@ -52,15 +52,19 @@ rune "fix the failing test"           # start one with a prompt
 rune ask "why does the build fail?"   # one request, then exit
 ```
 
-The first `rune` connects a model provider. If a provider's API key is exported
-in your shell, or a local model server is running, it is offered first and Enter
-takes it; otherwise choose the provider you have and paste its key. The session
-starts on that provider's default model, and `/model` changes it.
+`rune` is the only command to learn. The first time, the session opens with a short
+list of model providers under the prompt. A key exported in your shell, or a local
+model server that is running, comes first and Enter takes it; otherwise choose what
+you have and paste its key. A question you type before that is kept and is answered
+once you are connected. Escape puts the list away.
 
-In a script, or to add another provider, name it:
+`/model` lists the models of every provider you have connected, and its last row
+adds another one. Nothing needs a restart.
+
+A script names the provider instead:
 
 ```sh
-rune connect anthropic                # reads ANTHROPIC_API_KEY, or asks for the key
+rune connect anthropic                # reads ANTHROPIC_API_KEY
 rune connect openai --model <id>      # start on a model of your choice
 ```
 

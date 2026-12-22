@@ -46,7 +46,7 @@
 </table></div>
 <p>Requests use the proxy named by <code>https_proxy</code>, <code>all_proxy</code> or <code>http_proxy</code> (or their upper-case spellings), except for hosts in <code>NO_PROXY</code> and loopback hosts. Requests that Rune makes for its own purposes (web tools, the update check, the catalog) send the user agent <code>Mozilla/5.0 (compatible; rune/&lt;version&gt;; +https://github.com/AadiXC0DE/Rune)</code>, which names the program and its version and nothing about you.</p>
 <h2>Model providers</h2>
-<p>Rune talks to one provider: the one you connected with <code>rune connect</code> or named in the configuration. A fresh install has none and contacts no provider. The presets point at these hosts:</p>
+<p>Rune talks to the provider you chose in a session, connected with <code>rune connect</code> or named in the configuration. If you connected several, opening the <code>/model</code> list asks each of them for its models, with its own key; everything else goes to the one in use. A fresh install has none and contacts no provider. The presets point at these hosts:</p>
 <div class="table"><table>
 <thead><tr><th>Preset</th><th>Host</th></tr></thead>
 <tbody>
