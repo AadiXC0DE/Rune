@@ -2586,7 +2586,7 @@ impl SessionHost {
             Ok(Some((request, RestoreReport::Done(changes)))) => {
                 let turn = request.turn;
                 let heading = if dry_run {
-                    format!("undo preview: restoring to before turn {turn} would change")
+                    format!("undo preview: going back to before turn {turn} would")
                 } else if redo {
                     self.queue_update(format!(
                         "Files were restored to their state after turn {turn}."
@@ -2598,8 +2598,15 @@ impl SessionHost {
                     ));
                     format!("restored the workspace to before turn {turn}")
                 };
+                let line = |change: &crate::checkpoint::FileChange| {
+                    if redo {
+                        change.line()
+                    } else {
+                        change.undo_line(!dry_run)
+                    }
+                };
                 std::iter::once(heading)
-                    .chain(changes.iter().map(crate::checkpoint::FileChange::line))
+                    .chain(changes.iter().map(line))
                     .collect()
             }
             Err(err) => error_lines(&err),
@@ -13661,8 +13668,8 @@ fn restore_for_rewind(
         host.commit_lines(&["no files changed since that message".to_owned()]);
         return Ok(true);
     }
-    let mut preview = vec![format!("restoring to before turn {turn} would change")];
-    preview.extend(changes.iter().map(crate::checkpoint::FileChange::line));
+    let mut preview = vec![format!("going back to before turn {turn} would")];
+    preview.extend(changes.iter().map(|change| change.undo_line(false)));
     host.commit_lines(&preview);
     if !confirm_choice(
         reader,
@@ -23139,8 +23146,8 @@ mod tests {
         assert_eq!(
             preview,
             vec![
-                "undo preview: restoring to before turn 1 would change".to_owned(),
-                "A made-by-command".to_owned(),
+                "undo preview: going back to before turn 1 would".to_owned(),
+                "delete made-by-command".to_owned(),
             ]
         );
         assert!(made.exists(), "a preview changes nothing");
@@ -23151,7 +23158,7 @@ mod tests {
             undone,
             vec![
                 "restored the workspace to before turn 1".to_owned(),
-                "A made-by-command".to_owned()
+                "deleted made-by-command".to_owned()
             ]
         );
         assert!(!made.exists());

@@ -91,6 +91,23 @@ impl FileChange {
     }
 }
 
+impl FileChange {
+    /// What undoing this change does to the file, or did when `done`:
+    /// `delete {path}` for one the change created, `restore {path}` with the
+    /// lines that come back and go for any other.
+    #[must_use]
+    pub fn undo_line(&self, done: bool) -> String {
+        let past = if done { "d" } else { "" };
+        match (self.kind, self.added, self.removed) {
+            (ChangeKind::Added, _, _) => format!("delete{past} {}", self.path),
+            (_, Some(added), Some(removed)) => {
+                format!("restore{past} {} +{removed} -{added}", self.path)
+            }
+            _ => format!("restore{past} {}", self.path),
+        }
+    }
+}
+
 /// What one snapshot recorded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snapshot {
@@ -1227,6 +1244,36 @@ mod tests {
             .modified()
             .expect("mtime");
         assert_eq!(unchanged, stamp);
+    }
+
+    #[test]
+    fn an_undo_line_says_what_going_back_does() {
+        let line = |kind, added, removed, done| {
+            FileChange {
+                path: "a.txt".to_owned(),
+                kind,
+                added,
+                removed,
+            }
+            .undo_line(done)
+        };
+        let some = Some(3);
+        let none = Some(0);
+        assert_eq!(line(ChangeKind::Added, some, none, false), "delete a.txt");
+        assert_eq!(line(ChangeKind::Added, some, none, true), "deleted a.txt");
+        assert_eq!(
+            line(ChangeKind::Modified, some, Some(1), false),
+            "restore a.txt +1 -3"
+        );
+        assert_eq!(
+            line(ChangeKind::Deleted, none, some, true),
+            "restored a.txt +3 -0"
+        );
+        // A binary file has no line counts.
+        assert_eq!(
+            line(ChangeKind::Modified, None, None, false),
+            "restore a.txt"
+        );
     }
 
     #[test]

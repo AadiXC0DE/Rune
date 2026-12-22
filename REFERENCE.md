@@ -1264,7 +1264,13 @@ to the bytes `/undo` would restore. It leaves files and the mutation journal
 unchanged and works offline. `/undo` restores each recorded file to its state
 before this session first changed it, removing files the session created.
 Renames show both paths. Binary files show a difference notice and byte counts;
-files that cannot be read show a per-file error. Shell changes are not tracked.
+files that cannot be read show a per-file error.
+In a git repository undo goes through the session's checkpoints, which hold what
+commands changed too, and lists each file with what happens to it: `delete` for a
+file the turn created, `restore` with the lines that come back and go for one it
+changed or deleted. Outside one, what commands change is not tracked.
+`rune session restore --dry-run` says the same, and with
+`--json` gives it as each change's `action`.
 
 A call you interrupt tells the model that you stopped it and what it had printed
 by then. A command left running as a session keeps running.

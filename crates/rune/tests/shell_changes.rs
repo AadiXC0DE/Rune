@@ -318,6 +318,52 @@ fn the_explanation_of_a_change_stays_in_the_answer_after_the_reminder() {
 }
 
 #[test]
+fn a_restore_preview_says_what_happens_to_each_file() {
+    let mut run = Run::new();
+    run.flags = vec!["--checkpoints"];
+    let run = run.play(vec![
+        shell(
+            "work",
+            "echo x > made.txt; rm src/other.py; sed -i 's/a - b/a + b/' src/calc.py; sh check.sh",
+        ),
+        Turn::text("Done."),
+    ]);
+    assert_eq!(run.result["changed_files"], 3, "{}", run.result);
+    let restore = |flags: &[&str]| {
+        let mut arguments = vec!["session", "restore", "last", "--turn", "1"];
+        arguments.extend(flags);
+        let output = rune(
+            run.root.path(),
+            &run.workspace,
+            "http://127.0.0.1:9/v1",
+            &arguments,
+        );
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).expect("text")
+    };
+    assert_eq!(
+        restore(&["--dry-run"]),
+        "undo preview: going back to before turn 1 would\ndelete made.txt\n\
+         restore src/calc.py +1 -1\nrestore src/other.py +1 -0\n"
+    );
+    let listed: Value = serde_json::from_str(&restore(&["--dry-run", "--json"])).expect("JSON");
+    let actions: Vec<_> = listed["changes"]
+        .as_array()
+        .expect("changes")
+        .iter()
+        .map(|change| change["action"].as_str().expect("an action"))
+        .collect();
+    assert_eq!(actions, ["delete", "restore", "restore"]);
+    assert_eq!(
+        restore(&[]),
+        "restored the workspace to before turn 1\ndeleted made.txt\n\
+         restored src/calc.py +1 -1\nrestored src/other.py +1 -0\n"
+    );
+    assert!(!run.workspace.join("made.txt").exists());
+    assert!(run.workspace.join("src/other.py").exists());
+}
+
+#[test]
 fn a_call_the_time_limit_stopped_says_so_and_keeps_what_it_printed() {
     let mut run = Run::new();
     run.flags = vec!["--timeout", "10"];

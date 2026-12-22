@@ -33,6 +33,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - `rune session delete <id>` removes one saved session. `--dry-run` only names it.
 - `verification` can be `unknown`: a command may have changed files that were not
   seen, because the workspace is not a git repository or is too large to compare.
+- `rune session restore --json` gives each change an `action`, `delete` or
+  `restore`: what the restore does to the file.
 
 ### Changed
 
@@ -132,6 +134,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
   change and adds what the check showed. Only the last part was kept.
 - A call you interrupt tells the model that you stopped it and what it had printed
   by then. It was told only that the call was cancelled.
+- The undo preview says what undoing does to each file. It marked a file it would
+  delete with `A`, for added.
 - `python -m unittest discover` with a file pattern that matches every test, such as
   `-p "*.py"`, counts as running the whole suite.
 - The safety reviewer of `auto` mode held git steps that keep your work, such as a

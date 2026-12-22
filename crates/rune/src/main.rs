@@ -1876,7 +1876,12 @@ fn run_session_restore(
         let listed: Vec<serde_json::Value> = changes
             .iter()
             .map(|change| {
-                serde_json::json!({
+                // What the restore does to the file, beside what the turn did.
+                let action = match change.kind {
+                    ChangeKind::Added => "delete",
+                    ChangeKind::Modified | ChangeKind::Deleted => "restore",
+                };
+                let mut listed = serde_json::json!({
                     "path": change.path,
                     "kind": match change.kind {
                         ChangeKind::Added => "added",
@@ -1885,7 +1890,11 @@ fn run_session_restore(
                     },
                     "added": change.added,
                     "removed": change.removed,
-                })
+                });
+                if !refused {
+                    listed["action"] = action.into();
+                }
+                listed
             })
             .collect();
         let mut value = serde_json::json!({
@@ -1901,13 +1910,20 @@ fn run_session_restore(
         let heading = if refused {
             "these files changed outside this session since the last checkpoint:".to_owned()
         } else if dry_run {
-            format!("undo preview: restoring to before turn {turn} would change")
+            format!("undo preview: going back to before turn {turn} would")
         } else {
             format!("restored the workspace to before turn {turn}")
         };
         println!("{heading}");
         for change in changes {
-            println!("{}", change.line());
+            println!(
+                "{}",
+                if refused {
+                    change.line()
+                } else {
+                    change.undo_line(!dry_run)
+                }
+            );
         }
         if refused {
             println!("run this command again with --force to restore anyway");

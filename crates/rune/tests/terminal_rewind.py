@@ -197,8 +197,8 @@ with tempfile.TemporaryDirectory(prefix="rune-rewind-") as directory:
         wait_for("restore these files to before that message?", begin)
         settle()
         preview = transcript[begin:].decode(errors="replace")
-        assert "restoring to before turn 2 would change" in preview, preview
-        assert "A x.txt" in preview, preview
+        assert "going back to before turn 2 would" in preview, preview
+        assert "delete x.txt" in preview, preview
         assert made.exists(), "a preview changes nothing"
         begin = len(transcript)
         os.write(master, b"y")
