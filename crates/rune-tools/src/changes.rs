@@ -102,6 +102,15 @@ mod native {
     /// such as cargo's `target`, and a Python environment.
     const GENERATED_MARKS: &[&str] = &["CACHEDIR.TAG", "pyvenv.cfg"];
 
+    /// How long no other scan is tried of a workspace whose last was cut short.
+    /// It may have been a busy machine rather than a large workspace.
+    const RETRY_AFTER: Duration = Duration::from_secs(600);
+
+    /// Workspaces whose scan was cut short, and when. Each turn starts without a
+    /// listing, so without this the first command of every turn would wait for a
+    /// scan that cannot finish.
+    static TOO_LARGE: Mutex<Vec<(Utf8PathBuf, Instant)>> = Mutex::new(Vec::new());
+
     /// Follows the files of one workspace through a turn's commands.
     ///
     /// Each comparison runs on a thread of its own and is waited for only when
@@ -237,6 +246,10 @@ mod native {
         }
     }
 
+    fn too_large() -> std::sync::MutexGuard<'static, Vec<(Utf8PathBuf, Instant)>> {
+        TOO_LARGE.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn cut_short() -> Changes {
         Changes {
             gap: Some(Gap::CutShort),
@@ -252,7 +265,8 @@ mod native {
         repository: Option<Repository>,
         index: Option<Index>,
         files: Option<Listing>,
-        /// When the last scan began.
+        /// When the last scan began, less [`CLOCK_SLACK`]: a file changed right
+        /// after it can carry a time from before it.
         scanned: (u64, u32),
         /// Content of the files the index does not vouch for.
         known: HashMap<String, Known>,
@@ -260,7 +274,7 @@ mod native {
         /// they do when that is the user's home.
         own: Vec<String>,
         /// Set once a scan was cut short. The next would be too, so none is
-        /// made for the rest of the turn.
+        /// made for the rest of the turn, nor for [`RETRY_AFTER`].
         cut: bool,
         /// [`MAX_FILES`], lower in tests.
         max_files: usize,
@@ -339,7 +353,9 @@ mod native {
                 scanned: (0, 0),
                 known: HashMap::new(),
                 own: own_directories(root),
-                cut: false,
+                cut: too_large()
+                    .iter()
+                    .any(|(known, at)| known == root && at.elapsed() < RETRY_AFTER),
                 max_files: MAX_FILES,
             }
         }
@@ -577,7 +593,8 @@ mod native {
                 self.cut = true;
                 return None;
             }
-            self.scanned = since_epoch(SystemTime::now());
+            let now = SystemTime::now();
+            self.scanned = since_epoch(now.checked_sub(CLOCK_SLACK).unwrap_or(now));
             let walk = Walk {
                 root: &self.root,
                 index: self.index.as_ref(),
@@ -619,6 +636,9 @@ mod native {
             });
             if walk.queue().stopped {
                 self.cut = true;
+                let mut known = too_large();
+                known.retain(|(root, _)| *root != self.root);
+                known.push((self.root.clone(), Instant::now()));
                 return None;
             }
             Some(listing)
@@ -1146,10 +1166,23 @@ mod native {
             assert!(output.status.success(), "git {arguments:?}: {output:?}");
         }
 
+        /// Writes a file, and returns once another write would carry a later
+        /// time. The clock files are stamped with moves in steps of up to 16 ms,
+        /// and two writes within one step are listed alike.
         fn write(root: &Utf8Path, path: &str, text: &str) {
             let path = root.join(path);
             std::fs::create_dir_all(path.parent().expect("parent")).expect("directory");
-            std::fs::write(path, text).expect("write");
+            std::fs::write(&path, text).expect("write");
+            let time = |path: &Path| {
+                let metadata = std::fs::metadata(path).expect("metadata");
+                metadata.modified().expect("time")
+            };
+            let written = time(path.as_std_path());
+            let probe = tempfile::NamedTempFile::new().expect("probe");
+            while time(probe.path()) <= written {
+                std::thread::sleep(Duration::from_millis(1));
+                std::fs::write(probe.path(), "x").expect("probe");
+            }
         }
 
         /// Files old enough that the index written after them vouches for them.
@@ -1393,6 +1426,9 @@ mod native {
             // The rest of the turn does not spend the same time again.
             tree.max_files = MAX_FILES;
             assert_eq!(tree.compare(None), cut_short());
+            // Nor does the next turn, which starts with a watcher of its own.
+            let edit = || write(&root, "a.rs", "three\n");
+            assert_eq!(changed(&root, edit), cut_short());
 
             let missing = root.join("missing");
             assert_eq!(changed(&missing, || {}), cut_short());
