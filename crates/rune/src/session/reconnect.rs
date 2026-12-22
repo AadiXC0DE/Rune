@@ -171,7 +171,9 @@ pub(super) fn arrive(live: &mut Live, to: Destination) -> Result<()> {
     }
     host.cancellation = next.questions.cancellation.clone();
     host.questions = next.questions;
-    host.endpoint = Mutex::new(next.endpoint);
+    // The key left behind is as secret as before, and commands may still print it.
+    let left = std::mem::replace(&mut *lock_value(&host.endpoint), next.endpoint);
+    rune_net::redact::remember_secret(&left.credential);
     host.dialect = Box::new(crate::attachments::SharedImages {
         dialect: next.dialect,
         data: Arc::clone(&host.images),

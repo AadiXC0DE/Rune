@@ -31,8 +31,8 @@ pub fn redact_credentials<'a>(text: &'a str, secrets: &[String]) -> std::borrow:
 /// Keys in use besides the provider's, kept by [`remember_secret`].
 static REMEMBERED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// Adds a key this process uses for a service that is not the model provider,
-/// so tool output is cleaned of it too.
+/// Adds a key this process uses for a service that is not the model provider, or
+/// used for one before, so tool output is cleaned of it too.
 pub fn remember_secret(value: &str) {
     let mut remembered = REMEMBERED.lock().unwrap_or_else(PoisonError::into_inner);
     if !remembered.iter().any(|known| known == value) {

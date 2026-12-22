@@ -495,6 +495,13 @@ with tempfile.TemporaryDirectory(prefix="rune-session-first-") as directory:
                 saved = config_file.read_text()
                 assert 'provider = "groq"' in saved and 'groq = "alpha-1"' in saved, saved
                 assert 'mistral = "beta-1"' in saved, saved
+                # The key of the provider left behind is still kept out.
+                (workspace / "copy-of-key-beta.txt").write_text("")
+                terminal.type("use a tool here")
+                terminal.enter()
+                terminal.until("a tool result", lambda: "copy-of-" in json.dumps(alpha.requests[-1]))
+                assert idle_wait(terminal.master, 20, terminal.seen), terminal.text()
+                assert "key-beta" not in json.dumps(alpha.requests[-1]), alpha.requests[-1]
                 # Back by name, without the list.
                 terminal.type("/model beta-2")
                 terminal.enter()
