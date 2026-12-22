@@ -27,6 +27,20 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Fixed
 
+- Editor sessions (`rune acp`, `rune rpc` and the libraries that start them)
+  could not run any shell command on Windows: an approved command was still
+  refused because Windows has no command sandbox. They now follow
+  `allow_unsandboxed` as the terminal and `rune ask` do.
+- Editor sessions ignored permission rules. The shipped rules, your
+  `[[permission.rules]]` and the project's now apply, so reads and safe commands
+  no longer ask and a `deny` holds. The rules follow the mode the client picks.
+- Claude Sonnet 5.6 refused requests that ask for as little reasoning as
+  possible: `--effort none`, and the summary that recovers a conversation which
+  outgrew the context window.
+- Skills in a project's `.rune/skills` folder are found. Its commands and agents
+  already were.
+- Streamed text could be drawn twice within one 16 ms frame when two threads
+  asked for the frame at once.
 - Pruning and compaction could edit earlier turns that carry signed reasoning
   (Anthropic, Gemini and Responses) in terminal sessions and in `ask` runs with
   `--image`, which those providers reject: the provider wrappers that add image
