@@ -248,6 +248,16 @@ const VALUE_FLAGS: &[&str] = &[
     "-W",
 ];
 
+/// Values of unittest's file pattern that every test file matches.
+const EVERY_TEST_FILE: &[&str] = &[
+    "*",
+    "*.py",
+    "test*.py",
+    "test_*.py",
+    "*_test.py",
+    "*test*.py",
+];
+
 /// Positional words that name the whole suite rather than part of it.
 const WHOLE_SUITE: &[&str] = &[
     ".", "./...", "...", "tests", "tests/", "test", "test/", "spec", "spec/",
@@ -273,9 +283,34 @@ pub fn runs_filtered_check(line: &str) -> bool {
         };
         let cargo = entry.first() == Some(&"cargo");
         let vitest = entry.last() == Some(&"vitest");
+        let unittest = entry.last() == Some(&"unittest");
         let mut rest = words.iter().skip(entry.len()).map(String::as_str);
         while let Some(word) = rest.next() {
-            let flag = word.split('=').next().unwrap_or(word);
+            let (flag, value) = word
+                .split_once('=')
+                .map_or((word, None), |(flag, value)| (flag, Some(value)));
+            if unittest && word == "discover" {
+                // The subcommand that looks for every test.
+                continue;
+            }
+            if unittest && matches!(flag, "-p" | "--pattern") {
+                // The pattern picks the files that hold tests, which is all of
+                // them unless it names some.
+                if value
+                    .or_else(|| rest.next())
+                    .is_some_and(|pattern| !EVERY_TEST_FILE.contains(&pattern))
+                {
+                    return true;
+                }
+                continue;
+            }
+            if unittest && matches!(flag, "-t" | "--top-level-directory") {
+                // Where imports start, not which tests run.
+                if value.is_none() {
+                    rest.next();
+                }
+                continue;
+            }
             if FILTER_FLAGS.contains(&flag) {
                 return true;
             }
@@ -373,6 +408,11 @@ mod tests {
             "cargo test -- --nocapture --format pretty",
             "pytest -p no:cacheprovider",
             "pytest --cov src",
+            "python -m unittest",
+            "python -m unittest discover",
+            "python -m unittest discover -p \"*.py\"",
+            "python3 -m unittest discover -s tests -t . -p 'test_*.py' -v",
+            "python -m unittest discover --pattern=*_test.py",
         ] {
             assert!(runs_check(line), "{line}");
             assert!(!runs_filtered_check(line), "{line} is the whole suite");
@@ -392,6 +432,10 @@ mod tests {
             "cargo test -- --exact parse_header",
             "cargo test -- --skip slow",
             "npx vitest run src/merge.test.ts",
+            "python -m unittest discover -p \"test_tax*.py\"",
+            "python -m unittest discover -s tests/unit",
+            "python -m unittest tests.test_tax",
+            "python -m unittest discover -k rounding",
         ] {
             assert!(runs_filtered_check(line), "{line} runs part of the suite");
         }
