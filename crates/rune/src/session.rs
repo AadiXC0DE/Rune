@@ -1097,13 +1097,34 @@ impl Host for SessionHost {
         {
             self.record_context_estimate(estimate.input_tokens);
         }
-        let window = rune_agent::compaction::Window(
-            self.context_limit
-                .load(std::sync::atomic::Ordering::Relaxed),
+        let served = self.usage_paths.as_ref().and_then(|paths| {
+            crate::served_window::before_request(
+                self,
+                &self.permission_settings,
+                paths,
+                client,
+                plan,
+            )
+        });
+        if let Some(served) = &served {
+            self.adopt_context_window(Some(served.tokens), false);
+        }
+        let window = served.as_ref().map_or_else(
+            || {
+                rune_agent::compaction::Window(
+                    self.context_limit
+                        .load(std::sync::atomic::Ordering::Relaxed),
+                )
+            },
+            rune_agent::compaction::ServedWindow::to_fit,
         );
-        if let Some(done) =
-            rune_agent::compaction::auto_compact(history, plan, self, client, window)?
-        {
+        if let Some(done) = rune_agent::compaction::auto_compact(
+            history, plan, self, client, window,
+        )
+        .map_err(|err| match &served {
+            Some(served) => served.explain(err),
+            None => err,
+        })? {
             self.record_context_estimate(done.after_tokens);
         }
         self.remember_plan(plan);
@@ -23968,6 +23989,45 @@ mod tests {
             Some(Event::ContextCompacted { .. })
         ));
         history.validate().expect("valid retained tail");
+    }
+
+    #[test]
+    fn a_session_adopts_the_window_ollama_loaded_before_it_sends_anything() {
+        use rune_testkit::routes::{Reply, RouteServer};
+        let server = RouteServer::start(|asked| {
+            Reply::json(&if asked.path == "/api/ps" {
+                serde_json::json!({"models":[{"name":"m:latest","context_length":4096}]})
+            } else {
+                serde_json::json!({"done": true})
+            })
+        });
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = Utf8Path::from_path(dir.path()).expect("utf8");
+        let (mut host, mut history, mut plan) = compaction_fixture();
+        host.usage_paths = Some(Paths::resolve(
+            Some(root.as_str()),
+            None,
+            None,
+            None,
+            Some(root.as_str()),
+        ));
+        host.permission_settings.provider = rune_core::config::parse_provider("ollama");
+        *lock_value(&host.endpoint) =
+            Endpoint::anonymous(format!("{}/v1", server.address())).expect("endpoint");
+        *host.model.lock().expect("model") = "m".to_owned();
+        plan.model = "m".to_owned();
+        plan.instructions = "stay on the task ".repeat(2_000);
+
+        let err = host
+            .prepare_request(
+                &mut history,
+                &mut plan,
+                &rune_net::transport::UreqFetch::new(),
+            )
+            .expect_err("a request the server would cut");
+        assert!(err.message().contains("4096-token window Ollama"), "{err}");
+        assert_eq!(host.context_window(), Some(4096));
+        assert_eq!(server.lines(), ["POST /api/chat", "GET /api/ps"]);
     }
 
     #[test]

@@ -22,6 +22,7 @@ pub mod responses;
 #[cfg(not(target_family = "wasm"))]
 pub mod roots;
 pub mod schema;
+pub mod served;
 pub mod sse;
 pub mod stream;
 pub mod trace;

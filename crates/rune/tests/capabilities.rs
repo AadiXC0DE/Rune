@@ -214,6 +214,7 @@ fn local_context_discovery_reports_ollama_provenance_without_a_completion() {
                 "POST /api/show",
                 serde_json::json!({"parameters": "num_ctx 8192"}),
             ),
+            ("GET /api/ps", serde_json::json!({"models": []})),
         ] {
             let start = Instant::now();
             let mut stream = loop {

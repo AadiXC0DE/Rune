@@ -11,6 +11,7 @@
 
 pub mod garble;
 pub mod mock;
+pub mod routes;
 pub mod scenario;
 pub mod scripted;
 

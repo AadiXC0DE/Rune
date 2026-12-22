@@ -382,6 +382,7 @@ impl Delegate for Runner<'_> {
             model,
             context_window,
             max_output,
+            limit_inputs: self.limit_inputs,
             effort: request
                 .effort
                 .or_else(|| role.as_ref().and_then(|role| role.effort))
@@ -469,6 +470,8 @@ struct ChildHost<'a> {
     model: String,
     context_window: Option<u64>,
     max_output: Option<u64>,
+    /// The settings the child's model is looked up in.
+    limit_inputs: Option<&'a LimitInputs>,
     effort: Effort,
     instructions: String,
     context: ExecutionContext,
@@ -568,6 +571,23 @@ impl Host for ChildHost<'_> {
     }
     fn context_window(&self) -> Option<u64> {
         self.context_window
+    }
+    /// Keeps a child inside the window of a server that may cut what is too
+    /// long without a word.
+    fn prepare_request(
+        &self,
+        history: &mut History,
+        plan: &mut rune_net::provider::RequestPlan,
+        client: &dyn rune_net::fetch::Fetch,
+    ) -> Result<()> {
+        let Some(served) = self.limit_inputs.and_then(|(settings, paths)| {
+            crate::served_window::before_request(self, settings, paths, client, plan)
+        }) else {
+            return Ok(());
+        };
+        rune_agent::compaction::auto_compact(history, plan, self, client, served.to_fit())
+            .map(|_| ())
+            .map_err(|err| served.explain(err))
     }
     fn instructions(&self) -> String {
         self.instructions.clone()
@@ -909,6 +929,7 @@ mod tests {
             tools: parent.tools(),
             model: parent.model(),
             context_window: None,
+            limit_inputs: None,
             max_output: None,
             effort: Effort::Auto,
             instructions: String::new(),
@@ -947,6 +968,7 @@ mod tests {
             tools: parent.tools(),
             model: parent.model(),
             context_window: None,
+            limit_inputs: None,
             max_output: None,
             effort: Effort::Auto,
             instructions: String::new(),
@@ -1098,6 +1120,7 @@ mod tests {
             tools,
             model: parent.model(),
             context_window: None,
+            limit_inputs: None,
             max_output: None,
             effort: Effort::Auto,
             instructions: role.instructions.clone(),

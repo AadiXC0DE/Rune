@@ -35,6 +35,18 @@ pub trait Models: Send + Sync {
     /// Describes a model of the configured provider. Never reaches the network.
     fn profile(&self, model: &str) -> ModelProfile;
 
+    /// Returns the window a server of the user's own loaded the model of `host`
+    /// with. The one question here that may reach the network, asked when a
+    /// request is about to go there anyway.
+    fn served_window(
+        &self,
+        _host: &dyn rune_agent::turn::Host,
+        _client: &dyn rune_net::fetch::Fetch,
+        _plan: &rune_net::provider::RequestPlan,
+    ) -> Option<rune_agent::compaction::ServedWindow> {
+        None
+    }
+
     /// Learns that the provider refused a request of this size as too long.
     fn observed_overflow(&self, _model: &str, _tokens: u64) {}
 

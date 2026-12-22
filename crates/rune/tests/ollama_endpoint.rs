@@ -2,6 +2,7 @@
 #![allow(clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
 mod support;
+use rune_testkit::routes::{Reply, RouteServer};
 use support::CommandExt as _;
 
 use std::io::{BufRead, Read, Write};
@@ -63,8 +64,8 @@ fn imports_two_local_models_without_a_remote_catalog_and_keeps_inference_working
     let server = std::thread::spawn(move || {
         let mut paths = Vec::new();
         // The connection and the JSON and terminal listings each use tags
-        // followed by show per model.
-        for _ in 0..10 {
+        // followed by show per model and the list of loaded ones.
+        for _ in 0..15 {
             let started = Instant::now();
             let mut stream = loop {
                 match listener.accept() {
@@ -133,6 +134,20 @@ fn imports_two_local_models_without_a_remote_catalog_and_keeps_inference_working
                         ),
                         other => panic!("unexpected model {other}"),
                     }
+                }
+                "/api/ps" => (
+                    "application/json",
+                    if paths.iter().any(|path| path == "/api/chat") {
+                        r#"{"models":[{"name":"llama:latest","context_length":64000}]}"#
+                    } else {
+                        r#"{"models":[]}"#
+                    },
+                ),
+                "/api/chat" => {
+                    let request: serde_json::Value =
+                        serde_json::from_slice(&body).expect("load body");
+                    assert_eq!(request["messages"], serde_json::json!([]));
+                    ("application/json", r#"{"done_reason":"load"}"#)
                 }
                 "/v1/chat/completions" => {
                     assert_eq!(method, "POST");
@@ -216,12 +231,18 @@ fn imports_two_local_models_without_a_remote_catalog_and_keeps_inference_working
             "/api/tags",
             "/api/show",
             "/api/show",
+            "/api/ps",
             "/api/tags",
             "/api/show",
             "/api/show",
+            "/api/ps",
             "/api/tags",
             "/api/show",
             "/api/show",
+            "/api/ps",
+            // The model is loaded and its window read before the first answer.
+            "/api/chat",
+            "/api/ps",
             "/v1/chat/completions"
         ]
     );
@@ -232,64 +253,35 @@ fn imports_two_local_models_without_a_remote_catalog_and_keeps_inference_working
 
 #[test]
 fn offline_works_with_a_local_server() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("fixture");
-    listener.set_nonblocking(true).expect("nonblocking");
-    let base = format!("http://{}/v1", listener.local_addr().expect("address"));
+    let server = RouteServer::start(|asked| match asked.path.as_str() {
+        "/api/chat" => Reply::json(&serde_json::json!({"done": true})),
+        "/api/ps" => Reply::json(
+            &serde_json::json!({"models":[{"name":"llama:latest","context_length":64_000}]}),
+        ),
+        _ => Reply::chat(&["offline local answer"], &serde_json::json!({})),
+    });
+    let base = format!("{}/v1", server.address());
     let dir = profile();
     write_config(
         dir.path(),
         &format!(
-            "provider = 'ollama'\nbase_url = '{base}'\nanonymous = true\n[models]\nollama = 'llama:latest'\n"
+            "provider = 'ollama'
+base_url = '{base}'
+anonymous = true
+[models]
+ollama = 'llama:latest'
+"
         ),
     );
-
-    let server = std::thread::spawn(move || {
-        let started = Instant::now();
-        let mut stream = loop {
-            match listener.accept() {
-                Ok((stream, _)) => break stream,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    assert!(started.elapsed() < Duration::from_secs(10), "no request");
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(error) => panic!("accept: {error}"),
-            }
-        };
-        stream
-            .set_nonblocking(false)
-            .expect("blocking request socket");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("read timeout");
-        let mut reader = std::io::BufReader::new(&mut stream);
-        let mut line = String::new();
-        reader.read_line(&mut line).expect("request line");
-        let path = line.split_whitespace().nth(1).expect("path").to_owned();
-        let mut length = 0;
-        loop {
-            line.clear();
-            assert!(reader.read_line(&mut line).expect("header") > 0);
-            if line == "\r\n" {
-                break;
-            }
-            let (name, value) = line.split_once(':').expect("header pair");
-            if name.eq_ignore_ascii_case("content-length") {
-                length = value.trim().parse().expect("content length");
-            }
-        }
-        let mut body = vec![0; length];
-        reader.read_exact(&mut body).expect("body");
-        drop(reader);
-        let response = "data: {\"choices\":[{\"delta\":{\"content\":\"offline local answer\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
-        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).expect("response");
-        path
-    });
 
     let answer = run(dir.path(), &["ask", "--json", "--offline", "say hello"]);
     assert!(answer.status.success(), "{answer:?}");
     let answer: serde_json::Value = serde_json::from_slice(&answer.stdout).expect("answer JSON");
     assert_eq!(answer["output"], "offline local answer");
-    assert_eq!(server.join().expect("server"), "/v1/chat/completions");
+    assert_eq!(
+        server.lines(),
+        ["POST /api/chat", "GET /api/ps", "POST /v1/chat/completions"]
+    );
     // The models.dev catalog stays out of reach offline.
     assert!(!dir.path().join("state/models-dev.json").exists());
 }

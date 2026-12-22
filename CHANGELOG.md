@@ -46,6 +46,11 @@ Notable changes, newest first. Each entry describes what a user can observe.
   seen, because the workspace is not a git repository or is too large to compare.
 - `rune session restore --json` gives each change an `action`, `delete` or
   `restore`: what the restore does to the file.
+- Rune asks Ollama, LM Studio, llama.cpp, vLLM and similar servers which window they
+  loaded the model with, in `rune ask`, editors and subagents as well as in a session,
+  and keeps every request inside it. Ollama cuts a longer prompt without a word: such
+  a request is now compacted or stopped with a message saying how to get a longer
+  window, never sent. A short window is mentioned once.
 
 - `rune session restore <session> --checkpoint <id>` goes back to one checkpoint, such
   as the one Rune takes just before a command that removes files.

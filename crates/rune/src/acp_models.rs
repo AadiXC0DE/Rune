@@ -44,6 +44,15 @@ impl Models for ConfiguredModels {
         }
     }
 
+    fn served_window(
+        &self,
+        host: &dyn rune_agent::turn::Host,
+        client: &dyn rune_net::fetch::Fetch,
+        plan: &rune_net::provider::RequestPlan,
+    ) -> Option<rune_agent::compaction::ServedWindow> {
+        crate::served_window::before_request(host, &self.settings, &self.paths, client, plan)
+    }
+
     fn observed_overflow(&self, model: &str, tokens: u64) {
         let provider = provider_key(&self.settings.provider);
         crate::model_limits::record_observed(&self.paths, &provider, model, tokens);

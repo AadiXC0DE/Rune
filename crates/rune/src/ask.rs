@@ -1126,7 +1126,7 @@ struct AskHost<'a> {
     step: std::sync::atomic::AtomicU32,
     emit_error: std::sync::Mutex<Option<RuneError>>,
     /// The model's context window, which decides when the run compacts; zero when unknown.
-    window: rune_agent::compaction::Window,
+    window: std::sync::atomic::AtomicU64,
     /// Largest answer the model produces, when known.
     max_output: Option<u64>,
     /// Requests made outside the main loop, waiting to be counted.
@@ -1545,7 +1545,7 @@ impl Host for AskHost<'_> {
     }
 
     fn context_window(&self) -> Option<u64> {
-        Some(self.window.0).filter(|window| *window > 0)
+        Some(self.window.load(std::sync::atomic::Ordering::Relaxed)).filter(|window| *window > 0)
     }
 
     fn fast_mode(&self) -> bool {
@@ -1581,8 +1581,22 @@ impl Host for AskHost<'_> {
         crate::spend::check(*lock(&self.spent), self.spend_limit, "run").map_err(|err| {
             err.with_hint("raise it with --max-cost, or with session_spend_cents")
         })?;
+        let served =
+            crate::served_window::before_request(self, self.settings, self.paths, client, plan);
+        if let Some(served) = &served {
+            self.window
+                .store(served.tokens, std::sync::atomic::Ordering::Relaxed);
+        }
+        let window = served.as_ref().map_or_else(
+            || rune_agent::compaction::Window(self.context_window().unwrap_or_default()),
+            rune_agent::compaction::ServedWindow::to_fit,
+        );
         let (_, encoded) =
-            rune_agent::compaction::auto_compact_encoded(history, plan, self, client, self.window)?;
+            rune_agent::compaction::auto_compact_encoded(history, plan, self, client, window)
+                .map_err(|err| match &served {
+                    Some(served) => served.explain(err),
+                    None => err,
+                })?;
         *lock(&self.encoded_request) = Some(encoded);
         if self.context_report {
             *lock(&self.last_plan) = Some(plan.clone());
@@ -2468,7 +2482,7 @@ pub fn run(
         jsonl: options.jsonl,
         step: std::sync::atomic::AtomicU32::new(0),
         emit_error: std::sync::Mutex::new(None),
-        window: rune_agent::compaction::Window(model_limits.context_window.unwrap_or_default()),
+        window: std::sync::atomic::AtomicU64::new(model_limits.context_window.unwrap_or_default()),
         max_output: model_limits.max_output,
         review: if settings.permission_mode == rune_core::config::PermissionMode::Auto
             && !options.read_only
@@ -2771,7 +2785,10 @@ pub fn run(
                 &plan,
                 host.instruction_sizes(),
                 history.anchor(),
-                rune_agent::tokens::ceiling(host.window.0, &host.limits),
+                rune_agent::tokens::ceiling(
+                    host.context_window().unwrap_or_default(),
+                    &host.limits,
+                ),
             )
             .ok()
         }),

@@ -19,7 +19,7 @@ use std::fmt;
 use std::fs::OpenOptions;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -1375,7 +1375,7 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
             images: Arc::clone(&snapshot.images),
         },
         session: session.clone(),
-        context_window: server.context_window(&snapshot.config.model),
+        context_window: AtomicU64::new(server.context_window(&snapshot.config.model)),
         profile: server.profile(&snapshot.config.model),
         cache_key: OnceLock::new(),
         config: snapshot.config.clone(),
@@ -1643,7 +1643,7 @@ struct TurnHost<W: Write + Send + 'static> {
     session: String,
     config: SessionConfig,
     /// Capacity belonging to this turn's model, unaffected by later changes.
-    context_window: u64,
+    context_window: AtomicU64,
     /// How requests to this turn's model are shaped.
     profile: ModelProfile,
     /// The key that routes this turn's requests to the same cache.
@@ -1688,6 +1688,11 @@ struct SavedTurn {
 }
 
 impl<W: Write + Send + 'static> TurnHost<W> {
+    /// The window of this turn's model, as far as it is known by now.
+    fn window(&self) -> u64 {
+        self.context_window.load(Ordering::Relaxed)
+    }
+
     fn saved(&self) -> std::sync::MutexGuard<'_, SavedTurn> {
         self.saved
             .lock()
@@ -1891,8 +1896,26 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
     ) -> Result<()> {
         // Image bytes are supplied first so the size estimate counts them.
         self.images.hydrate(plan);
-        let window = rune_agent::compaction::Window(self.context_window);
-        if rune_agent::compaction::auto_compact(history, plan, self, client, window)?.is_some() {
+        let served = self
+            .server
+            .config
+            .models
+            .as_ref()
+            .and_then(|models| models.served_window(self, client, plan));
+        if let Some(served) = &served {
+            self.context_window.store(served.tokens, Ordering::Relaxed);
+        }
+        let window = served.as_ref().map_or_else(
+            || rune_agent::compaction::Window(self.window()),
+            rune_agent::compaction::ServedWindow::to_fit,
+        );
+        if rune_agent::compaction::auto_compact(history, plan, self, client, window)
+            .map_err(|err| match &served {
+                Some(served) => served.explain(err),
+                None => err,
+            })?
+            .is_some()
+        {
             // The request was rebuilt from the compacted history.
             self.images.hydrate(plan);
         }
@@ -1984,7 +2007,7 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
     }
 
     fn context_window(&self) -> Option<u64> {
-        Some(self.context_window)
+        Some(self.window())
     }
 
     fn max_output_tokens(&self) -> Option<u64> {
@@ -2153,7 +2176,7 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
                 self.server.send(&Message::Notification(usage_update(
                     &self.session,
                     reported_tokens(last_request),
-                    self.context_window,
+                    self.window(),
                 )));
             }
             Event::PlanUpdated { update } => {

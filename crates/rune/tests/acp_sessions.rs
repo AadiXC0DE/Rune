@@ -12,6 +12,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
+use rune_testkit::routes::{Reply, RouteServer};
 use rune_testkit::scripted::{ScriptedProvider, Turn};
 use serde_json::{Value, json};
 
@@ -411,4 +412,44 @@ fn instruction_files_are_sent_to_an_editor_session_unless_turned_off() {
         let body = provider.requests().remove(0).body;
         assert_eq!(body.contains("Use tabs everywhere."), expected, "{body}");
     }
+}
+
+#[test]
+fn an_editor_session_keeps_inside_the_window_ollama_loaded() {
+    let server = RouteServer::start(|asked| match asked.path.as_str() {
+        "/api/ps" => Reply::json(&json!({"models":[{"name":"qwen3:8b","context_length":1024}]})),
+        "/api/chat" => Reply::json(&json!({"done": true})),
+        _ => Reply::chat(&["done"], &json!({})),
+    });
+    let root = tempfile::tempdir().expect("temporary directory");
+    let workspace = root.path().join("project");
+    std::fs::create_dir(&workspace).expect("workspace");
+    let base = format!("{}/v1", server.address());
+    let unused = ScriptedProvider::start(Vec::new());
+    let mut editor = Editor::start_with(
+        root.path(),
+        &unused,
+        "",
+        &[
+            ("RUNE_PROVIDER", "ollama"),
+            ("RUNE_BASE_URL", &base),
+            ("RUNE_MODEL", "qwen3:8b"),
+        ],
+    );
+    let session = editor.open(&workspace);
+    let params = json!({"sessionId": session, "prompt": [{"type": "text", "text": "go"}]});
+    editor.send(&json!({"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": params}));
+    let mut frames = String::new();
+    loop {
+        let frame = editor
+            .frames
+            .recv_timeout(TIMEOUT)
+            .expect("a frame in time");
+        frames.push_str(&frame.to_string());
+        if frame["id"] == 3 {
+            break;
+        }
+    }
+    assert!(frames.contains("1024-token window Ollama"), "{frames}");
+    assert_eq!(server.lines(), ["POST /api/chat", "GET /api/ps"]);
 }

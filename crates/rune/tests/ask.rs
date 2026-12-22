@@ -295,7 +295,21 @@ fn run_responses_fixture_command(
                     content_length = Some(length.trim().parse::<usize>().expect("content length"));
                 }
             }
-            let mut request = vec![0; content_length.expect("request content length")];
+            let Some(content_length) = content_length else {
+                // A question about the server itself. This one has no answer to it.
+                drop(reader);
+                stream
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found
+Content-Length: 0
+Connection: close
+
+",
+                    )
+                    .expect("fixture response");
+                continue;
+            };
+            let mut request = vec![0; content_length];
             reader.read_exact(&mut request).expect("request body");
             drop(reader);
             // Keep serving until the child exits so an unexpected retry is

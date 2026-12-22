@@ -335,13 +335,43 @@ To import another local endpoint, put `provider = "ollama"` and its `/v1`
 `base_url` in the user config before connecting. Select a model with
 `rune --model qwen3:latest` or set `models.ollama` in the config.
 
-`rune models` discovers Ollama models through `/api/tags` and `/api/show`,
-without a remote catalog request. Terminal and JSON listings include the
-endpoint and each model's `context_source`: an explicit `parameters.num_ctx`
-when present, otherwise the architecture's `model_info` context length.
-An absent or invalid window stays unknown and names the compiled fallback.
-Architecture metadata describes the model's window, not a measurement of the
-server's running context allocation. See the [Ollama model details API](https://github.com/ollama/ollama/blob/main/docs/api.md#show-model-information).
+`rune models` discovers Ollama models through `/api/tags`, `/api/show` and
+`/api/ps`, without a remote catalog request. Terminal and JSON listings include
+the endpoint and each model's `context_source`: the window a running model was
+loaded with, else an explicit `parameters.num_ctx`, else the architecture's
+`model_info` context length, which is what the model could take and not what
+Ollama will give it. An absent or invalid window stays unknown and names the
+compiled fallback.
+
+#### The window a local server loaded
+
+A server of your own usually loads a model with a smaller window than the model
+was trained for. Ollama picks 4,096 tokens on a card with under 24 GiB, and it drops
+the start of a longer prompt without saying so. Before the first request to a
+model, `rune ask`, the session, editors and subagents therefore ask the server
+what it loaded and keep every request inside that:
+
+| Server | Asked at | When a prompt is too long |
+| --- | --- | --- |
+| Ollama | `/api/ps`, after loading the model with an empty `/api/chat` | cut silently |
+| LM Studio | `/api/v1/models`, after a one-token request if the model is not loaded | may be cut silently |
+| llama.cpp | `/props`, the size of one slot | refused |
+| vLLM and any other endpoint without a published catalog | `/v1/models` | refused |
+
+A server on this machine connected as `chat_completions` is recognised by its
+answers. The questions are answered from memory in milliseconds and given up after
+two seconds; loading the model takes as long as the first request would have. The
+answer is kept for five minutes, about as long as these servers keep an idle model,
+and for a day for a server on another machine.
+
+For Ollama and LM Studio the smaller of this window and a configured
+`context_window` counts. For the others a configured one is taken as it is. When the
+window is under 32,000 tokens, or smaller than configured, one line says so. A
+request that cannot fit is not sent: the run stops with `too_large` and says how to
+get a longer window. For Ollama that is the context length slider in its app, or
+`OLLAMA_CONTEXT_LENGTH=64000 ollama serve`; its OpenAI-compatible API has no field
+for it. One model alone can be given a longer window with a Modelfile holding
+`PARAMETER num_ctx 64000`. Ollama recommends at least 64,000 tokens for coding tools.
 
 For a local server that needs no credential, explicitly set `anonymous = true`
 in the user config alongside its provider and loopback endpoint:
@@ -1281,7 +1311,8 @@ capacity. Requests above capacity remain eligible for compaction when the retain
 tail fits with instructions, tool schemas, and the output reserve. A failed summary,
 including one stopped at the token limit, preserves the conversation and stops
 that request with an explicit error. `rune ask` uses the configured
-`context_window`, else the cached models.dev window, else 128,000 tokens, as an
+`context_window`, else the cached models.dev window, else what [the server
+says it loaded](#the-window-a-local-server-loaded), else 128,000 tokens, as an
 interactive session does, because some servers drop the start of a prompt that
 is too long instead of refusing it. A provider's token count that is too small to
 be the request's size is not used to decide this. `rune ask` counts the summary

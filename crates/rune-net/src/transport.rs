@@ -808,10 +808,7 @@ pub fn stream_completion_encoded(
 
     let mut trace = begin_trace(endpoint, &request);
     let started = Instant::now();
-    #[cfg(not(target_family = "wasm"))]
-    let response = interrupt::send_cancellable(client, request, cancel)?;
-    #[cfg(target_family = "wasm")]
-    let response = client.send(request)?;
+    let response = send(client, request, cancel)?;
     if let Some(entry) = trace.as_mut() {
         entry.status(response.status);
     }
@@ -868,6 +865,23 @@ pub fn stream_completion_encoded(
         observe,
         trace,
     )
+}
+
+/// Sends a request that `cancel` can interrupt while its answer is awaited.
+pub(crate) fn send(
+    client: &dyn Fetch,
+    request: FetchRequest,
+    cancel: &dyn Fn() -> bool,
+) -> NetResult<crate::fetch::FetchResponse> {
+    #[cfg(not(target_family = "wasm"))]
+    return interrupt::send_cancellable(client, request, cancel);
+    #[cfg(target_family = "wasm")]
+    {
+        if cancel() {
+            return Err(cancelled());
+        }
+        client.send(request)
+    }
 }
 
 /// Records a request about to be sent, when the endpoint is traced.

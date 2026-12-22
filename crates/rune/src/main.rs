@@ -54,6 +54,7 @@ mod reference;
 mod resume_picker;
 mod sandbox;
 mod search_service;
+mod served_window;
 mod session;
 mod session_log;
 mod session_prefix;

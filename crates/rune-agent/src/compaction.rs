@@ -34,6 +34,50 @@ use crate::turn::{self, Event, Host};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Window(pub u64);
 
+/// The window a server of the user's own loaded the model with.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ServedWindow {
+    /// The kind of server.
+    pub server: rune_net::served::Server,
+    /// The window in tokens, no larger than the one the user configured.
+    pub tokens: u64,
+}
+
+impl ServedWindow {
+    /// The window to compact against.
+    ///
+    /// The size of a request is an estimate and can be a tenth short of what
+    /// the server counts. A server that refuses a prompt which is too long says
+    /// so, and the turn recovers. One that cuts it says nothing, so there the
+    /// tenth is kept free.
+    #[must_use]
+    pub const fn to_fit(&self) -> Window {
+        if self.server.cuts_silently() {
+            Window(self.tokens.saturating_sub(self.tokens / 10))
+        } else {
+            Window(self.tokens)
+        }
+    }
+
+    /// Names the window a request did not fit, when that is what `err` is, and
+    /// how to get a longer one.
+    #[must_use]
+    pub fn explain(&self, err: RuneError) -> RuneError {
+        if err.code() != ErrorCode::TooLarge {
+            return err;
+        }
+        RuneError::new(
+            ErrorCode::TooLarge,
+            format!(
+                "the request does not fit the {}-token window {} loaded the model with",
+                self.tokens,
+                self.server.label()
+            ),
+        )
+        .with_hint(self.server.how_to_raise())
+    }
+}
+
 /// Keeps the turns a compaction removes, so they can be read back later.
 pub trait Archive {
     /// Stores `removed` before the summary replaces them.
@@ -1494,6 +1538,27 @@ impl CompactionStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_server_that_cuts_is_kept_a_tenth_away_from_its_window() {
+        let window = |server| ServedWindow {
+            server,
+            tokens: 4096,
+        };
+        let ollama = window(rune_net::served::Server::Ollama);
+        assert_eq!(ollama.to_fit(), Window(3687));
+        let strict = window(rune_net::served::Server::Strict);
+        assert_eq!(strict.to_fit(), Window(4096));
+
+        let said = ollama.explain(cannot_fit_error());
+        assert!(
+            said.message().contains("4096-token window Ollama"),
+            "{said}"
+        );
+        assert!(said.hint().is_some_and(|hint| hint.contains("64000")));
+        let other = RuneError::missing_field("task");
+        assert_eq!(ollama.explain(other.clone()).message(), other.message());
+    }
 
     #[test]
     fn the_kept_tail_leaves_room_in_a_small_window_and_is_unchanged_in_a_large_one() {
