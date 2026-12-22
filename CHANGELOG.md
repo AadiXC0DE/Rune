@@ -51,6 +51,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Fixed
 
+- The safety reviewer of `auto` mode held git steps that keep your work, such as a
+  rebase, and held discarding changes when you had asked for exactly that.
 - The context window a vLLM or llama.cpp server states in its model list is used
   by sessions that read the list. It was ignored.
 - `cat log | rune ask "explain this"` dropped what was piped in. It is now sent
