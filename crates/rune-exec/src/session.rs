@@ -522,6 +522,38 @@ impl Process {
         self.inner.group
     }
 
+    /// Whether the process with this id is the command, or one it started that
+    /// is still kept with it: in its group, or in its job on Windows.
+    ///
+    /// While the group or the job has a process, the system gives none of these
+    /// ids to anyone else.
+    #[must_use]
+    pub fn owns(&self, id: u32) -> bool {
+        #[cfg(unix)]
+        {
+            let pid = |id: u32| {
+                i32::try_from(id)
+                    .ok()
+                    .and_then(rustix::process::Pid::from_raw)
+            };
+            self.group_alive()
+                && (id == self.id()
+                    || pid(id).is_some_and(|process| {
+                        rustix::process::getpgid(Some(process))
+                            .is_ok_and(|group| Some(group) == pid(self.id()))
+                    }))
+        }
+        #[cfg(windows)]
+        {
+            self.is_running() && (id == self.id() || self.job_process_ids().contains(&id))
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = id;
+            false
+        }
+    }
+
     /// Returns the ids of the processes in the command's job, empty when the
     /// command has no job.
     #[cfg(windows)]

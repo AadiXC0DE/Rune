@@ -394,7 +394,7 @@ pub const SESSIONS: &[CommandSpec] = &[
         name: "session",
         aliases: &[],
         summary: "Inspect, search, export, fork, migrate, recover, or delete one session",
-        usage: "rune session <last|id> [--search <text> | --record <id|all>] [--json] | rune session --id <id> [--search <text> | --record <id|all>] [--json] | rune session export <last|id> [--html [path]] | rune session export --id <id> [--html [path]] | rune session fork <last|id> --at <seq> [--json] | rune session fork --id <id> --at <seq> [--json] | rune session migrate <id> | rune session recover <id> | rune session restore <last|id> --turn <n> [--dry-run] [--force] [--json] | rune session delete <id> [--dry-run] [--json]",
+        usage: "rune session <last|id> [--search <text> | --record <id|all>] [--json] | rune session --id <id> [--search <text> | --record <id|all>] [--json] | rune session export <last|id> [--html [path]] | rune session export --id <id> [--html [path]] | rune session fork <last|id> --at <seq> [--json] | rune session fork --id <id> --at <seq> [--json] | rune session migrate <id> | rune session recover <id> | rune session restore <last|id> (--turn <n> | --checkpoint <id>) [--dry-run] [--force] [--json] | rune session delete <id> [--dry-run] [--json]",
         flags: &[
             option(
                 "--id",
@@ -416,6 +416,11 @@ pub const SESSIONS: &[CommandSpec] = &[
                 "--turn",
                 "n",
                 "Restore the workspace to its state before this turn.",
+            ),
+            option(
+                "--checkpoint",
+                "id",
+                "Restore the workspace to this checkpoint, by the id a run printed when it took it.",
             ),
             flag(
                 "--dry-run",

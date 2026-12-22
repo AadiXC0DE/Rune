@@ -63,6 +63,7 @@ mod spec;
 mod spend;
 mod subagent;
 mod terminal_setup;
+mod undoable;
 mod upgrade;
 mod version;
 mod vision_client;
@@ -1860,11 +1861,27 @@ fn run_session_restore(
     };
     let turn = launch
         .flag("--turn")
-        .ok_or_else(|| RuneError::missing_field("turn").with_hint("pass --turn <n>"))?
-        .parse::<u64>()
-        .ok()
-        .filter(|turn| *turn > 0)
-        .ok_or_else(|| RuneError::invalid_field("turn", "expected a positive turn number"))?;
+        .map(|raw| {
+            raw.parse::<u64>()
+                .ok()
+                .filter(|turn| *turn > 0)
+                .ok_or_else(|| RuneError::invalid_field("turn", "expected a positive turn number"))
+        })
+        .transpose()?;
+    let asked = match (turn, launch.flag("--checkpoint")) {
+        (Some(turn), None) => Ok(turn),
+        (None, Some(checkpoint)) => Err(checkpoint),
+        (Some(_), Some(_)) => {
+            return Err(RuneError::invalid_field(
+                "checkpoint",
+                "--turn and --checkpoint each name what to go back to; give one",
+            ));
+        }
+        (None, None) => {
+            return Err(RuneError::missing_field("turn")
+                .with_hint("pass --turn <n>, or --checkpoint <id> as a run printed it"));
+        }
+    };
     let dry_run = launch.has_flag("--dry-run");
     let force = launch.has_flag("--force");
     let log = rune_session::store::load_read_only(&paths.session_dir(&id))?;
@@ -1892,17 +1909,34 @@ fn run_session_restore(
         )
     })?;
     let mut timeline = Timeline::from_events(&events);
-    let start = timeline.before_turn(turn).ok_or_else(|| {
-        RuneError::new(
-            ErrorCode::NotFound,
-            format!("no checkpoint for turn {turn} in session {id}"),
-        )
-    })?;
-    let request = RestoreRequest {
-        turn,
-        target: start.tree,
-        direction: RestoreDirection::Turn,
+    let (request, place) = match asked {
+        Ok(turn) => {
+            let start = timeline.before_turn(turn).ok_or_else(|| {
+                RuneError::new(
+                    ErrorCode::NotFound,
+                    format!("no checkpoint for turn {turn} in session {id}"),
+                )
+            })?;
+            let request = RestoreRequest {
+                turn,
+                target: start.tree,
+                direction: RestoreDirection::Turn,
+                by_id: false,
+            };
+            (request, format!("before turn {turn}"))
+        }
+        Err(checkpoint) => {
+            let (turn, tree) = checkpoint::by_id(&events, checkpoint)?;
+            let request = RestoreRequest {
+                turn,
+                target: tree,
+                direction: RestoreDirection::Turn,
+                by_id: true,
+            };
+            (request, format!("checkpoint {checkpoint}"))
+        }
     };
+    let turn = request.turn;
     // The writer lock is taken before anything is written, so a session that is
     // still open elsewhere refuses the restore.
     let recorder = if dry_run {
@@ -1973,9 +2007,9 @@ fn run_session_restore(
         let heading = if refused {
             "these files changed outside this session since the last checkpoint:".to_owned()
         } else if dry_run {
-            format!("undo preview: going back to before turn {turn} would")
+            format!("undo preview: going back to {place} would")
         } else {
-            format!("restored the workspace to before turn {turn}")
+            format!("restored the workspace to {place}")
         };
         println!("{heading}");
         for change in changes {
@@ -2655,15 +2689,39 @@ fn run_permissions(
             .map(|tool| (tool.as_str(), launch.args.get(1).map_or("", String::as_str)))
     };
     if let Some((tool, target)) = action {
+        let mode = settings.permission_mode;
+        let mut value = permissions::explain_json(&rules, settings, mode, tool, target);
+        // What no rule decides is settled by what the command does, which the
+        // rules do not say.
+        let foreseen = (mode == config::PermissionMode::Auto
+            && tool == "shell"
+            && value["outcome"] == "ask")
+            .then(|| {
+                auto_review::foresee(settings, &Paths::from_process(), &rules, workspace, target)
+            });
         if output.json {
-            let value =
-                permissions::explain_json(&rules, settings, settings.permission_mode, tool, target);
+            if let Some(foreseen) = foreseen {
+                value["auto"] = serde_json::json!({
+                    "settled": foreseen.settled,
+                    "reason": foreseen.reason,
+                });
+            }
             println!("{}", serde_json::to_string_pretty(&value)?);
+        } else if let Some(foreseen) = &foreseen
+            && value["from_rule"] == false
+        {
+            println!(
+                "{tool} `{target}`: no rule decides it; in auto mode it {}",
+                foreseen.reason
+            );
         } else {
             println!(
                 "{}",
-                permissions::explain(&rules, settings, settings.permission_mode, tool, target)
+                permissions::explain(&rules, settings, mode, tool, target)
             );
+            if let Some(foreseen) = foreseen {
+                println!("in auto mode it {}", foreseen.reason);
+            }
         }
         return Ok(ExitCode::from(EXIT_OK));
     }

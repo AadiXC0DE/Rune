@@ -108,6 +108,15 @@ impl FileChange {
     }
 }
 
+/// A file a snapshot could not put back as it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotHeld {
+    /// The file, relative to the workspace.
+    pub file: String,
+    /// Whether the snapshot has a file of that name, with other content.
+    pub listed: bool,
+}
+
 /// What one snapshot recorded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snapshot {
@@ -348,6 +357,60 @@ impl Shadow {
             &["rev-parse", "--verify", &spec],
             DEFAULT_DEADLINE,
         )?))
+    }
+
+    /// Returns the first of `files`, paths relative to the workspace with `/`
+    /// between their parts, that `tree` could not put back exactly as it is
+    /// now, and why; `None` when it holds them all.
+    ///
+    /// The files are read and compared with the tree byte for byte. That a file
+    /// is listed is not enough: attributes of the repository can make git store
+    /// other line endings than the file has, or a pointer in place of its
+    /// content.
+    pub fn first_not_held(&self, tree: &str, files: &[String]) -> Result<Option<NotHeld>> {
+        if files.is_empty() {
+            return Ok(None);
+        }
+        let wanted: std::collections::HashSet<&str> = files.iter().map(String::as_str).collect();
+        let listed = self.git(
+            &["ls-tree", "-r", "-z", "--full-tree", tree],
+            DEFAULT_DEADLINE,
+        )?;
+        let mut held: BTreeMap<&str, &str> = BTreeMap::new();
+        for entry in listed.split(|byte| *byte == 0) {
+            // `<mode> blob <id>\t<path>`; a link or a repository inside this
+            // one has another mode and is not a file this could compare.
+            let Some((meta, path)) = std::str::from_utf8(entry)
+                .ok()
+                .and_then(|entry| entry.split_once('\t'))
+            else {
+                continue;
+            };
+            let mut fields = meta.split(' ');
+            if let (Some("100644" | "100755"), Some("blob"), Some(id)) =
+                (fields.next(), fields.next(), fields.next())
+                && wanted.contains(path)
+            {
+                held.insert(path, id);
+            }
+        }
+        let mut read = 0_u64;
+        for file in files {
+            let path = self.workspace.join(file);
+            let whole = held.get(file.as_str()).is_some_and(|id| {
+                std::fs::symlink_metadata(&path).is_ok_and(|meta| {
+                    read = read.saturating_add(meta.len());
+                    meta.is_file() && read <= COMPARED_BYTES
+                }) && std::fs::read(&path).is_ok_and(|bytes| blob_id(&bytes) == *id)
+            });
+            if !whole {
+                return Ok(Some(NotHeld {
+                    file: file.clone(),
+                    listed: held.contains_key(file.as_str()),
+                }));
+            }
+        }
+        Ok(None)
     }
 
     /// Refuses a path that could write outside the workspace or into a repository.
@@ -636,6 +699,23 @@ impl Shadow {
     }
 }
 
+/// Most bytes read to compare files with a snapshot.
+const COMPARED_BYTES: u64 = 256 * 1024 * 1024;
+
+/// The id git gives a file with this content.
+fn blob_id(bytes: &[u8]) -> String {
+    let mut hasher = sha1::Sha1::new();
+    hasher.update(format!("blob {}\0", bytes.len()));
+    hasher.update(bytes);
+    hasher
+        .finalize()
+        .iter()
+        .fold(String::with_capacity(40), |mut id, byte| {
+            let _ = write!(id, "{byte:02x}");
+            id
+        })
+}
+
 /// How the checkpoint store is shared: with the user alone.
 const PRIVATE_SHARING: &str = "0600";
 
@@ -698,7 +778,8 @@ fn shadow_dir(paths: &Paths, workspace: &Utf8Path) -> Utf8PathBuf {
 /// Windows also opens `.git` for a name with trailing dots or spaces, for its
 /// short name `GIT~1`, and for a name followed by a stream (`.git::$DATA`), so
 /// those are refused too, as git itself does there.
-fn names_git_directory(name: &str) -> bool {
+#[must_use]
+pub fn names_git_directory(name: &str) -> bool {
     names_git_directory_on(name, cfg!(windows))
 }
 

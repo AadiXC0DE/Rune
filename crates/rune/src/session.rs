@@ -756,6 +756,8 @@ struct SessionHost {
     grants: Mutex<Grants>,
     /// Whether the session is planning: only reads and plan updates may run.
     planning: std::sync::atomic::AtomicBool,
+    /// Whether the command being decided is one the user typed.
+    typed_command: std::sync::atomic::AtomicBool,
     /// Whether commands run without a sandbox: none works here and the user
     /// allowed that. Decided once, at the start.
     unsandboxed: bool,
@@ -1555,10 +1557,19 @@ impl Host for SessionHost {
             }
             return Ok(output);
         }
+        let context = self
+            .review
+            .confine(name, arguments, &context)
+            .unwrap_or(context);
         let output = self.registry.call(name, arguments, &context)?;
         if name == "shell" && self.allow_network_after(&output) {
             // The first output is discarded: the rerun is the call's result.
-            return self.registry.call(name, arguments, &self.context());
+            let context = self.context();
+            let context = self
+                .review
+                .confine(name, arguments, &context)
+                .unwrap_or(context);
+            return self.registry.call(name, arguments, &context);
         }
         Ok(output)
     }
@@ -1673,6 +1684,25 @@ impl Host for SessionHost {
     }
 }
 
+impl crate::auto_review::Keeper for SessionHost {
+    fn keep(&self, files: &[String], command: &str) -> std::result::Result<(), String> {
+        let checkpoints = self
+            .checkpoints
+            .as_ref()
+            .ok_or("this session has no checkpoints")?;
+        let held = checkpoints.hold(checkpoints.turn(), files, command, false, HOLD_WAIT)?;
+        self.show_checkpoint_notices();
+        if let crate::checkpoint::Held::Now(commit) = held {
+            self.checkpoint_notice(crate::checkpoint::taken_notice(
+                &commit,
+                command,
+                &self.session_id_name(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl SessionHost {
     /// Settles a call by plan mode, the rules, the review of `auto` mode and the
     /// user, in that order.
@@ -1718,13 +1748,26 @@ impl SessionHost {
         // it costs a person's attention. A clear runs it; anything else is put
         // to the user, who can see more than a reviewer can.
         let rules = lock_rules(&self.rules).clone();
+        // As the call would run, with the network the session has by now.
+        let context = self.context();
         let call = OpenCall {
             tool: name,
             target,
             arguments,
             rules: &rules,
             registry: &self.registry,
-            context: &self.context,
+            context: &context,
+            paths: self.usage_paths.as_ref(),
+            // A command typed between turns belongs to none that undo could
+            // take back without the rest of it.
+            keeper: if self
+                .typed_command
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                Err("undo covers what the agent does, not a command you type")
+            } else {
+                Ok(self)
+            },
         };
         let action = call.label();
         // An answer the user already gave for the session is not reviewed.
@@ -1736,7 +1779,7 @@ impl SessionHost {
             return self.request_approval(name, action, reason);
         }
         match self.review.settle(&call) {
-            Verdict::Routine(why) => (Outcome::Allow, why.to_owned()),
+            Verdict::Routine(why) => (Outcome::Allow, why),
             Verdict::Cleared => (Outcome::Allow, format!("{reason}; cleared by review")),
             Verdict::Person(why) => self.request_approval(name, action, why),
             Verdict::Unreviewed => self.request_approval(name, action, reason),
@@ -1898,7 +1941,11 @@ impl SessionHost {
             name: String::from("shell"),
             arguments: arguments.to_string(),
         };
+        self.typed_command
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         let (outcome, reason) = self.decide_with_arguments("shell", Some(command), &arguments);
+        self.typed_command
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         match outcome {
             Outcome::Allow => {}
             Outcome::Deny => {
@@ -2610,6 +2657,7 @@ impl SessionHost {
                     } else {
                         RestoreDirection::Undo
                     },
+                    by_id: false,
                 }))
             },
             ask == RestoreAsk::UndoConfirm,
@@ -2683,6 +2731,7 @@ impl SessionHost {
                     turn,
                     target: start.tree,
                     direction: rune_session::event::RestoreDirection::Turn,
+                    by_id: false,
                 }))
             },
             force,
@@ -5120,6 +5169,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         ),
         setup: setup::Setup::new(config.connected),
         planning: std::sync::atomic::AtomicBool::new(false),
+        typed_command: std::sync::atomic::AtomicBool::new(false),
         unsandboxed: config.settings.allow_unsandboxed && !rune_exec::detect().support().is_full(),
         branch: Mutex::new(git_branch(&config.workspace)),
         statusline: Mutex::new(
@@ -13946,6 +13996,10 @@ fn adopt_skill_catalog_budget(limits: &mut BudgetSet, context_window: Option<u64
 /// conversation, which is already on disk.
 /// Longest a changing tool call waits for its turn's start snapshot.
 const CHECKPOINT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Longest a command waits for snapshots before it, when undo has to be able to
+/// take it back. After that the user is asked instead.
+const HOLD_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Starts the snapshot worker when checkpoints are on and the workspace is a git work tree.
 ///
@@ -28246,6 +28300,7 @@ mod tests {
             approval_hint: Mutex::new(None),
             grants: Mutex::new(Grants::new()),
             planning: std::sync::atomic::AtomicBool::new(false),
+            typed_command: std::sync::atomic::AtomicBool::new(false),
             unsandboxed: false,
             branch: Mutex::new(None),
             statusline: Mutex::new(StatusField::ALL.to_vec()),

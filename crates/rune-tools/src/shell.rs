@@ -868,6 +868,23 @@ impl Tool for Shell {
             .is_some_and(|session| session.visible_to(context.owner()))
     }
 
+    fn owns_process(&self, process: u32, context: &ExecutionContext) -> bool {
+        let state = lock(&self.state);
+        state
+            .sessions
+            .values()
+            .filter(|session| session.visible_to(context.owner()))
+            .any(|session| session.process.owns(process))
+            || state.leftovers.iter().any(|leftover| {
+                // A command that finished in its call has no owner on record.
+                let own = match leftover {
+                    Leftover::Run(_) => context.owner().is_none(),
+                    Leftover::Session(session) => session.visible_to(context.owner()),
+                };
+                own && leftover.process().owns(process)
+            })
+    }
+
     fn background_tail(&self, id: &str, lines: usize) -> Option<String> {
         let session = lock(&self.state).sessions.get(id).cloned()?;
         let tail = session
@@ -1123,6 +1140,53 @@ pub fn sandbox_policy(context: &ExecutionContext) -> rune_exec::SandboxPolicy {
         (context.external_access || context.network) && !context.offline,
     )
     .with_cache_roots(context.cache_roots.clone())
+}
+
+/// The sandbox that would hold a `run` call with these arguments: it confines
+/// the command's writes, has no network for it and hides every credential.
+///
+/// `None` when any of that is not confirmed for this very command, by building
+/// what would be started. Whoever relies on the answer runs the command in a
+/// context that does not allow it without a sandbox, so that a sandbox that
+/// fails by then refuses the command instead of leaving it out.
+#[must_use]
+pub fn holding_sandbox(
+    arguments: &serde_json::Value,
+    context: &ExecutionContext,
+) -> Option<&'static str> {
+    held_by(&*rune_exec::detect(), arguments, context)
+}
+
+/// [`holding_sandbox`] for a given backend.
+fn held_by(
+    backend: &dyn rune_exec::Sandbox,
+    arguments: &serde_json::Value,
+    context: &ExecutionContext,
+) -> Option<&'static str> {
+    let policy = sandbox_policy(context);
+    if !context.sandboxed
+        || policy.network
+        || !backend.support().is_full()
+        || !policy.hides_every_credential()
+    {
+        return None;
+    }
+    let command = string_arg(arguments, "command").ok().flatten()?;
+    let cwd = match string_arg(arguments, "cwd").ok()? {
+        Some(raw) => resolve(context, raw).ok()?.path,
+        None => context.workspace.clone(),
+    };
+    let input = if bool_arg(arguments, "pty").ok()?.unwrap_or(false) {
+        Input::Pty { rows: 24, cols: 80 }
+    } else {
+        Input::Closed
+    };
+    let environment =
+        rune_exec::command_environment(&context.environment, matches!(input, Input::Pty { .. }));
+    let prepared = rune_exec::command::prepare_shell(command, &cwd, None, environment).ok()?;
+    let strict = context.fork().with_allow_unsandboxed(false);
+    let wrapped = confined(&prepared, &policy, &strict, input, backend).ok()?;
+    (wrapped.argv != prepared.argv).then(|| backend.name())
 }
 
 /// Added once to a failed command's output when the sandbox kept it off the
@@ -2770,6 +2834,81 @@ mod tests {
             assert!(!dir.path().join("spawned").exists());
             assert_eq!(tool.live_sessions(), 0);
         }
+    }
+
+    /// The home directory decides which credentials there are to hide, and
+    /// only Unix hosts have a sandbox that looks for them there.
+    #[cfg(unix)]
+    #[test]
+    fn a_sandbox_holds_a_command_only_when_all_of_it_is_confirmed() {
+        use rune_exec::{LinuxSandbox, NullSandbox, Support};
+
+        let (_dir, context) = workspace();
+        let context = ExecutionContext::new(context.workspace.clone());
+        let full = LinuxSandbox::with_helper("/fixture/bwrap".into());
+        let run = serde_json::json!({ "action": "run", "command": "mkdir d" });
+        assert_eq!(held_by(&full, &run, &context), Some("namespaces"));
+        // The setting that lets a host without a sandbox run commands does not
+        // stand in for one.
+        let lenient = context.fork().with_allow_unsandboxed(true);
+        assert_eq!(held_by(&full, &run, &lenient), Some("namespaces"));
+        assert_eq!(held_by(&NullSandbox, &run, &lenient), None);
+        let partial = LinuxSandbox::with_support(Support::Partial {
+            reason: "fixture".to_owned(),
+        });
+        assert_eq!(held_by(&partial, &run, &lenient), None);
+        let online = context.fork().with_network(true);
+        assert_eq!(held_by(&full, &run, &online), None);
+        assert_eq!(held_by(&full, &run, &context.fork().unconfined()), None);
+        let missing = serde_json::json!({ "action": "run", "command": "ls", "cwd": "/nowhere/x" });
+        assert_eq!(held_by(&full, &missing, &context), None);
+    }
+
+    #[test]
+    fn only_a_process_of_its_own_commands_is_owned() {
+        let tool = Shell::default();
+        let (_dir, context) = workspace();
+        let started = text(
+            &tool,
+            &context,
+            &serde_json::json!({
+                "action": "run",
+                "command": long_sleep(),
+                "yield_time_ms": 0,
+            }),
+        );
+        let (id, _) = running(&started);
+        let process = lock(&tool.state)
+            .sessions
+            .get(&id)
+            .expect("a session")
+            .process
+            .id();
+        assert!(tool.owns_process(process, &context));
+        assert!(!tool.owns_process(std::process::id(), &context));
+        // One tool can serve several conversations.
+        assert!(!tool.owns_process(process, &context.fork().with_owner("another")));
+        stop(&tool, &context, &id);
+        assert!(!tool.owns_process(process, &context));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_process_a_command_forked_is_owned_with_it() {
+        let tool = Shell::default();
+        let (_dir, context) = workspace();
+        let started = text(
+            &tool,
+            &context,
+            &serde_json::json!({
+                "action": "run",
+                "command": fork_and_wait(),
+                "yield_time_ms": 200,
+            }),
+        );
+        let (id, _) = running(&started);
+        let child = forked_pid(&tool, &context, &id, &started);
+        assert!(tool.owns_process(child.parse().expect("a number"), &context));
     }
 
     #[test]

@@ -251,6 +251,10 @@ pub enum SessionEvent {
         skipped: Vec<String>,
         /// False when the snapshot did not finish before the turn changed files.
         complete: bool,
+        /// The command it was taken before, for a snapshot in the middle of a
+        /// turn; absent for one at the turn's start or end.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<String>,
     },
     /// The workspace was put back to an earlier or later checkpoint.
     Restored {
@@ -952,10 +956,13 @@ mod tests {
                 parent: Some("beef".to_owned()),
                 skipped: vec!["big.bin".to_owned()],
                 complete: false,
+                before: None,
             },
         );
         let line = original.encode().expect("encode");
         let value: serde_json::Value = serde_json::from_str(&line).expect("json");
+        // As every version before the field wrote it.
+        assert_eq!(value["event"].get("before"), None);
         assert_eq!(value["event"]["kind"], "workspace_checkpoint");
         assert_eq!(value["event"]["boundary"], "end");
         assert_eq!(original.event.kind(), "workspace_checkpoint");

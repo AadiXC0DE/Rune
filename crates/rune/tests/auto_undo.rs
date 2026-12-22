@@ -1,0 +1,402 @@
+//! In `auto` mode a command that removes or replaces project files runs without
+//! a question when a checkpoint holds them, and the checkpoint brings them back.
+
+#![allow(clippy::expect_used, clippy::indexing_slicing, clippy::panic)]
+
+mod support;
+use support::CommandExt as _;
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+use rune_testkit::scripted::{ScriptedProvider, Turn};
+use serde_json::{Value, json};
+
+/// Bytes a careless restore would change: line endings, no final newline, a
+/// byte that is not text.
+const TRACKED: &[u8] = b"one\r\ntwo\n\xff three";
+const NOTES: &[u8] = b"not committed yet\n";
+
+fn git(workspace: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+        .args(["-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"])
+        .args(args)
+        .current_dir(workspace)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
+        .output()
+        .expect("git runs");
+    assert!(output.status.success(), "git {args:?}: {output:?}");
+}
+
+/// A repository with a tracked, an untracked and an ignored file, and what a
+/// run in it left behind.
+struct Project {
+    dir: tempfile::TempDir,
+}
+
+/// What the model was told and what was printed.
+struct Run {
+    requests: Vec<Value>,
+    output: Output,
+}
+
+impl Run {
+    fn stderr(&self) -> String {
+        String::from_utf8_lossy(&self.output.stderr).into_owned()
+    }
+
+    /// The result the model was given for a call.
+    fn result(&self, id: &str) -> &str {
+        self.requests
+            .iter()
+            .filter_map(|body| body["messages"].as_array())
+            .flatten()
+            .find(|message| message["tool_call_id"] == id)
+            .and_then(|message| message["content"].as_str())
+            .unwrap_or_else(|| panic!("no result for {id}\n{}", self.stderr()))
+    }
+
+    /// How many requests offered no tools, as only a review does.
+    fn reviews(&self) -> usize {
+        self.requests
+            .iter()
+            .filter(|body| body.get("tools").is_none())
+            .count()
+    }
+
+    /// The ids of the checkpoints the run said it took.
+    fn checkpoints(&self) -> Vec<String> {
+        self.stderr()
+            .split("--checkpoint ")
+            .skip(1)
+            .filter_map(|rest| rest.split_whitespace().next())
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+impl Project {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().expect("directory");
+        let work = dir.path().join("work");
+        std::fs::create_dir(&work).expect("workspace");
+        git(&work, &["init", "-q"]);
+        std::fs::write(work.join(".gitignore"), "secret.env\n").expect("file");
+        std::fs::write(work.join("tracked.bin"), TRACKED).expect("file");
+        git(&work, &["add", "-A"]);
+        git(&work, &["commit", "-qm", "init"]);
+        std::fs::write(work.join("notes.txt"), NOTES).expect("file");
+        std::fs::write(work.join("secret.env"), "KEY=1\n").expect("file");
+        let state = dir.path().join("state");
+        std::fs::create_dir(&state).expect("state");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).expect("mode");
+        }
+        Self { dir }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join("work").join(name)
+    }
+
+    fn read(&self, name: &str) -> Option<Vec<u8>> {
+        std::fs::read(self.path(name)).ok()
+    }
+
+    fn rune(&self, provider: &str, args: &[&str], input: &str) -> Output {
+        let root = self.dir.path();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rune"))
+            .isolated_env()
+            .with_external_programs()
+            .env("HOME", root)
+            .env("RUNE_HOME", root.join("state"))
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("RUNE_CONFIG", root.join("config.toml"))
+            .env("RUNE_PROVIDER", "chat_completions")
+            .env("RUNE_BASE_URL", provider)
+            .env("RUNE_MODEL", "scripted")
+            .env("RUNE_API_KEY_ENV", "RUNE_FIXTURE_KEY")
+            .env("RUNE_FIXTURE_KEY", "fixture-key")
+            .current_dir(root.join("work"))
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("rune");
+        std::io::Write::write_all(
+            &mut child.stdin.take().expect("standard input"),
+            input.as_bytes(),
+        )
+        .expect("input");
+        child.wait_with_output().expect("output")
+    }
+
+    fn run(&self, turns: Vec<Turn>, args: &[&str], input: &str) -> Run {
+        let provider = ScriptedProvider::start(turns);
+        let mut all = vec!["--permission-mode", "auto", "--allow-unsandboxed"];
+        all.extend(args);
+        let output = self.rune(&provider.base_url(), &all, input);
+        let requests = provider
+            .requests()
+            .iter()
+            .map(|request| serde_json::from_str(&request.body).expect("a JSON body"))
+            .collect();
+        Run { requests, output }
+    }
+
+    /// A headless run of one command for each entry.
+    fn ask(&self, commands: &[&str], extra: &[&str]) -> Run {
+        let mut turns: Vec<Turn> = commands
+            .iter()
+            .enumerate()
+            .map(|(index, command)| {
+                let arguments = json!({ "action": "run", "command": command });
+                Turn::call(&format!("c{index}"), "shell", &arguments.to_string())
+            })
+            .collect();
+        turns.push(Turn::text("done"));
+        // A run that changed files is asked once to check them.
+        turns.push(Turn::text("nothing checks it"));
+        let mut args = vec!["ask", "--json"];
+        args.extend(extra);
+        args.push("Tidy up.");
+        self.run(turns, &args, "")
+    }
+
+    /// Runs `rune session restore last` with these arguments.
+    fn restore(&self, args: &[&str]) -> String {
+        let mut all = vec!["session", "restore", "last"];
+        all.extend(args);
+        let output = self.rune("http://127.0.0.1:9/v1", &all, "");
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+}
+
+#[test]
+fn a_removed_file_comes_back_byte_for_byte() {
+    let project = Project::new();
+    let run = project.ask(&["rm tracked.bin notes.txt"], &[]);
+    assert_eq!(run.reviews(), 0, "{}", run.stderr());
+    assert_eq!(project.read("tracked.bin"), None, "{}", run.result("c0"));
+    assert_eq!(project.read("notes.txt"), None);
+
+    let taken = run.checkpoints();
+    assert_eq!(taken.len(), 1, "{}", run.stderr());
+    let shown = project.restore(&["--checkpoint", &taken[0]]);
+    assert_eq!(
+        shown.lines().next(),
+        Some(format!("restored the workspace to checkpoint {}", taken[0]).as_str())
+    );
+    assert_eq!(project.read("tracked.bin").as_deref(), Some(TRACKED));
+    assert_eq!(project.read("notes.txt").as_deref(), Some(NOTES));
+}
+
+#[test]
+fn nothing_changed_before_the_first_removal_so_the_turn_can_be_undone_whole() {
+    let project = Project::new();
+    project.ask(&["ls", "rm tracked.bin"], &[]);
+    assert_eq!(project.read("tracked.bin"), None);
+    project.restore(&["--turn", "1"]);
+    assert_eq!(project.read("tracked.bin").as_deref(), Some(TRACKED));
+}
+
+#[test]
+fn an_ignored_file_is_not_removed_and_the_refusal_says_why() {
+    let project = Project::new();
+    let run = project.ask(&["rm secret.env", "rm tracked.bin && rm secret.env"], &[]);
+    assert_eq!(run.reviews(), 0, "a model never clears a removal");
+    assert!(project.read("secret.env").is_some());
+    assert!(project.read("tracked.bin").is_some(), "the line runs whole");
+    for id in ["c0", "c1"] {
+        assert!(
+            run.result(id)
+                .contains("git ignores `secret.env`, so no checkpoint holds it"),
+            "{}",
+            run.result(id)
+        );
+    }
+}
+
+#[test]
+fn a_file_the_run_created_can_be_deleted_and_brought_back() {
+    let project = Project::new();
+    let turns = vec![
+        Turn::call(
+            "write",
+            "write_file",
+            r#"{"path":"draft.txt","content":"a draft\n"}"#,
+        ),
+        Turn::call(
+            "remove",
+            "shell",
+            r#"{"action":"run","command":"rm draft.txt"}"#,
+        ),
+        Turn::text("done"),
+        Turn::text("nothing checks it"),
+    ];
+    let run = project.run(turns, &["ask", "--json", "Create it, then delete it."], "");
+    assert_eq!(run.reviews(), 0, "{}", run.stderr());
+    assert_eq!(project.read("draft.txt"), None, "{}", run.result("remove"));
+    let taken = run.checkpoints();
+    assert_eq!(taken.len(), 1, "{}", run.stderr());
+    project.restore(&["--checkpoint", &taken[0]]);
+    assert_eq!(
+        project.read("draft.txt").as_deref(),
+        Some(b"a draft\n".as_slice())
+    );
+}
+
+#[test]
+fn a_file_is_replaced_and_moved_without_a_question() {
+    let project = Project::new();
+    let run = project.ask(
+        &[
+            "echo new > notes.txt",
+            "mv notes.txt moved.txt && mkdir out",
+        ],
+        &[],
+    );
+    assert_eq!(run.reviews(), 0, "{}", run.stderr());
+    assert_eq!(project.read("notes.txt"), None, "{}", run.result("c1"));
+    assert!(project.read("moved.txt").is_some());
+    assert!(project.path("out").is_dir());
+    // The second command destroys what the first one wrote, which the first
+    // checkpoint does not hold.
+    let taken = run.checkpoints();
+    assert_eq!(taken.len(), 2, "{}", run.stderr());
+    project.restore(&["--checkpoint", &taken[0]]);
+    assert_eq!(project.read("notes.txt").as_deref(), Some(NOTES));
+    assert_eq!(project.read("moved.txt"), None);
+}
+
+#[test]
+fn a_file_git_would_store_changed_is_not_removed() {
+    let project = Project::new();
+    std::fs::write(project.path(".gitattributes"), "*.txt text eol=lf\n").expect("attributes");
+    std::fs::write(project.path("notes.txt"), "one\r\ntwo\r\n").expect("file");
+    let run = project.ask(&["rm notes.txt"], &[]);
+    assert!(project.read("notes.txt").is_some());
+    assert!(
+        run.result("c0")
+            .contains("git would store `notes.txt` changed"),
+        "{}",
+        run.result("c0")
+    );
+}
+
+#[test]
+fn a_run_that_can_keep_no_checkpoint_removes_nothing() {
+    let project = Project::new();
+    let run = project.ask(&["rm tracked.bin"], &["--no-save"]);
+    assert!(project.read("tracked.bin").is_some());
+    assert!(
+        run.result("c0").contains("--no-save has no checkpoints"),
+        "{}",
+        run.result("c0")
+    );
+    std::fs::remove_dir_all(project.path(".git")).expect("no repository");
+    let run = project.ask(&["rm tracked.bin"], &[]);
+    assert!(project.read("tracked.bin").is_some());
+    assert!(
+        run.result("c0").contains("no checkpoint can be made here"),
+        "{}",
+        run.result("c0")
+    );
+}
+
+#[test]
+fn a_run_with_checkpoints_uses_the_one_from_its_start() {
+    let project = Project::new();
+    let run = project.ask(&["rm tracked.bin"], &["--checkpoints"]);
+    assert_eq!(project.read("tracked.bin"), None, "{}", run.result("c0"));
+    assert!(run.checkpoints().is_empty(), "{}", run.stderr());
+    let shown = project.restore(&["--turn", "1"]);
+    assert_eq!(
+        shown,
+        "restored the workspace to before turn 1\nrestored tracked.bin +3 -0\n"
+    );
+    assert_eq!(project.read("tracked.bin").as_deref(), Some(TRACKED));
+}
+
+#[test]
+fn a_session_removes_a_file_without_a_prompt_and_undo_brings_it_back() {
+    let project = Project::new();
+    let remove = r#"{"action":"run","command":"rm tracked.bin"}"#;
+    let run = project.run(
+        vec![
+            Turn::call("remove", "shell", remove),
+            Turn::text("done"),
+            Turn::text("nothing checks it"),
+        ],
+        &["--accessible"],
+        "Remove it.\n/undo\n/quit\n",
+    );
+    let shown = String::from_utf8_lossy(&run.output.stdout).into_owned();
+    assert_eq!(run.reviews(), 0, "{shown}");
+    assert!(!shown.contains("needs a person"), "{shown}");
+    assert!(
+        !run.result("remove").contains("was not"),
+        "{}",
+        run.result("remove")
+    );
+    assert!(shown.contains("restored tracked.bin"), "{shown}");
+    assert_eq!(project.read("tracked.bin").as_deref(), Some(TRACKED));
+}
+
+#[test]
+fn a_session_still_asks_about_an_ignored_file_and_a_typed_removal() {
+    let project = Project::new();
+    let remove = r#"{"action":"run","command":"rm secret.env"}"#;
+    let run = project.run(
+        vec![
+            Turn::call("remove", "shell", remove),
+            Turn::text("done"),
+            Turn::text("done"),
+        ],
+        &["--accessible"],
+        "Remove it.\nn\n!rm tracked.bin\nn\n/quit\n",
+    );
+    let shown = String::from_utf8_lossy(&run.output.stdout).into_owned();
+    assert!(
+        shown.contains("why: `rm secret.env` needs a person's approval: git ignores `secret.env`"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("why: `rm tracked.bin` needs a person's approval: undo covers"),
+        "{shown}"
+    );
+    assert!(project.read("secret.env").is_some());
+    assert!(project.read("tracked.bin").is_some());
+}
+
+#[test]
+fn a_checkpoint_id_that_names_none_is_refused() {
+    let project = Project::new();
+    project.ask(&["rm tracked.bin"], &[]);
+    for (args, part) in [
+        (
+            vec!["--checkpoint", "0000000"],
+            "this session has no checkpoint `0000000`",
+        ),
+        (vec!["--checkpoint", "0000000", "--turn", "1"], "give one"),
+        (vec![], "--checkpoint <id>"),
+    ] {
+        let mut all = vec!["session", "restore", "last"];
+        all.extend(args);
+        let output = project.rune("http://127.0.0.1:9/v1", &all, "");
+        assert!(!output.status.success(), "{all:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(part), "{all:?}: {stderr}");
+    }
+    assert_eq!(project.read("tracked.bin"), None);
+}

@@ -629,6 +629,13 @@ pub trait Tool: Send + Sync {
         false
     }
 
+    /// Returns true when `process` is the id of a command this tool started, or
+    /// of a process that command started, for the conversation `context`
+    /// belongs to.
+    fn owns_process(&self, _process: u32, _context: &ExecutionContext) -> bool {
+        false
+    }
+
     /// Returns up to `lines` of the newest output of one running command,
     /// without consuming it.
     fn background_tail(&self, _id: &str, _lines: usize) -> Option<String> {

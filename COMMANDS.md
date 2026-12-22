@@ -128,7 +128,7 @@ List sessions
 | `--limit <n>` | Page size, 1 to 100. |
 | `--cursor <c>` | Continue from a previous page. |
 | `--json` | Emit JSON. |
-### `rune session <last|id> [--search <text> | --record <id|all>] [--json] | rune session --id <id> [--search <text> | --record <id|all>] [--json] | rune session export <last|id> [--html [path]] | rune session export --id <id> [--html [path]] | rune session fork <last|id> --at <seq> [--json] | rune session fork --id <id> --at <seq> [--json] | rune session migrate <id> | rune session recover <id> | rune session restore <last|id> --turn <n> [--dry-run] [--force] [--json] | rune session delete <id> [--dry-run] [--json]`
+### `rune session <last|id> [--search <text> | --record <id|all>] [--json] | rune session --id <id> [--search <text> | --record <id|all>] [--json] | rune session export <last|id> [--html [path]] | rune session export --id <id> [--html [path]] | rune session fork <last|id> --at <seq> [--json] | rune session fork --id <id> --at <seq> [--json] | rune session migrate <id> | rune session recover <id> | rune session restore <last|id> (--turn <n> | --checkpoint <id>) [--dry-run] [--force] [--json] | rune session delete <id> [--dry-run] [--json]`
 
 Inspect, search, export, fork, migrate, recover, or delete one session
 
@@ -139,6 +139,7 @@ Inspect, search, export, fork, migrate, recover, or delete one session
 | `--search <text>` | Search saved message, tool, and summary records, including compacted context, by a case-insensitive literal fragment. Return original records and sequence positions. |
 | `--allow-large` | Permit migrating an oversized session. |
 | `--turn <n>` | Restore the workspace to its state before this turn. |
+| `--checkpoint <id>` | Restore the workspace to this checkpoint, by the id a run printed when it took it. |
 | `--dry-run` | List the files a restore would change, or the session a delete would remove, and change nothing. |
 | `--force` | Restore even when files changed outside the session since its last checkpoint. |
 | `--record <id|all>` | Retrieve exact original messages archived by manual compaction. IDs are stable within the session; all lists every archived record. |

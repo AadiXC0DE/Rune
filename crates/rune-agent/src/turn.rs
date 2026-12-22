@@ -3652,8 +3652,8 @@ fn heredoc_patch(resolved: &Resolved) -> Option<String> {
 /// The result for a call that needed an approval nothing in the session could give.
 ///
 /// When a line ran several commands it names the one that held the call: the
-/// one only a person may approve, else the one no rule covers. It also says
-/// what to do instead,
+/// one only a person may approve, with the reason, else the one no rule covers.
+/// It also says what to do instead,
 /// including not editing project files, such as a test script, to get a
 /// command past the rules.
 fn unapproved_text(tool: &str, action: &str, reason: &str) -> String {
@@ -3673,9 +3673,13 @@ fn unapproved_text(tool: &str, action: &str, reason: &str) -> String {
         .map_or_else(String::new, |(why, part)| {
             format!(" (the part {why} is `{part}`)")
         });
+    let why = reason
+        .split_once(rune_policy::review::NEEDS_A_PERSON)
+        .and_then(|(_, rest)| rest.strip_prefix(": "))
+        .map_or_else(String::new, |why| format!(" The reason: {why}."));
     format!(
         "`{tool}` was not run: no rule allows `{action}`{part}, and this session has no way \
-         to ask for approval. Do not send it again in another form. Continue with the tools \
+         to ask for approval.{why} Do not send it again in another form. Continue with the tools \
          and commands this session allows, or tell the user what to run or which rule to add. \
          Do not change project files to get a command through."
     )

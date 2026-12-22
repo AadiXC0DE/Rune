@@ -1161,8 +1161,11 @@ struct AskHost<'a> {
     announced: std::sync::Mutex<std::collections::BTreeSet<String>>,
     /// The session, written as the run goes; absent with `--no-save`.
     log: Option<std::sync::Arc<LiveLog>>,
-    /// Workspace snapshots before and after the turn, with `--checkpoints`.
-    checkpoints: Option<crate::checkpoint::Checkpoints>,
+    /// Workspace snapshots: from before the turn with `--checkpoints`, else from
+    /// the first command that destroys what undo has to bring back.
+    checkpoints: std::sync::OnceLock<Option<crate::checkpoint::Checkpoints>>,
+    /// Whether a call that can change files has started.
+    changed: std::sync::atomic::AtomicBool,
     /// Whether a changing tool call already waited for the start snapshot.
     checkpoint_waited: std::sync::atomic::AtomicBool,
     /// The first failure to write the session, which stops the run.
@@ -1175,7 +1178,60 @@ struct AskHost<'a> {
     judge: bool,
 }
 
+impl crate::auto_review::Keeper for AskHost<'_> {
+    fn keep(&self, files: &[String], command: &str) -> std::result::Result<(), String> {
+        let Some(log) = &self.log else {
+            return Err("a run with --no-save has no checkpoints".to_owned());
+        };
+        // Creating files destroys nothing, so it is no reason to start a
+        // snapshot of the whole workspace.
+        if files.is_empty() {
+            return if self.checkpoints().is_some() {
+                Ok(())
+            } else {
+                Err("this turn has no checkpoint so far".to_owned())
+            };
+        }
+        let checkpoints = self
+            .checkpoints
+            .get_or_init(|| start_checkpoints(self.paths, log))
+            .as_ref()
+            .ok_or("no checkpoint can be made here, which takes git and a repository")?;
+        let untouched = !self.changed.load(std::sync::atomic::Ordering::SeqCst);
+        let held = checkpoints.hold(log.turn, files, command, untouched, HOLD_WAIT)?;
+        if let crate::checkpoint::Held::Now(commit) = held {
+            self.emit(Event::Notice {
+                text: crate::checkpoint::taken_notice(&commit, command, log.id.as_str()),
+            });
+        }
+        Ok(())
+    }
+}
+
 impl AskHost<'_> {
+    /// The run's checkpoints, once there are any.
+    fn checkpoints(&self) -> Option<&crate::checkpoint::Checkpoints> {
+        self.checkpoints.get()?.as_ref()
+    }
+
+    /// Notes that a call which can change files is about to run.
+    fn note_change(&self, name: &str, arguments: &serde_json::Value) {
+        let reads = self
+            .registry
+            .get(name)
+            .is_some_and(rune_tools::Tool::is_read_only)
+            || name == "subagent"
+            || (name == "shell"
+                && arguments
+                    .get("command")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(rune_policy::checks::reads_only));
+        if !reads {
+            self.changed
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     /// Decides an action by the run's mode and rules alone, without a review.
     fn rules_decision(&self, name: &str, target: Option<&str>) -> (Outcome, String) {
         if self.read_only
@@ -1884,6 +1940,7 @@ impl Host for AskHost<'_> {
         arguments: &serde_json::Value,
         context: &ExecutionContext,
     ) -> Result<ToolOutput> {
+        self.note_change(name, arguments);
         if let Some(client) = &self.mcp
             && client.tools().iter().any(|tool| tool.name == name)
         {
@@ -1894,7 +1951,7 @@ impl Host for AskHost<'_> {
         {
             return subagent.call(self, &self.registry, arguments, context);
         }
-        if let Some(checkpoints) = &self.checkpoints
+        if let Some(checkpoints) = self.checkpoints()
             && self
                 .registry
                 .get(name)
@@ -1915,7 +1972,12 @@ impl Host for AskHost<'_> {
         {
             let _ = writeln!(std::io::stderr(), "{notice}");
         }
-        self.registry.call(name, arguments, context)
+        let confined = self
+            .review
+            .as_ref()
+            .and_then(|review| review.confine(name, arguments, context));
+        self.registry
+            .call(name, arguments, confined.as_ref().unwrap_or(context))
     }
 
     fn decide(&self, name: &str, target: Option<&str>) -> (Outcome, String) {
@@ -1939,10 +2001,12 @@ impl Host for AskHost<'_> {
             rules: &self.rules,
             registry: &self.registry,
             context: &self.context,
+            paths: Some(self.paths),
+            keeper: Ok(self),
         };
         let action = call.label();
         match review.settle(&call) {
-            Verdict::Routine(why) => (Outcome::Allow, why.to_owned()),
+            Verdict::Routine(why) => (Outcome::Allow, why),
             Verdict::Cleared => {
                 self.emit(Event::Notice {
                     text: format!("review cleared `{action}`"),
@@ -2407,10 +2471,11 @@ pub fn run(
         spent: std::sync::Mutex::new(None),
         spend_limit,
         announced: std::sync::Mutex::new(std::collections::BTreeSet::new()),
-        checkpoints: options
-            .checkpoints
-            .then(|| log.as_ref().and_then(|log| start_checkpoints(paths, log)))
-            .flatten(),
+        checkpoints: match log.as_ref().filter(|_| options.checkpoints) {
+            Some(log) => std::sync::OnceLock::from(start_checkpoints(paths, log)),
+            None => std::sync::OnceLock::new(),
+        },
+        changed: std::sync::atomic::AtomicBool::new(false),
         checkpoint_waited: std::sync::atomic::AtomicBool::new(false),
         log,
         log_error: std::sync::Mutex::new(None),
@@ -2476,7 +2541,7 @@ pub fn run(
     };
     let workspace = host.context.workspace().to_owned();
     let turn_number = host.log.as_ref().map_or(1, |log| log.turn);
-    if let Some(checkpoints) = &host.checkpoints {
+    if let Some(checkpoints) = host.checkpoints() {
         checkpoints.turn_started(turn_number);
     }
     // A continued turn starts with one note naming where it stopped; the
@@ -2632,7 +2697,7 @@ pub fn run(
     let session_id = match &host.log {
         Some(log) => {
             log.finish(error.as_ref())?;
-            if let Some(checkpoints) = &host.checkpoints {
+            if let Some(checkpoints) = host.checkpoints() {
                 checkpoints.turn_finished(turn_number);
             }
             log.id.to_string()
@@ -2832,6 +2897,10 @@ impl Watchdog {
 
 /// Longest a changing tool call waits for the start snapshot.
 const CHECKPOINT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Longest a command waits for snapshots before it, when undo has to be able to
+/// take it back. Nobody can be asked instead, so it is given time.
+const HOLD_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Starts the snapshot worker for a saved run in a git workspace.
 fn start_checkpoints(

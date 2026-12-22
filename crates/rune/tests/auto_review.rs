@@ -75,6 +75,9 @@ fn run(turns: Vec<Turn>, files: &[(&str, &str)], config: &str, args: &[&str], in
     let dir = tempfile::tempdir().expect("directory");
     let work = dir.path().join("work");
     std::fs::create_dir(&work).expect("workspace");
+    // It is there already: a command that only creates a file runs without a
+    // review where a sandbox holds it.
+    std::fs::write(work.join("ran.txt"), "").expect("file");
     for (name, text) in files {
         let path = work.join(name);
         std::fs::create_dir_all(path.parent().expect("parent")).expect("directories");
@@ -558,4 +561,49 @@ fn a_session_with_several_holds_is_told_once_how_to_decide_itself() {
         "{}",
         run.stdout
     );
+}
+
+#[test]
+fn where_a_sandbox_holds_it_a_command_that_only_adds_needs_no_review() {
+    let command = json!({ "action": "run", "command": "mkdir made && git init -q made" });
+    let explained = run(
+        Vec::new(),
+        &[],
+        "",
+        &["permissions", "--explain", "shell:mkdir made", "--json"],
+        "",
+    );
+    let explained: Value = serde_json::from_str(&explained.stdout).expect("json");
+    let sandboxed = explained["auto"]["settled"] == "runs";
+    let made = ask(
+        vec![
+            shell("made", "mkdir made"),
+            // Answers the review where nothing holds the command.
+            Turn::text(if sandboxed { "done" } else { HOLD }),
+            Turn::text("done"),
+        ],
+        &[],
+        "Make a folder.",
+    );
+    assert_eq!(made.dir.path().join("work/made").is_dir(), sandboxed);
+    if !sandboxed {
+        eprintln!("no sandbox here: the command was reviewed");
+        assert_eq!(made.reviews().len(), 1, "{}", made.stderr);
+        return;
+    }
+    assert!(made.reviews().is_empty(), "{:?}", made.reviews());
+    let reason = explained["auto"]["reason"].as_str().expect("a reason");
+    assert!(reason.contains("contained by the sandbox"), "{reason}");
+    // One command of a line that says less has all of it reviewed.
+    let mixed = ask(
+        vec![
+            Turn::call("mixed", "shell", &command.to_string()),
+            Turn::text(HOLD),
+            Turn::text("done"),
+        ],
+        &[],
+        "Make a repository.",
+    );
+    assert_eq!(mixed.reviews().len(), 1, "{}", mixed.stderr);
+    assert!(!mixed.dir.path().join("work/made").exists());
 }

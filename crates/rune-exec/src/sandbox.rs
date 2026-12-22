@@ -220,6 +220,21 @@ impl SandboxPolicy {
         );
         Ok(masked_paths(&existing_credential_paths(), &writable))
     }
+
+    /// Whether a command under this policy has every credential location on
+    /// this host hidden from it.
+    ///
+    /// One that contains a directory the command works in is left visible, and
+    /// without a home directory nothing says where they are.
+    #[must_use]
+    pub fn hides_every_credential(&self) -> bool {
+        home_directory().is_some()
+            && self.credential_paths().is_ok_and(|hidden| {
+                existing_credential_paths()
+                    .iter()
+                    .all(|path| hidden.iter().any(|covered| path.starts_with(covered)))
+            })
+    }
 }
 
 /// Resolved paths used by both sandbox backends and policy diagnostics.

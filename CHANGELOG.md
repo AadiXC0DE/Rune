@@ -47,6 +47,11 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - `rune session restore --json` gives each change an `action`, `delete` or
   `restore`: what the restore does to the file.
 
+- `rune session restore <session> --checkpoint <id>` goes back to one checkpoint, such
+  as the one Rune takes just before a command that removes files.
+- `rune permissions --explain shell:'...'` says what `auto` mode does with a command no
+  rule decides: runs it, asks you or has it reviewed, and why. `--json` has it in `auto`.
+
 ### Changed
 
 - A word that is not a command is answered with the nearest one, or with what does
@@ -92,10 +97,19 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - In `auto` mode loading a discovered skill, stopping a command the session
   started, starting a subagent and fetching an address exactly as you wrote it no
   longer wait for a review. A rule you wrote to be asked still applies.
+- In `auto` mode a command that removes, moves or overwrites project files runs without
+  a question when a checkpoint holds each file exactly as it is. Ignored and large files,
+  `.git`, protected files, links and anything outside the project still ask. `rune ask`
+  takes a checkpoint by itself before the first such command and prints how to go back.
+- In `auto` mode `chmod +x` on a project file and `kill` of a process the session
+  started run without a question.
 - In `auto` mode `sed` and `awk` count as reading when their program only prints, and so
   does a reading command behind `NAME=value` or `timeout`.
+- In `auto` mode, where the platform sandbox is confirmed for the command, commands that
+  only add to the project (`mkdir`, `git add`, `git commit`, formatters) run without a
+  review.
 - `docker push` and `kubectl delete` are never cleared by the safety reviewer alone; you
-  are asked.
+  are asked. So is a removal behind `NAME=value` or `timeout`.
 
 - In an editor session (`rune acp`), images attached to a prompt stay in the
   conversation for later prompts instead of being dropped after the turn, so
@@ -110,6 +124,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
   it when the first start connected a provider.
 - `/connect` in an `--accessible` session read its answers from the same input as the
   session and could lose the first one.
+- When a command in a line needs your approval, the refusal says why, such as the file
+  no checkpoint holds.
 - `context = false` had no effect: `AGENTS.md` and the other instruction files were
   sent anyway. It now keeps them out of `ask`, the terminal and editor sessions.
 - The first search of a large project on Windows was slow, because `grep_files`

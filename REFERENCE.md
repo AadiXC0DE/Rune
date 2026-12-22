@@ -1047,7 +1047,11 @@ In `auto` mode an action no rule decides is [reviewed](#safety-review), as in a
 session, but nobody can be asked: `clear` runs it, a caution refuses it with the
 reviewer's reason, and a reviewer that cannot answer leaves it refused. A command
 that destroys data or publishes never goes to the reviewer and stays refused, and
-the refusal names that command when the line ran several. Each review is
+the refusal names that command when the line ran several, with the reason. A command
+that [undo can take back](#what-runs-without-a-review) runs. For the first one a run
+takes a checkpoint by itself, without `--checkpoints`, and prints how to go back:
+`rune session restore <session> --checkpoint <id>`. A run with `--no-save`, or
+outside a git repository, has no checkpoints and refuses such a command. Each review is
 a `notice` record in `--jsonl`, and the reviewer's requests count toward usage
 and `--max-cost`. In `ask` mode nothing is reviewed and such an action is
 refused.
@@ -1308,7 +1312,9 @@ commands changed too, and lists each file with what happens to it: `delete` for 
 file the turn created, `restore` with the lines that come back and go for one it
 changed or deleted. Outside one, what commands change is not tracked.
 `rune session restore --dry-run` says the same, and with
-`--json` gives it as each change's `action`.
+`--json` gives it as each change's `action`. It goes back to before a turn with
+`--turn <n>`, or to one checkpoint with `--checkpoint <id>`, the id Rune prints when
+it takes one in the middle of a turn.
 
 A call you interrupt tells the model that you stopped it and what it had printed
 by then. A command left running as a session keeps running.
@@ -1784,15 +1790,45 @@ call is never cleared by the reviewer.
 
 In a terminal session a held action shows the usual approval prompt with the
 reviewer's reason, and you decide. So does a command that destroys data, changes
-the machine or publishes (`rm`, `sudo`, `git push`), which is never sent to the
-reviewer. After several holds in one turn the session says once that
+the machine or publishes (`sudo`, `git push`, `docker push`, `kubectl delete`, `rm` of
+a file no checkpoint holds), which is never sent to the reviewer. After several holds in one turn the session says once that
 `/permissions ask` puts every such action to you. `rune ask` has nobody to ask
 and refuses instead.
 
 These run without a review, unless a rule you or the project wrote asks about
 them: loading a skill Rune discovered, stopping a command the session started,
 starting a subagent (each of its own actions is decided like any other), and
-fetching an address exactly as you wrote it in your message.
+fetching an address exactly as you wrote it in your message. So do the commands below.
+
+#### What runs without a review
+
+A shell command is read word by word, and each command of a line has to qualify. A
+rule that asks about the line, yours or a built-in one, comes first.
+
+- **What undo takes back.** `rm`, `mv`, `cp`, `tee`, `truncate -s 0`, `sed -i` and a
+  redirection to a file run when a checkpoint holds every file they would destroy,
+  compared byte for byte just before the command runs. If the checkpoint from before
+  the turn does not hold them as they are now, one is taken. These still ask: a file
+  git ignores or would store changed, a file over 2 MiB, anything in `.git`
+  or in another repository, a file a rule protects, a link or a path that passes one,
+  anything outside the project, and more than 2,000 files. So does a command whose words
+  do not name its files plainly: with a variable, a substitution, a brace or an option
+  Rune does not know. `*` and `?` are expanded as the shell would.
+- **What only adds.** `mkdir`, `touch`, `cp` and a redirection to a new file run once the
+  turn has a checkpoint.
+- **What loses nothing.** `chmod +x` on a project file, `rmdir`, and `kill` of a process
+  this session started.
+- **What the sandbox contains.** Where the platform sandbox is confirmed for that very
+  command, with writes confined, no network and every credential location hidden,
+  commands that only add run without a review, and so do `git add`, `git commit`, `git
+  stash`, a new branch or tag, and formatters such as `cargo fmt`, `black` and
+  `prettier`. Such a command does not run if the sandbox fails after all. Scripts, build
+  targets and package scripts are still reviewed, since their words do not say what they
+  do to files no checkpoint holds.
+
+`rune permissions --explain shell:'rm notes.txt'` says which of these applies, without
+running anything; with `--json` it is in `auto`. A command you type with `!` is not
+covered by undo and asks.
 
 ## Hooks
 
