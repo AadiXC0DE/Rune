@@ -532,7 +532,8 @@ pub fn create_dir_private(path: &Utf8Path) -> Result<()> {
     }
 }
 
-/// Verifies that a directory has no group or other bits set.
+/// Verifies that a directory has no group or other bits set, clearing them when
+/// nobody else could have written to it.
 ///
 /// Directory link counts are not checked: a directory's link count is at least
 /// two by definition, so a link check belongs on files only.
@@ -540,7 +541,18 @@ pub fn create_dir_private(path: &Utf8Path) -> Result<()> {
 fn verify_dir_mode(path: &Utf8Path, meta: &std::fs::Metadata) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
 
+    /// Bits that let someone else change what is in the directory.
+    const WRITABLE_BY_OTHERS: u32 = 0o022;
+
     let mode = meta.mode() & 0o777;
+    // A directory made by hand has the usual 755. Nobody else could have put
+    // anything in it, so closing it is enough. Only its owner can.
+    if mode & !DIR_MODE != 0
+        && mode & WRITABLE_BY_OTHERS == 0
+        && set_mode(path, mode & DIR_MODE).is_ok()
+    {
+        return Ok(());
+    }
     if mode & !DIR_MODE != 0 {
         return Err(RuneError::new(
             ErrorCode::UnsafePath,
@@ -1108,16 +1120,36 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn widened_directory_is_refused() {
+    fn a_directory_others_could_write_to_is_refused() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::TempDir::new().expect("tempdir");
-        let target = Utf8PathBuf::from_path_buf(dir.path().join("state")).expect("utf8");
-        std::fs::create_dir(&target).expect("create");
-        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        for mode in [0o775, 0o757, 0o777, 0o720] {
+            let dir = tempfile::TempDir::new().expect("tempdir");
+            let target = Utf8PathBuf::from_path_buf(dir.path().join("state")).expect("utf8");
+            std::fs::create_dir(&target).expect("create");
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode))
+                .expect("chmod");
 
-        let err = create_dir_private(&target).expect_err("refused");
-        assert_eq!(err.code(), ErrorCode::UnsafePath);
-        assert!(err.detail().hint.is_some());
+            let err = create_dir_private(&target).expect_err("refused");
+            assert_eq!(err.code(), ErrorCode::UnsafePath, "{mode:o}");
+            assert!(err.detail().hint.is_some());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_others_could_only_read_is_closed_to_them() {
+        use std::os::unix::fs::PermissionsExt;
+        for mode in [0o755, 0o750, 0o711] {
+            let dir = tempfile::TempDir::new().expect("tempdir");
+            let target = Utf8PathBuf::from_path_buf(dir.path().join("state")).expect("utf8");
+            std::fs::create_dir(&target).expect("create");
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode))
+                .expect("chmod");
+
+            create_dir_private(&target).expect("made by hand");
+            let now = std::fs::metadata(&target).expect("meta").permissions();
+            assert_eq!(now.mode() & 0o777, DIR_MODE, "{mode:o}");
+        }
     }
 
     #[cfg(unix)]
