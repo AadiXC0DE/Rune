@@ -637,6 +637,10 @@ that ends while no call is waiting on it is announced once, in a
 unread. In an editor connection each session's commands are its own: another
 session can neither read nor stop them.
 
+What the model reads of a command's output has no carriage returns before line
+feeds, and of a progress line drawn over itself only the last state. Text that uses
+carriage returns in another way is kept as printed.
+
 Models whose vendors publish sampling values get them: Qwen, Gemini, GLM 4.6
 and later, and MiniMax. Set `temperature` (0 to 2) in the user configuration
 (or `RUNE_TEMPERATURE`) to replace the default temperature. Claude, GPT and

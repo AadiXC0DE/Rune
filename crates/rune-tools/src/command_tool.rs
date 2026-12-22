@@ -411,7 +411,7 @@ impl CommandTool {
                 }
             };
         }
-        let (text, full_text) = bounded(stdout, cap);
+        let (text, full_text) = bounded(crate::plain_output::plain(stdout), cap);
         ToolOutput {
             produced_bytes: produced,
             full_text,

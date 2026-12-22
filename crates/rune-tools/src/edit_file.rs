@@ -5,7 +5,7 @@ use serde_json::json;
 
 use crate::contract::{Activity, ExecutionContext, Tool, ToolOutput, validate_closed_arguments};
 use crate::mutation::{self, LiteralEdit, Occurrence};
-use crate::workspace::resolve;
+use crate::workspace::{resolve, shown_path};
 
 /// Replaces one or more exact runs of text atomically inside a file.
 #[derive(Clone, Copy, Debug, Default)]
@@ -122,7 +122,7 @@ impl Tool for EditFile {
         };
         let mut output = ToolOutput::success(format!(
             "Edited `{}` ({}, {}{relaxed})",
-            applied.path(),
+            shown_path(context, applied.path()),
             count_phrase(applied.replacements()),
             mutation::detail(&applied)
         ));

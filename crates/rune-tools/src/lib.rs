@@ -17,6 +17,7 @@ pub mod inventory;
 pub mod matching;
 pub mod mcp_tools;
 pub mod mutation;
+mod plain_output;
 pub mod preview;
 pub mod read_file;
 pub mod read_tool_result;

@@ -4,6 +4,7 @@ use rune_core::error::{ErrorCode, Result, RuneError};
 use serde_json::json;
 
 use crate::contract::{Activity, ExecutionContext, Tool, ToolOutput, validate_closed_arguments};
+use crate::workspace::shown_path;
 use crate::{mutation, workspace};
 
 /// Moves a regular file to a new, unused name.
@@ -104,7 +105,9 @@ impl Tool for RenameFile {
             )
         })?;
         Ok(ToolOutput::success(format!(
-            "Renamed `{path}` to `{new_path}`"
+            "Renamed `{}` to `{}`",
+            shown_path(context, &path),
+            shown_path(context, &new_path)
         )))
     }
 }

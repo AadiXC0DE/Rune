@@ -1362,8 +1362,11 @@ fn observe(
     let mut body = String::from_utf8_lossy(&stdout.bytes).into_owned();
     let mut full = None;
     let mut check = None;
-    if let Some(exit) = exit {
+    if exit.is_some() {
         push_tail(&mut body, process.stdout());
+    }
+    let mut body = crate::plain_output::plain(body);
+    if let Some(exit) = exit {
         check = Some(with_exit(check_run(&body), exit));
         // A finished test run leads with its verdict, which the cut below
         // always keeps, because the start of the output survives it.
@@ -3116,6 +3119,26 @@ mod tests {
         assert!(
             observed.contains("a  b c"),
             "the spacing did not survive: {observed}"
+        );
+    }
+
+    #[test]
+    fn a_result_holds_no_carriage_returns_and_only_the_end_of_a_progress_line() {
+        let (_dir, context) = workspace();
+        let command = spelled(
+            r"printf 'start\r\n\rloading 1%%\rloading 50%%\rloading 100%%\r\nstop\r\n'",
+            "[Console]::Out.Write(\"start`r`n`rloading 1%`rloading 50%`rloading 100%`r`nstop`r`n\")",
+            // cmd.exe ends its own lines with both, and cannot print one alone.
+            "echo start& echo loading 100%& echo stop",
+        );
+        let observed = text(
+            &Shell::default(),
+            &context,
+            &serde_json::json!({ "action": "run", "command": command }),
+        );
+        assert!(
+            observed.ends_with("\nstart\nloading 100%\nstop\n[exited with status 0]\n"),
+            "{observed:?}"
         );
     }
 

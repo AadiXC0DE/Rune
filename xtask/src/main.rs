@@ -83,7 +83,7 @@ mod targets {
         Session {
             name: "fix_one_file",
             first_bytes: 9_636,
-            total_bytes: 40_509,
+            total_bytes: 40_485,
             requests: 4,
             prefix_breaks: 0,
         },
@@ -92,7 +92,7 @@ mod targets {
         Session {
             name: "ten_steps",
             first_bytes: 9_673,
-            total_bytes: 114_192,
+            total_bytes: 114_120,
             requests: 10,
             prefix_breaks: 0,
         },

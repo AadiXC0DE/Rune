@@ -276,6 +276,14 @@ pub fn display_path(context: &ExecutionContext, path: &Utf8Path) -> String {
     display_in(&roots(context), path)
 }
 
+/// Returns the shortest spelling of a path that still names this file when the
+/// model gives it back: relative inside the workspace, absolute elsewhere, an
+/// added directory included.
+#[must_use]
+pub fn shown_path(context: &ExecutionContext, path: &Utf8Path) -> String {
+    display_in(&[absolute(context.workspace())], path)
+}
+
 /// Returns an optional string argument.
 pub fn string_arg<'a>(arguments: &'a serde_json::Value, name: &str) -> Result<Option<&'a str>> {
     match arguments.get(name) {

@@ -5,7 +5,7 @@ use serde_json::json;
 
 use crate::contract::{Activity, ExecutionContext, Tool, ToolOutput, validate_closed_arguments};
 use crate::mutation;
-use crate::workspace::resolve;
+use crate::workspace::{resolve, shown_path};
 
 /// Replaces a whole file, creating it when it does not exist.
 #[derive(Clone, Copy, Debug, Default)]
@@ -74,7 +74,7 @@ impl Tool for WriteFile {
         let applied = mutation::apply(prepared)?;
         let mut output = ToolOutput::success(format!(
             "Wrote `{}` ({})",
-            applied.path(),
+            shown_path(context, applied.path()),
             mutation::detail(&applied)
         ));
         output.diff = diff;

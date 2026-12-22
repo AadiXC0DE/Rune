@@ -79,6 +79,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Changed
 
+- Tool results are shorter, and every later request carries them again. A file that
+  was written, edited or renamed is named from the workspace, in full only outside it;
+  command output ends its lines with a line feed alone and keeps only the last state
+  of a progress line that was redrawn over itself.
 - The static Linux binaries are about 1.4 MiB smaller, with nothing taken out that a
   release build uses. The size on the site is now that of the binary people download,
   written there by the build that measured it, and each release lists the size of
