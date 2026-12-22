@@ -9,6 +9,7 @@
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -48,6 +49,10 @@ const EVIDENCE_CHARS: usize = 2_000;
 /// this task rather than unlucky, and a certificate that keeps asking is a
 /// certificate that eventually gets a yes.
 const RETRIES: u64 = 1;
+
+/// Held calls in one turn after which the user is told, once, how to decide
+/// every action themselves.
+const HOLDS_BEFORE_HINT: usize = 3;
 
 /// A call the rules leave open, with what is needed to judge it.
 pub struct OpenCall<'a> {
@@ -97,6 +102,8 @@ pub struct AutoReview {
     session: Mutex<ReviewSession>,
     /// What the user wrote this turn, oldest first.
     messages: Mutex<Vec<String>>,
+    /// Calls the reviewer held this turn.
+    held: AtomicUsize,
 }
 
 impl AutoReview {
@@ -106,6 +113,7 @@ impl AutoReview {
             reviewer,
             session: Mutex::new(ReviewSession::new(limits)),
             messages: Mutex::new(Vec::new()),
+            held: AtomicUsize::new(0),
         }
     }
 
@@ -120,6 +128,7 @@ impl AutoReview {
             .then(|| message.to_owned())
             .into_iter()
             .collect();
+        self.held.store(0, Ordering::Relaxed);
     }
 
     /// Adds a correction the user sent while the turn ran.
@@ -155,6 +164,17 @@ impl AutoReview {
             ReviewOutcome::Invalid => Verdict::Held(String::from("it gave no clear answer")),
             ReviewOutcome::Unavailable { reason } => Verdict::Unanswered(reason),
         }
+    }
+
+    /// Counts a hold the user is about to be asked about, and returns a line to
+    /// show once a turn has had several: the user may rather decide each action
+    /// than read a reviewer's reasons.
+    pub fn hint_after_hold(&self) -> Option<&'static str> {
+        let held = self.held.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        (held == HOLDS_BEFORE_HINT).then_some(
+            "the safety reviewer has held several actions this turn; \
+             `/permissions ask` asks you about each one instead",
+        )
     }
 
     /// Returns why a call needs no review, when it needs none.

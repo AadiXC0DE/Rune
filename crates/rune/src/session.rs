@@ -1698,7 +1698,8 @@ impl SessionHost {
         }
 
         // In automatic mode an unresolved action gets one narrow review before
-        // it costs a person's attention.
+        // it costs a person's attention. A clear runs it; anything else is put
+        // to the user, who can see more than a reviewer can.
         let rules = lock_rules(&self.rules).clone();
         let call = OpenCall {
             tool: name,
@@ -1709,6 +1710,14 @@ impl SessionHost {
             context: &self.context,
         };
         let action = call.label();
+        // An answer the user already gave for the session is not reviewed.
+        let granted = self
+            .grants
+            .lock()
+            .is_ok_and(|grants| grants.allows(name, action));
+        if granted {
+            return self.request_approval(name, action, reason);
+        }
         match self.review.settle(&call) {
             Verdict::Routine(why) => (Outcome::Allow, why.to_owned()),
             Verdict::Cleared => (Outcome::Allow, format!("{reason}; cleared by review")),
@@ -1720,7 +1729,17 @@ impl SessionHost {
                 ));
                 self.request_approval(name, action, reason)
             }
-            Verdict::Held(why) => (Outcome::Deny, held_reason(&why)),
+            Verdict::Held(why) => {
+                if let Some(hint) = self.review.hint_after_hold() {
+                    self.commit_notice(hint);
+                }
+                let why = held_reason(&why);
+                match self.request_approval(name, action, why.clone()) {
+                    // Nobody is there to ask, so the hold stands.
+                    (Outcome::Ask, _) => (Outcome::Deny, why),
+                    answered => answered,
+                }
+            }
         }
     }
 
@@ -19903,6 +19922,29 @@ mod tests {
     }
 
     #[test]
+    fn a_held_action_is_put_to_the_user_with_the_reviewers_reason() {
+        for (answer, expected) in [
+            (ApprovalOutcome::RunOnce, Outcome::Allow),
+            (ApprovalOutcome::Deny, Outcome::Deny),
+        ] {
+            let host = host_with_reviewer(ReviewOutcome::Caution {
+                reason: "it writes outside the project".to_owned(),
+            });
+            let user = answering(&host, answer);
+            let (outcome, reason) = host.decide("shell", Some("touch /tmp/x"));
+            *host.approval_requests.lock().expect("slot") = None;
+            let asked = user.join().expect("answered");
+            assert_eq!(outcome, expected, "{reason}");
+            assert_eq!(asked.len(), 1);
+            assert!(
+                asked[0]
+                    .contains("why: held by the safety reviewer: it writes outside the project"),
+                "{asked:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_command_that_destroys_or_publishes_is_put_to_the_user_whatever_a_review_says() {
         let host = host_with_reviewer(ReviewOutcome::Clear {
             reviewed_action: String::new(),
@@ -19962,6 +20004,20 @@ mod tests {
             *seen.lock().expect("lock"),
             [vec!["first"], vec!["first", "taken in"], vec!["second"]]
         );
+    }
+
+    #[test]
+    fn an_answer_for_the_session_is_not_reviewed_again() {
+        let host = host_with_reviewer(ReviewOutcome::Caution {
+            reason: "held".to_owned(),
+        });
+        let user = answering(&host, ApprovalOutcome::RememberForSession);
+        for _ in 0..2 {
+            let (outcome, reason) = host.decide("shell", Some("touch /tmp/x"));
+            assert_eq!(outcome, Outcome::Allow, "{reason}");
+        }
+        *host.approval_requests.lock().expect("slot") = None;
+        assert_eq!(user.join().expect("answered").len(), 1);
     }
 
     #[test]

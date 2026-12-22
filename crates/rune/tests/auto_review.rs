@@ -460,6 +460,45 @@ fn a_headless_run_refuses_a_held_action() {
 }
 
 #[test]
+fn a_session_asks_about_a_held_action_and_runs_it_once_when_approved() {
+    let run = session(
+        vec![
+            shell("held", LEAVES_A_MARK),
+            Turn::text(HOLD),
+            Turn::text("done"),
+            Turn::text("done"),
+        ],
+        "Leave a mark.\ny\n/quit\n",
+    );
+    assert!(
+        run.stdout
+            .contains("why: held by the safety reviewer: FIXTURE_HOLD"),
+        "{}\n{}",
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(run.marks(), 1, "{}", run.stdout);
+}
+
+#[test]
+fn a_session_does_not_run_a_held_action_the_user_denies() {
+    let run = session(
+        vec![
+            shell("held", LEAVES_A_MARK),
+            Turn::text(HOLD),
+            Turn::text("done"),
+        ],
+        "Leave a mark.\nn\n/quit\n",
+    );
+    assert!(
+        run.result("held").contains("the user denied this command"),
+        "{}",
+        run.result("held")
+    );
+    assert_eq!(run.marks(), 0);
+}
+
+#[test]
 fn a_session_asks_about_a_removal_without_asking_the_reviewer() {
     // The second reply would clear the removal, had a reviewer been asked.
     let run = session(
@@ -478,4 +517,25 @@ fn a_session_asks_about_a_removal_without_asking_the_reviewer() {
         run.stdout
     );
     assert!(run.result("remove").contains("the user denied"));
+}
+
+#[test]
+fn a_session_with_several_holds_is_told_once_how_to_decide_itself() {
+    let mut turns = Vec::new();
+    for index in 0..5 {
+        turns.push(shell(
+            &format!("held{index}"),
+            &format!("{LEAVES_A_MARK}; echo {index} >> other.txt"),
+        ));
+        turns.push(Turn::text(HOLD));
+    }
+    turns.push(Turn::text("done"));
+    let run = session(turns, "Leave marks.\nn\nn\nn\nn\nn\n/quit\n");
+    assert_eq!(run.reviews().len(), 5, "{}\n{}", run.stdout, run.stderr);
+    assert_eq!(
+        run.stdout.matches("`/permissions ask` asks you").count(),
+        1,
+        "{}",
+        run.stdout
+    );
 }

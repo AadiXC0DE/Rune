@@ -39,6 +39,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
   refused what it could not judge and could clear a fetch or a write it had not
   seen. It now gets the tool, its complete arguments, the project directory and
   your own messages of the turn, and a clearance covers exactly that call.
+- In a terminal session in `auto` mode, an action the reviewer held was refused
+  without a word to you. It now shows the approval prompt with the reviewer's
+  reason. `rune ask` still refuses it.
 - In a terminal session in `auto` mode the reviewer alone could clear `rm`,
   `sudo` or `git push`. You are asked now.
 - One permission rule that could not be read, such as a misspelled `decision`,

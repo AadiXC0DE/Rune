@@ -1603,9 +1603,12 @@ A clear covers exactly the call that was reviewed; one changed argument is
 another call. Arguments over 64 KiB are shown without their middle, and such a
 call is never cleared by the reviewer.
 
-A held action is refused with the reviewer's reason. A command that destroys
-data, changes the machine or publishes (`rm`, `sudo`, `git push`) is never sent
-to the reviewer: a terminal session asks you, and `rune ask` refuses it.
+In a terminal session a held action shows the usual approval prompt with the
+reviewer's reason, and you decide. So does a command that destroys data, changes
+the machine or publishes (`rm`, `sudo`, `git push`), which is never sent to the
+reviewer. After several holds in one turn the session says once that
+`/permissions ask` puts every such action to you. `rune ask` has nobody to ask
+and refuses instead.
 
 These run without a review, unless a rule you or the project wrote asks about
 them: loading a skill Rune discovered, stopping a command the session started,
