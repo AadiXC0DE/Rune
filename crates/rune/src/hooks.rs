@@ -47,6 +47,39 @@ pub fn run(
 /// The legacy variable a converted hook also receives, with its value.
 type Legacy = (&'static str, String);
 
+/// The exit status that refuses a call or a prompt, whatever `on_error` says.
+///
+/// A script that only checks something can answer without printing JSON.
+const BLOCK_STATUS: i32 = 2;
+
+/// Builds the refusal of a hook that exited with [`BLOCK_STATUS`], for the
+/// events a hook can refuse. The reason is the one in its JSON reply, else what
+/// it printed.
+fn refusal(hook: &Hook, process: &Process) -> Option<Value> {
+    let decision = match hook.event {
+        HookEvent::PreTool => "deny",
+        HookEvent::UserPrompt => "block",
+        _ => return None,
+    };
+    let printed = String::from_utf8_lossy(&process.stdout().since(0).bytes).into_owned();
+    let given = serde_json::from_str::<Value>(&printed)
+        .ok()
+        .and_then(|reply| Some(reply.get("reason")?.as_str()?.to_owned()));
+    let reason = given
+        .or_else(|| last_line(process.stderr()))
+        .or_else(|| last_line(process.stdout()))
+        .unwrap_or_else(|| format!("hook exited with status {BLOCK_STATUS}"));
+    Some(serde_json::json!({ "decision": decision, "reason": reason }))
+}
+
+/// Returns the last line a hook wrote, shortened to one a person reads.
+fn last_line(buffer: &rune_exec::session::Buffer) -> Option<String> {
+    const LONGEST: usize = 300;
+    let written = String::from_utf8_lossy(&buffer.since(0).bytes).into_owned();
+    let line = written.lines().rev().find(|line| !line.trim().is_empty())?;
+    Some(line.trim().chars().take(LONGEST).collect())
+}
+
 fn run_with(
     hook: &Hook,
     envelope: &Envelope<'_>,
@@ -126,11 +159,19 @@ fn run_with(
             .min(Duration::from_millis(250)),
     );
     check()?;
+    if exit.status() == Some(BLOCK_STATUS)
+        && let Some(reply) = refusal(hook, &process)
+    {
+        return Ok(Some(reply));
+    }
     if !exit.is_success() {
-        return Err(RuneError::new(
-            ErrorCode::PermissionDenied,
-            format!("hook {}", exit.describe()),
-        ));
+        let mut problem = format!("hook {}", exit.describe());
+        // What it wrote says why, which its exit status does not.
+        if let Some(said) = last_line(process.stderr()) {
+            problem.push_str(": ");
+            problem.push_str(&said);
+        }
+        return Err(RuneError::new(ErrorCode::PermissionDenied, problem));
     }
     // A hook converted from `post_tool_hook` only observes, as before.
     if hook.legacy && hook.event == HookEvent::PostTool {
@@ -218,11 +259,11 @@ impl ToolHooks<'_> {
                 ("RUNE_PRE_TOOL_CALL", old.to_string())
             });
             let reply = run_with(hook, &self.envelope, payload, legacy, &|| self.check()).and_then(
-                |reply| {
-                    let reply = reply.ok_or_else(|| {
-                        RuneError::new(ErrorCode::ProtocolViolation, "hook gave no decision")
-                    })?;
-                    Ok(serde_json::from_value::<PreToolReply>(reply)?)
+                // A hook with nothing to say has nothing against the call.
+                |reply| match reply {
+                    None => Ok(PreToolReply::Allow),
+                    Some(Value::Object(fields)) if fields.is_empty() => Ok(PreToolReply::Allow),
+                    Some(reply) => Ok(serde_json::from_value::<PreToolReply>(reply)?),
                 },
             );
             match reply {
