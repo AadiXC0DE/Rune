@@ -1651,8 +1651,8 @@ and a failure only shows a warning.
 
 A skill is a folder with a `SKILL.md` file: frontmatter with a `name` and a
 `description`, then instructions the model loads when the description fits the
-task. Rune reads skills from the workspace's `skills` folder and its parents,
-from `skills` in the configuration directory, and from the skill folders other
+task. Rune reads skills from the `.rune/skills` and `skills` folders of the
+workspace and its parents, from `skills` in the configuration directory, and from the skill folders other
 agents use in the workspace and the home directory, so an existing collection
 works as it is.
 
