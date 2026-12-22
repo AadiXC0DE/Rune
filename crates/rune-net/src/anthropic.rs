@@ -1711,6 +1711,13 @@ mod tests {
             ("claude-opus-5-5", Effort::Xhigh, &adaptive, effort("xhigh")),
             ("claude-opus-5-5", Effort::Max, &adaptive, effort("max")),
             ("claude-fable-5-1", Effort::None, &absent, effort("low")),
+            // Sonnet 5.6 refuses the between-tools form its predecessor takes,
+            // and a version newer than any known one is treated the same way.
+            ("claude-sonnet-5-6", Effort::Auto, &absent, absent.clone()),
+            ("claude-sonnet-5-6", Effort::None, &absent, effort("low")),
+            ("claude-sonnet-5-6", Effort::High, &adaptive, effort("high")),
+            ("claude-sonnet-5-9", Effort::None, &absent, effort("low")),
+            ("claude-sonnet-6", Effort::None, &absent, effort("low")),
             ("claude-sonnet-5-5", Effort::Auto, &absent, absent.clone()),
             ("claude-sonnet-5-5", Effort::None, &between, absent.clone()),
             (
