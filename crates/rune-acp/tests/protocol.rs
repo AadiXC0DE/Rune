@@ -971,7 +971,7 @@ fn loaded_and_resumed_sessions_connect_the_requested_stdio_servers() {
         |message| message["tool_call_id"] == "failed"
             && message["content"]
                 == format!(
-                    "the tool reported an error:
+                    "error: the tool reported an error:
 {}",
                     from_server("fixture failure")
                 )
