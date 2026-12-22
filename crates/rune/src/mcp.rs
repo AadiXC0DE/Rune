@@ -628,7 +628,8 @@ impl Panel {
                     None => "failed: not connected".to_owned(),
                 }
             };
-            let tools = status.map_or(0, |status| status.tools);
+            let (tools, notes) =
+                status.map_or((0, Vec::new()), |status| (status.tools, status.warnings));
             if !out.is_empty() {
                 out.push('\n');
             }
@@ -637,6 +638,9 @@ impl Panel {
                 "{}  {state}  {tools} tools  ({})",
                 server.name, server.source
             );
+            for note in notes {
+                let _ = write!(out, "\n  {note}");
+            }
         }
         out
     }

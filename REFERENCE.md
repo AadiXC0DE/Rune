@@ -405,6 +405,10 @@ bounded termination grace. HTTP servers are skipped with `--offline`, including
 loopback endpoints, before resolving credentials or connecting. SSE servers are
 not connected by interactive sessions.
 
+A line a stdio server prints on its standard output that is not a protocol
+message, such as a start banner or a log line, is skipped; `/mcp` and
+`rune mcp check` show how many and the first one.
+
 A server that stops during a session is reconnected by the next call. A stdio
 server that has exited is started again before the call is sent, and a call
 that never reached the server (an HTTP connection that was refused, or a 404

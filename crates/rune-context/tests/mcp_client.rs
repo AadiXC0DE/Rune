@@ -258,6 +258,27 @@ fn requests_a_server_makes_during_a_call_are_answered() {
 }
 
 #[test]
+fn ordinary_lines_on_a_servers_output_are_skipped_and_noted() {
+    let fixture = Fixture::new("chatty");
+    let client = Client::new(&budget());
+    let report = client
+        .connect_all(&[fixture.config("fixture")])
+        .expect("connected");
+    assert!(report.is_complete(), "{report:?}");
+    let outcome = client
+        .call("mcp_fixture_greet", &json!({ "who": "world" }))
+        .expect("called");
+    assert_eq!(outcome.text, "hello from the fixture");
+    let warnings = client.server("fixture").expect("status").warnings;
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("fixture server v1 listening on stdio"),
+        "{warnings:?}"
+    );
+    client.shutdown();
+}
+
+#[test]
 fn a_server_that_exits_at_startup_is_reported_with_what_it_wrote() {
     let fixture = Fixture::new("complains");
     let client = Client::new(&budget());

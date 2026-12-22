@@ -796,13 +796,17 @@ impl ServerEntry {
 
     /// Returns the entry's status.
     fn status(&self) -> ServerStatus {
+        let stray = match &self.session {
+            Some(Session::Stdio(session)) => session.stray.warning(),
+            _ => None,
+        };
         ServerStatus {
             name: self.config.name.clone(),
             transport: self.config.transport.kind(),
             connected: self.session.is_some(),
             protocol_version: self.protocol_version.clone(),
             tools: self.tools.len(),
-            warnings: self.warnings.clone(),
+            warnings: self.warnings.iter().cloned().chain(stray).collect(),
             restarts: self.restarts,
             credential_expires_at_ms: self.credential_expires_at_ms,
             last_error: self.last_error.clone(),
@@ -1239,8 +1243,8 @@ impl Session {
 /// A frame read by the reader thread.
 #[derive(Debug)]
 enum Event {
-    /// One complete frame.
-    Frame(String),
+    /// One complete line, which should be a frame.
+    Line(Vec<u8>),
     /// The stream ended.
     End,
     /// Reading failed.
@@ -1266,6 +1270,45 @@ struct StdioSession {
     unsent: bool,
     /// The end of what the server wrote to its diagnostics stream.
     stderr_tail: StderrTail,
+    /// Lines on its output that were not messages.
+    stray: StrayLines,
+}
+
+/// Lines a server printed on the stream the protocol uses, which were skipped.
+#[derive(Clone, Default, Debug)]
+struct StrayLines {
+    count: u64,
+    first: String,
+}
+
+impl StrayLines {
+    /// Characters of the first line kept to show.
+    const SHOWN: usize = 120;
+
+    fn note(&mut self, text: &str) {
+        if self.count == 0 {
+            self.first = text
+                .trim()
+                .chars()
+                .filter(|character| !character.is_control())
+                .take(Self::SHOWN)
+                .collect();
+        }
+        self.count = self.count.saturating_add(1);
+    }
+
+    fn warning(&self) -> Option<String> {
+        (self.count > 0).then(|| {
+            format!(
+                "skipped {} line{} on its standard output that {} no MCP message, the first \
+                 being: {}; a server should print such text on standard error",
+                self.count,
+                if self.count == 1 { "" } else { "s" },
+                if self.count == 1 { "is" } else { "are" },
+                self.first
+            )
+        })
+    }
 }
 
 impl StdioSession {
@@ -1329,6 +1372,7 @@ impl StdioSession {
             next_id: 1,
             unsent: false,
             stderr_tail,
+            stray: StrayLines::default(),
         })
     }
 
@@ -1411,21 +1455,26 @@ impl StdioSession {
                 }
             };
             match event {
-                Event::Frame(text) => match protocol::parse_incoming(&text)? {
-                    Incoming::Response { id: got, outcome } if got == id => {
-                        return outcome.map_err(response_error);
+                Event::Line(line) => {
+                    let text = String::from_utf8_lossy(&line);
+                    match protocol::parse_incoming(&text) {
+                        Err(_) if !protocol::is_message(&text) => self.stray.note(&text),
+                        Err(error) => return Err(error),
+                        Ok(Incoming::Response { id: got, outcome }) if got == id => {
+                            return outcome.map_err(response_error);
+                        }
+                        // The server may ask something before it answers; the
+                        // reply goes out under the same deadline.
+                        Ok(Incoming::Request {
+                            id: asked,
+                            method: asked_for,
+                        }) => {
+                            let reply = protocol::reply(&asked, protocol::answer(&asked_for));
+                            self.write(reply, &asked_for, timeout, deadline, cancelled)?;
+                        }
+                        Ok(_) => {}
                     }
-                    // The server may ask something before it answers; the
-                    // reply goes out under the same deadline.
-                    Incoming::Request {
-                        id: asked,
-                        method: asked_for,
-                    } => {
-                        let reply = protocol::reply(&asked, protocol::answer(&asked_for));
-                        self.write(reply, &asked_for, timeout, deadline, cancelled)?;
-                    }
-                    _ => {}
-                },
+                }
                 Event::End => {
                     return Err(self.with_stderr(RuneError::new(
                         ErrorCode::TransportFailure,
@@ -1591,9 +1640,9 @@ fn wait_for(child: &mut Child, limit: Duration) -> bool {
 fn read_frames(stdout: std::process::ChildStdout, sender: &Sender<Event>) {
     let mut reader = BufReader::with_capacity(CHUNK_BYTES, stdout);
     loop {
-        match protocol::read_frame(&mut reader, MAX_FRAME_BYTES) {
-            Ok(Some(frame)) => {
-                if sender.send(Event::Frame(frame)).is_err() {
+        match protocol::read_line(&mut reader, MAX_FRAME_BYTES) {
+            Ok(Some(line)) => {
+                if sender.send(Event::Line(line)).is_err() {
                     return;
                 }
             }

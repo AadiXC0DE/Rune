@@ -101,6 +101,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - Help and hints pointed at sections of the README that had moved to REFERENCE.md.
 - In a program that embeds Rune, a tool that panics is a failed result and the
   turn goes on.
+- An MCP server that prints an ordinary line on its standard output no longer loses
+  its connection. The line is skipped, and `/mcp` and `rune mcp check` say so.
 - When the search page refuses Rune, `web_search` says so and what to do about it.
   It reported "no results", for any query. After a refusal the tool is not offered to
   the model in sessions started within a day, unless there is a key.
