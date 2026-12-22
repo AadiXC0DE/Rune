@@ -880,9 +880,10 @@ impl Host for SessionHost {
     ) -> Option<turn::Appendix> {
         self.watch_instruction_files();
         let lines = self.take_updates();
-        let rules =
-            context_watch::scoped_rules(history, results, self.context.workspace(), &self.limits);
-        let mut appendix = rules.unwrap_or_default();
+        let rules = self.permission_settings.context.then(|| {
+            context_watch::scoped_rules(history, results, self.context.workspace(), &self.limits)
+        });
+        let mut appendix = rules.flatten().unwrap_or_default();
         if !lines.is_empty() {
             let update = turn::context_update(&lines);
             appendix.text = if appendix.text.is_empty() {
@@ -1969,13 +1970,18 @@ impl SessionHost {
                 tools: &tool_names(&self.tools),
                 overlay: Some(self.overlay_id()),
                 overlay_switch: self.permission_settings.experiments.overlay,
+                without_instruction_files: !self.permission_settings.context,
             },
         );
         *lock_value(&self.instruction_sizes) = crate::ask::instruction_sizes(&base);
         *lock_value(&self.instructions) = base.instructions;
         self.stable_instructions_len
             .store(base.stable_len, std::sync::atomic::Ordering::Relaxed);
-        *lock_value(&self.watched) = context_watch::Watched::of(&workspace, &paths.config_root);
+        *lock_value(&self.watched) = context_watch::Watched::of(
+            &workspace,
+            &paths.config_root,
+            self.permission_settings.context,
+        );
         lock_value(&self.pending_updates).retain(|update| update.kind == UpdateKind::Other);
         self.save_prefix();
     }
@@ -4685,6 +4691,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
             tools: &tool_names(&tools),
             overlay: Some(compat.resolve(&config.settings.model).1.prompt_overlay),
             overlay_switch: config.settings.experiments.overlay,
+            without_instruction_files: !config.settings.context,
         },
     );
     let instruction_sizes = crate::ask::instruction_sizes(&prompt);
@@ -4851,7 +4858,11 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
             stable_len: prompt.stable_len,
             tools,
             mapped: prompt::MappedInstructions::default(),
-            watched: context_watch::Watched::of(&config.workspace, &config.paths.config_root),
+            watched: context_watch::Watched::of(
+                &config.workspace,
+                &config.paths.config_root,
+                config.settings.context,
+            ),
         },
     };
     let hyperlinks = hyperlinks_enabled(
@@ -16995,7 +17006,8 @@ mod tests {
         std::fs::create_dir_all(base.join("config")).expect("config");
         std::fs::write(workspace.join("AGENTS.md"), rules).expect("rules");
         let host = test_host();
-        *lock_value(&host.watched) = context_watch::Watched::of(&workspace, &base.join("config"));
+        *lock_value(&host.watched) =
+            context_watch::Watched::of(&workspace, &base.join("config"), true);
         (root, workspace, host)
     }
 

@@ -51,6 +51,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Fixed
 
+- `context = false` had no effect: `AGENTS.md` and the other instruction files were
+  sent anyway. It now keeps them out of `ask`, the terminal and editor sessions.
 - The first search of a large project on Windows was slow, because `grep_files`
   opened one file at a time while the virus scanner read each. It now reads up to
   16 at once, fewer on a machine with fewer processors. Results, their order

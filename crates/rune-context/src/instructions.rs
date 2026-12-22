@@ -72,16 +72,6 @@ impl Options {
         }
     }
 
-    /// Returns options that read nothing.
-    ///
-    /// This is the switch a `context = false` setting drives, so a repository
-    /// can turn instruction loading off for itself.
-    #[must_use]
-    pub fn disabled(mut self) -> Self {
-        self.enabled = false;
-        self
-    }
-
     /// Reads the files every request opens with, the widest scope first: the
     /// user file, the ancestors and the workspace root file.
     ///
@@ -729,11 +719,11 @@ mod tests {
         let workspace = root.join("proj");
         write(&workspace.join("AGENTS.md"), "root rules\n");
 
-        let files = Options::new(&workspace, Some(&root), &root.join("config"))
-            .disabled()
-            .discover()
-            .expect("discover");
-        assert!(files.is_empty());
+        let options = Options {
+            enabled: false,
+            ..Options::new(&workspace, Some(&root), &root.join("config"))
+        };
+        assert!(options.discover().expect("discover").is_empty());
         assert!(render(&[]).is_empty());
     }
 

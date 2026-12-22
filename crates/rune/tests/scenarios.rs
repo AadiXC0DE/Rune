@@ -14,6 +14,7 @@ const SCENARIOS: &[&str] = &[
     "run_counters",
     "text_tool_call",
     "compaction_keeps_instructions",
+    "context_off",
     "compaction_latest_instructions",
     "quoted_syntax",
     "cut_after_tool_call",
@@ -216,6 +217,16 @@ fn nested_rules_edited() {
     assert_eq!(second.matches(rules).count(), 1, "{second}");
     let third = &report.requests[2].body;
     assert_eq!(third.matches("<scoped-rules").count(), 1, "{third}");
+}
+
+#[test]
+fn context_off() {
+    // Neither the root file nor one below it is sent, before or after a tool
+    // touches its directory.
+    let report = run_scenario("context_off");
+    for request in &report.requests {
+        assert!(!request.body.contains("Use tabs"), "{}", request.body);
+    }
 }
 
 #[test]

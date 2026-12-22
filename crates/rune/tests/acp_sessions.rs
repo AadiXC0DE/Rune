@@ -396,3 +396,19 @@ fn an_editor_shapes_each_providers_requests_as_a_headless_run_does() {
         assert_eq!(shape(&edited), shape(&headless), "{preset}");
     }
 }
+
+#[test]
+fn instruction_files_are_sent_to_an_editor_session_unless_turned_off() {
+    for (setting, expected) in [("", true), ("context = false\n", false)] {
+        let root = tempfile::tempdir().expect("temporary directory");
+        let workspace = root.path().join("project");
+        std::fs::create_dir(&workspace).expect("workspace");
+        std::fs::write(workspace.join("AGENTS.md"), "Use tabs everywhere.\n").expect("rules");
+        let provider = ScriptedProvider::start(vec![Turn::text("done")]);
+        let mut editor = Editor::start(root.path(), &provider, setting);
+        let session = editor.open(&workspace);
+        editor.prompt(3, &session);
+        let body = provider.requests().remove(0).body;
+        assert_eq!(body.contains("Use tabs everywhere."), expected, "{body}");
+    }
+}

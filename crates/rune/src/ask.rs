@@ -1065,6 +1065,7 @@ impl AskPrefix {
                 tools: &tools,
                 overlay: Some(overlay),
                 overlay_switch: settings.experiments.overlay,
+                without_instruction_files: !settings.context,
             },
         );
         let sizes = instruction_sizes(&base);
@@ -1401,9 +1402,19 @@ impl Host for AskHost<'_> {
             .into_iter()
             .map(|(_, line)| line)
             .collect();
-        let mut appendix =
-            crate::context_watch::scoped_rules(history, results, workspace, &self.settings.limits)
-                .unwrap_or_default();
+        let mut appendix = self
+            .settings
+            .context
+            .then(|| {
+                crate::context_watch::scoped_rules(
+                    history,
+                    results,
+                    workspace,
+                    &self.settings.limits,
+                )
+            })
+            .flatten()
+            .unwrap_or_default();
         if !lines.is_empty() {
             let update = turn::context_update(&lines);
             appendix.text = if appendix.text.is_empty() {
@@ -1602,8 +1613,11 @@ impl Host for AskHost<'_> {
             &self.prompt_tools,
             self.prompt_overlay,
         );
-        *lock(&self.watched) =
-            crate::context_watch::Watched::of(workspace, &self.paths.config_root);
+        *lock(&self.watched) = crate::context_watch::Watched::of(
+            workspace,
+            &self.paths.config_root,
+            self.settings.context,
+        );
         self.helper_usage.record(
             rune_session::usage::HelperKind::Compaction,
             &self.settings.model,
@@ -2318,6 +2332,7 @@ pub fn run(
         watched: std::sync::Mutex::new(crate::context_watch::Watched::of(
             context.workspace(),
             &paths.config_root,
+            settings.context,
         )),
         tools,
         mapped: rune_context::prompt::MappedInstructions::default(),

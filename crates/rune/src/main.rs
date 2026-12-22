@@ -2787,7 +2787,21 @@ fn run_acp(
         dialect,
         model: settings.model.clone(),
         instructions: String::new(),
-        instruction_loader: Some(rune_context::prompt::instructions_for),
+        instruction_loader: Some(if settings.context {
+            rune_context::prompt::instructions_for
+        } else {
+            |workspace, config_root, limits| {
+                rune_context::prompt::instructions_with(
+                    workspace,
+                    config_root,
+                    limits,
+                    &rune_context::prompt::PromptOptions {
+                        without_instruction_files: true,
+                        ..rune_context::prompt::PromptOptions::default()
+                    },
+                )
+            }
+        }),
         registry,
         rules: std::sync::Arc::new(move |mode| {
             let mut settings = rule_settings.clone();
@@ -3082,6 +3096,7 @@ fn run_prompt(settings: &Settings, launch: &Launch, output: &OutputFlags) -> Res
                         .prompt_overlay,
                 ),
                 overlay_switch: settings.experiments.overlay,
+                without_instruction_files: !settings.context,
             },
         );
         print!("{text}");

@@ -502,6 +502,8 @@ pub struct PromptOptions<'a> {
     pub overlay: Option<&'a str>,
     /// Which overlay ids are sent.
     pub overlay_switch: OverlaySwitch,
+    /// Whether instruction files are left out, as `context = false` asks.
+    pub without_instruction_files: bool,
 }
 
 /// Builds the system instructions for a workspace.
@@ -656,9 +658,11 @@ fn instructions_under(
     options: &PromptOptions<'_>,
 ) -> Prompt {
     let skills = crate::skills::discover(workspace, home, config_root).unwrap_or_default();
-    let project = crate::instructions::Options::new(workspace, home, config_root)
-        .discover()
-        .unwrap_or_default();
+    let files = crate::instructions::Options {
+        enabled: !options.without_instruction_files,
+        ..crate::instructions::Options::new(workspace, home, config_root)
+    };
+    let project = files.discover().unwrap_or_default();
     let override_text = read_override(config_root);
     let system = override_text
         .as_deref()

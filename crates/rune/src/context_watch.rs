@@ -32,25 +32,30 @@ pub struct Watched {
 
 impl Watched {
     /// Records the instruction files, skills and test command of `workspace` now.
+    ///
+    /// No instruction file is looked at unless `read_files`, the `context` setting.
     #[must_use]
-    pub fn of(workspace: &Utf8Path, config_root: &Utf8Path) -> Self {
+    pub fn of(workspace: &Utf8Path, config_root: &Utf8Path, read_files: bool) -> Self {
         let home = rune_core::paths::home_directory();
-        let files =
-            rune_context::instructions::Options::new(workspace, home.as_deref(), config_root)
-                .discover()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|file| {
-                    let metadata = std::fs::metadata(&file.path).ok();
-                    WatchedFile {
-                        digest: std::fs::read(&file.path).ok().map(|bytes| digest(&bytes)),
-                        len: metadata.as_ref().map_or(0, std::fs::Metadata::len),
-                        modified: metadata.and_then(|metadata| metadata.modified().ok()),
-                        path: file.path,
-                        scope: file.scope,
-                    }
-                })
-                .collect();
+        let options = rune_context::instructions::Options {
+            enabled: read_files,
+            ..rune_context::instructions::Options::new(workspace, home.as_deref(), config_root)
+        };
+        let files = options
+            .discover()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|file| {
+                let metadata = std::fs::metadata(&file.path).ok();
+                WatchedFile {
+                    digest: std::fs::read(&file.path).ok().map(|bytes| digest(&bytes)),
+                    len: metadata.as_ref().map_or(0, std::fs::Metadata::len),
+                    modified: metadata.and_then(|metadata| metadata.modified().ok()),
+                    path: file.path,
+                    scope: file.scope,
+                }
+            })
+            .collect();
         Self {
             files,
             skills: Some(skills(workspace, home.as_deref(), config_root)),
@@ -387,7 +392,7 @@ mod tests {
         std::fs::create_dir_all(&workspace).expect("workspace");
         let path = workspace.join("AGENTS.md");
         std::fs::write(&path, "# Notes\n").expect("write");
-        let mut watched = Watched::of(&workspace, &base.join("config"));
+        let mut watched = Watched::of(&workspace, &base.join("config"), true);
         let changed = |watched: &mut Watched| {
             watched
                 .file_changes(&workspace)
