@@ -130,6 +130,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
   Rust build was reported as 161 changed files when two had been edited.
 - After a run is asked to check its work, its answer keeps the explanation of the
   change and adds what the check showed. Only the last part was kept.
+- A call you interrupt tells the model that you stopped it and what it had printed
+  by then. It was told only that the call was cancelled.
 - `python -m unittest discover` with a file pattern that matches every test, such as
   `-p "*.py"`, counts as running the whole suite.
 - The safety reviewer of `auto` mode held git steps that keep your work, such as a

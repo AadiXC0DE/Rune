@@ -515,6 +515,9 @@ impl Shell {
             && err.code() == ErrorCode::Cancelled
         {
             process.terminate(true);
+            process.drain_output(DRAIN_WINDOW);
+            let (text, _, _) = observe(&process, &command, STOPPED, &mut (0, 0), cap, None);
+            return Err(stopped(text));
         }
         if let Some(exit) = waited? {
             process.drain_output(DRAIN_WINDOW);
@@ -670,6 +673,23 @@ impl Shell {
             if context.is_cancelled() && matches!(session.input, Input::Pty { .. }) {
                 session.process.terminate(true);
                 let _ = lock(&self.state).sessions.remove(&id);
+            }
+            if err.code() == ErrorCode::Cancelled {
+                let state = if session.process.is_running() {
+                    format!("session {id} is still running")
+                } else {
+                    STOPPED.to_owned()
+                };
+                let mut seen = lock(&session.seen);
+                let (text, _, _) = observe(
+                    &session.process,
+                    &session.command,
+                    &state,
+                    &mut seen,
+                    cap,
+                    None,
+                );
+                return Err(stopped(text));
             }
             return Err(err);
         }
@@ -1477,6 +1497,14 @@ pub(crate) fn marker(kept: usize, total: usize, cap: usize) -> String {
     format!("\n[output truncated: {kept} of {total} bytes retained, the cap is {cap} bytes]\n")
 }
 
+/// State of a command that was ended because its call was cancelled.
+const STOPPED: &str = "stopped before it finished";
+
+/// The error of a cancelled call, carrying what the command had printed.
+pub(crate) fn stopped(output: String) -> RuneError {
+    RuneError::new(ErrorCode::Cancelled, "the tool call was cancelled").with_observed(output)
+}
+
 /// Returns the error for a session id the tool does not hold.
 fn unknown_session(state: &State, id: &str, owner: Option<&str>) -> RuneError {
     let known = state
@@ -2104,7 +2132,6 @@ mod tests {
     }
 
     /// Polls a condition until it holds or the deadline passes.
-    #[cfg(unix)]
     fn wait_until(mut condition: impl FnMut() -> bool, timeout: Duration) -> bool {
         let deadline = Instant::now().checked_add(timeout);
         loop {
@@ -4685,6 +4712,65 @@ mod tests {
             wait_until(|| !alive(pid), Duration::from_secs(1)),
             "process {pid} still runs after the cancelled call returned"
         );
+    }
+
+    #[test]
+    fn a_cancelled_call_carries_what_the_command_printed_until_then() {
+        let tool = Shell::default();
+        // Cancels `call` once the command has printed, and returns its error.
+        let cancelled = |context: ExecutionContext, arguments: serde_json::Value| {
+            let tail = Arc::new(Mutex::new(Vec::new()));
+            let context = context.with_live_tail(Arc::clone(&tail));
+            std::thread::scope(|scope| {
+                let call = scope.spawn(|| tool.call(&arguments, &context));
+                let printed = wait_until(|| !lock(&tail).is_empty(), Duration::from_secs(20));
+                context.cancellation().cancel();
+                assert!(printed, "the command printed");
+                call.join()
+                    .expect("the call thread")
+                    .expect_err("the call was cancelled")
+            })
+        };
+        let command = spelled(
+            "echo half way; sleep 30",
+            "Write-Output 'half way'; Start-Sleep 30",
+            "echo half way& ping -n 30 127.0.0.1 > nul",
+        );
+        let (_dir, context) = workspace();
+        let err = cancelled(
+            context,
+            serde_json::json!({ "action": "run", "command": command }),
+        );
+        assert_eq!(err.code(), ErrorCode::Cancelled);
+        let output = err.detail().observed.as_deref().expect("the output");
+        assert!(output.starts_with(&format!("$ {command}")), "{output}");
+        assert!(output.contains("half way"), "{output}");
+        assert!(
+            output.ends_with("[stopped before it finished]\n"),
+            "{output}"
+        );
+
+        // A wait that is stopped leaves the session running, and says so.
+        let (_dir, context) = workspace();
+        let started = text(
+            &tool,
+            &context,
+            &serde_json::json!({ "action": "run", "command": command, "yield_time_ms": 0 }),
+        );
+        let (id, _) = running(&started);
+        let (_other, waiting) = workspace();
+        let err = cancelled(
+            waiting,
+            serde_json::json!({
+                "action": "interact", "session_id": id, "until": "exit", "yield_time_ms": 25_000,
+            }),
+        );
+        let output = err.detail().observed.as_deref().expect("the output");
+        assert!(
+            output.contains(&format!("[session {id} is still running]")),
+            "{output}"
+        );
+        assert!(stop(&tool, &context, &id).contains("[session"));
     }
 
     #[test]

@@ -3916,6 +3916,7 @@ fn a_call_left_unrun_by_a_cancellation_is_still_answered() {
         })
         .collect();
     assert_eq!(answers.len(), 2, "{answers:?}");
+    assert!(answers[0].contains("the user stopped"), "{answers:?}");
     assert!(answers[1].contains("not run"), "{answers:?}");
 
     // The conversation carries on from the cancelled turn.
@@ -3923,6 +3924,36 @@ fn a_call_left_unrun_by_a_cancellation_is_still_answered() {
     history.push_user("carry on");
     let outcome = run_turn(&mut history, &host).expect("the next turn runs");
     assert_eq!(outcome.text, "done");
+}
+
+#[test]
+fn an_interrupted_call_tells_the_model_who_stopped_it_and_what_it_printed() {
+    let endpoint = MockEndpoint::start(vec![
+        Script::tool_call("call_1", "read_file", "{\"path\":\"a.txt\"}"),
+        Script::text("done"),
+    ]);
+    let mut host = TestHost::new(endpoint).with_tools(vec![read_tool()]);
+    host.tool_error = Some(
+        rune_agent::steering::cancelled_error().with_observed("$ make\nhalf way\n[stopped]\n"),
+    );
+    let mut history = rune_agent::History::new();
+    history.push_user("build it");
+    let _ = run_turn(&mut history, &host);
+    history.push_user("carry on");
+    host.tool_error = None;
+    run_turn(&mut history, &host).expect("the next turn runs");
+    let request = host
+        .server
+        .as_ref()
+        .expect("server")
+        .last_body()
+        .expect("a request")
+        .to_string();
+    let told = concat!(
+        r"the user stopped this call before it finished. Its output until then:\n",
+        r"$ make\nhalf way\n[stopped]",
+    );
+    assert!(request.contains(told), "{request}");
 }
 
 #[test]

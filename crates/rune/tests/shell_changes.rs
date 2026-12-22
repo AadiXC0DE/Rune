@@ -58,7 +58,7 @@ struct Run {
 struct Finished {
     result: Value,
     requests: Vec<String>,
-    _root: tempfile::TempDir,
+    root: tempfile::TempDir,
     workspace: PathBuf,
 }
 
@@ -116,7 +116,7 @@ impl Run {
                 .iter()
                 .map(|request| request.body.clone())
                 .collect(),
-            _root: self.root,
+            root: self.root,
             workspace,
         }
     }
@@ -315,4 +315,31 @@ fn the_explanation_of_a_change_stays_in_the_answer_after_the_reminder() {
         "{}",
         run.result
     );
+}
+
+#[test]
+fn a_call_the_time_limit_stopped_says_so_and_keeps_what_it_printed() {
+    let mut run = Run::new();
+    run.flags = vec!["--timeout", "10"];
+    let run = run.play(vec![shell("slow", "echo half way; sleep 60")]);
+    assert_eq!(run.result["stop_reason"], "time_limit", "{}", run.result);
+    let session = run.result["session_id"].as_str().expect("a session");
+    let mut log = String::new();
+    let mut directories = vec![run.root.path().join("state")];
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(directory).expect("state").flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                directories.push(path);
+            } else if path.to_string_lossy().contains(session)
+                && let Ok(text) = std::fs::read_to_string(&path)
+            {
+                log.push_str(&text);
+            }
+        }
+    }
+    let stopped =
+        "the run's time limit stopped this call before it finished. Its output until then:";
+    assert!(log.contains(stopped), "{log}");
+    assert!(log.contains("half way\\n[stopped"), "{log}");
 }

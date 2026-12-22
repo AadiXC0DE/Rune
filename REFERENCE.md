@@ -1266,6 +1266,9 @@ before this session first changed it, removing files the session created.
 Renames show both paths. Binary files show a difference notice and byte counts;
 files that cannot be read show a per-file error. Shell changes are not tracked.
 
+A call you interrupt tells the model that you stopped it and what it had printed
+by then. A command left running as a session keeps running.
+
 Run `rune help` for everything, or see [COMMANDS.md](COMMANDS.md) for the full
 reference.
 `rune reference` prints the generated command reference.

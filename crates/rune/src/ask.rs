@@ -1119,6 +1119,8 @@ struct AskHost<'a> {
     limits: BudgetSet,
     steering: SteeringQueue,
     cancellation: Cancellation,
+    /// Set when the run's time limit is what cancelled it.
+    out_of_time: std::sync::Arc<std::sync::atomic::AtomicBool>,
     incomplete_tool_call: std::sync::atomic::AtomicBool,
     jsonl: bool,
     step: std::sync::atomic::AtomicU32,
@@ -1635,6 +1637,14 @@ impl Host for AskHost<'_> {
             *usage,
         );
         self.absorb_helper_usage();
+    }
+
+    fn stopped_by(&self) -> &'static str {
+        if self.out_of_time.load(std::sync::atomic::Ordering::Relaxed) {
+            "the run's time limit"
+        } else {
+            "the user"
+        }
     }
 
     fn settles_cancellation(&self) -> bool {
@@ -2361,6 +2371,7 @@ pub fn run(
         context,
         steering: SteeringQueue::from_limits(&limits),
         cancellation,
+        out_of_time: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         incomplete_tool_call: std::sync::atomic::AtomicBool::new(false),
         jsonl: options.jsonl,
         step: std::sync::atomic::AtomicU32::new(0),
@@ -2437,6 +2448,7 @@ pub fn run(
     let watchdog = options.timeout.map(|limit| {
         Watchdog::start(
             limit,
+            std::sync::Arc::clone(&host.out_of_time),
             host.cancellation.clone(),
             host.context.cancellation(),
         )
@@ -2775,12 +2787,12 @@ impl Watchdog {
     /// set, which stops the provider stream and any running tool.
     fn start(
         limit: std::time::Duration,
+        fired: std::sync::Arc<std::sync::atomic::AtomicBool>,
         run: Cancellation,
         tools: rune_tools::contract::Cancellation,
     ) -> Self {
         use std::sync::atomic::Ordering;
         let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let started = std::time::Instant::now();
         let thread = {
             let done = std::sync::Arc::clone(&done);

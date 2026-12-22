@@ -716,6 +716,12 @@ pub trait Host {
         false
     }
 
+    /// Who or what the model is told ended a call that was cancelled. The
+    /// user, unless the host knows better.
+    fn stopped_by(&self) -> &'static str {
+        "the user"
+    }
+
     /// Called when one request attempt has ended, successfully or not, so a
     /// host can release what it tied to that attempt, such as a body reader
     /// still waiting on a connection the loop has stopped reading.
@@ -3510,7 +3516,7 @@ fn prepare_call(
         *cancelled = true;
         return Err(CallResult {
             call: call.clone(),
-            output: ToolOutput::failure("not run: the turn was cancelled"),
+            output: ToolOutput::failure(format!("not run: {} stopped the turn", host.stopped_by())),
             executed: false,
         });
     }
@@ -3876,7 +3882,10 @@ fn authorize(
             *cancelled = true;
             return Err(CallResult {
                 call: call.clone(),
-                output: ToolOutput::failure("not run: the turn was cancelled"),
+                output: ToolOutput::failure(format!(
+                    "not run: {} stopped the turn",
+                    host.stopped_by()
+                )),
                 executed: false,
             });
         }
@@ -3898,7 +3907,7 @@ fn authorize(
         *cancelled = true;
         return Err(CallResult {
             call: call.clone(),
-            output: ToolOutput::failure("not run: the turn was cancelled"),
+            output: ToolOutput::failure(format!("not run: {} stopped the turn", host.stopped_by())),
             executed: false,
         });
     }
@@ -4166,6 +4175,19 @@ fn note_changes(
     output.text.push_str(&notice);
 }
 
+/// What the model is told of a call that was stopped: by whom, and what it had
+/// printed by then, which a tool passes on as the error's observed value.
+fn stopped_output(by: &str, printed: Option<&str>) -> ToolOutput {
+    ToolOutput::failure(
+        match printed.map(str::trim_end).filter(|text| !text.is_empty()) {
+            Some(printed) => format!(
+                "{by} stopped this call before it finished. Its output until then:\n{printed}"
+            ),
+            None => format!("{by} stopped this call before it finished"),
+        },
+    )
+}
+
 /// Reports execution and preserves a cancellation for calls still pending.
 /// Replaces known credential values in what a tool returned.
 fn redact_output(mut output: ToolOutput, secrets: &[String]) -> ToolOutput {
@@ -4198,7 +4220,10 @@ fn finish_call(
             *cancelled = true;
             return CallResult {
                 call: call.clone(),
-                output: ToolOutput::failure("the call was cancelled"),
+                output: redact_output(
+                    stopped_output(host.stopped_by(), err.detail().observed.as_deref()),
+                    &host.secrets(),
+                ),
                 executed: false,
             };
         }

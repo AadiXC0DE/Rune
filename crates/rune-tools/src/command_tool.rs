@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use rune_context::mcp::schema::check_arguments;
-use rune_core::error::{Result, RuneError};
+use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_exec::session::{Input, Leftovers, Process, SpawnOptions, Streams};
 use serde::Deserialize;
 
@@ -515,6 +515,12 @@ impl Tool for CommandTool {
         match waited {
             Err(err) => {
                 process.terminate(true);
+                if err.code() == ErrorCode::Cancelled {
+                    process.drain_output(DRAIN_WINDOW);
+                    let (stdout, _) = captured(process.stdout());
+                    let cap = self.limits.output_cap(context);
+                    return Err(crate::shell::stopped(bounded(stdout, cap).0));
+                }
                 return Err(err);
             }
             // The timeout ends the tree on its own thread; this only covers a
