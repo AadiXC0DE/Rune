@@ -24,6 +24,9 @@ struct Editor {
     frames: Receiver<Value>,
     /// The title of each tool call the client was asked about.
     asked: Vec<String>,
+    /// The identifier of each of those calls, then of each call that ran.
+    asked_ids: Vec<Value>,
+    ran_ids: Vec<Value>,
 }
 
 impl Editor {
@@ -81,6 +84,8 @@ impl Editor {
             input,
             frames,
             asked: Vec::new(),
+            asked_ids: Vec::new(),
+            ran_ids: Vec::new(),
         };
         editor.call(1, "initialize", &json!({"protocolVersion": 1}));
         editor
@@ -95,7 +100,13 @@ impl Editor {
         self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
         loop {
             let frame = self.frames.recv_timeout(TIMEOUT).expect("a frame in time");
+            let update = &frame["params"]["update"];
+            if update["sessionUpdate"] == "tool_call" {
+                self.ran_ids.push(update["toolCallId"].clone());
+            }
             if frame["method"] == "session/request_permission" {
+                self.asked_ids
+                    .push(frame["params"]["toolCall"]["toolCallId"].clone());
                 let title = &frame["params"]["toolCall"]["title"];
                 self.asked.push(title.as_str().expect("title").to_owned());
                 self.send(&json!({
@@ -200,6 +211,14 @@ fn an_editor_session_applies_shipped_and_configured_rules_and_runs_what_is_appro
     assert!(workspace.join("new.txt").is_file(), "{results:?}");
     assert!(results[2].contains("notes.txt"), "{results:?}");
     assert!(!workspace.join("refused").exists(), "{results:?}");
+    // The client can tell which call it was asked about.
+    assert_eq!(editor.asked_ids.len(), 1);
+    assert!(
+        editor.ran_ids.contains(&editor.asked_ids[0]),
+        "asked about {:?}, ran {:?}",
+        editor.asked_ids,
+        editor.ran_ids
+    );
     // The approved command ran, on a host without a sandbox too.
     assert!(workspace.join("made").is_dir(), "{results:?}");
 }

@@ -1396,6 +1396,7 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
         thought: Mutex::default(),
         permission_timeout: OnceLock::new(),
         proposed: Mutex::default(),
+        deciding: Mutex::default(),
         saved: Mutex::new(saved),
     };
 
@@ -1661,6 +1662,8 @@ struct TurnHost<W: Write + Send + 'static> {
     /// What the call awaiting a decision would change, for its permission
     /// request.
     proposed: Mutex<Vec<rune_tools::preview::ProposedChange>>,
+    /// The call being decided, which a permission request is about.
+    deciding: Mutex<Option<String>>,
     /// What this turn has written to the session's log.
     saved: Mutex<SavedTurn>,
 }
@@ -1769,7 +1772,17 @@ impl<W: Write + Send + 'static> TurnHost<W> {
 
     /// Asks the client to resolve a call the rules left open.
     fn request_permission(&self, name: &str, target: Option<&str>) -> (Outcome, String) {
-        let reference = self.server.next_request.fetch_add(1, Ordering::SeqCst);
+        // The client matches the request to the call it will be told about, so
+        // both carry the call's own identifier.
+        let call = self
+            .deciding
+            .lock()
+            .ok()
+            .and_then(|call| call.clone())
+            .unwrap_or_else(|| {
+                let reference = self.server.next_request.fetch_add(1, Ordering::SeqCst);
+                format!("call-{reference}")
+            });
         let workspace = self.context.workspace();
         let content: Vec<Value> = self
             .proposed
@@ -1787,7 +1800,7 @@ impl<W: Write + Send + 'static> TurnHost<W> {
             })
             .collect();
         let mut tool_call = json!({
-            "toolCallId": format!("call-{reference}"),
+            "toolCallId": call,
             "title": tool_title(name, target),
             "name": name,
             "kind": kind_for_name(name),
@@ -2028,6 +2041,12 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
         }
         for event in events {
             self.server.record(&self.session, event);
+        }
+    }
+
+    fn deciding(&self, call: &turn::PreparedCall) {
+        if let Ok(mut deciding) = self.deciding.lock() {
+            *deciding = Some(call.id.clone());
         }
     }
 

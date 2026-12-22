@@ -625,6 +625,10 @@ pub trait Host {
     /// Returns the outcome and, for an explanation, the deciding rule.
     fn decide(&self, name: &str, target: Option<&str>) -> (Outcome, String);
 
+    /// Names the call the next decision is about, for a host that has to show
+    /// which call it is asking about.
+    fn deciding(&self, _call: &PreparedCall) {}
+
     /// Resolves policy for a call from the rules and mode alone, without asking a
     /// person or running a review. Used where the loop only needs to know whether
     /// something is already allowed.
@@ -3642,6 +3646,7 @@ fn authorize(
     } else {
         None
     };
+    host.deciding(call);
     let (outcome, reason) = if let Some(patch) = &patch {
         for (name, path) in patch_decisions(patch) {
             let (outcome, reason) =

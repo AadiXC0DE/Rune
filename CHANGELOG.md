@@ -49,6 +49,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
   get their reasoning back, and provider routing, fast mode, temperature and the
   model's real context window were ignored. Requests now have the shape
   `rune ask` gives them.
+- In an editor session, a permission request named a tool call that did not
+  exist. It now carries the identifier of the call it is about.
 - Editor sessions ignored permission rules. The shipped rules, your
   `[[permission.rules]]` and the project's now apply, so reads and safe commands
   no longer ask and a `deny` holds. The rules follow the mode the client picks.
