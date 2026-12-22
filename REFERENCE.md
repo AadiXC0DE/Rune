@@ -373,6 +373,11 @@ get a longer window. For Ollama that is the context length slider in its app, or
 for it. One model alone can be given a longer window with a Modelfile holding
 `PARAMETER num_ctx 64000`. Ollama recommends at least 64,000 tokens for coding tools.
 
+A model whose server does not separate its thinking sends it in the answer between
+`<think>` tags. Rune shows it as thinking and leaves it out of the answer, when the
+answer opens with the tag. Set `thinking_tags = false` under
+`[providers.<name>.compat]` to keep such text as it comes.
+
 For a local server that needs no credential, explicitly set `anonymous = true`
 in the user config alongside its provider and loopback endpoint:
 

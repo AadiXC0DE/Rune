@@ -265,6 +265,9 @@ pub struct EndpointCompat {
     pub strict_schema: bool,
     /// The schema subset tool schemas are rewritten into.
     pub schema_rules: SchemaRules,
+    /// Whether an answer that opens with a `<think>` tag starts with thinking,
+    /// as it does from a server that does not take the thinking out itself.
+    pub thinking_tags: bool,
 }
 
 impl Default for EndpointCompat {
@@ -288,12 +291,13 @@ impl Default for EndpointCompat {
             parallel_tool_calls_field: true,
             strict_schema: false,
             schema_rules: SchemaRules::Plain,
+            thinking_tags: true,
         }
     }
 }
 
 /// The names of the endpoint settings, in declaration order.
-const ENDPOINT_FIELDS: [&str; 18] = [
+const ENDPOINT_FIELDS: [&str; 19] = [
     "max_tokens_field",
     "system_role",
     "stream_usage",
@@ -312,12 +316,13 @@ const ENDPOINT_FIELDS: [&str; 18] = [
     "parallel_tool_calls_field",
     "strict_schema",
     "schema_rules",
+    "thinking_tags",
 ];
 
 impl EndpointCompat {
     /// Returns each setting's name and value, in declaration order.
     #[must_use]
-    pub fn fields(&self) -> [(&'static str, String); 18] {
+    pub fn fields(&self) -> [(&'static str, String); 19] {
         let values = [
             self.max_tokens_field.as_str().to_owned(),
             self.system_role.as_str().to_owned(),
@@ -337,6 +342,7 @@ impl EndpointCompat {
             self.parallel_tool_calls_field.to_string(),
             self.strict_schema.to_string(),
             self.schema_rules.as_str().to_owned(),
+            self.thinking_tags.to_string(),
         ];
         let mut values = values.into_iter();
         ENDPOINT_FIELDS.map(|name| (name, values.next().unwrap_or_default()))
@@ -372,6 +378,7 @@ impl EndpointCompat {
             "parallel_tool_calls_field" => set_flag(&mut self.parallel_tool_calls_field, value),
             "strict_schema" => set_flag(&mut self.strict_schema, value),
             "schema_rules" => set_named(&mut self.schema_rules, value),
+            "thinking_tags" => set_flag(&mut self.thinking_tags, value),
             _ => return None,
         })
     }
@@ -549,6 +556,7 @@ fn openai(compat: &mut EndpointCompat) {
     compat.max_tokens_field = MaxTokensField::MaxCompletionTokens;
     compat.tool_call_id = CallIdShape::Max40;
     compat.prompt_cache_key = true;
+    compat.thinking_tags = false;
 }
 
 fn deepseek(compat: &mut EndpointCompat) {
@@ -1939,7 +1947,7 @@ mod tests {
             .collect();
         let named: Vec<&str> = resolution.applied.iter().map(|entry| entry.field).collect();
         assert_eq!(named, expected);
-        assert_eq!(resolution.compat_rows().len(), 18);
+        assert_eq!(resolution.compat_rows().len(), 19);
         assert_eq!(resolution.trait_rows().len(), 9);
         assert!(
             resolution

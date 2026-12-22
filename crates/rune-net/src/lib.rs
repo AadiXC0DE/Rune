@@ -25,6 +25,7 @@ pub mod schema;
 pub mod served;
 pub mod sse;
 pub mod stream;
+pub mod think;
 pub mod trace;
 pub mod transport;
 

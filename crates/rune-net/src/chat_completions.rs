@@ -18,6 +18,7 @@ use crate::stream::{
     FinishReason, Limit, StreamReducer, Usage, incomplete_stream, protocol_violation,
     stream_failure,
 };
+use crate::think::{Piece, Splitter};
 
 /// Dialect name.
 pub const NAME: &str = "chat_completions";
@@ -75,7 +76,11 @@ impl Provider for ChatCompletions {
     }
 
     fn reducer_for(&self, plan: &RequestPlan) -> Box<dyn StreamReducer> {
-        Box::new(Reducer::new().with_done_marker(plan.compat.needs_done_marker))
+        Box::new(
+            Reducer::new()
+                .with_done_marker(plan.compat.needs_done_marker)
+                .with_thinking_tags(plan.compat.thinking_tags),
+        )
     }
 
     fn build_request(&self, plan: &RequestPlan) -> Result<serde_json::Value> {
@@ -766,6 +771,8 @@ pub struct Reducer {
     reasoning_details: Vec<serde_json::Value>,
     /// The field reasoning first arrived in.
     observed_field: Option<&'static str>,
+    /// Takes thinking out of the content, when the endpoint may leave it there.
+    splitter: Option<Splitter>,
 }
 
 impl Default for Reducer {
@@ -793,6 +800,7 @@ impl Reducer {
             reasoning: String::new(),
             reasoning_details: Vec::new(),
             observed_field: None,
+            splitter: None,
         }
     }
 
@@ -808,6 +816,36 @@ impl Reducer {
     pub fn with_done_marker(mut self, needs_done_marker: bool) -> Self {
         self.needs_done_marker = needs_done_marker;
         self
+    }
+
+    /// Sets whether content that opens with a thinking tag holds thinking.
+    #[must_use]
+    pub fn with_thinking_tags(mut self, tags: bool) -> Self {
+        self.splitter = tags.then(Splitter::default);
+        self
+    }
+
+    /// Emits a piece of the content as what it is.
+    fn push_piece(
+        &mut self,
+        piece: Piece,
+        out: &mut Vec<crate::stream::ProviderEvent>,
+    ) -> Result<()> {
+        match piece {
+            Piece::Answer(delta) => {
+                out.push(crate::stream::ProviderEvent::TextDelta { delta });
+                Ok(())
+            }
+            Piece::Thinking(text) => self.push_reasoning(&text, out),
+        }
+    }
+
+    /// Emits what was held back in case it was the start of a tag.
+    fn release_held(&mut self, out: &mut Vec<crate::stream::ProviderEvent>) -> Result<()> {
+        match self.splitter.as_mut().and_then(Splitter::finish) {
+            Some(piece) => self.push_piece(piece, out),
+            None => Ok(()),
+        }
     }
 
     /// Applies one decoded frame.
@@ -962,15 +1000,21 @@ impl Reducer {
                     self.limits.max_content_bytes,
                 ));
             }
-            out.push(crate::stream::ProviderEvent::TextDelta {
-                delta: content.to_owned(),
-            });
+            let pieces = match &mut self.splitter {
+                Some(splitter) => splitter.push(content),
+                None => vec![Piece::Answer(content.to_owned())],
+            };
+            for piece in pieces {
+                self.push_piece(piece, out)?;
+            }
         }
 
         if let Some(calls) = delta
             .get("tool_calls")
             .and_then(serde_json::Value::as_array)
+            .filter(|calls| !calls.is_empty())
         {
+            self.release_held(out)?;
             for call in calls {
                 self.apply_tool_call(call, out)?;
             }
@@ -1160,6 +1204,7 @@ impl Reducer {
     /// that started is closed whatever the reason, and a turn that made calls
     /// is reported as one.
     fn close_turn(&mut self, out: &mut Vec<crate::stream::ProviderEvent>) -> Result<()> {
+        self.release_held(out)?;
         self.close_tool_calls(out)?;
         if self.finish_reason == Some(FinishReason::Stop) && self.has_started_calls() {
             self.finish_reason = Some(FinishReason::ToolCalls);
@@ -1284,6 +1329,7 @@ impl StreamReducer for Reducer {
     }
 
     fn salvage(&mut self, out: &mut Vec<crate::stream::ProviderEvent>) {
+        let _ = self.release_held(out);
         for slot in &mut self.calls {
             if !slot.started || slot.ended {
                 continue;

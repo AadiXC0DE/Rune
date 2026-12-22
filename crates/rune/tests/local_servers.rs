@@ -252,3 +252,28 @@ fn a_configured_window_stands_where_the_server_would_refuse_a_long_prompt() {
     let (result, said) = home.ask(&[&long]);
     assert_eq!(result["final_output"], "Hello.", "{result} {said}");
 }
+
+#[test]
+fn thinking_in_tags_is_not_part_of_the_answer() {
+    let server = RouteServer::start(|asked| match asked.path.as_str() {
+        "/v1/models" => Reply::json(&json!({"data":[{"id":"m","max_model_len":64_000}]})),
+        "/v1/chat/completions" => Reply::chat(
+            &[
+                "<thi",
+                "nk>\nThe user wants a colour.\n</",
+                "think>\n\n",
+                "Blue.",
+            ],
+            &usage(),
+        ),
+        _ => Reply::missing(),
+    });
+    let home = Home::new(
+        &server,
+        "chat_completions",
+        "[models]\nchat_completions = 'm'",
+    );
+    let (result, _) = home.ask(&["name a colour"]);
+    assert_eq!(result["final_output"], "Blue.", "{result}");
+    assert_eq!(result["output"], "Blue.", "{result}");
+}

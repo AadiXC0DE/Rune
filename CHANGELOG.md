@@ -134,6 +134,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
   was missing there and in `/cost`.
 - When a command in a line needs your approval, the refusal says why, such as the file
   no checkpoint holds.
+- Thinking that a local model wraps in `<think>` tags is shown as thinking. It used to
+  open the answer, in `final_output` too.
 - `context = false` had no effect: `AGENTS.md` and the other instruction files were
   sent anyway. It now keeps them out of `ask`, the terminal and editor sessions.
 - The first search of a large project on Windows was slow, because `grep_files`
