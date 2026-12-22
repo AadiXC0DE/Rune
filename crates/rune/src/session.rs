@@ -3613,7 +3613,7 @@ impl SessionHost {
         if self.accessible {
             return;
         }
-        if !self.frame_interval_passed() {
+        if !self.claim_frame() {
             self.frame_dirty
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             return;
@@ -3625,18 +3625,24 @@ impl SessionHost {
     /// Draws a frame left pending by [`SessionHost::request_frame`], once the
     /// interval has passed.
     fn flush_frame(&self) {
-        if self.frame_dirty.load(std::sync::atomic::Ordering::Relaxed)
-            && self.frame_interval_passed()
-        {
+        if self.frame_dirty.load(std::sync::atomic::Ordering::Relaxed) && self.claim_frame() {
             let (line, column) = self.typed_line();
             self.draw_frame(None, &line, column, true);
         }
     }
 
-    /// Returns whether a stream frame may be written now.
-    fn frame_interval_passed(&self) -> bool {
-        self.last_frame.lock().map_or(true, |last| {
-            last.is_none_or(|last| last.elapsed() >= FRAME_INTERVAL)
+    /// Takes the right to write a stream frame now, once per [`FRAME_INTERVAL`].
+    ///
+    /// The check and the claim are one step under the lock. The provider thread
+    /// and the input loop both ask, and two separate steps would let both pass
+    /// and draw the same interval twice.
+    fn claim_frame(&self) -> bool {
+        self.last_frame.lock().map_or(true, |mut last| {
+            let free = last.is_none_or(|last| last.elapsed() >= FRAME_INTERVAL);
+            if free {
+                *last = Some(std::time::Instant::now());
+            }
+            free
         })
     }
 
@@ -17510,6 +17516,40 @@ mod tests {
         assert!(String::from_utf8_lossy(&bytes).contains("DONE"));
         assert_eq!(host.width(), 40);
         assert_eq!(host.resize_wait(), None);
+    }
+
+    #[test]
+    fn threads_racing_for_one_frame_interval_draw_it_once() {
+        const RACERS: usize = 4;
+        const ROUNDS: usize = 5_000;
+        let host = test_host();
+        let ready = std::sync::Barrier::new(RACERS);
+        let claims = std::sync::atomic::AtomicUsize::new(0);
+        let began = std::time::Instant::now();
+        std::thread::scope(|scope| {
+            for _ in 0..RACERS {
+                scope.spawn(|| {
+                    for _ in 0..ROUNDS {
+                        // One racer opens the interval while the rest wait.
+                        if ready.wait().is_leader() {
+                            end_frame_interval(&host);
+                        }
+                        ready.wait();
+                        if host.claim_frame() {
+                            claims.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+        // An interval that passes while a racer is held back may be claimed too.
+        let passed = began.elapsed().as_millis() / FRAME_INTERVAL.as_millis();
+        let allowed = ROUNDS.saturating_add(usize::try_from(passed).expect("few intervals"));
+        let claims = claims.into_inner();
+        assert!(
+            (ROUNDS..=allowed).contains(&claims),
+            "{claims} of {allowed}"
+        );
     }
 
     #[test]
