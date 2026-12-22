@@ -514,7 +514,7 @@ fn guidance_with(
             install_command(os_release)
         )),
         ("linux", Support::Partial { .. }) => Some(if apparmor.map(str::trim) == Some("1") {
-            "Ubuntu's AppArmor blocks unprivileged user namespaces for bwrap; add the AppArmor profile from the README section \"Linux sandbox\" or run sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0".to_owned()
+            "Ubuntu's AppArmor blocks unprivileged user namespaces for bwrap; add the AppArmor profile in REFERENCE.md under Linux sandbox or run sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0".to_owned()
         } else if container {
             container_hint()
         } else {
@@ -1652,7 +1652,7 @@ mod tests {
             guidance_with("linux", &refused, "ID=ubuntu\n", Some("1\n"), false).expect("guidance");
         assert_eq!(
             blocked,
-            "Ubuntu's AppArmor blocks unprivileged user namespaces for bwrap; add the AppArmor profile from the README section \"Linux sandbox\" or run sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0"
+            "Ubuntu's AppArmor blocks unprivileged user namespaces for bwrap; add the AppArmor profile in REFERENCE.md under Linux sandbox or run sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0"
         );
         assert_eq!(
             guidance_with("linux", &refused, "ID=ubuntu\n", Some("0\n"), false).as_deref(),

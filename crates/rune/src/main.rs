@@ -1123,7 +1123,7 @@ fn run_auth(
                 ErrorCode::InvalidField,
                 format!("`{other}` is not an action for auth"),
             )
-            .with_hint("run `rune auth` to inspect, or `rune auth remove` to clear"));
+            .with_hint("run `rune auth` to inspect, or `rune auth logout` to clear"));
         }
     }
     Ok(ExitCode::from(EXIT_OK))
