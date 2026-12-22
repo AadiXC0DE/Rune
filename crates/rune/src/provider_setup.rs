@@ -262,8 +262,9 @@ pub fn save_selection(paths: &Paths, selection: &Selection) -> Result<()> {
 /// Returns what a selection changes in the configuration as it stands.
 fn selection_edits(document: &toml::Table, selection: &Selection) -> Vec<Edit> {
     let text = |value: &str| toml::Value::String(value.to_owned());
-    let anonymous = providers::lookup(&selection.provider)
-        .is_some_and(|entry| entry.credential == providers::CredentialKind::AnonymousLoopback);
+    let anonymous = selection.anonymous
+        || providers::lookup(&selection.provider)
+            .is_some_and(|entry| entry.credential == providers::CredentialKind::AnonymousLoopback);
     let previous = document.get("provider").and_then(toml::Value::as_str);
 
     let mut edits = vec![Edit::set(&["provider"], text(&selection.provider))];
@@ -277,7 +278,9 @@ fn selection_edits(document: &toml::Table, selection: &Selection) -> Vec<Edit> {
     }
     // The variable names the key of the provider it was set for. Kept, it
     // would send that key to the new one.
-    if previous.is_some_and(|previous| previous != selection.provider) {
+    if let Some(variable) = &selection.api_key_env {
+        edits.push(Edit::set(&["api_key_env"], text(variable)));
+    } else if previous.is_some_and(|previous| previous != selection.provider) {
         edits.push(Edit::remove(&["api_key_env"]));
     }
     // The model is selected by a table keyed on the provider, not by a bare
@@ -300,7 +303,7 @@ fn selection_edits(document: &toml::Table, selection: &Selection) -> Vec<Edit> {
 }
 
 /// What a connection writes into the configuration.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Selection {
     /// Provider name as the user wrote it.
     pub provider: String,
@@ -308,6 +311,10 @@ pub struct Selection {
     pub model: Option<String>,
     /// Endpoint to use, when one was given or is known.
     pub base_url: Option<String>,
+    /// Variable the key is read from, when it is not one of the provider's own.
+    pub api_key_env: Option<String>,
+    /// Whether requests carry no key. A local server preset implies it.
+    pub anonymous: bool,
 }
 
 /// Stores a credential for a provider.
@@ -533,6 +540,40 @@ pub fn fetch_catalog(
     Ok(catalog)
 }
 
+/// Fetches the models an endpoint serves for a list that is already open.
+///
+/// As [`fetch_catalog`], except that sizes and prices come from the cached
+/// catalog alone: whoever is looking at the list would rather read that one is
+/// unknown than wait for a download.
+pub fn fetch_catalog_quickly(
+    settings: &Settings,
+    paths: &Paths,
+    timeout: std::time::Duration,
+) -> Result<Catalog> {
+    let endpoint = configured_endpoint(settings, paths)?;
+    let mut catalog =
+        list_endpoint(&settings.provider, &endpoint, timeout).map_err(|err| err.to_rune_error())?;
+    enrich_from_cache(settings, paths, &mut catalog.models);
+    Ok(catalog)
+}
+
+/// Fills in sizes and prices from the cached catalog, never the network.
+pub fn enrich_from_cache(settings: &Settings, paths: &Paths, models: &mut [ModelMetadata]) {
+    let limits = rune_net::models_dev::catalog_key(settings.provider.as_str())
+        .and_then(|key| read_cached_limits(&paths.models_cache_file(), key));
+    if let Some(limits) = limits {
+        fill_in(&limits, models);
+    }
+}
+
+/// Downloads the published catalog when none is cached, for no longer than
+/// `patience`, so the first session after connecting knows its window.
+pub fn prime_catalog(settings: &Settings, paths: &Paths, patience: std::time::Duration) {
+    if let Some(key) = rune_net::models_dev::catalog_key(settings.provider.as_str()) {
+        let _ = fetch_provider_limits(settings, paths, key, patience);
+    }
+}
+
 /// Asks an endpoint for its models, in the way its provider lists them.
 fn list_endpoint(
     provider: &Provider,
@@ -672,7 +713,13 @@ pub fn enrich_with_capacity(settings: &Settings, paths: &Paths, catalog: &mut Ca
     let Some(limits) = fetch_provider_limits(settings, paths, key, MODELS_DEV_TIMEOUT) else {
         return;
     };
-    for model in &mut catalog.models {
+    fill_in(&limits, &mut catalog.models);
+}
+
+/// Copies what the published catalog says about each model into what its
+/// endpoint left unsaid.
+fn fill_in(limits: &rune_net::models_dev::ProviderLimits, models: &mut [ModelMetadata]) {
+    for model in models {
         let Some(limit) = limits.get(&model.id) else {
             continue;
         };
@@ -1557,6 +1604,7 @@ mod tests {
             provider: "chat_completions".to_owned(),
             model: Some("local-model".to_owned()),
             base_url: None,
+            ..Selection::default()
         };
         save_selection(&paths, &selection).expect("model selected");
         let config: rune_core::config::UserConfig =
@@ -1617,6 +1665,7 @@ mod tests {
                 provider: "anthropic".to_owned(),
                 model: Some("claude-test".to_owned()),
                 base_url: Some("https://api.anthropic.com".to_owned()),
+                ..Selection::default()
             },
         )
         .expect("saved");
@@ -1650,6 +1699,7 @@ mod tests {
                 provider: "anthropic".to_owned(),
                 model: Some("claude-test".to_owned()),
                 base_url: Some("https://api.anthropic.com".to_owned()),
+                ..Selection::default()
             },
         )
         .expect("saved");
@@ -1683,6 +1733,7 @@ mod tests {
                     provider: entry.name.to_owned(),
                     model: None,
                     base_url: Some(endpoint.to_owned()),
+                    ..Selection::default()
                 },
             )
             .expect("saved");
@@ -1756,6 +1807,7 @@ mod tests {
                 provider: "anthropic".to_owned(),
                 model: None,
                 base_url: None,
+                ..Selection::default()
             },
         )
         .expect("saved");
@@ -1782,6 +1834,7 @@ mod tests {
                 provider: "anthropic".to_owned(),
                 model: None,
                 base_url: None,
+                ..Selection::default()
             },
         )
         .expect_err("refused");
@@ -1807,6 +1860,7 @@ mod tests {
                 provider: "anthropic".to_owned(),
                 model: None,
                 base_url: None,
+                ..Selection::default()
             },
         )
         .expect("saved");

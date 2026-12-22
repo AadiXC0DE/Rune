@@ -150,12 +150,8 @@ fn startup_shows_the_prompt() {
     assert!(screen.contains("console-fixture"), "{screen}");
 }
 
-#[test]
-fn a_first_start_takes_an_exported_key_on_enter() {
-    let fixture = Fixture::new(Vec::new());
-    // Offline, so the made-up key goes nowhere.
-    let config = fixture.path("config").join("rune").join("config.toml");
-    std::fs::write(&config, "auto_upgrade = false\noffline = true # for now\n").expect("config");
+/// The environment of a machine where nothing is connected yet.
+fn unconnected(fixture: &Fixture) -> Vec<(&'static str, String)> {
     let mut environment = fixture.environment();
     environment.retain(|(name, _)| {
         !matches!(
@@ -163,22 +159,94 @@ fn a_first_start_takes_an_exported_key_on_enter() {
             "RUNE_PROVIDER" | "RUNE_BASE_URL" | "RUNE_MODEL" | "RUNE_API_KEY_ENV"
         )
     });
+    environment
+}
+
+/// Moves down the card to the row that starts with `target` and takes it, with
+/// a draft on the prompt row above.
+fn take_row(console: &mut ConPty, target: &str) {
+    for _ in 0..30 {
+        let screen = console
+            .wait_until("a highlighted row", WAIT, |screen| {
+                prompt_rows(screen).len() == 2
+            })
+            .unwrap_or_else(|message| panic!("{message}"));
+        let row = prompt_rows(&screen)[1].to_owned();
+        if row.starts_with(&format!("> {target}")) {
+            console.write(b"\r").expect("enter");
+            return;
+        }
+        console.write(b"\x1b[B").expect("down");
+        console
+            .wait_until("the next row", WAIT, |screen| {
+                prompt_rows(screen).get(1).is_some_and(|now| *now != row)
+            })
+            .unwrap_or_else(|message| panic!("{message}"));
+    }
+    panic!("never reached {target}");
+}
+
+#[test]
+fn a_first_start_takes_an_exported_key_on_enter() {
+    let fixture = Fixture::new(Vec::new());
+    // Offline, so the made-up key goes nowhere.
+    let config = fixture.path("config").join("rune").join("config.toml");
+    std::fs::write(&config, "auto_upgrade = false\noffline = true # for now\n").expect("config");
+    let mut environment = unconnected(&fixture);
     environment.push(("ANTHROPIC_API_KEY", String::from("fixture-key")));
     let binary = env!("CARGO_BIN_EXE_rune");
     let mut console = fixture.spawn_in(&[binary], &environment, 100, 24);
-    expect_screen(
-        &mut console,
-        "> ready       anthropic  ANTHROPIC_API_KEY is set",
+    let screen = expect_screen(&mut console, "> anthropic   ANTHROPIC_API_KEY is set");
+    assert!(
+        screen.contains("session "),
+        "no session behind it:\n{screen}"
     );
-    std::thread::sleep(Duration::from_millis(300));
     console.write(b"\r").expect("enter");
-    expect_screen(&mut console, "session ");
+    expect_screen(&mut console, "this session uses claude-sonnet-5-6");
     let saved = std::fs::read_to_string(&config).expect("config");
     assert!(saved.contains("offline = true # for now"), "{saved}");
     assert!(
         saved.contains("anthropic = \"claude-sonnet-5-6\""),
         "{saved}"
     );
+}
+
+#[test]
+fn a_question_typed_before_connecting_is_answered_after_it() {
+    let fixture = Fixture::new(vec![Turn::text("ANSWERED-AFTER-CONNECTING")]);
+    let binary = env!("CARGO_BIN_EXE_rune");
+    let mut console = fixture.spawn_in(&[binary], &unconnected(&fixture), 100, 30);
+    expect_screen(&mut console, "connect a model provider to start");
+    submit(&mut console, "what does this do?");
+    expect_screen(&mut console, "your message is kept");
+    // Escape puts the card away, never the message or the session.
+    console.write(b"\x1b").expect("escape");
+    console
+        .wait_until("the card to be gone", WAIT, |screen| {
+            !screen.contains("esc not now") && prompt_rows(screen) == ["> what does this do?"]
+        })
+        .unwrap_or_else(|message| panic!("{message}"));
+    console.write(b"\r").expect("enter");
+    expect_screen(&mut console, "your message is kept");
+    take_row(&mut console, "more");
+    console
+        .wait_until("the rest of the list", WAIT, |screen| {
+            !screen.contains("every other provider")
+        })
+        .unwrap_or_else(|message| panic!("{message}"));
+    take_row(&mut console, "chat_completions");
+    expect_screen(&mut console, "address of the service");
+    submit(&mut console, &fixture.provider.base_url());
+    expect_screen(&mut console, "paste your API key");
+    console.write(b"fixture-key").expect("key");
+    expect_screen(&mut console, "(hidden, 11 characters)");
+    // Enter right behind the key would be taken for the end of a paste.
+    std::thread::sleep(Duration::from_millis(300));
+    console.write(b"\r").expect("enter");
+    let screen = expect_screen(&mut console, "ANSWERED-AFTER-CONNECTING");
+    assert!(!screen.contains("fixture-key"), "{screen}");
+    submit(&mut console, "/quit");
+    assert_eq!(console.wait_exit(WAIT), Some(0));
 }
 
 #[test]

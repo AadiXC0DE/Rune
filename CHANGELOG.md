@@ -6,6 +6,17 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Added
 
+- `rune` opens a session at once, without a provider too. Setting one up is a list
+  under the prompt instead of a screen before it. A message typed before that is kept
+  and sent once connected, and Escape leaves a working prompt instead of quitting. The
+  numbered questions of `--accessible` start by themselves as well.
+- `/model` lists the models of every connected provider, the ones used last first, with
+  context window and price. Left and right change the effort, and the last row adds a
+  provider. It says when another model has to read the whole conversation again. A
+  provider that is slow or down no longer holds up the list: its earlier models are
+  shown and it is named.
+- Choosing another provider's model, or connecting one with `/connect`, continues the
+  same conversation there. It used to ask for a restart.
 - `shell` `interact` takes `until: "exit"` to wait for a running command to end
   however much it prints meanwhile, instead of returning at its next output, so
   a long build costs one call rather than one per burst of output.
@@ -67,8 +78,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
   default model that lists several.
 - `rune connect NAME` with a name that is not a preset suggests the closest ones
   instead of asking for an endpoint.
-- The provider list describes what you have, such as "an Anthropic API key",
-  rather than the protocol a provider speaks.
+- The provider list describes what you have, such as "a Claude API key", rather than
+  the protocol a provider speaks. It starts with six common providers, and `more`
+  shows the rest. Their numbers are the same as before.
 - An error for something too large now says by how much, such as "`content`
   holds 5000 bytes, 904 over the limit of 4096", so the model knows how much to
   cut. Limits on a number of things (questions, edits, plan steps, tool calls,
@@ -88,6 +100,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Fixed
 
+- A session started with `--offline`, `--network` or a limit on the command line lost
+  it when the first start connected a provider.
+- `/connect` in an `--accessible` session read its answers from the same input as the
+  session and could lose the first one.
 - `context = false` had no effect: `AGENTS.md` and the other instruction files were
   sent anyway. It now keeps them out of `ask`, the terminal and editor sessions.
 - The first search of a large project on Windows was slow, because `grep_files`

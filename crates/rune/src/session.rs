@@ -43,6 +43,15 @@ use rune_tools::contract::{ExecutionContext, ToolOutput};
 use rune_tools::inventory;
 use rune_tools::registry::Registry;
 
+mod model_picker;
+mod reconnect;
+mod setup;
+
+pub use setup::{can_open_unconnected, prepare_unconnected};
+
+/// Loads the settings a session continues with on the connection it is given.
+pub type Reload = Box<dyn Fn(&crate::provider_setup::Selection) -> Result<Settings>>;
+
 /// Everything a session needs to run.
 pub struct SessionConfig {
     /// Where the reviewer and the image client leave what they used.
@@ -74,6 +83,14 @@ pub struct SessionConfig {
     questions: Arc<TerminalQuestions>,
     /// What loading the command tools left to say at the start.
     command_tool_notices: Vec<String>,
+    /// Whether `endpoint` is a provider's. A session without one opens all the
+    /// same, sends nothing, and offers to connect one.
+    connected: bool,
+    /// Why there is no connection, when there was meant to be one.
+    problem: Option<String>,
+    /// How to load the settings for another connection; without it they are
+    /// read from the files and the environment.
+    pub reload: Option<Reload>,
 }
 
 /// A writer that locks the shared stream for the length of one write.
@@ -764,6 +781,8 @@ struct SessionHost {
     /// profile chosen later reaches the model as an update, and is written
     /// here at the next rebuild.
     frozen_agent: Mutex<Option<String>>,
+    /// Whether there is a connection, and the card that sets one up.
+    setup: setup::Setup,
 }
 
 /// Runs one turn on a model other than the session's, restoring it on drop.
@@ -2372,6 +2391,18 @@ impl SessionHost {
         lock_model(&self.model).clone()
     }
 
+    /// The model as the banner and the status line name it, or what is missing.
+    fn shown_model(&self) -> String {
+        if !self.setup.is_connected() {
+            return setup::NOT_CONNECTED.to_owned();
+        }
+        let model = self.model_name();
+        if model.trim().is_empty() {
+            return setup::NO_MODEL.to_owned();
+        }
+        model
+    }
+
     /// The requested effort and the level sent for the current model, after
     /// its default and clamping.
     fn effective_effort(&self) -> (Effort, Effort) {
@@ -2390,6 +2421,11 @@ impl SessionHost {
     /// Returns whether a model has been chosen.
     fn has_model(&self) -> bool {
         !lock_model(&self.model).trim().is_empty()
+    }
+
+    /// Returns whether a message has somewhere to go.
+    fn can_send(&self) -> bool {
+        self.setup.is_connected() && self.has_model()
     }
 
     /// Adopts a model's real context window, when the endpoint reports one.
@@ -3046,7 +3082,7 @@ impl SessionHost {
         let agents = self.footer_agents();
         let state = FooterState {
             provider_retry,
-            model: lock_model(&self.model).clone(),
+            model: self.shown_model(),
             permission_mode: self.mode(),
             planning: self.planning.load(std::sync::atomic::Ordering::Relaxed),
             unsandboxed: self.unsandboxed,
@@ -4732,7 +4768,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
 
     // Opened once. A history that failed to load is not fatal: recall is a
     // convenience, and losing it must not cost the session.
-    let mut history_file = crate::prompt_history::History::open(&config.paths).ok();
+    let history_file = crate::prompt_history::History::open(&config.paths).ok();
 
     // Discovered once, because a command file that changes mid-session would
     // otherwise make an invocation mean two different things.
@@ -4778,12 +4814,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     );
     let reasoning_escape = theme.sgr(Slot::Dim, depth);
 
-    // Copied before the endpoint moves into the host, so `/status` and the
-    // picker can name the address and the provider without the credential that
-    // travels beside the endpoint.
-    let endpoint_url = config.endpoint.base_url.clone();
     let session_images = crate::attachments::SessionImages::default();
-    let provider_name = config.settings.provider.to_string();
 
     let (initial_context, context_source) = recorder.resumed_context();
     let (transcript, initial_totals, interrupted, unfinished) = if let Some(id) = &config.resume {
@@ -5087,6 +5118,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                 .as_ref()
                 .and_then(crate::agent_profiles::instructions_block),
         ),
+        setup: setup::Setup::new(config.connected),
         planning: std::sync::atomic::AtomicBool::new(false),
         unsandboxed: config.settings.allow_unsandboxed && !rune_exec::detect().support().is_full(),
         branch: Mutex::new(git_branch(&config.workspace)),
@@ -5127,7 +5159,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     // lookup took and then changed under the reader. A wrong number that
     // corrects itself is worse than a number that arrives late: it is
     // indistinguishable from a right one while it is on screen.
-    if !config.settings.offline {
+    if config.connected && !config.settings.offline {
         resolve_context_window(&host, &config.settings, &config.paths);
     }
     crate::provider_setup::refresh_catalog_in_background(&config.settings, &config.paths);
@@ -5161,7 +5193,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         let about = config.settings.banner.then(|| {
             version_row(
                 crate::version::VERSION,
-                &host.model_name(),
+                &host.shown_model(),
                 host.mode().label(),
                 &config.workspace,
                 rune_core::paths::home_directory().as_deref(),
@@ -5242,41 +5274,148 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
             &crate::hooks::payload("resumed", config.resume.is_some()),
         );
     });
-    // Every way out of the session from here runs its `session_end` hooks.
-    let mut session_end = SessionEnd {
-        host: &host,
-        reason: "error",
-    };
+    if config.connected {
+        crate::connections::remember(&config.paths, &config.settings);
+    }
 
     // A resumed session keeps the title it was given.
-    let mut is_first_prompt = config.settings.session_titles
+    let is_first_prompt = config.settings.session_titles
         && config.resume.is_none()
         && recorder
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .title_is_unset();
 
+    // An accessible session reads its lines on a thread of their own, so a
+    // running turn can notice `/cancel` without waiting for a whole line.
+    let source: Box<dyn InputSource> = if config.accessible {
+        Box::new(rune_term::shell::LineChannel::spawn(input))
+    } else {
+        Box::new(rune_term::shell::StdinSource::new(input))
+    };
+    // The prompt of the command line is sent first, and is only ever text: a
+    // script may have put someone else's words there, so a leading `!` or `/`
+    // means nothing.
+    let first = config.first_prompt.take();
+    host.setup.explain(config.problem.take());
+    let mut live = Live {
+        reader,
+        source,
+        out,
+        keyed,
+        limits,
+        recorder,
+        history,
+        history_file,
+        commands,
+        is_first_prompt,
+        retry_next: first,
+        looks_for_upgrades: true,
+        config: Standing {
+            accessible: config.accessible,
+            connected: config.connected,
+            settings: config.settings,
+            paths: config.paths,
+            workspace: config.workspace,
+            reload: config.reload,
+        },
+        host,
+    };
+    loop {
+        live = match converse(live)? {
+            Ended::Left(code) => return Ok(code),
+            Ended::Moved(mut live, to) => {
+                reconnect::arrive(&mut live, *to)?;
+                *live
+            }
+        };
+    }
+}
+
+/// A session between two turns, with everything that outlives a change of
+/// connection.
+struct Live {
+    reader: rune_term::input::KeyReader,
+    source: Box<dyn InputSource>,
+    out: LiveSink,
+    /// Whether keys are read one at a time.
+    keyed: bool,
+    limits: BudgetSet,
+    recorder: Arc<Mutex<Recorder>>,
+    history: History,
+    history_file: Option<crate::prompt_history::History>,
+    commands: rune_context::commands::Discovery,
+    /// Whether the next prompt names the session.
+    is_first_prompt: bool,
+    /// A message to send before anything is read.
+    retry_next: Option<String>,
+    /// Whether a newer release is still to be looked for.
+    looks_for_upgrades: bool,
+    config: Standing,
+    /// Last, so it is dropped before what it draws through.
+    host: SessionHost,
+}
+
+/// What a session was started with that is still asked about while it runs.
+struct Standing {
+    accessible: bool,
+    /// Whether the session has a provider to send to.
+    connected: bool,
+    /// The settings of the connection in use.
+    settings: Settings,
+    paths: Paths,
+    workspace: Utf8PathBuf,
+    reload: Option<Reload>,
+}
+
+/// How a conversation came to stop reading input.
+enum Ended {
+    /// The session is over, with this exit code.
+    Left(u8),
+    /// It goes on, on this other connection.
+    Moved(Box<Live>, Box<reconnect::Destination>),
+}
+
+/// Reads input and runs turns on one connection, until the session ends or
+/// moves to another one.
+fn converse(live: Live) -> Result<Ended> {
+    let Live {
+        mut reader,
+        mut source,
+        out,
+        keyed,
+        limits,
+        recorder,
+        mut history,
+        mut history_file,
+        commands,
+        mut is_first_prompt,
+        mut retry_next,
+        looks_for_upgrades,
+        config,
+        host,
+    } = live;
+    let provider_name = config.settings.provider.to_string();
+    let endpoint_url = lock_value(&host.endpoint).base_url.clone();
+    // Every way out of the session from here runs its `session_end` hooks.
+    let mut session_end = SessionEnd {
+        host: &host,
+        reason: Some("error"),
+    };
+
     // The Escape gesture spans presses, so it outlives a single read.
     let mut cancellation_gesture = rune_term::shell::EscapeGesture::default();
-    // A message `/retry` or a finished `/connect` sends again next.
-    // The prompt of the command line goes the same way, and is only ever text:
-    // a script may have put someone else's words there, so a leading `!` or `/`
-    // means nothing.
-    let mut retry_next: Option<String> = config.first_prompt.clone();
 
     // A session with no model asks for one now, before the first turn, because
     // a turn cannot be sent without an identifier. A terminal drives the picker,
     // and a caller that cannot answer is refused here rather than at the
     // endpoint, where an empty model comes back as an opaque protocol error.
-    if !config.settings.has_model() {
-        if !keyed {
-            return Err(rune_core::config::unconfigured_model_error());
-        }
-        choose_model(&mut reader, &host, &out, &config.settings, &config.paths)?;
-        if !host.has_model() {
-            // The picker was cancelled, so there is still nothing to send to.
-            return Err(rune_core::config::unconfigured_model_error());
-        }
+    let mut pick_first = config.connected && !config.settings.has_model();
+    if pick_first && !keyed {
+        return Err(rune_core::config::unconfigured_model_error());
+    }
+    if !config.connected && keyed {
+        host.setup.open(None);
     }
 
     // Held rather than read off the config at the point of use, because the
@@ -5297,14 +5436,6 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     let mut recall = recorded_prompts(history_file.as_ref(), &config.workspace);
     // Every recorded prompt, for a history search across workspaces.
     let mut everywhere = all_prompts(history_file.as_ref());
-
-    // An accessible session reads its lines on a thread of their own, so a
-    // running turn can notice `/cancel` without waiting for a whole line.
-    let mut source: Box<dyn InputSource> = if config.accessible {
-        Box::new(rune_term::shell::LineChannel::spawn(input))
-    } else {
-        Box::new(rune_term::shell::StdinSource::new(input))
-    };
 
     // One handler for both input paths, so a keystroke and a piped line mean
     // exactly the same thing.
@@ -5813,6 +5944,14 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                                 note("\njudge: on".to_owned());
                             }
                         }
+                    }
+                    // Without a connection there is nothing to set it on, and
+                    // another provider's model needs the loop to move there.
+                    Handled::SetModel(model)
+                        if !host.setup.is_connected()
+                            || model_picker::is_elsewhere(&host, &config, &model) =>
+                    {
+                        return Ok(Step::UseModel(model));
                     }
                     Handled::SetModel(model) => {
                         // Named inline, so no listing describes it; a window no
@@ -6444,8 +6583,10 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
 
     // A newer release is named once, from the last check or from the one
     // started now in the background; a terminal session only, never offline.
-    let looks_for_upgrades =
-        keyed && !config.settings.offline && config.settings.auto_upgrade != AutoUpgrade::Off;
+    let looks_for_upgrades = looks_for_upgrades
+        && keyed
+        && !config.settings.offline
+        && config.settings.auto_upgrade != AutoUpgrade::Off;
     let mut upgrade_check = looks_for_upgrades
         .then(|| crate::upgrade::start_check(&config.paths))
         .flatten();
@@ -6455,6 +6596,8 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         .and_then(|latest| crate::upgrade::notice(&latest));
     let mut upgrade_named = false;
 
+    // Set when the session goes on with another connection instead of ending.
+    let mut moving: Option<Box<reconnect::Destination>> = None;
     let reason = if keyed {
         // Each keystroke redraws the prompt, so the line and the cursor follow
         // what was typed rather than waiting for the terminal to decide the
@@ -6481,10 +6624,14 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
             // A message queued during the last turn starts the next one by
             // itself. A turn that failed or was interrupted has already put
             // the queue back in the draft, so nothing is left here then.
-            let next = lock_value(&host.queued).pop_front();
+            let next = || lock_value(&host.queued).pop_front();
             let input = if let Some(text) = retry_next.take() {
                 Input::Prompt(text)
-            } else if let Some(text) = next {
+            } else if std::mem::take(&mut pick_first) {
+                setup::pick_model()
+            } else if let Some(input) = setup::send_held(&host, &mut reader) {
+                input
+            } else if let Some(text) = next() {
                 Input::parse(&text)
             } else {
                 match await_submission(
@@ -6503,6 +6650,11 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                     None => break,
                 }
             };
+            if !host.can_send() && setup::needs_connection(&input) {
+                setup::hold_input(&host, &mut reader, input);
+                pick_first = host.setup.is_connected();
+                continue;
+            }
             let mut sink = LockedSink {
                 stream: Arc::clone(&out),
             };
@@ -6518,22 +6670,44 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                     reason = ExitReason::Requested;
                     break;
                 }
+                Step::PickModel | Step::UseModel(_) if !host.setup.is_connected() => {
+                    host.setup.open(None);
+                }
                 Step::PickModel => {
-                    choose_model(&mut reader, &host, &out, &settings, &config.paths)?;
+                    match model_picker::choose(&mut reader, &host, &out, &config)? {
+                        // A message that waited for the model is a draft again.
+                        model_picker::Picked::Nothing => host.setup.release(),
+                        model_picker::Picked::Here => {}
+                        model_picker::Picked::Add => host.setup.open_again(),
+                        model_picker::Picked::Elsewhere(after) => {
+                            moving = follow(&host, &mut sink, after)?;
+                        }
+                    }
+                }
+                Step::UseModel(model) => {
+                    let after = model_picker::named_elsewhere(&host, &config, &model);
+                    if let Some(after) = after {
+                        moving = follow(&host, &mut sink, after)?;
+                    }
                 }
                 Step::Retry(text) => retry_next = Some(text),
-                Step::Connect(provider) => {
-                    let (lines, retry) = connect_in_session(
-                        &mut reader,
-                        &host,
-                        &out,
-                        &settings,
-                        &config.paths,
-                        &config.workspace,
-                        provider.as_deref(),
-                    );
-                    flush_lines(&host, &mut sink, &lines)?;
-                    retry_next = retry;
+                Step::Connect(None) => host.setup.open_again(),
+                Step::Connect(Some(name)) => {
+                    let after = setup::connect(&mut reader, &host, &out, &config, &name)?;
+                    moving = follow(&host, &mut sink, after)?;
+                    if moving.is_some() && !host.setup.is_holding() {
+                        let failed = lock_value(&host.last_failed).clone();
+                        if let Some((text, _)) = failed
+                            && confirm_choice(
+                                &mut reader,
+                                &host,
+                                &out,
+                                "retry the failed message now?",
+                            )?
+                        {
+                            retry_next = Some(text);
+                        }
+                    }
                 }
                 Step::PickTheme => {
                     let line = choose_theme(&mut reader, &host, &out, &config.paths)?;
@@ -6550,6 +6724,9 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                 }
                 Step::Continue => {}
             }
+            if moving.is_some() {
+                break;
+            }
             // Re-read so a prompt submitted above is recallable with the up
             // arrow. The file is the source of truth, so it is read rather than
             // appended to a copy that could drift from it.
@@ -6558,8 +6735,17 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         }
         reason
     } else if config.accessible {
+        // The numbered questions start by themselves, as the card does.
+        let mut connect_first = !config.connected;
         loop {
             let input = if let Some(text) = retry_next.take() {
+                Input::Prompt(text)
+            } else if std::mem::take(&mut connect_first) {
+                Input::Command {
+                    name: "connect".to_owned(),
+                    arguments: String::new(),
+                }
+            } else if let Some(text) = setup::held_line(&host) {
                 Input::Prompt(text)
             } else {
                 host.show(&transcript::append_lines(&[
@@ -6576,6 +6762,16 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                 }
                 Input::parse(&line)
             };
+            if !host.can_send() && setup::needs_connection(&input) {
+                if let Input::Prompt(text) = &input {
+                    host.setup.hold(text, true);
+                    host.show(&transcript::append_lines(&transcript::accessible_lines(&[
+                        Entry::notice("your message is kept until a provider is connected"),
+                    ])));
+                }
+                connect_first = true;
+                continue;
+            }
             let mut sink = LockedSink {
                 stream: Arc::clone(&out),
             };
@@ -6591,24 +6787,20 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                 Step::Restore(ask) => report_undo(&host, &mut sink, ask)?,
                 Step::Retry(text) => retry_next = Some(text),
                 Step::Connect(provider) => {
-                    let (lines, retry) = connect_in_session(
-                        &mut reader,
-                        &host,
-                        &out,
-                        &settings,
-                        &config.paths,
-                        &config.workspace,
-                        provider.as_deref(),
-                    );
-                    flush_lines(&host, &mut sink, &lines)?;
-                    retry_next = retry;
+                    let after =
+                        setup::connect_by_number(&host, &mut *source, &config, provider.as_deref());
+                    moving = follow(&host, &mut sink, after)?;
                 }
                 Step::PickModel => {
-                    flush_lines(
-                        &host,
-                        &mut sink,
-                        &["use /model <id>; rune models lists model ids".to_owned()],
-                    )?;
+                    flush_lines(&host, &mut sink, &model_picker::as_lines(&host, &config))?;
+                }
+                Step::UseModel(model) => {
+                    let after = model_picker::named_elsewhere(&host, &config, &model);
+                    if let Some(after) = after {
+                        moving = follow(&host, &mut sink, after)?;
+                    } else {
+                        flush_lines(&host, &mut sink, &[CONNECT_FIRST.to_owned()])?;
+                    }
                 }
                 Step::PickTheme => {
                     flush_lines(&host, &mut sink, &[THEME_USAGE.to_owned()])?;
@@ -6617,6 +6809,9 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                     flush_lines(&host, &mut sink, &task_list(&host))?;
                 }
                 Step::Continue => {}
+            }
+            if moving.is_some() {
+                break ExitReason::Requested;
             }
         }
     } else {
@@ -6664,6 +6859,10 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                         _ => Ok(Action::Continue),
                     }
                 }
+                Step::UseModel(_) => {
+                    let _ = writeln!(sink, "changing the provider needs a terminal; run `rune connect`");
+                    Ok(Action::Continue)
+                }
                 Step::Connect(_) => {
                     let _ = writeln!(sink, "connecting needs a terminal; run `rune connect`");
                     Ok(Action::Continue)
@@ -6675,6 +6874,29 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     host.stop_warming();
     host.absorb_helper_usage();
 
+    if let Some(to) = moving {
+        // The session goes on, so its end hooks do not run.
+        session_end.reason = None;
+        drop(session_end);
+        let live = Live {
+            reader,
+            source,
+            out,
+            keyed,
+            limits,
+            recorder,
+            history,
+            history_file,
+            commands,
+            is_first_prompt,
+            retry_next,
+            looks_for_upgrades,
+            config,
+            host,
+        };
+        return Ok(Ended::Moved(Box::new(live), to));
+    }
+
     // The region is removed before the session ends, so the shell that started
     // it continues on a screen that is not half a frame.
     let cleared = host.clear_region()?;
@@ -6685,8 +6907,26 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         let _ = sink.flush();
     }
 
-    session_end.reason = "exit";
-    Ok(reason.exit_code())
+    session_end.reason = Some("exit");
+    Ok(Ended::Left(reason.exit_code()))
+}
+
+/// Said when a model is named while there is no provider to use it on.
+const CONNECT_FIRST: &str = "no provider is connected; /connect sets one up";
+
+/// Does what a request to connect led to: says why nothing changed, shows the
+/// card again, or hands over the connection to go on with.
+fn follow(
+    host: &SessionHost,
+    sink: &mut LockedSink,
+    after: reconnect::After,
+) -> Result<Option<Box<reconnect::Destination>>> {
+    match after {
+        reconnect::After::Stay(lines) => flush_lines(host, sink, &lines)?,
+        reconnect::After::Card(problem) => host.setup.open(problem),
+        reconnect::After::Move(to) => return Ok(Some(to)),
+    }
+    Ok(None)
 }
 
 /// Returns whether a command changes what the next request starts with, or
@@ -9360,14 +9600,21 @@ fn await_submission(
                 host.menu_room(),
             )
         };
+        // The setup card takes the place under the prompt that no menu needs.
+        let card = if rows.is_empty() {
+            setup::card_rows(host)
+        } else {
+            Vec::new()
+        };
+        let below = if rows.is_empty() { &card } else { &rows };
         let notice = flash.as_ref().map(|(line, _)| line.as_str());
         host.on_chip
             .store(reader.caret_on_chip(), std::sync::atomic::Ordering::Relaxed);
-        draw_prompt(reader, host, out, &rows, &prompt_marker(host), notice)?;
+        draw_prompt(reader, host, out, below, &prompt_marker(host), notice)?;
 
         let draft = reader.line().to_owned();
         let caret = reader.cursor_byte();
-        reader.set_menu_open(!rows.is_empty());
+        reader.set_menu_open(!below.is_empty());
         reader.set_images_allowed(host.image_refusal().is_none());
         // A size that has not settled yet is drawn once it has, so the wait
         // for a key ends then.
@@ -9375,6 +9622,9 @@ fn await_submission(
         if let Some((_, until)) = &flash {
             let left = until.saturating_duration_since(std::time::Instant::now());
             wait = Some(wait.map_or(left, |wait| wait.min(left)));
+        }
+        if let Some(due) = host.setup.wait() {
+            wait = Some(wait.map_or(due, |wait| wait.min(due)));
         }
         // The first index build is drawn when it lands, without a key.
         if mention.as_ref().is_some_and(|menu| menu.matches.is_none()) {
@@ -9449,6 +9699,12 @@ fn await_submission(
                 .checked_add(std::time::Duration::from_secs(2))
                 .map(|until| (line, until));
             continue;
+        }
+        match setup::card_key(host, reader, key, !rows.is_empty()) {
+            setup::CardKey::Unused => {}
+            setup::CardKey::Used => continue,
+            // The draft stays where it is: it is not what was submitted.
+            setup::CardKey::Submit(input) => return Ok(Some(input)),
         }
         // Resize and other non-edit events still redraw the prompt, but must
         // not reset its completion selection or dismiss an open path menu.
@@ -9544,11 +9800,7 @@ fn await_submission(
             autosave.observe(reader.line());
         }
         let had_draft = !reader.line().is_empty();
-        let images: Vec<std::path::PathBuf> = reader
-            .images()
-            .into_iter()
-            .map(|(path, _, _)| path)
-            .collect();
+        let images = draft_images(reader);
         let step = idle_key(
             commands,
             key,
@@ -9585,25 +9837,40 @@ fn await_submission(
                 return Ok(None);
             }
             Idle::Submit(input) => {
-                host.on_chip
-                    .store(false, std::sync::atomic::Ordering::Relaxed);
-                host.clear_draft();
-                *lock_value(&host.pending_images) = images;
-                if let Input::Prompt(text) = &input {
-                    for mention in mentions(text) {
-                        let (path, range) = split_line_range(&mention);
-                        host.touch(path);
-                        host.hint_used(crate::hints::Hint::Mention);
-                        if let Some(range) = range
-                            && let Some(block) =
-                                line_range_block(host.context.workspace(), path, range)
-                        {
-                            lock_value(&host.user_shell).push(block);
-                        }
-                    }
-                }
+                take_submission(host, &input, images);
                 return Ok(Some(input));
             }
+        }
+    }
+}
+
+/// The image files attached to the draft.
+fn draft_images(reader: &rune_term::input::KeyReader) -> Vec<std::path::PathBuf> {
+    reader
+        .images()
+        .into_iter()
+        .map(|(path, _, _)| path)
+        .collect()
+}
+
+/// Records what an input taken out of the draft brings along: its images, the
+/// files it mentions, and that it no longer has to be kept.
+fn take_submission(host: &SessionHost, input: &Input, images: Vec<std::path::PathBuf>) {
+    host.on_chip
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    host.clear_draft();
+    *lock_value(&host.pending_images) = images;
+    let Input::Prompt(text) = input else {
+        return;
+    };
+    for mention in mentions(text) {
+        let (path, range) = split_line_range(&mention);
+        host.touch(path);
+        host.hint_used(crate::hints::Hint::Mention);
+        if let Some(range) = range
+            && let Some(block) = line_range_block(host.context.workspace(), path, range)
+        {
+            lock_value(&host.user_shell).push(block);
         }
     }
 }
@@ -10337,80 +10604,76 @@ fn run_picker(
     catalog: &rune_net::catalog::Catalog,
 ) -> Result<Option<String>> {
     let marker = rune_term::shell::prompt();
-    // Whatever was on the line is put back afterwards, so a half-typed prompt
-    // is not lost to a look at the model list.
-    let draft = reader.line().to_owned();
-    reader.clear();
-
-    let chosen = loop {
-        let room = host.menu_room();
-        let mut below = picker_menu(&mut picker, &host.theme(), host.depth, room);
-        let typed = if picker.selected().is_none() {
-            match catalog.choose(picker.query()) {
-                rune_net::catalog::ModelChoice::One(id) => Some(id),
-                _ => None,
+    // The draft is set aside whole, so a half-typed prompt is not lost to a
+    // look at the list, nor are the pastes and images in it.
+    reader.with_temporary_line(|reader| {
+        loop {
+            let room = host.menu_room();
+            let mut below = picker_menu(&mut picker, &host.theme(), host.depth, room);
+            let typed = if picker.selected().is_none() {
+                match catalog.choose(picker.query()) {
+                    rune_net::catalog::ModelChoice::One(id) => Some(id),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(id) = &typed
+                && let Some(row) = below.get_mut(usize::from(room >= 4))
+            {
+                *row = format!("> use {id} (not listed)");
             }
-        } else {
-            None
-        };
-        if let Some(id) = &typed
-            && let Some(row) = below.get_mut(usize::from(room >= 4))
-        {
-            *row = format!("> use {id} (not listed)");
-        }
-        // With nothing to list, the picker is the place to type a model.
-        if picker.is_empty()
-            && picker.query().is_empty()
-            && let Some(row) = below.get_mut(usize::from(room >= 4))
-        {
-            "  type a model id".clone_into(row);
-        }
-        draw_prompt(reader, host, out, &below, marker, None)?;
+            // With nothing to list, the picker is the place to type a model.
+            if picker.is_empty()
+                && picker.query().is_empty()
+                && let Some(row) = below.get_mut(usize::from(room >= 4))
+            {
+                "  type a model id".clone_into(row);
+            }
+            draw_prompt(reader, host, out, &below, marker, None)?;
 
-        let Some(key) = next_key(reader, host) else {
-            continue;
-        };
-        match key {
-            KeyAction::Suspend => suspend_session(host, out)?,
-            // Tab and Enter both accept: the picker is the only thing on
-            // screen, so there is no typed argument for Enter to mean.
-            KeyAction::Submit | KeyAction::Complete => {
-                if let Some(choice) = picker.selected().map(str::to_owned).or(typed) {
-                    break Some(choice);
+            let Some(key) = next_key(reader, host) else {
+                continue;
+            };
+            match key {
+                KeyAction::Suspend => suspend_session(host, out)?,
+                // Tab and Enter both accept: the picker is the only thing on
+                // screen, so there is no typed argument for Enter to mean.
+                KeyAction::Submit | KeyAction::Complete => {
+                    if let Some(choice) = picker.selected().map(str::to_owned).or(typed) {
+                        return Ok(Some(choice));
+                    }
+                }
+                KeyAction::Interrupt | KeyAction::Cancel | KeyAction::Escape => return Ok(None),
+                // Both branches fall through to the redraw at the top of the loop.
+                response @ (KeyAction::Up | KeyAction::Down) => {
+                    if response == KeyAction::Up {
+                        picker.up();
+                    } else {
+                        picker.down();
+                    }
+                }
+                KeyAction::Transcript => {
+                    view_transcript(reader, host)?;
+                }
+                KeyAction::ExternalEditor | KeyAction::HistorySearch => {}
+                KeyAction::Ignored
+                | KeyAction::CycleReasoning
+                | KeyAction::ModeCycle
+                | KeyAction::TogglePlan
+                | KeyAction::EffortCycle
+                | KeyAction::ModelCycle
+                | KeyAction::Help
+                | KeyAction::PasteImage
+                | KeyAction::ExpandChip
+                | KeyAction::PullQueued
+                | KeyAction::Agents
+                | KeyAction::Queue => {
+                    picker.set_query(reader.line());
                 }
             }
-            KeyAction::Interrupt | KeyAction::Cancel | KeyAction::Escape => break None,
-            // Both branches fall through to the redraw at the top of the loop.
-            response @ (KeyAction::Up | KeyAction::Down) => {
-                if response == KeyAction::Up {
-                    picker.up();
-                } else {
-                    picker.down();
-                }
-            }
-            KeyAction::Transcript => {
-                view_transcript(reader, host)?;
-            }
-            KeyAction::ExternalEditor | KeyAction::HistorySearch => {}
-            KeyAction::Ignored
-            | KeyAction::CycleReasoning
-            | KeyAction::ModeCycle
-            | KeyAction::TogglePlan
-            | KeyAction::EffortCycle
-            | KeyAction::ModelCycle
-            | KeyAction::Help
-            | KeyAction::PasteImage
-            | KeyAction::ExpandChip
-            | KeyAction::PullQueued
-            | KeyAction::Agents
-            | KeyAction::Queue => {
-                picker.set_query(reader.line());
-            }
         }
-    };
-
-    reader.replace(&draft);
-    Ok(chosen)
+    })
 }
 
 /// Flattens history for a menu without changing the selected prompt.
@@ -10681,12 +10944,15 @@ fn compact_session(
 /// Runs a session's `session_end` hooks when it is dropped.
 struct SessionEnd<'a> {
     host: &'a SessionHost,
-    reason: &'static str,
+    /// `None` when the session goes on after this.
+    reason: Option<&'static str>,
 }
 
 impl Drop for SessionEnd<'_> {
     fn drop(&mut self) {
-        self.host.end_session(self.reason);
+        if let Some(reason) = self.reason {
+            self.host.end_session(reason);
+        }
     }
 }
 
@@ -11743,95 +12009,6 @@ fn output_lines(bytes: &[u8]) -> Vec<String> {
         return Vec::new();
     }
     trimmed.lines().map(str::to_owned).collect()
-}
-
-/// Runs the model picker and applies the choice.
-///
-/// The list comes from the endpoint when it can be reached and from
-/// configuration when it cannot, so a picker still offers something on an
-/// offline machine. A chosen model is written back to the configuration, so the
-/// next session starts on it, and is applied to this session immediately.
-fn choose_model(
-    reader: &mut rune_term::input::KeyReader,
-    host: &SessionHost,
-    out: &LiveSink,
-    settings: &Settings,
-    paths: &Paths,
-) -> Result<()> {
-    let catalog = match crate::provider_setup::fetch_catalog(settings, paths, MODEL_PICKER_TIMEOUT)
-    {
-        Ok(mut catalog) => {
-            // A session with no model is offered its provider's default when
-            // the endpoint lists nothing.
-            if catalog.models.is_empty() && !host.has_model() {
-                catalog.models = crate::provider_setup::catalog_without_listing(settings).models;
-            }
-            catalog
-        }
-        // A picker that refuses to open because the endpoint is unreachable
-        // leaves the user with nothing to do, so the configured model is
-        // offered instead and the reason is shown. It is still enriched from the
-        // cached catalog, so the window it reports is the model's own.
-        Err(err) => {
-            let mut sink = LockedSink {
-                stream: Arc::clone(out),
-            };
-            let mut lines = vec![format!("could not list models: {}", err.message())];
-            if let Some(hint) = err.hint() {
-                lines.push(format!("hint: {hint}"));
-            }
-            flush_lines(host, &mut sink, &lines)?;
-            let mut catalog = crate::provider_setup::catalog_without_listing(settings);
-            crate::provider_setup::enrich_with_capacity(settings, paths, &mut catalog);
-            catalog
-        }
-    };
-
-    let items: Vec<String> = catalog
-        .models
-        .iter()
-        .map(|model| model.id.clone())
-        .collect();
-    lock_value(&host.model_ids).clone_from(&items);
-    let current = host.model_name();
-    let picker = rune_term::picker::Picker::new(
-        format!("models from {}", catalog.provider),
-        items,
-        rune_term::picker::DEFAULT_WINDOW,
-    )
-    .with_current(Some(current.as_str()))
-    .with_fuzzy();
-
-    let Some(chosen) = run_picker(reader, host, out, picker, &catalog)? else {
-        // Cancelling reports nothing: the status line still names the model in
-        // effect, which is the answer to the question that was asked.
-        return Ok(());
-    };
-
-    // The catalog is where a model's capacity is declared, so the window that
-    // travels with the choice is the one the endpoint reported for it rather
-    // than a number invented for it.
-    let entry = catalog.models.iter().find(|model| model.id == chosen);
-    *lock_value(&host.model_vision) = known_vision(entry);
-    let resolved = crate::model_limits::resolve(settings, paths, &chosen, entry);
-    host.set_model(
-        &chosen,
-        resolved.context_window,
-        resolved.max_output,
-        entry.and_then(|model| model.prices),
-    );
-    // Written after the change takes effect, so a failed write cannot leave the
-    // session on a model the file does not name.
-    let selection = crate::provider_setup::Selection {
-        provider: rune_core::config::provider_key(&settings.provider),
-        model: Some(chosen.clone()),
-        base_url: None,
-    };
-    let saved = crate::provider_setup::save_selection(paths, &selection);
-    let mut sink = LockedSink {
-        stream: Arc::clone(out),
-    };
-    report_model_choice(host, &mut sink, &chosen, saved.err().as_ref())
 }
 
 /// Reports a model choice through the renderer.
@@ -12977,6 +13154,7 @@ fn resolve_context_window(host: &SessionHost, settings: &Settings, paths: &Paths
     else {
         return;
     };
+    crate::connections::remember_models(paths, settings, &catalog.models);
     *lock_value(&host.model_ids) = catalog
         .models
         .iter()
@@ -13025,13 +13203,13 @@ const fn stated_before_listing(source: crate::model_limits::LimitSource) -> bool
 /// on the compiled default rather than something the session cannot run without.
 const CONTEXT_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// How long the model picker waits for the endpoint's list.
-///
-/// Shorter than the command line's wait, because a user is watching a list
-/// that has not appeared yet and configuration already offers a usable entry.
 /// Models the session remembers for the model key when no list is configured.
 const RECENT_MODELS: usize = 3;
 
+/// How long the model picker waits for a provider's list before it says that
+/// the provider did not answer.
+///
+/// Shorter than the command line's wait, because a user is watching the list.
 const MODEL_PICKER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Resolves the theme for a session.
@@ -13180,89 +13358,6 @@ fn choose_theme(
     }
     host.set_theme(before);
     Ok(None)
-}
-
-/// Runs the connection flow inside the session, then puts the new key to
-/// use when the connection is the one the session already talks to.
-///
-/// Returns the lines to commit and, when the user asked for it, the failed
-/// message to send again. The terminal is handed to the flow in its ordinary
-/// line mode, like an external editor; a credential is never printed.
-fn connect_in_session(
-    reader: &mut rune_term::input::KeyReader,
-    host: &SessionHost,
-    out: &LiveSink,
-    settings: &Settings,
-    paths: &Paths,
-    workspace: &Utf8Path,
-    provider: Option<&str>,
-) -> (Vec<String>, Option<String>) {
-    let flow = || -> Result<String> {
-        let entry = match provider {
-            Some(name) => crate::connect_flow::resolve_choice(name)
-                .ok_or_else(|| crate::connect_flow::unknown_provider(name))?,
-            None => crate::connect_flow::choose_provider()?,
-        };
-        crate::connect_flow::run(paths, settings, entry)
-    };
-    let connected = if host.accessible || !reader.is_active() {
-        flow()
-    } else {
-        let screen = {
-            let _frame = host
-                .frame
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            host.transcript_open
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-            let screen = TranscriptScreen(host);
-            host.show(b"\x1b[?1049h\x1b[0m\x1b[2J\x1b[H\x1b[?25h");
-            rune_term::modes::mark(|modes| modes.alternate_screen = true);
-            screen
-        };
-        let result = reader
-            .with_cooked_terminal(flow)
-            .unwrap_or_else(|err| Err(RuneError::from(err)));
-        drop(screen);
-        result
-    };
-    let name = match connected {
-        Ok(name) => name,
-        Err(err) if err.message() == "no provider was chosen" => {
-            return (vec![CONNECTION_UNCHANGED.to_owned()], None);
-        }
-        Err(err) => {
-            return (
-                vec![error_note(&err), CONNECTION_UNCHANGED.to_owned()],
-                None,
-            );
-        }
-    };
-    let reloaded = rune_core::config::load(
-        Some(&workspace.join(".rune.toml")),
-        Some(&paths.config_file(std::env::var("RUNE_CONFIG").ok().as_deref())),
-        &rune_core::config::EnvironmentOverrides::from_process(),
-    );
-    let same = reloaded.provider == settings.provider && reloaded.base_url == settings.base_url;
-    if !same {
-        return (
-            vec![format!(
-                "connected {name}; restart rune to use it (rune -c continues this conversation)"
-            )],
-            None,
-        );
-    }
-    match crate::provider_setup::configured_endpoint(&reloaded, paths) {
-        Ok(endpoint) => lock_value(&host.endpoint).credential = endpoint.credential,
-        Err(err) => return (vec![error_note(&err)], None),
-    }
-    let lines = vec![format!("connected {name}; the session uses the new key")];
-    let failed = lock_value(&host.last_failed).clone();
-    let Some((text, _)) = failed else {
-        return (lines, None);
-    };
-    let retry = confirm_choice(reader, host, out, "retry the failed message now?").unwrap_or(false);
-    (lines, retry.then_some(text))
 }
 
 /// Said when `/connect` changed nothing.
@@ -14597,6 +14692,8 @@ enum Step {
     Retry(String),
     /// Connect a provider, then maybe send the failed message again.
     Connect(Option<String>),
+    /// Go on with this model, named without the list.
+    UseModel(String),
     /// Put back files: undo, undo despite outside changes, or redo.
     Restore(RestoreAsk),
 }
@@ -16430,7 +16527,17 @@ pub fn prepare(
     crate::provider_setup::validate_controls(settings)?;
 
     let endpoint = crate::provider_setup::configured_endpoint(settings, paths)?;
+    assemble(settings, paths, workspace, resume, endpoint)
+}
 
+/// Builds the tools, rules and catalog a session runs with around an endpoint.
+fn assemble(
+    settings: &Settings,
+    paths: &Paths,
+    workspace: &Utf8Path,
+    resume: Option<SessionId>,
+    endpoint: Endpoint,
+) -> Result<SessionConfig> {
     let dialect = crate::provider_setup::dialect_for(&settings.provider);
 
     let questions = Arc::new(TerminalQuestions::default());
@@ -16470,6 +16577,9 @@ pub fn prepare(
         // rather than to nothing.
         rules,
         questions,
+        connected: true,
+        problem: None,
+        reload: None,
     })
 }
 
@@ -26735,6 +26845,9 @@ mod tests {
             rules: RuleSet::new(),
             questions: Arc::new(TerminalQuestions::default()),
             command_tool_notices: Vec::new(),
+            connected: true,
+            problem: None,
+            reload: None,
         }
     }
 
@@ -28144,6 +28257,7 @@ mod tests {
             ignored_reported: Mutex::new(std::collections::BTreeSet::new()),
             agent: Mutex::new(None),
             frozen_agent: Mutex::new(None),
+            setup: setup::Setup::new(true),
         }
     }
 

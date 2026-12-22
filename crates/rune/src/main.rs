@@ -28,6 +28,7 @@ mod completion;
 mod config_edit;
 mod config_lines;
 mod connect_flow;
+mod connections;
 mod context_watch;
 mod continue_turn;
 mod diagnostics;
@@ -223,6 +224,94 @@ fn has_prompt(launch: &Launch) -> bool {
     launch.args.iter().any(|text| !text.trim().is_empty())
 }
 
+/// Merges the configuration files with `env`, and reads the switches and the
+/// approvals that apply on top of them.
+fn load_settings(
+    paths: &Paths,
+    workspace: &Utf8Path,
+    env: &EnvironmentOverrides,
+) -> Result<Settings> {
+    let config_override = std::env::var("RUNE_CONFIG").ok();
+    let mut settings = config::load(
+        Some(&workspace.join(".rune.toml")),
+        Some(&paths.config_file(config_override.as_deref())),
+        env,
+    );
+    // A typo in a switch ends the run before any request.
+    settings.experiments =
+        rune_core::experiment::Experiments::from_lookup(|key| std::env::var(key).ok())?;
+    settings.apply_experiment_limits();
+    apply_project_rule_approval(paths, workspace, &mut settings)?;
+    Ok(settings)
+}
+
+/// Applies the command line, which sits above every file and environment layer.
+fn apply_flags(
+    launch: &Launch,
+    paths: &Paths,
+    workspace: &Utf8Path,
+    settings: &mut Settings,
+) -> Result<()> {
+    cli::apply_to_settings(launch, settings);
+    apply_limit_overrides(launch, settings)?;
+    if takes_agent(launch.command) {
+        agent_profiles::apply_launch(launch, paths, workspace, settings)?;
+    }
+    if launch.allow_unsandboxed {
+        settings.allow_unsandboxed = true;
+        settings
+            .sources
+            .record("allow_unsandboxed", Layer::CommandLine);
+    }
+    if launch.network {
+        settings.shell_network = true;
+        settings.sources.record("shell_network", Layer::CommandLine);
+    }
+    if launch.offline {
+        // Set on the settings rather than only recorded, so every endpoint a
+        // command builds carries the refusal rather than just the label.
+        settings.offline = true;
+        settings.sources.record("offline", Layer::CommandLine);
+    }
+    Ok(())
+}
+
+/// Loads the settings a session continues with on another connection.
+///
+/// Everything comes from where it came from at the start, flags included,
+/// except what decides the connection: that is what the user just chose, over
+/// a provider named by a flag or a variable when the process started.
+fn settings_for(
+    launch: &Launch,
+    paths: &Paths,
+    workspace: &Utf8Path,
+    chosen: &provider_setup::Selection,
+) -> Result<Settings> {
+    let mut env = EnvironmentOverrides::from_process();
+    env.provider = Some(chosen.provider.clone());
+    env.base_url.clone_from(&chosen.base_url);
+    env.model.clone_from(&chosen.model);
+    env.api_key_env.clone_from(&chosen.api_key_env);
+    let mut settings = load_settings(paths, workspace, &env)?;
+    let launch = Launch {
+        provider: None,
+        model: None,
+        ..launch.clone()
+    };
+    apply_flags(&launch, paths, workspace, &mut settings)?;
+    settings.base_url.clone_from(&chosen.base_url);
+    settings.api_key_env.clone_from(&chosen.api_key_env);
+    settings.anonymous = chosen.anonymous;
+    // An agent profile names a model for the provider it was written for.
+    if let Some(model) = &chosen.model
+        && settings.model != *model
+    {
+        settings.model.clone_from(model);
+        settings.context_window = None;
+    }
+    Ok(settings)
+}
+
 /// Runs a command that needs the resolved environment.
 fn run(launch: &Launch) -> Result<ExitCode> {
     let paths = Paths::from_process().require_absolute()?;
@@ -235,20 +324,7 @@ fn run(launch: &Launch) -> Result<ExitCode> {
         spec::spec_for(launch.command).map_or(spec::Requirements::FULL, |spec| spec.requirements);
 
     let mut settings = if requirements.config {
-        let config_override = std::env::var("RUNE_CONFIG").ok();
-        let config_file = paths.config_file(config_override.as_deref());
-        let env = EnvironmentOverrides::from_process();
-        let mut settings = config::load(
-            Some(&workspace.join(".rune.toml")),
-            Some(&config_file),
-            &env,
-        );
-        // A typo in a switch ends the run before any request.
-        settings.experiments =
-            rune_core::experiment::Experiments::from_lookup(|key| std::env::var(key).ok())?;
-        settings.apply_experiment_limits();
-        apply_project_rule_approval(&paths, &workspace, &mut settings)?;
-        settings
+        load_settings(&paths, &workspace, &EnvironmentOverrides::from_process())?
     } else {
         Settings::default()
     };
@@ -260,37 +336,13 @@ fn run(launch: &Launch) -> Result<ExitCode> {
 
     check_flag_values(launch, &settings, &paths)?;
 
-    // Command-line flags sit above every file and environment layer.
-    cli::apply_to_settings(launch, &mut settings);
-    apply_limit_overrides(launch, &mut settings)?;
-    if takes_agent(launch.command) {
-        agent_profiles::apply_launch(launch, &paths, &workspace, &mut settings)?;
-    }
+    apply_flags(launch, &paths, &workspace, &mut settings)?;
 
     // Output flags are accepted on either side of the command name, because
     // both `rune --json status` and `rune status --json` read naturally.
     let output_flags = OutputFlags {
         json: launch.json || launch.has_flag("--json"),
     };
-
-    if launch.allow_unsandboxed {
-        settings.allow_unsandboxed = true;
-        settings
-            .sources
-            .record("allow_unsandboxed", Layer::CommandLine);
-    }
-
-    if launch.network {
-        settings.shell_network = true;
-        settings.sources.record("shell_network", Layer::CommandLine);
-    }
-
-    if launch.offline {
-        // Set on the settings rather than only recorded, so every endpoint a
-        // command builds carries the refusal rather than just the label.
-        settings.offline = true;
-        settings.sources.record("offline", Layer::CommandLine);
-    }
 
     if takes_agent(launch.command) || matches!(launch.command, Command::Acp | Command::Review) {
         warn_about_configuration(&settings);
@@ -953,49 +1005,43 @@ fn first_line(text: &str) -> String {
 /// Runs the interactive session.
 ///
 /// A fresh install has no provider, and refusing to start would leave a user
-/// with a hint and no way forward from the command they just ran. When there is
-/// a terminal to answer, the connection flow runs first, so `rune` alone reaches
-/// a working session. A piped or machine invocation is not asked anything: the
-/// error it already gets names what to do.
+/// with a hint and no way forward from the command they just ran. With a
+/// terminal to answer, the session opens without a connection and sets one up
+/// from inside, so `rune` is the only command there is to know. A piped or
+/// machine invocation is not asked anything: the error it gets names what to do.
 fn run_interactive(
     settings: &Settings,
     paths: &Paths,
     workspace: &Utf8Path,
     launch: &Launch,
 ) -> Result<ExitCode> {
-    // A fresh install has no provider, and refusing to start would leave a user
-    // with a hint and no way forward from the command they just ran. When there
-    // is a terminal to answer, the connection flow runs first, so `rune` alone
-    // reaches a working session. A piped or machine invocation is not asked
-    // anything: the error it already gets names what to do.
     settings.require_valid_user_config()?;
     let mut settings = settings.clone();
-    if settings.provider == Provider::Unconfigured && interactive_stdin() && !launch.accessible {
-        // A terminal gets the guided flow; a pipe the numbered prompts.
-        if std::io::IsTerminal::is_terminal(&std::io::stdout()) {
-            if connect_flow::run_interactive_first(paths, &settings)?.is_none() {
-                return Ok(ExitCode::from(EXIT_OK));
-            }
-        } else {
-            let entry = connect_flow::choose_first_provider()?;
-            connect_flow::run(paths, &settings, entry)?;
-        }
-        // The flow writes the selection itself, so the only thing left is to
-        // read it back rather than patch the values in by hand: the session then
-        // runs on exactly what a later run would load.
-        settings = config::load(
-            Some(&workspace.join(".rune.toml")),
-            Some(&paths.config_file(std::env::var("RUNE_CONFIG").ok().as_deref())),
-            &EnvironmentOverrides::from_process(),
-        );
-        settings.experiments =
-            rune_core::experiment::Experiments::from_lookup(|key| std::env::var(key).ok())?;
-        settings.apply_experiment_limits();
-        apply_project_rule_approval(paths, workspace, &mut settings)?;
-        cli::apply_to_settings(launch, &mut settings);
-        agent_profiles::apply_launch(launch, paths, workspace, &mut settings)?;
-        // The connection flow has already named what it connected, so the
-        // session says only what it is doing next.
+    let drawn = std::io::IsTerminal::is_terminal(&std::io::stdout());
+    if settings.provider == Provider::Unconfigured
+        && interactive_stdin()
+        && !drawn
+        && !launch.accessible
+    {
+        // Keys can be read and nothing can be drawn, so the numbered questions
+        // come before the session.
+        let answers = &mut connect_flow::StandardInput;
+        let entry = connect_flow::choose_first_provider(answers)?;
+        let connected = connect_flow::run(paths, &settings, entry, answers)?;
+        // Read back rather than patched in by hand: the session then runs on
+        // exactly what a later run would load.
+        settings = settings_for(
+            launch,
+            paths,
+            workspace,
+            &provider_setup::Selection {
+                provider: connected.provider,
+                model: connected.model,
+                base_url: Some(connected.base_url),
+                api_key_env: settings.api_key_env.clone(),
+                anonymous: connected.anonymous,
+            },
+        )?;
         println!("starting a session");
     }
 
@@ -1009,8 +1055,21 @@ fn run_interactive(
         Some(target) => Some(session_log::resolve_target(target, paths, workspace)?),
         None => None,
     };
-    let mut config = session::prepare(&settings, paths, workspace, resume)?;
+    let answerable = interactive_stdin() && (drawn || launch.accessible);
+    let mut config = match session::prepare(&settings, paths, workspace, resume) {
+        Ok(config) => config,
+        // Without a provider, or without its key, the session itself is where
+        // one is connected.
+        Err(err) if answerable && session::can_open_unconnected(&settings, &err) => {
+            session::prepare_unconnected(&settings, paths, workspace, resume, &err)?
+        }
+        Err(err) => return Err(err),
+    };
     config.accessible = launch.accessible;
+    config.reload = Some({
+        let (launch, paths, workspace) = (launch.clone(), paths.clone(), workspace.to_owned());
+        Box::new(move |chosen| settings_for(&launch, &paths, &workspace, chosen))
+    });
     // `rune "fix the bug"` sends that first, and the session goes on from it.
     if launch.command == Command::Interactive && has_prompt(launch) {
         config.first_prompt = Some(launch.args.join(" "));
@@ -1211,17 +1270,18 @@ fn run_connect(
         search_service::connect(settings, paths, service, output.json)?;
         return Ok(ExitCode::from(EXIT_OK));
     }
+    let answers = &mut connect_flow::StandardInput;
     let named = launch
         .args
         .first()
         .map(|value| connect_flow::connection_name(value));
     if named.is_none() && !output.json {
         let entry = if settings.provider.is_configured() {
-            connect_flow::choose_provider()?
+            connect_flow::choose_provider(answers)?
         } else {
-            connect_flow::choose_first_provider()?
+            connect_flow::choose_first_provider(answers)?
         };
-        connect_flow::run(paths, settings, entry)?;
+        connect_flow::run(paths, settings, entry, answers)?;
         return Ok(ExitCode::from(EXIT_OK));
     }
 
@@ -1274,16 +1334,19 @@ fn run_connect(
         // someone to ask, which is the difference between connecting a
         // self-hosted endpoint and being told to go and edit a file.
         Err(err) if output.json => return Err(err),
-        Err(_) => connect_flow::ask_endpoint(&name)?,
+        Err(_) => connect_flow::ask_endpoint(&name, answers)?,
     };
 
+    // A machine caller is asked nothing.
+    let asked: Option<&mut dyn connect_flow::Answers> =
+        if output.json { None } else { Some(answers) };
     let connected = connect_flow::establish(
         paths,
         settings,
         &name,
         base_url,
         launch.model.as_deref(),
-        !output.json,
+        asked,
     )?;
     if output.json {
         let mut value = serde_json::json!({
@@ -2870,8 +2933,9 @@ fn run_acp(
     // the editor reconnects.
     if launch.has_flag("--login") {
         settings.require_valid_user_config()?;
-        let entry = connect_flow::choose_provider()?;
-        connect_flow::run(paths, settings, entry)?;
+        let answers = &mut connect_flow::StandardInput;
+        let entry = connect_flow::choose_provider(answers)?;
+        connect_flow::run(paths, settings, entry, answers)?;
         return Ok(ExitCode::from(EXIT_OK));
     }
     // A broken configuration or a setting the dialect cannot honour fails

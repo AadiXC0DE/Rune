@@ -215,13 +215,30 @@ rune completion fish > ~/.config/fish/completions/rune.fish
 rune completion powershell >> $PROFILE   # in PowerShell
 ```
 
-Then run `rune` in a terminal. A fresh install has no provider, so the first start
-asks for one. Providers whose API key is exported (`ANTHROPIC_API_KEY`,
-`OPENAI_API_KEY` and so on) and local model servers running at their usual
-address come first in the list, and Enter alone takes the first. To build the
-list Rune looks for the variables and opens a loopback connection to each local
-port; nothing is sent, and no provider is contacted before you pick it. Any
-other command that needs a provider says so and names how to connect one.
+Then run `rune` in a terminal. A fresh install has no provider, so the session opens
+without one and shows a list of providers under the prompt:
+
+- Providers whose API key is exported (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and so
+  on) and local model servers running at their usual address come first, and Enter
+  alone takes the first. To build the list Rune looks for the variables and opens a
+  loopback connection to each local port; nothing is sent, and no provider is
+  contacted before you pick it.
+- Then come six common providers, and `more` for the rest. Choosing one asks for its
+  key under the prompt, without showing it, and lists its models to check the key.
+- What you type meanwhile goes into the draft. A message you send before there is a
+  provider is kept there and is sent once you are connected. Commands such as `/help`
+  and `/theme` work without a provider.
+- Escape puts the list away and leaves the prompt. `/connect`, or sending a message,
+  brings it back.
+
+The same happens when the configured provider's key cannot be found, with the reason
+above the list. With `--accessible` the choice is a numbered question that starts by
+itself; an empty answer or `/cancel` leaves it, and any other command is run. A run
+without a terminal is asked nothing: it says what is missing and exits 1.
+
+`/connect NAME` connects a provider from inside a session, or replaces its key. The
+session then goes on with it: the conversation, approvals, undo, running commands
+and MCP servers stay, and no restart is needed.
 
 ```sh
 rune connect                # the same choice, without starting a session
@@ -229,9 +246,9 @@ rune doctor                 # check what your machine supports
 rune doctor --provider NAME # send one short tool call and report what works
 ```
 
-Running `connect` with no argument lists the providers and takes a choice, then
-asks for any required credential, so nothing has to be looked up first. Name one
-to skip the list:
+`rune connect` is for scripts, and for connecting before a session. With no argument
+it lists the common providers (`more` shows the rest) and takes a number or a name,
+then asks for any required credential. Name one to skip the list:
 
 ```sh
 rune connect anthropic
@@ -264,8 +281,29 @@ something to say about the choice, `note`.
 hold the values they set: comments, order and spacing stay. Connecting a different
 provider removes `api_key_env`, which names the previous provider's key.
 
-It runs again for each provider you add, and what you have connected is reported
-by `rune auth`. The models the endpoint serves are listed by `rune models`, which
+Every provider you connect stays available. `/model` in a session lists the models of
+all of them:
+
+- The model in use comes first, then the ones used last, then each provider's list,
+  with the context window and the price per million input and output tokens. What is
+  not known is called unknown. Type to narrow the list, by provider name too; an id
+  that is not listed is used as typed, on the provider in use.
+- Left and right change the reasoning effort within what the highlighted model takes.
+- The list opens on what each provider listed before and is updated as they answer.
+  One that is slow or does not answer is named under the list, and its earlier models
+  stay in it. Opening the list asks every connected provider for its models, with its
+  own key.
+- When a conversation has started, the list says that another model has to read all of
+  it again, and how large it is. A model of another provider continues the same
+  conversation there. Reasoning the earlier model wrote is not sent to it.
+- The choice applies at once and is saved, per provider, for the next session.
+- The last row adds a provider.
+
+`/model ID` does the same without the list, and moves to another connected provider when
+only that one is known to serve the id. The addresses, last models and last listings are kept in
+`connections.json` in the state directory, without keys.
+
+What you have connected is reported by `rune auth`. The models the endpoint serves are listed by `rune models`, which
 asks the endpoint rather than a table compiled into the binary, so a model
 released after this build still appears. Add `--offline` to report the configured
 model without contacting anything.
@@ -751,13 +789,13 @@ including `resume`, and does not load configuration or contact providers.
 
 Use `rune --accessible` for a screen reader transcript, or
 `rune --accessible resume last` to replay and continue a saved conversation.
-Configure a provider and model first. This mode keeps the terminal's line input:
+Without a provider it asks for one first, by number. This mode keeps the terminal's line input:
 Enter submits one line, and `/exit` or end of input quits. Replies are printed
 once after each turn, with explicit User, Assistant, Reasoning, Tool, and Notice
 labels. Output is append-only, without cursor controls, colours, live status
 rows, or menus. Permission prompts accept `yes` to run once and deny any other
-answer. Questions accept a numbered option or `/cancel`. `/model <id>` changes
-models; `/copy` points to terminal scrollback. Composer shortcuts and steering
+answer. Questions accept a numbered option or `/cancel`. `/model` lists models and
+`/model <id>` changes to one; `/copy` points to terminal scrollback. Composer shortcuts and steering
 while a turn runs belong to the default interactive mode.
 
 Select `rune --ascii`, set `RUNE_ASCII=true`, or set `ascii = true` in profile

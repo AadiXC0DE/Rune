@@ -1,0 +1,1044 @@
+//! One list of the models of every connected provider.
+//!
+//! The list opens at once on what is known: the models used last, and what each
+//! provider listed the last time it answered. Every provider is asked again
+//! meanwhile, each on its own thread, so one that is slow or down holds up
+//! nothing and is only named under the list.
+//!
+//! A model of the provider in use is chosen as before. One of another provider
+//! moves the session there through [`super::reconnect`].
+
+use rune_core::config::provider_key;
+use rune_net::catalog::ModelMetadata;
+use rune_term::input::Side;
+use rune_term::picker::Picker;
+
+use super::reconnect::{After, move_to};
+use super::setup::fitted;
+use super::*;
+use crate::connections::{Connections, Used};
+use crate::provider_setup::{self, CompatSource};
+
+/// How often the answers of the providers are looked at while some are due.
+const POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// How long a provider may take before the list says it is being waited for. A
+/// line that comes and goes at once only makes the list jump.
+const SLOW: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// The widest a model id is padded to, so one long id does not push what is
+/// said about every other one off the screen.
+const ID_COLUMN: usize = 40;
+
+/// The last row, which connects a provider that is not listed.
+const ADD: &str = "add a provider";
+
+/// What is known about a provider's list.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum State {
+    /// Asked, and not answered yet.
+    Asked,
+    /// It answered.
+    Listed,
+    /// It did not, for this reason; what is shown is older.
+    Failed(String),
+    /// Not asked, because the session is offline.
+    Offline,
+}
+
+/// One connected provider.
+struct Source {
+    /// Its settings key, which is also how it is named.
+    name: String,
+    settings: Settings,
+    models: Vec<ModelMetadata>,
+    state: State,
+    /// Whether `models` is only what this provider starts on, because it has
+    /// never listed any.
+    defaulted: bool,
+}
+
+impl Source {
+    /// The efforts a model takes here.
+    fn efforts(&self, model: &str) -> &'static [Effort] {
+        let (_, traits) = CompatSource::from_settings(&self.settings).resolve(model);
+        if traits.efforts.is_empty() {
+            provider_setup::dialect_for(&self.settings.provider)
+                .capabilities()
+                .efforts
+        } else {
+            traits.efforts
+        }
+    }
+
+    /// Whether requests stay on this machine.
+    fn is_local(&self) -> bool {
+        provider_setup::configured_base_url(&self.settings)
+            .is_some_and(|url| rune_net::transport::is_loopback_url(&url))
+    }
+
+    /// What has to be said about the list, if anything. `slow` says that it has
+    /// been waited for long enough to mention.
+    fn note(&self, slow: bool) -> Option<String> {
+        let name = &self.name;
+        let shown = if self.defaulted {
+            "showing the model it starts on"
+        } else if self.models.is_empty() {
+            "none are known from before"
+        } else {
+            "showing what it listed before"
+        };
+        // The reason comes last: it is the part that can be long.
+        match &self.state {
+            State::Asked if slow || self.models.is_empty() => {
+                Some(format!("asking {name} for its models..."))
+            }
+            State::Asked => None,
+            State::Listed => None,
+            State::Failed(why) => {
+                Some(format!("could not list models from {name}, {shown}: {why}"))
+            }
+            State::Offline => Some(format!("offline, so {name} was not asked; {shown}")),
+        }
+    }
+}
+
+/// One row of the list.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum Row {
+    /// A model, by the position of its provider.
+    Model {
+        source: usize,
+        id: String,
+    },
+    /// There is nothing to list, so an id has to be typed.
+    Empty,
+    Add,
+}
+
+/// Every connected provider, the one in use first, and the models used last.
+struct Models {
+    sources: Vec<Source>,
+    used: Vec<Used>,
+    /// The model in use, which the first provider serves.
+    current: String,
+    /// Its window and prices as the session has them.
+    current_window: Option<u64>,
+    current_prices: Option<rune_net::models_dev::Prices>,
+}
+
+impl Models {
+    /// Collects what is known without asking anyone.
+    fn known(host: &SessionHost, config: &Standing) -> Self {
+        let connections = Connections::load(&config.paths);
+        let mut sources: Vec<Source> = std::iter::once(config.settings.clone())
+            .chain(connections.others(&config.settings, &config.paths))
+            .map(|settings| {
+                let name = provider_key(&settings.provider);
+                let mut models = connections.models(&name).to_vec();
+                provider_setup::enrich_from_cache(&settings, &config.paths, &mut models);
+                Source {
+                    name,
+                    settings,
+                    models,
+                    state: State::Asked,
+                    defaulted: false,
+                }
+            })
+            .collect();
+        for source in &mut sources {
+            if source.settings.offline && !source.is_local() {
+                source.state = State::Offline;
+                source.offer_default(&config.paths);
+            }
+        }
+        let window = host
+            .context_limit
+            .load(std::sync::atomic::Ordering::Relaxed);
+        Self {
+            sources,
+            used: connections.used().to_vec(),
+            current: host.model_name(),
+            current_window: (window > 0).then_some(window),
+            current_prices: *lock_value(&host.prices),
+        }
+    }
+
+    /// Returns what is known about a model of a provider.
+    fn entry(&self, source: usize, id: &str) -> Option<&ModelMetadata> {
+        self.sources
+            .get(source)?
+            .models
+            .iter()
+            .find(|model| model.id == id)
+    }
+
+    fn is_current(&self, source: usize, id: &str) -> bool {
+        source == 0 && id == self.current
+    }
+
+    /// The rows in the order they are shown: the model in use, the ones used
+    /// last, then each provider's list.
+    fn rows(&self) -> Vec<Row> {
+        let mut rows: Vec<Row> = Vec::new();
+        let mut add = |source: usize, id: &str| {
+            let row = Row::Model {
+                source,
+                id: id.to_owned(),
+            };
+            if !id.trim().is_empty() && !rows.contains(&row) {
+                rows.push(row);
+            }
+        };
+        // Nothing to offer from the provider in use: it knows no model, and one
+        // that says so has no current one either.
+        let nothing = self.sources.first().is_none_or(|source| {
+            source.models.is_empty()
+                && (source.state == State::Listed || self.current.trim().is_empty())
+        });
+        if !nothing {
+            add(0, &self.current);
+        }
+        for used in &self.used {
+            let Some(at) = self
+                .sources
+                .iter()
+                .position(|source| source.name == used.provider)
+            else {
+                continue;
+            };
+            // One that is no longer listed would be refused.
+            let known = self.sources.get(at).is_some_and(|source| {
+                source.state != State::Listed || self.entry(at, &used.model).is_some()
+            });
+            if known {
+                add(at, &used.model);
+            }
+        }
+        for (at, source) in self.sources.iter().enumerate() {
+            for model in &source.models {
+                add(at, &model.id);
+            }
+        }
+        if nothing {
+            rows.insert(0, Row::Empty);
+        }
+        rows.push(Row::Add);
+        rows
+    }
+
+    /// What a row shows in `width` columns. The id comes first, because it is
+    /// what is looked for; the rest is left out from the end when it does not
+    /// fit whole.
+    fn text(&self, row: &Row, id_width: usize, name_width: usize, width: usize) -> String {
+        let (source, id) = match row {
+            Row::Empty => return "type a model id".to_owned(),
+            Row::Add => return ADD.to_owned(),
+            Row::Model { source, id } => (*source, id),
+        };
+        let entry = self.entry(source, id);
+        let current = self.is_current(source, id);
+        let window = if current { self.current_window } else { None }
+            .or_else(|| entry.and_then(|entry| entry.context_window));
+        let prices = if current { self.current_prices } else { None }
+            .or_else(|| entry.and_then(|entry| entry.prices));
+        let name = transcript::sanitize(&self.label(source, id));
+        let mut parts: Vec<String> = Vec::new();
+        if self.sources.len() > 1 {
+            let provider = self
+                .sources
+                .get(source)
+                .map_or("", |source| source.name.as_str());
+            parts.push(format!("{provider:<name_width$}"));
+        }
+        parts.push(window.map_or_else(
+            || "unknown context".to_owned(),
+            |window| {
+                format!(
+                    "{:<15}",
+                    format!("{} context", footer::format_tokens(window))
+                )
+            },
+        ));
+        parts.push(match prices {
+            Some(prices) => format!(
+                "${} in, ${} out",
+                dollars(prices.input),
+                dollars(prices.output)
+            ),
+            None if self.sources.get(source).is_some_and(Source::is_local) => "local".to_owned(),
+            None => "unknown price".to_owned(),
+        });
+        let mut text = format!("{name:<id_width$}");
+        for part in parts {
+            let wider = rune_term::width::str_width(&text)
+                .saturating_add(2)
+                .saturating_add(rune_term::width::str_width(&part));
+            if wider > width {
+                break;
+            }
+            let _ = write!(text, "  {part}");
+        }
+        text.truncate(text.trim_end().len());
+        text
+    }
+
+    /// A model's id, marked when it is the one in use.
+    fn label(&self, source: usize, id: &str) -> String {
+        if self.is_current(source, id) {
+            format!("{id} (current)")
+        } else {
+            id.to_owned()
+        }
+    }
+
+    /// Builds the list, narrowed to `query`, for a terminal of `width` columns.
+    fn picker(&self, rows: &[Row], query: &str, width: usize) -> Picker {
+        let widest = |of: &dyn Fn(&Row) -> usize| rows.iter().map(of).max().unwrap_or_default();
+        let id_width = widest(&|row| match row {
+            Row::Model { source, id } => self.label(*source, id).chars().count(),
+            _ => 0,
+        })
+        .min(ID_COLUMN);
+        let name_width = self
+            .sources
+            .iter()
+            .map(|source| source.name.len())
+            .max()
+            .unwrap_or_default();
+        let items = rows
+            .iter()
+            // Two columns go to the mark of the highlighted row.
+            .map(|row| self.text(row, id_width, name_width, width.saturating_sub(2)))
+            .collect();
+        let title = match self.sources.as_slice() {
+            [only] => format!("models from {} (prices per million tokens)", only.name),
+            all => format!(
+                "models from {} providers (prices per million tokens)",
+                all.len()
+            ),
+        };
+        let mut picker = Picker::new(title, items, rune_term::picker::DEFAULT_WINDOW).with_fuzzy();
+        let sought = query.trim().to_lowercase();
+        let several = self.sources.len() > 1;
+        picker.set_haystack(
+            rows.iter()
+                .map(|row| match row {
+                    Row::Model { source, id } => {
+                        let provider = self.sources.get(*source).filter(|_| several);
+                        format!(
+                            "{id} {}",
+                            provider.map_or("", |source| source.name.as_str())
+                        )
+                    }
+                    // Found by its own words and never by a few letters of
+                    // them, which could be the start of an id.
+                    Row::Add if ADD.contains(&sought) => ADD.to_owned(),
+                    Row::Add | Row::Empty => String::new(),
+                })
+                .collect(),
+        );
+        picker.set_query(query);
+        picker
+    }
+}
+
+impl Source {
+    /// Offers the model this provider starts on when it has listed nothing.
+    fn offer_default(&mut self, paths: &Paths) {
+        if self.models.is_empty() {
+            self.models = provider_setup::catalog_without_listing(&self.settings).models;
+            self.defaulted = !self.models.is_empty();
+            provider_setup::enrich_from_cache(&self.settings, paths, &mut self.models);
+        }
+    }
+}
+
+/// A price in dollars, without the zeros nobody reads.
+fn dollars(micro: u64) -> String {
+    let whole = micro.checked_div(1_000_000).unwrap_or_default();
+    let part = micro.checked_rem(1_000_000).unwrap_or_default();
+    if part == 0 {
+        return whole.to_string();
+    }
+    let part = format!("{part:06}");
+    format!("{whole}.{:0<2}", part.trim_end_matches('0'))
+}
+
+/// Which model was picked, and with which effort.
+struct Chosen {
+    row: Row,
+    /// The level the user moved to, when they did.
+    effort: Option<Effort>,
+}
+
+/// The level a model would run at, and what the arrows chose.
+struct Level {
+    wanted: Effort,
+    /// Whether an arrow was used. Until then the level is the model's own.
+    moved: bool,
+}
+
+impl Level {
+    /// Moves to the next or the previous level a model takes.
+    fn step(&mut self, efforts: &[Effort], side: Side) {
+        if efforts.is_empty() {
+            return;
+        }
+        let at = efforts
+            .iter()
+            .position(|effort| *effort == rune_net::compat::clamp_effort(self.wanted, efforts))
+            .unwrap_or_default();
+        let next = match side {
+            Side::Left => at.saturating_sub(1),
+            Side::Right => at.saturating_add(1).min(efforts.len().saturating_sub(1)),
+        };
+        if let Some(effort) = efforts.get(next) {
+            self.wanted = *effort;
+            self.moved = true;
+        }
+    }
+}
+
+/// Where the model picker led.
+pub(super) enum Picked {
+    /// Left without a choice.
+    Nothing,
+    /// Another model of the provider in use, already applied.
+    Here,
+    /// The user wants a provider that is not connected yet.
+    Add,
+    /// A model of another provider.
+    Elsewhere(After),
+}
+
+/// Lets the user pick a model from every connected provider.
+///
+/// A choice is applied to this session and written to the configuration, so the
+/// next one starts on it.
+pub(super) fn choose(
+    reader: &mut rune_term::input::KeyReader,
+    host: &SessionHost,
+    out: &LiveSink,
+    config: &Standing,
+) -> Result<Picked> {
+    let mut models = Models::known(host, config);
+    let (send, answers) = mpsc::channel();
+    for (at, source) in models.sources.iter_mut().enumerate() {
+        if source.state != State::Asked {
+            continue;
+        }
+        let (send, settings, paths) = (send.clone(), source.settings.clone(), config.paths.clone());
+        let asked = std::thread::Builder::new()
+            .name("list-models".to_owned())
+            .spawn(move || {
+                let listed =
+                    provider_setup::fetch_catalog_quickly(&settings, &paths, MODEL_PICKER_TIMEOUT);
+                if let Ok(catalog) = &listed {
+                    crate::connections::remember_models(&paths, &settings, &catalog.models);
+                }
+                let _ = send.send((at, listed));
+            });
+        if let Err(err) = asked {
+            source.state = State::Failed(err.to_string());
+        }
+    }
+    drop(send);
+
+    reader.set_side_keys(true);
+    let chosen =
+        reader.with_temporary_line(|query| pick(query, host, out, config, &mut models, &answers));
+    reader.set_side_keys(false);
+    let Some(chosen) = chosen? else {
+        return Ok(Picked::Nothing);
+    };
+    let (source, id) = match chosen.row {
+        Row::Add => return Ok(Picked::Add),
+        Row::Empty => return Ok(Picked::Nothing),
+        Row::Model { source, id } => (source, id),
+    };
+    let entry = models.entry(source, &id).cloned();
+    if source == 0 {
+        *lock_value(&host.model_ids) = models.sources.first().map_or_else(Vec::new, |source| {
+            source.models.iter().map(|model| model.id.clone()).collect()
+        });
+        use_here(host, out, config, &id, entry.as_ref())?;
+        if let Some(effort) = chosen.effort {
+            let line = set_effort(host, Some(effort.as_str()));
+            let mut sink = LockedSink {
+                stream: Arc::clone(out),
+            };
+            flush_lines(host, &mut sink, &[line])?;
+        }
+        return Ok(Picked::Here);
+    }
+    let Some(target) = models.sources.get(source) else {
+        return Ok(Picked::Nothing);
+    };
+    Ok(Picked::Elsewhere(go_elsewhere(
+        host,
+        config,
+        &target.settings,
+        &id,
+        entry,
+        chosen.effort,
+    )))
+}
+
+/// Runs the list until a row is taken or it is left.
+fn pick(
+    query: &mut rune_term::input::KeyReader,
+    host: &SessionHost,
+    out: &LiveSink,
+    config: &Standing,
+    models: &mut Models,
+    answers: &mpsc::Receiver<(usize, Result<rune_net::catalog::Catalog>)>,
+) -> Result<Option<Chosen>> {
+    let marker = rune_term::shell::prompt();
+    let mut level = Level {
+        wanted: host.effective_effort().1,
+        moved: false,
+    };
+    let mut rows = models.rows();
+    let mut width = usize::from(host.width()).saturating_sub(1);
+    let mut picker = models.picker(&rows, "", width);
+    // Until a key moves it, the highlight is on the first row, whatever
+    // arrives; after that it stays on the model it was put on.
+    let mut moved = false;
+    let mut changed = true;
+    let opened = std::time::Instant::now();
+    let mut slow = false;
+    loop {
+        if !slow && opened.elapsed() >= SLOW {
+            slow = true;
+            changed = true;
+        }
+        let mut arrived = false;
+        while let Ok((at, listed)) = answers.try_recv() {
+            arrived = true;
+            if let Some(source) = models.sources.get_mut(at) {
+                match listed {
+                    Ok(catalog) => {
+                        source.models = catalog.models;
+                        source.defaulted = false;
+                        source.state = State::Listed;
+                    }
+                    Err(err) => {
+                        source.state = State::Failed(err.message().to_owned());
+                        source.offer_default(&config.paths);
+                    }
+                }
+            }
+        }
+        host.refresh_size();
+        let now = usize::from(host.width()).saturating_sub(1);
+        if arrived || now != width {
+            width = now;
+            let on = picker
+                .selected()
+                .and_then(|_| rows.get(picker.cursor()))
+                .cloned();
+            rows = models.rows();
+            picker = models.picker(&rows, query.line(), width);
+            if moved
+                && let Some(on) = on
+                && let Some(at) = picker
+                    .matches()
+                    .iter()
+                    .position(|index| rows.get(*index) == Some(&on))
+            {
+                picker.to(at);
+            }
+        }
+
+        let highlighted = picker.selected().and_then(|_| rows.get(picker.cursor()));
+        // An id nobody lists is used as typed, on the provider in use.
+        let typed = if highlighted.is_none() {
+            match rune_net::catalog::Catalog::default().choose(picker.query()) {
+                rune_net::catalog::ModelChoice::One(id) => Some(id),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        // Looking for answers is not a reason to draw the same list again.
+        if changed || arrived {
+            let menu = menu(
+                host,
+                models,
+                &mut picker,
+                highlighted,
+                typed.as_deref(),
+                &level,
+                slow,
+            );
+            draw_prompt(query, host, out, &menu, marker, None)?;
+        }
+
+        let due = models
+            .sources
+            .iter()
+            .any(|source| source.state == State::Asked);
+        let key = if due {
+            query.poll_key(host.resize_wait().map_or(POLL, |wait| wait.min(POLL)))
+        } else {
+            next_key(query, host)
+        };
+        // Without a key, only a size that is settling or has settled counts.
+        changed = key.is_some() || !due || host.resize_wait().is_some();
+        let Some(key) = key else {
+            continue;
+        };
+        match key {
+            KeyAction::Suspend => suspend_session(host, out)?,
+            KeyAction::Submit | KeyAction::Complete => {
+                let row = highlighted
+                    .cloned()
+                    .or(typed.map(|id| Row::Model { source: 0, id }));
+                match row {
+                    None | Some(Row::Empty) => {}
+                    Some(row) => {
+                        return Ok(Some(Chosen {
+                            row,
+                            effort: level.moved.then_some(level.wanted),
+                        }));
+                    }
+                }
+            }
+            KeyAction::Interrupt | KeyAction::Cancel | KeyAction::Escape => return Ok(None),
+            KeyAction::Up => {
+                picker.up();
+                moved = true;
+            }
+            KeyAction::Down => {
+                picker.down();
+                moved = true;
+            }
+            KeyAction::Transcript => view_transcript(query, host)?,
+            KeyAction::ExternalEditor | KeyAction::HistorySearch => {}
+            _ => {
+                if let Some(side) = query.take_side() {
+                    if let Some(Row::Model { source, id }) = highlighted
+                        && let Some(source) = models.sources.get(*source)
+                    {
+                        level.step(source.efforts(id), side);
+                    }
+                } else if query.line() != picker.query() {
+                    picker = models.picker(&rows, query.line(), width);
+                    moved = false;
+                }
+            }
+        }
+    }
+}
+
+/// The rows drawn under the query: the list, and what is worth knowing before
+/// Enter is pressed.
+fn menu(
+    host: &SessionHost,
+    models: &Models,
+    picker: &mut Picker,
+    highlighted: Option<&Row>,
+    typed: Option<&str>,
+    level: &Level,
+    slow: bool,
+) -> Vec<String> {
+    let room = host.menu_room();
+    let width = usize::from(host.width()).saturating_sub(1).max(1);
+    let theme = host.theme();
+    let dim = theme.sgr(Slot::Dim, host.depth);
+    let mut notes: Vec<String> = models
+        .sources
+        .iter()
+        .filter_map(|source| source.note(slow))
+        .collect();
+    // Two are enough to say that something is missing.
+    if notes.len() > 2 {
+        let more = notes.len().saturating_sub(1);
+        notes.truncate(1);
+        notes.push(format!("and {more} more providers have not listed theirs"));
+    }
+    notes.extend(switch_note(host, models, highlighted));
+    if let Some(Row::Model { source, id }) = highlighted
+        && let Some(source) = models.sources.get(*source)
+    {
+        notes.push(effort_note(source.efforts(id), level));
+    }
+    // The list needs at least three rows of its own beside its title and keys.
+    let spare = room.saturating_sub(5);
+    notes.truncate(spare);
+    let mut rows = picker_menu(picker, &theme, host.depth, room.saturating_sub(notes.len()));
+    if let Some(id) = typed
+        && let Some(row) = rows.get_mut(usize::from(room >= 4))
+    {
+        *row = format!("> use {id} (not listed)");
+    }
+    let keys = if room >= 4 { rows.pop() } else { None };
+    rows.extend(notes.iter().map(|note| styled(&dim, note)));
+    rows.extend(keys);
+    fitted(rows, width)
+}
+
+/// The effort line under the list.
+fn effort_note(efforts: &[Effort], level: &Level) -> String {
+    if efforts.is_empty() {
+        return "this model takes no effort setting".to_owned();
+    }
+    let effort = rune_net::compat::clamp_effort(level.wanted, efforts);
+    format!("effort {effort}; left/right changes it")
+}
+
+/// Says what choosing the highlighted model costs and does, when it is not the
+/// one in use.
+fn switch_note(host: &SessionHost, models: &Models, highlighted: Option<&Row>) -> Option<String> {
+    let Some(Row::Model { source, id }) = highlighted else {
+        return None;
+    };
+    if models.is_current(*source, id) {
+        return None;
+    }
+    let provider = models.sources.get(*source)?;
+    let started = lock_value(&host.transcript)
+        .iter()
+        .any(|entry| entry.speaker == transcript::Speaker::User);
+    match (started, *source) {
+        (false, 0) => None,
+        (false, _) => Some(format!("this session moves to {}", provider.name)),
+        (true, 0) => Some(format!(
+            "the next message pays for the whole conversation again, {}",
+            conversation_size(host)
+        )),
+        (true, _) => Some(format!(
+            "this conversation continues on {}; the next message pays for all of it again, {}",
+            provider.name,
+            conversation_size(host)
+        )),
+    }
+}
+
+/// How much a model that has not seen the conversation has to read.
+fn conversation_size(host: &SessionHost) -> String {
+    let used = host.context_used.load(std::sync::atomic::Ordering::Relaxed);
+    format!("about {} tokens", footer::format_tokens(used))
+}
+
+/// Applies a model of the provider in use and saves it as its default.
+fn use_here(
+    host: &SessionHost,
+    out: &LiveSink,
+    config: &Standing,
+    chosen: &str,
+    entry: Option<&ModelMetadata>,
+) -> Result<()> {
+    // The catalog is where a model's capacity is declared, so the window that
+    // travels with the choice is the one the endpoint reported for it rather
+    // than a number invented for it.
+    *lock_value(&host.model_vision) = known_vision(entry);
+    let resolved = crate::model_limits::resolve(&config.settings, &config.paths, chosen, entry);
+    host.set_model(
+        chosen,
+        resolved.context_window,
+        resolved.max_output,
+        entry.and_then(|model| model.prices),
+    );
+    // Written after the change takes effect, so a failed write cannot leave the
+    // session on a model the file does not name.
+    let selection = provider_setup::Selection {
+        provider: provider_key(&config.settings.provider),
+        model: Some(chosen.to_owned()),
+        ..provider_setup::Selection::default()
+    };
+    let saved = provider_setup::save_selection(&config.paths, &selection);
+    let mut used = config.settings.clone();
+    chosen.clone_into(&mut used.model);
+    crate::connections::remember(&config.paths, &used);
+    let mut sink = LockedSink {
+        stream: Arc::clone(out),
+    };
+    report_model_choice(host, &mut sink, chosen, saved.err().as_ref())
+}
+
+/// Moves the session to a model of another connected provider.
+fn go_elsewhere(
+    host: &SessionHost,
+    config: &Standing,
+    target: &Settings,
+    id: &str,
+    entry: Option<ModelMetadata>,
+    effort: Option<Effort>,
+) -> After {
+    let selection = crate::connect_flow::selection(target, Some(id.to_owned()));
+    let name = &selection.provider;
+    let started = lock_value(&host.transcript)
+        .iter()
+        .any(|entry| entry.speaker == transcript::Speaker::User);
+    let mut line = if started {
+        format!("model set to {id} on {name}; this conversation continues there")
+    } else {
+        format!("model set to {id} on {name}")
+    };
+    let mut to = match move_to(host, config, &selection, entry, effort, Vec::new()) {
+        After::Move(to) => to,
+        other => return other,
+    };
+    // Saved once the way there is known to work.
+    if let Err(err) = provider_setup::save_selection(&config.paths, &selection) {
+        let _ = write!(
+            line,
+            "; it could not be saved for the next session: {}",
+            err.message()
+        );
+    }
+    to.say(line);
+    After::Move(to)
+}
+
+/// The connected provider that is known to serve `model`, when the one in use
+/// is not, with what it said about it.
+fn elsewhere(
+    host: &SessionHost,
+    config: &Standing,
+    model: &str,
+) -> Option<(Settings, ModelMetadata)> {
+    let connections = Connections::load(&config.paths);
+    let serves = |settings: &Settings| {
+        connections
+            .models(&provider_key(&settings.provider))
+            .iter()
+            .find(|listed| listed.id == model)
+            .cloned()
+    };
+    if model == host.model_name() || serves(&config.settings).is_some() {
+        return None;
+    }
+    connections
+        .others(&config.settings, &config.paths)
+        .into_iter()
+        .find_map(|target| {
+            let entry = serves(&target)?;
+            Some((target, entry))
+        })
+}
+
+/// Whether a model named without the list belongs to another provider.
+pub(super) fn is_elsewhere(host: &SessionHost, config: &Standing, model: &str) -> bool {
+    elsewhere(host, config, model).is_some()
+}
+
+/// Moves to the connected provider that serves a model named without the list.
+pub(super) fn named_elsewhere(host: &SessionHost, config: &Standing, model: &str) -> Option<After> {
+    let (target, mut entry) = elsewhere(host, config, model)?;
+    provider_setup::enrich_from_cache(&target, &config.paths, std::slice::from_mut(&mut entry));
+    Some(go_elsewhere(
+        host,
+        config,
+        &target,
+        model,
+        Some(entry),
+        None,
+    ))
+}
+
+/// The list as lines, for a session that reads whole lines: what is known now,
+/// without waiting for anyone.
+pub(super) fn as_lines(host: &SessionHost, config: &Standing) -> Vec<String> {
+    const SHOWN: usize = 20;
+
+    let models = Models::known(host, config);
+    let rows: Vec<Row> = models
+        .rows()
+        .into_iter()
+        .filter(|row| matches!(row, Row::Model { .. }))
+        .collect();
+    let mut lines: Vec<String> = rows
+        .iter()
+        .take(SHOWN)
+        .map(|row| models.text(row, 0, 0, usize::MAX))
+        .collect();
+    let left = rows.len().saturating_sub(SHOWN);
+    if left > 0 {
+        lines.push(format!(
+            "and {left} more; rune models lists all of a provider's"
+        ));
+    }
+    lines.push(
+        "use /model <id>; rune models lists model ids, and /connect adds a provider".to_owned(),
+    );
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source(name: &str, models: &[&str], state: State) -> Source {
+        Source {
+            name: name.to_owned(),
+            settings: Settings {
+                provider: rune_core::config::parse_provider(name),
+                base_url: Some("https://example.invalid/v1".to_owned()),
+                ..Settings::default()
+            },
+            models: models.iter().map(|id| ModelMetadata::new(*id)).collect(),
+            state,
+            defaulted: false,
+        }
+    }
+
+    fn models(sources: Vec<Source>, used: &[(&str, &str)], current: &str) -> Models {
+        Models {
+            sources,
+            used: used
+                .iter()
+                .map(|(provider, model)| Used {
+                    provider: (*provider).to_owned(),
+                    model: (*model).to_owned(),
+                })
+                .collect(),
+            current: current.to_owned(),
+            current_window: None,
+            current_prices: None,
+        }
+    }
+
+    fn ids(models: &Models) -> Vec<String> {
+        models
+            .rows()
+            .iter()
+            .map(|row| match row {
+                Row::Model { source, id } => format!("{}/{id}", models.sources[*source].name),
+                Row::Empty => "empty".to_owned(),
+                Row::Add => "add".to_owned(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_model_in_use_comes_first_then_the_recent_ones() {
+        let all = models(
+            vec![
+                source("groq", &["a", "b", "c"], State::Listed),
+                source("mistral", &["x", "y"], State::Asked),
+            ],
+            &[("mistral", "y"), ("groq", "gone"), ("groq", "b")],
+            "c",
+        );
+        assert_eq!(
+            ids(&all),
+            [
+                "groq/c",
+                "mistral/y",
+                "groq/b",
+                "groq/a",
+                "mistral/x",
+                "add"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_provider_without_models_asks_for_an_id() {
+        let all = models(vec![source("ollama", &[], State::Listed)], &[], "old");
+        assert_eq!(ids(&all), ["empty", "add"]);
+        // Before the first answer, Enter has nothing to choose by accident.
+        let asked = models(vec![source("ollama", &[], State::Asked)], &[], "");
+        assert_eq!(ids(&asked), ["empty", "add"]);
+        let rows = all.rows();
+        let mut picker = all.picker(&rows, "qwen3:", 80);
+        assert!(picker.selected().is_none(), "an id was taken for a row");
+        picker = all.picker(&rows, "add", 80);
+        assert_eq!(picker.selected(), Some(ADD));
+    }
+
+    #[test]
+    fn what_is_not_known_is_said_and_never_shown_as_zero() {
+        let mut known = source("groq", &["a", "b"], State::Listed);
+        known.models[0].context_window = Some(200_000);
+        known.models[0].prices = Some(rune_net::models_dev::Prices {
+            input: 3_000_000,
+            output: 280_000,
+            cache_read: None,
+            cache_write: None,
+            off_peak: None,
+            schedule: None,
+        });
+        let all = models(vec![known], &[], "b");
+        let text = |id: &str, width: usize| {
+            all.text(
+                &Row::Model {
+                    source: 0,
+                    id: id.to_owned(),
+                },
+                12,
+                0,
+                width,
+            )
+        };
+        assert_eq!(
+            text("a", 80),
+            "a             200.0k context   $3 in, $0.28 out"
+        );
+        assert_eq!(
+            text("b", 80),
+            "b (current)   unknown context  unknown price"
+        );
+        // What does not fit is left out whole.
+        assert_eq!(text("b", 32), "b (current)   unknown context");
+        assert_eq!(text("b", 20), "b (current)");
+    }
+
+    #[test]
+    fn a_failing_provider_is_named_with_what_is_shown_instead() {
+        let failed = State::Failed("connection refused".to_owned());
+        assert_eq!(
+            source("groq", &["a"], failed.clone())
+                .note(false)
+                .as_deref(),
+            Some(
+                "could not list models from groq, showing what it listed before: connection refused"
+            )
+        );
+        assert!(source("groq", &["a"], State::Listed).note(true).is_none());
+        // One that has just been asked is not worth a line yet.
+        let asked = source("groq", &["a"], State::Asked);
+        assert_eq!(asked.note(false), None);
+        assert_eq!(
+            asked.note(true).as_deref(),
+            Some("asking groq for its models...")
+        );
+    }
+
+    #[test]
+    fn the_arrows_stay_within_what_the_model_takes() {
+        let efforts = [Effort::Low, Effort::Medium, Effort::High];
+        let mut level = Level {
+            wanted: Effort::Medium,
+            moved: false,
+        };
+        level.step(&efforts, Side::Right);
+        level.step(&efforts, Side::Right);
+        assert_eq!(level.wanted, Effort::High);
+        for _ in 0..4 {
+            level.step(&efforts, Side::Left);
+        }
+        assert_eq!(level.wanted, Effort::Low);
+        assert!(level.moved);
+        assert_eq!(
+            effort_note(&[], &level),
+            "this model takes no effort setting"
+        );
+    }
+
+    #[test]
+    fn prices_read_as_a_person_writes_them() {
+        for (micro, text) in [
+            (3_000_000, "3"),
+            (280_000, "0.28"),
+            (1_500_000, "1.50"),
+            (75_000, "0.075"),
+            (0, "0"),
+        ] {
+            assert_eq!(dollars(micro), text);
+        }
+    }
+}

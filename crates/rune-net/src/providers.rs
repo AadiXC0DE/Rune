@@ -134,7 +134,7 @@ impl KnownProvider {
 pub const KNOWN_PROVIDERS: &[KnownProvider] = &[
     KnownProvider {
         name: "anthropic",
-        summary: "an Anthropic API key (Claude models)",
+        summary: "a Claude API key, from Anthropic",
         base_url: Some("https://api.anthropic.com"),
         key_variable: Some("ANTHROPIC_API_KEY"),
         credential: CredentialKind::ApiKey,
@@ -374,6 +374,23 @@ pub const KNOWN_PROVIDERS: &[KnownProvider] = &[
     },
 ];
 
+/// The providers a person who is new to this most likely has, in the order they
+/// are offered. The rest of the table is one step further, so a first choice is
+/// short enough to read.
+pub const COMMON_PROVIDERS: [&str; 6] = [
+    "anthropic",
+    "openai",
+    "gemini",
+    "openrouter",
+    "deepseek",
+    "ollama",
+];
+
+/// Returns the entries of [`COMMON_PROVIDERS`].
+pub fn common() -> impl Iterator<Item = &'static KnownProvider> {
+    COMMON_PROVIDERS.iter().filter_map(|name| lookup(name))
+}
+
 /// Agent name sent when a provider asks its clients to identify themselves.
 ///
 /// A provider that routes or rate-limits by client asks for a name of its own
@@ -518,9 +535,51 @@ pub fn render_choices() -> String {
     out.trim_end().to_owned()
 }
 
+/// Renders the providers most people have, each with the number it is chosen
+/// by. The number is the position in the whole table, so it means the same
+/// provider in the short list, the full one and on the command line.
+#[must_use]
+pub fn render_common() -> String {
+    use std::fmt::Write as _;
+
+    let width = common().map(|entry| entry.name.len()).max().unwrap_or(0);
+    let mut out = String::new();
+    for entry in common() {
+        let number = KNOWN_PROVIDERS
+            .iter()
+            .position(|known| known.name == entry.name)
+            .unwrap_or_default()
+            .saturating_add(1);
+        let _ = writeln!(
+            out,
+            "{number:>3}. {:<width$}  {}",
+            entry.name, entry.summary
+        );
+    }
+    out.trim_end().to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_short_list_names_real_entries_by_their_own_numbers() {
+        assert_eq!(common().count(), COMMON_PROVIDERS.len());
+        let rendered = render_common();
+        for entry in common() {
+            let number = KNOWN_PROVIDERS
+                .iter()
+                .position(|known| known.name == entry.name)
+                .expect("listed")
+                + 1;
+            assert!(
+                rendered.contains(&format!("{number}. {}", entry.name)),
+                "{rendered}"
+            );
+            assert!(render_choices().contains(&format!("{number}. {}", entry.name)));
+        }
+    }
 
     #[test]
     fn every_named_provider_is_unique_and_implemented() {
@@ -797,7 +856,7 @@ mod tests {
         assert!(at.windows(2).all(|pair| pair[0] < pair[1]), "{rendered}");
 
         assert!(
-            rendered.contains("  1. anthropic    an Anthropic API key (Claude models)\n"),
+            rendered.contains("  1. anthropic    a Claude API key, from Anthropic\n"),
             "{rendered}"
         );
         assert!(

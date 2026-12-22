@@ -24,12 +24,12 @@ fn scenario(name: &str) {
 }
 
 #[test]
-fn a_first_start_connects_by_choosing_in_pickers() {
+fn a_first_start_connects_from_inside_the_session() {
     scenario("first");
 }
 
 #[test]
-fn escape_at_the_first_picker_leaves_without_writing() {
+fn escape_puts_the_card_away_without_writing_or_quitting() {
     scenario("leave");
 }
 
@@ -39,7 +39,7 @@ fn enter_alone_starts_a_session_on_an_exported_key() {
 }
 
 #[test]
-fn an_endpoint_that_does_not_answer_leads_back_to_the_list() {
+fn an_endpoint_that_does_not_answer_leads_back_to_the_card() {
     scenario("again");
 }
 

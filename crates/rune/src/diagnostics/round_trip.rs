@@ -142,14 +142,6 @@ impl ProviderReport {
         )
     }
 
-    /// The first check that failed, when one did.
-    #[must_use]
-    pub fn first_failure(&self) -> Option<&RoundTripCheck> {
-        self.checks
-            .iter()
-            .find(|check| check.status == Status::Failed)
-    }
-
     /// The report as text, one check a line.
     #[must_use]
     pub fn render(&self) -> String {

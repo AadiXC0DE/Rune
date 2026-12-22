@@ -647,6 +647,12 @@ impl Panel {
         Self { client, servers }
     }
 
+    /// The client behind the servers, when any could be connected.
+    #[must_use]
+    pub fn client(&self) -> Option<Arc<Client>> {
+        self.client.clone()
+    }
+
     /// One line per server: name, state, tool count and source.
     #[must_use]
     pub fn render(&self) -> String {

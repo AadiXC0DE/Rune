@@ -24,7 +24,7 @@ model-last: 32x8, caret 2,4
 04|>|
 05|  menu-model-14|
 06|> menu-model-15|
-07|  14-15 of 15|
+07|  14-15 of 16|
 model-closed: 32x8, caret 2,4
 00|tip: @ mentions a file; tab comp|
 01|letes it|

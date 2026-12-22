@@ -323,7 +323,10 @@ pub fn connect(
             );
             println!("It is stored privately and never printed again.");
             println!();
-            crate::connect_flow::read_credential("API key: ")?
+            crate::connect_flow::Answers::secret(
+                &mut crate::connect_flow::StandardInput,
+                "API key: ",
+            )?
         }
     };
     if key.is_empty() {
