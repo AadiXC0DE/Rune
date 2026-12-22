@@ -3025,6 +3025,7 @@ fn run_acp(
         _ => rune_acp::Dialect::ChatCompletions,
     };
 
+    let helper_usage = helper_usage::HelperUsage::default();
     let mut registry = rune_tools::inventory::builtin_with_vision(
         &rune_tools::workspace::FileLimits::from_budget(&settings.limits),
         &settings.limits,
@@ -3032,7 +3033,7 @@ fn run_acp(
         web_client::backends(settings, paths),
         std::sync::Arc::new(rune_tools::ask_user::Unavailable),
         std::sync::Arc::new(rune_tools::skill::Empty),
-        vision_client::backend(settings, paths, None)?,
+        vision_client::backend(settings, paths, Some(helper_usage.clone()))?,
     )?;
     rune_tools::inventory::tailor(
         &mut registry,
@@ -3094,7 +3095,9 @@ fn run_acp(
         log_file,
         context_window: rune_net::catalog::DEFAULT_CONTEXT_WINDOW,
         models: Some(std::sync::Arc::new(acp_models::ConfiguredModels::new(
-            settings, paths,
+            settings,
+            paths,
+            helper_usage.clone(),
         ))),
         requests: rune_acp::models::RequestSettings {
             provider_order: settings.provider_order.clone(),

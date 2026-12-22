@@ -1165,7 +1165,10 @@ records are exported. Each line uses `schema_version: 1`, `created_at_ms`,
 `model`, `helper` (`main`, `permission_review`, or `vision`), and `request_count`.
 Reported token counts and the exact `total_cost` string are included; unreported
 values stay absent and reported zeroes stay zero. No session or provider
-dimensions are inferred. An incomplete ledger tail is omitted with a warning
+dimensions are inferred. The ledger holds what sessions, `rune ask`, `rune review`,
+`rune bench` and editor sessions used: the main model, the reviewer and other helpers,
+and subagents, also for a turn that failed or was stopped. A record covers the
+requests of one turn to one model. An incomplete ledger tail is omitted with a warning
 on stderr; other ledger corruption fails before writing any records. Export
 does not rewrite or lock the ledger. `rune usage --json` remains a summary.
 

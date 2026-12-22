@@ -42,6 +42,7 @@ use rune_net::transport::Endpoint;
 use rune_policy::decision::Outcome;
 use rune_policy::rules::RuleSet;
 use rune_session::event::SessionEvent;
+use rune_session::usage::HelperKind;
 use rune_tools::Registry;
 use rune_tools::contract::{ExecutionContext, ToolOutput};
 use rune_tools::workspace::FileLimits;
@@ -1398,9 +1399,11 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
         proposed: Mutex::default(),
         deciding: Mutex::default(),
         saved: Mutex::new(saved),
+        used: Mutex::default(),
     };
 
     let outcome = run_turn(&mut history, &host).and_then(turn::TurnOutcome::into_strict);
+    host.count_used();
     // The host cancels work when an approval expires. Preserve the deadline
     // error so the prompt reports a timeout rather than a user cancellation.
     let permission_timeout = host.permission_timeout.get();
@@ -1666,6 +1669,8 @@ struct TurnHost<W: Write + Send + 'static> {
     deciding: Mutex<Option<String>>,
     /// What this turn has written to the session's log.
     saved: Mutex<SavedTurn>,
+    /// What the turn's requests used so far, and how many there were.
+    used: Mutex<(Usage, u64)>,
 }
 
 /// What a running turn has written to its session's log so far.
@@ -1687,6 +1692,25 @@ impl<W: Write + Send + 'static> TurnHost<W> {
         self.saved
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Counts what the turn's requests used, however it ended.
+    fn count_used(&self) {
+        let (usage, requests) = self
+            .used
+            .lock()
+            .map(|mut used| std::mem::take(&mut *used))
+            .unwrap_or_default();
+        if let Some(models) = &self.server.config.models {
+            models.used(HelperKind::Main, &self.config.model, &usage, requests);
+        }
+    }
+
+    /// Counts a request that summarized the conversation.
+    fn count_summary(&self, usage: &Usage) {
+        if let Some(models) = &self.server.config.models {
+            models.used(HelperKind::Compaction, &self.config.model, usage, 1);
+        }
     }
 
     /// Returns the number this turn has in the session's log.
@@ -2013,7 +2037,19 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
         Some(key.clone())
     }
 
+    fn context_replaced(&self, report: &rune_agent::compaction::CompactionReport) {
+        self.count_summary(&report.usage);
+    }
+
+    fn compaction_abandoned(&self, usage: &Usage) {
+        self.count_summary(usage);
+    }
+
     fn observe_response(&self, outcome: &rune_net::transport::StreamOutcome) {
+        if let Ok(mut used) = self.used.lock() {
+            used.0 = used.0.merge_sum(outcome.usage);
+            used.1 = used.1.saturating_add(1);
+        }
         let (parts, _) = turn::assistant_parts(outcome);
         if parts.is_empty() {
             return;

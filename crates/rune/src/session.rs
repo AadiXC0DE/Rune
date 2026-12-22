@@ -29,7 +29,7 @@ use rune_net::transport::Endpoint;
 use rune_policy::approval::{ApprovalOutcome, Grants, SessionGrant};
 use rune_policy::decision::Outcome;
 use rune_policy::rules::RuleSet;
-use rune_session::usage::{HelperKind, Ledger, UsageRecord, now_ms};
+use rune_session::usage::{HelperKind, now_ms};
 use rune_term::footer::{self, FooterState, ProviderRetry, StatusField, UiState};
 use rune_term::input::KeyAction;
 use rune_term::notify::Channel;
@@ -718,6 +718,8 @@ struct SessionHost {
     review: AutoReview,
     /// Requests made outside the main loop, waiting to be counted.
     helper_usage: crate::helper_usage::HelperUsage,
+    /// What the main model used in this turn so far.
+    main_usage: crate::helper_usage::MainUsage,
     /// What this session has spent, for `/cost`.
     totals: Mutex<Totals>,
     /// The bytes each file held before this session first wrote to it, for
@@ -1001,6 +1003,10 @@ impl Host for SessionHost {
         (*lock_value(&self.prices))?.cost_at(usage, rune_net::transport::now_timestamp())
     }
 
+    fn record_judge_usage(&self, usage: &rune_net::stream::Usage) {
+        self.main_usage.add(*usage);
+    }
+
     fn cache_key(&self) -> Option<String> {
         Some(
             self.cache_key
@@ -1148,19 +1154,10 @@ impl Host for SessionHost {
     }
 
     fn record_child_usage(&self, model: &str, usage: &rune_net::stream::Usage) {
-        self.record_usage(usage);
-        lock_value(&self.totals).record_model(model, usage, None);
-        if let Some(paths) = &self.usage_paths {
-            let mut record = UsageRecord::new(now_ms(), model, HelperKind::Main);
-            record.input_tokens = usage.input_tokens;
-            record.output_tokens = usage.output_tokens;
-            record.cache_read_tokens = usage.cache_read_tokens;
-            record.cache_write_tokens = usage.cache_write_tokens;
-            record.reasoning_tokens = usage.reasoning_tokens;
-            if let Err(error) = Ledger::from_paths(paths).append(&record) {
-                self.draw_notice(&format!("child usage was not recorded: {error}"));
-            }
-        }
+        let cost = self.usage_paths.as_ref().and_then(|paths| {
+            crate::helper_usage::cost(&self.permission_settings, paths, model, usage)
+        });
+        self.count_main_usage(model, usage, 1, cost);
         if let Some(recorder) = &self.recorder {
             let mut recorder = recorder
                 .lock()
@@ -1172,6 +1169,7 @@ impl Host for SessionHost {
     }
 
     fn observe_response(&self, outcome: &rune_net::transport::StreamOutcome) {
+        self.main_usage.add(outcome.usage);
         if let Some(recorder) = &self.recorder {
             let mut recorder = recorder
                 .lock()
@@ -2533,6 +2531,53 @@ impl SessionHost {
             .record(usage);
     }
 
+    /// Counts what the main model used in the turn that just ended, however it
+    /// ended, and returns its estimated cost.
+    fn settle_main_usage(&self) -> Option<u64> {
+        let (usage, requests) = self.main_usage.take();
+        if requests == 0 {
+            return None;
+        }
+        let cost = self.step_cost(&usage);
+        // The model is read back rather than captured at start, so a turn that
+        // ran after `/model` is billed to the model that ran.
+        self.count_main_usage(&self.model(), &usage, requests, cost);
+        cost
+    }
+
+    /// Counts requests made for the user in what the session used and cost, and
+    /// in the ledger.
+    ///
+    /// A ledger write must never end a session, so a failure is only reported.
+    fn count_main_usage(
+        &self,
+        model: &str,
+        usage: &rune_net::stream::Usage,
+        requests: u64,
+        cost: Option<u64>,
+    ) {
+        self.record_usage(usage);
+        {
+            let mut totals = lock_value(&self.totals);
+            if let Some(cost) = cost {
+                totals.cost = Some(totals.cost.unwrap_or_default().saturating_add(cost));
+            }
+            totals.record_model(model, usage, cost);
+        }
+        if let Some(paths) = &self.usage_paths
+            && let Err(error) = crate::helper_usage::append_to_ledger(
+                paths,
+                HelperKind::Main,
+                model,
+                usage,
+                requests,
+                cost,
+            )
+        {
+            self.draw_notice(&format!("usage was not recorded: {error}"));
+        }
+    }
+
     /// Moves finished helper requests into the session total and the ledger.
     ///
     /// A ledger write must never end a session, so a failure is only reported.
@@ -2550,7 +2595,7 @@ impl SessionHost {
                 .record_helper(label, &model, &usage, cost);
             if let Some(paths) = &self.usage_paths
                 && let Err(error) =
-                    crate::helper_usage::append_to_ledger(paths, kind, &model, &usage, cost)
+                    crate::helper_usage::append_to_ledger(paths, kind, &model, &usage, 1, cost)
             {
                 self.draw_notice(&format!("helper usage was not recorded: {error}"));
             }
@@ -5140,6 +5185,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
             &limits,
         ),
         helper_usage: config.helper_usage.clone(),
+        main_usage: crate::helper_usage::MainUsage::default(),
         totals: Mutex::new(initial_totals),
         undo: Mutex::new(resumed_undo),
         checkpoints,
@@ -6332,6 +6378,7 @@ fn converse(live: Live) -> Result<Ended> {
                         recorder.user_message(correction)?;
                     }
                 }
+                let cost = host.settle_main_usage();
                 let outcome = match steered.outcome {
                     Ok(outcome) => {
                         lock_value(&host.last_failed).take();
@@ -6429,24 +6476,6 @@ fn converse(live: Live) -> Result<Ended> {
                     checkpoints.turn_finished(turn_number);
                 }
                 host.capture_history(&history);
-                // The model is read back rather than captured at start, so a
-                // turn that ran after `/model` is billed to the model that ran.
-                let cost = host
-                    .prices
-                    .lock()
-                    .ok()
-                    .and_then(|prices| *prices)
-                    .and_then(|prices| {
-                        prices.cost_at(&outcome.usage, rune_net::transport::now_timestamp())
-                    });
-                record_usage(&config.paths, &host.model(), &outcome, cost);
-                if let Ok(mut totals) = host.totals.lock() {
-                    if let Some(cost) = cost {
-                        totals.cost = Some(totals.cost.unwrap_or_default().saturating_add(cost));
-                    }
-                    totals.record_model(&host.model(), &outcome.usage, cost);
-                }
-                host.record_usage(&outcome.usage);
                 host.record_context_usage(&history, &outcome.last_request)?;
                 let elapsed = host
                     .turn_started
@@ -14120,22 +14149,6 @@ fn load_preimages(dir: &Utf8Path) -> LoadedPreimages {
         loaded.undo.insert(record.path, bytes);
     }
     loaded
-}
-
-fn record_usage(paths: &Paths, model: &str, outcome: &turn::TurnOutcome, cost: Option<u64>) {
-    let mut record = UsageRecord::new(now_ms(), model, HelperKind::Main);
-    record.total_cost = cost.map(rune_net::models_dev::dollars);
-    record.input_tokens = outcome.usage.input_tokens;
-    record.output_tokens = outcome.usage.output_tokens;
-    record.cache_read_tokens = outcome.usage.cache_read_tokens;
-    record.cache_write_tokens = outcome.usage.cache_write_tokens;
-    record.reasoning_tokens = outcome.usage.reasoning_tokens;
-    let ledger = Ledger::from_paths(paths);
-    if let Err(err) = ledger.append(&record) {
-        // Reported on the error stream so a machine consumer reading stdout
-        // still sees a clean conversation.
-        let _ = writeln!(std::io::stderr(), "usage was not recorded: {err}");
-    }
 }
 
 /// A call that is running, as the live region shows it.
@@ -28285,6 +28298,7 @@ mod tests {
             last_kind: Mutex::new(RowKind::Start),
             review: AutoReview::new(None, &BudgetSet::new()),
             helper_usage: crate::helper_usage::HelperUsage::default(),
+            main_usage: crate::helper_usage::MainUsage::default(),
             totals: Mutex::new(Totals::default()),
             undo: Mutex::new(BTreeMap::new()),
             checkpoints: None,

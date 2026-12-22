@@ -1,7 +1,10 @@
-//! Usage of the requests made outside the main loop.
+//! What requests used: those made outside the main loop, and the ledger every
+//! host writes to.
 //!
 //! The reviewer and the image client run inside tool calls, so they leave what
 //! they used here and the host collects it when it next updates its totals.
+//! [`append_to_ledger`] is the one way a request, whoever made it, gets into
+//! what `rune usage` counts.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -76,15 +79,21 @@ pub fn cost(settings: &Settings, paths: &Paths, model: &str, usage: &Usage) -> O
         .cost_at(usage, rune_net::transport::now_timestamp())
 }
 
-/// Appends one helper request to the usage ledger.
+/// Appends what `requests` requests to one model used to the usage ledger.
+/// Nothing is written for none.
 pub fn append_to_ledger(
     paths: &Paths,
     kind: HelperKind,
     model: &str,
     usage: &Usage,
+    requests: u64,
     cost: Option<u64>,
 ) -> Result<()> {
+    if requests == 0 {
+        return Ok(());
+    }
     let mut record = UsageRecord::new(now_ms(), model, kind);
+    record.request_count = requests;
     record.total_cost = cost.map(rune_net::models_dev::dollars);
     record.input_tokens = usage.input_tokens;
     record.output_tokens = usage.output_tokens;
@@ -92,6 +101,27 @@ pub fn append_to_ledger(
     record.cache_write_tokens = usage.cache_write_tokens;
     record.reasoning_tokens = usage.reasoning_tokens;
     Ledger::from_paths(paths).append(&record).map(|_| ())
+}
+
+/// What the main model used since it was last written to the ledger.
+///
+/// Requests are added as they finish and written together when the turn ends,
+/// however it ends, so a turn that fails or is stopped still counts.
+#[derive(Debug, Default)]
+pub struct MainUsage(Mutex<(Usage, u64)>);
+
+impl MainUsage {
+    /// Adds one finished request.
+    pub fn add(&self, usage: Usage) {
+        let mut pending = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        pending.0 = pending.0.merge_sum(usage);
+        pending.1 = pending.1.saturating_add(1);
+    }
+
+    /// Removes and returns the sum and how many requests it is of.
+    pub fn take(&self) -> (Usage, u64) {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
 }
 
 /// A provider stand-in for tests that need the exact request body.
@@ -233,11 +263,15 @@ mod tests {
                 output_tokens: Some(3),
                 ..Usage::default()
             },
+            4,
             Some(1_500_000),
         )
         .expect("append");
+        append_to_ledger(&paths, HelperKind::Main, "m", &Usage::default(), 0, None)
+            .expect("nothing to write");
         let read = Ledger::from_paths(&paths).read().expect("read");
         assert_eq!(read.records.len(), 1);
+        assert_eq!(read.records[0].request_count, 4);
         assert_eq!(read.records[0].helper, HelperKind::Compaction);
         assert_eq!(read.records[0].output_tokens, Some(3));
         assert!(read.records[0].total_cost.is_some());

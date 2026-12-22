@@ -1984,8 +1984,15 @@ fn model_plan_updates_emit_versioned_events_without_duplicates_or_workspace_muta
     files.sort();
     assert_eq!(
         files,
-        ["config", "fixture.txt"].map(std::ffi::OsString::from)
+        ["config", "fixture.txt", "state"].map(std::ffi::OsString::from)
     );
+    // A run that saves no session still counts what it used, and nothing else.
+    let kept: Vec<_> = std::fs::read_dir(dir.path().join("state"))
+        .expect("state")
+        .map(|entry| entry.expect("entry").file_name())
+        .filter(|name| !name.to_string_lossy().starts_with("usage"))
+        .collect();
+    assert!(kept.is_empty(), "{kept:?}");
 }
 
 #[cfg(unix)]

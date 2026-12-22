@@ -2,6 +2,8 @@
 
 use rune_core::config::Effort;
 use rune_net::compat::{EndpointCompat, ModelTraits};
+use rune_net::stream::Usage;
+use rune_session::usage::HelperKind;
 
 /// How requests to one model are shaped, and what it can take and give.
 #[derive(Clone, Debug, Default)]
@@ -35,6 +37,10 @@ pub trait Models: Send + Sync {
 
     /// Learns that the provider refused a request of this size as too long.
     fn observed_overflow(&self, _model: &str, _tokens: u64) {}
+
+    /// Counts what `requests` finished requests to a model used, in whatever
+    /// record of spending the program that embeds this server keeps.
+    fn used(&self, _kind: HelperKind, _model: &str, _usage: &Usage, _requests: u64) {}
 }
 
 /// Settings of every request, whichever model it goes to.

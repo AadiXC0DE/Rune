@@ -124,6 +124,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
   it when the first start connected a provider.
 - `/connect` in an `--accessible` session read its answers from the same input as the
   session and could lose the first one.
+- `rune usage` left out what `rune ask`, `rune review`, `rune bench` and editor sessions
+  spent on the main model, and the cost of subagents. A turn that failed or was stopped
+  was missing there and in `/cost`.
 - When a command in a line needs your approval, the refusal says why, such as the file
   no checkpoint holds.
 - `context = false` had no effect: `AGENTS.md` and the other instruction files were

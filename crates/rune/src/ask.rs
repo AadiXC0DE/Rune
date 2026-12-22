@@ -1134,6 +1134,8 @@ struct AskHost<'a> {
     /// Settles an action no rule decides, in `auto` mode, since nobody can be
     /// asked during the run; none in any other mode.
     review: Option<AutoReview>,
+    /// What the main model used, until it is written to the ledger.
+    main_usage: crate::helper_usage::MainUsage,
     /// What helper requests used, which the turn's own usage does not count.
     helper_spend: std::sync::Mutex<HelperSpend>,
     /// Tokens the run's children used, reported with the run's own.
@@ -1364,10 +1366,33 @@ impl AskHost<'_> {
             }
             self.log(|log| log.usage(&usage));
             if let Err(err) =
-                crate::helper_usage::append_to_ledger(self.paths, kind, &model, &usage, cost)
+                crate::helper_usage::append_to_ledger(self.paths, kind, &model, &usage, 1, cost)
             {
                 let _ = writeln!(std::io::stderr(), "usage was not recorded: {err}");
             }
+        }
+    }
+
+    /// Writes what the main model used so far to the ledger.
+    fn record_main_usage(&self) {
+        let (usage, requests) = self.main_usage.take();
+        self.record_in_ledger(&self.settings.model, &usage, requests);
+    }
+
+    /// Writes requests made for the user to the ledger, priced like the run.
+    ///
+    /// A ledger write must not end a run, so a failure is only reported.
+    fn record_in_ledger(&self, model: &str, usage: &Usage, requests: u64) {
+        let cost = crate::helper_usage::cost(self.settings, self.paths, model, usage);
+        if let Err(err) = crate::helper_usage::append_to_ledger(
+            self.paths,
+            rune_session::usage::HelperKind::Main,
+            model,
+            usage,
+            requests,
+            cost,
+        ) {
+            let _ = writeln!(std::io::stderr(), "usage was not recorded: {err}");
         }
     }
 
@@ -1439,6 +1464,7 @@ impl Host for AskHost<'_> {
     }
 
     fn record_judge_usage(&self, usage: &Usage) {
+        self.main_usage.add(*usage);
         self.add_spend(usage);
         self.log(|log| log.usage(usage));
     }
@@ -1596,7 +1622,8 @@ impl Host for AskHost<'_> {
         self.step_cap.map(|cap| cap.saturating_sub(taken))
     }
 
-    fn record_child_usage(&self, _model: &str, usage: &Usage) {
+    fn record_child_usage(&self, model: &str, usage: &Usage) {
+        self.record_in_ledger(model, usage, 1);
         let mut total = lock(&self.child_usage);
         *total = total.merge_sum(*usage);
         drop(total);
@@ -1724,6 +1751,7 @@ impl Host for AskHost<'_> {
     }
 
     fn observe_response(&self, outcome: &StreamOutcome) {
+        self.main_usage.add(outcome.usage);
         self.add_spend(&outcome.usage);
         {
             let mut counters = lock(&self.counters);
@@ -2459,6 +2487,7 @@ pub fn run(
             None
         },
         helper_usage,
+        main_usage: crate::helper_usage::MainUsage::default(),
         helper_spend: std::sync::Mutex::new(HelperSpend::default()),
         child_usage: std::sync::Mutex::new(Usage::default()),
         step_cap,
@@ -2610,6 +2639,8 @@ pub fn run(
         (_, outcome) => outcome,
     };
     host.absorb_helper_usage();
+    // Before anything below can return: a run that fails has spent all the same.
+    host.record_main_usage();
     if let Some(error) = lock(&host.emit_error).take() {
         return Err(error);
     }
