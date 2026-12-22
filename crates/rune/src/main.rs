@@ -2746,7 +2746,10 @@ fn run_acp(
         eprintln!("rune: warning: {notice}");
     }
 
-    let rules = rune_policy::rules::RuleSet::new();
+    let mut rule_settings = settings.clone();
+    rule_settings.read_only_tools = command_tools.read_only_names();
+    // Checked once here, so a bad rule stops the server instead of a turn.
+    permissions::validated(&rule_settings)?;
 
     let log_file = launch.flag("--log-file").map(Utf8PathBuf::from);
 
@@ -2759,7 +2762,11 @@ fn run_acp(
         instructions: String::new(),
         instruction_loader: Some(rune_context::prompt::instructions_for),
         registry,
-        rules,
+        rules: std::sync::Arc::new(move |mode| {
+            let mut settings = rule_settings.clone();
+            settings.permission_mode = mode;
+            permissions::rules_for(&settings, &rune_policy::rules::RuleSet::new())
+        }),
         mode: settings.permission_mode,
         effort: settings.effort,
         limits: settings.limits.clone(),
@@ -2770,6 +2777,7 @@ fn run_acp(
         additional_roots: settings.additional_directories.clone(),
         environment: provider_setup::command_environment(settings),
         network: settings.shell_network,
+        allow_unsandboxed: settings.allow_unsandboxed,
         cache_roots: sandbox::cache_paths(settings),
     };
 

@@ -142,6 +142,12 @@ impl Dialect {
 /// Builds workspace-specific instructions using the host's existing loader.
 pub type InstructionLoader = fn(&Utf8Path, &Utf8Path, &BudgetSet) -> String;
 
+/// Returns the rules in force for a permission mode.
+///
+/// A client can change a session's mode, and the shipped rules differ by mode,
+/// so the server asks for them instead of holding one set.
+pub type RuleSource = Arc<dyn Fn(PermissionMode) -> RuleSet + Send + Sync>;
+
 /// Everything one server process needs.
 pub struct ServerConfig {
     /// State layout, used to create and open sessions.
@@ -160,8 +166,8 @@ pub struct ServerConfig {
     pub instruction_loader: Option<InstructionLoader>,
     /// Tool registry.
     pub registry: Registry,
-    /// Rules in force before any session approval.
-    pub rules: RuleSet,
+    /// Rules in force before any session approval, for the session's mode.
+    pub rules: RuleSource,
     /// Permission mode used unless a session overrides it.
     pub mode: PermissionMode,
     /// Reasoning effort requested.
@@ -178,6 +184,8 @@ pub struct ServerConfig {
     pub environment: Arc<rune_tools::EnvironmentPolicy>,
     /// Whether sandboxed shell commands may use the network.
     pub network: bool,
+    /// Whether shell commands may run where the host has no sandbox.
+    pub allow_unsandboxed: bool,
     /// Tool cache directories sandboxed commands may write.
     pub cache_roots: Vec<Utf8PathBuf>,
 }
@@ -231,7 +239,7 @@ impl ServerConfig {
             instructions,
             instruction_loader: None,
             registry,
-            rules: RuleSet::new(),
+            rules: Arc::new(|_| RuleSet::new()),
             mode: PermissionMode::default(),
             effort: Effort::default(),
             limits,
@@ -240,6 +248,8 @@ impl ServerConfig {
             additional_roots: Vec::new(),
             environment: Arc::default(),
             network: false,
+            // The configured default: Windows has no command sandbox yet.
+            allow_unsandboxed: cfg!(windows),
             cache_roots: Vec::new(),
         })
     }
@@ -258,10 +268,10 @@ impl ServerConfig {
         self
     }
 
-    /// Sets the permission rules.
+    /// Sets the permission rules, the same in every mode.
     #[must_use]
     pub fn with_rules(mut self, rules: RuleSet) -> Self {
-        self.rules = rules;
+        self.rules = Arc::new(move |_| rules.clone());
         self
     }
 
@@ -1360,6 +1370,7 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
             .with_offline(server.config.endpoint.offline)
             .with_environment(Arc::clone(&server.config.environment))
             .with_network(server.config.network)
+            .with_allow_unsandboxed(server.config.allow_unsandboxed)
             .with_cache_roots(server.config.cache_roots.clone()),
         cancellation: cancellation.clone(),
         steering: snapshot.steering,
@@ -1971,11 +1982,14 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
         if host_tool.is_some_and(|tool| !tool.requires_approval) {
             return (Outcome::Allow, "a tool the client defined".to_owned());
         }
-        let rules = self
-            .rules
-            .lock()
-            .map(|guard| guard.clone())
-            .unwrap_or_default();
+        // The mode's own rules first, then what this session was granted. They
+        // are kept apart, so a later mode change starts from its own rules.
+        let mut rules = (self.server.config.rules)(self.config.mode);
+        if let Ok(granted) = self.rules.lock() {
+            for rule in granted.rules() {
+                rules.push(rule.clone());
+            }
+        }
         let (outcome, reason) = rune_agent::turn::decide_call_in_workspace(
             &rules,
             self.config.mode,
