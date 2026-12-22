@@ -84,6 +84,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
   is sent as it is when its directory is first touched, and on Windows and macOS a
   path in another letter case finds it too.
 - Two sessions open at once overwrote each other's prompt history.
+- A failed tool result carried a field, `is_error`, that is not part of the Chat
+  Completions protocol and that strict servers refuse. The text now says the call
+  failed. A server that reads the field gets it with `tool_result_is_error = true`
+  under `[providers.<name>.compat]`.
 - Help and hints pointed at sections of the README that had moved to REFERENCE.md.
 - The safety reviewer of `auto` mode held git steps that keep your work, such as a
   rebase, and held discarding changes when you had asked for exactly that.

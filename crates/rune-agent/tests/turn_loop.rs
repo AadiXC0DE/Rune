@@ -2495,11 +2495,15 @@ fn tool_failure_codes_and_hints_reach_the_provider_through_both_execution_paths(
             .iter()
             .find(|message| message["tool_call_id"] == "call_hint")
             .expect("the provider received the failure");
-        assert_eq!(result["is_error"], true);
-        assert_eq!(result["content"], outcome.calls[0].output.text);
+        // The dialect has no failure field, so the text says it.
+        assert!(result.get("is_error").is_none(), "{result}");
+        let diagnostic = result["content"]
+            .as_str()
+            .and_then(|text| text.strip_prefix("error: "))
+            .expect("a marked failure");
+        assert_eq!(diagnostic, outcome.calls[0].output.text);
         let diagnostic: serde_json::Value =
-            serde_json::from_str(result["content"].as_str().expect("result text"))
-                .expect("diagnostic JSON");
+            serde_json::from_str(diagnostic).expect("diagnostic JSON");
         assert_eq!(diagnostic["code"], "not_found");
         assert_eq!(diagnostic["message"], "missing");
         assert_eq!(diagnostic["detail"]["hint"], "try other.txt");
@@ -2557,8 +2561,11 @@ fn an_extreme_grep_context_is_reported_to_the_model_and_the_session_continues() 
         .iter()
         .find(|message| message["tool_call_id"] == "bad_context")
         .expect("the provider received the validation error");
-    assert_eq!(result["is_error"], true);
-    assert_eq!(result["content"], rejected.calls[0].output.text);
+    assert!(result.get("is_error").is_none(), "{result}");
+    assert_eq!(
+        result["content"],
+        format!("error: {}", rejected.calls[0].output.text)
+    );
 
     history.push_user("search again with valid context");
     let recovered = run_turn(&mut history, &host).expect("the next turn runs");
@@ -4927,7 +4934,7 @@ fn pre_tool_veto_answers_sequential_and_concurrent_calls_without_execution() {
             assert_eq!(result["tool_call_id"], id);
             assert_eq!(
                 result["content"],
-                "pre-tool hook `fixture guard` vetoed: maintenance window"
+                "error: pre-tool hook `fixture guard` vetoed: maintenance window"
             );
         }
     }

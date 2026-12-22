@@ -240,6 +240,9 @@ pub struct EndpointCompat {
     pub assistant_content_when_only_calls: EmptyContent,
     /// Whether a tool result carries the tool name.
     pub tool_result_name: bool,
+    /// Whether a tool result carries `is_error`, for a server that reads it.
+    /// Not part of the dialect, so a strict server refuses it.
+    pub tool_result_is_error: bool,
     /// Whether tools must be sent whenever the history holds tool calls.
     pub tools_with_tool_history: bool,
     /// Whether an assistant message must follow a tool result.
@@ -273,6 +276,7 @@ impl Default for EndpointCompat {
             needs_done_marker: false,
             assistant_content_when_only_calls: EmptyContent::Null,
             tool_result_name: false,
+            tool_result_is_error: false,
             tools_with_tool_history: false,
             assistant_after_tool_result: false,
             tool_call_id: CallIdShape::Any,
@@ -289,13 +293,14 @@ impl Default for EndpointCompat {
 }
 
 /// The names of the endpoint settings, in declaration order.
-const ENDPOINT_FIELDS: [&str; 17] = [
+const ENDPOINT_FIELDS: [&str; 18] = [
     "max_tokens_field",
     "system_role",
     "stream_usage",
     "needs_done_marker",
     "assistant_content_when_only_calls",
     "tool_result_name",
+    "tool_result_is_error",
     "tools_with_tool_history",
     "assistant_after_tool_result",
     "tool_call_id",
@@ -312,7 +317,7 @@ const ENDPOINT_FIELDS: [&str; 17] = [
 impl EndpointCompat {
     /// Returns each setting's name and value, in declaration order.
     #[must_use]
-    pub fn fields(&self) -> [(&'static str, String); 17] {
+    pub fn fields(&self) -> [(&'static str, String); 18] {
         let values = [
             self.max_tokens_field.as_str().to_owned(),
             self.system_role.as_str().to_owned(),
@@ -320,6 +325,7 @@ impl EndpointCompat {
             self.needs_done_marker.to_string(),
             self.assistant_content_when_only_calls.as_str().to_owned(),
             self.tool_result_name.to_string(),
+            self.tool_result_is_error.to_string(),
             self.tools_with_tool_history.to_string(),
             self.assistant_after_tool_result.to_string(),
             self.tool_call_id.as_str().to_owned(),
@@ -354,6 +360,7 @@ impl EndpointCompat {
                 set_named(&mut self.assistant_content_when_only_calls, value)
             }
             "tool_result_name" => set_flag(&mut self.tool_result_name, value),
+            "tool_result_is_error" => set_flag(&mut self.tool_result_is_error, value),
             "tools_with_tool_history" => set_flag(&mut self.tools_with_tool_history, value),
             "assistant_after_tool_result" => set_flag(&mut self.assistant_after_tool_result, value),
             "tool_call_id" => set_named(&mut self.tool_call_id, value),
@@ -1932,7 +1939,7 @@ mod tests {
             .collect();
         let named: Vec<&str> = resolution.applied.iter().map(|entry| entry.field).collect();
         assert_eq!(named, expected);
-        assert_eq!(resolution.compat_rows().len(), 17);
+        assert_eq!(resolution.compat_rows().len(), 18);
         assert_eq!(resolution.trait_rows().len(), 9);
         assert!(
             resolution

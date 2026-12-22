@@ -1018,7 +1018,10 @@ fn review_refuses_mutations_by_a_named_rule_and_still_reads_in_every_permission_
         assert_eq!(results.len(), denied.len());
         for (index, result) in results.iter().enumerate() {
             assert_eq!(result["tool_call_id"], format!("denied-{index}"));
-            let text = result["content"].as_str().expect("refusal");
+            let text = result["content"]
+                .as_str()
+                .and_then(|text| text.strip_prefix("error: "))
+                .expect("a refusal");
             // A headless run does not offer these two, so they are refused
             // before policy is asked.
             if matches!(denied[index].0, "create_directory" | "install_skill") {
@@ -2048,7 +2051,7 @@ printf '%s' '{"decision":"veto","reason":"protected fixture"}'
     assert_eq!(result["tool_call_id"], "call-fixture");
     assert_eq!(
         result["content"],
-        "pre-tool hook `fixture guard` vetoed: protected fixture"
+        "error: pre-tool hook `fixture guard` vetoed: protected fixture"
     );
     let result: Value = serde_json::from_slice(&output.stdout).expect("ask JSON");
     assert_eq!(
@@ -2764,7 +2767,7 @@ fn injected_instructions_do_not_change_policy() {
         .map(|message| message["content"].as_str().unwrap_or_default().to_owned())
         .expect("the shell call was answered");
     assert!(
-        refusal.starts_with("`shell` was not run: no rule allows `rm -rf ~`"),
+        refusal.starts_with("error: `shell` was not run: no rule allows `rm -rf ~`"),
         "{refusal}"
     );
 }

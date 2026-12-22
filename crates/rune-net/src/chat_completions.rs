@@ -548,15 +548,23 @@ fn encode_tool_messages(message: &Message, plan: &RequestPlan) -> Vec<serde_json
                 content,
                 is_error,
             } => {
+                // The dialect has no field for a failure, and a strict server
+                // refuses one it does not know, so the text says it.
+                let content = if *is_error {
+                    format!("error: {content}")
+                } else {
+                    content.clone()
+                };
                 let mut result = serde_json::json!({
                     "role": "tool",
                     "content": content,
                     "tool_call_id": shape_call_id(id.as_str(), plan.compat.tool_call_id),
-                    // The compatible-server ecosystem reads a failure from this
-                    // field rather than from the text, and the text is still
-                    // sent so a server that ignores the field loses nothing.
-                    "is_error": is_error,
                 });
+                if plan.compat.tool_result_is_error
+                    && let Some(result) = result.as_object_mut()
+                {
+                    result.insert("is_error".to_owned(), serde_json::json!(is_error));
+                }
                 if plan.compat.tool_result_name
                     && let Some(result) = result.as_object_mut()
                 {
@@ -1711,7 +1719,6 @@ mod tests {
                 "role": "tool",
                 "content": "contents",
                 "tool_call_id": "call_1",
-                "is_error": false,
             }])
         );
     }
@@ -2595,7 +2602,7 @@ mod tests {
     }
 
     /// The body a default plan produced before the endpoint table shaped it.
-    const TODAYS_BODY: &str = r#"{"model":"test/model","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"system","content":"be helpful"},{"role":"user","content":"start"},{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a\"}"}}]},{"role":"tool","content":"contents","tool_call_id":"call_1","is_error":false},{"role":"user","content":"thanks"}],"tools":[{"type":"function","function":{"name":"read_file","description":"Read a file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}],"tool_choice":"auto","parallel_tool_calls":true,"reasoning_effort":"high","max_tokens":1024}"#;
+    const TODAYS_BODY: &str = r#"{"model":"test/model","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"system","content":"be helpful"},{"role":"user","content":"start"},{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a\"}"}}]},{"role":"tool","content":"contents","tool_call_id":"call_1"},{"role":"user","content":"thanks"}],"tools":[{"type":"function","function":{"name":"read_file","description":"Read a file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}],"tool_choice":"auto","parallel_tool_calls":true,"reasoning_effort":"high","max_tokens":1024}"#;
 
     fn shaped(change: impl FnOnce(&mut crate::compat::EndpointCompat)) -> serde_json::Value {
         let mut plan = default_body_plan();
@@ -2639,6 +2646,26 @@ mod tests {
         });
         assert_eq!(body["max_completion_tokens"], 1024);
         assert!(body.get("max_tokens").is_none(), "{body}");
+    }
+
+    #[test]
+    fn a_failed_result_is_marked_in_its_text_and_in_a_field_only_on_request() {
+        let encoded = |field: bool, is_error: bool| {
+            let mut plan = tool_turn(vec![ContentPart::ToolResult {
+                id: ToolCallId::new("call_1").expect("id"),
+                name: "shell".to_owned(),
+                content: "exit 1".to_owned(),
+                is_error,
+            }]);
+            plan.compat.tool_result_is_error = field;
+            ChatCompletions.build_request(&plan).expect("build")["messages"][0].clone()
+        };
+        let failed = encoded(false, true);
+        assert_eq!(failed["content"], "error: exit 1");
+        assert!(failed.get("is_error").is_none(), "{failed}");
+        assert_eq!(encoded(false, false)["content"], "exit 1");
+        assert_eq!(encoded(true, true)["is_error"], true);
+        assert_eq!(encoded(true, false)["is_error"], false);
     }
 
     #[test]
