@@ -186,7 +186,8 @@ result. `steer(text)` reaches a running turn at its next step and rejects with
 `data.code` `no_turn` when none runs; `cancel()` stops the turn; `state()`,
 `fork()`, `setMode()` and `close()` do what they say. A call that needs
 approval goes to the session's `approve` callback (`true`, `"always"` or
-`false`); without one it is refused.
+`false`); without one it is refused. The permission rules decide which calls
+those are, as in a terminal session.
 
 ## Running the tests
 

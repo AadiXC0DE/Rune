@@ -1,7 +1,7 @@
 // Sessions over `rune rpc`, against the built binary and a scripted endpoint.
 
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -146,8 +146,11 @@ test("a tool that throws is a failed call", async (t) => {
 });
 
 test("approval goes to the callback", async (t) => {
+  // The shipped rules let a read run, and ask before a workflow is written.
+  const workflow = ".github/workflows/ci.yml";
   const { rune, provider, workspace } = await fixture(t, [
     { toolCalls: [{ id: "c1", name: "read_file", arguments: { path: "notes.txt" } }] },
+    { toolCalls: [{ id: "c2", name: "write_file", arguments: { path: workflow, content: "on: push\n" } }] },
     { text: "done" },
   ]);
   const asked = [];
@@ -158,10 +161,10 @@ test("approval goes to the callback", async (t) => {
       return true;
     },
   });
-  await session.setMode("ask");
-  await session.prompt("read it");
-  assert.deepEqual(asked, ["read_file"]);
+  await session.prompt("add the workflow");
+  assert.deepEqual(asked, ["write_file"]);
   assert.match(JSON.stringify(provider.requests.at(-1).messages), /alpha/);
+  assert.ok(existsSync(join(workspace, workflow)));
 });
 
 test("steering reaches a running turn", async (t) => {
