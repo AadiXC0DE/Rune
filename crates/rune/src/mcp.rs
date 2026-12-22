@@ -4,11 +4,12 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::Read as _;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use camino::Utf8Path;
 use rune_agent::steering::Cancellation;
-use rune_context::mcp::{Client, ProjectedTool, ServerConfig};
+use rune_context::mcp::{Client, Failure, OnFailure, ProjectedTool, ServerConfig, ServerStatus};
 use rune_context::mcp_trust::{self, Decision};
 use rune_core::budget::LimitName;
 use rune_core::config::{McpTools, Settings};
@@ -84,8 +85,8 @@ pub struct Configured {
     pub name: String,
     /// `user` or `project`.
     pub source: &'static str,
-    /// `disabled`, `needs login` or `failed: {error}`; `None` while the client
-    /// holds the server.
+    /// `disabled` or `failed: {error}`; `None` while the client holds the
+    /// server.
     pub state: Option<String>,
 }
 
@@ -156,13 +157,73 @@ fn all_entries(
     Ok(entries)
 }
 
-/// Connects user servers, then approved project servers, for the interactive
-/// host. User servers need no project trust. Offline mode excludes HTTP before
-/// resolving configuration or credentials.
+/// How long a session waits, before its first request, for servers whose tools
+/// have never been listed. Most answer within it and are then offered one by
+/// one; the tools of a slower one are found by search once it is up. A server
+/// seen before is never waited for: its cached tools are offered.
+const FIRST_LISTING_WAIT: Duration = Duration::from_secs(2);
+
+/// Takes a warning about a server that failed after the session began.
+pub type LateWarning = Box<dyn Fn(String) + Send + Sync>;
+
+/// Warnings of servers that fail while others are waited for, and where the
+/// later ones go.
+struct Warnings {
+    /// `None` once the session has taken what was collected.
+    early: Mutex<Option<Vec<String>>>,
+    late: LateWarning,
+}
+
+impl Warnings {
+    fn add(&self, warning: String) {
+        let mut early = self.early.lock().unwrap_or_else(PoisonError::into_inner);
+        match early.as_mut() {
+            Some(early) => early.push(warning),
+            None => (self.late)(warning),
+        }
+    }
+
+    fn take(&self) -> Vec<String> {
+        self.early
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .unwrap_or_default()
+    }
+}
+
+/// What the user is told of a server that did not start, and what helps.
+fn failure_warning(failure: &Failure, status: &ServerStatus, secrets: &mut [String]) -> String {
+    let message = redact(failure.error.message(), secrets);
+    let hint = if status.needs_login {
+        format!("; run rune mcp login {}", failure.server)
+    } else if status.unavailable {
+        "; it is unavailable for the rest of this session".to_owned()
+    } else if status.cached {
+        "; its cached tools are offered and the first call connects it".to_owned()
+    } else {
+        String::new()
+    };
+    format!(
+        "MCP server `{}`: {}: {message}{hint}",
+        failure.server,
+        failure.error.code(),
+    )
+}
+
+/// Starts user servers and approved project servers for a session. User
+/// servers need no project trust. Offline mode excludes HTTP before resolving
+/// configuration or credentials.
+///
+/// Servers start at the same time and the session does not wait for them, with
+/// two exceptions: a required server, whose failure is this function's, and one
+/// whose tools have never been listed, for a moment. A server that fails after
+/// this returns is told of through `late`.
 pub fn connect_interactive(
     settings: &Settings,
     paths: &Paths,
     workspace: &Utf8Path,
+    late: LateWarning,
 ) -> Result<Option<Connection>> {
     let workspace = trust::canonical_workspace(workspace);
     let mut warnings = Vec::new();
@@ -181,7 +242,7 @@ pub fn connect_interactive(
     let secrets = RefCell::new(Vec::new());
     let mut configs = Vec::new();
     let mut servers = Vec::new();
-    let client = Client::new(&settings.limits);
+    let client = Arc::new(Client::new(&settings.limits));
     client.cache_tools_in(paths.mcp_tools_dir());
     for (name, entry, source) in entries {
         let transport = transport_kind(&entry);
@@ -236,47 +297,42 @@ pub fn connect_interactive(
     if configs.is_empty() && warnings.is_empty() && servers.is_empty() {
         return Ok(None);
     }
-    let report = client.connect_all(&configs).map_err(|error| {
-        RuneError::new(
-            error.code(),
-            redact(error.message(), &mut secrets.borrow_mut()),
-        )
-    })?;
-    for failure in report.failed {
-        let message = redact(failure.error.message(), &mut secrets.borrow_mut());
-        if failure.error.code() == ErrorCode::AuthenticationRequired
-            && let Some(server) = servers
-                .iter_mut()
-                .find(|server| server.name == failure.server)
-        {
-            server.state = Some("needs login".to_owned());
+    let secrets = secrets.into_inner();
+    let collected = Arc::new(Warnings {
+        early: Mutex::new(Some(warnings)),
+        late,
+    });
+    let on_failure: OnFailure = {
+        let (collected, secrets) = (Arc::clone(&collected), secrets.clone());
+        Arc::new(move |failure: &Failure, status: &ServerStatus| {
+            collected.add(failure_warning(failure, status, &mut secrets.clone()));
+        })
+    };
+    client.start(&configs, &on_failure)?;
+    let never = || false;
+    for config in configs.iter().filter(|config| config.required) {
+        let failed = client.wait_started(Some(&config.name), None, &never);
+        if let Some(failure) = failed.into_iter().next() {
+            client.shutdown();
+            let message = redact(failure.error.message(), &mut secrets.clone());
+            return Err(RuneError::new(failure.error.code(), message));
         }
-        let status = client.server(&failure.server);
-        let hint = if failure.error.code() == ErrorCode::AuthenticationRequired {
-            format!("; run rune mcp login {}", failure.server)
-        } else if status.as_ref().is_some_and(|status| status.unavailable) {
-            "; it is unavailable for the rest of this session".to_owned()
-        } else if status
-            .as_ref()
-            .is_some_and(|status| status.cached && status.tools > 0)
-        {
-            "; its cached tools are offered and the first call connects it".to_owned()
-        } else {
-            String::new()
-        };
-        warnings.push(format!(
-            "MCP server `{}`: {}: {message}{hint}",
-            failure.server,
-            failure.error.code(),
-        ));
     }
+    let limit = match settings.mcp_tools {
+        // Every tool is offered by name, so every name has to be known.
+        McpTools::Eager => None,
+        McpTools::Auto => Some(FIRST_LISTING_WAIT),
+        McpTools::Deferred => Some(Duration::ZERO),
+    };
+    client.wait_started(None, limit, &never);
+    let mut warnings = collected.take();
     for status in client.status() {
         warnings.extend(status.warnings.into_iter().filter(|warning| {
             warning.starts_with("MCP server ") && warning.contains(" has no tool ")
         }));
     }
     Ok(Some(Connection {
-        client: Arc::new(client),
+        client,
         warnings,
         servers,
     }))
@@ -614,6 +670,11 @@ impl Panel {
             } else {
                 match &status {
                     Some(status) if status.connected => "connected".to_owned(),
+                    Some(status) if status.starting && status.cached => {
+                        "starting; offering cached tools".to_owned()
+                    }
+                    Some(status) if status.starting => "starting".to_owned(),
+                    Some(status) if status.needs_login => "needs login".to_owned(),
                     Some(status) if status.unavailable => format!(
                         "unavailable: {}",
                         status.last_error.as_deref().unwrap_or("gone")
@@ -741,6 +802,9 @@ pub fn is_eager(setting: McpTools, tools: &[ProjectedTool]) -> bool {
 
 /// Offers the connected tools to the model, deciding once how.
 ///
+/// While a server is starting whose tools are not known, `auto` finds tools by
+/// search: the tools a session offers may not grow later, and a search can.
+///
 /// Returns the client when its tools are advertised one by one, for the host
 /// to route them by name. Otherwise registers `mcp_call` and the MCP-aware
 /// `capability_search` over it and returns `None`; the registry then owns the
@@ -752,7 +816,8 @@ pub fn attach(
     catalog: Arc<dyn Catalog>,
     cancellation: Cancellation,
 ) -> Result<Option<Arc<Client>>> {
-    if is_eager(settings.mcp_tools, &client.tools()) {
+    let unlisted = settings.mcp_tools == McpTools::Auto && client.awaits_listing();
+    if !unlisted && is_eager(settings.mcp_tools, &client.tools()) {
         return Ok(Some(client));
     }
     let directory: Arc<dyn McpDirectory> = Arc::new(ClientDirectory(client, cancellation));
@@ -825,6 +890,14 @@ impl McpDirectory for ClientDirectory {
                 description: tool.description,
                 input_schema: tool.input_schema,
             })
+            .collect()
+    }
+
+    fn ready(&self, server: Option<&str>) -> Vec<String> {
+        self.0
+            .wait_started(server, None, &|| self.1.is_cancelled())
+            .into_iter()
+            .map(|failure| format!("MCP server {} did not start", failure.server))
             .collect()
     }
 

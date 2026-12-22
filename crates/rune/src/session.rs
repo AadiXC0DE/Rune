@@ -4665,8 +4665,14 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         .chain(unapproved_project_rules(&config.settings))
         .chain(config.command_tool_notices.iter().cloned())
         .collect();
+    let checkpoint_notices = Arc::new(Mutex::new(Vec::new()));
+    // A server that fails once the session runs is told of between turns.
+    let late: crate::mcp::LateWarning = {
+        let notices = Arc::clone(&checkpoint_notices);
+        Box::new(move |warning| lock_value(&notices).push(warning))
+    };
     let connection =
-        crate::mcp::connect_interactive(&config.settings, &config.paths, &config.workspace)?;
+        crate::mcp::connect_interactive(&config.settings, &config.paths, &config.workspace, late)?;
     let (mcp, mcp_warnings, mcp_panel) = match connection {
         Some(connection) => (
             crate::mcp::attach(
@@ -4786,7 +4792,6 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     };
     let session_id = recorder.id();
     let recorder = Arc::new(Mutex::new(recorder));
-    let checkpoint_notices = Arc::new(Mutex::new(Vec::new()));
     let (checkpoints, no_repository) = start_checkpoints(
         &config.paths,
         &config.workspace,

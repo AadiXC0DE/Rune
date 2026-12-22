@@ -186,6 +186,16 @@ fn respond(scenario: &str, request: &Value, marker: Option<&str>) -> Reply {
             }
             standard(method)
         }
+        // Does not answer until the marker file is there, for as long as it
+        // takes, so a test decides when the server is up.
+        "gated" => {
+            while method == "initialize"
+                && !marker.is_some_and(|marker| std::path::Path::new(marker).exists())
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            standard(method)
+        }
         "grouped" | "asks-back" | "chatty" => standard(method),
         "paged" => paged(request, method),
         "mixed" => match method {

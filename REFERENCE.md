@@ -387,8 +387,15 @@ the tool ran, 1 when it reported an error or the call failed, and 2 when the
 arguments are wrong, such as JSON that does not parse.
 
 Interactive sessions and `rune ask` connect approved, enabled stdio and HTTP servers
-from `.mcp.json` once at startup (`rune review` connects none). When the combined
-schemas of the connected tools fit in 2,048 bytes they are advertised as
+from `.mcp.json` once at startup (`rune review` connects none). They start side by
+side in the background and the first request does not wait for them: the tools a
+server listed last time are offered at once, and a call to one waits until its
+server is up. A server whose tools were never listed is given up to two seconds; when
+one needs longer, `mcp_tools = "auto"` uses search for that session, as for a large
+catalog, because the tools offered do not change while a session runs, and the
+search waits for the server. Servers marked `required`, and every server never listed
+when `mcp_tools = "eager"`, are waited for within `mcp_startup_timeout_ms`.
+When the combined schemas of the connected tools fit in 2,048 bytes they are advertised as
 `mcp_<server>_<tool>`. Larger catalogs are deferred: the model finds a tool with
 `capability_search`, which returns the schemas of the best matches, and calls it
 through `mcp_call`, so the tool list does not grow with the catalog. The
@@ -397,7 +404,8 @@ call still goes through tool permission checks; a deferred call is checked as
 `mcp_call` with the target `mcp:<server>/<tool>`, and a rule written for the
 tool's own name still applies to it; the stricter answer wins.
 Full-access mode does not grant project startup trust. Optional startup failures
-appear as notices (warnings on standard error in `rune ask`); a required server
+appear as notices (warnings on standard error in `rune ask`), between turns when the
+server fails later; a required server
 failure prevents the session or run from starting.
 Startup and calls use the configured MCP timeouts. Ctrl-C cancels a pending
 stdio call, and exiting the session terminates its server process groups with a
@@ -430,11 +438,11 @@ then fail at once instead of trying it again.
 Sessions keep each server's tool listing in `mcp-tools` under the state
 directory, in a file named by a digest of the server's name, command and
 arguments, or URL. Environment values and headers, where credentials live,
-never enter the name or the file. When a server has not answered by the end of
-its startup timeout, the session offers its cached tools (the startup notice
-says so) and the first call connects it; the server's own listing then replaces
-the cached one. `rune mcp call` refreshes the cache too, while `rune mcp list`
-and `rune mcp check` neither read nor write it. Removing the directory clears it.
+never enter the name or the file. A session offers the cached tools until the
+server has answered, and its own listing then replaces the cached one for later
+sessions. When the server does not answer within its startup timeout, a notice says
+so, the cached tools stay offered, and the first call tries it again.
+`rune mcp call` refreshes the cache too, while `rune mcp list` and `rune mcp check` neither read nor write it. Removing the directory clears it.
 
 Native Rust hosts can validate OAuth discovery responses with
 `rune_context::mcp::oauth::ProtectedResourceMetadata::validate(&config, &document)`.

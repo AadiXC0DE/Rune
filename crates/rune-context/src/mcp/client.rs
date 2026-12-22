@@ -17,6 +17,10 @@
 //! With a cache directory, each listing is written to disk, and a server that
 //! has not answered at startup offers its cached tools until it does.
 //!
+//! A host connects its servers all at once with `connect_all`, which returns
+//! when each has answered or failed, or with `start`, which returns at once and
+//! lets a call wait for the one server it needs.
+//!
 //! Two rules keep a broken server from taking the session down with it. Every
 //! operation is bounded, so a hung server cannot hold a turn open. And a
 //! credential whose expiry is unknown is treated as valid: the server answers
@@ -26,9 +30,9 @@ use std::collections::BTreeMap;
 use std::io::{BufReader, Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use camino::Utf8PathBuf;
@@ -67,6 +71,9 @@ const TERMINATE_GRACE: Duration = Duration::from_millis(500);
 /// Time between checks while waiting for a child to exit.
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
+/// Time a shutdown waits for processes that were still starting to be ended.
+const STARTING_GRACE: Duration = Duration::from_secs(3);
+
 /// Time between cancellation checks during a stdio tool call.
 const CANCELLATION_POLL: Duration = Duration::from_millis(25);
 
@@ -95,6 +102,11 @@ pub struct Failure {
     /// Why it failed.
     pub error: RuneError,
 }
+
+/// Told of each server that [`Client::start`] could not connect, with the state
+/// it was left in, before any call waiting for that server goes on. It runs
+/// while the client is locked, so it must not call the client.
+pub type OnFailure = Arc<dyn Fn(&Failure, &ServerStatus) + Send + Sync>;
 
 /// The outcome of connecting a set of servers.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
@@ -139,6 +151,10 @@ pub struct ServerStatus {
     pub cached: bool,
     /// Whether the server is gone for the rest of the session.
     pub unavailable: bool,
+    /// Whether the server is still starting.
+    pub starting: bool,
+    /// Whether the server refused to connect without a login.
+    pub needs_login: bool,
 }
 
 /// The result of one tool call.
@@ -184,6 +200,8 @@ pub struct Client {
     connected: AtomicUsize,
     /// Servers configured and enabled.
     configured: AtomicUsize,
+    /// Signalled when a server has finished starting.
+    started: Condvar,
 }
 
 /// Resolves the environment values a transport's credentials come from.
@@ -244,6 +262,8 @@ struct State {
     authorizers: BTreeMap<String, Arc<dyn Authorizer>>,
     /// Where tool listings are kept between sessions.
     cache: Option<Utf8PathBuf>,
+    /// Set to end the servers that are still starting.
+    stop: Arc<AtomicBool>,
 }
 
 impl State {
@@ -284,6 +304,11 @@ struct ServerEntry {
     gone: Option<String>,
     /// Whether the last call failed before the server received it.
     unsent: bool,
+    /// Whether another thread is still connecting this server. The entry then
+    /// holds only what is known without it.
+    starting: bool,
+    /// Ends a startup in progress when set.
+    stop: Option<Arc<AtomicBool>>,
 }
 
 impl Client {
@@ -302,6 +327,7 @@ impl Client {
             state: Mutex::new(State::default()),
             connected: AtomicUsize::new(0),
             configured: AtomicUsize::new(0),
+            started: Condvar::new(),
         }
     }
 
@@ -368,6 +394,7 @@ impl Client {
 
     /// Stops one server's session and connects it again, keeping its tool names.
     pub fn reconnect(&self, server: &str) -> Result<()> {
+        self.wait_started(Some(server), None, &|| false);
         let mut state = self.lock()?;
         if state.shutdown {
             return Err(RuneError::new(
@@ -395,7 +422,7 @@ impl Client {
         };
         entry.close();
         *entry = fresh;
-        let result = self.open_entry(entry);
+        let result = Self::open_entry(&self.limits, &self.variables, entry);
         if let Err(error) = &result {
             entry.offer_cached(&self.limits, error);
         }
@@ -415,6 +442,156 @@ impl Client {
         let report = self.connect_state(&mut state);
         self.record_counts(&state);
         report
+    }
+
+    /// Starts connecting every enabled server and returns without waiting, each
+    /// server on a thread of its own.
+    ///
+    /// A server offers its cached tools until it answers. A call to one waits
+    /// for it to finish starting, and [`Client::wait_started`] waits for one or
+    /// for all. Like [`Client::connect_all`], this makes no offline check.
+    pub fn start(self: &Arc<Self>, servers: &[ServerConfig], failed: &OnFailure) -> Result<()> {
+        let mut state = self.lock()?;
+        let stop = Arc::new(AtomicBool::new(false));
+        state.shutdown = false;
+        state.stop = Arc::clone(&stop);
+        let enabled = || servers.iter().filter(|config| config.enabled);
+        let connecting: Vec<ServerEntry> = enabled()
+            .map(|config| {
+                let mut entry = state.entry(config.clone());
+                entry.stop = Some(Arc::clone(&stop));
+                entry
+            })
+            .collect();
+        state.servers = enabled()
+            .map(|config| {
+                let mut entry = state.entry(config.clone());
+                entry.starting = true;
+                entry.load_cached(&self.limits);
+                entry
+            })
+            .collect();
+        self.record_counts(&state);
+        drop(state);
+        for mut entry in connecting {
+            let config = entry.config.clone();
+            let client = Arc::downgrade(self);
+            let (limits, variables) = (self.limits.clone(), Arc::clone(&self.variables));
+            let report = Arc::clone(failed);
+            let spawned = std::thread::Builder::new()
+                .name("rune-mcp-start".to_owned())
+                .spawn(move || {
+                    let result = Self::open_entry(&limits, &variables, &mut entry);
+                    // With no client left there is nobody to serve: dropping
+                    // the entry ends its process.
+                    if let Some(client) = client.upgrade() {
+                        client.finish_start(entry, result.err(), &report);
+                    }
+                });
+            if let Err(error) = spawned {
+                let mut entry = ServerEntry::new(config);
+                let error = RuneError::from(error);
+                entry.record_failure(&error);
+                self.finish_start(entry, Some(error), failed);
+            }
+        }
+        Ok(())
+    }
+
+    /// Puts a server that finished starting in the place kept for it.
+    fn finish_start(&self, mut entry: ServerEntry, error: Option<RuneError>, failed: &OnFailure) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        let shutdown = state.shutdown;
+        if let Some(place) = state
+            .servers
+            .iter_mut()
+            .find(|place| place.starting && place.config.name == entry.config.name)
+        {
+            entry.stop = None;
+            if shutdown {
+                entry.close();
+            } else if let Some(error) = error {
+                // Tools the host has already offered stay callable, so a call
+                // tries the server again or says what is wrong with it.
+                entry.tools = std::mem::take(&mut place.tools);
+                entry.cached = !entry.tools.is_empty();
+                // What a server that is gone listed once is not offered again.
+                if entry.gone.is_some()
+                    && let Some(directory) = &entry.cache
+                {
+                    let _ = std::fs::remove_file(cache::file(directory, &entry.config));
+                }
+                let failure = Failure {
+                    server: entry.config.name.clone(),
+                    error,
+                };
+                failed(&failure, &entry.status());
+            }
+            *place = entry;
+        }
+        self.record_counts(&state);
+        drop(state);
+        self.started.notify_all();
+    }
+
+    /// Whether a server that is still starting has no known tools yet.
+    #[must_use]
+    pub fn awaits_listing(&self) -> bool {
+        self.state
+            .lock()
+            .is_ok_and(|state| state.servers.iter().any(ServerEntry::is_unlisted))
+    }
+
+    /// Waits for servers that are starting: for the one named, or without a
+    /// name for every one whose tools are not known yet. Gives up after `limit`
+    /// or once `cancelled` says so. Returns the awaited servers that failed,
+    /// the one named also when it had failed before.
+    pub fn wait_started(
+        &self,
+        server: Option<&str>,
+        limit: Option<Duration>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Vec<Failure> {
+        let deadline = limit.and_then(|limit| Instant::now().checked_add(limit));
+        let Ok(mut state) = self.state.lock() else {
+            return Vec::new();
+        };
+        let awaited: Vec<String> = state
+            .servers
+            .iter()
+            .filter(|entry| match server {
+                Some(server) => entry.config.name == server,
+                None => entry.is_unlisted(),
+            })
+            .map(|entry| entry.config.name.clone())
+            .collect();
+        let of = |entry: &&ServerEntry| awaited.contains(&entry.config.name);
+        while state.servers.iter().filter(of).any(|entry| entry.starting) {
+            let left = deadline.map_or(CANCELLATION_POLL, |deadline| {
+                remaining(Some(deadline)).min(CANCELLATION_POLL)
+            });
+            if left.is_zero() || cancelled() {
+                break;
+            }
+            state = match self.started.wait_timeout(state, left) {
+                Ok((state, _)) => state,
+                Err(_) => return Vec::new(),
+            };
+        }
+        state
+            .servers
+            .iter()
+            .filter(of)
+            .filter(|entry| !entry.starting && entry.session.is_none())
+            .filter_map(|entry| {
+                Some(Failure {
+                    server: entry.config.name.clone(),
+                    error: RuneError::new(entry.last_code?, entry.last_error.clone()?),
+                })
+            })
+            .collect()
     }
 
     /// Returns every tool the connected servers expose.
@@ -476,6 +653,18 @@ impl Client {
     ) -> Result<CallOutcome> {
         check_cancelled(cancelled)?;
         let mut state = self.lock()?;
+        // A server still starting takes the call on the session it is opening.
+        let starting = state
+            .servers
+            .iter()
+            .find(|entry| entry.starting && entry.tools.iter().any(|tool| tool.name == name))
+            .map(|entry| entry.config.name.clone());
+        if let Some(server) = starting {
+            drop(state);
+            self.wait_started(Some(&server), None, cancelled.unwrap_or(&|| false));
+            check_cancelled(cancelled)?;
+            state = self.lock()?;
+        }
         if state.shutdown {
             return Err(RuneError::new(
                 ErrorCode::InvalidState,
@@ -565,7 +754,20 @@ impl Client {
                 entry.close();
             }
             state.shutdown = true;
+            state.stop.store(true, Ordering::SeqCst);
             self.record_counts(&state);
+            // A process still starting belongs to its thread, which ends it now
+            // and must be let: this process may exit right after.
+            let deadline = Instant::now().checked_add(STARTING_GRACE);
+            while state.servers.iter().any(|entry| {
+                entry.starting && matches!(entry.config.transport, Transport::Stdio { .. })
+            }) && !remaining(deadline).is_zero()
+            {
+                state = match self.started.wait_timeout(state, remaining(deadline)) {
+                    Ok((state, _)) => state,
+                    Err(_) => return,
+                };
+            }
         }
     }
 
@@ -574,7 +776,7 @@ impl Client {
         let mut report = ConnectReport::default();
         let mut fatal: Option<RuneError> = None;
         for entry in &mut state.servers {
-            match self.open_entry(entry) {
+            match Self::open_entry(&self.limits, &self.variables, entry) {
                 Ok(()) => report.connected.push(entry.config.name.clone()),
                 Err(error) => {
                     let name = entry.config.name.clone();
@@ -605,11 +807,15 @@ impl Client {
     }
 
     /// Opens one entry, spending a reconnect on a rejected credential.
-    fn open_entry(&self, entry: &mut ServerEntry) -> Result<()> {
-        match entry.establish(&self.limits, &self.variables) {
+    fn open_entry(
+        limits: &BudgetSet,
+        variables: &Arc<dyn Variables>,
+        entry: &mut ServerEntry,
+    ) -> Result<()> {
+        match entry.establish(limits, variables) {
             Err(error) if error.code() == ErrorCode::AuthenticationRequired => {
                 Self::spend_restart(entry, true)?;
-                entry.establish(&self.limits, &self.variables)
+                entry.establish(limits, variables)
             }
             other => other,
         }
@@ -752,6 +958,8 @@ impl ServerEntry {
             cached: false,
             gone: None,
             unsent: false,
+            starting: false,
+            stop: None,
         }
     }
 
@@ -782,6 +990,16 @@ impl ServerEntry {
         {
             return;
         }
+        self.load_cached(limits);
+    }
+
+    /// Whether the server is starting and nothing is known of its tools.
+    fn is_unlisted(&self) -> bool {
+        self.starting && self.tools.is_empty()
+    }
+
+    /// Takes the server's tools from its cached listing, when there is one.
+    fn load_cached(&mut self, limits: &BudgetSet) {
         let Some(directory) = &self.cache else {
             return;
         };
@@ -794,8 +1012,8 @@ impl ServerEntry {
         if let Some(allow) = &self.allow {
             tools.retain(|tool| allow.contains(&tool.server_tool));
         }
+        self.cached = !tools.is_empty();
         self.tools = tools;
-        self.cached = true;
     }
 
     /// Returns the credential lifetime the server reported.
@@ -823,6 +1041,9 @@ impl ServerEntry {
             last_error: self.last_error.clone(),
             cached: self.cached,
             unavailable: self.gone.is_some(),
+            starting: self.starting,
+            needs_login: self.session.is_none()
+                && self.last_code == Some(ErrorCode::AuthenticationRequired),
         }
     }
 
@@ -875,6 +1096,7 @@ impl ServerEntry {
         variables: &Arc<dyn Variables>,
     ) -> Result<()> {
         let mut session = Session::open(&self.config, variables, self.authorizer.clone())?;
+        session.stop_on(self.stop.as_ref());
         let startup = self.config.startup_timeout();
         let (version, result) = initialize(&mut session, startup)?;
         self.protocol_version = Some(version);
@@ -1288,6 +1510,16 @@ impl Session {
         }
     }
 
+    /// Ends requests made while the server starts once `stop` is set. A remote
+    /// server holds no process to end, so its own timeouts are enough.
+    fn stop_on(&mut self, stop: Option<&Arc<AtomicBool>>) {
+        match self {
+            Self::Stdio(session) => session.stop = stop.cloned(),
+            #[cfg(not(target_family = "wasm"))]
+            Self::Http(_) | Self::Sse(_) => {}
+        }
+    }
+
     /// Ends the session, terminating any child process.
     fn shutdown(&mut self) {
         match self {
@@ -1331,6 +1563,8 @@ struct StdioSession {
     stderr_tail: StderrTail,
     /// Lines on its output that were not messages.
     stray: StrayLines,
+    /// Ends a request made while the server starts, when set.
+    stop: Option<Arc<AtomicBool>>,
 }
 
 /// Lines a server printed on the stream the protocol uses, which were skipped.
@@ -1432,6 +1666,7 @@ impl StdioSession {
             unsent: false,
             stderr_tail,
             stray: StrayLines::default(),
+            stop: None,
         })
     }
 
@@ -1466,7 +1701,12 @@ impl StdioSession {
         params: Option<&Value>,
         timeout: Duration,
     ) -> Result<Value> {
-        self.request_cancellable(method, params, timeout, None)
+        let stop = self.stop.clone();
+        let stopped = || {
+            stop.as_ref()
+                .is_some_and(|stop| stop.load(Ordering::SeqCst))
+        };
+        self.request_cancellable(method, params, timeout, Some(&stopped))
     }
 
     fn request_cancellable(
@@ -1726,12 +1966,7 @@ const STDERR_QUOTED_CHARS: usize = 800;
 /// The end of what a server wrote to its diagnostics stream, and whether the
 /// stream has ended.
 #[derive(Clone, Default, Debug)]
-struct StderrTail(
-    Arc<(
-        Mutex<std::collections::VecDeque<u8>>,
-        std::sync::atomic::AtomicBool,
-    )>,
-);
+struct StderrTail(Arc<(Mutex<std::collections::VecDeque<u8>>, AtomicBool)>);
 
 impl StderrTail {
     fn push(&self, bytes: &[u8]) {

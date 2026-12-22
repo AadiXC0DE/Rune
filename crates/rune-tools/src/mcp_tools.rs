@@ -97,6 +97,13 @@ pub trait McpDirectory: Send + Sync {
     /// Returns every tool the connected servers offer now.
     fn entries(&self) -> Vec<McpEntry>;
 
+    /// Waits for servers that are still starting: for the one named, or without
+    /// a name for every one whose tools are not known yet. Returns a line for
+    /// each that did not start. The default has none to wait for.
+    fn ready(&self, _server: Option<&str>) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Calls one tool with arguments already checked against its schema.
     ///
     /// # Errors
@@ -181,15 +188,21 @@ impl Tool for McpCall {
         let given = arguments
             .get("arguments")
             .ok_or_else(|| RuneError::missing_field("arguments"))?;
+        let failed = self.directory.ready(Some(server));
+        context.check_cancelled()?;
         let Some(entry) = self
             .directory
             .entries()
             .into_iter()
             .find(|entry| entry.server == server && entry.tool == tool)
         else {
-            return Ok(ToolOutput::failure(format!(
-                "no MCP tool {server}/{tool}; search for it with capability_search"
-            )));
+            let mut text =
+                format!("no MCP tool {server}/{tool}; search for it with capability_search");
+            for line in failed {
+                text.push('\n');
+                text.push_str(&line);
+            }
+            return Ok(ToolOutput::failure(text));
         };
         if let Err(reason) = check_arguments(&entry.input_schema, given) {
             return Ok(ToolOutput::failure(format!(

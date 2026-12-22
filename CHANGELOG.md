@@ -47,6 +47,13 @@ Notable changes, newest first. Each entry describes what a user can observe.
   `max` were sent to GPT models as `low` and `xhigh`, and Gemini, GLM and others
   merged levels without a word. GPT models that take `none` or `max` now get them,
   and GLM 5.2 and later get the level you choose.
+- MCP servers start side by side in the background, and the first prompt no longer
+  waits for a slow one. The tools a server listed last time are offered at once and a
+  call to one waits for the server. For a server never seen before, a session waits up
+  to two seconds; if it needs longer, its tools are found with `capability_search` in
+  that session. Required servers, and all servers with `mcp_tools = "eager"`, are
+  still waited for. A server that fails after the start is reported when it does, and
+  `/mcp` shows which are still starting.
 - `rune connect` checks that the endpoint answers before it saves anything, with
   `--json` too. If nothing answers it says so and exits 1; `--offline` still saves a
   connection unchecked. It asks which model to use only for a server without a

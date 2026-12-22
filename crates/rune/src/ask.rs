@@ -2133,7 +2133,8 @@ pub fn run(
         let connection = if options.read_only {
             None
         } else {
-            crate::mcp::connect_interactive(settings, paths, &workspace)?
+            let late = Box::new(|warning: String| warn_on_stderr(&warning));
+            crate::mcp::connect_interactive(settings, paths, &workspace, late)?
         };
         let mcp = match connection {
             Some(connection) => {

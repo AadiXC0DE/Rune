@@ -36,8 +36,8 @@ pub mod protocol;
 pub mod schema;
 
 pub use client::{
-    CallOutcome, Client, ConnectReport, Credential, Expiry, Failure, ResultImage, ServerStatus,
-    now_ms,
+    CallOutcome, Client, ConnectReport, Credential, Expiry, Failure, OnFailure, ResultImage,
+    ServerStatus, now_ms,
 };
 pub use config::{MAX_SERVER_NAME_BYTES, ServerConfig, Transport};
 pub use protocol::{DEFAULT_VERSION, MAX_FRAME_BYTES, SUPPORTED_VERSIONS, is_supported};
