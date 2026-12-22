@@ -660,8 +660,8 @@ impl Theme {
     /// suffixed `-dark` or `-light`.
     /// Any other name is `<name>.toml` in `config_themes`, then a theme file in
     /// `data_themes`, optionally suffixed `.json`. A name that does not exist
-    /// falls back to the built-in theme, but a name that exists and cannot be
-    /// used is an error.
+    /// is an error, as is one that exists and cannot be used, so a misspelling is
+    /// not taken for the built-in theme.
     pub fn try_resolve(
         name: Option<&str>,
         light: bool,
@@ -695,7 +695,7 @@ impl Theme {
         {
             return Ok(theme);
         }
-        Ok(builtin(dark_mode))
+        Err(RuneError::invalid_field("theme", "no theme has this name"))
     }
 
     /// Parses a theme written as TOML: a required `base` of `dark` or `light`,
@@ -1474,8 +1474,12 @@ mod tests {
         .expect("write theme");
         let theme = Theme::try_resolve(Some("solarized-dark"), true, root, root).expect("theme");
         assert_eq!(theme.get(Slot::Fg), Color::Rgb(0x65, 0x7b, 0x83));
-        // The same name on a dark terminal has no file and no sibling to use.
-        let theme = Theme::try_resolve(Some("solarized-dark"), false, root, root).expect("theme");
+        // The same name on a dark terminal has no file and no sibling to use,
+        // which is said rather than hidden behind the built-in theme.
+        let err = Theme::try_resolve(Some("solarized-dark"), false, root, root)
+            .expect_err("no such theme");
+        assert!(err.message().contains("no theme has this name"), "{err}");
+        let theme = Theme::resolve(Some("solarized-dark"), false, root, root);
         assert_eq!(theme.get(Slot::Fg), Theme::dark().get(Slot::Fg));
     }
 

@@ -840,6 +840,10 @@ pub fn apply_to_settings(launch: &Launch, settings: &mut rune_core::config::Sett
         settings.sources.record("trace_dir", layer);
     }
 
+    if launch.no_additional_dirs {
+        settings.additional_directories.clear();
+        settings.sources.sources.remove("additional_directories");
+    }
     for directory in &launch.add_dirs {
         settings
             .additional_directories

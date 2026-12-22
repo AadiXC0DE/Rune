@@ -84,6 +84,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
   is sent as it is when its directory is first touched, and on Windows and macOS a
   path in another letter case finds it too.
 - Two sessions open at once overwrote each other's prompt history.
+- `--provider`, `--theme` and `--add-dir` accepted names that do not exist. They
+  are refused, with the closest provider or the list of themes. A theme name in
+  `config.toml` that does not exist is said at the start of a session.
+- `--no-additional-dirs` worked only for `rune sandbox`. It applies everywhere.
 - A failed tool result carried a field, `is_error`, that is not part of the Chat
   Completions protocol and that strict servers refuse. The text now says the call
   failed. A server that reads the field gets it with `tool_result_is_error = true`

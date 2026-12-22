@@ -13070,6 +13070,17 @@ fn theme_named(name: Option<&str>, light: bool, paths: &Paths) -> Result<Theme> 
     )
 }
 
+/// Refuses a `--theme` that names no theme, on a dark terminal or a light one:
+/// which of them this is has yet to be asked.
+pub fn check_theme(name: &str, paths: &Paths) -> Result<()> {
+    let found = theme_named(Some(name), false, paths);
+    let found = found.or_else(|err| theme_named(Some(name), true, paths).map_err(|_| err));
+    found.map(|_| ()).map_err(|err| {
+        RuneError::invalid_field("--theme", format!("theme {name}: {}", err.message()))
+            .with_hint(THEME_USAGE.replace("use /theme <name>", "the themes are"))
+    })
+}
+
 /// What `/theme` says where no picker can be drawn.
 const THEME_USAGE: &str = "use /theme <name>: auto, dark, light, high-contrast, colorblind, ansi, ember, fjord, moss, dusk, or a file in the themes folder";
 

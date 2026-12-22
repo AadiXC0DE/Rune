@@ -210,13 +210,9 @@ pub fn explain(
     let (caches, refused_caches) = cache_roots(settings);
     let mut context =
         context.with_cache_roots(caches.iter().map(|root| root.path.clone()).collect());
-    if launch.no_additional_dirs {
-        context.additional_roots = launch.add_dirs.iter().map(Into::into).collect();
-    } else {
-        context
-            .additional_roots
-            .clone_from(&settings.additional_directories);
-    }
+    context
+        .additional_roots
+        .clone_from(&settings.additional_directories);
     let policy = rune_tools::shell::sandbox_policy(&context);
     let prepared = rune_exec::command::prepare_shell(
         if explained { &command } else { "exit 0" },

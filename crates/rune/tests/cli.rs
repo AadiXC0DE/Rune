@@ -1392,6 +1392,8 @@ id = "large-model"
 context_window = 32000
 [models]
 opencode = "named-model"
+[providers.house-provider]
+head_timeout_ms = 1000
 "#,
     )
     .expect("write config");
@@ -1428,8 +1430,8 @@ opencode = "named-model"
             true,
         ),
         (
-            vec!["--provider", "unknown-provider", "config"],
-            "unknown-provider",
+            vec!["--provider", "house-provider", "config"],
+            "house-provider",
             "command_line",
             "",
             "default",

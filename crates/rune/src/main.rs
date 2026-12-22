@@ -186,6 +186,36 @@ const fn takes_agent(command: Command) -> bool {
     )
 }
 
+/// Refuses flag values that name something that is not there, before anything
+/// acts on them. These need the settings and the folders; a value that can be
+/// judged by itself is refused while it is parsed.
+fn check_flag_values(launch: &Launch, settings: &Settings, paths: &Paths) -> Result<()> {
+    if let Some(name) = &launch.provider {
+        let provider = config::parse_provider(name);
+        let key = config::provider_key(&provider);
+        let known = provider == settings.provider
+            || rune_net::providers::lookup(name).is_some()
+            || settings.providers.contains_key(&key)
+            || settings.configured_models.contains_key(&key);
+        if !known {
+            return Err(connect_flow::unknown_provider(name));
+        }
+    }
+    if let Some(name) = &launch.theme {
+        session::check_theme(name, paths)?;
+    }
+    for directory in &launch.add_dirs {
+        if !Utf8Path::new(directory).is_dir() {
+            return Err(RuneError::invalid_field(
+                "--add-dir",
+                format!("`{directory}` is not a directory"),
+            )
+            .with_hint("name a directory that exists"));
+        }
+    }
+    Ok(())
+}
+
 /// Whether text came with the command, as in `rune "fix the bug"`.
 fn has_prompt(launch: &Launch) -> bool {
     launch.args.iter().any(|text| !text.trim().is_empty())
@@ -225,6 +255,8 @@ fn run(launch: &Launch) -> Result<ExitCode> {
     }
 
     let saved_directory_source = settings.source_of("additional_directories");
+
+    check_flag_values(launch, &settings, &paths)?;
 
     // Command-line flags sit above every file and environment layer.
     cli::apply_to_settings(launch, &mut settings);

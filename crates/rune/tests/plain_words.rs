@@ -123,6 +123,54 @@ fn a_session_starts_with_the_prompt_of_the_command_line() {
 }
 
 #[test]
+fn a_flag_value_that_names_nothing_is_refused() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for (args, expected) in [
+        (
+            &["--provider", "antropic", "status"][..],
+            &["`antropic` is not a provider", "did you mean `anthropic`?"][..],
+        ),
+        (
+            &["status", "--theme", "nosuch"],
+            &["theme nosuch", "high-contrast"],
+        ),
+        (
+            &["--add-dir", "nosuch", "status"],
+            &["`nosuch` is not a directory"],
+        ),
+    ] {
+        let out = ran(&mut rune(dir.path(), args));
+        assert_eq!(out.code, Some(1), "{args:?}: {}", out.stdout);
+        for text in expected {
+            assert!(out.stderr.contains(text), "{args:?}: {}", out.stderr);
+        }
+    }
+    for args in [
+        &["--provider", "kimi", "status"][..],
+        &["--theme", "ember", "status"],
+        &["--add-dir", ".", "status"],
+    ] {
+        let out = ran(&mut rune(dir.path(), args));
+        assert_eq!(out.code, Some(0), "{args:?}: {}", out.stderr);
+    }
+}
+
+#[test]
+fn saved_directories_are_ignored_by_every_command_that_is_told_to() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(dir.path().join("extra")).expect("folder");
+    std::fs::write(
+        dir.path().join("user.toml"),
+        "additional_directories = [\"extra\"]\n",
+    )
+    .expect("settings");
+    let listed = |args: &[&str]| ran(&mut rune(dir.path(), args)).stdout;
+    assert!(listed(&["workspace", "list"]).contains("extra"));
+    let ignored = listed(&["--no-additional-dirs", "workspace", "list"]);
+    assert!(!ignored.contains("extra"), "{ignored}");
+}
+
+#[test]
 fn an_effort_the_model_does_not_take_is_changed_out_loud() {
     let dir = tempfile::tempdir().expect("tempdir");
     let provider = ScriptedProvider::start(vec![Turn::text("ok"), Turn::text("ok")]);
