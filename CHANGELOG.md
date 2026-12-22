@@ -51,6 +51,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Fixed
 
+- The context window a vLLM or llama.cpp server states in its model list is used
+  by sessions that read the list. It was ignored.
 - `cat log | rune ask "explain this"` dropped what was piped in. It is now sent
   with the prompt.
 - A `pre_tool` hook that printed nothing refused every call, although an empty reply

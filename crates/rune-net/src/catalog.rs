@@ -419,15 +419,22 @@ pub fn from_endpoint_listing(provider: &str, body: &str) -> Option<Catalog> {
         // every session budgeting against a compiled default, which understates
         // a large model so badly that a million-token model reported as nearly
         // full before anything had been said.
+        // A server of the user's own may load a model with a smaller window than
+        // the model was trained for, and that is the one that counts. The trained
+        // length is not read: it would let a conversation outgrow what is loaded.
+        let loaded = || number(entry.get("meta")?, &["n_ctx"]);
         model.context_window = number(
             entry,
             &[
+                "loaded_context_length",
                 "context_window",
                 "context_length",
                 "context",
                 "max_input_tokens",
+                "max_model_len",
             ],
-        );
+        )
+        .or_else(loaded);
         model.max_output_tokens =
             number(entry, &["max_output_tokens", "max_tokens", "output_tokens"]);
         model.display_name = entry
@@ -514,6 +521,28 @@ fn number(entry: &serde_json::Value, keys: &[&str]) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_servers_loaded_window_is_read_and_its_trained_length_is_not() {
+        for (entry, window) in [
+            (r#"{"id":"m","max_model_len":32768}"#, Some(32_768)),
+            (
+                r#"{"id":"m","meta":{"n_ctx":8192,"n_ctx_train":131072}}"#,
+                Some(8_192),
+            ),
+            (r#"{"id":"m","meta":{"n_ctx_train":131072}}"#, None),
+            (r#"{"id":"m","meta":null}"#, None),
+            (
+                r#"{"id":"m","loaded_context_length":4096,"max_context_length":131072}"#,
+                Some(4_096),
+            ),
+            (r#"{"id":"m","max_context_length":131072}"#, None),
+        ] {
+            let body = format!(r#"{{"data":[{entry}]}}"#);
+            let catalog = from_endpoint_listing("chat_completions", &body).expect("a listing");
+            assert_eq!(catalog.models[0].context_window, window, "{entry}");
+        }
+    }
 
     #[test]
     fn native_gemini_listing_keeps_reported_windows_and_generation_models() {
