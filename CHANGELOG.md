@@ -75,6 +75,7 @@ Notable changes, newest first. Each entry describes what a user can observe.
   thousand directories is no longer missed, one added or edited during a session
   is sent as it is when its directory is first touched, and on Windows and macOS a
   path in another letter case finds it too.
+- Two sessions open at once overwrote each other's prompt history.
 - Help and hints pointed at sections of the README that had moved to REFERENCE.md.
 - The safety reviewer of `auto` mode held git steps that keep your work, such as a
   rebase, and held discarding changes when you had asked for exactly that.

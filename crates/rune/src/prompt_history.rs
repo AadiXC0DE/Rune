@@ -8,6 +8,9 @@
 //! composer is per workspace, because a prompt written while working in one
 //! repository rarely belongs in another, and the file itself records the session
 //! so a caller can filter either way.
+//!
+//! Several sessions share the file. A prompt is added to it under a lock, after
+//! reading what the others added, so no session writes over another's prompts.
 
 use std::collections::VecDeque;
 
@@ -110,27 +113,16 @@ impl History {
     /// earlier prompt unreachable.
     pub fn open(paths: &Paths) -> Result<Self> {
         let path = paths.history_file();
-        let text = match rune_core::paths::read_private(&path, MAX_BYTES) {
-            Err(err) if err.code() == ErrorCode::TooLarge => {
-                rune_core::paths::read_private(&path, OVERSIZED_BYTES)?
-            }
-            other => other?,
-        };
-        let mut entries = VecDeque::new();
-        if let Some(text) = text {
-            for line in text.lines() {
-                if line.trim().is_empty() {
-                    continue;
-                }
-                if let Ok(entry) = Entry::decode(line) {
-                    entries.push_back(entry);
-                }
-            }
-        }
-        while entries.len() > MAX_ENTRIES {
-            entries.pop_front();
-        }
+        let (entries, _) = read(&path)?;
         Ok(Self { path, entries })
+    }
+
+    /// Takes the lock every writer of the file holds while it changes it.
+    fn lock(&self) -> Result<std::fs::File> {
+        if let Some(parent) = self.path.parent() {
+            rune_core::paths::create_dir_private(parent)?;
+        }
+        rune_core::paths::lock_private(&Utf8PathBuf::from(format!("{}.lock", self.path)))
     }
 
     /// Returns the number of entries held.
@@ -154,18 +146,27 @@ impl History {
         if text.trim().is_empty() {
             return Ok(());
         }
-        if self.entries.back().map(|last| last.text.as_str()) == Some(text.as_str()) {
-            return Ok(());
-        }
-
         let mut entry = entry;
         entry.text = text;
+
+        let _lock = self.lock()?;
+        let (entries, stored) = read(&self.path)?;
+        self.entries = entries;
+        if self.entries.back().map(|last| &last.text) == Some(&entry.text) {
+            return Ok(());
+        }
+        let mut line = entry.encode()?;
+        line.push('\n');
         self.entries.push_back(entry);
-        if self.entries.len() > MAX_ENTRIES {
-            let excess = self.entries.len().saturating_sub(MAX_ENTRIES);
-            for _ in 0..excess {
-                self.entries.pop_front();
-            }
+        let grown = stored
+            .saturating_add(u64::try_from(line.len()).unwrap_or(u64::MAX))
+            // For the line break a write that was cut short left out.
+            .saturating_add(1);
+        if self.entries.len() <= MAX_ENTRIES && grown <= MAX_BYTES {
+            return append(&self.path, &line);
+        }
+        while self.entries.len() > MAX_ENTRIES {
+            self.entries.pop_front();
         }
         self.rewrite()
     }
@@ -197,20 +198,17 @@ impl History {
 
     /// Removes every entry.
     pub fn clear(&mut self) -> Result<()> {
+        let _lock = self.lock()?;
         self.entries.clear();
         self.rewrite()
     }
 
     /// Writes the whole file, dropping the oldest entries past the byte cap.
     ///
-    /// Written whole rather than appended: the file is bounded and small, and a
-    /// rewrite is what makes compaction and removal atomic. The text goes to a
-    /// file beside it that is then renamed over it, so a write cut short leaves
-    /// the previous history in place rather than a truncated one.
+    /// Called with the lock held. The text goes to a file beside it that is then
+    /// renamed over it, so a write cut short leaves the previous history in place
+    /// rather than a truncated one.
     fn rewrite(&mut self) -> Result<()> {
-        if let Some(parent) = self.path.parent() {
-            rune_core::paths::create_dir_private(parent)?;
-        }
         let mut lines: VecDeque<String> = VecDeque::with_capacity(self.entries.len());
         let mut total: usize = 0;
         for entry in &self.entries {
@@ -232,19 +230,56 @@ impl History {
             out.push_str(line);
             out.push('\n');
         }
-        let staged = Utf8PathBuf::from(format!("{}.{}.tmp", self.path, std::process::id()));
-        if let Err(err) = rune_core::paths::write_private(&staged, &out) {
-            let _ = std::fs::remove_file(&staged);
-            return Err(err);
-        }
-        std::fs::rename(&staged, &self.path).map_err(|err| {
-            let _ = std::fs::remove_file(&staged);
-            RuneError::new(
-                ErrorCode::Internal,
-                format!("the history could not be replaced: {err}"),
-            )
-        })
+        rune_core::paths::write_private_atomic(&self.path, &out)
     }
+}
+
+/// Reads the entries of a history file and its size in bytes. A missing file is
+/// empty, and a damaged line is skipped.
+fn read(path: &Utf8Path) -> Result<(VecDeque<Entry>, u64)> {
+    let text = match rune_core::paths::read_private(path, MAX_BYTES) {
+        Err(err) if err.code() == ErrorCode::TooLarge => {
+            rune_core::paths::read_private(path, OVERSIZED_BYTES)?
+        }
+        other => other?,
+    }
+    .unwrap_or_default();
+    let mut entries: VecDeque<Entry> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .filter_map(|line| Entry::decode(line).ok())
+        .collect();
+    while entries.len() > MAX_ENTRIES {
+        entries.pop_front();
+    }
+    Ok((entries, u64::try_from(text.len()).unwrap_or(u64::MAX)))
+}
+
+/// Adds one complete line to the end of a private file, called with the lock
+/// held. The file was read just before, which checked what it is.
+fn append(path: &Utf8Path, line: &str) -> Result<()> {
+    use std::io::{Read as _, Seek as _, Write as _};
+
+    if !path.exists() {
+        return rune_core::paths::write_private(path, line);
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .open(path)?;
+    // A write that was cut short left a line without its end. Starting on a new
+    // line keeps the damage to that one entry.
+    let mut last = *b"\n";
+    if file.seek(std::io::SeekFrom::End(-1)).is_ok() {
+        file.read_exact(&mut last)?;
+    }
+    let mut out = String::with_capacity(line.len().saturating_add(1));
+    if last != *b"\n" {
+        out.push('\n');
+    }
+    out.push_str(line);
+    file.write_all(out.as_bytes())?;
+    Ok(())
 }
 
 /// Cuts text to a byte budget without splitting a character.
@@ -393,13 +428,19 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp");
         let root = Utf8Path::from_path(dir.path()).expect("utf8");
         let paths = paths(root);
-        let mut history = History::open(&paths).expect("open");
-        for index in 0..600 {
-            let line = large_line(index);
-            history
-                .entries
-                .push_back(Entry::decode(&line).expect("decoded"));
+        let mut text = String::new();
+        let mut held = 0;
+        while text.len() as u64 + (large_line(held).len() as u64) < MAX_BYTES {
+            text.push_str(&large_line(held));
+            text.push('\n');
+            held += 1;
         }
+        rune_core::paths::write_private(&paths.history_file(), &text).expect("write");
+        let mut history = History::open(&paths).expect("open");
+        assert_eq!(history.len(), held);
+        history
+            .record(Entry::new("y".repeat(MAX_PROMPT_BYTES)))
+            .expect("recorded");
         history.record(Entry::new("the newest")).expect("recorded");
 
         let size = std::fs::metadata(paths.history_file())
@@ -411,7 +452,7 @@ mod tests {
             reopened.entries().last().map(|entry| entry.text.as_str()),
             Some("the newest")
         );
-        assert!(reopened.len() < 601, "nothing old was dropped");
+        assert!(reopened.len() < held + 2, "nothing old was dropped");
         assert_eq!(reopened.len(), history.len());
     }
 
@@ -448,12 +489,77 @@ mod tests {
         history.record(Entry::new("one")).expect("recorded");
         history.record(Entry::new("two")).expect("recorded");
 
-        let staged = format!("{}.{}.tmp", paths.history_file(), std::process::id());
-        assert!(
-            !Utf8Path::new(&staged).exists(),
-            "the staging file was left at {staged}"
-        );
+        history.clear().expect("cleared");
+        history.record(Entry::new("three")).expect("recorded");
+        history.record(Entry::new("four")).expect("recorded");
+
+        let staged: Vec<_> = std::fs::read_dir(paths.history_file().parent().expect("folder"))
+            .expect("folder")
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(staged.is_empty(), "staging files were left: {staged:?}");
         assert_eq!(History::open(&paths).expect("reopen").len(), 2);
+    }
+
+    #[test]
+    fn two_sessions_keep_each_others_prompts() {
+        let dir = tempfile::tempdir().expect("temp");
+        let root = Utf8Path::from_path(dir.path()).expect("utf8");
+        let paths = paths(root);
+        let mut one = History::open(&paths).expect("open");
+        let mut two = History::open(&paths).expect("open");
+        one.record(Entry::new("from one")).expect("record");
+        two.record(Entry::new("from two")).expect("record");
+        one.record(Entry::new("one again")).expect("record");
+
+        let kept = History::open(&paths).expect("reopen");
+        let texts: Vec<&str> = kept.entries().iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(texts, ["from one", "from two", "one again"]);
+        // Recall in a session that is open offers them too.
+        assert_eq!(one.len(), 3);
+    }
+
+    #[test]
+    fn sessions_recording_at_the_same_time_lose_nothing() {
+        let dir = tempfile::tempdir().expect("temp");
+        let root = Utf8Path::from_path(dir.path()).expect("utf8");
+        let paths = paths(root);
+        std::thread::scope(|scope| {
+            for session in 0..4 {
+                let paths = &paths;
+                scope.spawn(move || {
+                    let mut history = History::open(paths).expect("open");
+                    for index in 0..25 {
+                        history
+                            .record(Entry::new(format!("{session}-{index}")))
+                            .expect("record");
+                    }
+                });
+            }
+        });
+        let kept = History::open(&paths).expect("reopen");
+        let texts: std::collections::BTreeSet<&str> =
+            kept.entries().iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(texts.len(), 100);
+    }
+
+    #[test]
+    fn a_line_cut_short_costs_only_itself() {
+        let dir = tempfile::tempdir().expect("temp");
+        let root = Utf8Path::from_path(dir.path()).expect("utf8");
+        let paths = paths(root);
+        rune_core::paths::write_private(
+            &paths.history_file(),
+            "{\"text\":\"good\"}\n{\"text\":\"cut sh",
+        )
+        .expect("write");
+        let mut history = History::open(&paths).expect("open");
+        history.record(Entry::new("after")).expect("record");
+
+        let kept = History::open(&paths).expect("reopen");
+        let texts: Vec<&str> = kept.entries().iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(texts, ["good", "after"]);
     }
 
     #[test]
