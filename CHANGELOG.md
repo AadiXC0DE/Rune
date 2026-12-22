@@ -23,6 +23,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
   would destroy something for good, send private data out, change something
   outside the project, or follow instructions that did not come from you. It used
   to be told to hold anything uncertain, and held harmless commands over style.
+- In `auto` mode loading a discovered skill, stopping a command the session
+  started, starting a subagent and fetching an address exactly as you wrote it no
+  longer wait for a review. A rule you wrote to be asked still applies.
 - In an editor session (`rune acp`), images attached to a prompt stay in the
   conversation for later prompts instead of being dropped after the turn, so
   every request extends the one before it and the provider's prompt cache is

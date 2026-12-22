@@ -841,6 +841,13 @@ impl Tool for Shell {
         tasks
     }
 
+    fn started(&self, id: &str, context: &ExecutionContext) -> bool {
+        lock(&self.state)
+            .sessions
+            .get(id)
+            .is_some_and(|session| session.visible_to(context.owner()))
+    }
+
     fn background_tail(&self, id: &str, lines: usize) -> Option<String> {
         let session = lock(&self.state).sessions.get(id).cloned()?;
         let tail = session

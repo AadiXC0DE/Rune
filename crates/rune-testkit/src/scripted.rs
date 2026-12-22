@@ -34,6 +34,11 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
+/// Stands in a scripted call's arguments for the id of the newest shell session
+/// the conversation names. The id holds the process id of the run, so a script
+/// cannot write it down.
+pub const SHELL_SESSION: &str = "$SHELL_SESSION";
+
 /// One scripted reply, given to one `POST`.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -436,6 +441,22 @@ fn floor_boundary(text: &str, index: usize) -> usize {
     index
 }
 
+/// The newest `shell-<process>-<number>` id in a request body.
+fn newest_shell_session(body: &str) -> Option<&str> {
+    let ids = body.match_indices("shell-").filter_map(|(at, _)| {
+        let rest = body.get(at..)?;
+        let end = rest
+            .char_indices()
+            .skip("shell-".len())
+            .find(|(_, ch)| !ch.is_ascii_digit() && *ch != '-')
+            .map_or(rest.len(), |(end, _)| end);
+        let id = rest.get(..end)?;
+        let (process, number) = id.strip_prefix("shell-")?.split_once('-')?;
+        (!process.is_empty() && !number.is_empty()).then_some(id)
+    });
+    ids.last()
+}
+
 /// Serves one connection.
 fn serve(stream: TcpStream, state: &Arc<Mutex<State>>) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
@@ -508,7 +529,15 @@ fn serve(stream: TcpStream, state: &Arc<Mutex<State>>) -> std::io::Result<()> {
         if let Some(at) = chosen {
             guard.used[at] = true;
         }
-        let turn = chosen.and_then(|at| guard.turns.get(at).cloned());
+        let mut turn = chosen.and_then(|at| guard.turns.get(at).cloned());
+        for call in turn.iter_mut().flat_map(|turn| &mut turn.tool_calls) {
+            let arguments = call.argument_string();
+            if arguments.contains(SHELL_SESSION)
+                && let Some(id) = newest_shell_session(&body)
+            {
+                call.arguments = serde_json::Value::String(arguments.replace(SHELL_SESSION, id));
+            }
+        }
         let prompt_tokens = ceil_quarter(raw.len());
         let completion_tokens = turn.as_ref().map_or(0, |t| ceil_quarter(t.reply_bytes()));
         let key = prefix_key(&body);

@@ -617,6 +617,12 @@ pub trait Tool: Send + Sync {
         Vec::new()
     }
 
+    /// Returns true when `id` names a command this tool started, for the
+    /// conversation `context` belongs to, and still holds.
+    fn started(&self, _id: &str, _context: &ExecutionContext) -> bool {
+        false
+    }
+
     /// Returns up to `lines` of the newest output of one running command,
     /// without consuming it.
     fn background_tail(&self, _id: &str, _lines: usize) -> Option<String> {

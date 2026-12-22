@@ -428,7 +428,8 @@ The web tools are on by default. `web_search` sends the query to a keyless
 search page and runs without asking. `web_fetch` asks before it reaches a domain
 the session has not approved, because a fetch can carry anything the turn has
 read to any host; `rune ask` refuses it unless a rule allows it or the safety
-reviewer clears it. To fetch freely, or to turn both off, write one of these in
+reviewer clears it. In `auto` mode an address you wrote in your message is
+fetched without asking, that exact address only. To fetch freely, or to turn both off, write one of these in
 the user configuration:
 
 ```toml
@@ -1605,6 +1606,11 @@ call is never cleared by the reviewer.
 A held action is refused with the reviewer's reason. A command that destroys
 data, changes the machine or publishes (`rm`, `sudo`, `git push`) is never sent
 to the reviewer: a terminal session asks you, and `rune ask` refuses it.
+
+These run without a review, unless a rule you or the project wrote asks about
+them: loading a skill Rune discovered, stopping a command the session started,
+starting a subagent (each of its own actions is decided like any other), and
+fetching an address exactly as you wrote it in your message.
 
 ## Hooks
 

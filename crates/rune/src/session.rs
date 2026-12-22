@@ -1699,14 +1699,18 @@ impl SessionHost {
 
         // In automatic mode an unresolved action gets one narrow review before
         // it costs a person's attention.
+        let rules = lock_rules(&self.rules).clone();
         let call = OpenCall {
             tool: name,
             target,
             arguments,
+            rules: &rules,
+            registry: &self.registry,
             context: &self.context,
         };
         let action = call.label();
         match self.review.settle(&call) {
+            Verdict::Routine(why) => (Outcome::Allow, why.to_owned()),
             Verdict::Cleared => (Outcome::Allow, format!("{reason}; cleared by review")),
             Verdict::Person(why) => self.request_approval(name, action, why),
             Verdict::Unreviewed => self.request_approval(name, action, reason),

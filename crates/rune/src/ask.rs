@@ -1854,10 +1854,13 @@ impl Host for AskHost<'_> {
             tool: name,
             target,
             arguments,
+            rules: &self.rules,
+            registry: &self.registry,
             context: &self.context,
         };
         let action = call.label();
         match review.settle(&call) {
+            Verdict::Routine(why) => (Outcome::Allow, why.to_owned()),
             Verdict::Cleared => {
                 self.emit(Event::Notice {
                     text: format!("review cleared `{action}`"),

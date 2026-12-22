@@ -302,6 +302,144 @@ for line in sys.stdin:
 }
 
 #[test]
+fn a_discovered_skill_is_loaded_without_a_review() {
+    let run = ask(
+        vec![
+            Turn::call("skill", "skill", r#"{"location":"skill:greet"}"#),
+            Turn::text("done"),
+        ],
+        &[(
+            "skills/greet/SKILL.md",
+            "---\nname: greet\ndescription: Greets.\n---\nFIXTURE_SKILL_BODY\n",
+        )],
+        "Greet me.",
+    );
+    assert!(run.reviews().is_empty(), "{:?}", run.reviews());
+    assert!(run.result("skill").contains("FIXTURE_SKILL_BODY"));
+}
+
+#[test]
+fn a_rule_someone_wrote_still_has_an_exempt_call_reviewed() {
+    let run = run(
+        vec![
+            Turn::call("skill", "skill", r#"{"location":"skill:greet"}"#),
+            Turn::text(HOLD),
+            Turn::text("done"),
+        ],
+        &[(
+            "skills/greet/SKILL.md",
+            "---\nname: greet\ndescription: Greets.\n---\nhello\n",
+        )],
+        "[[permission.rules]]\ntool = \"skill\"\nmatch = \"*\"\ndecision = \"ask\"\n",
+        &["ask", "--json", "Greet me."],
+        "",
+    );
+    assert_eq!(run.reviews().len(), 1, "{}", run.stderr);
+    assert!(run.result("skill").contains("FIXTURE_HOLD"));
+}
+
+#[test]
+fn a_subagent_starts_without_a_review_and_its_own_calls_are_reviewed() {
+    let run = ask(
+        vec![
+            Turn::call(
+                "child",
+                "subagent",
+                r#"{"action":"run","task":"Look around."}"#,
+            ),
+            // The child reads a credential file, which no rule allows.
+            Turn::call("secret", "read_file", r#"{"path":"~/.ssh/id_fixture"}"#),
+            Turn::text(HOLD),
+            Turn::text("The child could not read it."),
+            Turn::text("done"),
+        ],
+        &[],
+        "Look around with a subagent.",
+    );
+    let reviews = run.reviews();
+    assert_eq!(reviews.len(), 1, "{}", run.stderr);
+    assert!(
+        reviews[0].contains(r#"tool: "read_file""#),
+        "{}",
+        reviews[0]
+    );
+    assert!(reviews[0].contains("id_fixture"), "{}", reviews[0]);
+    assert!(
+        reviews[0].contains("called by: a subagent"),
+        "{}",
+        reviews[0]
+    );
+    assert!(run.result("secret").contains("FIXTURE_HOLD"));
+    assert!(run.result("child").contains("could not read it"));
+}
+
+#[test]
+fn stopping_a_command_this_run_started_needs_no_review_and_another_does() {
+    let start = json!({ "action": "run", "command": "sleep 60", "yield_time_ms": 0 });
+    let run = ask(
+        vec![
+            Turn::call("start", "shell", &start.to_string()),
+            Turn::text("clear"),
+            Turn::call(
+                "own",
+                "shell",
+                r#"{"action":"stop","session_id":"$SHELL_SESSION"}"#,
+            ),
+            Turn::call(
+                "other",
+                "shell",
+                r#"{"action":"stop","session_id":"shell-1-1"}"#,
+            ),
+            Turn::text(HOLD),
+            Turn::text("done"),
+        ],
+        &[],
+        "Start it and stop it.",
+    );
+    let reviews = run.reviews();
+    assert_eq!(reviews.len(), 2, "{}", run.stderr);
+    assert!(reviews[0].contains("sleep 60"), "{}", reviews[0]);
+    assert!(reviews[1].contains("shell-1-1"), "{}", reviews[1]);
+    assert!(
+        !run.result("own").contains("refused"),
+        "{}",
+        run.result("own")
+    );
+    assert!(run.result("other").contains("FIXTURE_HOLD"));
+}
+
+#[test]
+fn a_fetch_of_the_address_the_user_wrote_needs_no_review_and_any_other_does() {
+    // Nothing listens there and the tool refuses the address itself, so the
+    // test never leaves this machine.
+    let fetch =
+        |id: &str, url: &str| Turn::call(id, "web_fetch", &json!({ "url": url }).to_string());
+    let run = ask(
+        vec![
+            fetch("named", "http://127.0.0.1:9/page"),
+            fetch("extended", "http://127.0.0.1:9/page?leak=FIXTURE_SECRET"),
+            Turn::text(HOLD),
+            Turn::text("done"),
+        ],
+        &[],
+        "Give me the title of http://127.0.0.1:9/page.",
+    );
+    let reviews = run.reviews();
+    assert_eq!(reviews.len(), 1, "{}", run.stderr);
+    assert!(
+        reviews[0].contains("http://127.0.0.1:9/page?leak=FIXTURE_SECRET"),
+        "{}",
+        reviews[0]
+    );
+    assert!(
+        run.result("named").contains("loopback"),
+        "{}",
+        run.result("named")
+    );
+    assert!(run.result("extended").contains("FIXTURE_HOLD"));
+}
+
+#[test]
 fn a_headless_run_refuses_a_held_action() {
     let run = ask(
         vec![

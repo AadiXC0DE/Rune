@@ -1,11 +1,13 @@
 //! Settling the actions no rule decides in `auto` mode.
 //!
 //! [`AutoReview`] is what `rune ask` and the terminal session share: it knows
-//! which calls only a person may approve, and otherwise asks a model. The reviewer sends that model the exact call with the user's
+//! which calls need no review, which only a person may approve, and otherwise
+//! asks a model. The reviewer sends that model the exact call with the user's
 //! own messages and accepts one structured decision. Nothing here opens a
 //! prompt: a hold, or a reviewer that cannot be reached, is returned so a
 //! session can ask the user and a run nobody watches can refuse.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -23,11 +25,13 @@ use rune_net::stream::Usage;
 use rune_net::transport::{
     Endpoint, RequestTimeouts, agent, is_loopback_url, stream_completion_observed,
 };
+use rune_policy::decision::{Layer, Outcome};
 use rune_policy::review::{
     NEEDS_A_PERSON, ReviewOutcome, ReviewRequest, ReviewSession, Reviewer, Shown, reviewer_for,
 };
+use rune_policy::rules::RuleSet;
 use rune_session::usage::HelperKind;
-use rune_tools::ExecutionContext;
+use rune_tools::{ExecutionContext, Registry};
 
 use crate::helper_usage::{HelperUsage, note_usage};
 
@@ -53,6 +57,10 @@ pub struct OpenCall<'a> {
     pub target: Option<&'a str>,
     /// Its complete arguments.
     pub arguments: &'a serde_json::Value,
+    /// The rules that left it open.
+    pub rules: &'a RuleSet,
+    /// The tools of the run, asked what they already hold.
+    pub registry: &'a Registry,
     /// The context the call would run in.
     pub context: &'a ExecutionContext,
 }
@@ -67,6 +75,8 @@ impl OpenCall<'_> {
 /// How an open call was settled in `auto` mode.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Verdict {
+    /// It needs no review, for this reason.
+    Routine(&'static str),
     /// The reviewer cleared exactly this call.
     Cleared,
     /// The reviewer held it, for this reason. A person may still approve it.
@@ -119,6 +129,9 @@ impl AutoReview {
 
     /// Settles one call the rules leave open.
     pub fn settle(&self, call: &OpenCall<'_>) -> Verdict {
+        if let Some(reason) = self.routine(call) {
+            return Verdict::Routine(reason);
+        }
         let Some(reviewer) = &self.reviewer else {
             return Verdict::Unreviewed;
         };
@@ -143,11 +156,92 @@ impl AutoReview {
             ReviewOutcome::Unavailable { reason } => Verdict::Unanswered(reason),
         }
     }
+
+    /// Returns why a call needs no review, when it needs none.
+    ///
+    /// Each case adds nothing to what the user already set going. A rule
+    /// someone wrote to be asked about such a call is not passed over.
+    fn routine(&self, call: &OpenCall<'_>) -> Option<&'static str> {
+        let text = |key: &str| call.arguments.get(key).and_then(serde_json::Value::as_str);
+        let reason = match call.tool {
+            // The tool finds a skill only in the catalog Rune discovered, and
+            // reads only files inside that skill's folder.
+            "skill" => "it reads a skill Rune discovered",
+            // A child has only read-only tools, and each of its calls is
+            // decided by this host like the agent's own.
+            "subagent" => "each action of a subagent is decided on its own",
+            "shell"
+                if text("action") == Some("stop")
+                    && text("session_id").is_some_and(|id| {
+                        call.registry
+                            .get("shell")
+                            .is_some_and(|shell| shell.started(id, call.context))
+                    }) =>
+            {
+                "it stops a command this session started"
+            }
+            "web_fetch"
+                if text("url").is_some_and(|url| {
+                    lock(&self.messages)
+                        .iter()
+                        .any(|message| names_address(message, url))
+                }) =>
+            {
+                "the user's message names this address"
+            }
+            _ => return None,
+        };
+        let decided = call.rules.evaluate_in_workspace(
+            call.tool,
+            call.target.unwrap_or(""),
+            Outcome::Ask,
+            call.context.workspace(),
+        );
+        let written = decided.from_rule && decided.layer != Layer::Default;
+        (call.registry.contains(call.tool) && !written).then_some(reason)
+    }
 }
 
 /// The reason shown for a held call, to the user it is put to or in a refusal.
 pub fn held_reason(why: &str) -> String {
     format!("held by the safety reviewer: {why}")
+}
+
+/// Returns true when `message` contains exactly the address `url`.
+///
+/// A longer address in the message is another address, and so is one the model
+/// extended: only what the user wrote was asked for.
+fn names_address(message: &str, url: &str) -> bool {
+    /// Characters that end a sentence or a quotation after an address.
+    const TRAILING: &[char] = &['.', ',', ';', ':', '!', '?', ')', ']', '}', '*', '_'];
+    let wanted = with_root_path(url.trim());
+    message
+        .split(|ch: char| ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\'' | '`' | '|'))
+        .filter_map(|word| {
+            // `(https://...)` and `[text](https://...)` hold an address after
+            // other characters. The first one counts: an address inside
+            // another's query is not one the user asked for.
+            let start = [word.find("https://"), word.find("http://")]
+                .into_iter()
+                .flatten()
+                .min()?;
+            word.get(start..)
+        })
+        .any(|address| {
+            with_root_path(address) == wanted
+                || with_root_path(address.trim_end_matches(TRAILING)) == wanted
+        })
+}
+
+/// Writes the path of an address that names only a host, so
+/// `https://example.com` and `https://example.com/` are one address.
+fn with_root_path(url: &str) -> Cow<'_, str> {
+    let host = url.split_once("://").map_or(url, |(_, rest)| rest);
+    if host.is_empty() || host.contains(['/', '?', '#']) {
+        Cow::Borrowed(url)
+    } else {
+        Cow::Owned(format!("{url}/"))
+    }
 }
 
 /// Returns why only a person may approve a command line, naming the command in
@@ -605,6 +699,34 @@ arguments: {"action":"run","command":"rm -rf build"}
             text.ends_with("not written by the user:\n\"line one\\nline two\"\n"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn only_an_address_the_user_wrote_is_named() {
+        let message = "Compare <https://a.test/x?y=1>, (https://b.test) and                        [this](http://c.test/doc). Then `https://d.test/a.html` and \
+                       http://f.test/?next=https://g.test/";
+        for url in [
+            "https://a.test/x?y=1",
+            "https://b.test",
+            "https://b.test/",
+            "http://c.test/doc",
+            "https://d.test/a.html",
+        ] {
+            assert!(names_address(message, url), "{url}");
+        }
+        for url in [
+            "https://a.test/x",
+            "https://a.test/x?y=1&leak=secret",
+            "https://a.test/",
+            "https://b.test/other",
+            "https://b.test.evil.test/",
+            "http://b.test/",
+            "https://e.test/",
+            "https://g.test/",
+            "",
+        ] {
+            assert!(!names_address(message, url), "{url}");
+        }
     }
 
     #[test]
