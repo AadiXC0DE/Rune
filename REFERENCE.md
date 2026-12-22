@@ -4,10 +4,10 @@ The complete description of Rune's commands, configuration and behaviour. The
 [README](README.md) is the short introduction; [COMMANDS.md](COMMANDS.md) lists
 every command and flag.
 
-The audited stripped release build measured 7.83 MiB for
-`x86_64-unknown-linux-gnu` (GNU/Linux). The build enforces an 8 MiB ceiling,
-startup work budgets based on baseline-subtracted minimum-of-31 measurements,
-and a 6 KiB ceiling on the assembled per-turn prompt.
+The published x86_64 Linux binary (`x86_64-unknown-linux-musl`), static and
+stripped, measured 7.05 MiB. Every published binary is held to an 8 MiB ceiling.
+The build also enforces startup work budgets based on baseline-subtracted
+minimum-of-31 measurements, and a 6 KiB ceiling on the assembled per-turn prompt.
 
 Rune is model and provider agnostic. No hosted service, no background daemon, no
 telemetry, and no account. You connect the endpoint you want to use and it works
@@ -2327,6 +2327,13 @@ cargo xtask prices     # refresh the built-in prices from the public catalog
 of the models Rune starts on, from models.dev. Run it before a release and when a
 default model changes; with `--check` it writes nothing and fails if the table is
 out of date, which the release workflow does.
+
+`budget` builds this machine's executable exactly as a release does; name a target
+to check another one. Linux archives hold the static build, so check that one with
+`cargo xtask budget x86_64-unknown-linux-musl` (it needs `rustup target add` for
+the target, `musl-tools`, and `CC_x86_64_unknown_linux_musl=musl-gcc`). Its size is
+the one stated above and on the site: `--record` writes the measured number into
+both, and a release stops when they state another size than it is about to publish.
 
 `gate` checks formatting and lint first, then the size and startup budgets,
 then the workspace tests. A failed step stops the gate immediately.

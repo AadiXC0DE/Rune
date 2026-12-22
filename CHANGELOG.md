@@ -79,6 +79,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Changed
 
+- The static Linux binaries are about 1.4 MiB smaller, with nothing taken out that a
+  release build uses. The size on the site is now that of the binary people download,
+  written there by the build that measured it, and each release lists the size of
+  every binary.
 - A word that is not a command is answered with the nearest one, or with what does
   the job: `rune aks hi` suggests `rune ask`, and `rune undo` says how to go back.
   It is never sent to a model. A misspelled flag is answered the same way.

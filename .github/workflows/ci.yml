@@ -142,8 +142,17 @@ jobs:
           key: budget-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: budget-${{ runner.os }}-
 
+      # The archive people download holds the static build, so that is the one
+      # measured. ring compiles C code, which needs a musl C compiler.
+      - name: Add the static Linux target
+        run: |
+          sudo apt-get update && sudo apt-get install -y musl-tools
+          rustup target add x86_64-unknown-linux-musl
+
       - name: Check size, startup, and dependency duplication
-        run: cargo xtask budget
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: cargo xtask budget x86_64-unknown-linux-musl
 
   # Compare binaries and archives from two independent clean release builds.
   reproducible:

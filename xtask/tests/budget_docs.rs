@@ -2,12 +2,24 @@
 
 use std::process::Command;
 
+/// The size of the published Linux binary, as `cargo xtask budget --record`
+/// wrote it when it measured one.
+fn stated_mib() -> String {
+    let record = include_str!("../src/published_size.txt");
+    let bytes: f64 = record
+        .split_whitespace()
+        .next()
+        .and_then(|bytes| bytes.parse().ok())
+        .expect("a size");
+    format!("{:.2}", bytes / (1024.0 * 1024.0))
+}
+
 fn assert_size_claims(text: &str) {
     let text = text.replace('`', "");
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert!(text.contains("audited stripped release build"), "{text}");
-    assert!(text.contains("measured 7.83 MiB"), "{text}");
-    assert!(text.contains("x86_64-unknown-linux-gnu"), "{text}");
+    let claim = format!("stripped, measured {} MiB", stated_mib());
+    assert!(text.contains(&claim), "{text}");
+    assert!(text.contains("x86_64-unknown-linux-musl"), "{text}");
     assert!(text.contains("8 MiB ceiling"), "{text}");
     assert!(!text.contains("About 3 MiB"), "{text}");
 }
@@ -48,7 +60,7 @@ fn assert_prompt_claims(text: &str) {
 }
 
 #[test]
-fn readme_distinguishes_the_measured_gnu_build_from_the_ceiling() {
+fn reference_distinguishes_the_measured_build_from_the_ceiling() {
     assert_size_claims(include_str!("../../REFERENCE.md"));
     assert_startup_claims(include_str!("../../REFERENCE.md"));
     let readme = include_str!("../../REFERENCE.md")
@@ -65,15 +77,16 @@ fn readme_distinguishes_the_measured_gnu_build_from_the_ceiling() {
 #[test]
 fn landing_page_size_claims_and_work_ceilings_match_the_audit() {
     let page = include_str!("../../site/index.html").replace("&nbsp;", " ");
-    // The size shown is the audited one, and no earlier figure survives.
+    // The size shown is the recorded one, and no earlier figure survives.
     let claim = page
         .lines()
-        .find(|line| line.contains("<dt>Binary, stripped Linux</dt>"))
+        .find(|line| line.contains("<dt>Binary, static Linux</dt>"))
         .expect("landing page size claim");
-    assert!(claim.contains("7.83<small>MiB</small>"), "{claim}");
+    let size = format!(">{}<small>MiB</small>", stated_mib());
+    assert!(claim.contains(&size), "{claim}");
     assert!(claim.contains("ceiling 8 MiB"), "{claim}");
     assert!(!page.contains("5.45"), "a stale size claim remains");
-    assert!(page.contains("8 MiB binary size ceiling"));
+    assert!(page.contains("8 MiB size ceiling"));
     assert!(page.contains("2 ms for <code>--version</code> and <code>--help</code>"));
     assert!(page.contains("baseline-subtracted minimum-of-31"));
     assert!(page.contains("system <code>true</code> on Unix"));
@@ -85,7 +98,7 @@ fn landing_page_size_claims_and_work_ceilings_match_the_audit() {
 }
 
 #[test]
-fn help_distinguishes_the_measured_gnu_build_from_the_ceiling_without_building() {
+fn help_distinguishes_the_measured_build_from_the_ceiling_without_building() {
     for args in [&["--help"][..], &["budget", "--help"], &["budget", "-h"]] {
         // Help must work outside the repository without invoking a Cargo build.
         let output = Command::new(env!("CARGO_BIN_EXE_xtask"))

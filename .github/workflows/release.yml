@@ -316,6 +316,11 @@ jobs:
 
           printf '%s\n\n%s\n' "$note" \
             "Linux archives are static musl builds for x86_64 and aarch64. The Windows archive is not signed." > notes.md
+          # The sizes come from the manifests of the archives themselves.
+          {
+            printf '%s\n\n' "Size of each binary:"
+            jq -r '"- `\(.target)`: \(.binary.bytes) bytes"' release/*-manifest.json
+          } >> notes.md
 
           if draft=$(gh release view "v$version" --json isDraft -q .isDraft 2>/dev/null); then
             if [ "$draft" = true ]; then

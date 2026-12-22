@@ -8,6 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+mod artifact;
 mod fixture;
 mod live;
 mod macos;
@@ -137,7 +138,7 @@ fn main() -> ExitCode {
             print_budget_help();
             Ok(())
         }
-        "budget" => budget(),
+        "budget" => budget(&extra),
         "perf" => perf(&extra),
         "gate" => gate(),
         "release" => release(&extra),
@@ -218,13 +219,18 @@ fn print_help() {
 
 /// Explains the measured reference build and the enforced size ceiling.
 fn print_budget_help() {
-    println!("usage: cargo xtask budget [--help]");
+    println!("usage: cargo xtask budget [target] [--record]");
     println!();
-    println!("  Builds the release profile and checks size and startup.");
-    println!("  The audited stripped release build measured 7.83 MiB for");
-    println!("  x86_64-unknown-linux-gnu (GNU/Linux).");
+    println!("  Builds the executable as a release does and checks size and startup, for this");
+    println!("  machine or for the target named.");
     println!(
-        "  The enforced binary size budget is an {} MiB ceiling ({} bytes).",
+        "  The published {} binary, stripped, measured {} MiB.",
+        artifact::LINUX,
+        artifact::stated_mib()
+    );
+    println!("  --record writes the size of that build into the site and the reference.");
+    println!(
+        "  Every published binary is held to an {} MiB ceiling ({} bytes).",
         targets::MAX_BINARY_BYTES / (1024 * 1024),
         targets::MAX_BINARY_BYTES
     );
@@ -1003,8 +1009,7 @@ fn perf(extra: &[String]) -> Result<(), String> {
         ),
         _ => return Err(format!("perf: unexpected arguments {extra:?}")),
     };
-    cargo(&["build", "--release", "-p", "rune"])?;
-    let binary = release_binary_path();
+    let binary = artifact::build(env!("TARGET"), "dev")?;
     if let Some(steps) = steps {
         let usage = measure_long_turn(&binary, steps)?;
         println!(
@@ -1056,22 +1061,25 @@ fn perf(extra: &[String]) -> Result<(), String> {
     }
 }
 
-/// Builds the release profile and checks size and startup.
-fn budget() -> Result<(), String> {
-    cargo(&["build", "--release", "-p", "rune"])?;
-
-    let binary = release_binary_path();
+/// Builds an executable as a release does and checks its size and startup.
+///
+/// Takes the target to build, this machine's own without one, and `--record` to
+/// write the measured size where the site and the reference state it.
+fn budget(extra: &[String]) -> Result<(), String> {
+    let (record, target) = match extra {
+        [] => (false, env!("TARGET")),
+        [flag] if flag == "--record" => (true, env!("TARGET")),
+        [target] if !target.starts_with('-') => (false, target.as_str()),
+        [target, flag] if flag == "--record" => (true, target.as_str()),
+        _ => return Err("usage: cargo xtask budget [target] [--record]".to_owned()),
+    };
+    let binary = artifact::build(target, "dev")?;
     let size = std::fs::metadata(&binary)
         .map_err(|err| format!("could not read {}: {err}", binary.display()))?
         .len();
-
-    let mib = size as f64 / (1024.0 * 1024.0);
-    println!("binary size  {size} bytes ({mib:.2} MiB)");
-    if size > targets::MAX_BINARY_BYTES {
-        return Err(format!(
-            "binary exceeds the {} byte ceiling",
-            targets::MAX_BINARY_BYTES
-        ));
+    artifact::check_size(target, size)?;
+    if record {
+        artifact::write_stated_size(&workspace_root()?, target, size)?;
     }
 
     check_startup(&binary)?;
@@ -1357,13 +1365,8 @@ fn prompt_ceiling_failure(bytes: usize) -> Option<String> {
 /// Format, lint, budget, and the full suite, for a pull request.
 fn gate() -> Result<(), String> {
     format_and_lint()?;
-    budget()?;
+    budget(&[])?;
     cargo(&["test", "--workspace"])
-}
-
-/// Path of the built release binary.
-fn release_binary_path() -> PathBuf {
-    binary_path(env!("TARGET"))
 }
 
 /// Cargo resolves a relative target directory against the build's working directory.
@@ -1397,28 +1400,7 @@ fn release(extra: &[String]) -> Result<(), String> {
     }
 
     // The binary reports the channel the archive manifest records.
-    let channel_env = [("RUNE_CHANNEL", channel)];
-    if target == env!("TARGET") {
-        cargo_with_env(
-            &["build", "--release", "--locked", "-p", "rune"],
-            &channel_env,
-        )?;
-    } else {
-        cargo_with_env(
-            &[
-                "build",
-                "--release",
-                "--locked",
-                "-p",
-                "rune",
-                "--target",
-                &target,
-            ],
-            &channel_env,
-        )?;
-    }
-
-    let binary = binary_path(&target);
+    let binary = artifact::build(&target, channel)?;
     let signature = signing_identity
         .as_deref()
         .map(|identity| macos::sign(&binary, identity))
@@ -1432,6 +1414,9 @@ fn release(extra: &[String]) -> Result<(), String> {
     // must run on this machine; host measurements cannot stand in for it.
     let binary_bytes = std::fs::read(&binary)
         .map_err(|err| format!("could not read {}: {err}", binary.display()))?;
+    let size = u64::try_from(binary_bytes.len()).unwrap_or(u64::MAX);
+    artifact::check_size(&target, size)?;
+    artifact::check_stated_size(&target, size)?;
     let measurements = artifact_measurements(&binary, &binary_bytes)?;
 
     std::fs::create_dir_all(&directory)
@@ -1646,19 +1631,6 @@ fn tar_header(name: &str, size: usize) -> [u8; 512] {
     let sum: u32 = header.iter().map(|byte| u32::from(*byte)).sum();
     put(&mut header, 148, format!("{sum:06o}\0 ").as_bytes());
     header
-}
-
-/// Returns the path of the built binary for a target.
-///
-/// A cross build puts its output under the target name; a host build does not.
-fn binary_path(target: &str) -> PathBuf {
-    let mut path = target_directory();
-    if target != env!("TARGET") {
-        path.push(target);
-    }
-    path.push("release");
-    path.push(executable_name(target));
-    path
 }
 
 /// Returns the executable name a platform produces.
