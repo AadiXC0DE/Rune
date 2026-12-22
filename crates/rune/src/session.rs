@@ -16218,6 +16218,8 @@ enum Recovery {
     Retry,
     /// The credential was refused; `/connect` replaces it.
     Connect(String),
+    /// The credential was accepted and what it asked for was not allowed.
+    Account(String),
     /// The endpoint does not serve the model.
     Model,
     /// The conversation is too long for the model.
@@ -16229,8 +16231,13 @@ enum Recovery {
 /// Chooses the recovery a failure offers from its error code.
 fn recovery(err: &RuneError, provider: &str) -> Recovery {
     match err.code() {
+        ErrorCode::AuthenticationRequired
+            if err.detail().observed.as_deref() == Some("http 403") =>
+        {
+            Recovery::Account(provider.to_owned())
+        }
         ErrorCode::AuthenticationRequired => Recovery::Connect(provider.to_owned()),
-        ErrorCode::NotFound if err.message().starts_with("the endpoint returned HTTP 404") => {
+        ErrorCode::NotFound if err.message().starts_with("the endpoint returned HTTP ") => {
             Recovery::Model
         }
         ErrorCode::TooLarge => Recovery::Compact,
@@ -16250,6 +16257,9 @@ fn recovery_row(recovery: &Recovery, model: &str) -> Option<String> {
         Recovery::Retry => Some("enter retries   esc dismisses".to_owned()),
         Recovery::Connect(provider) => Some(format!(
             "{provider} refused the credential; /connect stores a new key"
+        )),
+        Recovery::Account(provider) => Some(format!(
+            "{provider} did not allow this; /connect uses another key"
         )),
         Recovery::Model => Some(format!(
             "the endpoint does not serve {model}; /model picks another"
@@ -20680,6 +20690,14 @@ mod tests {
         assert_eq!(
             recovery(&error(ErrorCode::AuthenticationRequired, "401"), "openai"),
             Recovery::Connect("openai".to_owned())
+        );
+        // A 403 is about the account, so a new key is not the first thing to try.
+        assert_eq!(
+            recovery(
+                &error(ErrorCode::AuthenticationRequired, "403").with_observed("http 403"),
+                "openai"
+            ),
+            Recovery::Account("openai".to_owned())
         );
         assert_eq!(
             recovery(

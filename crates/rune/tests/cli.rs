@@ -2320,7 +2320,7 @@ fn connecting_without_a_credential_fails_and_saves_nothing() {
     // and left with a selection that no request can use.
     let (out, dir) = connect_json(None);
     assert_eq!(out.status, Some(1), "stdout: {}", out.stdout);
-    assert!(out.stderr.contains("no credential"), "{}", out.stderr);
+    assert!(out.stderr.contains("no API key found"), "{}", out.stderr);
     assert!(out.stdout.is_empty(), "{}", out.stdout);
     assert!(
         !dir.path()
@@ -3396,7 +3396,11 @@ fn doctor_reports_a_refused_key() {
             .is_some_and(|detail| detail.contains("refused the key from $RUNE_DOCTOR_TEST_KEY")),
         "{report}"
     );
-    assert_eq!(provider["hint"], "run rune connect");
+    // The key is exported, and an exported key wins over a stored one.
+    assert_eq!(
+        provider["hint"],
+        "correct $RUNE_DOCTOR_TEST_KEY, or unset it and run rune connect"
+    );
     let _ = std::net::TcpStream::connect(("127.0.0.1", port))
         .and_then(|mut stream| stream.write_all(b"GET / HTTP/1.1\r\nx-stop: 1\r\n\r\n"));
     let _ = server.join();

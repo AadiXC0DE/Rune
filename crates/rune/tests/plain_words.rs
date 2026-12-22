@@ -121,3 +121,143 @@ fn a_session_starts_with_the_prompt_of_the_command_line() {
     assert!(!requests[0].body.contains("and then"));
     assert!(requests[1].body.contains("and then"));
 }
+
+/// What each problem with an account tells the person to do.
+const REFUSALS: &[(u16, &str, &str, &str)] = &[
+    (
+        401,
+        r#"{"error":{"message":"Incorrect API key provided","code":"invalid_api_key"}}"#,
+        "authentication_required",
+        "refused this key",
+    ),
+    (
+        403,
+        r#"{"error":{"message":"Your subscription has expired.","type":"SubscriptionError"}}"#,
+        "limit_exceeded",
+        "the key is fine",
+    ),
+    (
+        402,
+        r#"{"error":{"message":"Insufficient Balance"}}"#,
+        "limit_exceeded",
+        "add credit",
+    ),
+    (
+        403,
+        r#"{"error":{"message":"Project `proj_example` does not have access to model `scripted`","code":"model_not_found"}}"#,
+        "not_found",
+        "may not use this model",
+    ),
+];
+
+#[test]
+fn each_account_problem_names_its_own_next_step() {
+    for (status, body, code, hint) in REFUSALS {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let provider = ScriptedProvider::start(vec![Turn::http_error(*status, body)]);
+        let out = ran(&mut connected(
+            dir.path(),
+            &provider,
+            &["ask", "--json", "hi"],
+        ));
+        assert_eq!(out.code, Some(1), "{body}");
+        let result: serde_json::Value = serde_json::from_str(&out.stdout).expect("json");
+        assert_eq!(result["error_code"], *code, "{result}");
+        assert!(out.stderr.contains(hint), "{body}: {}", out.stderr);
+        // Only a wrong key is answered with storing another first.
+        assert_eq!(
+            out.stderr.contains("or fix the exported key"),
+            *status == 401,
+            "{}",
+            out.stderr
+        );
+        assert_eq!(provider.request_count(), 1, "{body}");
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let out = ran(&mut rune(
+        dir.path(),
+        &["--provider", "deepseek", "--model", "m", "ask", "hi"],
+    ));
+    assert_eq!(out.code, Some(1));
+    assert!(out.stderr.contains("no API key found"), "{}", out.stderr);
+    assert!(out.stderr.contains("DEEPSEEK_API_KEY"), "{}", out.stderr);
+    assert!(
+        out.stderr.contains("rune connect deepseek"),
+        "{}",
+        out.stderr
+    );
+}
+
+/// The doctor's word on the provider: what it says and what it advises.
+fn provider_check(command: &mut Command) -> (String, String) {
+    let out = ran(command);
+    let report: serde_json::Value = serde_json::from_str(&out.stdout).expect("report");
+    let check = report["checks"]
+        .as_array()
+        .expect("checks")
+        .iter()
+        .find(|check| check["name"] == "provider")
+        .unwrap_or_else(|| panic!("no provider check: {report}"));
+    assert_eq!(check["outcome"], "fail", "{check}");
+    let text = |key: &str| check[key].as_str().unwrap_or_default().to_owned();
+    (text("detail"), text("hint"))
+}
+
+/// An endpoint that answers every request, a model list included, the same way.
+fn refusing(status: &str, body: &str) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+    let base = format!("http://{}/v1", listener.local_addr().expect("address"));
+    let reply = format!(
+        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    // Ends with the test process.
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut stream = stream;
+            let mut buffer = [0_u8; 4096];
+            let _ = std::io::Read::read(&mut stream, &mut buffer);
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+    base
+}
+
+#[test]
+fn the_doctor_tells_a_missing_key_from_a_refused_one() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("user.toml"),
+        "provider = \"deepseek\"\n[models]\ndeepseek = \"m\"\n",
+    )
+    .expect("settings");
+    let (detail, hint) = provider_check(&mut rune(dir.path(), &["doctor", "--json"]));
+    assert!(detail.contains("no API key found"), "{detail}");
+    assert!(!detail.contains("refused"), "{detail}");
+    assert!(hint.contains("DEEPSEEK_API_KEY"), "{hint}");
+
+    for (status, body, said, advice) in [
+        (
+            "403 Forbidden",
+            r#"{"error":{"message":"Your subscription has expired."}}"#,
+            "Your subscription has expired",
+            "the key is fine",
+        ),
+        (
+            "402 Payment Required",
+            r#"{"error":{"message":"Insufficient Balance"}}"#,
+            "Insufficient Balance",
+            "add credit",
+        ),
+    ] {
+        let base = refusing(status, body);
+        let (detail, hint) = provider_check(
+            rune(dir.path(), &["doctor", "--json"])
+                .env("RUNE_BASE_URL", base)
+                .env("DEEPSEEK_API_KEY", "fixture-key"),
+        );
+        assert!(detail.contains(said), "{detail}");
+        assert!(!detail.contains("not reachable"), "{detail}");
+        assert!(hint.contains(advice), "{hint}");
+    }
+}

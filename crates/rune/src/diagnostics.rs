@@ -391,23 +391,23 @@ fn listing_check(
         return Check::skipped("provider", "not checked: offline mode");
     };
     match listed {
-        Err(err)
-            if matches!(
-                err.code(),
-                ErrorCode::AuthenticationRequired | ErrorCode::PermissionDenied
-            ) =>
-        {
-            let source = settings.api_key_env.as_deref().map_or_else(
-                || "the stored credential".to_owned(),
-                |name| format!("${name}"),
-            );
+        // Nothing was sent: there is no key to send.
+        Err(err) if err.code() == ErrorCode::AuthenticationRequired && !answered(err) => {
+            Check::fail("provider", err.code(), err.message())
+                .with_hint(err.hint().unwrap_or("run rune connect"))
+        }
+        Err(err) if err.detail().observed.as_deref() == Some("http 401") => {
+            let (source, hint) = key_source(settings);
             Check::fail(
                 "provider",
                 err.code(),
                 format!("the endpoint refused the key from {source}"),
             )
-            .with_hint("run rune connect")
+            .with_hint(hint)
         }
+        // It answered, so the address is right and the reason is its own.
+        Err(err) if answered(err) => Check::fail("provider", err.code(), err.message())
+            .with_hint(err.hint().unwrap_or("run rune connect")),
         Err(err) => Check::fail(
             "provider",
             err.code(),
@@ -432,6 +432,42 @@ fn listing_check(
                 "{} at {base_url}, key accepted, model {} listed",
                 settings.provider, settings.model
             ),
+        ),
+    }
+}
+
+/// Whether an error is what an endpoint answered, rather than a failure to
+/// reach it or to find a key.
+fn answered(err: &rune_core::error::RuneError) -> bool {
+    err.detail()
+        .observed
+        .as_deref()
+        .is_some_and(|observed| observed.starts_with("http "))
+}
+
+/// Where the key in use comes from, and what to do when it is refused.
+///
+/// An exported key wins over a stored one, so storing another would change
+/// nothing while the variable is set.
+fn key_source(settings: &Settings) -> (String, String) {
+    let exported = settings
+        .api_key_env
+        .as_deref()
+        .into_iter()
+        .chain(
+            rune_net::auth::default_variables(settings.provider.as_str())
+                .iter()
+                .copied(),
+        )
+        .find(|name| std::env::var(name).is_ok_and(|value| !value.trim().is_empty()));
+    match exported {
+        Some(name) => (
+            format!("${name}"),
+            format!("correct ${name}, or unset it and run rune connect"),
+        ),
+        None => (
+            "the stored credential".to_owned(),
+            "run rune connect".to_owned(),
         ),
     }
 }

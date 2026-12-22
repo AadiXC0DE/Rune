@@ -427,7 +427,7 @@ fn a_key_variable_set_for_one_provider_is_not_used_for_the_next() {
         .output()
         .expect("connect");
     assert_eq!(refused.status.code(), Some(1), "{refused:?}");
-    assert!(stderr(&refused).contains("no credential"), "{refused:?}");
+    assert!(stderr(&refused).contains("no API key found"), "{refused:?}");
     assert_eq!(home.config(), config);
 
     let connected = home

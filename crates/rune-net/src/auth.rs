@@ -490,7 +490,7 @@ pub fn missing_credential_error(provider: &str, configured_variable: Option<&str
 
     RuneError::new(
         ErrorCode::AuthenticationRequired,
-        format!("no credential found for provider `{provider}`"),
+        format!("no API key found for provider `{provider}`"),
     )
     .with_hint(format!(
         "checked {}; run `rune connect {provider}` to store one",

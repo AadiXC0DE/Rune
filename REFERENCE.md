@@ -928,6 +928,13 @@ should choose, say why, and continue. The note is in the first user message, not
 the system prompt, which stays the same as an interactive session's; the saved
 session keeps the prompt without it.
 
+When a provider refuses a request, the hint under the error says which of these it
+is and what to do: no key was sent, the key is wrong, the plan or billing behind it
+is not active, the account is out of credit, or the key may not use this model.
+Only the first two are answered with another key. `error_code` is
+`authentication_required` for a key, `limit_exceeded` for a plan or credit, and
+`not_found` for a model.
+
 In `auto` mode an action no rule decides is [reviewed](#safety-review), as in a
 session, but nobody can be asked: `clear` runs it, a caution refuses it with the
 reviewer's reason, and a reviewer that cannot answer leaves it refused. A command

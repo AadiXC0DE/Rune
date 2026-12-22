@@ -30,6 +30,11 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - A word that is not a command is answered with the nearest one, or with what does
   the job: `rune aks hi` suggests `rune ask`, and `rune undo` says how to go back.
   It is never sent to a model. A misspelled flag is answered the same way.
+- When a provider refuses a request, the hint names the real problem: no key, a
+  wrong key, a plan or billing that is not active, no credit, or no access to the
+  model. Every refusal used to say to store a new key. `rune doctor` follows the
+  same words. In `--json`, `error_code` is now `limit_exceeded` for a plan or
+  credit refused with status 401 or 403, and `not_found` for a model the key may not use.
 - `rune connect` checks that the endpoint answers before it saves anything, with
   `--json` too. If nothing answers it says so and exits 1; `--offline` still saves a
   connection unchecked. It asks which model to use only for a server without a

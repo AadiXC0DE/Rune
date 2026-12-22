@@ -222,7 +222,7 @@ pub fn provider_check(
                 .push(RoundTripCheck::not_applicable("reachable", "nothing sent"));
             report
                 .checks
-                .push(RoundTripCheck::failed("authenticated", err.message()));
+                .push(RoundTripCheck::failed("authenticated", with_hint(&err)));
             skip_rest(&mut report, settings, paths);
             return Ok(report);
         }
@@ -294,6 +294,14 @@ struct Exchange<'a> {
     replay: Option<&'static str>,
 }
 
+/// What an error says, followed by what to do about it.
+fn with_hint(err: &RuneError) -> String {
+    match err.hint() {
+        Some(hint) => format!("{}; {hint}", err.message()),
+        None => err.message().to_owned(),
+    }
+}
+
 /// Fills in the checks the exchange decides.
 fn judge(report: &mut ProviderReport, exchange: &Exchange<'_>) {
     let checks = &mut report.checks;
@@ -306,7 +314,7 @@ fn judge(report: &mut ProviderReport, exchange: &Exchange<'_>) {
     if exchange.responses.is_empty() {
         if let Some(err) = refused {
             checks.push(RoundTripCheck::ok("reachable", ""));
-            checks.push(RoundTripCheck::failed("authenticated", err.message()));
+            checks.push(RoundTripCheck::failed("authenticated", with_hint(err)));
             push_rest_not_applicable(checks);
             return;
         }
@@ -330,7 +338,7 @@ fn judge(report: &mut ProviderReport, exchange: &Exchange<'_>) {
             format!("called {other} instead of {TOOL_NAME}"),
         ),
         (None, Some(err)) if first_failed => {
-            RoundTripCheck::failed("tool call parsed", err.message())
+            RoundTripCheck::failed("tool call parsed", with_hint(err))
         }
         (None, _) => RoundTripCheck::failed("tool call parsed", "no tool call"),
     });

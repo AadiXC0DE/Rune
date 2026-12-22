@@ -1285,12 +1285,14 @@ fn list_page(
         entry.finish();
     }
     if response.status >= 400 {
-        return Err(
-            NetError::classify_status(response.status, &redact::redact(&text)).with_hint(format!(
+        let mut error = NetError::classify_status(response.status, &redact::redact(&text));
+        if error.hint().is_none() {
+            error = error.with_hint(format!(
                 "provider `{}` refused to list its models",
                 provider.name()
-            )),
-        );
+            ));
+        }
+        return Err(error);
     }
     Ok(text)
 }
