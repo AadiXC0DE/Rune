@@ -15,6 +15,9 @@ use rune_net::auth::{self, CredentialSource};
 use rune_net::catalog::{Catalog, CatalogSource, ModelMetadata};
 use rune_net::providers;
 
+use crate::config_edit;
+use crate::config_lines::Edit;
+
 /// Endpoint used when a provider is connected without one given.
 ///
 /// A provider whose dialect is OpenAI-compatible has no single home, so it has
@@ -159,107 +162,66 @@ fn credential_from_environment(provider: &str, configured: Option<&str>) -> Opti
 
 /// Writes one key into the user configuration.
 ///
-/// Reads the file first and replaces only the named key, so a value the user set
-/// by hand survives. Honors `RUNE_CONFIG`. A value of `None` removes the key.
+/// Changes the lines that hold the key and no other, so the rest of the file,
+/// its comments included, stays as the user wrote it. Honors `RUNE_CONFIG`. A
+/// value of `None` removes the key.
 pub fn save_key(paths: &Paths, key: &str, value: Option<toml::Value>) -> Result<()> {
-    let path = paths.config_file(std::env::var("RUNE_CONFIG").ok().as_deref());
-    if let Some(parent) = path.parent().filter(|parent| !parent.as_str().is_empty()) {
-        rune_core::paths::create_dir_private(parent)?;
-    }
-
-    let existing = rune_core::paths::read_private(&path, MAX_CONFIG_BYTES)?;
-    let mut document: toml::Table = match existing.as_deref() {
-        Some(text) if !text.trim().is_empty() => toml::from_str(text).map_err(|err| {
-            RuneError::new(
-                ErrorCode::CorruptRecord,
-                format!("the config file could not be parsed: {err}"),
-            )
-            .with_hint("repair the file, or move it aside")
-        })?,
-        _ => toml::Table::new(),
+    let edit = match value {
+        Some(value) => Edit::set(&[key], value),
+        None => Edit::remove(&[key]),
     };
-
-    match value {
-        Some(value) => {
-            document.insert(key.to_owned(), value);
-        }
-        None => {
-            document.remove(key);
-        }
-    }
-
-    let rendered = toml::to_string_pretty(&document).map_err(|err| {
-        RuneError::new(
-            ErrorCode::Internal,
-            format!("the configuration could not be written: {err}"),
-        )
-    })?;
-    rune_core::paths::write_private(&path, &rendered)
+    config_edit::change(&config_edit::user_file(paths), |_| vec![edit.clone()])
 }
 
 /// Writes the provider selection into the user configuration.
 ///
-/// The file is read first and the named keys are replaced, so a value the user
-/// set by hand is preserved rather than overwritten by a whole-file write.
-/// Honors `RUNE_CONFIG`.
+/// Only the lines the selection names are changed, so everything else the user
+/// wrote is preserved. Honors `RUNE_CONFIG`.
 pub fn save_selection(paths: &Paths, selection: &Selection) -> Result<()> {
-    let path = paths.config_file(std::env::var("RUNE_CONFIG").ok().as_deref());
-    if let Some(parent) = path.parent().filter(|parent| !parent.as_str().is_empty()) {
-        rune_core::paths::create_dir_private(parent)?;
-    }
-
-    let existing = rune_core::paths::read_private(&path, MAX_CONFIG_BYTES)?;
-    let mut document: toml::Table = match existing.as_deref() {
-        Some(text) if !text.trim().is_empty() => toml::from_str(text).map_err(|err| {
-            RuneError::new(
-                ErrorCode::CorruptRecord,
-                format!("the config file could not be parsed: {err}"),
-            )
-            .with_hint("repair the file, or move it aside")
-        })?,
-        _ => toml::Table::new(),
-    };
-
-    if document.get("provider").and_then(toml::Value::as_str) != Some(selection.provider.as_str()) {
-        document.remove("anonymous");
-    }
-    if providers::lookup(&selection.provider)
-        .is_some_and(|entry| entry.credential == providers::CredentialKind::AnonymousLoopback)
-    {
-        document.insert("anonymous".to_owned(), toml::Value::Boolean(true));
-    }
-    document.insert(
-        "provider".to_owned(),
-        toml::Value::String(selection.provider.clone()),
-    );
-    // The model is selected by a table keyed on the provider, not by a bare
-    // key, so writing it anywhere else produces a file the loader refuses.
-    if let Some(model) = &selection.model {
-        let table = document
-            .entry("models".to_owned())
-            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
-        if let Some(table) = table.as_table_mut() {
-            table.insert(
-                selection.provider.clone(),
-                toml::Value::String(model.clone()),
-            );
-        }
-    }
-    if let Some(base_url) = &selection.base_url {
-        document.insert("base_url".to_owned(), toml::Value::String(base_url.clone()));
-    }
-
-    let rendered = toml::to_string_pretty(&document).map_err(|err| {
-        RuneError::new(
-            ErrorCode::Internal,
-            format!("the configuration could not be written: {err}"),
-        )
-    })?;
-    rune_core::paths::write_private(&path, &rendered)
+    config_edit::change(&config_edit::user_file(paths), |document| {
+        selection_edits(document, selection)
+    })
 }
 
-/// Largest configuration file accepted.
-pub const MAX_CONFIG_BYTES: u64 = 256 * 1024;
+/// Returns what a selection changes in the configuration as it stands.
+fn selection_edits(document: &toml::Table, selection: &Selection) -> Vec<Edit> {
+    let text = |value: &str| toml::Value::String(value.to_owned());
+    let anonymous = providers::lookup(&selection.provider)
+        .is_some_and(|entry| entry.credential == providers::CredentialKind::AnonymousLoopback);
+    let previous = document.get("provider").and_then(toml::Value::as_str);
+
+    let mut edits = vec![Edit::set(&["provider"], text(&selection.provider))];
+    if let Some(base_url) = &selection.base_url {
+        edits.push(Edit::set(&["base_url"], text(base_url)));
+    }
+    if anonymous {
+        edits.push(Edit::set(&["anonymous"], toml::Value::Boolean(true)));
+    } else if previous != Some(selection.provider.as_str()) {
+        edits.push(Edit::remove(&["anonymous"]));
+    }
+    // The variable names the key of the provider it was set for. Kept, it
+    // would send that key to the new one.
+    if previous.is_some_and(|previous| previous != selection.provider) {
+        edits.push(Edit::remove(&["api_key_env"]));
+    }
+    // The model is selected by a table keyed on the provider, not by a bare
+    // key, so writing it anywhere else produces a file the loader refuses. An
+    // entry that already names the model keeps what else it declares about it.
+    if let Some(model) = &selection.model {
+        let key = rune_core::config::provider_key(&rune_core::config::parse_provider(
+            &selection.provider,
+        ));
+        let declared = document
+            .get("models")
+            .and_then(|models| models.get(&key))
+            .and_then(|entry| entry.get("id"))
+            .and_then(toml::Value::as_str);
+        if declared != Some(model.as_str()) {
+            edits.push(Edit::set(&["models", &key], text(model)));
+        }
+    }
+    edits
+}
 
 /// What a connection writes into the configuration.
 #[derive(Clone, PartialEq, Eq, Debug)]

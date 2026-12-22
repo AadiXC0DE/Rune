@@ -48,6 +48,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
   `sudo` or `git push`. You are asked now.
 - When a removal or another command only you may approve held a line of several
   commands, the refusal blamed a different one. It names the right one.
+- `rune connect` and `rune workspace add` rewrote `config.toml`, dropping its
+  comments and changing its order. They now change only the lines they have to.
 - One permission rule that could not be read, such as a misspelled `decision`,
   dropped the whole configuration file, so a command denied by another rule in it
   was allowed. Rules are now read one at a time, and a mistake never loosens

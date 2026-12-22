@@ -26,6 +26,7 @@ mod command_tools;
 mod compaction_archive;
 mod completion;
 mod config_edit;
+mod config_lines;
 mod connect_flow;
 mod context_watch;
 mod continue_turn;
@@ -3232,8 +3233,13 @@ fn run_workspace_edit(
                     println!("{resolved} is already listed");
                 }
             } else {
-                directories.push(resolved.clone());
-                directories.sort();
+                // Put where it sorts, and nothing else is moved: a list the
+                // user ordered or commented by hand stays that way.
+                let position = directories
+                    .iter()
+                    .position(|entry| *entry > resolved)
+                    .unwrap_or(directories.len());
+                directories.insert(position, resolved.clone());
                 write_directories(paths, &directories)?;
                 if !output.json {
                     println!("added {resolved}");

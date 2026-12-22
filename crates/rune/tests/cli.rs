@@ -1772,6 +1772,41 @@ fn workspace_mutations_read_and_write_the_active_config() {
 }
 
 #[test]
+fn a_workspace_directory_is_added_beside_the_comments() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = camino::Utf8Path::from_path(dir.path()).expect("utf8");
+    let path = root.join("custom/config.toml");
+    let canonical = |name: &str| {
+        std::fs::create_dir(root.join(name)).expect("directory");
+        root.join(name).canonicalize_utf8().expect("canonical")
+    };
+    let (zeta, alpha) = (canonical("zeta"), canonical("alpha"));
+    let before = format!(
+        "# shared code\nadditional_directories = [\n    '{zeta}', # the library\n]\ntheme = 'dark' # late nights\n"
+    );
+    private_file(&path, &before);
+    let run = |args: &[&str]| {
+        let out = config_mutation_command(root)
+            .arg("workspace")
+            .args(args)
+            .env("RUNE_CONFIG", &path)
+            .output()
+            .expect("workspace");
+        assert!(out.status.success(), "{out:?}");
+        std::fs::read_to_string(&path).expect("config")
+    };
+    let literal = toml::Value::String(alpha.to_string());
+    assert_eq!(
+        run(&["add", "alpha"]),
+        before.replace(
+            &format!("    '{zeta}'"),
+            &format!("    {literal},\n    '{zeta}'")
+        )
+    );
+    assert_eq!(run(&["remove", alpha.as_str()]), before);
+}
+
+#[test]
 fn config_mutations_create_an_override_without_creating_the_default() {
     for (args, override_path) in [
         (
