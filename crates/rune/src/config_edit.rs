@@ -1,13 +1,16 @@
 //! `rune config get`, `set`, `unset`, `path` and `edit`.
 //!
 //! A set or unset edits one top-level line of the user file and leaves every
-//! other byte as it was, so comments, spacing and tables survive.
+//! other byte as it was, so comments, spacing and tables survive. [`change`]
+//! does the same for the commands that write several keys or a table.
 
 use std::process::ExitCode;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use rune_core::config::{self, Diagnostic, Settings, USER_KEYS};
 use rune_core::error::{ErrorCode, Result, RuneError};
+
+use crate::config_lines::{self, Edit};
 
 /// Exit status of a key that names no setting.
 pub const EXIT_UNKNOWN_KEY: u8 = 2;
@@ -87,6 +90,19 @@ pub fn unset(path: &Utf8Path, key: &str) -> Result<()> {
             .collect();
         validate(path, &edited, key)?;
         Ok(edited)
+    })?;
+    Ok(())
+}
+
+/// Changes the keys that `edits` names in the user file, and nothing else.
+///
+/// `edits` is given the file as it stands once no other process is writing it.
+/// The file is created when there is none.
+pub fn change(path: &Utf8Path, edits: impl Fn(&toml::Table) -> Vec<Edit>) -> Result<()> {
+    create_parent(path)?;
+    rune_policy::settings::update(path, |previous| {
+        let text = previous.unwrap_or("");
+        config_lines::apply(text, &edits(&config_lines::parse(text)?))
     })?;
     Ok(())
 }

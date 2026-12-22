@@ -41,10 +41,11 @@ pub fn import_claude_desktop(text: &str, max_servers: usize) -> Result<Value> {
         )
     })?;
     if document.servers.len() > max_servers {
-        return Err(RuneError::too_large(
+        return Err(RuneError::too_many(
             "mcpServers",
             document.servers.len(),
             max_servers,
+            "servers",
         ));
     }
     let mut servers = serde_json::Map::new();

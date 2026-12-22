@@ -206,6 +206,12 @@ fn looks_like_token(token: &str) -> bool {
     if is_uuid(token) {
         return true;
     }
+    // A lowercase hexadecimal run of 40 or 64 digits is the name of a git
+    // object or a SHA-256 digest, which a transcript needs to stay readable.
+    // Keys shaped as 32 hexadecimal digits are still judged below.
+    if is_object_name(token) {
+        return false;
+    }
     // A long unbroken run mixing letters and digits with no word structure is
     // the shape of an opaque key.
     token.len() >= MIN_SECRET_RUN
@@ -214,6 +220,15 @@ fn looks_like_token(token: &str) -> bool {
                 && segment.bytes().any(|byte| byte.is_ascii_digit())
                 && segment.bytes().any(|byte| byte.is_ascii_alphabetic())
         })
+}
+
+/// Returns true for a lowercase hexadecimal commit or digest name: 40 digits
+/// (SHA-1) or 64 (SHA-256).
+fn is_object_name(token: &str) -> bool {
+    matches!(token.len(), 40 | 64)
+        && token
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 /// Returns true for the hyphenated hexadecimal form of a UUID.
@@ -257,6 +272,43 @@ fn placeholder() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identifiers_people_need_are_kept_while_keys_are_redacted() {
+        // Kept: what a transcript needs to stay useful.
+        for kept in [
+            "fixed in #4821 and PR 4822",
+            "see src/main.rs:4821",
+            "commit 9f01f28a3b6c0d1e2f3a4b5c6d7e8f9a0b1c2d3e",
+            "digest 2143fec2e2721fd8ae55e2a48db2b3b48c7b84e7df3dac18cdfff4983df67c27",
+            "short 9f01f28",
+            "listening on port 8765",
+            "released 2026-12-14 as v0.1.18",
+            "the code is 482913",
+        ] {
+            assert_eq!(redact(kept), kept, "{kept}");
+        }
+        // Redacted: credentials by prefix, by name, by header, and the
+        // shapes of opaque keys, a 32-digit hexadecimal one included.
+        for (secret, hidden) in [
+            ("token sk-proj-abcdefghijklmnop", "sk-proj-abcdefghijklmnop"),
+            ("api_key=plainvalue", "plainvalue"),
+            ("Authorization: Bearer abc.def.ghi", "abc.def.ghi"),
+            ("key a8Kd93kdLq02mZx7Pq1w", "a8Kd93kdLq02mZx7Pq1w"),
+            (
+                "key 0123456789abcdef0123456789abcdef",
+                "0123456789abcdef0123456789abcdef",
+            ),
+            (
+                "id 123e4567-e89b-12d3-a456-426614174000",
+                "123e4567-e89b-12d3-a456-426614174000",
+            ),
+        ] {
+            let redacted = redact(secret);
+            assert!(!redacted.contains(hidden), "{secret} -> {redacted}");
+            assert!(redacted.contains("[redacted]"), "{secret} -> {redacted}");
+        }
+    }
 
     #[test]
     fn known_credentials_are_replaced_and_short_values_kept() {

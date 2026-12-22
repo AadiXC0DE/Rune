@@ -260,6 +260,8 @@ pub enum Event {
         boundary: Boundary,
         /// How many messages were applied.
         count: usize,
+        /// The user turn they became.
+        text: String,
     },
     /// A line for the user about how the run is going, outside the reply.
     Notice {
@@ -622,6 +624,10 @@ pub trait Host {
     ///
     /// Returns the outcome and, for an explanation, the deciding rule.
     fn decide(&self, name: &str, target: Option<&str>) -> (Outcome, String);
+
+    /// Names the call the next decision is about, for a host that has to show
+    /// which call it is asking about.
+    fn deciding(&self, _call: &PreparedCall) {}
 
     /// Resolves policy for a call from the rules and mode alone, without asking a
     /// person or running a review. Used where the loop only needs to know whether
@@ -3574,19 +3580,28 @@ fn heredoc_patch(resolved: &Resolved) -> Option<String> {
 /// Appends a repaired call's note to the end of its result text.
 /// The result for a call that needed an approval nothing in the session could give.
 ///
-/// When a line ran several commands it names the one no rule covers, so the
-/// model knows which part held the call. It also says what to do instead,
+/// When a line ran several commands it names the one that held the call: the
+/// one only a person may approve, else the one no rule covers. It also says
+/// what to do instead,
 /// including not editing project files, such as a test script, to get a
 /// command past the rules.
 fn unapproved_text(tool: &str, action: &str, reason: &str) -> String {
-    let uncovered = reason
-        .split_once("no rule matched `")
-        .and_then(|(_, rest)| rest.split_once('`'))
-        .map(|(part, _)| part)
-        .filter(|part| *part != action.trim());
-    let part = uncovered.map_or_else(String::new, |part| {
-        format!(" (the part no rule covers is `{part}`)")
-    });
+    let held = reason
+        .split_once(rune_policy::review::NEEDS_A_PERSON)
+        .and_then(|(part, _)| part.strip_prefix('`')?.strip_suffix('`'))
+        .map(|part| ("that needs a person's approval", part));
+    let uncovered = || {
+        reason
+            .split_once("no rule matched `")
+            .and_then(|(_, rest)| rest.split_once('`'))
+            .map(|(part, _)| ("no rule covers", part))
+    };
+    let part = held
+        .or_else(uncovered)
+        .filter(|(_, part)| *part != action.trim())
+        .map_or_else(String::new, |(why, part)| {
+            format!(" (the part {why} is `{part}`)")
+        });
     format!(
         "`{tool}` was not run: no rule allows `{action}`{part}, and this session has no way \
          to ask for approval. Do not send it again in another form. Continue with the tools \
@@ -3640,10 +3655,10 @@ fn authorize(
     } else {
         None
     };
+    host.deciding(call);
     let (outcome, reason) = if let Some(patch) = &patch {
-        for (name, path) in patch_decisions(patch) {
-            let (outcome, reason) =
-                host.decide_with_arguments(name, Some(path), &serde_json::json!({ "path": path }));
+        for (name, path, arguments) in patch_decisions(patch) {
+            let (outcome, reason) = host.decide_with_arguments(name, Some(path), &arguments);
             if outcome != Outcome::Allow {
                 host.emit(Event::ToolDenied {
                     call: call.clone(),
@@ -3707,7 +3722,7 @@ fn authorize(
     {
         for path in paths.iter().skip(1).filter_map(serde_json::Value::as_str) {
             let path = path.trim();
-            let (outcome, reason) = host.decide(&call.name, Some(path));
+            let (outcome, reason) = host.decide_with_arguments(&call.name, Some(path), &arguments);
             if outcome != Outcome::Allow {
                 host.emit(Event::ToolDenied {
                     call: call.clone(),
@@ -3731,7 +3746,8 @@ fn authorize(
             .get("new_path")
             .and_then(serde_json::Value::as_str)
     {
-        let (outcome, reason) = host.decide(&call.name, Some(destination));
+        let (outcome, reason) =
+            host.decide_with_arguments(&call.name, Some(destination), &arguments);
         if outcome != Outcome::Allow {
             host.emit(Event::ToolDenied {
                 call: call.clone(),
@@ -3835,11 +3851,10 @@ fn authorize(
         );
     }
     if let Some(patch) = &patch {
-        context = context.with_quote_files(
-            patch_decisions(patch)
-                .iter()
-                .all(|(_, path)| host.decide_quietly("read_file", Some(path)) == Outcome::Allow),
-        );
+        context =
+            context.with_quote_files(patch_decisions(patch).iter().all(|(_, path, _)| {
+                host.decide_quietly("read_file", Some(path)) == Outcome::Allow
+            }));
     }
     if call.name == "read_file" {
         context = context.with_accepts_images(host.accepts_images());
@@ -3854,17 +3869,51 @@ fn authorize(
 
 /// Every path a patch touches with the tool it is decided as, in patch order:
 /// sources it changes or deletes as `edit_file`, files it creates as `write_file`.
-fn patch_decisions(patch: &rune_tools::apply_patch::Patch) -> Vec<(&'static str, &str)> {
+///
+/// Each comes with the arguments of that edit or write, so whoever decides
+/// sees what the patch does to the file and not only where it is.
+fn patch_decisions(
+    patch: &rune_tools::apply_patch::Patch,
+) -> Vec<(&'static str, &str, serde_json::Value)> {
     use rune_tools::apply_patch::Section;
     let mut decisions = Vec::new();
     for section in &patch.sections {
         match section {
-            Section::Add { path, .. } => decisions.push(("write_file", path.as_str())),
-            Section::Delete { path } => decisions.push(("edit_file", path.as_str())),
-            Section::Update { path, move_to, .. } => {
-                decisions.push(("edit_file", path.as_str()));
+            Section::Add { path, contents } => decisions.push((
+                "write_file",
+                path.as_str(),
+                serde_json::json!({ "path": path, "content": contents }),
+            )),
+            Section::Delete { path } => decisions.push((
+                "edit_file",
+                path.as_str(),
+                serde_json::json!({ "path": path, "delete": true }),
+            )),
+            Section::Update {
+                path,
+                move_to,
+                chunks,
+            } => {
+                let edits: Vec<serde_json::Value> = chunks
+                    .iter()
+                    .map(|chunk| {
+                        serde_json::json!({
+                            "old_string": chunk.old_lines().join("\n"),
+                            "new_string": chunk.new_lines().join("\n"),
+                        })
+                    })
+                    .collect();
+                decisions.push((
+                    "edit_file",
+                    path.as_str(),
+                    serde_json::json!({ "path": path, "edits": edits }),
+                ));
                 if let Some(dest) = move_to {
-                    decisions.push(("write_file", dest.as_str()));
+                    decisions.push((
+                        "write_file",
+                        dest.as_str(),
+                        serde_json::json!({ "path": dest, "moved_from": path, "edits": edits }),
+                    ));
                 }
             }
         }
@@ -4242,10 +4291,11 @@ fn apply_steering(
         return;
     }
     let text = crate::steering::render_steering(&drained);
-    history.push_user(text);
+    history.push_user(text.clone());
     host.emit(Event::SteeringApplied {
         boundary,
         count: drained.len(),
+        text,
     });
 }
 
@@ -4401,6 +4451,18 @@ mod tests {
             "ask: no rule matched `make deploy`, so the mode's default applies",
         );
         assert!(!text.contains("the part no rule covers"), "{text}");
+        // A command only a person may approve is what held the line, whatever
+        // else in it no rule covers.
+        let text = unapproved_text(
+            "shell",
+            "python gen.py && rm a.txt",
+            "`rm a.txt` needs a person's approval: the program destroys data",
+        );
+        assert!(
+            text.contains("(the part that needs a person's approval is `rm a.txt`)"),
+            "{text}"
+        );
+        assert!(!text.contains("is `python gen.py`"), "{text}");
         // A reason in another form is left out rather than guessed at.
         let text = unapproved_text("web_fetch", "https://example.com", "ask: a rule asks");
         assert!(text.starts_with("`web_fetch` was not run"), "{text}");

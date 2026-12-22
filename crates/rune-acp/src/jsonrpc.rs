@@ -462,7 +462,10 @@ impl FrameError {
             // parameter, so it keeps the code the frame error declares.
             Self::TooLarge { observed, limit } => RpcError::new(
                 self.code(),
-                format!("the frame holds {observed} bytes, limit is {limit}"),
+                format!(
+                    "the frame holds {observed} bytes, {} over the limit of {limit}",
+                    observed.saturating_sub(*limit)
+                ),
             )
             .with_data(serde_json::json!({
                 "code": ErrorCode::TooLarge.as_str(),
@@ -493,7 +496,11 @@ impl fmt::Display for FrameError {
         match self {
             Self::Syntax(message) | Self::Malformed(message) => f.write_str(message),
             Self::TooLarge { observed, limit } => {
-                write!(f, "the frame holds {observed} bytes, limit is {limit}")
+                write!(
+                    f,
+                    "the frame holds {observed} bytes, {} over the limit of {limit}",
+                    observed.saturating_sub(*limit)
+                )
             }
             Self::Io(error) => write!(f, "{error}"),
         }

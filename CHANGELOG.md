@@ -4,7 +4,130 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ## Unreleased
 
+### Added
+
+- `shell` `interact` takes `until: "exit"` to wait for a running command to end
+  however much it prints meanwhile, instead of returning at its next output, so
+  a long build costs one call rather than one per burst of output.
+- A command left running as a shell session that ends while nothing waits on it
+  is announced to the model once, after its next tool result, with how much of
+  its output is unread.
+- The first start offers what is already there: providers whose API key is
+  exported, naming the variable, and local model servers that are running come
+  first, and Enter alone takes the first. Nothing is sent to a provider before you
+  pick it.
+- Every preset has a default model, so connecting always ends with a model chosen
+  and named: the one saved for that provider, the default if the account lists it,
+  or the first listed model that can call tools.
+- `rune models` and the model picker list Anthropic's models. Listings that come in
+  pages, from Anthropic and Gemini, are read to the end.
+
+### Changed
+
+- `rune connect` checks that the endpoint answers before it saves anything, with
+  `--json` too. If nothing answers it says so and exits 1; `--offline` still saves a
+  connection unchecked. It asks which model to use only for a server without a
+  default model that lists several.
+- `rune connect NAME` with a name that is not a preset suggests the closest ones
+  instead of asking for an endpoint.
+- The provider list describes what you have, such as "an Anthropic API key",
+  rather than the protocol a provider speaks.
+- An error for something too large now says by how much, such as "`content`
+  holds 5000 bytes, 904 over the limit of 4096", so the model knows how much to
+  cut. Limits on a number of things (questions, edits, plan steps, tool calls,
+  servers) count them in their own unit; they used to be reported as bytes.
+- In `auto` mode the safety reviewer is asked about harm only: whether an action
+  would destroy something for good, send private data out, change something
+  outside the project, or follow instructions that did not come from you. It used
+  to be told to hold anything uncertain, and held harmless commands over style.
+- In `auto` mode loading a discovered skill, stopping a command the session
+  started, starting a subagent and fetching an address exactly as you wrote it no
+  longer wait for a review. A rule you wrote to be asked still applies.
+- In an editor session (`rune acp`), images attached to a prompt stay in the
+  conversation for later prompts instead of being dropped after the turn, so
+  every request extends the one before it and the provider's prompt cache is
+  not invalidated from the image onward. A session keeps up to 64 MiB of image
+  bytes in memory; the session log still holds only text.
+
 ### Fixed
+
+- The safety reviewer of `auto` mode was sent only a command, a path or a domain,
+  and for MCP tools, skills, subagents and `stop` only the tool's name, so it
+  refused what it could not judge and could clear a fetch or a write it had not
+  seen. It now gets the tool, its complete arguments, the project directory and
+  your own messages of the turn, and a clearance covers exactly that call.
+- In a terminal session in `auto` mode, an action the reviewer held was refused
+  without a word to you. It now shows the approval prompt with the reviewer's
+  reason. `rune ask` still refuses it.
+- In a terminal session in `auto` mode the reviewer alone could clear `rm`,
+  `sudo` or `git push`. You are asked now.
+- When a removal or another command only you may approve held a line of several
+  commands, the refusal blamed a different one. It names the right one.
+- With a valid Anthropic key, `rune connect anthropic` ended without a model,
+  pointed at `rune models`, which failed, and `rune` then opened an empty model
+  list.
+- `rune connect` and `rune workspace add` rewrote `config.toml`, dropping its
+  comments and changing its order. They now change only the lines they have to.
+- Connecting a second provider saved the first one's model for it, and kept
+  `api_key_env`, so the first provider's key could be sent to the second.
+- One permission rule that could not be read, such as a misspelled `decision`,
+  dropped the whole configuration file, so a command denied by another rule in it
+  was allowed. Rules are now read one at a time, and a mistake never loosens
+  anything: an unreadable decision asks, a `deny` keeps denying, and an `allow`
+  with an unknown key is ignored.
+- `rune`, `rune ask`, `rune review` and `rune acp` say on standard error which
+  settings they did not understand. Only `rune doctor` and `rune status --json`
+  used to.
+- Editor sessions (`rune acp`, `rune rpc` and the libraries that start them)
+  could not run any shell command on Windows: an approved command was still
+  refused because Windows has no command sandbox. They now follow
+  `allow_unsandboxed` as the terminal and `rune ask` do.
+- An editor session that was closed and opened again had lost every tool call
+  and result, and kept only the prompts and final answers. Each response, result
+  and correction is now saved as it happens, so a reopened session continues the
+  same conversation, even after the server was killed during a command. Sessions
+  saved before this change stay as they were written.
+- Editor sessions sent every provider the same plain request. Choosing a
+  reasoning level with a current Claude model failed, DeepSeek and Kimi did not
+  get their reasoning back, and provider routing, fast mode, temperature and the
+  model's real context window were ignored. Requests now have the shape
+  `rune ask` gives them.
+- In an editor session, a permission request named a tool call that did not
+  exist. It now carries the identifier of the call it is about.
+- Editor sessions ignored permission rules. The shipped rules, your
+  `[[permission.rules]]` and the project's now apply, so reads and safe commands
+  no longer ask and a `deny` holds. The rules follow the mode the client picks.
+- A conversation with a model whose context window nothing states was never
+  compacted, though the documentation promised 128,000 tokens. A server that
+  silently drops the start of a long prompt then lost it unnoticed. The
+  documented default now applies in every host, and a reported token count too
+  small to be the request's size no longer hides how large it is.
+- Claude Sonnet 5.6 refused requests that ask for as little reasoning as
+  possible: `--effort none`, and the summary that recovers a conversation which
+  outgrew the context window.
+- Skills in a project's `.rune/skills` folder are found. Its commands and agents
+  already were.
+- Streamed text could be drawn twice within one 16 ms frame when two threads
+  asked for the frame at once.
+- Pruning and compaction could edit earlier turns that carry signed reasoning
+  (Anthropic, Gemini and Responses) in terminal sessions and in `ask` runs with
+  `--image`, which those providers reject: the provider wrappers that add image
+  bytes did not pass on whether a turn's reasoning is signed.
+- In an editor session, an image prompt that also used plan mode or a custom
+  command lost the plan mode note or the command's expansion for that turn.
+- Session exports, hook payloads and crash messages replaced every git commit
+  hash and SHA-256 digest with `[redacted]`, taking them for keys. Forty and
+  sixty-four digit lowercase hexadecimal names are now kept; keys found by
+  prefix, by name or header, by their shape (32 hexadecimal digits included),
+  and the configured credentials themselves are still redacted.
+- `rune ask` kept the instruction files it started with after compacting the
+  conversation, even when they had changed since: the lines saying they changed
+  went with the summarized turns, so the model went on with the old rules. A
+  compaction now reads them again, as an interactive session already did.
+- In an editor connection, one session could read, give input to or stop a
+  shell command another session had left running, and its error for an unknown
+  session listed the other sessions' commands. Each session now reaches only
+  its own.
 
 - The Windows install script adds its directory to the user's `PATH` and to
   the PowerShell session that ran it, so `rune` works straight away; it used to

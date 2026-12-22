@@ -31,6 +31,8 @@ use rune_session::{SessionEvent, SessionStore};
 use rune_tools::{ExecutionContext, Registry, ToolOutput, inventory};
 use serde::Serialize;
 
+use crate::auto_review::{AutoReview, OpenCall, Verdict, held_reason};
+
 /// Exit code for a successful run.
 pub const EXIT_OK: u8 = 0;
 
@@ -970,6 +972,48 @@ pub fn read_stdin_prompt() -> Result<String> {
 }
 
 /// Noninteractive composition of the shared agent loop and built-in tools.
+/// The instructions a run's requests open with, as built from disk.
+struct AskPrefix {
+    instructions: String,
+    /// Leading bytes of the instructions that are the same in every workspace.
+    stable_len: usize,
+    /// Instruction files below the workspace root, sent on first touch.
+    nested: Vec<rune_context::InstructionFile>,
+    /// Bytes of each section of `instructions`, without the map.
+    sizes: rune_agent::tokens::InstructionSizes,
+}
+
+impl AskPrefix {
+    /// Builds the instructions from the files on disk now.
+    fn build(
+        workspace: &camino::Utf8Path,
+        paths: &Paths,
+        settings: &Settings,
+        tools: &[String],
+        overlay: &'static str,
+    ) -> Self {
+        let tools: Vec<&str> = tools.iter().map(String::as_str).collect();
+        let base = rune_context::prompt::base_prompt_with(
+            workspace,
+            &paths.config_root,
+            &settings.limits,
+            &rune_context::prompt::PromptOptions {
+                variant: settings.experiments.prompt,
+                tools: &tools,
+                overlay: Some(overlay),
+                overlay_switch: settings.experiments.overlay,
+            },
+        );
+        let sizes = instruction_sizes(&base);
+        Self {
+            instructions: base.instructions,
+            stable_len: base.stable_len,
+            nested: base.nested,
+            sizes,
+        }
+    }
+}
+
 struct AskHost<'a> {
     /// The reasoning effort sent, after the model's default and clamping.
     effort: rune_core::config::Effort,
@@ -979,19 +1023,18 @@ struct AskHost<'a> {
     settings: &'a Settings,
     /// State paths, where an overflow's bound is saved for later runs.
     paths: &'a Paths,
-    instructions: String,
-    /// Leading bytes of the instructions that are the same in every workspace.
-    stable_instructions_len: usize,
-    /// Instruction files below the workspace root, sent on first touch.
-    nested_rules: Vec<rune_context::InstructionFile>,
+    /// The instructions as last built from disk: at the start of the run, and
+    /// again after each compaction.
+    prefix: std::sync::Mutex<AskPrefix>,
+    /// What builds the instructions again.
+    prompt_tools: Vec<String>,
+    prompt_overlay: &'static str,
     /// The instruction files the prompt was built from, to notice edits.
     watched: std::sync::Mutex<crate::context_watch::Watched>,
     /// The tools offered, fixed for the run so the prefix never moves.
     tools: Vec<ToolSpec>,
     /// The instructions with the repository map, fixed for the run.
     mapped: rune_context::prompt::MappedInstructions,
-    /// Bytes of each section of `instructions`, without the map.
-    instruction_sizes: rune_agent::tokens::InstructionSizes,
     /// The last request `prepare_request` finished, kept for `--context-report`.
     last_plan: std::sync::Mutex<Option<rune_net::provider::RequestPlan>>,
     /// Whether the run reports its context, so `last_plan` is kept.
@@ -1021,11 +1064,9 @@ struct AskHost<'a> {
     max_output: Option<u64>,
     /// Requests made outside the main loop, waiting to be counted.
     helper_usage: crate::helper_usage::HelperUsage,
-    /// Reviews an action no rule decides, in `auto` mode, since nobody can be
-    /// asked during the run; none in any other mode or when no model serves it.
-    reviewer: Option<Box<dyn rune_policy::review::Reviewer>>,
-    /// The reviews and holds the run has spent.
-    review_session: std::sync::Mutex<rune_policy::review::ReviewSession>,
+    /// Settles an action no rule decides, in `auto` mode, since nobody can be
+    /// asked during the run; none in any other mode.
+    review: Option<AutoReview>,
     /// What helper requests used, which the turn's own usage does not count.
     helper_spend: std::sync::Mutex<HelperSpend>,
     /// Tokens the run's children used, reported with the run's own.
@@ -1244,7 +1285,7 @@ impl Host for AskHost<'_> {
 
     fn instructions(&self) -> String {
         let mut instructions = self.mapped.get(
-            &self.instructions,
+            &lock(&self.prefix).instructions,
             self.context.workspace(),
             &map_limits(&self.limits, self.settings.experiments),
         );
@@ -1284,7 +1325,7 @@ impl Host for AskHost<'_> {
     }
 
     fn stable_instructions_len(&self) -> usize {
-        self.stable_instructions_len
+        lock(&self.prefix).stable_len
     }
 
     fn step_appendix(
@@ -1298,10 +1339,11 @@ impl Host for AskHost<'_> {
             .into_iter()
             .map(|(_, line)| line)
             .collect();
+        let nested = lock(&self.prefix).nested.clone();
         let mut appendix = crate::context_watch::scoped_rules(
             history,
             results,
-            &self.nested_rules,
+            &nested,
             workspace,
             &self.settings.limits,
         )
@@ -1318,7 +1360,8 @@ impl Host for AskHost<'_> {
     }
 
     fn instruction_sizes(&self) -> rune_agent::tokens::InstructionSizes {
-        let base = &self.instructions;
+        let prefix = lock(&self.prefix);
+        let base = &prefix.instructions;
         let mapped = self.mapped.get(
             base,
             self.context.workspace(),
@@ -1328,7 +1371,7 @@ impl Host for AskHost<'_> {
         let map = mapped.len().saturating_sub(base.len().saturating_add(2));
         rune_agent::tokens::InstructionSizes {
             map,
-            ..self.instruction_sizes
+            ..prefix.sizes
         }
     }
 
@@ -1491,7 +1534,20 @@ impl Host for AskHost<'_> {
     }
 
     fn context_replaced(&self, report: &rune_agent::compaction::CompactionReport) {
+        // The conversation's prefix changed, so the cache is already lost:
+        // this is where instructions read again from disk cost nothing extra,
+        // and the lines that said a file changed went with the old turns.
         self.mapped.refresh();
+        let workspace = self.context.workspace();
+        *lock(&self.prefix) = AskPrefix::build(
+            workspace,
+            self.paths,
+            self.settings,
+            &self.prompt_tools,
+            self.prompt_overlay,
+        );
+        *lock(&self.watched) =
+            crate::context_watch::Watched::of(workspace, &self.paths.config_root);
         self.helper_usage.record(
             rune_session::usage::HelperKind::Compaction,
             &self.settings.model,
@@ -1781,49 +1837,53 @@ impl Host for AskHost<'_> {
     }
 
     fn decide(&self, name: &str, target: Option<&str>) -> (Outcome, String) {
+        self.decide_with_arguments(name, target, &serde_json::Value::Null)
+    }
+
+    fn decide_with_arguments(
+        &self,
+        name: &str,
+        target: Option<&str>,
+        arguments: &serde_json::Value,
+    ) -> (Outcome, String) {
         let (outcome, reason) = self.rules_decision(name, target);
-        if outcome != Outcome::Ask {
-            return (outcome, reason);
-        }
-        let Some(reviewer) = &self.reviewer else {
+        let Some(review) = self.review.as_ref().filter(|_| outcome == Outcome::Ask) else {
             return (outcome, reason);
         };
-        // A command that destroys data is never cleared by a model in a run
-        // nobody watches; it stays unapproved.
-        let action = target.unwrap_or(name).to_owned();
-        if name == "shell" && destroys(&action) {
-            return (outcome, reason);
-        }
-        let request =
-            rune_policy::review::ReviewRequest::new(action.clone(), vec![action.clone()], name, "");
-        let review = self
-            .review_session
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .review(reviewer.as_ref(), &request);
-        match review {
-            rune_policy::review::ReviewOutcome::Clear { .. } => {
+        let call = OpenCall {
+            tool: name,
+            target,
+            arguments,
+            rules: &self.rules,
+            registry: &self.registry,
+            context: &self.context,
+        };
+        let action = call.label();
+        match review.settle(&call) {
+            Verdict::Routine(why) => (Outcome::Allow, why.to_owned()),
+            Verdict::Cleared => {
                 self.emit(Event::Notice {
                     text: format!("review cleared `{action}`"),
                 });
                 (Outcome::Allow, format!("{reason}; cleared by review"))
             }
+            // Nobody can be asked during the run, so what only a person may
+            // approve stays unapproved.
+            Verdict::Person(why) => (outcome, why),
+            Verdict::Unreviewed => (outcome, reason),
             // A reviewer that could not answer made no judgment, so the action
             // stays unapproved, as if there were no reviewer.
-            rune_policy::review::ReviewOutcome::Unavailable { reason: failure } => {
+            Verdict::Unanswered(failure) => {
                 self.emit(Event::Notice {
                     text: format!("the safety reviewer could not answer ({failure})"),
                 });
                 (outcome, reason)
             }
-            other => {
-                let held = other
-                    .reason()
-                    .map_or_else(|| String::from("review held the action"), str::to_owned);
+            Verdict::Held(why) => {
                 self.emit(Event::Notice {
-                    text: format!("review held `{action}`: {held}"),
+                    text: format!("review held `{action}`: {why}"),
                 });
-                (Outcome::Deny, held)
+                (Outcome::Deny, held_reason(&why))
             }
         }
     }
@@ -2143,22 +2203,14 @@ pub fn run(
                     .is_some_and(rune_tools::Tool::is_read_only)
         })
         .collect();
-    let base_prompt = rune_context::prompt::base_prompt_with(
+    let prompt_tools: Vec<String> = offered.iter().map(|name| (*name).to_owned()).collect();
+    let prompt_overlay = compat.resolve(&settings.model).1.prompt_overlay;
+    let prefix = AskPrefix::build(
         context.workspace(),
-        &paths.config_root,
-        &settings.limits,
-        &rune_context::prompt::PromptOptions {
-            variant: settings.experiments.prompt,
-            tools: &offered,
-            overlay: Some(compat.resolve(&settings.model).1.prompt_overlay),
-            overlay_switch: settings.experiments.overlay,
-        },
-    );
-    let instruction_sizes = instruction_sizes(&base_prompt);
-    let (instructions, stable_instructions_len, nested_rules) = (
-        base_prompt.instructions,
-        base_prompt.stable_len,
-        base_prompt.nested,
+        paths,
+        settings,
+        &prompt_tools,
+        prompt_overlay,
     );
     if let Some(client) = &mcp {
         crate::mcp::append_tools(&mut tools, client)?;
@@ -2204,16 +2256,15 @@ pub fn run(
         cache_key: std::sync::OnceLock::new(),
         settings,
         paths,
-        instructions,
-        stable_instructions_len,
-        nested_rules,
+        prefix: std::sync::Mutex::new(prefix),
+        prompt_tools,
+        prompt_overlay,
         watched: std::sync::Mutex::new(crate::context_watch::Watched::of(
             context.workspace(),
             &paths.config_root,
         )),
         tools,
         mapped: rune_context::prompt::MappedInstructions::default(),
-        instruction_sizes,
         last_plan: std::sync::Mutex::new(None),
         context_report: options.context_report,
         dialect,
@@ -2233,15 +2284,22 @@ pub fn run(
         emit_error: std::sync::Mutex::new(None),
         window: rune_agent::compaction::Window(model_limits.context_window.unwrap_or_default()),
         max_output: model_limits.max_output,
-        reviewer: if settings.permission_mode == rune_core::config::PermissionMode::Auto
+        review: if settings.permission_mode == rune_core::config::PermissionMode::Auto
             && !options.read_only
             && options.tool_loop
         {
-            crate::auto_review::build(settings, paths, helper_usage.clone())?
+            let reviewer = crate::auto_review::build(settings, paths, helper_usage.clone())?;
+            let review = AutoReview::new(reviewer, &limits);
+            // The prompt alone: what a hook or the harness added to the first
+            // message is not something the user asked for.
+            review.begin_turn(continued_prompt.as_deref().unwrap_or(&prompt_text));
+            if let Some(goal) = &options.goal {
+                review.add_message(goal);
+            }
+            Some(review)
         } else {
             None
         },
-        review_session: std::sync::Mutex::new(rune_policy::review::ReviewSession::new(&limits)),
         helper_usage,
         helper_spend: std::sync::Mutex::new(HelperSpend::default()),
         child_usage: std::sync::Mutex::new(Usage::default()),
@@ -2661,16 +2719,6 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// True when a command line runs a command that destroys data or changes the
-/// machine, or cannot be read as commands at all.
-fn destroys(line: &str) -> bool {
-    let commands = rune_policy::command_line::split(line);
-    commands.is_empty()
-        || commands.iter().any(|command| {
-            rune_policy::classify(command.argv()).kind == rune_policy::CommandKind::Consequential
-        })
 }
 
 /// Cancels a run at its deadline, from a thread of its own.

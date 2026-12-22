@@ -155,10 +155,11 @@ fn literal_edits<'a>(tool: &str, arguments: &'a serde_json::Value) -> Result<Vec
         ));
     }
     if edits.len() > mutation::MAX_EDIT_HUNKS {
-        return Err(RuneError::too_large(
+        return Err(RuneError::too_many(
             format!("{tool} arguments.edits"),
             edits.len(),
             mutation::MAX_EDIT_HUNKS,
+            "edits",
         ));
     }
     edits

@@ -7,6 +7,7 @@ import os
 import pathlib
 import pty
 import select
+import socket
 import struct
 import subprocess
 import sys
@@ -19,8 +20,9 @@ import time
 prompts = []
 errors = []
 scenario = sys.argv[2]
-assert scenario in {"tips", "init", "first", "leave"}, scenario
+assert scenario in {"tips", "init", "first", "leave", "ready", "again", "unlisted", "nothing"}, scenario
 authorizations = []
+tunnels = []
 
 
 def chunk(delta, finish=None):
@@ -33,9 +35,18 @@ class Provider(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_args):
         pass
 
+    def do_CONNECT(self):
+        # Stands in for a proxy, so a request to a real provider ends here.
+        tunnels.append(self.path)
+        self.send_error(403)
+
     def do_GET(self):
         authorizations.append(self.headers.get("Authorization"))
-        body = json.dumps({"data": [{"id": "first-fixture"}]}).encode()
+        if scenario in {"unlisted", "nothing"}:
+            self.send_error(403)
+            return
+        # Two models, so there is something to choose.
+        body = json.dumps({"data": [{"id": "first-fixture"}, {"id": "second-fixture"}]}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -113,10 +124,21 @@ with tempfile.TemporaryDirectory(prefix="rune-first-run-") as directory:
         "NO_COLOR": "1",
         "TERM": "xterm-256color",
     })
-    if scenario in {"first", "leave"}:
+    if scenario in {"first", "leave", "ready", "again"}:
         # Nothing is configured: the first start connects.
         for key in ["RUNE_PROVIDER", "RUNE_BASE_URL", "RUNE_MODEL", "RUNE_API_KEY_ENV"]:
             environment.pop(key)
+        for key in [key for key in environment if key.endswith("_API_KEY")]:
+            environment.pop(key)
+    if scenario in {"unlisted", "nothing"}:
+        # A connection saved without a model, to an endpoint that lists none.
+        environment.pop("RUNE_MODEL")
+    if scenario == "unlisted":
+        environment["RUNE_PROVIDER"] = "anthropic"
+        environment["RUNE_BASE_URL"] = f"http://127.0.0.1:{server.server_port}"
+    if scenario == "ready":
+        environment["ANTHROPIC_API_KEY"] = "fixture-key"
+        environment["HTTPS_PROXY"] = f"http://127.0.0.1:{server.server_port}"
 
     def start():
         master, slave = pty.openpty()
@@ -174,6 +196,80 @@ with tempfile.TemporaryDirectory(prefix="rune-first-run-") as directory:
             os.write(master, b"/status\r")
             wait_for(child, master, transcript, "first-fixture", begin)
             quit(child, master, transcript)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                drain_wait(child, master, 10, bytearray())
+    elif scenario == "ready":
+        child, master, transcript = start()
+        try:
+            wait_for(child, master, transcript, "press enter for the first one")
+            wait_for(child, master, transcript, "> ready       anthropic  ANTHROPIC_API_KEY is set")
+            assert tunnels == [], tunnels
+            time.sleep(0.2)
+            os.write(master, b"\r")
+            wait_for(child, master, transcript, "model     claude-sonnet-5-6")
+            wait_for(child, master, transcript, "the built-in default")
+            wait_for(child, master, transcript, "/ commands")
+            assert tunnels and tunnels[0] == "api.anthropic.com:443", tunnels
+            assert b"models from anthropic" not in transcript, "a model picker opened"
+            assert 'anthropic = "claude-sonnet-5-6"' in config_file.read_text()
+            quit(child, master, transcript)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                drain_wait(child, master, 10, bytearray())
+    elif scenario in {"unlisted", "nothing"}:
+        child, master, transcript = start()
+        try:
+            wait_for(child, master, transcript, "could not list models")
+            if scenario == "unlisted":
+                wait_for(child, master, transcript, "> claude-sonnet-5-6")
+                time.sleep(0.2)
+                os.write(master, b"\r")
+                wait_for(child, master, transcript, "model set to claude-sonnet-5-6")
+            else:
+                wait_for(child, master, transcript, "type a model id")
+                time.sleep(0.2)
+                os.write(master, b"my-model")
+                wait_for(child, master, transcript, "> use my-model (not listed)")
+                time.sleep(0.2)
+                os.write(master, b"\r")
+                wait_for(child, master, transcript, "model set to my-model")
+            wait_for(child, master, transcript, "/ commands")
+            quit(child, master, transcript)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                drain_wait(child, master, 10, bytearray())
+    elif scenario == "again":
+        # A server that is not running leads back to the list, with the reason.
+        closed = socket.create_server(("127.0.0.1", 0))
+        port = closed.getsockname()[1]
+        closed.close()
+        child, master, transcript = start()
+        before = config_file.read_text()
+        try:
+            wait_for(child, master, transcript, "choose a provider")
+            time.sleep(0.2)
+            os.write(master, b"chat")
+            wait_for(child, master, transcript, "chat_completions")
+            time.sleep(0.2)
+            os.write(master, b"\r")
+            wait_for(child, master, transcript, "endpoint (as in https://host/v1)")
+            time.sleep(0.2)
+            os.write(master, f"http://127.0.0.1:{port}/v1\r".encode())
+            wait_for(child, master, transcript, "(hidden):")
+            begin = len(transcript)
+            os.write(master, b"fixture-key\r")
+            wait_for(child, master, transcript, "chat_completions did not list its models", begin)
+            wait_for(child, master, transcript, "choose a provider", begin)
+            time.sleep(0.2)
+            os.write(master, b"\x1b")
+            assert drain_wait(child, master, 15, transcript) == 0
+            assert config_file.read_text() == before, "a failed connection was saved"
+            assert not (root / "state" / "credentials.json").exists()
+            os.close(master)
         finally:
             if child.poll() is None:
                 child.kill()

@@ -246,10 +246,11 @@ impl Limit {
     /// Rejects a stream with too many events.
     pub fn check_events(&self, count: usize) -> Result<()> {
         if count > self.max_events {
-            return Err(RuneError::too_large(
+            return Err(RuneError::too_many(
                 "stream.events",
                 count,
                 self.max_events,
+                "events",
             ));
         }
         Ok(())
@@ -258,10 +259,11 @@ impl Limit {
     /// Rejects a stream with too many tool calls.
     pub fn check_tool_calls(&self, count: usize) -> Result<()> {
         if count > self.max_tool_calls {
-            return Err(RuneError::too_large(
+            return Err(RuneError::too_many(
                 "stream.tool_calls",
                 count,
                 self.max_tool_calls,
+                "tool calls",
             ));
         }
         Ok(())

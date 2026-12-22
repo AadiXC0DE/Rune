@@ -9,6 +9,7 @@ use std::fmt::Write as _;
 use std::io::{BufRead, IsTerminal as _, Write as _};
 use std::sync::{Arc, Mutex, mpsc};
 
+use crate::auto_review::{AutoReview, OpenCall, Verdict, held_reason};
 use crate::context_watch;
 use crate::session_log::{self, Recorder};
 use camino::{Utf8Path, Utf8PathBuf};
@@ -27,7 +28,6 @@ use rune_net::provider::Provider;
 use rune_net::transport::Endpoint;
 use rune_policy::approval::{ApprovalOutcome, Grants, SessionGrant};
 use rune_policy::decision::Outcome;
-use rune_policy::review::{ReviewOutcome, ReviewRequest, ReviewSession, Reviewer};
 use rune_policy::rules::RuleSet;
 use rune_session::usage::{HelperKind, Ledger, UsageRecord, now_ms};
 use rune_term::footer::{self, FooterState, ProviderRetry, StatusField, UiState};
@@ -697,8 +697,8 @@ struct SessionHost {
     /// Absent until a session attaches one, which keeps every other caller of
     /// this host, including the tests, free of a terminal.
     live_out: Arc<Mutex<Option<LiveSink>>>,
-    /// Reviewer for unresolved actions, absent when none is configured.
-    reviewer: Option<Box<dyn Reviewer>>,
+    /// Settles actions no rule decides, in `auto` mode.
+    review: AutoReview,
     /// Requests made outside the main loop, waiting to be counted.
     helper_usage: crate::helper_usage::HelperUsage,
     /// What this session has spent, for `/cost`.
@@ -727,8 +727,6 @@ struct SessionHost {
     command_notice_shown: std::sync::atomic::AtomicBool,
     /// Failures of hooks run on their own thread, not yet in the transcript.
     hook_notices: Arc<Mutex<Vec<String>>>,
-    /// Review activity for the current turn.
-    review_session: Arc<Mutex<ReviewSession>>,
     /// Attached only while a terminal input loop can collect an answer.
     approval_requests: Mutex<Option<mpsc::Sender<ApprovalRequest>>>,
     /// The change an edit awaiting a decision would make, for its prompt.
@@ -796,16 +794,6 @@ impl Drop for TurnModel<'_> {
 /// so the value is taken as it stands.
 fn lock_model(model: &Mutex<String>) -> std::sync::MutexGuard<'_, String> {
     model
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// Locks the review session, recovering from a poisoned lock.
-///
-/// A panic while holding this lock must not make every later tool call fail, so
-/// the state is taken as it stands.
-fn lock_review(session: &Mutex<ReviewSession>) -> std::sync::MutexGuard<'_, ReviewSession> {
-    session
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -1435,6 +1423,9 @@ impl Host for SessionHost {
                 let taken = (*count).min(pending.len());
                 let applied: Vec<String> = pending.drain(..taken).collect();
                 drop(pending);
+                for text in &applied {
+                    self.review.add_message(text);
+                }
                 if let Some(recorder) = &self.recorder {
                     let mut recorder = recorder
                         .lock()
@@ -1604,66 +1595,7 @@ impl Host for SessionHost {
     }
 
     fn decide(&self, name: &str, target: Option<&str>) -> (Outcome, String) {
-        // Plan mode is enforced here, before any rule or mode, so no rule, mode
-        // or approval can let a change through while the session is planning.
-        if self.planning.load(std::sync::atomic::Ordering::Relaxed)
-            && name != "update_plan"
-            && !self
-                .registry
-                .get(name)
-                .is_some_and(rune_tools::Tool::is_read_only)
-        {
-            let decision = rune_policy::decision::Decision::matched(
-                Outcome::Deny,
-                rune_policy::decision::Layer::Session,
-                "plan mode",
-            );
-            return (decision.outcome, decision.explain());
-        }
-        let mode = self.mode();
-        let (outcome, reason) = crate::mcp::decide_call(
-            &lock_rules(&self.rules),
-            mode,
-            name,
-            target,
-            self.context.workspace(),
-        );
-        if outcome != Outcome::Ask {
-            return (outcome, reason);
-        }
-
-        // In automatic mode an unresolved action gets one narrow review rather
-        // than a person's attention. A caution holds the action and hands the
-        // agent guidance. A reviewer that could not answer made no judgment, so
-        // the user is asked instead, as if there were no reviewer.
-        if mode == PermissionMode::Auto
-            && let Some(reviewer) = &self.reviewer
-        {
-            let action = target.unwrap_or(name).to_owned();
-            let request = ReviewRequest::new(action.clone(), vec![action.clone()], name, "");
-            let outcome = lock_review(&self.review_session).review(reviewer.as_ref(), &request);
-            return match outcome {
-                ReviewOutcome::Clear { .. } => {
-                    (Outcome::Allow, format!("{reason}; cleared by review"))
-                }
-                ReviewOutcome::Unavailable { reason: failure } => {
-                    let mut lines = self.narration_rows();
-                    lines.extend(self.entry_rows(&[Entry::notice(format!(
-                        "the safety reviewer could not answer ({failure}); asking you instead"
-                    ))]));
-                    self.commit_lines(&lines);
-                    self.request_approval(name, target.unwrap_or(name), reason)
-                }
-                other => (
-                    Outcome::Deny,
-                    other
-                        .reason()
-                        .map_or_else(|| String::from("review held the action"), str::to_owned),
-                ),
-            };
-        }
-
-        self.request_approval(name, target.unwrap_or(name), reason)
+        self.settle(name, target, &serde_json::Value::Null)
     }
 
     fn decide_with_arguments(
@@ -1688,7 +1620,7 @@ impl Host for SessionHost {
                 .and_then(serde_json::Value::as_str)
                 .map_or_else(|| self.workspace.clone(), str::to_owned)
         });
-        let decision = self.decide(name, target);
+        let decision = self.settle(name, target, arguments);
         if let Ok(mut slot) = self.approval_preview.lock() {
             slot.clear();
         }
@@ -1725,6 +1657,99 @@ impl Host for SessionHost {
 }
 
 impl SessionHost {
+    /// Settles a call by plan mode, the rules, the review of `auto` mode and the
+    /// user, in that order.
+    fn settle(
+        &self,
+        name: &str,
+        target: Option<&str>,
+        arguments: &serde_json::Value,
+    ) -> (Outcome, String) {
+        // Plan mode is enforced here, before any rule or mode, so no rule, mode
+        // or approval can let a change through while the session is planning.
+        if self.planning.load(std::sync::atomic::Ordering::Relaxed)
+            && name != "update_plan"
+            && !self
+                .registry
+                .get(name)
+                .is_some_and(rune_tools::Tool::is_read_only)
+        {
+            let decision = rune_policy::decision::Decision::matched(
+                Outcome::Deny,
+                rune_policy::decision::Layer::Session,
+                "plan mode",
+            );
+            return (decision.outcome, decision.explain());
+        }
+        let mode = self.mode();
+        let (outcome, reason) = crate::mcp::decide_call(
+            &lock_rules(&self.rules),
+            mode,
+            name,
+            target,
+            self.context.workspace(),
+        );
+        if outcome != Outcome::Ask {
+            return (outcome, reason);
+        }
+
+        if mode != PermissionMode::Auto {
+            return self.request_approval(name, target.unwrap_or(name), reason);
+        }
+
+        // In automatic mode an unresolved action gets one narrow review before
+        // it costs a person's attention. A clear runs it; anything else is put
+        // to the user, who can see more than a reviewer can.
+        let rules = lock_rules(&self.rules).clone();
+        let call = OpenCall {
+            tool: name,
+            target,
+            arguments,
+            rules: &rules,
+            registry: &self.registry,
+            context: &self.context,
+        };
+        let action = call.label();
+        // An answer the user already gave for the session is not reviewed.
+        let granted = self
+            .grants
+            .lock()
+            .is_ok_and(|grants| grants.allows(name, action));
+        if granted {
+            return self.request_approval(name, action, reason);
+        }
+        match self.review.settle(&call) {
+            Verdict::Routine(why) => (Outcome::Allow, why.to_owned()),
+            Verdict::Cleared => (Outcome::Allow, format!("{reason}; cleared by review")),
+            Verdict::Person(why) => self.request_approval(name, action, why),
+            Verdict::Unreviewed => self.request_approval(name, action, reason),
+            Verdict::Unanswered(failure) => {
+                self.commit_notice(&format!(
+                    "the safety reviewer could not answer ({failure}); asking you instead"
+                ));
+                self.request_approval(name, action, reason)
+            }
+            Verdict::Held(why) => {
+                if let Some(hint) = self.review.hint_after_hold() {
+                    self.commit_notice(hint);
+                }
+                let why = held_reason(&why);
+                match self.request_approval(name, action, why.clone()) {
+                    // Nobody is there to ask, so the hold stands.
+                    (Outcome::Ask, _) => (Outcome::Deny, why),
+                    answered => answered,
+                }
+            }
+        }
+    }
+
+    /// Puts one notice in scrollback, after what the model has said so far.
+    fn commit_notice(&self, text: &str) {
+        let mut lines = self.narration_rows();
+        lines.extend(self.entry_rows(&[Entry::notice(text)]));
+        self.commit_lines(&lines);
+    }
+
     /// A context for one tool call of the current turn.
     fn turn_context(&self) -> ExecutionContext {
         lock_value(&self.turn_context).fork()
@@ -1848,6 +1873,9 @@ impl SessionHost {
     /// prompt.
     fn run_user_shell(&self, command: &str, carry: bool) {
         let arguments = serde_json::json!({ "action": "run", "command": command });
+        // The user typed this command, so that is what a reviewer is told.
+        self.review
+            .begin_turn(&format!("Run this command: {command}"));
         let call = turn::PreparedCall {
             id: String::from("user-shell"),
             name: String::from("shell"),
@@ -3613,7 +3641,7 @@ impl SessionHost {
         if self.accessible {
             return;
         }
-        if !self.frame_interval_passed() {
+        if !self.claim_frame() {
             self.frame_dirty
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             return;
@@ -3625,18 +3653,24 @@ impl SessionHost {
     /// Draws a frame left pending by [`SessionHost::request_frame`], once the
     /// interval has passed.
     fn flush_frame(&self) {
-        if self.frame_dirty.load(std::sync::atomic::Ordering::Relaxed)
-            && self.frame_interval_passed()
-        {
+        if self.frame_dirty.load(std::sync::atomic::Ordering::Relaxed) && self.claim_frame() {
             let (line, column) = self.typed_line();
             self.draw_frame(None, &line, column, true);
         }
     }
 
-    /// Returns whether a stream frame may be written now.
-    fn frame_interval_passed(&self) -> bool {
-        self.last_frame.lock().map_or(true, |last| {
-            last.is_none_or(|last| last.elapsed() >= FRAME_INTERVAL)
+    /// Takes the right to write a stream frame now, once per [`FRAME_INTERVAL`].
+    ///
+    /// The check and the claim are one step under the lock. The provider thread
+    /// and the input loop both ask, and two separate steps would let both pass
+    /// and draw the same interval twice.
+    fn claim_frame(&self) -> bool {
+        self.last_frame.lock().map_or(true, |mut last| {
+            let free = last.is_none_or(|last| last.elapsed() >= FRAME_INTERVAL);
+            if free {
+                *last = Some(std::time::Instant::now());
+            }
+            free
         })
     }
 
@@ -5000,11 +5034,14 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         reasoning_mode: Mutex::new(ReasoningMode::from_setting(&config.settings.reasoning)),
         reasoning_started: Mutex::new(None),
         last_kind: Mutex::new(RowKind::Start),
-        reviewer: crate::auto_review::build(
-            &config.settings,
-            &config.paths,
-            config.helper_usage.clone(),
-        )?,
+        review: AutoReview::new(
+            crate::auto_review::build(
+                &config.settings,
+                &config.paths,
+                config.helper_usage.clone(),
+            )?,
+            &limits,
+        ),
         helper_usage: config.helper_usage.clone(),
         totals: Mutex::new(initial_totals),
         undo: Mutex::new(resumed_undo),
@@ -5015,7 +5052,6 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         preimage_count: std::sync::atomic::AtomicUsize::new(preimage_count),
         command_notice_shown: std::sync::atomic::AtomicBool::new(false),
         hook_notices: Arc::default(),
-        review_session: Arc::new(Mutex::new(ReviewSession::new(&limits))),
         approval_requests: Mutex::new(None),
         approval_preview: Mutex::new(Vec::new()),
         approval_cwd: Mutex::new(None),
@@ -5898,6 +5934,13 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .push(notice);
+                    // The turn goes on with what the user asked when it began.
+                    let asked = lock_value(&host.transcript)
+                        .iter()
+                        .rev()
+                        .find(|entry| entry.speaker == transcript::Speaker::User)
+                        .map(|entry| entry.text.clone());
+                    host.review.begin_turn(asked.as_deref().unwrap_or_default());
                     crate::continue_turn::begin(&mut history, &host, stop);
                 } else {
                     // The submitted line is committed to the flow before the turn
@@ -5963,6 +6006,9 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                             .set_title(&session_log::derive_title(&text))?;
                         is_first_prompt = false;
                     }
+                    // What a hook, the harness or `!` output adds below is not
+                    // the user's, so a reviewer is told only this.
+                    host.review.begin_turn(&text);
                     // Changes since the last request ride on this message, so
                     // the prefix the provider has cached stays as it was.
                     host.watch_before_prompt();
@@ -8024,18 +8070,10 @@ fn rememberable(tool: &str, target: &str) -> bool {
     if matches!(tool, "web_fetch_private" | "network") {
         return false;
     }
-    if tool == "shell" {
-        // Every command the line runs is read, a script handed to a shell
-        // included, so a destructive command after a harmless one is seen,
-        // whichever shell the host runs the line in.
-        return rune_policy::command_line::split(target)
-            .iter()
-            .all(|command| {
-                rune_policy::command::classify(&command.words).kind
-                    != rune_policy::command::CommandKind::Consequential
-            });
-    }
-    true
+    // Every command the line runs is read, a script handed to a shell
+    // included, so a destructive command after a harmless one is seen,
+    // whichever shell the host runs the line in.
+    tool != "shell" || crate::auto_review::needs_a_person(target).is_none()
 }
 
 /// Asks the model's questions, with the window title saying the user is needed.
@@ -10299,6 +10337,13 @@ fn run_picker(
         {
             *row = format!("> use {id} (not listed)");
         }
+        // With nothing to list, the picker is the place to type a model.
+        if picker.is_empty()
+            && picker.query().is_empty()
+            && let Some(row) = below.get_mut(usize::from(room >= 4))
+        {
+            "  type a model id".clone_into(row);
+        }
         draw_prompt(reader, host, out, &below, marker, None)?;
 
         let Some(key) = next_key(reader, host) else {
@@ -11694,7 +11739,14 @@ fn choose_model(
 ) -> Result<()> {
     let catalog = match crate::provider_setup::fetch_catalog(settings, paths, MODEL_PICKER_TIMEOUT)
     {
-        Ok(catalog) => catalog,
+        Ok(mut catalog) => {
+            // A session with no model is offered its provider's default when
+            // the endpoint lists nothing.
+            if catalog.models.is_empty() && !host.has_model() {
+                catalog.models = crate::provider_setup::catalog_without_listing(settings).models;
+            }
+            catalog
+        }
         // A picker that refuses to open because the endpoint is unreachable
         // leaves the user with nothing to do, so the configured model is
         // offered instead and the reason is shown. It is still enriched from the
@@ -11708,7 +11760,7 @@ fn choose_model(
                 lines.push(format!("hint: {hint}"));
             }
             flush_lines(host, &mut sink, &lines)?;
-            let mut catalog = crate::provider_setup::catalog_for(settings);
+            let mut catalog = crate::provider_setup::catalog_without_listing(settings);
             crate::provider_setup::enrich_with_capacity(settings, paths, &mut catalog);
             catalog
         }
@@ -13115,12 +13167,8 @@ fn connect_in_session(
 ) -> (Vec<String>, Option<String>) {
     let flow = || -> Result<String> {
         let entry = match provider {
-            Some(name) => crate::connect_flow::resolve_choice(name).ok_or_else(|| {
-                RuneError::new(
-                    ErrorCode::InvalidConfiguration,
-                    format!("`{name}` is not a provider this build knows"),
-                )
-            })?,
+            Some(name) => crate::connect_flow::resolve_choice(name)
+                .ok_or_else(|| crate::connect_flow::unknown_provider(name))?,
             None => crate::connect_flow::choose_provider()?,
         };
         crate::connect_flow::run(paths, settings, entry)
@@ -17513,6 +17561,40 @@ mod tests {
     }
 
     #[test]
+    fn threads_racing_for_one_frame_interval_draw_it_once() {
+        const RACERS: usize = 4;
+        const ROUNDS: usize = 5_000;
+        let host = test_host();
+        let ready = std::sync::Barrier::new(RACERS);
+        let claims = std::sync::atomic::AtomicUsize::new(0);
+        let began = std::time::Instant::now();
+        std::thread::scope(|scope| {
+            for _ in 0..RACERS {
+                scope.spawn(|| {
+                    for _ in 0..ROUNDS {
+                        // One racer opens the interval while the rest wait.
+                        if ready.wait().is_leader() {
+                            end_frame_interval(&host);
+                        }
+                        ready.wait();
+                        if host.claim_frame() {
+                            claims.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+        // An interval that passes while a racer is held back may be claimed too.
+        let passed = began.elapsed().as_millis() / FRAME_INTERVAL.as_millis();
+        let allowed = ROUNDS.saturating_add(usize::try_from(passed).expect("few intervals"));
+        let claims = claims.into_inner();
+        assert!(
+            (ROUNDS..=allowed).contains(&claims),
+            "{claims} of {allowed}"
+        );
+    }
+
+    #[test]
     fn deltas_inside_the_frame_interval_mark_the_frame_dirty() {
         let host = test_host();
         let bytes = Arc::new(Mutex::new(Vec::new()));
@@ -19779,12 +19861,20 @@ mod tests {
         assert!(prompt.instructions.starts_with(prompt::SYSTEM_PROMPT));
     }
 
-    /// A reviewer that answers with whatever it was given.
+    use rune_policy::review::{ReviewOutcome, ReviewRequest, Reviewer};
+
+    /// A reviewer that answers with whatever it was given. A clear names the
+    /// action it was sent, as a real one does.
     struct Scripted(ReviewOutcome);
 
     impl Reviewer for Scripted {
-        fn review(&self, _request: &ReviewRequest) -> ReviewOutcome {
-            self.0.clone()
+        fn review(&self, request: &ReviewRequest) -> ReviewOutcome {
+            match &self.0 {
+                ReviewOutcome::Clear { .. } => ReviewOutcome::Clear {
+                    reviewed_action: request.action.clone(),
+                },
+                other => other.clone(),
+            }
         }
     }
 
@@ -19792,7 +19882,7 @@ mod tests {
     fn host_with_reviewer(outcome: ReviewOutcome) -> SessionHost {
         let mut host = test_host();
         *host.mode.get_mut().expect("mode") = PermissionMode::Auto;
-        host.reviewer = Some(Box::new(Scripted(outcome)));
+        host.review = AutoReview::new(Some(Box::new(Scripted(outcome))), &BudgetSet::new());
         host
     }
 
@@ -19801,21 +19891,143 @@ mod tests {
         // Automatic mode reviews instead of prompting, so an action the rules
         // do not decide is allowed when the reviewer clears it.
         let host = host_with_reviewer(ReviewOutcome::Clear {
-            reviewed_action: "rm -rf /tmp/x".to_owned(),
+            reviewed_action: String::new(),
         });
-        let (outcome, reason) = host.decide("shell", Some("rm -rf /tmp/x"));
+        let (outcome, reason) = host.decide("shell", Some("touch /tmp/x"));
         assert_eq!(outcome, Outcome::Allow, "{reason}");
         assert!(reason.contains("cleared by review"), "{reason}");
     }
 
     #[test]
-    fn a_cautioning_review_holds_the_action_with_its_reason() {
+    fn a_cautioning_review_without_a_person_holds_the_action_with_its_reason() {
         let host = host_with_reviewer(ReviewOutcome::Caution {
-            reason: "broader than the request".to_owned(),
+            reason: "it writes outside the project".to_owned(),
         });
-        let (outcome, reason) = host.decide("shell", Some("rm -rf /tmp/x"));
+        let (outcome, reason) = host.decide("shell", Some("touch /tmp/x"));
         assert_eq!(outcome, Outcome::Deny, "{reason}");
-        assert_eq!(reason, "broader than the request");
+        assert_eq!(
+            reason,
+            "held by the safety reviewer: it writes outside the project"
+        );
+    }
+
+    /// Answers every approval `host` raises with `outcome`, and returns what
+    /// was asked once the host lets go of the channel.
+    fn answering(
+        host: &SessionHost,
+        outcome: ApprovalOutcome,
+    ) -> std::thread::JoinHandle<Vec<String>> {
+        let (sender, requests) = mpsc::channel::<ApprovalRequest>();
+        *host.approval_requests.lock().expect("slot") = Some(sender);
+        std::thread::spawn(move || {
+            requests
+                .iter()
+                .map(|request| {
+                    let shown = approval_lines(&request, usize::MAX).join("\n");
+                    let _ = request.answer.send(outcome.into());
+                    shown
+                })
+                .collect()
+        })
+    }
+
+    #[test]
+    fn a_held_action_is_put_to_the_user_with_the_reviewers_reason() {
+        for (answer, expected) in [
+            (ApprovalOutcome::RunOnce, Outcome::Allow),
+            (ApprovalOutcome::Deny, Outcome::Deny),
+        ] {
+            let host = host_with_reviewer(ReviewOutcome::Caution {
+                reason: "it writes outside the project".to_owned(),
+            });
+            let user = answering(&host, answer);
+            let (outcome, reason) = host.decide("shell", Some("touch /tmp/x"));
+            *host.approval_requests.lock().expect("slot") = None;
+            let asked = user.join().expect("answered");
+            assert_eq!(outcome, expected, "{reason}");
+            assert_eq!(asked.len(), 1);
+            assert!(
+                asked[0]
+                    .contains("why: held by the safety reviewer: it writes outside the project"),
+                "{asked:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_command_that_destroys_or_publishes_is_put_to_the_user_whatever_a_review_says() {
+        let host = host_with_reviewer(ReviewOutcome::Clear {
+            reviewed_action: String::new(),
+        });
+        let user = answering(&host, ApprovalOutcome::Deny);
+        for line in ["python gen.py && rm a.txt", "git push", "sudo ls"] {
+            assert_eq!(host.decide("shell", Some(line)).0, Outcome::Deny, "{line}");
+        }
+        *host.approval_requests.lock().expect("slot") = None;
+        let asked = user.join().expect("answered");
+        assert_eq!(asked.len(), 3, "each was asked about");
+        assert!(
+            asked[0].contains("why: `rm a.txt` needs a person's approval"),
+            "{asked:?}"
+        );
+    }
+
+    #[test]
+    fn a_reviewer_is_told_the_prompt_and_the_corrections_the_turn_took_in() {
+        /// Holds every action and keeps what the user is said to have written.
+        struct Recording(Arc<Mutex<Vec<Vec<String>>>>);
+        impl Reviewer for Recording {
+            fn review(&self, request: &ReviewRequest) -> ReviewOutcome {
+                self.0.lock().expect("lock").push(
+                    request
+                        .user_messages
+                        .iter()
+                        .map(|message| message.head.clone())
+                        .collect(),
+                );
+                ReviewOutcome::Invalid
+            }
+        }
+        let seen = Arc::default();
+        let mut host = test_host();
+        host.review = AutoReview::new(
+            Some(Box::new(Recording(Arc::clone(&seen)))),
+            &BudgetSet::new(),
+        );
+        host.review.begin_turn("first");
+        host.decide("shell", Some("touch a"));
+        for text in ["taken in", "still waiting"] {
+            host.pending_steer
+                .lock()
+                .expect("lock")
+                .push(text.to_owned());
+        }
+        host.emit(Event::SteeringApplied {
+            count: 1,
+            boundary: rune_agent::Boundary::Finalizing,
+            text: String::new(),
+        });
+        host.decide("shell", Some("touch b"));
+        host.review.begin_turn("second");
+        host.decide("shell", Some("touch c"));
+        assert_eq!(
+            *seen.lock().expect("lock"),
+            [vec!["first"], vec!["first", "taken in"], vec!["second"]]
+        );
+    }
+
+    #[test]
+    fn an_answer_for_the_session_is_not_reviewed_again() {
+        let host = host_with_reviewer(ReviewOutcome::Caution {
+            reason: "held".to_owned(),
+        });
+        let user = answering(&host, ApprovalOutcome::RememberForSession);
+        for _ in 0..2 {
+            let (outcome, reason) = host.decide("shell", Some("touch /tmp/x"));
+            assert_eq!(outcome, Outcome::Allow, "{reason}");
+        }
+        *host.approval_requests.lock().expect("slot") = None;
+        assert_eq!(user.join().expect("answered").len(), 1);
     }
 
     #[test]
@@ -19832,14 +20044,14 @@ mod tests {
         *host.approval_requests.lock().expect("approvals") = Some(answers);
         let user = std::thread::spawn(move || {
             let request = requests.recv().expect("an approval prompt");
-            assert_eq!(request.target, "rm -rf /tmp/x");
+            assert_eq!(request.target, "touch /tmp/x");
             request
                 .answer
                 .send(ApprovalOutcome::RunOnce.into())
                 .expect("answered");
         });
 
-        let (outcome, reason) = host.decide("shell", Some("rm -rf /tmp/x"));
+        let (outcome, reason) = host.decide("shell", Some("touch /tmp/x"));
         user.join().expect("the prompt was answered");
         assert_eq!(outcome, Outcome::Allow, "{reason}");
         assert!(reason.contains("approved for this call"), "{reason}");
@@ -19863,7 +20075,7 @@ mod tests {
         let host = host_with_reviewer(ReviewOutcome::Unavailable {
             reason: "the reviewer could not be reached".to_owned(),
         });
-        let (outcome, reason) = host.decide("shell", Some("rm -rf /tmp/x"));
+        let (outcome, reason) = host.decide("shell", Some("touch /tmp/x"));
         assert_eq!(outcome, Outcome::Ask, "{reason}");
     }
 
@@ -19885,7 +20097,7 @@ mod tests {
             reason: "should not be consulted".to_owned(),
         });
         *host.mode.get_mut().expect("mode") = PermissionMode::FullAccess;
-        let (outcome, _) = host.decide("shell", Some("rm -rf /tmp/x"));
+        let (outcome, _) = host.decide("shell", Some("touch /tmp/x"));
         assert_eq!(outcome, Outcome::Allow);
     }
 
@@ -19895,7 +20107,7 @@ mod tests {
         // a person is watching is not a decision, so it stays unresolved.
         let mut host = test_host();
         *host.mode.get_mut().expect("mode") = PermissionMode::Auto;
-        let (outcome, reason) = host.decide("shell", Some("rm -rf /tmp/x"));
+        let (outcome, reason) = host.decide("shell", Some("touch /tmp/x"));
         assert_eq!(outcome, Outcome::Ask, "{reason}");
     }
 
@@ -20099,13 +20311,28 @@ mod tests {
         *host.approval_requests.lock().expect("lock") = Some(requests);
         std::thread::scope(|scope| {
             let worker = scope.spawn(|| host.decide("shell", Some("touch AUDIT_SHELL_OK")));
-            let _request = pending
+            let request = pending
                 .recv_timeout(std::time::Duration::from_secs(2))
                 .expect("approval request");
             host.cancellation.cancel();
             let (answer, reason) = worker.join().expect("worker");
             assert_eq!(answer, Outcome::Deny);
             assert!(reason.contains("cancelled"), "{reason}");
+            // An answer given after the cancel reaches nothing: each request
+            // has its own reply channel, so it can never approve a later call.
+            assert!(
+                request
+                    .answer
+                    .send(ApprovalOutcome::RememberForSession.into())
+                    .is_err()
+            );
+            assert!(
+                !host
+                    .grants
+                    .lock()
+                    .expect("grants")
+                    .allows("shell", "touch AUDIT_SHELL_OK")
+            );
         });
     }
 
@@ -27822,7 +28049,7 @@ mod tests {
             reasoning_mode: Mutex::new(ReasoningMode::Full),
             reasoning_started: Mutex::new(None),
             last_kind: Mutex::new(RowKind::Start),
-            reviewer: None,
+            review: AutoReview::new(None, &BudgetSet::new()),
             helper_usage: crate::helper_usage::HelperUsage::default(),
             totals: Mutex::new(Totals::default()),
             undo: Mutex::new(BTreeMap::new()),
@@ -27833,7 +28060,6 @@ mod tests {
             preimage_count: std::sync::atomic::AtomicUsize::new(0),
             command_notice_shown: std::sync::atomic::AtomicBool::new(false),
             hook_notices: Arc::default(),
-            review_session: Arc::new(Mutex::new(ReviewSession::new(&BudgetSet::new()))),
             approval_requests: Mutex::new(None),
             approval_preview: Mutex::new(Vec::new()),
             approval_cwd: Mutex::new(None),

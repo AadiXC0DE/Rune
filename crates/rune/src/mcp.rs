@@ -975,7 +975,12 @@ fn project_entries(workspace: &Utf8Path, settings: &Settings) -> Result<BTreeMap
     })?;
     let cap = settings.limits.get_usize(LimitName::ListEntries);
     if entries.len() > cap {
-        return Err(RuneError::too_large("mcpServers", entries.len(), cap));
+        return Err(RuneError::too_many(
+            "mcpServers",
+            entries.len(),
+            cap,
+            "servers",
+        ));
     }
     Ok(entries
         .iter()

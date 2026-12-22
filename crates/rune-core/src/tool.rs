@@ -94,7 +94,12 @@ pub fn validate_tool_spec(spec: &ToolSpec) -> Result<()> {
 /// rather than of any one spec.
 pub fn validate_tool_specs(specs: &[ToolSpec]) -> Result<()> {
     if specs.len() > MAX_TOOLS {
-        return Err(RuneError::too_large("tools", specs.len(), MAX_TOOLS));
+        return Err(RuneError::too_many(
+            "tools",
+            specs.len(),
+            MAX_TOOLS,
+            "tools",
+        ));
     }
     let mut seen = std::collections::HashSet::new();
     for spec in specs {

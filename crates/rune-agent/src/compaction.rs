@@ -713,6 +713,19 @@ fn summary_regardless_of_prune(
     Ok(trigger(estimate, &retained, ceiling) == Trigger::Required)
 }
 
+/// Returns the window to compact against, which is never unknown.
+///
+/// Waiting for the provider to refuse a request is not enough: some servers
+/// drop the oldest part of a prompt that is too long and say nothing, and the
+/// conversation loses its start without anyone being told.
+const fn assumed_window(window: Window) -> Window {
+    if window.0 == 0 {
+        Window(rune_core::config::DEFAULT_CONTEXT_WINDOW)
+    } else {
+        window
+    }
+}
+
 /// [`auto_compact`], also returning the request serialized as it now stands,
 /// for a host that sends it through `Host::take_encoded_request`.
 pub fn auto_compact_encoded(
@@ -723,13 +736,11 @@ pub fn auto_compact_encoded(
     window: Window,
 ) -> Result<(Option<AutoCompaction>, String)> {
     let limits = host.limits();
-    let window = bounded_window(window, history, &request.model);
+    let window = assumed_window(bounded_window(window, history, &request.model));
     let ceiling = crate::tokens::ceiling(window.0, &limits);
     let window = Window(crate::tokens::effective_window(window.0, &limits));
     let (mut encoded, estimate) =
         encode_request(host.dialect(), request, window, history.anchor())?;
-    // An unknown window gives no threshold to compact against. The request is
-    // sent as it is, and an overflow the provider reports is recovered from.
     let Some(ceiling) = ceiling else {
         return Ok((None, encoded));
     };

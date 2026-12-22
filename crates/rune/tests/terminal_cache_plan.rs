@@ -32,6 +32,8 @@ fn plan_mode_on_and_off_keeps_the_cached_prefix() {
     );
     assert_eq!(provider.requests().len(), 3);
     assert_eq!(provider.prefix_breaks(), 0);
+    let rewrites = provider.prefix_rewrites();
+    assert!(rewrites.is_empty(), "{rewrites:?}");
     let messages = |index: usize| -> Vec<serde_json::Value> {
         let body: serde_json::Value =
             serde_json::from_str(&provider.requests()[index].body).expect("request JSON");

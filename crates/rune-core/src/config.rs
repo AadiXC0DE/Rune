@@ -2391,7 +2391,8 @@ fn read_user(
 ///
 /// One misspelled key costs only itself: it is removed, reported with its
 /// path and the nearest known name, and the rest is read again. Any other
-/// error is returned, and the caller skips the layer.
+/// error is returned, and the caller skips the layer. Permission rules are read
+/// one at a time first, so a mistake in one never takes the others with it.
 fn deserialize_lenient<T: serde::de::DeserializeOwned>(
     text: &str,
     mut value: toml::Value,
@@ -2400,7 +2401,7 @@ fn deserialize_lenient<T: serde::de::DeserializeOwned>(
     known: &[&str],
 ) -> std::result::Result<(T, Vec<Diagnostic>), toml::de::Error> {
     const MAX_REMOVALS: usize = 64;
-    let mut diagnostics = Vec::new();
+    let mut diagnostics = repair_rules(&mut value, layer, path);
     let mut removals = 0;
     loop {
         let err = match value.clone().try_into::<T>() {
@@ -2443,6 +2444,86 @@ fn deserialize_lenient<T: serde::de::DeserializeOwned>(
             .with_hint(hint),
         );
     }
+}
+
+/// Reads each permission rule on its own and repairs or removes the ones that
+/// do not parse, with a diagnostic for each.
+///
+/// A mistake never loosens anything: see [`repair_rule`].
+fn repair_rules(value: &mut toml::Value, layer: Layer, path: &Utf8Path) -> Vec<Diagnostic> {
+    let mut diagnostics = Vec::new();
+    let Some(rules) = value
+        .get_mut("permission")
+        .and_then(|permission| permission.get_mut("rules"))
+    else {
+        return diagnostics;
+    };
+    // `[permission.rules]` written for `[[permission.rules]]` is one rule.
+    if rules.is_table() {
+        *rules = toml::Value::Array(vec![rules.clone()]);
+    }
+    let Some(list) = rules.as_array_mut() else {
+        return diagnostics;
+    };
+    let mut number = 0_usize;
+    list.retain_mut(|rule| {
+        number = number.saturating_add(1);
+        let Err(err) = rule.clone().try_into::<ConfiguredRule>() else {
+            return true;
+        };
+        let repaired = repair_rule(rule);
+        let effect = match &repaired {
+            Some(repaired) => format!(
+                "it now decides `{}` for `{}` calls matching `{}`",
+                repaired.decision.as_str(),
+                repaired.tool,
+                repaired.pattern
+            ),
+            None => "it was ignored".to_owned(),
+        };
+        diagnostics.push(
+            Diagnostic::new(
+                layer,
+                ErrorCode::InvalidField,
+                format!(
+                    "permission rule {number} could not be read ({}); {effect}",
+                    err.message().trim_end()
+                ),
+            )
+            .with_key("permission.rules")
+            .with_path(path)
+            .with_hint("fix the `[[permission.rules]]` entry or remove it"),
+        );
+        let Some(written) = repaired.and_then(|rule| toml::Value::try_from(rule).ok()) else {
+            return false;
+        };
+        *rule = written;
+        true
+    });
+    diagnostics
+}
+
+/// Returns the strictest reading of a rule that does not parse.
+///
+/// An `allow` is dropped, because a key that was not understood may have been
+/// what limited it. Anything else still protects what it named: an unreadable
+/// decision asks, and a missing `match` covers every call to the tool. A rule
+/// that names no tool says nothing that could be kept.
+fn repair_rule(rule: &toml::Value) -> Option<ConfiguredRule> {
+    let text = |key: &str| rule.get(key).and_then(toml::Value::as_str);
+    let tool = text("tool").filter(|tool| !tool.trim().is_empty())?;
+    let decision = match text("decision") {
+        Some("allow") => return None,
+        Some("deny") if text("match").is_some() => RuleDecision::Deny,
+        _ => RuleDecision::Ask,
+    };
+    Some(ConfiguredRule {
+        tool: tool.to_owned(),
+        pattern: text("match").unwrap_or("*").to_owned(),
+        decision,
+        workspace: text("workspace").map(Utf8PathBuf::from),
+        saved: text("saved").map(str::to_owned),
+    })
 }
 
 /// Returns the field named by a serde ``unknown field `name` `` message.
@@ -2527,17 +2608,22 @@ fn walk<'a>(value: &'a toml::Value, route: &[Step]) -> Option<&'a toml::Value> {
 }
 
 /// Returns the known name nearest to `name`, when one is close enough to be a typo.
-///
-/// Close enough is an edit distance of at most 2, or a third of the known
-/// name's length when that is larger.
 pub fn suggest<'a>(name: &str, known: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
     known
         .into_iter()
         .filter(|candidate| *candidate != name)
-        .map(|candidate| (edit_distance(name, candidate), candidate))
-        .filter(|(distance, candidate)| *distance <= (candidate.chars().count() / 3).max(2))
+        .filter_map(|candidate| Some((typo_distance(name, candidate)?, candidate)))
         .min_by_key(|(distance, _)| *distance)
         .map(|(_, candidate)| candidate)
+}
+
+/// Returns how many edits separate `name` from a known name, when they are few
+/// enough to be a typo: at most 2, or a third of the known name's length when
+/// that is larger.
+#[must_use]
+pub fn typo_distance(name: &str, known: &str) -> Option<usize> {
+    Some(edit_distance(name, known))
+        .filter(|distance| *distance <= (known.chars().count() / 3).max(2))
 }
 
 fn edit_distance(left: &str, right: &str) -> usize {
@@ -4197,6 +4283,94 @@ command_output_bytes = 65536
                 .iter()
                 .any(|diagnostic| diagnostic.code == ErrorCode::KeyNotAllowedInScope)
         );
+    }
+
+    #[test]
+    fn a_rule_that_does_not_parse_is_read_strictly_and_leaves_the_others_alone() {
+        // What is written after `tool`, and what is kept of it.
+        let cases: &[(&str, Option<(&str, RuleDecision)>)] = &[
+            // A misspelled decision asks.
+            (
+                "match = 'mk *'\ndecision = 'denny'",
+                Some(("mk *", RuleDecision::Ask)),
+            ),
+            ("match = 'mk *'", Some(("mk *", RuleDecision::Ask))),
+            (
+                "match = 'mk *'\ndecison = 'deny'",
+                Some(("mk *", RuleDecision::Ask)),
+            ),
+            // A deny keeps denying whatever else is wrong with it.
+            (
+                "match = 'mk *'\ndecision = 'deny'\nnote = 'x'",
+                Some(("mk *", RuleDecision::Deny)),
+            ),
+            // Without a readable pattern every call to the tool asks.
+            (
+                "pattern = 'mk *'\ndecision = 'deny'",
+                Some(("*", RuleDecision::Ask)),
+            ),
+            // An allow whose limit may have been misspelled is dropped.
+            ("match = 'mk *'\ndecision = 'allow'\nworkspce = '/w'", None),
+            ("pattern = 'mk *'\ndecision = 'allow'", None),
+        ];
+        for (written, kept) in cases {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let text = format!(
+                "[[permission.rules]]\ntool = 'shell'\nmatch = 'before'\ndecision = 'deny'\n\n\
+                 [[permission.rules]]\ntool = 'shell'\n{written}\n\n\
+                 [[permission.rules]]\ntool = 'shell'\nmatch = 'after'\ndecision = 'deny'\n"
+            );
+            for (project, user) in [(true, false), (false, true)] {
+                let file = write(&dir, "rules.toml", &text);
+                let settings = load(
+                    project.then_some(&*file),
+                    user.then_some(&*file),
+                    &empty_env(),
+                );
+                let rules = if project {
+                    &settings.project_rules
+                } else {
+                    &settings.user_rules
+                };
+                let read: Vec<_> = rules
+                    .iter()
+                    .map(|rule| (rule.pattern.as_str(), rule.decision))
+                    .collect();
+                let mut expected = vec![("before", RuleDecision::Deny)];
+                expected.extend(*kept);
+                expected.push(("after", RuleDecision::Deny));
+                assert_eq!(read, expected, "{written}");
+                let said: Vec<_> = settings
+                    .diagnostics
+                    .iter()
+                    .filter(|diagnostic| diagnostic.key.as_deref() == Some("permission.rules"))
+                    .collect();
+                assert_eq!(said.len(), 1, "{written}: {:?}", settings.diagnostics);
+                assert!(
+                    said[0].message.contains("permission rule 2"),
+                    "{}",
+                    said[0].message
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn one_rule_written_as_a_plain_table_is_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let project = write(
+            &dir,
+            ".rune.toml",
+            "[permission.rules]\ntool = 'shell'\nmatch = 'mk *'\ndecision = 'deny'\n",
+        );
+        let settings = load(Some(&project), None, &empty_env());
+        assert_eq!(
+            settings.project_rules.len(),
+            1,
+            "{:?}",
+            settings.diagnostics
+        );
+        assert_eq!(settings.project_rules[0].decision, RuleDecision::Deny);
     }
 
     #[test]

@@ -56,7 +56,12 @@ pub fn decode_questions(arguments: &serde_json::Value) -> Result<Vec<Question>> 
         return Err(RuneError::invalid_field("questions", "must not be empty"));
     }
     if raw.len() > MAX_QUESTIONS {
-        return Err(RuneError::too_large("questions", raw.len(), MAX_QUESTIONS));
+        return Err(RuneError::too_many(
+            "questions",
+            raw.len(),
+            MAX_QUESTIONS,
+            "questions",
+        ));
     }
 
     let mut questions = Vec::with_capacity(raw.len());
@@ -406,6 +411,22 @@ mod tests {
             schema["properties"]["questions"]["items"]["properties"]["question"]
                 .get("maxLength")
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn too_many_questions_are_counted_as_questions_and_say_how_many_over() {
+        let question = serde_json::json!({
+            "question": "Which one?",
+            "header": "Pick",
+            "options": [{"label": "a"}, {"label": "b"}],
+        });
+        let questions = vec![question; MAX_QUESTIONS + 2];
+        let error =
+            decode_questions(&serde_json::json!({ "questions": questions })).expect_err("too many");
+        assert_eq!(
+            error.message(),
+            "`questions` holds 6 questions, 2 over the limit of 4"
         );
     }
 

@@ -610,7 +610,7 @@ fn advertised_images_reach_the_selected_model_in_every_acp_dialect() {
 }
 
 #[test]
-fn images_survive_retries_and_tool_steps_but_are_not_replayed_on_later_prompts() {
+fn images_stay_in_the_conversation_for_later_prompts_but_never_reach_the_log() {
     let mut harness = Harness::start(
         vec![
             Script::tool_call("read", "read_file", r#"{"path":"image.txt"}"#),
@@ -636,16 +636,30 @@ fn images_survive_retries_and_tool_steps_but_are_not_replayed_on_later_prompts()
         .iter()
         .find(|message| message["role"] == "user")
         .expect("user message");
+    let image_part = user["content"]
+        .as_array()
+        .expect("user content")
+        .iter()
+        .find(|part| part["type"] == "image_url")
+        .expect("the image");
     assert_eq!(
-        user["content"][0]["image_url"]["url"],
+        image_part["image_url"]["url"],
         format!("data:image/gif;base64,{IMAGE}")
     );
+    let before = body["messages"].as_array().expect("messages").clone();
     let response = harness
         .client()
         .call(4, "session/prompt", &prompt(&session, "next"));
     assert_eq!(response["result"]["stopReason"], "end_turn");
-    let body = harness.mock.last_body().expect("next request").to_string();
-    assert!(!body.contains(IMAGE));
+    // The next prompt sends the conversation as it was, image included, and
+    // appends to it: removing the image would change bytes the earlier
+    // request sent, which a prompt cache charges for again.
+    let body = harness.mock.last_body().expect("next request");
+    let after = body["messages"].as_array().expect("messages");
+    assert!(after.len() > before.len(), "{body}");
+    assert_eq!(&after[..before.len()], before.as_slice());
+    let body = body.to_string();
+    assert!(body.contains(IMAGE));
     assert!(!body.contains("image-ref:"));
     // Reopen from disk as well, proving persisted history has no image payload.
     assert!(

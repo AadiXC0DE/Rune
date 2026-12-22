@@ -167,5 +167,5 @@ case ":${PATH:-}:" in
     *":$dir:"*) ;;
     *) printf "add %s to PATH, for example: echo 'export PATH=\"%s:\$PATH\"' >> ~/.profile\n" "$dir" "$dir" ;;
 esac
-printf 'next: rune connect\n'
+printf 'next: rune\n'
 printf 'uninstall: rune uninstall\n'

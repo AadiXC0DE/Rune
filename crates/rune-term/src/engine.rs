@@ -653,7 +653,7 @@ impl Grid {
         }
         let cells = cell_count(cols, rows);
         if cells > MAX_CELLS {
-            return Err(RuneError::too_large("bounds", cells, MAX_CELLS)
+            return Err(RuneError::too_many("bounds", cells, MAX_CELLS, "cells")
                 .with_invariant("cells <= MAX_CELLS"));
         }
         Ok(Self {
@@ -1456,7 +1456,7 @@ impl Grid {
         }
         let cells = cell_count(cols, rows);
         if cells > MAX_CELLS {
-            return Err(RuneError::too_large("bounds", cells, MAX_CELLS));
+            return Err(RuneError::too_many("bounds", cells, MAX_CELLS, "cells"));
         }
         let mut grid = Self::new(cols, rows)?;
         grid.cursor = dec.cursor()?;

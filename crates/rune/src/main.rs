@@ -10,6 +10,7 @@
 // shipped build, where a panic on user input is a defect.
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used, clippy::panic))]
 
+mod acp_models;
 mod agent_board;
 mod agent_profiles;
 mod ask;
@@ -25,6 +26,7 @@ mod command_tools;
 mod compaction_archive;
 mod completion;
 mod config_edit;
+mod config_lines;
 mod connect_flow;
 mod context_watch;
 mod continue_turn;
@@ -251,6 +253,10 @@ fn run(launch: &Launch) -> Result<ExitCode> {
         settings.sources.record("offline", Layer::CommandLine);
     }
 
+    if takes_agent(launch.command) || matches!(launch.command, Command::Acp | Command::Review) {
+        warn_about_configuration(&settings);
+    }
+
     // Before anything asks which shell commands run in, so the prompt, the
     // checks and every command agree on it.
     match rune_exec::command::ShellPreference::parse(&settings.shell) {
@@ -381,6 +387,24 @@ fn run(launch: &Launch) -> Result<ExitCode> {
         Command::Uninstall => run_uninstall(&paths, launch, &output_flags),
         Command::Reference => run_reference(launch),
         Command::Help | Command::Version | Command::Completion => Ok(ExitCode::from(EXIT_OK)),
+    }
+}
+
+/// Says on standard error what in the configuration files was not understood.
+///
+/// Printed by every command that starts a session, because a rule or setting
+/// that silently does nothing is worst exactly where nobody runs `doctor`.
+fn warn_about_configuration(settings: &Settings) {
+    let mut out = std::io::stderr();
+    for diagnostic in &settings.diagnostics {
+        let place = diagnostic.path.as_ref().map_or_else(
+            || format!("{} settings", diagnostic.layer),
+            ToString::to_string,
+        );
+        let _ = writeln!(out, "warning: {place}: {}", diagnostic.message);
+        if let Some(hint) = &diagnostic.hint {
+            let _ = writeln!(out, "hint: {hint}");
+        }
     }
 }
 
@@ -855,7 +879,7 @@ fn run_interactive(
                 return Ok(ExitCode::from(EXIT_OK));
             }
         } else {
-            let entry = connect_flow::choose_provider()?;
+            let entry = connect_flow::choose_first_provider()?;
             connect_flow::run(paths, &settings, entry)?;
         }
         // The flow writes the selection itself, so the only thing left is to
@@ -1081,7 +1105,11 @@ fn run_connect(
         .first()
         .map(|value| connect_flow::connection_name(value));
     if named.is_none() && !output.json {
-        let entry = connect_flow::choose_provider()?;
+        let entry = if settings.provider.is_configured() {
+            connect_flow::choose_provider()?
+        } else {
+            connect_flow::choose_first_provider()?
+        };
         connect_flow::run(paths, settings, entry)?;
         return Ok(ExitCode::from(EXIT_OK));
     }
@@ -1099,6 +1127,7 @@ fn run_connect(
                     "base_url": entry.base_url,
                     "key_variable": entry.key_variable,
                     "credential": entry.credential_label(),
+                    "default_model": entry.default_model,
                     "implemented": entry.implemented,
                 })
             })
@@ -1125,6 +1154,11 @@ fn run_connect(
         provider_setup::inherited_endpoint(&settings.provider, settings.base_url.as_deref(), &name);
     let base_url = match provider_setup::resolve_endpoint(&parsed, configured.as_deref()) {
         Ok(url) => url,
+        // A name nobody knows is a mistake rather than a service to be asked
+        // the address of: the preset for those has a name of its own.
+        Err(_) if rune_net::providers::lookup(&name).is_none() => {
+            return Err(connect_flow::unknown_provider(&name));
+        }
         // A provider with no default needs an endpoint. Interactively there is
         // someone to ask, which is the difference between connecting a
         // self-hosted endpoint and being told to go and edit a file.
@@ -1132,62 +1166,30 @@ fn run_connect(
         Err(_) => connect_flow::ask_endpoint(&name)?,
     };
 
-    let anonymous = (settings.anonymous && settings.provider.as_str() == name)
-        || rune_net::providers::lookup(&name).is_some_and(|entry| {
-            entry.credential == rune_net::providers::CredentialKind::AnonymousLoopback
-        });
-    if anonymous {
-        rune_net::transport::Endpoint::anonymous(&base_url)?;
-    } else {
-        let from_environment =
-            provider_setup::environment_credential(&name, settings.api_key_env.as_deref());
-        match from_environment {
-            Some(value) => provider_setup::connect(paths, &name, &value)?,
-            // A machine caller supplies the variable rather than blocking on a
-            // terminal that will not answer. Without it, a credential this provider
-            // already has is kept; with neither, the connection is refused rather
-            // than reported as made when no request could succeed.
-            None if output.json => {
-                if rune_net::auth::resolve(paths, &name, settings.api_key_env.as_deref())?.is_none()
-                {
-                    return Err(rune_net::auth::missing_credential_error(
-                        &name,
-                        settings.api_key_env.as_deref(),
-                    ));
-                }
-            }
-            None => {
-                let value = connect_flow::ask_credential(&name)?;
-                provider_setup::connect(paths, &name, &value)?;
-            }
-        }
-    }
-
-    let mut selection = provider_setup::Selection {
-        provider: name.clone(),
-        model: (!settings.model.trim().is_empty()).then(|| settings.model.clone()),
-        base_url: Some(base_url),
-    };
-    if !output.json {
-        connect_flow::offer_model(paths, settings, &mut selection)?;
-    }
-    provider_setup::save_selection(paths, &selection)?;
-
+    let connected = connect_flow::establish(
+        paths,
+        settings,
+        &name,
+        base_url,
+        launch.model.as_deref(),
+        !output.json,
+    )?;
     if output.json {
         let mut value = serde_json::json!({
-            "provider": selection.provider,
-            "model": selection.model,
-            "base_url": selection.base_url,
+            "provider": connected.provider,
+            "model": connected.model,
+            "base_url": connected.base_url,
+            "checked": connected.checked,
         });
-        if selection.model.is_none() {
+        if let Some(note) = &connected.note {
+            value["note"] = note.as_str().into();
+        }
+        if connected.model.is_none() {
             value["next_step"] = connect_flow::model_next_step(&name).into();
         }
         println!("{}", serde_json::to_string_pretty(&value)?);
     } else {
-        println!("connected {name}");
-        if selection.model.is_none() {
-            println!("{}", connect_flow::model_next_step(&name));
-        }
+        connect_flow::report(&connected);
     }
     Ok(ExitCode::from(EXIT_OK))
 }
@@ -2746,7 +2748,10 @@ fn run_acp(
         eprintln!("rune: warning: {notice}");
     }
 
-    let rules = rune_policy::rules::RuleSet::new();
+    let mut rule_settings = settings.clone();
+    rule_settings.read_only_tools = command_tools.read_only_names();
+    // Checked once here, so a bad rule stops the server instead of a turn.
+    permissions::validated(&rule_settings)?;
 
     let log_file = launch.flag("--log-file").map(Utf8PathBuf::from);
 
@@ -2759,17 +2764,31 @@ fn run_acp(
         instructions: String::new(),
         instruction_loader: Some(rune_context::prompt::instructions_for),
         registry,
-        rules,
+        rules: std::sync::Arc::new(move |mode| {
+            let mut settings = rule_settings.clone();
+            settings.permission_mode = mode;
+            permissions::rules_for(&settings, &rune_policy::rules::RuleSet::new())
+        }),
         mode: settings.permission_mode,
         effort: settings.effort,
         limits: settings.limits.clone(),
         log_file,
-        context_window: settings
-            .context_window
-            .unwrap_or(rune_net::catalog::DEFAULT_CONTEXT_WINDOW),
+        context_window: rune_net::catalog::DEFAULT_CONTEXT_WINDOW,
+        models: Some(std::sync::Arc::new(acp_models::ConfiguredModels::new(
+            settings, paths,
+        ))),
+        requests: rune_acp::models::RequestSettings {
+            provider_order: settings.provider_order.clone(),
+            provider_strict: settings.provider_strict,
+            fast_mode: settings.fast_mode,
+            temperature: settings.temperature,
+            head_timeout_ms: provider_setup::provider_head_timeout_ms(settings),
+            compaction_model: settings.compaction_model.clone(),
+        },
         additional_roots: settings.additional_directories.clone(),
         environment: provider_setup::command_environment(settings),
         network: settings.shell_network,
+        allow_unsandboxed: settings.allow_unsandboxed,
         cache_roots: sandbox::cache_paths(settings),
     };
 
@@ -3192,8 +3211,13 @@ fn run_workspace_edit(
                     println!("{resolved} is already listed");
                 }
             } else {
-                directories.push(resolved.clone());
-                directories.sort();
+                // Put where it sorts, and nothing else is moved: a list the
+                // user ordered or commented by hand stays that way.
+                let position = directories
+                    .iter()
+                    .position(|entry| *entry > resolved)
+                    .unwrap_or(directories.len());
+                directories.insert(position, resolved.clone());
                 write_directories(paths, &directories)?;
                 if !output.json {
                     println!("added {resolved}");

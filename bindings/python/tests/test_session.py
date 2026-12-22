@@ -129,22 +129,30 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(updates[-1]["status"], "failed")
 
     def test_approval_is_asked_of_the_callback_and_refused_without_one(self) -> None:
+        # The shipped rules let a read run, and ask before a workflow is written.
+        workflow = ".github/workflows/ci.yml"
+        arguments = {"path": workflow, "content": "on: push\n"}
         turns = [
             {"tool_calls": [{"id": "c1", "name": "read_file", "arguments": {"path": "notes.txt"}}]},
+            {"tool_calls": [{"id": "c2", "name": "write_file", "arguments": arguments}]},
             {"text": "done"},
         ]
-        fixture = self.fixture(turns)
+        fixture = self.fixture(turns + turns)
         asked: List[str] = []
 
         def approve(request) -> bool:
             asked.append(request.tool)
             return True
 
-        session = fixture.rune.session(str(fixture.workspace), approve=approve)
-        session.set_mode("ask")
-        session.prompt("read it")
-        self.assertEqual(asked, ["read_file"])
+        session = fixture.rune.session(str(fixture.workspace))
+        session.prompt("add the workflow")
         self.assertIn("alpha", str(fixture.provider.requests[-1]["messages"]))
+        self.assertFalse((fixture.workspace / workflow).exists())
+
+        session = fixture.rune.session(str(fixture.workspace), approve=approve)
+        session.prompt("add the workflow")
+        self.assertEqual(asked, ["write_file"])
+        self.assertTrue((fixture.workspace / workflow).is_file())
 
     def test_steering_and_cancelling_reach_a_running_turn(self) -> None:
         fixture = self.fixture([

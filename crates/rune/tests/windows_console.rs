@@ -47,12 +47,32 @@ impl Fixture {
 
     /// Starts `argv` with the run's isolated environment, in the workspace.
     fn spawn_argv(&self, argv: &[&str], cols: u16, rows: u16) -> ConPty {
+        self.spawn_in(argv, &self.environment(), cols, rows)
+    }
+
+    /// Starts `argv` with `owned` as its whole environment, in the workspace.
+    fn spawn_in(
+        &self,
+        argv: &[&str],
+        owned: &[(&'static str, String)],
+        cols: u16,
+        rows: u16,
+    ) -> ConPty {
+        let env: Vec<(&str, &str)> = owned
+            .iter()
+            .map(|(name, value)| (*name, value.as_str()))
+            .collect();
+        ConPty::spawn(argv, &env, self.root.path(), cols, rows).expect("the console starts")
+    }
+
+    /// The isolated environment of a run connected to the scripted provider.
+    fn environment(&self) -> Vec<(&'static str, String)> {
         let root = self.root.path();
         let text = |relative: &str| self.path(relative).to_string_lossy().into_owned();
         let system_root = std::env::var("SystemRoot").expect("SystemRoot");
         let path = std::env::var("PATH").unwrap_or_default();
         let base_url = self.provider.base_url();
-        let owned = [
+        vec![
             ("SystemRoot", system_root.clone()),
             ("windir", system_root),
             ("PATH", path),
@@ -74,12 +94,7 @@ impl Fixture {
             // The commands these tests run are PowerShell, which a machine with
             // Git for Windows would otherwise not choose.
             ("RUNE_SHELL", String::from("powershell")),
-        ];
-        let env: Vec<(&str, &str)> = owned
-            .iter()
-            .map(|(name, value)| (*name, value.as_str()))
-            .collect();
-        ConPty::spawn(argv, &env, root, cols, rows).expect("the console starts")
+        ]
     }
 }
 
@@ -91,8 +106,13 @@ fn expect_screen(console: &mut ConPty, needle: &str) -> String {
 }
 
 /// Types `text`, then presses Enter once the keys no longer look like a paste.
+///
+/// Waits for the text to be drawn first: on a busy machine the keys can still
+/// be unread after any fixed pause, and Enter read together with them is part
+/// of a paste.
 fn submit(console: &mut ConPty, text: &str) {
     console.write(text.as_bytes()).expect("type");
+    expect_screen(console, text);
     std::thread::sleep(Duration::from_millis(300));
     console.write(b"\r").expect("enter");
 }
@@ -128,6 +148,37 @@ fn startup_shows_the_prompt() {
         })
         .unwrap_or_else(|message| panic!("{message}"));
     assert!(screen.contains("console-fixture"), "{screen}");
+}
+
+#[test]
+fn a_first_start_takes_an_exported_key_on_enter() {
+    let fixture = Fixture::new(Vec::new());
+    // Offline, so the made-up key goes nowhere.
+    let config = fixture.path("config").join("rune").join("config.toml");
+    std::fs::write(&config, "auto_upgrade = false\noffline = true # for now\n").expect("config");
+    let mut environment = fixture.environment();
+    environment.retain(|(name, _)| {
+        !matches!(
+            *name,
+            "RUNE_PROVIDER" | "RUNE_BASE_URL" | "RUNE_MODEL" | "RUNE_API_KEY_ENV"
+        )
+    });
+    environment.push(("ANTHROPIC_API_KEY", String::from("fixture-key")));
+    let binary = env!("CARGO_BIN_EXE_rune");
+    let mut console = fixture.spawn_in(&[binary], &environment, 100, 24);
+    expect_screen(
+        &mut console,
+        "> ready       anthropic  ANTHROPIC_API_KEY is set",
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    console.write(b"\r").expect("enter");
+    expect_screen(&mut console, "session ");
+    let saved = std::fs::read_to_string(&config).expect("config");
+    assert!(saved.contains("offline = true # for now"), "{saved}");
+    assert!(
+        saved.contains("anthropic = \"claude-sonnet-5-6\""),
+        "{saved}"
+    );
 }
 
 #[test]

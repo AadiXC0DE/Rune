@@ -32,161 +32,175 @@
 <h1>Providers</h1>
 <p>Each preset names an endpoint and the variable its key is read from. <code>rune connect &lt;name&gt;</code> connects one; <code>rune connect</code> alone chooses from a list. The configuration shown is the smallest file that selects the preset.</p>
 <h2>anthropic</h2>
-<p>Anthropic Messages API. Dialect: <code>anthropic</code>. Direct from the model vendor; API key.</p>
+<p>You need an Anthropic API key (Claude models). Dialect: <code>anthropic</code>. Direct from the model vendor; API key.</p>
 <pre>rune connect anthropic</pre>
 <ul>
   <li>Endpoint: <code>https://api.anthropic.com</code>.</li>
   <li>Key variable: <code>ANTHROPIC_API_KEY</code>.</li>
+  <li>Starts on: <code>claude-sonnet-5-6</code>, until you choose a model.</li>
 </ul>
 <pre>provider = &quot;anthropic&quot;
 
 [models]
 anthropic = &quot;&lt;model id&gt;&quot;</pre>
 <h2>openai</h2>
-<p>OpenAI Responses API. Dialect: <code>responses</code>. Direct from the model vendor; API key.</p>
+<p>You need an OpenAI API key (GPT models). Dialect: <code>responses</code>. Direct from the model vendor; API key.</p>
 <pre>rune connect openai</pre>
 <ul>
   <li>Endpoint: <code>https://api.openai.com/v1</code>.</li>
   <li>Key variable: <code>OPENAI_API_KEY</code>.</li>
+  <li>Starts on: <code>gpt-6.1-sol</code>, until you choose a model.</li>
 </ul>
 <pre>provider = &quot;openai&quot;
 
 [models]
 openai = &quot;&lt;model id&gt;&quot;</pre>
 <h2>gemini</h2>
-<p>Google Gemini Generate Content API. Dialect: <code>gemini</code>. Direct from the model vendor; API key.</p>
+<p>You need a Google Gemini API key. Dialect: <code>gemini</code>. Direct from the model vendor; API key.</p>
 <pre>rune connect gemini</pre>
 <ul>
   <li>Endpoint: <code>https://generativelanguage.googleapis.com/v1beta</code>.</li>
   <li>Key variable: <code>GEMINI_API_KEY</code>.</li>
+  <li>Starts on: <code>gemini-3.8-flash</code>, until you choose a model.</li>
 </ul>
 <pre>provider = &quot;gemini&quot;
 
 [models]
 gemini = &quot;&lt;model id&gt;&quot;</pre>
 <h2>deepseek</h2>
-<p>DeepSeek API, OpenAI-compatible. Dialect: <code>chat_completions</code>. Direct from the model vendor; API key.</p>
+<p>You need a DeepSeek API key. Dialect: <code>chat_completions</code>. Direct from the model vendor; API key.</p>
 <pre>rune connect deepseek</pre>
 <ul>
   <li>Endpoint: <code>https://api.deepseek.com</code>.</li>
   <li>Key variable: <code>DEEPSEEK_API_KEY</code>.</li>
+  <li>Starts on: <code>deepseek-flash</code>, until you choose a model.</li>
 </ul>
 <pre>provider = &quot;deepseek&quot;
 
 [models]
 deepseek = &quot;&lt;model id&gt;&quot;</pre>
 <h2>zai</h2>
-<p>Z.ai GLM models, OpenAI-compatible. Dialect: <code>chat_completions</code>. Direct from the model vendor; API key.</p>
+<p>You need a Z.ai API key (GLM models). Dialect: <code>chat_completions</code>. Direct from the model vendor; API key.</p>
 <pre>rune connect zai</pre>
 <ul>
   <li>Endpoint: <code>https://api.z.ai/api/paas/v4</code>.</li>
   <li>Key variable: <code>ZAI_API_KEY</code>.</li>
+  <li>Starts on: <code>glm-5.3</code>, until you choose a model.</li>
 </ul>
 <pre>provider = &quot;zai&quot;
 
 [models]
 zai = &quot;&lt;model id&gt;&quot;</pre>
 <h2>moonshot</h2>
-<p>Moonshot Kimi models, OpenAI-compatible. Dialect: <code>chat_completions</code>. Direct from the model vendor; API key.</p>
+<p>You need a Moonshot AI API key (Kimi models). Dialect: <code>chat_completions</code>. Direct from the model vendor; API key.</p>
 <pre>rune connect moonshot</pre>
 <ul>
   <li>Endpoint: <code>https://api.moonshot.ai/v1</code>.</li>
   <li>Key variable: <code>MOONSHOT_API_KEY</code>.</li>
+  <li>Starts on: <code>kimi-k3.1-pro</code>, until you choose a model.</li>
 </ul>
 <pre>provider = &quot;moonshot&quot;
 
 [models]
 moonshot = &quot;&lt;model id&gt;&quot;</pre>
 <h2>minimax</h2>
-<p>MiniMax models, OpenAI-compatible. Dialect: <code>chat_completions</code>. Direct from the model vendor; API key.</p>
+<p>You need a MiniMax API key. Dialect: <code>chat_completions</code>. Direct from the model vendor; API key.</p>
 <pre>rune connect minimax</pre>
 <ul>
   <li>Endpoint: <code>https://api.minimax.io/v1</code>.</li>
   <li>Key variable: <code>MINIMAX_API_KEY</code>.</li>
+  <li>Starts on: <code>MiniMax-M3.1-Flash</code>, until you choose a model.</li>
 </ul>
 <pre>provider = &quot;minimax&quot;
 
 [models]
 minimax = &quot;&lt;model id&gt;&quot;</pre>
 <h2>xai</h2>
-<p>xAI Grok models, OpenAI-compatible. Dialect: <code>chat_completions</code>. Direct from the model vendor; API key.</p>
+<p>You need an xAI API key (Grok models). Dialect: <code>chat_completions</code>. Direct from the model vendor; API key.</p>
 <pre>rune connect xai</pre>
 <ul>
   <li>Endpoint: <code>https://api.x.ai/v1</code>.</li>
   <li>Key variable: <code>XAI_API_KEY</code>.</li>
+  <li>Starts on: <code>grok-4.7</code>, until you choose a model.</li>
 </ul>
 <pre>provider = &quot;xai&quot;
 
 [models]
 xai = &quot;&lt;model id&gt;&quot;</pre>
 <h2>groq</h2>
-<p>Groq hosted open models, OpenAI-compatible. Dialect: <code>chat_completions</code>. Direct from the model vendor; API key.</p>
+<p>You need a Groq API key (open models). Dialect: <code>chat_completions</code>. Direct from the model vendor; API key.</p>
 <pre>rune connect groq</pre>
 <ul>
   <li>Endpoint: <code>https://api.groq.com/openai/v1</code>.</li>
   <li>Key variable: <code>GROQ_API_KEY</code>.</li>
+  <li>Starts on: <code>openai/gpt-oss-120b</code>, until you choose a model.</li>
 </ul>
 <pre>provider = &quot;groq&quot;
 
 [models]
 groq = &quot;&lt;model id&gt;&quot;</pre>
 <h2>mistral</h2>
-<p>Mistral models, OpenAI-compatible. Dialect: <code>chat_completions</code>. Direct from the model vendor; API key.</p>
+<p>You need a Mistral API key. Dialect: <code>chat_completions</code>. Direct from the model vendor; API key.</p>
 <pre>rune connect mistral</pre>
 <ul>
   <li>Endpoint: <code>https://api.mistral.ai/v1</code>.</li>
   <li>Key variable: <code>MISTRAL_API_KEY</code>.</li>
+  <li>Starts on: <code>mistral-large-latest</code>, until you choose a model.</li>
 </ul>
 <pre>provider = &quot;mistral&quot;
 
 [models]
 mistral = &quot;&lt;model id&gt;&quot;</pre>
 <h2>openrouter</h2>
-<p>OpenRouter, many vendors behind one key. Dialect: <code>chat_completions</code>. Gateways; API key.</p>
+<p>You need an OpenRouter API key (models from many vendors). Dialect: <code>chat_completions</code>. Gateways; API key.</p>
 <pre>rune connect openrouter</pre>
 <ul>
   <li>Endpoint: <code>https://openrouter.ai/api/v1</code>.</li>
   <li>Key variable: <code>OPENROUTER_API_KEY</code>.</li>
+  <li>Starts on: <code>anthropic/claude-sonnet-5.5</code>, until you choose a model.</li>
 </ul>
 <pre>provider = &quot;openrouter&quot;
 
 [models]
 openrouter = &quot;&lt;model id&gt;&quot;</pre>
 <h2>vercel</h2>
-<p>Vercel AI Gateway, OpenAI-compatible route. Dialect: <code>chat_completions</code>. Gateways; API key.</p>
+<p>You need a Vercel AI Gateway API key (models from many vendors). Dialect: <code>chat_completions</code>. Gateways; API key.</p>
 <pre>rune connect vercel</pre>
 <ul>
   <li>Endpoint: <code>https://ai-gateway.vercel.sh/v1</code>.</li>
   <li>Key variable: <code>AI_GATEWAY_API_KEY</code>.</li>
+  <li>Starts on: <code>anthropic/claude-sonnet-5.5</code>, until you choose a model.</li>
 </ul>
 <pre>provider = &quot;vercel&quot;
 
 [models]
 vercel = &quot;&lt;model id&gt;&quot;</pre>
 <h2>opencode</h2>
-<p>OpenCode Zen, pay-per-use over the OpenAI-compatible route. Dialect: <code>chat_completions</code>. Gateways; API key.</p>
+<p>You need an OpenCode Zen API key, paid per use. Dialect: <code>chat_completions</code>. Gateways; API key.</p>
 <pre>rune connect opencode</pre>
 <ul>
   <li>Endpoint: <code>https://opencode.ai/zen/v1</code>.</li>
   <li>Key variable: <code>OPENCODE_API_KEY</code>.</li>
+  <li>Starts on: <code>kimi-k3.1-pro</code>, until you choose a model.</li>
 </ul>
 <pre>provider = &quot;opencode&quot;
 
 [models]
 opencode = &quot;&lt;model id&gt;&quot;</pre>
 <h2>opencode-go</h2>
-<p>OpenCode Go, a subscription over the OpenAI-compatible route. Dialect: <code>chat_completions</code>. Gateways; API key.</p>
+<p>You need an OpenCode Go subscription and its API key. Dialect: <code>chat_completions</code>. Gateways; API key.</p>
 <pre>rune connect opencode-go</pre>
 <ul>
   <li>Endpoint: <code>https://opencode.ai/zen/go/v1</code>.</li>
   <li>Key variable: <code>OPENCODE_API_KEY</code>.</li>
+  <li>Starts on: <code>kimi-k3.1-pro</code>, until you choose a model.</li>
 </ul>
 <pre>provider = &quot;opencode-go&quot;
 
 [models]
 opencode-go = &quot;&lt;model id&gt;&quot;</pre>
 <h2>chat_completions</h2>
-<p>Any OpenAI-compatible Chat Completions endpoint. Dialect: <code>chat_completions</code>. Any compatible endpoint; API key.</p>
+<p>You need the address of any other OpenAI-compatible service. Dialect: <code>chat_completions</code>. Any compatible endpoint; API key.</p>
 <pre>rune connect chat_completions</pre>
 <ul>
   <li>Endpoint: none built in; set <code>base_url</code>.</li>
@@ -198,7 +212,7 @@ base_url = &quot;&lt;endpoint&gt;&quot;
 [models]
 chat_completions = &quot;&lt;model id&gt;&quot;</pre>
 <h2>ollama</h2>
-<p>Local Ollama models, native discovery and Chat Completions requests. Dialect: <code>chat_completions</code>. Local servers; no credential (loopback only).</p>
+<p>You need Ollama running on this machine. Dialect: <code>chat_completions</code>. Local servers; no credential (loopback only).</p>
 <pre>rune connect ollama</pre>
 <ul>
   <li>Endpoint: <code>http://127.0.0.1:11434/v1</code>.</li>
@@ -210,7 +224,7 @@ anonymous = true
 [models]
 ollama = &quot;&lt;model id&gt;&quot;</pre>
 <h2>lmstudio</h2>
-<p>Local LM Studio server. Dialect: <code>chat_completions</code>. Local servers; no credential (loopback only).</p>
+<p>You need LM Studio running on this machine. Dialect: <code>chat_completions</code>. Local servers; no credential (loopback only).</p>
 <pre>rune connect lmstudio</pre>
 <ul>
   <li>Endpoint: <code>http://127.0.0.1:1234/v1</code>.</li>
@@ -222,7 +236,7 @@ anonymous = true
 [models]
 lmstudio = &quot;&lt;model id&gt;&quot;</pre>
 <h2>llamacpp</h2>
-<p>Local llama.cpp server. Dialect: <code>chat_completions</code>. Local servers; no credential (loopback only).</p>
+<p>You need llama.cpp (llama-server) running on this machine. Dialect: <code>chat_completions</code>. Local servers; no credential (loopback only).</p>
 <pre>rune connect llamacpp</pre>
 <ul>
   <li>Endpoint: <code>http://127.0.0.1:8080/v1</code>.</li>

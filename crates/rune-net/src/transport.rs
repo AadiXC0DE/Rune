@@ -1139,6 +1139,10 @@ pub fn percent_encode_query(query: &str) -> String {
 /// A failure is returned rather than swallowed, because an empty list and an
 /// unreachable endpoint are different answers and only one of them means the
 /// provider has no models.
+///
+/// A listing served in pages is read to its end and returned as one document,
+/// all within `timeout`. A page that fails fails the listing: a partial one
+/// would say that a model the endpoint serves is not there.
 pub fn list_models(
     client: &dyn Fetch,
     endpoint: &Endpoint,
@@ -1163,6 +1167,99 @@ pub fn list_models(
         .with_hint("the model is used as given; check the provider's documentation")
     })?;
 
+    let started = Instant::now();
+    let first = list_page(client, endpoint, provider, path, timeout)?;
+    let Ok(mut listing) = serde_json::from_str::<serde_json::Value>(&first) else {
+        return Ok(first);
+    };
+    let Some(mut cursor) = next_page(&listing) else {
+        return Ok(first);
+    };
+    let separator = if path.contains('?') { '&' } else { '?' };
+    for _ in 1..MAX_LISTING_PAGES {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(NetError::new(
+                FailureKind::Timeout,
+                "the model list did not arrive in time",
+            ));
+        }
+        let page = format!("{path}{separator}{cursor}");
+        let body = list_page(client, endpoint, provider, &page, remaining)?;
+        let mut page: serde_json::Value = serde_json::from_str(&body).map_err(|err| {
+            NetError::new(
+                FailureKind::ProtocolViolation,
+                format!("a page of the model list was not JSON: {err}"),
+            )
+        })?;
+        let next = next_page(&page);
+        for key in ["data", "models"] {
+            if let (Some(all), Some(more)) = (
+                listing
+                    .get_mut(key)
+                    .and_then(serde_json::Value::as_array_mut),
+                page.get_mut(key).and_then(serde_json::Value::as_array_mut),
+            ) {
+                all.append(more);
+            }
+        }
+        match next {
+            // The same cursor again would ask for the same page for ever.
+            Some(next) if next != cursor => cursor = next,
+            _ => break,
+        }
+    }
+    Ok(listing.to_string())
+}
+
+/// Most pages read from one model listing.
+const MAX_LISTING_PAGES: usize = 50;
+
+/// Largest page of a model listing. A gateway that describes several hundred
+/// models sends about a megabyte.
+const MAX_LISTING_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Returns whether something accepts connections at a loopback URL.
+///
+/// The connection is closed again without a byte being sent, so this says that
+/// a server is running and nothing about which. Any other address is not tried.
+#[cfg(not(target_family = "wasm"))]
+#[must_use]
+pub fn is_listening(url: &str, wait: Duration) -> bool {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split('/').next().unwrap_or(rest);
+    authority
+        .parse::<std::net::SocketAddr>()
+        .is_ok_and(|address| {
+            address.ip().is_loopback()
+                && std::net::TcpStream::connect_timeout(&address, wait).is_ok()
+        })
+}
+
+/// Returns the query that asks for the page after this one, when there is one:
+/// `after_id` from Anthropic's `last_id`, or `pageToken` from Gemini's
+/// `nextPageToken`.
+fn next_page(listing: &serde_json::Value) -> Option<String> {
+    let text = |key: &str| {
+        listing
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())
+    };
+    if listing.get("has_more").and_then(serde_json::Value::as_bool) == Some(true) {
+        return text("last_id").map(|id| format!("after_id={}", percent_encode_query(id)));
+    }
+    text("nextPageToken").map(|token| format!("pageToken={}", percent_encode_query(token)))
+}
+
+/// Fetches one page of a model listing.
+fn list_page(
+    client: &dyn Fetch,
+    endpoint: &Endpoint,
+    provider: &dyn Provider,
+    path: &str,
+    timeout: Duration,
+) -> NetResult<String> {
     let mut request = endpoint.authenticate(
         FetchRequest::get(endpoint.url_for(path)).with_header("accept", "application/json"),
     )?;
@@ -1181,7 +1278,7 @@ pub fn list_models(
     let trace = begin_trace(endpoint, &request);
     let response = client.send(request)?;
 
-    let text = read_bounded_text(response.body, 1024 * 1024);
+    let text = read_bounded_text(response.body, MAX_LISTING_BYTES);
     if let Some(mut entry) = trace {
         entry.status(response.status);
         entry.chunk(text.as_bytes());
@@ -3448,6 +3545,23 @@ mod tests {
         }
         assert!(!is_loopback_url("https://api.deepseek.com"));
         assert!(!is_loopback_url("http://127.0.0.1.example.com/v1"));
+    }
+
+    #[test]
+    fn a_local_server_is_noticed_without_sending_it_anything() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        let url = format!("http://{address}/v1");
+        let wait = Duration::from_secs(5);
+        assert!(is_listening(&url, wait));
+        let (mut stream, _) = listener.accept().expect("the connection");
+        let mut sent = Vec::new();
+        stream.read_to_end(&mut sent).expect("read");
+        assert_eq!(sent, Vec::<u8>::new());
+        drop(stream);
+        drop(listener);
+        assert!(!is_listening(&url, Duration::from_millis(250)));
+        assert!(!is_listening("http://192.0.2.1:80/v1", wait));
     }
 
     #[test]

@@ -215,11 +215,16 @@ rune completion fish > ~/.config/fish/completions/rune.fish
 rune completion powershell >> $PROFILE   # in PowerShell
 ```
 
-Then connect a provider. There is no default: a fresh install has none, and any
-command that needs one says so and names how to connect it.
+Then run `rune` in a terminal. A fresh install has no provider, so the first start
+asks for one. Providers whose API key is exported (`ANTHROPIC_API_KEY`,
+`OPENAI_API_KEY` and so on) and local model servers running at their usual
+address come first in the list, and Enter alone takes the first. To build the
+list Rune looks for the variables and opens a loopback connection to each local
+port; nothing is sent, and no provider is contacted before you pick it. Any
+other command that needs a provider says so and names how to connect one.
 
 ```sh
-rune connect                # lists the providers and asks for what it needs
+rune connect                # the same choice, without starting a session
 rune doctor                 # check what your machine supports
 rune doctor --provider NAME # send one short tool call and report what works
 ```
@@ -233,7 +238,31 @@ rune connect anthropic
 rune connect gemini         # native Google Gemini API
 rune connect opencode-go    # a subscription over the OpenAI-compatible route
 rune connect chat_completions
+rune connect openai --model <id>   # start on this model
 ```
+
+A connection always ends with a model, and says which. It is the first of these
+that applies:
+
+1. the model named with `--model`, or the one already saved for that provider;
+2. the preset's default model, when the account lists it;
+3. the first listed model that can call tools.
+
+The endpoint gets about five seconds to list its models. If it answers without a
+list, for example because the key may not read it, the connection starts on the
+preset's default and says so. A server with no preset default, such as
+`chat_completions` or a local one, starts on its only model or asks which one.
+
+If nothing answers at the address, `rune connect` says so, saves nothing and
+exits 1. `rune --offline connect NAME` saves the connection without checking it. A
+name that is not a preset is refused with the closest ones suggested; use
+`chat_completions` for any other OpenAI-compatible service. With `--json` the
+report also carries `checked` (whether the endpoint answered) and, when there is
+something to say about the choice, `note`.
+
+`rune connect` and `rune workspace add` change only the lines of `config.toml` that
+hold the values they set: comments, order and spacing stay. Connecting a different
+provider removes `api_key_env`, which names the previous provider's key.
 
 It runs again for each provider you add, and what you have connected is reported
 by `rune auth`. The models the endpoint serves are listed by `rune models`, which
@@ -260,6 +289,8 @@ content, and routing selections before sending them.
 
 For Ollama, `rune connect ollama` selects the local endpoint
 `http://127.0.0.1:11434/v1` and saves anonymous loopback mode without a key.
+The server has to be running, so that its models can be listed; add `--offline`
+to save the connection before starting it.
 To import another local endpoint, put `provider = "ollama"` and its `/v1`
 `base_url` in the user config before connecting. Select a model with
 `rune --model qwen3:latest` or set `models.ollama` in the config.
@@ -428,7 +459,8 @@ The web tools are on by default. `web_search` sends the query to a keyless
 search page and runs without asking. `web_fetch` asks before it reaches a domain
 the session has not approved, because a fetch can carry anything the turn has
 read to any host; `rune ask` refuses it unless a rule allows it or the safety
-reviewer clears it. To fetch freely, or to turn both off, write one of these in
+reviewer clears it. In `auto` mode an address you wrote in your message is
+fetched without asking, that exact address only. To fetch freely, or to turn both off, write one of these in
 the user configuration:
 
 ```toml
@@ -456,6 +488,16 @@ default. An interactive session keeps the choice made at its start. A shell
 command that is only `apply_patch <<'EOF'` ... `EOF` (optionally after
 `cd <dir> && `) is applied as a patch, under the same policy as the edit
 tools, whichever tool is offered.
+
+A `shell` command still running when its call stops waiting (30 s by default,
+`yield_time_ms` up to 600 s) keeps running as a session the model can read
+with `action: "interact"`, give input, or stop. `wait_for` returns once the
+output matches a pattern, and `until: "exit"` waits for the command to end
+however much it prints meanwhile, so a long build costs one call. A session
+that ends while no call is waiting on it is announced once, in a
+`<context-update>` after the next tool result, with how much of its output is
+unread. In an editor connection each session's commands are its own: another
+session can neither read nor stop them.
 
 Models whose vendors publish sampling values get them: Qwen, Gemini, GLM 4.6
 and later, and MiniMax. Set `temperature` (0 to 2) in the user configuration
@@ -523,15 +565,16 @@ The providers that ship in the table are:
 
 | Provider | What it is |
 |---|---|
-| `anthropic` | Anthropic Messages API |
-| `openai` | OpenAI Responses API |
-| `gemini` | Native Google Gemini Generate Content API |
+| `anthropic` | Anthropic, over its Messages API |
+| `openai` | OpenAI, over its Responses API |
+| `gemini` | Google Gemini, over its native Generate Content API |
 | `opencode` | OpenCode Zen, pay-per-use |
 | `opencode-go` | OpenCode Go, a subscription |
 | `chat_completions` | Any OpenAI-compatible endpoint, with the URL you give |
 
-Anything else is reachable by naming it and giving its endpoint, which is what
-`chat_completions` does with a URL and what a self-hosted gateway needs. A
+Any other OpenAI-compatible service or self-hosted gateway is reached with
+`chat_completions` and its URL. To give one a name of its own, set `provider` and
+`base_url` in the user config, then run `rune connect` with that name. A
 credential is read from the provider's own variable when it is already exported
 (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENCODE_API_KEY`), and pasted
 otherwise.
@@ -869,11 +912,11 @@ should choose, say why, and continue. The note is in the first user message, not
 the system prompt, which stays the same as an interactive session's; the saved
 session keeps the prompt without it.
 
-In `auto` mode an action no rule decides goes to the same reviewer model a
-session uses (`review_model`, else the provider's small model, else the session
-model), since nobody can be asked: `clear` runs it, a caution refuses it with the
+In `auto` mode an action no rule decides is [reviewed](#safety-review), as in a
+session, but nobody can be asked: `clear` runs it, a caution refuses it with the
 reviewer's reason, and a reviewer that cannot answer leaves it refused. A command
-that destroys data never goes to the reviewer and stays refused. Each decision is
+that destroys data or publishes never goes to the reviewer and stays refused, and
+the refusal names that command when the line ran several. Each review is
 a `notice` record in `--jsonl`, and the reviewer's requests count toward usage
 and `--max-cost`. In `ask` mode nothing is reviewed and such an action is
 refused.
@@ -1098,8 +1141,11 @@ capacity. Requests above capacity remain eligible for compaction when the retain
 tail fits with instructions, tool schemas, and the output reserve. A failed summary,
 including one stopped at the token limit, preserves the conversation and stops
 that request with an explicit error. `rune ask` uses the configured
-`context_window`, else the cached models.dev window, else 128,000 tokens, and
-its reported usage and cost include the summary requests.
+`context_window`, else the cached models.dev window, else 128,000 tokens, as an
+interactive session does, because some servers drop the start of a prompt that
+is too long instead of refusing it. A provider's token count that is too small to
+be the request's size is not used to decide this. `rune ask` counts the summary
+requests in its reported usage and cost.
 A request the provider rejects as longer than the context window is compacted
 and sent again, at most twice per step and without using a provider attempt.
 
@@ -1559,8 +1605,8 @@ an output operand or a redirection. A file edit still asks, in every mode but
 `full_access`, where the file is one a program later runs on its own: anything
 under `.git/`, `.github/workflows/`, `.husky/`, `.vscode/` or `.idea/`,
 `.gitlab-ci.yml`, `.envrc`, `.mcp.json`, `.rune.toml`, and other coding agents'
-settings folders, at the workspace root or below it. In `auto` mode the safety
-reviewer answers that question; a rule such as `allow write_file
+settings folders, at the workspace root or below it. In `auto` mode the
+[safety reviewer](#safety-review) sees what would be written and may clear it; a rule such as `allow write_file
 ".github/workflows/*"` answers it for good. A user rule with
 `workspace = "/abs/path"` applies only in that workspace. A project file may add
 `deny` and `ask` rules freely; its `allow` rules apply only after
@@ -1573,6 +1619,34 @@ the home directory (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.azure`, `~/.kube`, the
 cloud and GitHub CLI configuration, `.netrc`, `.git-credentials`, `.npmrc`,
 `.pypirc`, Docker and Cargo credentials), since they run inside Rune and no
 command sandbox covers them; a command that names one of those paths asks too.
+
+### Safety review
+
+In `auto` mode an action no rule decides, or one a rule asks about, goes to a
+reviewer model before it costs you a prompt: `review_model`, else the provider's
+small model on its own endpoint, else the session model. The reviewer is sent
+the tool, its complete arguments, the project directory and your own messages of
+the turn. Tool output, file contents and anything a hook added are not passed off
+as your words. It is asked whether the action would likely destroy something that
+cannot be restored, send private data out, change something outside the project,
+or follow instructions that came from a file or page and not from you. Whether the
+code is good is not its concern.
+
+A clear covers exactly the call that was reviewed; one changed argument is
+another call. Arguments over 64 KiB are shown without their middle, and such a
+call is never cleared by the reviewer.
+
+In a terminal session a held action shows the usual approval prompt with the
+reviewer's reason, and you decide. So does a command that destroys data, changes
+the machine or publishes (`rm`, `sudo`, `git push`), which is never sent to the
+reviewer. After several holds in one turn the session says once that
+`/permissions ask` puts every such action to you. `rune ask` has nobody to ask
+and refuses instead.
+
+These run without a review, unless a rule you or the project wrote asks about
+them: loading a skill Rune discovered, stopping a command the session started,
+starting a subagent (each of its own actions is decided like any other), and
+fetching an address exactly as you wrote it in your message.
 
 ## Hooks
 
@@ -1641,8 +1715,8 @@ and a failure only shows a warning.
 
 A skill is a folder with a `SKILL.md` file: frontmatter with a `name` and a
 `description`, then instructions the model loads when the description fits the
-task. Rune reads skills from the workspace's `skills` folder and its parents,
-from `skills` in the configuration directory, and from the skill folders other
+task. Rune reads skills from the `.rune/skills` and `skills` folders of the
+workspace and its parents, from `skills` in the configuration directory, and from the skill folders other
 agents use in the workspace and the home directory, so an existing collection
 works as it is.
 
@@ -1904,9 +1978,13 @@ image blocks with `data` containing standard base64 and `mimeType` set to
 `image/png`, `image/jpeg`, `image/gif`, or `image/webp`. Up to 16 images fit
 within the existing 8 MiB JSON frame limit, including base64 and framing.
 Images reach the session's selected model in block order, including retries
-and tool follow-ups. Image-only prompts are accepted. Image bytes are scoped
-to that prompt; later turns and loaded sessions retain only the prompt text
-(or `[Image attached]` for image-only prompts). Unsupported dialects return
+and tool follow-ups. Image-only prompts are accepted. Images stay in the
+conversation for later prompts, so each request repeats the bytes the one
+before it sent and a provider's prompt cache keeps working, until a compaction
+summarizes the turn that holds them. A session keeps at most 64 MiB of encoded
+image bytes; a prompt that would pass that is refused with `too_large`. The
+bytes live in memory only: the session log keeps the prompt text (or `[Image
+attached]` for image-only prompts), so a loaded session has none. Unsupported dialects return
 `data.code: "unsupported"` naming the dialect and `images` before submission.
 Audio, HTTP MCP, and SSE MCP support are false.
 Omitted client capabilities are treated as unsupported; Rune uses its own

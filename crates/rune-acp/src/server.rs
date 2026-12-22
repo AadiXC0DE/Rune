@@ -14,12 +14,12 @@
 //!   admitted. It is queued, or refused with a named reason once the queue is
 //!   full. Output failure cancels the turn and discards its queue.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::fs::OpenOptions;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -27,13 +27,14 @@ use std::time::{Duration, Instant};
 use camino::{Utf8Path, Utf8PathBuf};
 use rune_agent::history::History;
 use rune_agent::steering::{Cancellation, SteeringQueue};
-use rune_agent::turn::{Event, Host, PLAN_MODE_NOTE, StopReason, run_turn};
+use rune_agent::turn::{self, Event, Host, PLAN_MODE_NOTE, StopReason, run_turn};
 use rune_context::mcp::Client;
 use rune_core::budget::{BudgetSet, LimitName};
 use rune_core::config::{Effort, PermissionMode};
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::Paths;
 use rune_net::catalog::Catalog;
+use rune_net::compat::{EndpointCompat, ModelTraits};
 use rune_net::message::ToolSpec;
 use rune_net::provider::{Provider, RequestPlan};
 use rune_net::stream::Usage;
@@ -47,7 +48,8 @@ use rune_tools::workspace::FileLimits;
 use serde_json::{Value, json};
 
 use crate::jsonrpc::{FrameError, Id, Message, Request, Response, RpcError, Writer};
-use crate::prompt::Prompt;
+use crate::models::{ModelProfile, Models, RequestSettings};
+use crate::prompt::{Prompt, SessionImages};
 use crate::session::{
     HostTool, SessionConfig, Sessions, available_commands_update, config_options,
     current_mode_update, kind_for_name, message_chunk, modes, plan_update, tool_call,
@@ -142,6 +144,12 @@ impl Dialect {
 /// Builds workspace-specific instructions using the host's existing loader.
 pub type InstructionLoader = fn(&Utf8Path, &Utf8Path, &BudgetSet) -> String;
 
+/// Returns the rules in force for a permission mode.
+///
+/// A client can change a session's mode, and the shipped rules differ by mode,
+/// so the server asks for them instead of holding one set.
+pub type RuleSource = Arc<dyn Fn(PermissionMode) -> RuleSet + Send + Sync>;
+
 /// Everything one server process needs.
 pub struct ServerConfig {
     /// State layout, used to create and open sessions.
@@ -160,8 +168,8 @@ pub struct ServerConfig {
     pub instruction_loader: Option<InstructionLoader>,
     /// Tool registry.
     pub registry: Registry,
-    /// Rules in force before any session approval.
-    pub rules: RuleSet,
+    /// Rules in force before any session approval, for the session's mode.
+    pub rules: RuleSource,
     /// Permission mode used unless a session overrides it.
     pub mode: PermissionMode,
     /// Reasoning effort requested.
@@ -170,14 +178,21 @@ pub struct ServerConfig {
     pub limits: BudgetSet,
     /// Where diagnostics go. Standard output is never used for them.
     pub log_file: Option<Utf8PathBuf>,
-    /// Usable context size of the default model, reported in usage updates.
+    /// Context size of the default model when nothing states one.
     pub context_window: u64,
+    /// What is known about each model. Without it, requests take the shape the
+    /// dialect, the endpoint and the model's name call for.
+    pub models: Option<Arc<dyn Models>>,
+    /// Settings of every request.
+    pub requests: RequestSettings,
     /// Directories every session may reach in addition to the workspace.
     pub additional_roots: Vec<Utf8PathBuf>,
     /// What shell commands receive beyond the minimal environment.
     pub environment: Arc<rune_tools::EnvironmentPolicy>,
     /// Whether sandboxed shell commands may use the network.
     pub network: bool,
+    /// Whether shell commands may run where the host has no sandbox.
+    pub allow_unsandboxed: bool,
     /// Tool cache directories sandboxed commands may write.
     pub cache_roots: Vec<Utf8PathBuf>,
 }
@@ -231,15 +246,19 @@ impl ServerConfig {
             instructions,
             instruction_loader: None,
             registry,
-            rules: RuleSet::new(),
+            rules: Arc::new(|_| RuleSet::new()),
             mode: PermissionMode::default(),
             effort: Effort::default(),
             limits,
             log_file: None,
             context_window,
+            models: None,
+            requests: RequestSettings::default(),
             additional_roots: Vec::new(),
             environment: Arc::default(),
             network: false,
+            // The configured default: Windows has no command sandbox yet.
+            allow_unsandboxed: cfg!(windows),
             cache_roots: Vec::new(),
         })
     }
@@ -258,10 +277,10 @@ impl ServerConfig {
         self
     }
 
-    /// Sets the permission rules.
+    /// Sets the permission rules, the same in every mode.
     #[must_use]
     pub fn with_rules(mut self, rules: RuleSet) -> Self {
-        self.rules = rules;
+        self.rules = Arc::new(move |_| rules.clone());
         self
     }
 
@@ -1273,6 +1292,27 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
         }
     };
 
+    // A custom command is recorded as its expansion, which is what the model
+    // reads, so a loaded session continues from the same conversation.
+    let expanded = expand_command(server, snapshot.context.workspace(), &queued.prompt.text);
+    let shown = queued.prompt.text.clone();
+    let text = if snapshot.config.planning {
+        format!("{PLAN_MODE_NOTE}\n\n{expanded}")
+    } else {
+        expanded.clone()
+    };
+    // The prompt's images join the session here, so a prompt that would hold
+    // too many is refused before the turn starts or anything is recorded.
+    let parts = match snapshot
+        .images
+        .adopt(queued.prompt, text, &snapshot.history)
+    {
+        Ok(parts) => parts,
+        Err(err) => {
+            return Message::Response(Response::failed(Some(queued.id), RpcError::from_rune(&err)));
+        }
+    };
+
     let cancellation = {
         // The tool handle is registered here, because this is the point a tool
         // can first be running.
@@ -1295,19 +1335,20 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
             .unwrap_or_default()
     };
 
-    // A custom command is recorded as its expansion, which is what the model
-    // reads, so a loaded session continues from the same conversation.
-    let expanded = expand_command(server, snapshot.context.workspace(), &queued.prompt.text);
     server.record(
         &session,
         SessionEvent::UserMessage {
             text: expanded.clone(),
         },
     );
+    let saved = SavedTurn {
+        turn: server.begin_turn(&session),
+        ..SavedTurn::default()
+    };
     server.send(&Message::Notification(message_chunk(
         &session,
         "user_message_chunk",
-        &queued.prompt.text,
+        &shown,
     )));
 
     let mut tools = server.config.registry.all_schemas();
@@ -1324,19 +1365,18 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
         input_schema: tool.input_schema.clone(),
     }));
     let mut history = snapshot.history;
-    let text = if snapshot.config.planning {
-        format!("{PLAN_MODE_NOTE}\n\n{expanded}")
-    } else {
-        expanded
-    };
-    let prompt_seq = history.push_user(text);
+    history.push_user_parts(parts);
     let host = TurnHost {
         server: Arc::clone(server),
-        prompt: queued.prompt,
-        prompt_seq: AtomicU64::new(prompt_seq),
-        prompt_from_end: AtomicUsize::new(usize::MAX),
+        images: Arc::clone(&snapshot.images),
+        dialect: WithImages {
+            dialect: server.config.dialect.provider(),
+            images: Arc::clone(&snapshot.images),
+        },
         session: session.clone(),
         context_window: server.context_window(&snapshot.config.model),
+        profile: server.profile(&snapshot.config.model),
+        cache_key: OnceLock::new(),
         config: snapshot.config.clone(),
         rules: Mutex::new(snapshot.rules),
         context: snapshot
@@ -1345,6 +1385,7 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
             .with_offline(server.config.endpoint.offline)
             .with_environment(Arc::clone(&server.config.environment))
             .with_network(server.config.network)
+            .with_allow_unsandboxed(server.config.allow_unsandboxed)
             .with_cache_roots(server.config.cache_roots.clone()),
         cancellation: cancellation.clone(),
         steering: snapshot.steering,
@@ -1355,10 +1396,11 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
         thought: Mutex::default(),
         permission_timeout: OnceLock::new(),
         proposed: Mutex::default(),
+        deciding: Mutex::default(),
+        saved: Mutex::new(saved),
     };
 
-    let outcome =
-        run_turn(&mut history, &host).and_then(rune_agent::turn::TurnOutcome::into_strict);
+    let outcome = run_turn(&mut history, &host).and_then(turn::TurnOutcome::into_strict);
     // The host cancels work when an approval expires. Preserve the deadline
     // error so the prompt reports a timeout rather than a user cancellation.
     let permission_timeout = host.permission_timeout.get();
@@ -1374,15 +1416,7 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
             // The text has already reached the client, one delta per chunk as
             // it was produced. Only the record is written here: sending the
             // whole answer again would duplicate everything the client saw.
-            if !outcome.text.is_empty() {
-                server.record(
-                    &session,
-                    SessionEvent::AssistantMessage {
-                        turn: u64::from(outcome.steps),
-                        text: outcome.text.clone(),
-                    },
-                );
-            }
+            host.save_outcome(&outcome);
             server.absorb(&session, history, rules);
             if outcome.stop_reason == StopReason::ProviderFailure {
                 return Message::Response(Response::failed(
@@ -1403,6 +1437,8 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
             if permission_timeout.is_none()
                 && (cancellation.is_cancelled() || err.code() == ErrorCode::Cancelled) =>
         {
+            let turn = host.saved_turn();
+            server.record(&session, SessionEvent::TurnCancelled { turn });
             server.absorb(&session, history, rules);
             server.retire_tools();
             Message::Response(Response::ok(
@@ -1411,6 +1447,14 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
             ))
         }
         Err(err) => {
+            server.record(
+                &session,
+                SessionEvent::TurnFailed {
+                    turn: host.saved_turn(),
+                    code: err.code(),
+                    message: err.message().to_owned(),
+                },
+            );
             server.absorb(&session, history, rules);
             server.retire_tools();
             server.note(format_args!("the turn failed: {err}"));
@@ -1439,13 +1483,35 @@ pub const fn stop_reason(reason: StopReason) -> &'static str {
 }
 
 impl<W: Write + Send + 'static> Server<W> {
+    /// Describes a model, from its name and endpoint when the embedding program
+    /// supplied nothing better.
+    fn profile(&self, model: &str) -> ModelProfile {
+        if let Some(models) = &self.config.models {
+            return models.profile(model);
+        }
+        let (endpoint, traits) = rune_net::compat::resolve(
+            self.config.dialect.name(),
+            Some(&self.config.endpoint.base_url),
+            model,
+        );
+        ModelProfile {
+            endpoint,
+            traits,
+            ..ModelProfile::default()
+        }
+    }
+
     /// Resolves capacity for the model captured at the start of a turn.
     ///
-    /// The default model retains its configured capacity. Changed models use
+    /// What is known about the model decides. Without that, the default model
+    /// retains its configured capacity, and changed models use
     /// the endpoint's listing, or the conservative default when no capacity is
     /// available. Discovery is deferred so startup and unchanged sessions do
     /// not need an extra network request, and never holds the session lock.
     fn context_window(&self, model: &str) -> u64 {
+        if let Some(known) = self.profile(model).context_window {
+            return known;
+        }
         if model == self.config.model {
             return self.config.context_window;
         }
@@ -1479,6 +1545,22 @@ impl<W: Write + Send + 'static> Server<W> {
         }
     }
 
+    /// Starts a turn in a session's log, reporting a failure without stopping.
+    fn begin_turn(&self, session: &str) -> u64 {
+        let begun = self
+            .sessions
+            .lock()
+            .map(|mut sessions| sessions.begin_turn(session));
+        match begun {
+            Ok(Ok(turn)) => turn,
+            Ok(Err(err)) => {
+                self.note(format_args!("could not record the turn: {err}"));
+                0
+            }
+            Err(_) => 0,
+        }
+    }
+
     /// Clears the tool cancellation handle of a turn that has stopped.
     fn retire_tools(&self) {
         if let Ok(mut active) = self.active.lock() {
@@ -1496,19 +1578,73 @@ impl<W: Write + Send + 'static> Server<W> {
     }
 }
 
+/// The connection's dialect with the session's image bytes put into every
+/// request it builds, including the summarizer's and the judge's, which do
+/// not pass through `prepare_request`. Every other answer is the dialect's.
+struct WithImages {
+    dialect: &'static dyn Provider,
+    images: Arc<SessionImages>,
+}
+
+impl Provider for WithImages {
+    fn name(&self) -> &'static str {
+        self.dialect.name()
+    }
+    fn build_request(&self, plan: &RequestPlan) -> Result<Value> {
+        let mut hydrated = plan.clone();
+        self.images.hydrate(&mut hydrated);
+        self.dialect.build_request(&hydrated)
+    }
+    fn request_path(&self) -> &'static str {
+        self.dialect.request_path()
+    }
+    fn completion_path(&self, plan: &RequestPlan) -> Result<String> {
+        self.dialect.completion_path(plan)
+    }
+    fn models_path(&self) -> Option<&'static str> {
+        self.dialect.models_path()
+    }
+    fn reducer(&self) -> Box<dyn rune_net::stream::StreamReducer> {
+        self.dialect.reducer()
+    }
+    fn reducer_for(&self, plan: &RequestPlan) -> Box<dyn rune_net::stream::StreamReducer> {
+        self.dialect.reducer_for(plan)
+    }
+    fn extra_headers(&self) -> Vec<(&'static str, String)> {
+        self.dialect.extra_headers()
+    }
+    fn capabilities(&self) -> rune_net::provider::ProviderCapabilities {
+        self.dialect.capabilities()
+    }
+    fn validate(&self, plan: &RequestPlan) -> Result<()> {
+        self.dialect.validate(plan)
+    }
+    fn limits(&self) -> rune_net::stream::Limit {
+        self.dialect.limits()
+    }
+    fn routing(&self) -> rune_net::provider::Routing {
+        self.dialect.routing()
+    }
+    fn replay_is_signed(&self, replay: &str) -> bool {
+        self.dialect.replay_is_signed(replay)
+    }
+}
+
 /// The host a turn runs against.
 struct TurnHost<W: Write + Send + 'static> {
-    prompt: Prompt,
-    /// Position of this turn's prompt, which compaction renumbers.
-    prompt_seq: AtomicU64,
-    /// The prompt's distance from the end of the history while a compaction
-    /// is applied, which the retained tail preserves; `usize::MAX` otherwise.
-    prompt_from_end: AtomicUsize,
+    /// The session's attached images, which every request carries.
+    images: Arc<SessionImages>,
+    /// The connection's dialect, given the session's image bytes.
+    dialect: WithImages,
     server: Arc<Server<W>>,
     session: String,
     config: SessionConfig,
     /// Capacity belonging to this turn's model, unaffected by later changes.
     context_window: u64,
+    /// How requests to this turn's model are shaped.
+    profile: ModelProfile,
+    /// The key that routes this turn's requests to the same cache.
+    cache_key: OnceLock<String>,
     rules: Mutex<RuleSet>,
     context: ExecutionContext,
     cancellation: Cancellation,
@@ -1526,9 +1662,79 @@ struct TurnHost<W: Write + Send + 'static> {
     /// What the call awaiting a decision would change, for its permission
     /// request.
     proposed: Mutex<Vec<rune_tools::preview::ProposedChange>>,
+    /// The call being decided, which a permission request is about.
+    deciding: Mutex<Option<String>>,
+    /// What this turn has written to the session's log.
+    saved: Mutex<SavedTurn>,
+}
+
+/// What a running turn has written to its session's log so far.
+///
+/// Responses and results are written as they arrive, so a session reopened
+/// later, even after the process was killed, holds what the model saw.
+#[derive(Default)]
+struct SavedTurn {
+    /// The turn's number in the log.
+    turn: u64,
+    /// Whether a response was written, which then holds the answer's text.
+    response: bool,
+    /// The calls written with no result yet.
+    waiting: BTreeSet<String>,
 }
 
 impl<W: Write + Send + 'static> TurnHost<W> {
+    fn saved(&self) -> std::sync::MutexGuard<'_, SavedTurn> {
+        self.saved
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Returns the number this turn has in the session's log.
+    fn saved_turn(&self) -> u64 {
+        self.saved().turn
+    }
+
+    /// Writes a call's result, as the conversation holds it.
+    fn save_result(&self, result: &turn::CallResult) {
+        self.saved().waiting.remove(&result.call.id);
+        self.server.record(
+            &self.session,
+            SessionEvent::ToolResult {
+                call_id: result.call.id.clone(),
+                ok: !result.output.is_error,
+                output: result.output.text.clone(),
+            },
+        );
+    }
+
+    /// Writes what a finished turn has not written yet, and that it finished.
+    fn save_outcome(&self, outcome: &turn::TurnOutcome) {
+        for call in &outcome.calls {
+            if self.saved().waiting.contains(&call.call.id) {
+                self.save_result(call);
+            }
+        }
+        let turn = self.saved_turn();
+        if !self.saved().response && !outcome.text.is_empty() {
+            let text = outcome.text.clone();
+            self.server
+                .record(&self.session, SessionEvent::AssistantMessage { turn, text });
+        }
+        if let (Some(input_tokens), Some(output_tokens)) =
+            (outcome.usage.input_tokens, outcome.usage.output_tokens)
+        {
+            self.server.record(
+                &self.session,
+                SessionEvent::UsageRecorded {
+                    input_tokens,
+                    output_tokens,
+                },
+            );
+        }
+        self.server
+            .record(&self.session, SessionEvent::TurnFinished { turn });
+    }
+
     /// Returns the client's tool of this name, when it defined one.
     fn host_tool(&self, name: &str) -> Option<&HostTool> {
         self.host_tools.iter().find(|tool| tool.name == name)
@@ -1550,13 +1756,10 @@ impl<W: Write + Send + 'static> TurnHost<W> {
     }
 
     /// Reports a tool call to the client.
-    fn announce(&self, call: &rune_agent::turn::PreparedCall) {
+    fn announce(&self, call: &turn::PreparedCall) {
         let arguments: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
-        let target = rune_agent::turn::permission_target_for(
-            &self.server.config.registry,
-            &call.name,
-            &arguments,
-        );
+        let target =
+            turn::permission_target_for(&self.server.config.registry, &call.name, &arguments);
         self.server.send(&Message::Notification(tool_call(
             &self.session,
             &call.id,
@@ -1569,7 +1772,17 @@ impl<W: Write + Send + 'static> TurnHost<W> {
 
     /// Asks the client to resolve a call the rules left open.
     fn request_permission(&self, name: &str, target: Option<&str>) -> (Outcome, String) {
-        let reference = self.server.next_request.fetch_add(1, Ordering::SeqCst);
+        // The client matches the request to the call it will be told about, so
+        // both carry the call's own identifier.
+        let call = self
+            .deciding
+            .lock()
+            .ok()
+            .and_then(|call| call.clone())
+            .unwrap_or_else(|| {
+                let reference = self.server.next_request.fetch_add(1, Ordering::SeqCst);
+                format!("call-{reference}")
+            });
         let workspace = self.context.workspace();
         let content: Vec<Value> = self
             .proposed
@@ -1587,7 +1800,7 @@ impl<W: Write + Send + 'static> TurnHost<W> {
             })
             .collect();
         let mut tool_call = json!({
-            "toolCallId": format!("call-{reference}"),
+            "toolCallId": call,
             "title": tool_title(name, target),
             "name": name,
             "kind": kind_for_name(name),
@@ -1652,15 +1865,12 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
         plan: &mut RequestPlan,
         client: &dyn rune_net::fetch::Fetch,
     ) -> Result<()> {
-        // Attachments are projected first so the size estimate counts them.
-        self.prompt
-            .hydrate(self.prompt_seq.load(Ordering::Relaxed), history, plan);
+        // Image bytes are supplied first so the size estimate counts them.
+        self.images.hydrate(plan);
         let window = rune_agent::compaction::Window(self.context_window);
         if rune_agent::compaction::auto_compact(history, plan, self, client, window)?.is_some() {
-            // The request was rebuilt from the compacted history, so the
-            // prompt's attachments are projected again at its new position.
-            self.prompt
-                .hydrate(self.prompt_seq.load(Ordering::Relaxed), history, plan);
+            // The request was rebuilt from the compacted history.
+            self.images.hydrate(plan);
         }
         Ok(())
     }
@@ -1669,38 +1879,14 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
         &self,
         history: &mut History,
         client: &dyn rune_net::fetch::Fetch,
-        reason: rune_agent::turn::CompactReason,
+        reason: turn::CompactReason,
     ) -> Result<bool> {
-        let rune_agent::turn::CompactReason::Overflow { target_tokens, .. } = reason;
+        let turn::CompactReason::Overflow { target_tokens, .. } = reason;
         rune_agent::compaction::compact_now(history, self, client, target_tokens)
     }
 
-    fn before_compaction(&self, history: &History) {
-        let seq = self.prompt_seq.load(Ordering::Relaxed);
-        let from_end = history
-            .turns()
-            .iter()
-            .rev()
-            .position(|turn| turn.seq == seq)
-            .unwrap_or(usize::MAX);
-        self.prompt_from_end.store(from_end, Ordering::Relaxed);
-    }
-
-    fn context_replaced(&self, report: &rune_agent::compaction::CompactionReport) {
-        // Turns are numbered from one after a compaction, with the summary
-        // first. A prompt inside the retained tail keeps its distance from the
-        // end; one in the removed prefix has no position left.
-        let from_end = self.prompt_from_end.swap(usize::MAX, Ordering::Relaxed);
-        let seq = if from_end.saturating_add(1) < report.remaining_turns {
-            u64::try_from(report.remaining_turns.saturating_sub(from_end)).unwrap_or(0)
-        } else {
-            0
-        };
-        self.prompt_seq.store(seq, Ordering::Relaxed);
-    }
-
     fn dialect(&self) -> &dyn Provider {
-        self.server.config.dialect.provider()
+        &self.dialect
     }
 
     fn endpoint(&self) -> std::borrow::Cow<'_, Endpoint> {
@@ -1744,7 +1930,7 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
     }
 
     fn tool_permission_target(&self, name: &str, arguments: &Value) -> Option<String> {
-        rune_agent::turn::permission_target_for(&self.server.config.registry, name, arguments)
+        turn::permission_target_for(&self.server.config.registry, name, arguments)
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -1761,11 +1947,127 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
     }
 
     fn effort(&self) -> Effort {
-        self.config.effort
+        self.profile.effort(self.config.effort)
+    }
+
+    fn compat(&self, model: &str) -> (EndpointCompat, ModelTraits) {
+        if model == self.config.model {
+            return (self.profile.endpoint, self.profile.traits);
+        }
+        // Another model, such as the one that writes summaries.
+        let profile = self.server.profile(model);
+        (profile.endpoint, profile.traits)
+    }
+
+    fn context_window(&self) -> Option<u64> {
+        Some(self.context_window)
+    }
+
+    fn max_output_tokens(&self) -> Option<u64> {
+        self.profile.max_output
+    }
+
+    fn lowest_effort(&self) -> Effort {
+        turn::lowest_accepted_effort(self)
+    }
+
+    fn compaction_model(&self) -> Option<String> {
+        self.server.config.requests.compaction_model.clone()
+    }
+
+    fn compaction_window(&self) -> Option<u64> {
+        let model = self.compaction_model()?;
+        self.server.profile(&model).context_window
+    }
+
+    fn observed_overflow(&self, model: &str, tokens: u64) {
+        if let Some(models) = &self.server.config.models {
+            models.observed_overflow(model, tokens);
+        }
+    }
+
+    fn provider_order(&self) -> Vec<String> {
+        self.server.config.requests.provider_order.clone()
+    }
+
+    fn provider_strict(&self) -> bool {
+        self.server.config.requests.provider_strict
+    }
+
+    fn fast_mode(&self) -> bool {
+        self.server.config.requests.fast_mode
+    }
+
+    fn temperature(&self) -> Option<f64> {
+        self.server.config.requests.temperature
+    }
+
+    fn provider_head_timeout_ms(&self) -> Option<u64> {
+        self.server.config.requests.head_timeout_ms
+    }
+
+    fn cache_key(&self) -> Option<String> {
+        let key = self.cache_key.get_or_init(|| {
+            rune_net::provider::prefix_cache_key(&self.instructions(), &self.tools)
+        });
+        Some(key.clone())
+    }
+
+    fn observe_response(&self, outcome: &rune_net::transport::StreamOutcome) {
+        let (parts, _) = turn::assistant_parts(outcome);
+        if parts.is_empty() {
+            return;
+        }
+        let mut message = rune_agent::history::Turn::assistant(0, parts);
+        message.replay.clone_from(&outcome.replay);
+        let events = match rune_session::conversation::message_events(
+            &message,
+            self.saved_turn(),
+            str::to_owned,
+        ) {
+            Ok(events) => events,
+            Err(err) => {
+                self.server
+                    .note(format_args!("could not record a response: {err}"));
+                return;
+            }
+        };
+        {
+            let mut saved = self.saved();
+            saved.response = true;
+            for (id, _, _) in message.tool_calls() {
+                saved.waiting.insert(id.to_string());
+            }
+        }
+        for event in events {
+            self.server.record(&self.session, event);
+        }
+    }
+
+    fn deciding(&self, call: &turn::PreparedCall) {
+        if let Ok(mut deciding) = self.deciding.lock() {
+            *deciding = Some(call.id.clone());
+        }
+    }
+
+    fn step_results(&self, results: &[turn::CallResult]) {
+        for result in results {
+            self.save_result(result);
+        }
+    }
+
+    fn journal(&self, entry: &turn::JournalEntry) {
+        self.server.record(
+            &self.session,
+            rune_session::conversation::journal_event(entry),
+        );
     }
 
     fn emit(&self, event: Event) {
         match event {
+            Event::SteeringApplied { text, .. } => self
+                .server
+                .record(&self.session, SessionEvent::UserMessage { text }),
             Event::TextDelta { delta } => self.stream(&self.answer, "agent_message_chunk", &delta),
             Event::ReasoningDelta { delta } => {
                 self.stream(&self.thought, "agent_thought_chunk", &delta);
@@ -1824,7 +2126,6 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
             }
             Event::CallRepaired { .. }
             | Event::ToolRewritten { .. }
-            | Event::SteeringApplied { .. }
             | Event::VerificationRequested
             | Event::ContextPruned { .. }
             | Event::ContextCompacted { .. }
@@ -1933,12 +2234,15 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
         if host_tool.is_some_and(|tool| !tool.requires_approval) {
             return (Outcome::Allow, "a tool the client defined".to_owned());
         }
-        let rules = self
-            .rules
-            .lock()
-            .map(|guard| guard.clone())
-            .unwrap_or_default();
-        let (outcome, reason) = rune_agent::turn::decide_call_in_workspace(
+        // The mode's own rules first, then what this session was granted. They
+        // are kept apart, so a later mode change starts from its own rules.
+        let mut rules = (self.server.config.rules)(self.config.mode);
+        if let Ok(granted) = self.rules.lock() {
+            for rule in granted.rules() {
+                rules.push(rule.clone());
+            }
+        }
+        let (outcome, reason) = turn::decide_call_in_workspace(
             &rules,
             self.config.mode,
             name,
@@ -2135,6 +2439,19 @@ mod output_failure_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_image_wrapper_forwards_every_provider_method() {
+        let dropped = rune_net::provider::forwarding::unforwarded(|dialect| {
+            // The probe outlives the check, as a connection's dialect outlives
+            // its turns.
+            Box::new(WithImages {
+                dialect: Box::leak(dialect),
+                images: Arc::default(),
+            })
+        });
+        assert!(dropped.is_empty(), "WithImages drops {dropped:?}");
+    }
 
     #[test]
     fn an_expired_permission_is_removed_from_pending_requests() {

@@ -64,6 +64,11 @@ impl Provider for Anthropic {
         Box::new(Reducer::new())
     }
 
+    fn models_path(&self) -> Option<&'static str> {
+        // The default page holds twenty models; the transport follows the rest.
+        Some("/v1/models?limit=100")
+    }
+
     fn extra_headers(&self) -> Vec<(&'static str, String)> {
         vec![("anthropic-version", "2023-06-01".to_owned())]
     }
@@ -739,10 +744,11 @@ impl Reducer {
                     .and_then(serde_json::Value::as_str)
                     .ok_or_else(|| protocol_violation("a tool use block carried no name"))?;
                 if self.blocks.len() >= self.limits.max_tool_calls {
-                    return Err(RuneError::too_large(
+                    return Err(RuneError::too_many(
                         "stream.tool_calls",
                         self.blocks.len().saturating_add(1),
                         self.limits.max_tool_calls,
+                        "tool calls",
                     ));
                 }
                 let call_id = ToolCallId::new(id)?;
@@ -1710,6 +1716,13 @@ mod tests {
             ("claude-opus-5-5", Effort::Xhigh, &adaptive, effort("xhigh")),
             ("claude-opus-5-5", Effort::Max, &adaptive, effort("max")),
             ("claude-fable-5-1", Effort::None, &absent, effort("low")),
+            // Sonnet 5.6 refuses the between-tools form its predecessor takes,
+            // and a version newer than any known one is treated the same way.
+            ("claude-sonnet-5-6", Effort::Auto, &absent, absent.clone()),
+            ("claude-sonnet-5-6", Effort::None, &absent, effort("low")),
+            ("claude-sonnet-5-6", Effort::High, &adaptive, effort("high")),
+            ("claude-sonnet-5-9", Effort::None, &absent, effort("low")),
+            ("claude-sonnet-6", Effort::None, &absent, effort("low")),
             ("claude-sonnet-5-5", Effort::Auto, &absent, absent.clone()),
             ("claude-sonnet-5-5", Effort::None, &between, absent.clone()),
             (

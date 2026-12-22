@@ -34,6 +34,26 @@ fn escape_at_the_first_picker_leaves_without_writing() {
 }
 
 #[test]
+fn enter_alone_starts_a_session_on_an_exported_key() {
+    scenario("ready");
+}
+
+#[test]
+fn an_endpoint_that_does_not_answer_leads_back_to_the_list() {
+    scenario("again");
+}
+
+#[test]
+fn a_picker_without_a_list_offers_the_default_model() {
+    scenario("unlisted");
+}
+
+#[test]
+fn a_picker_with_nothing_to_list_asks_for_a_model_id() {
+    scenario("nothing");
+}
+
+#[test]
 fn each_start_shows_the_next_tip() {
     scenario("tips");
 }

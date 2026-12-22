@@ -1,7 +1,6 @@
 {
   "prompt": "Print five long number listings, one at a time.",
   "workspace": "workspaces/readme_only.json",
-  "user_config": "[limits]\ncompaction_trigger_percent = 10\n",
   "turns": [
     {
       "tool_calls": [

@@ -488,10 +488,11 @@ impl Reducer {
                     )));
                 }
                 if self.calls.len() >= self.limits.max_tool_calls {
-                    return Err(RuneError::too_large(
+                    return Err(RuneError::too_many(
                         "stream.tool_calls",
                         self.calls.len().saturating_add(1),
                         self.limits.max_tool_calls,
+                        "tool calls",
                     ));
                 }
 

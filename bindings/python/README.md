@@ -56,11 +56,13 @@ session.set_mode("plan")
 
 `stream` yields `Event` objects (`text`, `thought`, `tool_call`, `tool_update`,
 `plan`, `usage`, `mode`) and ends with the `TurnResult`. A call that needs
-approval goes to `approve`; without one it is refused:
+approval goes to `approve`; without one it is refused. The permission rules
+decide which calls those are, as in a terminal session, so a read inside the
+workspace runs without asking:
 
 ```python
 def approve(request):
-    return request.tool in {"read_file", "grep_files"}   # True, "always" or False
+    return request.tool == "web_fetch"   # True, "always" or False
 
 session = rune.session("/work/app", approve=approve)
 ```

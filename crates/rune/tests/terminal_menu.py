@@ -125,7 +125,7 @@ with tempfile.TemporaryDirectory(prefix="rune-terminal-menu-") as directory:
     try:
         wait_for("/ commands")
         if tagged_model:
-            capture("empty-catalog", b"/model\r", "no match for ``")
+            capture("empty-catalog", b"/model\r", "type a model id")
             # Empty and malformed IDs must leave the picker open. Typing a
             # valid ID afterwards proves Enter did not silently dismiss it.
             capture("invalid-tag", b"\rqwen3:", "no match for `qwen3:`")

@@ -13,7 +13,11 @@ use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::Paths;
 use rune_net::auth::{self, CredentialSource};
 use rune_net::catalog::{Catalog, CatalogSource, ModelMetadata};
+use rune_net::error::{FailureKind, NetError, NetResult};
 use rune_net::providers;
+
+use crate::config_edit;
+use crate::config_lines::Edit;
 
 /// Endpoint used when a provider is connected without one given.
 ///
@@ -139,6 +143,81 @@ fn traced(
     Ok(endpoint)
 }
 
+/// How long a local server has to accept a connection.
+const LOCAL_SERVER_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// A provider that can be connected with what is already on this machine.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Ready {
+    /// The provider.
+    pub entry: &'static providers::KnownProvider,
+    /// What was found, such as `ANTHROPIC_API_KEY is set`.
+    pub because: String,
+}
+
+/// Finds the providers whose key is exported, then the local model servers
+/// that are running, each in table order.
+///
+/// Nothing is sent to anyone: a key is only looked for, and a local server is
+/// recognised by accepting a connection at its usual address.
+pub fn ready_connections() -> Vec<Ready> {
+    let set = |name: &str| std::env::var(name).is_ok_and(|value| !value.trim().is_empty());
+    ready_among(&set, &|url| {
+        rune_net::transport::is_listening(url, LOCAL_SERVER_WAIT)
+    })
+}
+
+/// [`ready_connections`] over the given ways to look.
+fn ready_among(set: &dyn Fn(&str) -> bool, running: &(dyn Fn(&str) -> bool + Sync)) -> Vec<Ready> {
+    let offered = || {
+        providers::KNOWN_PROVIDERS
+            .iter()
+            .filter(|entry| entry.implemented)
+    };
+    // An entry with no endpoint of its own shares its variable with a vendor,
+    // and the key alone does not say where to send it.
+    let mut ready: Vec<Ready> = offered()
+        .filter(|entry| {
+            entry.credential == providers::CredentialKind::ApiKey && entry.base_url.is_some()
+        })
+        .filter_map(|entry| {
+            let name = auth::default_variables(entry.name)
+                .iter()
+                .find(|name| set(name))?;
+            Some(Ready {
+                entry,
+                because: format!("{name} is set"),
+            })
+        })
+        .collect();
+    // Asked all at once: a closed port can take the whole wait to say so.
+    let local: Vec<_> = offered()
+        .filter(|entry| entry.credential == providers::CredentialKind::AnonymousLoopback)
+        .filter_map(|entry| Some((entry, entry.base_url?)))
+        .collect();
+    std::thread::scope(|scope| {
+        let asked: Vec<_> = local
+            .iter()
+            .map(|(entry, url)| (*entry, *url, scope.spawn(move || running(url))))
+            .collect();
+        for (entry, url, answer) in asked {
+            if answer.join().unwrap_or(false) {
+                ready.push(Ready {
+                    entry,
+                    because: format!("a server is running at {}", authority(url)),
+                });
+            }
+        }
+    });
+    ready
+}
+
+/// Returns the host and port of a URL.
+fn authority(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    rest.split('/').next().unwrap_or(rest)
+}
+
 /// Reads a credential from the environment for a provider.
 ///
 /// Only the variables a provider actually uses are consulted, so a stray
@@ -159,107 +238,66 @@ fn credential_from_environment(provider: &str, configured: Option<&str>) -> Opti
 
 /// Writes one key into the user configuration.
 ///
-/// Reads the file first and replaces only the named key, so a value the user set
-/// by hand survives. Honors `RUNE_CONFIG`. A value of `None` removes the key.
+/// Changes the lines that hold the key and no other, so the rest of the file,
+/// its comments included, stays as the user wrote it. Honors `RUNE_CONFIG`. A
+/// value of `None` removes the key.
 pub fn save_key(paths: &Paths, key: &str, value: Option<toml::Value>) -> Result<()> {
-    let path = paths.config_file(std::env::var("RUNE_CONFIG").ok().as_deref());
-    if let Some(parent) = path.parent().filter(|parent| !parent.as_str().is_empty()) {
-        rune_core::paths::create_dir_private(parent)?;
-    }
-
-    let existing = rune_core::paths::read_private(&path, MAX_CONFIG_BYTES)?;
-    let mut document: toml::Table = match existing.as_deref() {
-        Some(text) if !text.trim().is_empty() => toml::from_str(text).map_err(|err| {
-            RuneError::new(
-                ErrorCode::CorruptRecord,
-                format!("the config file could not be parsed: {err}"),
-            )
-            .with_hint("repair the file, or move it aside")
-        })?,
-        _ => toml::Table::new(),
+    let edit = match value {
+        Some(value) => Edit::set(&[key], value),
+        None => Edit::remove(&[key]),
     };
-
-    match value {
-        Some(value) => {
-            document.insert(key.to_owned(), value);
-        }
-        None => {
-            document.remove(key);
-        }
-    }
-
-    let rendered = toml::to_string_pretty(&document).map_err(|err| {
-        RuneError::new(
-            ErrorCode::Internal,
-            format!("the configuration could not be written: {err}"),
-        )
-    })?;
-    rune_core::paths::write_private(&path, &rendered)
+    config_edit::change(&config_edit::user_file(paths), |_| vec![edit.clone()])
 }
 
 /// Writes the provider selection into the user configuration.
 ///
-/// The file is read first and the named keys are replaced, so a value the user
-/// set by hand is preserved rather than overwritten by a whole-file write.
-/// Honors `RUNE_CONFIG`.
+/// Only the lines the selection names are changed, so everything else the user
+/// wrote is preserved. Honors `RUNE_CONFIG`.
 pub fn save_selection(paths: &Paths, selection: &Selection) -> Result<()> {
-    let path = paths.config_file(std::env::var("RUNE_CONFIG").ok().as_deref());
-    if let Some(parent) = path.parent().filter(|parent| !parent.as_str().is_empty()) {
-        rune_core::paths::create_dir_private(parent)?;
-    }
-
-    let existing = rune_core::paths::read_private(&path, MAX_CONFIG_BYTES)?;
-    let mut document: toml::Table = match existing.as_deref() {
-        Some(text) if !text.trim().is_empty() => toml::from_str(text).map_err(|err| {
-            RuneError::new(
-                ErrorCode::CorruptRecord,
-                format!("the config file could not be parsed: {err}"),
-            )
-            .with_hint("repair the file, or move it aside")
-        })?,
-        _ => toml::Table::new(),
-    };
-
-    if document.get("provider").and_then(toml::Value::as_str) != Some(selection.provider.as_str()) {
-        document.remove("anonymous");
-    }
-    if providers::lookup(&selection.provider)
-        .is_some_and(|entry| entry.credential == providers::CredentialKind::AnonymousLoopback)
-    {
-        document.insert("anonymous".to_owned(), toml::Value::Boolean(true));
-    }
-    document.insert(
-        "provider".to_owned(),
-        toml::Value::String(selection.provider.clone()),
-    );
-    // The model is selected by a table keyed on the provider, not by a bare
-    // key, so writing it anywhere else produces a file the loader refuses.
-    if let Some(model) = &selection.model {
-        let table = document
-            .entry("models".to_owned())
-            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
-        if let Some(table) = table.as_table_mut() {
-            table.insert(
-                selection.provider.clone(),
-                toml::Value::String(model.clone()),
-            );
-        }
-    }
-    if let Some(base_url) = &selection.base_url {
-        document.insert("base_url".to_owned(), toml::Value::String(base_url.clone()));
-    }
-
-    let rendered = toml::to_string_pretty(&document).map_err(|err| {
-        RuneError::new(
-            ErrorCode::Internal,
-            format!("the configuration could not be written: {err}"),
-        )
-    })?;
-    rune_core::paths::write_private(&path, &rendered)
+    config_edit::change(&config_edit::user_file(paths), |document| {
+        selection_edits(document, selection)
+    })
 }
 
-/// Largest configuration file accepted.
-pub const MAX_CONFIG_BYTES: u64 = 256 * 1024;
+/// Returns what a selection changes in the configuration as it stands.
+fn selection_edits(document: &toml::Table, selection: &Selection) -> Vec<Edit> {
+    let text = |value: &str| toml::Value::String(value.to_owned());
+    let anonymous = providers::lookup(&selection.provider)
+        .is_some_and(|entry| entry.credential == providers::CredentialKind::AnonymousLoopback);
+    let previous = document.get("provider").and_then(toml::Value::as_str);
+
+    let mut edits = vec![Edit::set(&["provider"], text(&selection.provider))];
+    if let Some(base_url) = &selection.base_url {
+        edits.push(Edit::set(&["base_url"], text(base_url)));
+    }
+    if anonymous {
+        edits.push(Edit::set(&["anonymous"], toml::Value::Boolean(true)));
+    } else if previous != Some(selection.provider.as_str()) {
+        edits.push(Edit::remove(&["anonymous"]));
+    }
+    // The variable names the key of the provider it was set for. Kept, it
+    // would send that key to the new one.
+    if previous.is_some_and(|previous| previous != selection.provider) {
+        edits.push(Edit::remove(&["api_key_env"]));
+    }
+    // The model is selected by a table keyed on the provider, not by a bare
+    // key, so writing it anywhere else produces a file the loader refuses. An
+    // entry that already names the model keeps what else it declares about it.
+    if let Some(model) = &selection.model {
+        let key = rune_core::config::provider_key(&rune_core::config::parse_provider(
+            &selection.provider,
+        ));
+        let declared = document
+            .get("models")
+            .and_then(|models| models.get(&key))
+            .and_then(|entry| entry.get("id"))
+            .and_then(toml::Value::as_str);
+        if declared != Some(model.as_str()) {
+            edits.push(Edit::set(&["models", &key], text(model)));
+        }
+    }
+    edits
+}
 
 /// What a connection writes into the configuration.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -481,36 +519,138 @@ pub fn fetch_catalog(
     paths: &Paths,
     timeout: std::time::Duration,
 ) -> Result<Catalog> {
-    let provider_name = settings.provider.to_string();
     let endpoint = configured_endpoint(settings, paths)?;
-    if provider_name == "ollama" {
-        return rune_net::ollama::fetch_catalog(&rune_net::transport::agent(), &endpoint, timeout)
-            .map_err(|err| err.to_rune_error());
-    }
-
-    let dialect = dialect_for(&settings.provider);
-
-    let body = rune_net::transport::list_models(
-        &rune_net::transport::agent(),
-        &endpoint,
-        dialect.as_ref(),
-        timeout,
-    )
-    .map_err(|err| err.to_rune_error())?;
-
     let mut catalog =
-        rune_net::catalog::from_endpoint_listing(&provider_name, &body).ok_or_else(|| {
-            RuneError::new(
-                ErrorCode::ProtocolViolation,
-                "the endpoint's model list was not in a shape this build reads",
-            )
-            .with_hint("the configured model is used as given")
-        })?;
+        list_endpoint(&settings.provider, &endpoint, timeout).map_err(|err| err.to_rune_error())?;
+    // A local server's models are its own, and no published catalog has them.
+    if settings.provider.as_str() == "ollama" {
+        return Ok(catalog);
+    }
     // An endpoint listing carries identifiers and little else, so the capacity
     // of each model is filled in from the published catalog. Doing it here means
     // every caller sees the same catalogue, rather than each having to remember.
     enrich_with_capacity(settings, paths, &mut catalog);
     Ok(catalog)
+}
+
+/// Asks an endpoint for its models, in the way its provider lists them.
+fn list_endpoint(
+    provider: &Provider,
+    endpoint: &rune_net::transport::Endpoint,
+    timeout: std::time::Duration,
+) -> NetResult<Catalog> {
+    let client = rune_net::transport::agent();
+    if provider.as_str() == "ollama" {
+        return rune_net::ollama::fetch_catalog(&client, endpoint, timeout);
+    }
+    let dialect = dialect_for(provider);
+    let body = rune_net::transport::list_models(&client, endpoint, dialect.as_ref(), timeout)?;
+    rune_net::catalog::from_endpoint_listing(provider.as_str(), &body).ok_or_else(|| {
+        NetError::new(
+            FailureKind::ProtocolViolation,
+            "the endpoint's model list was not in a shape this build reads",
+        )
+        .with_hint("the configured model is used as given")
+    })
+}
+
+/// How an endpoint answered a new connection's request for its models.
+#[derive(Debug)]
+pub enum Answer {
+    /// It listed them.
+    Listed(Catalog),
+    /// It answered, but not with a list: it refused the request, or has none.
+    Unlisted(RuneError),
+    /// Nothing answered at its address.
+    Silent(RuneError),
+}
+
+/// Asks the endpoint of a connection that is not saved yet for its models.
+///
+/// `settings` name the provider and the endpoint; `credential` is the key in
+/// hand, or `None` for an anonymous server.
+pub fn ask_for_models(
+    settings: &Settings,
+    credential: Option<&str>,
+    timeout: std::time::Duration,
+) -> Result<Answer> {
+    let base_url = require_base_url(settings)?;
+    rune_net::transport::validate_url(&base_url)?;
+    let mut target = endpoint(
+        &settings.provider,
+        &base_url,
+        credential.unwrap_or_default(),
+        settings.offline,
+        configured_headers(settings),
+    );
+    if credential.is_none() {
+        let headers = std::mem::take(&mut target.headers);
+        target = rune_net::transport::Endpoint::anonymous(&base_url)?.offline(settings.offline);
+        target.headers = headers;
+    }
+    let target = traced(settings, target)?;
+    Ok(match list_endpoint(&settings.provider, &target, timeout) {
+        Ok(catalog) => Answer::Listed(catalog),
+        Err(err)
+            if err.status().is_none()
+                && matches!(
+                    err.kind(),
+                    FailureKind::Timeout | FailureKind::Network | FailureKind::Unreachable
+                ) =>
+        {
+            Answer::Silent(err.to_rune_error())
+        }
+        Err(err) => Answer::Unlisted(err.to_rune_error()),
+    })
+}
+
+/// Returns the first listed model that can call tools.
+///
+/// A model the listing or the published catalog says cannot is passed over, and
+/// one the catalog says can comes before one nothing is known about: a vendor's
+/// list also names models for speech, images and embeddings. The catalog is
+/// downloaded when none is cached, for no longer than `patience`.
+pub fn first_with_tools(
+    settings: &Settings,
+    paths: &Paths,
+    catalog: &Catalog,
+    patience: std::time::Duration,
+) -> Option<String> {
+    let limits = rune_net::models_dev::catalog_key(settings.provider.as_str())
+        .and_then(|key| fetch_provider_limits(settings, paths, key, patience));
+    let published = |id: &str| limits.as_ref()?.get(id)?.tools;
+    let able = || {
+        catalog
+            .models
+            .iter()
+            .filter(|model| model.capabilities.tools)
+    };
+    able()
+        .find(|model| published(&model.id) == Some(true))
+        .or_else(|| able().find(|model| published(&model.id).is_none()))
+        .map(|model| model.id.clone())
+}
+
+/// The models a picker offers when the endpoint could not list its own: the
+/// configured one, or else the one its provider starts on.
+///
+/// Empty only for an endpoint that serves models nobody can name in advance.
+#[must_use]
+pub fn catalog_without_listing(settings: &Settings) -> Catalog {
+    let mut catalog = catalog_for(settings);
+    if catalog.models.is_empty()
+        && let Some(model) = default_model(settings.provider.as_str())
+    {
+        catalog.models.push(ModelMetadata::new(model));
+    }
+    catalog
+}
+
+/// Returns the model a new connection to a provider starts on, when the
+/// provider table names one.
+#[must_use]
+pub fn default_model(provider: &str) -> Option<&'static str> {
+    providers::lookup(provider).and_then(|entry| entry.default_model)
 }
 
 /// Fills in the capacity of each model from the published catalog.
@@ -529,7 +669,7 @@ pub fn enrich_with_capacity(settings: &Settings, paths: &Paths, catalog: &mut Ca
     let Some(key) = rune_net::models_dev::catalog_key(&provider_name) else {
         return;
     };
-    let Some(limits) = fetch_provider_limits(settings, paths, key) else {
+    let Some(limits) = fetch_provider_limits(settings, paths, key, MODELS_DEV_TIMEOUT) else {
         return;
     };
     for model in &mut catalog.models {
@@ -580,6 +720,7 @@ fn fetch_provider_limits(
     settings: &Settings,
     paths: &Paths,
     key: &str,
+    timeout: std::time::Duration,
 ) -> Option<rune_net::models_dev::ProviderLimits> {
     let cache = paths.models_cache_file();
     if let Some(limits) = read_cached_limits(&cache, key) {
@@ -588,13 +729,12 @@ fn fetch_provider_limits(
     // Nothing cached and no network permitted means nothing to add, which the
     // caller treats as an unenriched listing rather than a failure. A catalog
     // the user turned off is fetched only when they ask for it by name.
-    if settings.offline || !settings.model_catalog {
+    if settings.offline || !settings.model_catalog || timeout.is_zero() {
         return None;
     }
 
     let fetched =
-        rune_net::transport::fetch_url(&models_dev_url(), "application/json", MODELS_DEV_TIMEOUT)
-            .ok()?;
+        rune_net::transport::fetch_url(&models_dev_url(), "application/json", timeout).ok()?;
     if fetched.status != 200 {
         return None;
     }
@@ -737,12 +877,11 @@ pub struct RefreshedCatalog {
 /// Refused offline with the same error as any other outbound request.
 pub fn refresh_catalog(settings: &Settings, paths: &Paths) -> Result<RefreshedCatalog> {
     if settings.offline {
-        return Err(rune_net::error::NetError::new(
-            rune_net::error::FailureKind::PolicyDenied,
-            "outbound requests are disabled",
-        )
-        .with_hint("remove the offline setting to reach a provider")
-        .to_rune_error());
+        return Err(
+            NetError::new(FailureKind::PolicyDenied, "outbound requests are disabled")
+                .with_hint("remove the offline setting to reach a provider")
+                .to_rune_error(),
+        );
     }
     download_catalog(paths, REFRESH_TIMEOUT).map_err(|err| {
         RuneError::new(
@@ -985,6 +1124,30 @@ mod tests {
             offline: true,
             ..Settings::default()
         }
+    }
+
+    #[test]
+    fn exported_keys_and_running_servers_are_found_in_table_order() {
+        let ready = ready_among(
+            &|name| matches!(name, "XAI_API_KEY" | "OPENAI_API_KEY" | "GOOGLE_API_KEY"),
+            &|url| url == "http://127.0.0.1:1234/v1",
+        );
+        let found: Vec<(&str, &str)> = ready
+            .iter()
+            .map(|found| (found.entry.name, found.because.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                // Not `chat_completions`, which reads the same variable but
+                // does not say where to send it.
+                ("openai", "OPENAI_API_KEY is set"),
+                ("gemini", "GOOGLE_API_KEY is set"),
+                ("xai", "XAI_API_KEY is set"),
+                ("lmstudio", "a server is running at 127.0.0.1:1234"),
+            ]
+        );
+        assert!(ready_among(&|_| false, &|_| false).is_empty());
     }
 
     fn temp_paths(root: &camino::Utf8Path) -> Paths {

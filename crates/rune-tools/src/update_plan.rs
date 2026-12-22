@@ -126,7 +126,7 @@ fn decode(arguments: &serde_json::Value) -> Result<PlanUpdate> {
         .as_array()
         .ok_or_else(|| RuneError::invalid_field("plan", "expected an array"))?;
     if steps.len() > MAX_STEPS {
-        return Err(RuneError::too_large("plan", steps.len(), MAX_STEPS));
+        return Err(RuneError::too_many("plan", steps.len(), MAX_STEPS, "steps"));
     }
     let explanation = arguments
         .get("explanation")

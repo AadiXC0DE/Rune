@@ -1034,9 +1034,13 @@ fn claude_controls(id: &str, traits: &mut ModelTraits) -> String {
             (ClaudeThinking::AdaptiveAlwaysOn, false, ALL_EFFORTS)
         }
         Tier::Fable | Tier::Mythos => (ClaudeThinking::AdaptiveAlwaysOn, true, ALL_EFFORTS),
-        Tier::Opus if version >= (5, 5) => (ClaudeThinking::AdaptiveAlwaysOn, false, ALL_EFFORTS),
-        Tier::Sonnet if version >= (5, 5) => {
+        // Sonnet 5.5 alone thinks only between tool calls when asked to think
+        // as little as possible. Later versions refuse that form.
+        Tier::Sonnet if version == (5, 5) => {
             (ClaudeThinking::AdaptiveBetweenTools, false, ALL_EFFORTS)
+        }
+        Tier::Opus | Tier::Sonnet if version >= (5, 5) => {
+            (ClaudeThinking::AdaptiveAlwaysOn, false, ALL_EFFORTS)
         }
         Tier::Opus | Tier::Sonnet | Tier::Haiku if major >= 5 => {
             (ClaudeThinking::Adaptive, true, ALL_EFFORTS)

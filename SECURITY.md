@@ -42,7 +42,8 @@ and a result returned by an MCP server begin with
   approve them.
 - A model that is persuaded by text in files, web pages or tool output to do
   something the policy allows. In `auto` mode an action no rule decides goes to
-  a reviewing model, which can be persuaded the same way. The policy limits what
+  a reviewing model, which can be persuaded the same way; it cannot clear a
+  command that destroys data or publishes. The policy limits what
   can happen; it cannot tell a good reason from a bad one inside what it allows.
 - A malicious model provider. Rune sends it your prompts, the files and command
   output the model reads, and your key.

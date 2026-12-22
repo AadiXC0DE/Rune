@@ -41,7 +41,10 @@ pub const SKILL_FILE: &str = "SKILL.md";
 const FRONTMATTER_MAX_BYTES: usize = 64 * 1024;
 
 /// Workspace-relative directories holding skills, in precedence order.
+///
+/// The product's own directory comes first, beside its commands and agents.
 pub const WORKSPACE_ROOTS: &[&str] = &[
+    ".rune/skills",
     "skills",
     ".opencode/skills",
     ".codex/skills",
@@ -645,6 +648,29 @@ mod tests {
         let discovery = scan_of(&workspace, &home, &root.join("config"));
         assert_eq!(names(&discovery), vec!["pdf-tools"]);
         assert_eq!(discovery.skills[0].description, None);
+    }
+
+    #[test]
+    fn a_project_skill_in_the_products_own_folder_is_found_first() {
+        let (_dir, root) = tree();
+        let workspace = root.join("proj");
+        let own = "---
+name: greet
+description: own
+---
+";
+        let shared = "---
+name: greet
+description: shared
+---
+";
+        skill(&workspace.join(".rune/skills"), "greet", own);
+        skill(&workspace.join("skills"), "greet", shared);
+
+        let discovery = scan_of(&workspace, &root.join("home"), &root.join("config"));
+        // Both are listed, since a skill is loaded by its location.
+        assert_eq!(names(&discovery), vec!["greet", "greet"]);
+        assert_eq!(discovery.skills[0].description.as_deref(), Some("own"));
     }
 
     #[test]

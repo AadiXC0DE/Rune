@@ -14,6 +14,9 @@ const SCENARIOS: &[&str] = &[
     "run_counters",
     "text_tool_call",
     "compaction_keeps_instructions",
+    "compaction_latest_instructions",
+    "quoted_syntax",
+    "cut_after_tool_call",
     "unknown_tool",
     "malformed_arguments",
     "shell_without_action",
@@ -497,6 +500,62 @@ fn ask_compacts() {
 }
 
 #[test]
+fn compaction_latest_instructions() {
+    // The instruction file is changed twice during the run. Before the
+    // compaction the prefix keeps the version the run started with, so the
+    // cache survives, and each change arrives as a line saying the file
+    // changed. After it, the request carries the latest version only: no
+    // earlier version and no line about a change the prefix now holds.
+    let report = run_scenario("compaction_latest_instructions");
+    let result = report.result.expect("a result");
+    assert_eq!(result["counters"]["compactions"], 1, "{result}");
+    let first = &report.requests[0].body;
+    assert!(
+        first.contains("rule-version-one"),
+        "the run starts with the first version"
+    );
+    let last = &report.requests.last().expect("a request").body;
+    assert!(last.contains("<conversation-checkpoint>"), "{last}");
+    assert!(last.contains("rule-version-three"), "{last}");
+    assert!(!last.contains("rule-version-one"), "{last}");
+    assert!(!last.contains("rule-version-two"), "{last}");
+    assert!(!last.contains("AGENTS.md changed on disk"), "{last}");
+}
+
+#[test]
+fn cut_after_tool_call() {
+    // The stream is cut after a complete tool call and before the reply says
+    // it finished. The call is kept and run once: a second run of the same
+    // edit would fail, because its old text is gone, and the next request
+    // carries one result for it.
+    let report = run_scenario("cut_after_tool_call");
+    let result = report.result.expect("a result");
+    let calls = result["tool_calls"].as_array().expect("tool calls");
+    assert_eq!(calls.len(), 1, "{result}");
+    assert_eq!(calls[0]["status"], "success", "{result}");
+    let second = &report.requests[1].body;
+    assert_eq!(
+        second.matches("\"tool_call_id\":\"call_1\"").count(),
+        1,
+        "{second}"
+    );
+}
+
+#[test]
+fn quoted_syntax() {
+    // A tool result that quotes the harness's own syntax (an image reference,
+    // a context update, a file mention, a command and a tool call) reaches the
+    // model as the text it is: nothing is attached, read, run or compacted.
+    let report = run_scenario("quoted_syntax");
+    let result = report.result.expect("a result");
+    let calls = result["tool_calls"].as_array().expect("tool calls");
+    assert_eq!(calls.len(), 1, "{result}");
+    assert_eq!(calls[0]["name"], "read_file", "{result}");
+    // A counter that stayed at zero is left out.
+    assert_eq!(result["counters"].get("compactions"), None, "{result}");
+}
+
+#[test]
 fn compaction_keeps_instructions() {
     // The project's instruction file is part of the stable prefix, so the
     // request after a compaction still carries it, beside the checkpoint.
@@ -507,9 +566,8 @@ fn compaction_keeps_instructions() {
 
 #[test]
 fn unknown_window_no_compaction() {
-    // The model is in no catalog and nothing declares its window, so the
-    // low trigger has nothing to measure against and every request is sent
-    // as it is.
+    // The model is in no catalog and nothing declares its window. The window
+    // assumed instead leaves a conversation of this size as it is.
     run_scenario("unknown_window_no_compaction");
 }
 
@@ -550,7 +608,11 @@ fn question_nudge_off() {
 #[test]
 fn overflow_ladder() {
     // Two rejections in a row: each compacts toward a smaller target and the
-    // step is sent again.
+    // step is sent again. Each rejection teaches a window as large as the
+    // request it refused, so the files are large enough that the fixed part of
+    // a request (instructions and tool schemas) stays well under that window:
+    // with small files a few more schema bytes pushed the request after the
+    // second compaction past the early-compaction line, and a third followed.
     run_scenario("overflow_ladder");
 }
 
@@ -1098,6 +1160,9 @@ fn prune_long_run() {
                 request: 61,
                 text: "removed to save context".to_owned(),
             }],
+            // Old reads become receipts once, in one batch, and the run
+            // appends from there: one rewrite, not one per step.
+            prefix_rewrites: Some(1),
             ..Expect::default()
         },
     };
@@ -1196,6 +1261,8 @@ fn checkpoint_same_prefix() {
                     text: "<conversation-checkpoint>".to_owned(),
                 },
             ],
+            // Request 7 starts from the checkpoint: the one rewrite, on purpose.
+            prefix_rewrites: Some(1),
             ..Expect::default()
         },
     };

@@ -96,6 +96,13 @@ pub fn fetch_catalog(
         let (window, source) = context_window(&show);
         model.context_window = window;
         model.context_source = Some(source);
+        if show
+            .get("capabilities")
+            .and_then(Value::as_array)
+            .is_some_and(|list| !list.iter().any(|name| name == "tools"))
+        {
+            model.capabilities.tools = false;
+        }
         catalog.models.push(model);
     }
     Ok(catalog)
