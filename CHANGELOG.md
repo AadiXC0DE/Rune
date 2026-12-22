@@ -51,6 +51,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Fixed
 
+- The first search of a large project on Windows was slow, because `grep_files`
+  opened one file at a time while the virus scanner read each. It now reads up to
+  16 at once, fewer on a machine with fewer processors. Results, their order
+  and their pages are the same.
 - The safety reviewer of `auto` mode held git steps that keep your work, such as a
   rebase, and held discarding changes when you had asked for exactly that.
 - The context window a vLLM or llama.cpp server states in its model list is used
