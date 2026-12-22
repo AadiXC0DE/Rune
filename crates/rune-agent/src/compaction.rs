@@ -514,6 +514,7 @@ fn standalone_summary_request(
     request.provider_order = host.provider_order();
     request.provider_strict = host.provider_strict();
     request.cache_key = host.cache_key();
+    request.conversation = host.conversation();
     request
 }
 

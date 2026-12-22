@@ -2053,6 +2053,10 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
         self.server.config.requests.head_timeout_ms
     }
 
+    fn conversation(&self) -> Option<String> {
+        Some(rune_net::providers::conversation_named(&self.session))
+    }
+
     fn cache_key(&self) -> Option<String> {
         let key = self.cache_key.get_or_init(|| {
             rune_net::provider::prefix_cache_key(&self.instructions(), &self.tools)

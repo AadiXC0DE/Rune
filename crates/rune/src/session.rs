@@ -1000,7 +1000,17 @@ impl Host for SessionHost {
     }
 
     fn step_cost(&self, usage: &rune_net::stream::Usage) -> Option<u64> {
-        (*lock_value(&self.prices))?.cost_at(usage, rune_net::transport::now_timestamp())
+        rune_net::models_dev::cost_of(
+            *lock_value(&self.prices),
+            usage,
+            rune_net::transport::now_timestamp(),
+        )
+    }
+
+    fn conversation(&self) -> Option<String> {
+        Some(rune_net::providers::conversation_named(
+            &self.session_id_name(),
+        ))
     }
 
     fn record_judge_usage(&self, usage: &rune_net::stream::Usage) {

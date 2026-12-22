@@ -817,6 +817,7 @@ fn parse_usage(value: &serde_json::Value) -> Usage {
             .get("output_tokens_details")
             .and_then(|details| details.get("reasoning_tokens"))
             .and_then(serde_json::Value::as_u64),
+        billed_micros: None,
     }
 }
 

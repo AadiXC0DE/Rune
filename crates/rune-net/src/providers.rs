@@ -38,11 +38,11 @@ pub struct KnownProvider {
     pub credential: CredentialKind,
     /// Whether the provider speaks a dialect this build implements.
     pub implemented: bool,
-    /// Headers every request to this provider must carry.
+    /// Headers every request to this provider carries.
     ///
-    /// A gateway that routes by conversation needs one, and refuses a request
-    /// without it rather than falling back to something slower, so it is part
-    /// of connecting rather than an optimization.
+    /// A gateway that routes by conversation needs one to keep a conversation
+    /// where its prompt cache is, and one of them refuses a request without it,
+    /// so it is part of connecting rather than an optimization.
     pub required_headers: &'static [(&'static str, &'static str)],
     /// Small model the provider publishes, used to review actions in `auto`
     /// mode when requests go to `base_url` itself.
@@ -94,18 +94,35 @@ impl ProviderGroup {
     }
 }
 
-/// A required header value that stands for the conversation: the endpoint
-/// builder replaces it with [`conversation_id`], so a gateway that routes and
-/// caches by it sees one stable value for each Rune process instead of one
-/// value shared by every user. Sessions a single process hosts share it.
+/// A header value that stands for the conversation. The endpoint is built with
+/// [`conversation_id`] in its place, and a request that names its own
+/// conversation carries that instead.
 pub const CONVERSATION: &str = "{conversation}";
 
-/// A random identifier for this process, the same on every request it makes.
+/// A random identifier for this process, the same on every request it makes
+/// that belongs to no conversation of its own.
 /// Not derived from anything about the user or the workspace.
 #[must_use]
 pub fn conversation_id() -> &'static str {
     static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     ID.get_or_init(|| format!("rune-{}", rune_core::id::SessionId::generate().as_str()))
+}
+
+/// The name a gateway sees for a conversation, made from the session's own.
+///
+/// The same for the whole session, also after it is resumed, and different for
+/// every other. The session name itself is not sent: it names files here.
+#[must_use]
+pub fn conversation_named(session: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+    use std::fmt::Write as _;
+
+    let digest = Sha256::digest(format!("rune conversation {session}"));
+    let mut name = String::from("rune-");
+    for byte in digest.iter().take(16) {
+        let _ = write!(name, "{byte:02x}");
+    }
+    name
 }
 
 impl KnownProvider {
@@ -269,7 +286,7 @@ pub const KNOWN_PROVIDERS: &[KnownProvider] = &[
         key_variable: Some("OPENROUTER_API_KEY"),
         credential: CredentialKind::ApiKey,
         implemented: true,
-        required_headers: &[],
+        required_headers: &[("x-session-id", CONVERSATION)],
         review_model: None,
         default_model: Some("anthropic/claude-sonnet-5.5"),
         models_dev_key: Some("openrouter"),
@@ -282,7 +299,7 @@ pub const KNOWN_PROVIDERS: &[KnownProvider] = &[
         key_variable: Some("AI_GATEWAY_API_KEY"),
         credential: CredentialKind::ApiKey,
         implemented: true,
-        required_headers: &[],
+        required_headers: &[("x-session-id", CONVERSATION)],
         review_model: None,
         default_model: Some("anthropic/claude-sonnet-5.5"),
         models_dev_key: Some("vercel"),
@@ -295,7 +312,10 @@ pub const KNOWN_PROVIDERS: &[KnownProvider] = &[
         key_variable: Some("OPENCODE_API_KEY"),
         credential: CredentialKind::ApiKey,
         implemented: true,
-        required_headers: &[("user-agent", USER_AGENT)],
+        required_headers: &[
+            ("user-agent", USER_AGENT),
+            ("x-opencode-session", CONVERSATION),
+        ],
         review_model: None,
         default_model: Some("kimi-k3.1-pro"),
         models_dev_key: Some("opencode"),
@@ -676,15 +696,29 @@ mod tests {
     }
 
     #[test]
-    fn the_subscription_tier_asks_to_be_routed_by_conversation() {
-        let entry = lookup("opencode-go").expect("known");
-        assert!(
-            entry
+    fn each_gateway_gets_the_session_header_it_documents_and_nobody_else_one() {
+        for entry in KNOWN_PROVIDERS {
+            let expected = match entry.name {
+                "opencode" | "opencode-go" => Some("x-opencode-session"),
+                "openrouter" | "vercel" => Some("x-session-id"),
+                _ => None,
+            };
+            let sent = entry
                 .required_headers
                 .iter()
-                .any(|(name, _)| *name == "x-opencode-session"),
-            "the subscription tier refuses a request without a session header"
-        );
+                .find(|(_, value)| *value == CONVERSATION)
+                .map(|(name, _)| *name);
+            assert_eq!(sent, expected, "{}", entry.name);
+        }
+    }
+
+    #[test]
+    fn a_conversation_is_named_the_same_after_a_resume_and_hides_the_session() {
+        let name = conversation_named("abc123");
+        assert_eq!(name, conversation_named("abc123"));
+        assert_ne!(name, conversation_named("abc124"));
+        assert!(!name.contains("abc123"), "{name}");
+        assert!(name.len() <= 256, "{name}");
     }
 
     #[test]

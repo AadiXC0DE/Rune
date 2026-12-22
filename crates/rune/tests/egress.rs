@@ -80,6 +80,7 @@ fn send(endpoint: &Endpoint, dialect: &dyn Dialect) -> Result<(), rune_core::err
         compat: rune_net::compat::EndpointCompat::default(),
         traits: rune_net::compat::ModelTraits::default(),
         cache_key: None,
+        conversation: None,
         reasoning_summary: true,
         sampling: rune_net::compat::Sampling::default(),
         origin: String::new(),

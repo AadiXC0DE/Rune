@@ -759,6 +759,12 @@ pub trait Host {
         None
     }
 
+    /// The name a gateway that routes by conversation sees for this one. None by
+    /// default, so the process stands for it.
+    fn conversation(&self) -> Option<String> {
+        None
+    }
+
     /// Whether a reply that ends on a question is told once that nobody can
     /// answer, as in a headless run. False by default.
     fn nudges_questions(&self) -> bool {
@@ -2259,6 +2265,7 @@ pub fn request_plan(host: &dyn Host, history: &mut History) -> RequestPlan {
     plan.provider_order = host.provider_order();
     plan.provider_strict = host.provider_strict();
     plan.cache_key = host.cache_key();
+    plan.conversation = host.conversation();
     plan.reasoning_summary = !history.reasoning_summary_refused();
     plan
 }

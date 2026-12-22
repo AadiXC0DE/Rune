@@ -679,8 +679,9 @@ prices = { input = 280000, output = 420000 }
 
 `rune ask --timeout SECONDS` and `rune ask --max-cost USD` bound a run. Reaching
 either stops it with the steps, usage and answer so far, and an error naming the
-limit; `--max-cost` needs known prices and checks the spend before each request,
-so the request that crosses the limit is the last.
+limit; `--max-cost` needs known prices, or a gateway that reports what it charged,
+and checks the spend before each request, so the request that crosses the limit is
+the last.
 
 The providers that ship in the table are:
 
@@ -692,6 +693,25 @@ The providers that ship in the table are:
 | `opencode` | OpenCode Zen, pay-per-use |
 | `opencode-go` | OpenCode Go, a subscription |
 | `chat_completions` | Any OpenAI-compatible endpoint, with the URL you give |
+
+Three gateways are sent more than the plain protocol, each only what its own
+documentation describes:
+
+| Provider | Session header | Prompt caching | Cost |
+|---|---|---|---|
+| `openrouter` | `x-session-id` | `cache_control` markers for Claude and the Qwen and DeepSeek models that need them | charged amount |
+| `vercel` | `x-session-id` | `providerOptions.gateway.caching = "auto"`, and `provider_order` beside it | estimated |
+| `opencode`, `opencode-go` | `x-opencode-session` | none | charged amount |
+
+The session header keeps a conversation with the upstream provider that holds its
+prompt cache. Its value is a hash of the session's name: the same for the whole
+session, also when it is resumed, different for every other session and for each
+subagent. Where a gateway reports what it charged, that is the cost Rune shows,
+records and holds a limit against; anywhere else the cost is estimated from the
+published prices. A request made with your own vendor key through OpenRouter counts
+what the vendor charges as well. The settings `gateway_caching`, `billed_cost` and
+`cache_control` under `[providers.<name>.compat]` change this for one provider, and
+`rune models --explain` shows what applies.
 
 Any other OpenAI-compatible service or self-hosted gateway is reached with
 `chat_completions` and its URL. To give one a name of its own, set `provider` and
@@ -1119,7 +1139,7 @@ not report is `null`.
 | `step_start` | `step`, `ts` |
 | `text_delta` | `step`, `delta` (at most 8 KiB, split at character boundaries) |
 | `reasoning` | `step`, `text` (cut to 256 KiB), `truncated` |
-| `step_finish` | `step`, `finish`, `usage` (`input_tokens`, `cached_tokens`, `cache_write_tokens`, `output_tokens`, `reasoning_tokens`), `cost_usd` (when prices are known), `ts` |
+| `step_finish` | `step`, `finish`, `usage` (`input_tokens`, `cached_tokens`, `cache_write_tokens`, `output_tokens`, `reasoning_tokens`), `cost_usd` (when the cost is reported or prices are known), `ts` |
 | `tool_call` | `step`, `id`, `name`, `arguments` (parsed JSON, or the raw string), `ts` |
 | `tool_result` | `step`, `id`, `ok`, `executed` (false for a refused or repeated call), `elapsed_ms`, `bytes`, `preview` (first 2 KiB), `ts` |
 | `retry` | `step`, `attempt`, `wait_ms`, `retry_at` (when the next attempt is sent), `kind` (such as `rate_limited`), `ts` |

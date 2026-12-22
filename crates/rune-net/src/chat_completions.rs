@@ -9,8 +9,8 @@ use rune_core::error::{Result, RuneError};
 use rune_core::id::ToolCallId;
 
 use crate::compat::{
-    CacheMarkers, EmptyContent, Family, ReasoningReplay, SchemaRules, ThinkingFormat, clamp_effort,
-    efforts_of, shape_call_id,
+    CacheMarkers, EmptyContent, Family, GatewayCaching, ReasoningReplay, SchemaRules,
+    ThinkingFormat, clamp_effort, efforts_of, shape_call_id,
 };
 use crate::message::{ContentPart, Message, Role};
 use crate::provider::{MarkerPolicy, Provider, RequestPlan};
@@ -79,7 +79,8 @@ impl Provider for ChatCompletions {
         Box::new(
             Reducer::new()
                 .with_done_marker(plan.compat.needs_done_marker)
-                .with_thinking_tags(plan.compat.thinking_tags),
+                .with_thinking_tags(plan.compat.thinking_tags)
+                .with_billed_cost(plan.compat.billed_cost),
         )
     }
 
@@ -198,8 +199,23 @@ impl Provider for ChatCompletions {
             );
         }
 
-        if let Some(options) = crate::provider::provider_options(plan) {
-            body.insert("provider".to_owned(), options);
+        let routing = crate::provider::provider_options(plan);
+        if compat.gateway_caching == GatewayCaching::Vercel {
+            let mut gateway = match routing {
+                Some(serde_json::Value::Object(routing)) => routing,
+                _ => serde_json::Map::new(),
+            };
+            if plan.cache_markers != MarkerPolicy::None {
+                gateway.insert("caching".to_owned(), serde_json::json!("auto"));
+            }
+            if !gateway.is_empty() {
+                body.insert(
+                    "providerOptions".to_owned(),
+                    serde_json::json!({ "gateway": gateway }),
+                );
+            }
+        } else if let Some(routing) = routing {
+            body.insert("provider".to_owned(), routing);
         }
 
         if compat.prompt_cache_key {
@@ -773,6 +789,8 @@ pub struct Reducer {
     observed_field: Option<&'static str>,
     /// Takes thinking out of the content, when the endpoint may leave it there.
     splitter: Option<Splitter>,
+    /// Whether the usage report states what the gateway charged.
+    billed_cost: bool,
 }
 
 impl Default for Reducer {
@@ -801,6 +819,7 @@ impl Reducer {
             reasoning_details: Vec::new(),
             observed_field: None,
             splitter: None,
+            billed_cost: false,
         }
     }
 
@@ -822,6 +841,13 @@ impl Reducer {
     #[must_use]
     pub fn with_thinking_tags(mut self, tags: bool) -> Self {
         self.splitter = tags.then(Splitter::default);
+        self
+    }
+
+    /// Sets whether the usage report states what the gateway charged.
+    #[must_use]
+    pub fn with_billed_cost(mut self, billed: bool) -> Self {
+        self.billed_cost = billed;
         self
     }
 
@@ -863,7 +889,10 @@ impl Reducer {
         }
 
         if let Some(usage) = value.get("usage").filter(|usage| !usage.is_null()) {
-            let parsed = parse_usage(usage);
+            let mut parsed = parse_usage(usage);
+            if self.billed_cost {
+                parsed.billed_micros = billed_micros(usage);
+            }
             self.usage = self.usage.merge_max(parsed);
             out.push(crate::stream::ProviderEvent::Usage(parsed));
         }
@@ -1407,7 +1436,25 @@ fn parse_usage(value: &serde_json::Value) -> Usage {
             .get("completion_tokens_details")
             .and_then(|details| details.get("reasoning_tokens"))
             .and_then(serde_json::Value::as_u64),
+        billed_micros: None,
     }
+}
+
+/// Reads what a gateway says a request cost, in millionths of a dollar.
+///
+/// OpenRouter's `cost` is only its own share when the user's key for the vendor
+/// was used, so what the vendor charges is added then.
+fn billed_micros(usage: &serde_json::Value) -> Option<u64> {
+    let dollars = |value: &serde_json::Value| {
+        value
+            .as_f64()
+            .filter(|dollars| dollars.is_finite() && *dollars >= 0.0)
+    };
+    let mut total = dollars(usage.get("cost")?)?;
+    if usage.get("is_byok").and_then(serde_json::Value::as_bool) == Some(true) {
+        total += dollars(usage.pointer("/cost_details/upstream_inference_cost")?)?;
+    }
+    crate::models_dev::micros(total)
 }
 
 /// Maps a dialect finish reason onto the normalized one.
@@ -2354,6 +2401,59 @@ mod tests {
             )
             .expect_err("rejected");
         assert!(err.message().contains("function_call"));
+    }
+
+    #[test]
+    fn a_charge_is_read_only_where_the_gateway_documents_it() {
+        let charged = |billed: bool, usage: &str| {
+            let mut reducer = Reducer::new().with_billed_cost(billed);
+            let frame = format!(r#"{{"choices":[],"usage":{usage}}}"#);
+            reducer.apply(Some(&frame), &mut Vec::new()).expect("usage");
+            reducer.usage().billed_micros
+        };
+        let plain = r#"{"prompt_tokens":9,"cost":0.0041234}"#;
+        assert_eq!(charged(true, plain), Some(4123));
+        assert_eq!(charged(false, plain), None);
+        assert_eq!(charged(true, r#"{"cost":0}"#), Some(0));
+        // The gateway's fee and the vendor's own bill.
+        assert_eq!(
+            charged(
+                true,
+                r#"{"cost":0.001,"is_byok":true,"cost_details":{"upstream_inference_cost":0.02}}"#
+            ),
+            Some(21_000)
+        );
+        for unknown in [
+            r#"{"cost":0.001,"is_byok":true}"#,
+            r#"{"cost":-1}"#,
+            r#"{"cost":{"total":1}}"#,
+            r#"{"prompt_tokens":9}"#,
+        ] {
+            assert_eq!(charged(true, unknown), None, "{unknown}");
+        }
+    }
+
+    #[test]
+    fn a_vercel_gateway_is_asked_to_cache_and_told_the_routing_where_it_reads_it() {
+        let mut plan = default_body_plan();
+        plan.provider_order = vec!["bedrock".to_owned()];
+        let plain = ChatCompletions.build_request(&plan).expect("body");
+        assert_eq!(plain["provider"], serde_json::json!({"order": ["bedrock"]}));
+        assert!(plain.get("providerOptions").is_none(), "{plain}");
+
+        plan.compat.gateway_caching = GatewayCaching::Vercel;
+        let body = ChatCompletions.build_request(&plan).expect("body");
+        assert_eq!(
+            body["providerOptions"],
+            serde_json::json!({"gateway": {"order": ["bedrock"], "caching": "auto"}})
+        );
+        assert!(body.get("provider").is_none(), "{body}");
+
+        // A request that shares no prefix would pay for a cache nobody reads.
+        plan.provider_order.clear();
+        plan.cache_markers = MarkerPolicy::None;
+        let body = ChatCompletions.build_request(&plan).expect("body");
+        assert!(body.get("providerOptions").is_none(), "{body}");
     }
 
     #[test]

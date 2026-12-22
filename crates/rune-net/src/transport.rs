@@ -803,6 +803,11 @@ pub fn stream_completion_encoded(
         .map(|(name, value)| (name.to_owned(), value))
         .chain(endpoint.headers.iter().cloned())
     {
+        // A process can hold several conversations, and each goes by its own name.
+        let value = match &plan.conversation {
+            Some(name) if value == crate::providers::conversation_id() => name.clone(),
+            _ => value,
+        };
         request = request.with_header(name, value);
     }
 

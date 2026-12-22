@@ -75,8 +75,11 @@ pub const fn label(kind: HelperKind) -> Option<&'static str> {
 pub fn cost(settings: &Settings, paths: &Paths, model: &str, usage: &Usage) -> Option<u64> {
     let mut priced = settings.clone();
     model.clone_into(&mut priced.model);
-    crate::provider_setup::cached_prices(&priced, paths)?
-        .cost_at(usage, rune_net::transport::now_timestamp())
+    rune_net::models_dev::cost_of(
+        crate::provider_setup::cached_prices(&priced, paths),
+        usage,
+        rune_net::transport::now_timestamp(),
+    )
 }
 
 /// Appends what `requests` requests to one model used to the usage ledger.

@@ -252,13 +252,15 @@ pub fn provider_check(
             replay: replay_field(settings),
         },
     );
-    let total = responses.iter().fold(Usage::default(), |mut total, usage| {
-        add_usage(&mut total, &usage.usage);
-        total
+    let total = responses.iter().fold(Usage::default(), |total, response| {
+        total.merge_sum(response.usage)
     });
-    report.cost_usd = crate::provider_setup::cached_prices(settings, paths)
-        .and_then(|prices| prices.cost_at(&total, rune_net::transport::now_timestamp()))
-        .map(rune_net::models_dev::dollars);
+    report.cost_usd = rune_net::models_dev::cost_of(
+        crate::provider_setup::cached_prices(settings, paths),
+        &total,
+        rune_net::transport::now_timestamp(),
+    )
+    .map(rune_net::models_dev::dollars);
     report.checks.push(limits_check(settings, paths));
     report.checks.push(RoundTripCheck::value(
         "cost",
@@ -359,7 +361,7 @@ fn judge(report: &mut ProviderReport, exchange: &Exchange<'_>) {
     });
     let mut total = Usage::default();
     for response in exchange.responses {
-        add_usage(&mut total, &response.usage);
+        total = total.merge_sum(response.usage);
     }
     checks.push(if total.is_empty() {
         RoundTripCheck::failed("usage reported", "no token counts in the responses")
@@ -443,19 +445,6 @@ fn replay_field(settings: &Settings) -> Option<&'static str> {
             }
         }
     }
-}
-
-fn add_usage(total: &mut Usage, usage: &Usage) {
-    let add = |total: &mut Option<u64>, value: Option<u64>| {
-        if let Some(value) = value {
-            *total = Some(total.unwrap_or_default().saturating_add(value));
-        }
-    };
-    add(&mut total.input_tokens, usage.input_tokens);
-    add(&mut total.output_tokens, usage.output_tokens);
-    add(&mut total.cache_read_tokens, usage.cache_read_tokens);
-    add(&mut total.cache_write_tokens, usage.cache_write_tokens);
-    add(&mut total.reasoning_tokens, usage.reasoning_tokens);
 }
 
 /// A turn host with one tool, no project context and tight limits.

@@ -156,6 +156,16 @@ named_enum! {
 }
 
 named_enum! {
+    /// How a gateway is asked to cache prompts for models that do not on their own.
+    GatewayCaching {
+        /// It is not asked.
+        None => "none",
+        /// `caching: "auto"` in Vercel's gateway options.
+        Vercel => "vercel",
+    }
+}
+
+named_enum! {
     /// The JSON Schema subset an endpoint accepts in tool schemas.
     SchemaRules {
         /// Any schema.
@@ -268,6 +278,10 @@ pub struct EndpointCompat {
     /// Whether an answer that opens with a `<think>` tag starts with thinking,
     /// as it does from a server that does not take the thinking out itself.
     pub thinking_tags: bool,
+    /// How the gateway is asked to cache prompts.
+    pub gateway_caching: GatewayCaching,
+    /// Whether the usage report states what the gateway charged.
+    pub billed_cost: bool,
 }
 
 impl Default for EndpointCompat {
@@ -292,12 +306,14 @@ impl Default for EndpointCompat {
             strict_schema: false,
             schema_rules: SchemaRules::Plain,
             thinking_tags: true,
+            gateway_caching: GatewayCaching::None,
+            billed_cost: false,
         }
     }
 }
 
 /// The names of the endpoint settings, in declaration order.
-const ENDPOINT_FIELDS: [&str; 19] = [
+const ENDPOINT_FIELDS: [&str; 21] = [
     "max_tokens_field",
     "system_role",
     "stream_usage",
@@ -317,12 +333,14 @@ const ENDPOINT_FIELDS: [&str; 19] = [
     "strict_schema",
     "schema_rules",
     "thinking_tags",
+    "gateway_caching",
+    "billed_cost",
 ];
 
 impl EndpointCompat {
     /// Returns each setting's name and value, in declaration order.
     #[must_use]
-    pub fn fields(&self) -> [(&'static str, String); 19] {
+    pub fn fields(&self) -> [(&'static str, String); 21] {
         let values = [
             self.max_tokens_field.as_str().to_owned(),
             self.system_role.as_str().to_owned(),
@@ -343,6 +361,8 @@ impl EndpointCompat {
             self.strict_schema.to_string(),
             self.schema_rules.as_str().to_owned(),
             self.thinking_tags.to_string(),
+            self.gateway_caching.as_str().to_owned(),
+            self.billed_cost.to_string(),
         ];
         let mut values = values.into_iter();
         ENDPOINT_FIELDS.map(|name| (name, values.next().unwrap_or_default()))
@@ -379,6 +399,8 @@ impl EndpointCompat {
             "strict_schema" => set_flag(&mut self.strict_schema, value),
             "schema_rules" => set_named(&mut self.schema_rules, value),
             "thinking_tags" => set_flag(&mut self.thinking_tags, value),
+            "gateway_caching" => set_named(&mut self.gateway_caching, value),
+            "billed_cost" => set_flag(&mut self.billed_cost, value),
             _ => return None,
         })
     }
@@ -513,6 +535,8 @@ enum Key {
     Family(Family),
     /// The endpoint host and a model id prefix.
     HostAndModelPrefix(&'static str, &'static str),
+    /// The endpoint host and any of these model ids.
+    HostAndModels(&'static str, &'static [&'static str]),
 }
 
 /// One named change to the endpoint settings.
@@ -538,6 +562,9 @@ impl Key {
             Self::HostAndModelPrefix(host, prefix) => {
                 target.host == *host && target.model.starts_with(prefix)
             }
+            Self::HostAndModels(host, models) => {
+                target.host == *host && models.contains(&target.model.as_str())
+            }
         }
     }
 
@@ -547,6 +574,7 @@ impl Key {
             Self::Host(host) => format!("host {host}"),
             Self::Family(family) => format!("model family {}", family.as_str()),
             Self::HostAndModelPrefix(host, prefix) => format!("host {host} with model {prefix}"),
+            Self::HostAndModels(host, _) => format!("host {host} with this model"),
         }
     }
 }
@@ -569,6 +597,17 @@ fn openrouter(compat: &mut EndpointCompat) {
     compat.thinking_format = ThinkingFormat::OpenRouter;
     compat.reasoning_replay = ReasoningReplay::ReasoningDetails;
     compat.prompt_cache_key = true;
+    compat.billed_cost = true;
+}
+
+fn opencode(compat: &mut EndpointCompat) {
+    compat.billed_cost = true;
+}
+
+/// Anthropic, Alibaba and MiniMax models behind this gateway are cached only
+/// when it is asked to, and one switch covers them all.
+fn vercel(compat: &mut EndpointCompat) {
+    compat.gateway_caching = GatewayCaching::Vercel;
 }
 
 fn anthropic_markers(compat: &mut EndpointCompat) {
@@ -641,6 +680,17 @@ const fn on(key: Key, apply: fn(&mut EndpointCompat)) -> EndpointRule {
     EndpointRule { key, apply }
 }
 
+/// The models OpenRouter caches only where a marker asks for it, besides
+/// Claude: its documentation names each, and says dated snapshots take none.
+const OPENROUTER_MARKED: &[&str] = &[
+    "deepseek/deepseek-v3.2",
+    "qwen/qwen3-max",
+    "qwen/qwen-plus",
+    "qwen/qwen3.6-plus",
+    "qwen/qwen3-coder-plus",
+    "qwen/qwen3-coder-flash",
+];
+
 /// The endpoint rules, applied in order; a later rule overwrites an earlier one.
 ///
 /// The model family rules come first. A model needs its reasoning sent back
@@ -662,6 +712,15 @@ const ENDPOINT_RULES: &[EndpointRule] = &[
         Key::HostAndModelPrefix("openrouter.ai", "anthropic/"),
         anthropic_markers,
     ),
+    on(
+        Key::HostAndModels("openrouter.ai", OPENROUTER_MARKED),
+        anthropic_markers,
+    ),
+    on(Key::Preset("vercel"), vercel),
+    on(Key::Host("ai-gateway.vercel.sh"), vercel),
+    on(Key::Preset("opencode"), opencode),
+    on(Key::Preset("opencode-go"), opencode),
+    on(Key::Host("opencode.ai"), opencode),
     on(Key::Preset("zai"), zai),
     on(Key::Host("api.z.ai"), zai),
     on(Key::Host("open.bigmodel.cn"), zai),
@@ -1642,6 +1701,14 @@ mod tests {
         ("chat_completions", ROUTER, "deepseek/deepseek-flash", "reasoning_replay", "reasoning_details"),
         ("chat_completions", ROUTER, "deepseek/deepseek-flash", "prompt_cache_key", "true"),
         ("chat_completions", ROUTER, "anthropic/claude-sonnet-5-5", "cache_control", "anthropic"),
+        ("openrouter", ROUTER, "qwen/qwen3-max", "cache_control", "anthropic"),
+        // A dated snapshot takes no markers.
+        ("openrouter", ROUTER, "qwen/qwen3.5-plus-02-15", "cache_control", "none"),
+        ("openrouter", ROUTER, "qwen/qwen3-max", "billed_cost", "true"),
+        ("openrouter", ROUTER, "qwen/qwen3-max", "gateway_caching", "none"),
+        ("chat_completions", Some("https://ai-gateway.vercel.sh/v1"), "zai/glm-5.3", "gateway_caching", "vercel"),
+        ("vercel", None, "zai/glm-5.3", "billed_cost", "false"),
+        ("opencode-go", None, "kimi-k3", "billed_cost", "true"),
         ("chat_completions", ROUTER, "deepseek/deepseek-flash", "cache_control", "none"),
         ("zai", None, "glm-5", "thinking_format", "zai"),
         ("glm", None, "glm-5.3", "reasoning_replay", "reasoning_content"),
@@ -1947,7 +2014,7 @@ mod tests {
             .collect();
         let named: Vec<&str> = resolution.applied.iter().map(|entry| entry.field).collect();
         assert_eq!(named, expected);
-        assert_eq!(resolution.compat_rows().len(), 19);
+        assert_eq!(resolution.compat_rows().len(), 21);
         assert_eq!(resolution.trait_rows().len(), 9);
         assert!(
             resolution

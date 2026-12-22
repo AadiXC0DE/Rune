@@ -601,6 +601,15 @@ impl Host for ChildHost<'_> {
     fn cache_key(&self) -> Option<String> {
         self.parent.cache_key()
     }
+    /// A child sends its own instructions and history, so it is a conversation
+    /// of its own.
+    fn conversation(&self) -> Option<String> {
+        let parent = self.parent.conversation()?;
+        let seq = self.seq().unwrap_or(0);
+        Some(rune_net::providers::conversation_named(&format!(
+            "{parent}/{seq}"
+        )))
+    }
     fn temperature(&self) -> Option<f64> {
         self.parent.temperature()
     }

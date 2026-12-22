@@ -46,6 +46,15 @@ Notable changes, newest first. Each entry describes what a user can observe.
   seen, because the workspace is not a git repository or is too large to compare.
 - `rune session restore --json` gives each change an `action`, `delete` or
   `restore`: what the restore does to the file.
+- OpenRouter, Vercel AI Gateway and OpenCode Zen get a session header, so a
+  conversation stays with the upstream provider that holds its prompt cache. It names
+  the session rather than the process, for OpenCode Go too: an editor's sessions no
+  longer share one, and a resumed session keeps its own.
+- Prompt caching is switched on for Claude, Qwen and MiniMax models behind Vercel AI
+  Gateway, and for the Qwen models OpenRouter caches only on request.
+- What OpenRouter and OpenCode say they charged is the cost Rune shows, records and
+  holds `--max-cost` to, instead of an estimate. `--max-cost` works with them before a
+  price list has been fetched.
 - Rune asks Ollama, LM Studio, llama.cpp, vLLM and similar servers which window they
   loaded the model with, in `rune ask`, editors and subagents as well as in a session,
   and keeps every request inside it. Ollama cuts a longer prompt without a word: such
@@ -134,6 +143,7 @@ Notable changes, newest first. Each entry describes what a user can observe.
   was missing there and in `/cost`.
 - When a command in a line needs your approval, the refusal says why, such as the file
   no checkpoint holds.
+- `provider_order` had no effect on Vercel AI Gateway, which reads it elsewhere.
 - Thinking that a local model wraps in `<think>` tags is shown as thinking. It used to
   open the answer, in `final_output` too.
 - `context = false` had no effect: `AGENTS.md` and the other instruction files were

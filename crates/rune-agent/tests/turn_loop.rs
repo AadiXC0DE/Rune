@@ -5527,6 +5527,7 @@ fn objective_estimates_count_complete_calls_and_anthropic_cache_tokens() {
                 cache_read_tokens: Some(3),
                 cache_write_tokens: Some(7),
                 reasoning_tokens: Some(2),
+                billed_micros: None,
             }),
         )
         .expect("charge caches");

@@ -1085,6 +1085,8 @@ struct AskHost<'a> {
     /// The cache routing key of every request of this run, taken from the
     /// first request's prefix.
     cache_key: std::sync::OnceLock<String>,
+    /// The name of this session for a gateway that routes by conversation.
+    conversation: String,
     settings: &'a Settings,
     /// State paths, where an overflow's bound is saved for later runs.
     paths: &'a Paths,
@@ -1396,12 +1398,9 @@ impl AskHost<'_> {
         }
     }
 
-    /// Adds one request's estimated cost to the run's spend.
+    /// Adds one request's cost to the run's spend.
     fn add_spend(&self, usage: &Usage) {
-        if let Some(cost) = self
-            .prices
-            .and_then(|prices| prices.cost_at(usage, rune_net::transport::now_timestamp()))
-        {
+        if let Some(cost) = self.step_cost(usage) {
             let mut spent = lock(&self.spent);
             *spent = Some(spent.unwrap_or(0).saturating_add(cost));
         }
@@ -1683,8 +1682,11 @@ impl Host for AskHost<'_> {
     }
 
     fn step_cost(&self, usage: &Usage) -> Option<u64> {
-        self.prices?
-            .cost_at(usage, rune_net::transport::now_timestamp())
+        rune_net::models_dev::cost_of(self.prices, usage, rune_net::transport::now_timestamp())
+    }
+
+    fn conversation(&self) -> Option<String> {
+        Some(self.conversation.clone())
     }
 
     fn cache_key(&self) -> Option<String> {
@@ -1795,10 +1797,7 @@ impl Host for AskHost<'_> {
                     finish: outcome.finish.map_or("stop", FinishReason::as_str),
                     usage: StepUsage::from(&outcome.usage),
                     cost_usd: self
-                        .prices
-                        .and_then(|prices| {
-                            prices.cost_at(&outcome.usage, rune_net::transport::now_timestamp())
-                        })
+                        .step_cost(&outcome.usage)
                         .map(rune_net::models_dev::dollars),
                     ts: jsonl_timestamp(),
                 },
@@ -2159,7 +2158,9 @@ pub fn run(
         )?;
     }
     let prices = crate::provider_setup::cached_prices(settings, paths);
-    if options.max_cost_cents.is_some() && prices.is_none() {
+    // A gateway that says what it charged needs no price list to be stopped.
+    let billed = compat.resolve(&settings.model).0.billed_cost;
+    if options.max_cost_cents.is_some() && prices.is_none() && !billed {
         return Err(RuneError::invalid_field(
             "--max-cost",
             format!(
@@ -2431,6 +2432,7 @@ pub fn run(
         ),
         None => (None, false),
     };
+    let conversation = rune_net::providers::conversation_named(session_id.as_str());
     let log = if options.no_save {
         None
     } else if let Some(unfinished) = &unfinished {
@@ -2452,6 +2454,7 @@ pub fn run(
         judge,
         effort,
         cache_key: std::sync::OnceLock::new(),
+        conversation,
         settings,
         paths,
         prefix: std::sync::Mutex::new(prefix),
@@ -2773,12 +2776,13 @@ pub fn run(
         tool_calls,
         repaired_calls: outcome.repaired_calls,
         narration,
-        cost_usd: crate::provider_setup::cached_prices(settings, paths)
-            .and_then(|prices| {
-                prices.cost_at(&priced_at_run_rates, rune_net::transport::now_timestamp())
-            })
-            .map(|cost| cost.saturating_add(helpers.other_models_cost))
-            .map(rune_net::models_dev::dollars),
+        cost_usd: rune_net::models_dev::cost_of(
+            crate::provider_setup::cached_prices(settings, paths),
+            &priced_at_run_rates,
+            rune_net::transport::now_timestamp(),
+        )
+        .map(|cost| cost.saturating_add(helpers.other_models_cost))
+        .map(rune_net::models_dev::dollars),
         context: lock(&host.last_plan).take().and_then(|plan| {
             rune_agent::tokens::context_breakdown(
                 host.dialect(),

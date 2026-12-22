@@ -81,6 +81,10 @@ pub struct Usage {
     /// Reasoning tokens, counted separately where the provider does so.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_tokens: Option<u64>,
+    /// What the gateway says it charged, in millionths of a dollar, where its
+    /// documentation says it reports that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billed_micros: Option<u64>,
 }
 
 impl Usage {
@@ -92,6 +96,7 @@ impl Usage {
             && self.cache_read_tokens.is_none()
             && self.cache_write_tokens.is_none()
             && self.reasoning_tokens.is_none()
+            && self.billed_micros.is_none()
     }
 
     /// Combines two reports by taking the larger value per field.
@@ -114,13 +119,15 @@ impl Usage {
             cache_read_tokens: max(self.cache_read_tokens, other.cache_read_tokens),
             cache_write_tokens: max(self.cache_write_tokens, other.cache_write_tokens),
             reasoning_tokens: max(self.reasoning_tokens, other.reasoning_tokens),
+            billed_micros: max(self.billed_micros, other.billed_micros),
         }
     }
 
     /// Combines the reports of two separate requests by adding each field.
     ///
     /// Every request is billed on its own, so a turn of several steps costs the
-    /// sum of them. A count neither side reported stays absent.
+    /// sum of them. A count neither side reported stays absent. A charge is kept
+    /// only while every request reported one: part of a sum is no sum.
     #[must_use]
     pub fn merge_sum(self, other: Self) -> Self {
         fn sum(a: Option<u64>, b: Option<u64>) -> Option<u64> {
@@ -136,6 +143,12 @@ impl Usage {
             cache_read_tokens: sum(self.cache_read_tokens, other.cache_read_tokens),
             cache_write_tokens: sum(self.cache_write_tokens, other.cache_write_tokens),
             reasoning_tokens: sum(self.reasoning_tokens, other.reasoning_tokens),
+            billed_micros: match (self.billed_micros, other.billed_micros) {
+                (Some(one), Some(two)) => Some(one.saturating_add(two)),
+                (one, None) if other.is_empty() => one,
+                (None, two) if self.is_empty() => two,
+                _ => None,
+            },
         }
     }
 }
@@ -457,6 +470,26 @@ mod tests {
         let merged = first.merge_max(second);
         assert_eq!(merged.input_tokens, Some(150));
         assert_eq!(merged.output_tokens, Some(10));
+    }
+
+    #[test]
+    fn a_charge_is_summed_only_while_every_request_reported_one() {
+        let billed = |micros| Usage {
+            input_tokens: Some(10),
+            billed_micros: micros,
+            ..Usage::default()
+        };
+        let both = billed(Some(3)).merge_sum(billed(Some(4)));
+        assert_eq!(both.billed_micros, Some(7));
+        assert_eq!(both.merge_sum(billed(None)).billed_micros, None);
+        // The empty total a sum starts from is not a request.
+        let started = Usage::default().merge_sum(billed(Some(3)));
+        assert_eq!(started.billed_micros, Some(3));
+        assert_eq!(started.merge_sum(Usage::default()).billed_micros, Some(3));
+        assert_eq!(
+            billed(Some(3)).merge_max(billed(Some(3))).billed_micros,
+            Some(3)
+        );
     }
 
     #[test]

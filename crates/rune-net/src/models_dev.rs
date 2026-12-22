@@ -113,6 +113,19 @@ impl PeakSchedule {
     }
 }
 
+/// Returns what one request cost, in millionths of a dollar: what the gateway
+/// says it charged, else an estimate from the published prices.
+///
+/// Absent when neither is known.
+#[must_use]
+pub fn cost_of(
+    prices: Option<Prices>,
+    usage: &crate::stream::Usage,
+    at: jiff::Timestamp,
+) -> Option<u64> {
+    usage.billed_micros.or_else(|| prices?.cost_at(usage, at))
+}
+
 impl Prices {
     /// Returns the cost of one request's usage in millionths of a dollar.
     ///
@@ -208,7 +221,12 @@ pub fn dollars(micro: u64) -> String {
 
 /// Reads a price in dollars per million tokens as millionths of a dollar.
 fn micro_price(value: Option<&serde_json::Value>) -> Option<u64> {
-    let dollars = value?.as_f64()?;
+    micros(value?.as_f64()?)
+}
+
+/// Returns an amount in dollars as millionths of a dollar, or `None` for one no
+/// price or charge can have.
+pub(crate) fn micros(dollars: f64) -> Option<u64> {
     if !dollars.is_finite() || dollars < 0.0 {
         return None;
     }
