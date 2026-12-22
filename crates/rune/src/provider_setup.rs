@@ -15,6 +15,7 @@ use rune_net::auth::{self, CredentialSource};
 use rune_net::catalog::{Catalog, CatalogSource, ModelMetadata};
 use rune_net::error::{FailureKind, NetError, NetResult};
 use rune_net::providers;
+pub use rune_net::providers::{dialect_for, endpoint};
 
 use crate::config_edit;
 use crate::config_lines::Edit;
@@ -434,16 +435,6 @@ pub fn catalog_for(settings: &Settings) -> Catalog {
             .push(ModelMetadata::new(settings.model.clone()));
     }
     catalog
-}
-
-/// Selects the wire dialect used for this provider's requests and diagnostics.
-pub fn dialect_for(provider: &Provider) -> Box<dyn rune_net::provider::Provider> {
-    match provider.dialect() {
-        "anthropic" => Box::new(rune_net::anthropic::Anthropic),
-        "responses" => Box::new(rune_net::responses::Responses),
-        "gemini" => Box::new(rune_net::gemini::Gemini),
-        _ => Box::new(rune_net::chat_completions::ChatCompletions),
-    }
 }
 
 /// Checks configured controls without creating a conversation or using credentials.
@@ -1094,62 +1085,6 @@ pub fn inherited_endpoint(
     configured_url.map(str::to_owned)
 }
 
-/// Returns how a provider expects its credential to be presented.
-///
-/// Anthropic reads the key from its own header and refuses a bearer token for
-/// it. Gemini uses `x-goog-api-key`; other dialects take a bearer token.
-#[must_use]
-pub const fn auth_style(provider: &Provider) -> rune_net::transport::AuthStyle {
-    match provider {
-        Provider::Anthropic => rune_net::transport::AuthStyle::ApiKeyHeader,
-        Provider::Gemini => rune_net::transport::AuthStyle::GoogleApiKeyHeader,
-        _ => rune_net::transport::AuthStyle::Bearer,
-    }
-}
-
-/// Builds the endpoint a request is sent to, with the headers its provider needs.
-///
-/// A provider that routes by conversation or asks its clients to identify
-/// themselves states that in the provider table, so the headers are applied here
-/// rather than at each call site. A caller that builds its own endpoint would
-/// otherwise reach the provider without them and be refused. The credential is
-/// presented the way [`auth_style`] says, for the same reason. The user's
-/// `configured` headers follow, so a value for a required name replaces it.
-#[must_use]
-pub fn endpoint(
-    provider: &Provider,
-    base_url: &str,
-    credential: &str,
-    offline: bool,
-    configured: &[(String, String)],
-) -> rune_net::transport::Endpoint {
-    let name = provider.as_str();
-    let mut endpoint =
-        rune_net::transport::Endpoint::new(base_url.to_owned(), credential.to_owned())
-            .with_auth(auth_style(provider))
-            .offline(offline);
-    for (header, value) in providers::lookup(name)
-        .map(|entry| entry.required_headers)
-        .unwrap_or_default()
-    {
-        if !configured
-            .iter()
-            .any(|(own, _)| own.eq_ignore_ascii_case(header))
-        {
-            let value = if *value == providers::CONVERSATION {
-                providers::conversation_id()
-            } else {
-                value
-            };
-            endpoint = endpoint.with_header(*header, value);
-        }
-    }
-    for (header, value) in configured {
-        endpoint = endpoint.with_header(header.clone(), value.clone());
-    }
-    endpoint
-}
-
 /// Resolves the endpoint a connection should use.
 pub fn resolve_endpoint(provider: &Provider, configured: Option<&str>) -> Result<String> {
     let url = configured
@@ -1191,6 +1126,7 @@ pub fn provider_head_timeout_ms(settings: &Settings) -> Option<u64> {
 mod tests {
     use super::*;
     use rune_core::config::Provider;
+    use rune_net::providers::auth_style;
 
     /// A settings value for a provider, with no network permitted.
     fn offline_settings(provider: &str) -> Settings {

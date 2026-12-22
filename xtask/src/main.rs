@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 mod fixture;
+mod live;
 mod macos;
 mod site;
 mod windows;
@@ -120,6 +121,7 @@ fn main() -> ExitCode {
         "site" => site(),
         "verify-web" => verify_web(&extra),
         "fixture" => fixture::run(&extra),
+        "live-models" => live::run(&extra),
         "help" | "--help" | "-h" => {
             print_help();
             Ok(())
@@ -168,6 +170,9 @@ fn print_help() {
         "  verify-web  fail unless the generated site and site/demo/rune.wasm match their sources"
     );
     println!("  fixture  copy one traced provider exchange into a conformance fixture");
+    println!(
+        "  live-models  before a release: one tiny paid request to each model Rune picks itself"
+    );
     println!();
     println!(
         "  release takes: cargo xtask release <channel> [version] [target] [--sign-identity <certificate SHA-1>]"
@@ -177,6 +182,7 @@ fn print_help() {
     );
     println!("  benchmark takes: cargo xtask benchmark <executable-path>");
     println!("  fixture takes: cargo xtask fixture <trace-dir> <name> [--pair NNNN]");
+    println!("  live-models takes: cargo xtask live-models [--yes] [--only <provider>]...");
     println!();
     print_budget_help();
 }

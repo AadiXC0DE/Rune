@@ -2314,6 +2314,16 @@ cargo xtask gate       # the above plus the size and startup budgets
 `gate` checks formatting and lint first, then the size and startup budgets,
 then the workspace tests. A failed step stops the gate immediately.
 
+Before a release, `cargo xtask live-models` sends one tiny request to every model
+Rune picks on its own, the preset defaults and the reviewers, whose vendor's key is
+exported, and skips the rest by name. A vendor can change what a new model version
+accepts without notice, and only the vendor can say so. The requests are shaped as
+Rune shapes them, list one tool, ask for the least reasoning the model takes and for
+at most 64 tokens back. The task first states the most they can cost together, from
+the published prices, refuses to start above five cents, and sends nothing without
+`--yes`; `--only <provider>` narrows it. It exits 1 when a vendor refuses. It does not
+run in CI and never prints a key.
+
 `budget` reports raw process latency for `--version` and `--help`, including
 minimum-of-31, median and p95 (nearest rank, the 30th sorted sample). Each run
 measures wall time from process spawn through exit with stdout and stderr discarded.

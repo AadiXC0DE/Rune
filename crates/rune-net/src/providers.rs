@@ -504,6 +504,72 @@ pub fn key_variable(name: &str) -> Option<&'static str> {
         .or_else(|| crate::auth::default_variables(name).first().copied())
 }
 
+/// Selects the wire dialect used for this provider's requests and diagnostics.
+#[must_use]
+pub fn dialect_for(provider: &Provider) -> Box<dyn crate::provider::Provider> {
+    match provider.dialect() {
+        "anthropic" => Box::new(crate::anthropic::Anthropic),
+        "responses" => Box::new(crate::responses::Responses),
+        "gemini" => Box::new(crate::gemini::Gemini),
+        _ => Box::new(crate::chat_completions::ChatCompletions),
+    }
+}
+
+/// Returns how a provider expects its credential to be presented.
+///
+/// Anthropic reads the key from its own header and refuses a bearer token for
+/// it. Gemini uses `x-goog-api-key`; other dialects take a bearer token.
+#[must_use]
+pub const fn auth_style(provider: &Provider) -> crate::transport::AuthStyle {
+    match provider {
+        Provider::Anthropic => crate::transport::AuthStyle::ApiKeyHeader,
+        Provider::Gemini => crate::transport::AuthStyle::GoogleApiKeyHeader,
+        _ => crate::transport::AuthStyle::Bearer,
+    }
+}
+
+/// Builds the endpoint a request is sent to, with the headers its provider needs.
+///
+/// A provider that routes by conversation or asks its clients to identify
+/// themselves states that in the provider table, so the headers are applied here
+/// rather than at each call site. A caller that builds its own endpoint would
+/// otherwise reach the provider without them and be refused. The credential is
+/// presented the way [`auth_style`] says, for the same reason. The user's
+/// `configured` headers follow, so a value for a required name replaces it.
+#[must_use]
+pub fn endpoint(
+    provider: &Provider,
+    base_url: &str,
+    credential: &str,
+    offline: bool,
+    configured: &[(String, String)],
+) -> crate::transport::Endpoint {
+    let name = provider.as_str();
+    let mut endpoint = crate::transport::Endpoint::new(base_url.to_owned(), credential.to_owned())
+        .with_auth(auth_style(provider))
+        .offline(offline);
+    for (header, value) in lookup(name)
+        .map(|entry| entry.required_headers)
+        .unwrap_or_default()
+    {
+        if !configured
+            .iter()
+            .any(|(own, _)| own.eq_ignore_ascii_case(header))
+        {
+            let value = if *value == CONVERSATION {
+                conversation_id()
+            } else {
+                value
+            };
+            endpoint = endpoint.with_header(*header, value);
+        }
+    }
+    for (header, value) in configured {
+        endpoint = endpoint.with_header(header.clone(), value.clone());
+    }
+    endpoint
+}
+
 /// Renders the providers a user can connect.
 ///
 /// Each line names the provider and what it needs, so a user can choose without
