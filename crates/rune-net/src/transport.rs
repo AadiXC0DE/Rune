@@ -1219,6 +1219,23 @@ const MAX_LISTING_PAGES: usize = 50;
 /// models sends about a megabyte.
 const MAX_LISTING_BYTES: u64 = 8 * 1024 * 1024;
 
+/// Returns whether something accepts connections at a loopback URL.
+///
+/// The connection is closed again without a byte being sent, so this says that
+/// a server is running and nothing about which. Any other address is not tried.
+#[cfg(not(target_family = "wasm"))]
+#[must_use]
+pub fn is_listening(url: &str, wait: Duration) -> bool {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split('/').next().unwrap_or(rest);
+    authority
+        .parse::<std::net::SocketAddr>()
+        .is_ok_and(|address| {
+            address.ip().is_loopback()
+                && std::net::TcpStream::connect_timeout(&address, wait).is_ok()
+        })
+}
+
 /// Returns the query that asks for the page after this one, when there is one:
 /// `after_id` from Anthropic's `last_id`, or `pageToken` from Gemini's
 /// `nextPageToken`.
@@ -3528,6 +3545,23 @@ mod tests {
         }
         assert!(!is_loopback_url("https://api.deepseek.com"));
         assert!(!is_loopback_url("http://127.0.0.1.example.com/v1"));
+    }
+
+    #[test]
+    fn a_local_server_is_noticed_without_sending_it_anything() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        let url = format!("http://{address}/v1");
+        let wait = Duration::from_secs(5);
+        assert!(is_listening(&url, wait));
+        let (mut stream, _) = listener.accept().expect("the connection");
+        let mut sent = Vec::new();
+        stream.read_to_end(&mut sent).expect("read");
+        assert_eq!(sent, Vec::<u8>::new());
+        drop(stream);
+        drop(listener);
+        assert!(!is_listening(&url, Duration::from_millis(250)));
+        assert!(!is_listening("http://192.0.2.1:80/v1", wait));
     }
 
     #[test]

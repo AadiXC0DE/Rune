@@ -358,7 +358,7 @@ fn providers_page(reference: &Value) -> Result<Page, String> {
         let name = text(preset, "name")?;
         blocks.push(Block::Heading(2, name.to_owned()));
         blocks.push(Block::Para(format!(
-            "{}. Dialect: `{}`. {}.",
+            "You need {}. Dialect: `{}`. {}.",
             text(preset, "label")?,
             text(preset, "dialect")?,
             text(preset, "notes")?
@@ -371,6 +371,9 @@ fn providers_page(reference: &Value) -> Result<Page, String> {
         }
         if let Some(variable) = preset.get("key_variable").and_then(Value::as_str) {
             facts.push(format!("Key variable: `{variable}`."));
+        }
+        if let Some(model) = preset.get("default_model").and_then(Value::as_str) {
+            facts.push(format!("Starts on: `{model}`, until you choose a model."));
         }
         if preset.get("anonymous").and_then(Value::as_bool) == Some(true) {
             facts.push("No key: the server is reached on this machine only.".to_owned());

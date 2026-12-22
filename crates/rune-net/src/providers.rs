@@ -50,6 +50,14 @@ pub struct KnownProvider {
     /// `None` where the endpoint serves models nobody can name in advance, so
     /// the session model reviews instead.
     pub review_model: Option<&'static str>,
+    /// Model a new connection starts on when the user has not chosen one.
+    ///
+    /// The one place to change when a vendor moves on: a current general model
+    /// that calls tools, spelled as the endpoint lists it, which is also its key
+    /// in the published catalog. An account that does not list it gets the first
+    /// listed model that takes tools instead. `None` only where the endpoint
+    /// serves whatever its operator installed.
+    pub default_model: Option<&'static str>,
     /// Key of this provider in the published models.dev catalog.
     ///
     /// `None` where the endpoint serves whatever its operator installed, so no
@@ -126,163 +134,176 @@ impl KnownProvider {
 pub const KNOWN_PROVIDERS: &[KnownProvider] = &[
     KnownProvider {
         name: "anthropic",
-        summary: "Anthropic Messages API",
+        summary: "an Anthropic API key (Claude models)",
         base_url: Some("https://api.anthropic.com"),
         key_variable: Some("ANTHROPIC_API_KEY"),
         credential: CredentialKind::ApiKey,
         implemented: true,
         required_headers: &[],
         review_model: Some("claude-haiku-5-5"),
+        default_model: Some("claude-sonnet-5-6"),
         models_dev_key: Some("anthropic"),
         group: ProviderGroup::Direct,
     },
     KnownProvider {
         name: "openai",
-        summary: "OpenAI Responses API",
+        summary: "an OpenAI API key (GPT models)",
         base_url: Some("https://api.openai.com/v1"),
         key_variable: Some("OPENAI_API_KEY"),
         credential: CredentialKind::ApiKey,
         implemented: true,
         required_headers: &[],
         review_model: Some("gpt-6-luna"),
+        default_model: Some("gpt-6.1-sol"),
         models_dev_key: Some("openai"),
         group: ProviderGroup::Direct,
     },
     KnownProvider {
         name: "gemini",
-        summary: "Google Gemini Generate Content API",
+        summary: "a Google Gemini API key",
         base_url: Some("https://generativelanguage.googleapis.com/v1beta"),
         key_variable: Some("GEMINI_API_KEY"),
         credential: CredentialKind::ApiKey,
         implemented: true,
         required_headers: &[],
         review_model: Some("gemini-3.5-flash-lite"),
+        default_model: Some("gemini-3.8-flash"),
         models_dev_key: Some("google"),
         group: ProviderGroup::Direct,
     },
     KnownProvider {
         name: "deepseek",
-        summary: "DeepSeek API, OpenAI-compatible",
+        summary: "a DeepSeek API key",
         base_url: Some("https://api.deepseek.com"),
         key_variable: Some("DEEPSEEK_API_KEY"),
         credential: CredentialKind::ApiKey,
         implemented: true,
         required_headers: &[],
         review_model: Some("deepseek-flash"),
+        default_model: Some("deepseek-flash"),
         models_dev_key: Some("deepseek"),
         group: ProviderGroup::Direct,
     },
     KnownProvider {
         name: "zai",
-        summary: "Z.ai GLM models, OpenAI-compatible",
+        summary: "a Z.ai API key (GLM models)",
         base_url: Some("https://api.z.ai/api/paas/v4"),
         key_variable: Some("ZAI_API_KEY"),
         credential: CredentialKind::ApiKey,
         implemented: true,
         required_headers: &[],
         review_model: None,
+        default_model: Some("glm-5.3"),
         models_dev_key: Some("zai"),
         group: ProviderGroup::Direct,
     },
     KnownProvider {
         name: "moonshot",
-        summary: "Moonshot Kimi models, OpenAI-compatible",
+        summary: "a Moonshot AI API key (Kimi models)",
         base_url: Some("https://api.moonshot.ai/v1"),
         key_variable: Some("MOONSHOT_API_KEY"),
         credential: CredentialKind::ApiKey,
         implemented: true,
         required_headers: &[],
         review_model: None,
+        default_model: Some("kimi-k3.1-pro"),
         models_dev_key: Some("moonshotai"),
         group: ProviderGroup::Direct,
     },
     KnownProvider {
         name: "minimax",
-        summary: "MiniMax models, OpenAI-compatible",
+        summary: "a MiniMax API key",
         base_url: Some("https://api.minimax.io/v1"),
         key_variable: Some("MINIMAX_API_KEY"),
         credential: CredentialKind::ApiKey,
         implemented: true,
         required_headers: &[],
         review_model: None,
+        default_model: Some("MiniMax-M3.1-Flash"),
         models_dev_key: Some("minimax"),
         group: ProviderGroup::Direct,
     },
     KnownProvider {
         name: "xai",
-        summary: "xAI Grok models, OpenAI-compatible",
+        summary: "an xAI API key (Grok models)",
         base_url: Some("https://api.x.ai/v1"),
         key_variable: Some("XAI_API_KEY"),
         credential: CredentialKind::ApiKey,
         implemented: true,
         required_headers: &[],
         review_model: None,
+        default_model: Some("grok-4.7"),
         models_dev_key: Some("xai"),
         group: ProviderGroup::Direct,
     },
     KnownProvider {
         name: "groq",
-        summary: "Groq hosted open models, OpenAI-compatible",
+        summary: "a Groq API key (open models)",
         base_url: Some("https://api.groq.com/openai/v1"),
         key_variable: Some("GROQ_API_KEY"),
         credential: CredentialKind::ApiKey,
         implemented: true,
         required_headers: &[],
         review_model: None,
+        default_model: Some("openai/gpt-oss-120b"),
         models_dev_key: Some("groq"),
         group: ProviderGroup::Direct,
     },
     KnownProvider {
         name: "mistral",
-        summary: "Mistral models, OpenAI-compatible",
+        summary: "a Mistral API key",
         base_url: Some("https://api.mistral.ai/v1"),
         key_variable: Some("MISTRAL_API_KEY"),
         credential: CredentialKind::ApiKey,
         implemented: true,
         required_headers: &[],
         review_model: None,
+        default_model: Some("mistral-large-latest"),
         models_dev_key: Some("mistral"),
         group: ProviderGroup::Direct,
     },
     KnownProvider {
         name: "openrouter",
-        summary: "OpenRouter, many vendors behind one key",
+        summary: "an OpenRouter API key (models from many vendors)",
         base_url: Some("https://openrouter.ai/api/v1"),
         key_variable: Some("OPENROUTER_API_KEY"),
         credential: CredentialKind::ApiKey,
         implemented: true,
         required_headers: &[],
         review_model: None,
+        default_model: Some("anthropic/claude-sonnet-5.5"),
         models_dev_key: Some("openrouter"),
         group: ProviderGroup::Gateway,
     },
     KnownProvider {
         name: "vercel",
-        summary: "Vercel AI Gateway, OpenAI-compatible route",
+        summary: "a Vercel AI Gateway API key (models from many vendors)",
         base_url: Some("https://ai-gateway.vercel.sh/v1"),
         key_variable: Some("AI_GATEWAY_API_KEY"),
         credential: CredentialKind::ApiKey,
         implemented: true,
         required_headers: &[],
         review_model: None,
+        default_model: Some("anthropic/claude-sonnet-5.5"),
         models_dev_key: Some("vercel"),
         group: ProviderGroup::Gateway,
     },
     KnownProvider {
         name: "opencode",
-        summary: "OpenCode Zen, pay-per-use over the OpenAI-compatible route",
+        summary: "an OpenCode Zen API key, paid per use",
         base_url: Some("https://opencode.ai/zen/v1"),
         key_variable: Some("OPENCODE_API_KEY"),
         credential: CredentialKind::ApiKey,
         implemented: true,
         required_headers: &[("user-agent", USER_AGENT)],
         review_model: None,
+        default_model: Some("kimi-k3.1-pro"),
         models_dev_key: Some("opencode"),
         group: ProviderGroup::Gateway,
     },
     KnownProvider {
         name: "opencode-go",
-        summary: "OpenCode Go, a subscription over the OpenAI-compatible route",
+        summary: "an OpenCode Go subscription and its API key",
         base_url: Some("https://opencode.ai/zen/go/v1"),
         key_variable: Some("OPENCODE_API_KEY"),
         credential: CredentialKind::ApiKey,
@@ -295,54 +316,59 @@ pub const KNOWN_PROVIDERS: &[KnownProvider] = &[
             ("x-opencode-session", CONVERSATION),
         ],
         review_model: None,
+        default_model: Some("kimi-k3.1-pro"),
         models_dev_key: Some("opencode-go"),
         group: ProviderGroup::Gateway,
     },
     KnownProvider {
         name: "chat_completions",
-        summary: "Any OpenAI-compatible Chat Completions endpoint",
+        summary: "the address of any other OpenAI-compatible service",
         base_url: None,
         key_variable: Some("OPENAI_API_KEY"),
         credential: CredentialKind::ApiKey,
         implemented: true,
         required_headers: &[],
         review_model: None,
+        default_model: None,
         models_dev_key: None,
         group: ProviderGroup::Compatible,
     },
     KnownProvider {
         name: "ollama",
-        summary: "Local Ollama models, native discovery and Chat Completions requests",
+        summary: "Ollama running on this machine",
         base_url: Some("http://127.0.0.1:11434/v1"),
         key_variable: None,
         credential: CredentialKind::AnonymousLoopback,
         implemented: true,
         required_headers: &[],
         review_model: None,
+        default_model: None,
         models_dev_key: None,
         group: ProviderGroup::Local,
     },
     KnownProvider {
         name: "lmstudio",
-        summary: "Local LM Studio server",
+        summary: "LM Studio running on this machine",
         base_url: Some("http://127.0.0.1:1234/v1"),
         key_variable: None,
         credential: CredentialKind::AnonymousLoopback,
         implemented: true,
         required_headers: &[],
         review_model: None,
+        default_model: None,
         models_dev_key: None,
         group: ProviderGroup::Local,
     },
     KnownProvider {
         name: "llamacpp",
-        summary: "Local llama.cpp server",
+        summary: "llama.cpp (llama-server) running on this machine",
         base_url: Some("http://127.0.0.1:8080/v1"),
         key_variable: None,
         credential: CredentialKind::AnonymousLoopback,
         implemented: true,
         required_headers: &[],
         review_model: None,
+        default_model: None,
         models_dev_key: None,
         group: ProviderGroup::Local,
     },
@@ -388,6 +414,39 @@ pub fn aliases(name: &str) -> &'static [&'static str] {
         "llamacpp" => &["llama.cpp", "llama-server"],
         _ => &[],
     }
+}
+
+/// Returns the presets whose name or alias resembles an unknown one, nearest
+/// first and at most three.
+///
+/// A name resembles another when it is a likely misspelling of it, or is the
+/// start of it.
+#[must_use]
+pub fn similar(name: &str) -> Vec<&'static str> {
+    let wanted = name.trim().to_ascii_lowercase();
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    let mut found: Vec<(usize, &'static str)> = KNOWN_PROVIDERS
+        .iter()
+        .filter_map(|entry| {
+            std::iter::once(entry.name)
+                .chain(aliases(entry.name).iter().copied())
+                .filter_map(|known| {
+                    if wanted.len() >= 3 && known.starts_with(&wanted) {
+                        return Some(0);
+                    }
+                    // Two edits turn a two-letter alias into anything, so
+                    // half of a short name has to survive.
+                    rune_core::config::typo_distance(&wanted, known)
+                        .filter(|distance| distance.saturating_mul(2) <= known.len())
+                })
+                .min()
+                .map(|distance| (distance, entry.name))
+        })
+        .collect();
+    found.sort_by_key(|(distance, _)| *distance);
+    found.into_iter().take(3).map(|(_, name)| name).collect()
 }
 
 /// Returns the endpoint of a known provider, when it has one.
@@ -665,6 +724,56 @@ mod tests {
         }
     }
 
+    /// Every id of the published catalog's entries for the presets, cut down to
+    /// the models named here; refresh it together with a `default_model`.
+    const CATALOG: &str = include_str!("../tests/fixtures/models_dev/presets.json");
+
+    #[test]
+    fn every_preset_with_known_models_has_a_default_that_calls_tools() {
+        for entry in KNOWN_PROVIDERS {
+            let Some(key) = entry.models_dev_key else {
+                assert_eq!(entry.default_model, None, "{}", entry.name);
+                continue;
+            };
+            let model = entry
+                .default_model
+                .unwrap_or_else(|| panic!("{} has no default model", entry.name));
+            let listed = crate::models_dev::parse(CATALOG, key)
+                .unwrap_or_else(|| panic!("the catalog has no {key}"));
+            let described = listed
+                .get(model)
+                .unwrap_or_else(|| panic!("{key} does not list {model}"));
+            assert_eq!(described.tools, Some(true), "{key} {model}");
+            assert!(described.context.is_some(), "{key} {model}");
+        }
+    }
+
+    #[test]
+    fn a_choice_says_what_the_user_has_rather_than_a_protocol() {
+        for entry in KNOWN_PROVIDERS {
+            for jargon in ["Messages API", "Responses", "Generate Content", "route"] {
+                assert!(
+                    !entry.summary.contains(jargon),
+                    "{}: {}",
+                    entry.name,
+                    entry.summary
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_mistyped_name_finds_the_ones_it_resembles() {
+        assert_eq!(similar("antropic"), ["anthropic"]);
+        assert_eq!(similar("open-router"), ["openrouter"]);
+        assert_eq!(similar("openia").first(), Some(&"openai"));
+        assert_eq!(similar("deep"), ["deepseek"]);
+        assert_eq!(similar("Grock"), ["xai", "groq"]);
+        assert!(similar("foo").is_empty(), "{:?}", similar("foo"));
+        assert!(similar("nosuch").is_empty(), "{:?}", similar("nosuch"));
+        assert!(similar("").is_empty());
+    }
+
     #[test]
     fn choices_are_grouped_and_numbered() {
         let rendered = render_choices();
@@ -688,7 +797,7 @@ mod tests {
         assert!(at.windows(2).all(|pair| pair[0] < pair[1]), "{rendered}");
 
         assert!(
-            rendered.contains("  1. anthropic    Anthropic Messages API\n"),
+            rendered.contains("  1. anthropic    an Anthropic API key (Claude models)\n"),
             "{rendered}"
         );
         assert!(
@@ -698,10 +807,13 @@ mod tests {
         assert!(rendered.contains("\n  4. deepseek "), "{rendered}");
         assert!(rendered.contains("\n 11. openrouter   "), "{rendered}");
         assert!(
-            rendered.contains("\n 15. chat_completions  Any"),
+            rendered.contains("\n 15. chat_completions  the address"),
             "{rendered}"
         );
-        assert!(rendered.contains("\n 16. ollama       Local"), "{rendered}");
+        assert!(
+            rendered.contains("\n 16. ollama       Ollama running"),
+            "{rendered}"
+        );
         assert!(rendered.contains("\n 18. llamacpp "), "{rendered}");
 
         for (position, entry) in KNOWN_PROVIDERS.iter().enumerate() {

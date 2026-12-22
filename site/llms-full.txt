@@ -507,7 +507,7 @@ Each preset names an endpoint and the variable its key is read from. `rune conne
 
 ## anthropic
 
-Anthropic Messages API. Dialect: `anthropic`. Direct from the model vendor; API key.
+You need an Anthropic API key (Claude models). Dialect: `anthropic`. Direct from the model vendor; API key.
 
 ```text
 rune connect anthropic
@@ -515,6 +515,7 @@ rune connect anthropic
 
 - Endpoint: `https://api.anthropic.com`.
 - Key variable: `ANTHROPIC_API_KEY`.
+- Starts on: `claude-sonnet-5-6`, until you choose a model.
 
 ```text
 provider = "anthropic"
@@ -525,7 +526,7 @@ anthropic = "<model id>"
 
 ## openai
 
-OpenAI Responses API. Dialect: `responses`. Direct from the model vendor; API key.
+You need an OpenAI API key (GPT models). Dialect: `responses`. Direct from the model vendor; API key.
 
 ```text
 rune connect openai
@@ -533,6 +534,7 @@ rune connect openai
 
 - Endpoint: `https://api.openai.com/v1`.
 - Key variable: `OPENAI_API_KEY`.
+- Starts on: `gpt-6.1-sol`, until you choose a model.
 
 ```text
 provider = "openai"
@@ -543,7 +545,7 @@ openai = "<model id>"
 
 ## gemini
 
-Google Gemini Generate Content API. Dialect: `gemini`. Direct from the model vendor; API key.
+You need a Google Gemini API key. Dialect: `gemini`. Direct from the model vendor; API key.
 
 ```text
 rune connect gemini
@@ -551,6 +553,7 @@ rune connect gemini
 
 - Endpoint: `https://generativelanguage.googleapis.com/v1beta`.
 - Key variable: `GEMINI_API_KEY`.
+- Starts on: `gemini-3.8-flash`, until you choose a model.
 
 ```text
 provider = "gemini"
@@ -561,7 +564,7 @@ gemini = "<model id>"
 
 ## deepseek
 
-DeepSeek API, OpenAI-compatible. Dialect: `chat_completions`. Direct from the model vendor; API key.
+You need a DeepSeek API key. Dialect: `chat_completions`. Direct from the model vendor; API key.
 
 ```text
 rune connect deepseek
@@ -569,6 +572,7 @@ rune connect deepseek
 
 - Endpoint: `https://api.deepseek.com`.
 - Key variable: `DEEPSEEK_API_KEY`.
+- Starts on: `deepseek-flash`, until you choose a model.
 
 ```text
 provider = "deepseek"
@@ -579,7 +583,7 @@ deepseek = "<model id>"
 
 ## zai
 
-Z.ai GLM models, OpenAI-compatible. Dialect: `chat_completions`. Direct from the model vendor; API key.
+You need a Z.ai API key (GLM models). Dialect: `chat_completions`. Direct from the model vendor; API key.
 
 ```text
 rune connect zai
@@ -587,6 +591,7 @@ rune connect zai
 
 - Endpoint: `https://api.z.ai/api/paas/v4`.
 - Key variable: `ZAI_API_KEY`.
+- Starts on: `glm-5.3`, until you choose a model.
 
 ```text
 provider = "zai"
@@ -597,7 +602,7 @@ zai = "<model id>"
 
 ## moonshot
 
-Moonshot Kimi models, OpenAI-compatible. Dialect: `chat_completions`. Direct from the model vendor; API key.
+You need a Moonshot AI API key (Kimi models). Dialect: `chat_completions`. Direct from the model vendor; API key.
 
 ```text
 rune connect moonshot
@@ -605,6 +610,7 @@ rune connect moonshot
 
 - Endpoint: `https://api.moonshot.ai/v1`.
 - Key variable: `MOONSHOT_API_KEY`.
+- Starts on: `kimi-k3.1-pro`, until you choose a model.
 
 ```text
 provider = "moonshot"
@@ -615,7 +621,7 @@ moonshot = "<model id>"
 
 ## minimax
 
-MiniMax models, OpenAI-compatible. Dialect: `chat_completions`. Direct from the model vendor; API key.
+You need a MiniMax API key. Dialect: `chat_completions`. Direct from the model vendor; API key.
 
 ```text
 rune connect minimax
@@ -623,6 +629,7 @@ rune connect minimax
 
 - Endpoint: `https://api.minimax.io/v1`.
 - Key variable: `MINIMAX_API_KEY`.
+- Starts on: `MiniMax-M3.1-Flash`, until you choose a model.
 
 ```text
 provider = "minimax"
@@ -633,7 +640,7 @@ minimax = "<model id>"
 
 ## xai
 
-xAI Grok models, OpenAI-compatible. Dialect: `chat_completions`. Direct from the model vendor; API key.
+You need an xAI API key (Grok models). Dialect: `chat_completions`. Direct from the model vendor; API key.
 
 ```text
 rune connect xai
@@ -641,6 +648,7 @@ rune connect xai
 
 - Endpoint: `https://api.x.ai/v1`.
 - Key variable: `XAI_API_KEY`.
+- Starts on: `grok-4.7`, until you choose a model.
 
 ```text
 provider = "xai"
@@ -651,7 +659,7 @@ xai = "<model id>"
 
 ## groq
 
-Groq hosted open models, OpenAI-compatible. Dialect: `chat_completions`. Direct from the model vendor; API key.
+You need a Groq API key (open models). Dialect: `chat_completions`. Direct from the model vendor; API key.
 
 ```text
 rune connect groq
@@ -659,6 +667,7 @@ rune connect groq
 
 - Endpoint: `https://api.groq.com/openai/v1`.
 - Key variable: `GROQ_API_KEY`.
+- Starts on: `openai/gpt-oss-120b`, until you choose a model.
 
 ```text
 provider = "groq"
@@ -669,7 +678,7 @@ groq = "<model id>"
 
 ## mistral
 
-Mistral models, OpenAI-compatible. Dialect: `chat_completions`. Direct from the model vendor; API key.
+You need a Mistral API key. Dialect: `chat_completions`. Direct from the model vendor; API key.
 
 ```text
 rune connect mistral
@@ -677,6 +686,7 @@ rune connect mistral
 
 - Endpoint: `https://api.mistral.ai/v1`.
 - Key variable: `MISTRAL_API_KEY`.
+- Starts on: `mistral-large-latest`, until you choose a model.
 
 ```text
 provider = "mistral"
@@ -687,7 +697,7 @@ mistral = "<model id>"
 
 ## openrouter
 
-OpenRouter, many vendors behind one key. Dialect: `chat_completions`. Gateways; API key.
+You need an OpenRouter API key (models from many vendors). Dialect: `chat_completions`. Gateways; API key.
 
 ```text
 rune connect openrouter
@@ -695,6 +705,7 @@ rune connect openrouter
 
 - Endpoint: `https://openrouter.ai/api/v1`.
 - Key variable: `OPENROUTER_API_KEY`.
+- Starts on: `anthropic/claude-sonnet-5.5`, until you choose a model.
 
 ```text
 provider = "openrouter"
@@ -705,7 +716,7 @@ openrouter = "<model id>"
 
 ## vercel
 
-Vercel AI Gateway, OpenAI-compatible route. Dialect: `chat_completions`. Gateways; API key.
+You need a Vercel AI Gateway API key (models from many vendors). Dialect: `chat_completions`. Gateways; API key.
 
 ```text
 rune connect vercel
@@ -713,6 +724,7 @@ rune connect vercel
 
 - Endpoint: `https://ai-gateway.vercel.sh/v1`.
 - Key variable: `AI_GATEWAY_API_KEY`.
+- Starts on: `anthropic/claude-sonnet-5.5`, until you choose a model.
 
 ```text
 provider = "vercel"
@@ -723,7 +735,7 @@ vercel = "<model id>"
 
 ## opencode
 
-OpenCode Zen, pay-per-use over the OpenAI-compatible route. Dialect: `chat_completions`. Gateways; API key.
+You need an OpenCode Zen API key, paid per use. Dialect: `chat_completions`. Gateways; API key.
 
 ```text
 rune connect opencode
@@ -731,6 +743,7 @@ rune connect opencode
 
 - Endpoint: `https://opencode.ai/zen/v1`.
 - Key variable: `OPENCODE_API_KEY`.
+- Starts on: `kimi-k3.1-pro`, until you choose a model.
 
 ```text
 provider = "opencode"
@@ -741,7 +754,7 @@ opencode = "<model id>"
 
 ## opencode-go
 
-OpenCode Go, a subscription over the OpenAI-compatible route. Dialect: `chat_completions`. Gateways; API key.
+You need an OpenCode Go subscription and its API key. Dialect: `chat_completions`. Gateways; API key.
 
 ```text
 rune connect opencode-go
@@ -749,6 +762,7 @@ rune connect opencode-go
 
 - Endpoint: `https://opencode.ai/zen/go/v1`.
 - Key variable: `OPENCODE_API_KEY`.
+- Starts on: `kimi-k3.1-pro`, until you choose a model.
 
 ```text
 provider = "opencode-go"
@@ -759,7 +773,7 @@ opencode-go = "<model id>"
 
 ## chat_completions
 
-Any OpenAI-compatible Chat Completions endpoint. Dialect: `chat_completions`. Any compatible endpoint; API key.
+You need the address of any other OpenAI-compatible service. Dialect: `chat_completions`. Any compatible endpoint; API key.
 
 ```text
 rune connect chat_completions
@@ -778,7 +792,7 @@ chat_completions = "<model id>"
 
 ## ollama
 
-Local Ollama models, native discovery and Chat Completions requests. Dialect: `chat_completions`. Local servers; no credential (loopback only).
+You need Ollama running on this machine. Dialect: `chat_completions`. Local servers; no credential (loopback only).
 
 ```text
 rune connect ollama
@@ -797,7 +811,7 @@ ollama = "<model id>"
 
 ## lmstudio
 
-Local LM Studio server. Dialect: `chat_completions`. Local servers; no credential (loopback only).
+You need LM Studio running on this machine. Dialect: `chat_completions`. Local servers; no credential (loopback only).
 
 ```text
 rune connect lmstudio
@@ -816,7 +830,7 @@ lmstudio = "<model id>"
 
 ## llamacpp
 
-Local llama.cpp server. Dialect: `chat_completions`. Local servers; no credential (loopback only).
+You need llama.cpp (llama-server) running on this machine. Dialect: `chat_completions`. Local servers; no credential (loopback only).
 
 ```text
 rune connect llamacpp
@@ -1079,7 +1093,7 @@ What the provider receives: the system prompt, the conversation, every tool resu
 
 - Each turn of a session, `rune ask`, `rune rpc` and `rune acp`.
 - Helper requests: subagents, conversation compaction, the reviewing model in `auto` mode (`review_model`) and image analysis (`vision_model`).
-- `rune models` and `rune connect`, which ask the endpoint for its model list.
+- `rune models`, `rune connect` and the first start, which ask the endpoint for its model list. No provider is contacted before you pick it. To know which local model servers are running, the first start opens a connection to their usual loopback ports and closes it without sending anything.
 - `rune doctor --provider NAME`, which sends one short tool call.
 - Cache warming, off by default. With `cache_warming = true`, an idle Claude session resends its last request with a one-token output limit every 270 seconds, at most six times, so the provider's prompt cache does not expire.
 

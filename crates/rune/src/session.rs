@@ -10337,6 +10337,13 @@ fn run_picker(
         {
             *row = format!("> use {id} (not listed)");
         }
+        // With nothing to list, the picker is the place to type a model.
+        if picker.is_empty()
+            && picker.query().is_empty()
+            && let Some(row) = below.get_mut(usize::from(room >= 4))
+        {
+            "  type a model id".clone_into(row);
+        }
         draw_prompt(reader, host, out, &below, marker, None)?;
 
         let Some(key) = next_key(reader, host) else {
@@ -11732,7 +11739,14 @@ fn choose_model(
 ) -> Result<()> {
     let catalog = match crate::provider_setup::fetch_catalog(settings, paths, MODEL_PICKER_TIMEOUT)
     {
-        Ok(catalog) => catalog,
+        Ok(mut catalog) => {
+            // A session with no model is offered its provider's default when
+            // the endpoint lists nothing.
+            if catalog.models.is_empty() && !host.has_model() {
+                catalog.models = crate::provider_setup::catalog_without_listing(settings).models;
+            }
+            catalog
+        }
         // A picker that refuses to open because the endpoint is unreachable
         // leaves the user with nothing to do, so the configured model is
         // offered instead and the reason is shown. It is still enriched from the
@@ -11746,7 +11760,7 @@ fn choose_model(
                 lines.push(format!("hint: {hint}"));
             }
             flush_lines(host, &mut sink, &lines)?;
-            let mut catalog = crate::provider_setup::catalog_for(settings);
+            let mut catalog = crate::provider_setup::catalog_without_listing(settings);
             crate::provider_setup::enrich_with_capacity(settings, paths, &mut catalog);
             catalog
         }
@@ -13153,12 +13167,8 @@ fn connect_in_session(
 ) -> (Vec<String>, Option<String>) {
     let flow = || -> Result<String> {
         let entry = match provider {
-            Some(name) => crate::connect_flow::resolve_choice(name).ok_or_else(|| {
-                RuneError::new(
-                    ErrorCode::InvalidConfiguration,
-                    format!("`{name}` is not a provider this build knows"),
-                )
-            })?,
+            Some(name) => crate::connect_flow::resolve_choice(name)
+                .ok_or_else(|| crate::connect_flow::unknown_provider(name))?,
             None => crate::connect_flow::choose_provider()?,
         };
         crate::connect_flow::run(paths, settings, entry)

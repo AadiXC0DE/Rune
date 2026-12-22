@@ -47,9 +47,20 @@ Release archives for each platform are on the
 ## Getting started
 
 ```sh
-rune connect                     # choose a provider and store its key
-rune                             # start a session in the current directory
+rune                                  # start a session in the current directory
 rune ask "why does the build fail?"   # one request, then exit
+```
+
+The first `rune` connects a model provider. If a provider's API key is exported
+in your shell, or a local model server is running, it is offered first and Enter
+takes it; otherwise choose the provider you have and paste its key. The session
+starts on that provider's default model, and `/model` changes it.
+
+In a script, or to add another provider, name it:
+
+```sh
+rune connect anthropic                # reads ANTHROPIC_API_KEY, or asks for the key
+rune connect openai --model <id>      # start on a model of your choice
 ```
 
 `rune doctor` checks the setup, including what the sandbox enforces on your

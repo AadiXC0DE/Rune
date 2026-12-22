@@ -33,6 +33,8 @@ pub struct Limits {
     pub prices: Option<Prices>,
     /// Whether the model takes images, when the catalog lists its inputs.
     pub vision: Option<bool>,
+    /// Whether the model calls tools, when the catalog says.
+    pub tools: Option<bool>,
 }
 
 impl Limits {
@@ -43,6 +45,7 @@ impl Limits {
             && self.output.is_none()
             && self.prices.is_none()
             && self.vision.is_none()
+            && self.tools.is_none()
     }
 }
 
@@ -301,6 +304,7 @@ pub fn parse(body: &str, key: &str) -> Option<ProviderLimits> {
             output,
             prices,
             vision,
+            tools: entry.get("tool_call").and_then(serde_json::Value::as_bool),
         };
         if entry.is_empty() {
             continue;

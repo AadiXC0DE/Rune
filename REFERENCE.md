@@ -215,11 +215,16 @@ rune completion fish > ~/.config/fish/completions/rune.fish
 rune completion powershell >> $PROFILE   # in PowerShell
 ```
 
-Then connect a provider. There is no default: a fresh install has none, and any
-command that needs one says so and names how to connect it.
+Then run `rune` in a terminal. A fresh install has no provider, so the first start
+asks for one. Providers whose API key is exported (`ANTHROPIC_API_KEY`,
+`OPENAI_API_KEY` and so on) and local model servers running at their usual
+address come first in the list, and Enter alone takes the first. To build the
+list Rune looks for the variables and opens a loopback connection to each local
+port; nothing is sent, and no provider is contacted before you pick it. Any
+other command that needs a provider says so and names how to connect one.
 
 ```sh
-rune connect                # lists the providers and asks for what it needs
+rune connect                # the same choice, without starting a session
 rune doctor                 # check what your machine supports
 rune doctor --provider NAME # send one short tool call and report what works
 ```
@@ -233,7 +238,31 @@ rune connect anthropic
 rune connect gemini         # native Google Gemini API
 rune connect opencode-go    # a subscription over the OpenAI-compatible route
 rune connect chat_completions
+rune connect openai --model <id>   # start on this model
 ```
+
+A connection always ends with a model, and says which. It is the first of these
+that applies:
+
+1. the model named with `--model`, or the one already saved for that provider;
+2. the preset's default model, when the account lists it;
+3. the first listed model that can call tools.
+
+The endpoint gets about five seconds to list its models. If it answers without a
+list, for example because the key may not read it, the connection starts on the
+preset's default and says so. A server with no preset default, such as
+`chat_completions` or a local one, starts on its only model or asks which one.
+
+If nothing answers at the address, `rune connect` says so, saves nothing and
+exits 1. `rune --offline connect NAME` saves the connection without checking it. A
+name that is not a preset is refused with the closest ones suggested; use
+`chat_completions` for any other OpenAI-compatible service. With `--json` the
+report also carries `checked` (whether the endpoint answered) and, when there is
+something to say about the choice, `note`.
+
+`rune connect` and `rune workspace add` change only the lines of `config.toml` that
+hold the values they set: comments, order and spacing stay. Connecting a different
+provider removes `api_key_env`, which names the previous provider's key.
 
 It runs again for each provider you add, and what you have connected is reported
 by `rune auth`. The models the endpoint serves are listed by `rune models`, which
@@ -260,6 +289,8 @@ content, and routing selections before sending them.
 
 For Ollama, `rune connect ollama` selects the local endpoint
 `http://127.0.0.1:11434/v1` and saves anonymous loopback mode without a key.
+The server has to be running, so that its models can be listed; add `--offline`
+to save the connection before starting it.
 To import another local endpoint, put `provider = "ollama"` and its `/v1`
 `base_url` in the user config before connecting. Select a model with
 `rune --model qwen3:latest` or set `models.ollama` in the config.
@@ -534,15 +565,16 @@ The providers that ship in the table are:
 
 | Provider | What it is |
 |---|---|
-| `anthropic` | Anthropic Messages API |
-| `openai` | OpenAI Responses API |
-| `gemini` | Native Google Gemini Generate Content API |
+| `anthropic` | Anthropic, over its Messages API |
+| `openai` | OpenAI, over its Responses API |
+| `gemini` | Google Gemini, over its native Generate Content API |
 | `opencode` | OpenCode Zen, pay-per-use |
 | `opencode-go` | OpenCode Go, a subscription |
 | `chat_completions` | Any OpenAI-compatible endpoint, with the URL you give |
 
-Anything else is reachable by naming it and giving its endpoint, which is what
-`chat_completions` does with a URL and what a self-hosted gateway needs. A
+Any other OpenAI-compatible service or self-hosted gateway is reached with
+`chat_completions` and its URL. To give one a name of its own, set `provider` and
+`base_url` in the user config, then run `rune connect` with that name. A
 credential is read from the provider's own variable when it is already exported
 (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENCODE_API_KEY`), and pasted
 otherwise.

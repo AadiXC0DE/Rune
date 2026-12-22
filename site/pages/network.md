@@ -59,7 +59,10 @@ endpoint:
 - Each turn of a session, `rune ask`, `rune rpc` and `rune acp`.
 - Helper requests: subagents, conversation compaction, the reviewing model in `auto` mode
   (`review_model`) and image analysis (`vision_model`).
-- `rune models` and `rune connect`, which ask the endpoint for its model list.
+- `rune models`, `rune connect` and the first start, which ask the endpoint for its model list.
+  No provider is contacted before you pick it. To know which local model servers are running, the
+  first start opens a connection to their usual loopback ports and closes it without sending
+  anything.
 - `rune doctor --provider NAME`, which sends one short tool call.
 - Cache warming, off by default. With `cache_warming = true`, an idle Claude session resends its
   last request with a one-token output limit every 270 seconds, at most six times, so the

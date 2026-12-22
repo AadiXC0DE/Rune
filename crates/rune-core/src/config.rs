@@ -2608,17 +2608,22 @@ fn walk<'a>(value: &'a toml::Value, route: &[Step]) -> Option<&'a toml::Value> {
 }
 
 /// Returns the known name nearest to `name`, when one is close enough to be a typo.
-///
-/// Close enough is an edit distance of at most 2, or a third of the known
-/// name's length when that is larger.
 pub fn suggest<'a>(name: &str, known: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
     known
         .into_iter()
         .filter(|candidate| *candidate != name)
-        .map(|candidate| (edit_distance(name, candidate), candidate))
-        .filter(|(distance, candidate)| *distance <= (candidate.chars().count() / 3).max(2))
+        .filter_map(|candidate| Some((typo_distance(name, candidate)?, candidate)))
         .min_by_key(|(distance, _)| *distance)
         .map(|(_, candidate)| candidate)
+}
+
+/// Returns how many edits separate `name` from a known name, when they are few
+/// enough to be a typo: at most 2, or a third of the known name's length when
+/// that is larger.
+#[must_use]
+pub fn typo_distance(name: &str, known: &str) -> Option<usize> {
+    Some(edit_distance(name, known))
+        .filter(|distance| *distance <= (known.chars().count() / 3).max(2))
 }
 
 fn edit_distance(left: &str, right: &str) -> usize {

@@ -37,7 +37,7 @@ fn an_unknown_tagged_model_can_be_picked_and_sent_while_invalid_ids_are_refused(
         grid.feed(&bytes).expect("frame");
         let screen = grid.text();
         let expected = match stage.as_str() {
-            "empty-catalog" => "no match for ``",
+            "empty-catalog" => "type a model id",
             "invalid-tag" => "no match for `qwen3:`",
             "typed-tag" => "> use qwen3:latest (not listed)",
             "chosen-tag" => "model set to qwen3:latest",

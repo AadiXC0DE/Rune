@@ -58,14 +58,12 @@ fn connect_list_and_ask_an_anonymous_loopback_without_storing_a_credential() {
         ),
     );
 
-    let connected = run(dir.path(), &["connect", "chat_completions", "--json"]);
-    assert!(connected.status.success(), "{connected:?}");
-    let status = run(dir.path(), &["auth"]);
-    assert!(status.status.success(), "{status:?}");
-    assert!(String::from_utf8_lossy(&status.stdout).contains("credential anonymous"));
-
     let server = std::thread::spawn(move || {
-        for expected_path in ["GET /v1/models", "POST /v1/chat/completions"] {
+        for expected_path in [
+            "GET /v1/models",
+            "GET /v1/models",
+            "POST /v1/chat/completions",
+        ] {
             let started = Instant::now();
             let mut stream = loop {
                 match listener.accept() {
@@ -125,6 +123,12 @@ fn connect_list_and_ask_an_anonymous_loopback_without_storing_a_credential() {
             write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).expect("response");
         }
     });
+    let connected = run(dir.path(), &["connect", "chat_completions", "--json"]);
+    assert!(connected.status.success(), "{connected:?}");
+    let status = run(dir.path(), &["auth"]);
+    assert!(status.status.success(), "{status:?}");
+    assert!(String::from_utf8_lossy(&status.stdout).contains("credential anonymous"));
+
     let models = run(dir.path(), &["models", "--json"]);
     assert!(models.status.success(), "{models:?}");
     assert!(String::from_utf8_lossy(&models.stdout).contains("local-model"));

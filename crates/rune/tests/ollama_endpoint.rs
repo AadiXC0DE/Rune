@@ -60,19 +60,11 @@ fn imports_two_local_models_without_a_remote_catalog_and_keeps_inference_working
             "provider = 'ollama'\nbase_url = '{base}'\napi_key_env = 'UNUSED_LOCAL_KEY'\n[models]\nollama = 'llama:latest'\n"
         ),
     );
-    let connected = run(dir.path(), &["connect", "ollama", "--json"]);
-    assert!(connected.status.success(), "{connected:?}");
-    let connected: serde_json::Value =
-        serde_json::from_slice(&connected.stdout).expect("connection");
-    assert_eq!(connected["provider"], "ollama");
-    assert_eq!(connected["base_url"], base);
-    let saved = std::fs::read_to_string(dir.path().join("config.toml")).expect("saved selection");
-    assert!(saved.contains("anonymous = true"), "{saved}");
-
     let server = std::thread::spawn(move || {
         let mut paths = Vec::new();
-        // JSON and terminal listings each use tags followed by show per model.
-        for _ in 0..7 {
+        // The connection and the JSON and terminal listings each use tags
+        // followed by show per model.
+        for _ in 0..10 {
             let started = Instant::now();
             let mut stream = loop {
                 match listener.accept() {
@@ -160,6 +152,15 @@ fn imports_two_local_models_without_a_remote_catalog_and_keeps_inference_working
         paths
     });
 
+    let connected = run(dir.path(), &["connect", "ollama", "--json"]);
+    assert!(connected.status.success(), "{connected:?}");
+    let connected: serde_json::Value =
+        serde_json::from_slice(&connected.stdout).expect("connection");
+    assert_eq!(connected["provider"], "ollama");
+    assert_eq!(connected["base_url"], base);
+    let saved = std::fs::read_to_string(dir.path().join("config.toml")).expect("saved selection");
+    assert!(saved.contains("anonymous = true"), "{saved}");
+
     let models = run(dir.path(), &["models", "--json"]);
     assert!(models.status.success(), "{models:?}");
     let models: serde_json::Value = serde_json::from_slice(&models.stdout).expect("catalog JSON");
@@ -212,6 +213,9 @@ fn imports_two_local_models_without_a_remote_catalog_and_keeps_inference_working
     assert_eq!(
         server.join().expect("server"),
         [
+            "/api/tags",
+            "/api/show",
+            "/api/show",
             "/api/tags",
             "/api/show",
             "/api/show",
@@ -311,7 +315,8 @@ fn connecting_ollama_to_a_remote_host_is_refused_without_saving() {
 #[test]
 fn a_fresh_connection_saves_the_default_local_endpoint_without_a_key() {
     let dir = profile();
-    let output = run(dir.path(), &["connect", "ollama", "--json"]);
+    // Offline saves a server that may not be running on this machine.
+    let output = run(dir.path(), &["--offline", "connect", "ollama", "--json"]);
     assert!(output.status.success(), "{output:?}");
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).expect("connection");
     assert_eq!(value["base_url"], "http://127.0.0.1:11434/v1");

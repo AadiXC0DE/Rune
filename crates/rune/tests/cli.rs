@@ -1814,12 +1814,26 @@ fn config_mutations_create_an_override_without_creating_the_default() {
             "custom/settings.toml",
         ),
         (
-            vec!["connect", "anthropic", "--model", "saved-model", "--json"],
+            vec![
+                "--offline",
+                "connect",
+                "anthropic",
+                "--model",
+                "saved-model",
+                "--json",
+            ],
             "custom/settings.toml",
         ),
         (vec!["workspace", "add", ".", "--json"], "settings.toml"),
         (
-            vec!["connect", "anthropic", "--model", "saved-model", "--json"],
+            vec![
+                "--offline",
+                "connect",
+                "anthropic",
+                "--model",
+                "saved-model",
+                "--json",
+            ],
             "settings.toml",
         ),
     ] {
@@ -1874,7 +1888,14 @@ fn provider_selection_preserves_the_override_and_leaves_the_default_unchanged() 
     )
     .expect("active config");
     let out = config_mutation_command(root)
-        .args(["connect", "anthropic", "--model", "saved-model", "--json"])
+        .args([
+            "--offline",
+            "connect",
+            "anthropic",
+            "--model",
+            "saved-model",
+            "--json",
+        ])
         .env("RUNE_CONFIG", &path)
         .env("ANTHROPIC_API_KEY", "test-key")
         .output()
@@ -2267,11 +2288,12 @@ fn models_explain_names_the_rule_for_each_setting() {
 }
 
 /// Runs `rune connect` for a machine caller, with or without the key exported.
+/// Offline, so the vendor is not contacted with a made-up key.
 fn connect_json(key: Option<&str>) -> (Output, tempfile::TempDir) {
     let dir = tempfile::TempDir::new().expect("tempdir");
     let mut command = Command::new(binary());
     command
-        .args(["connect", "anthropic", "--json"])
+        .args(["--offline", "connect", "anthropic", "--json"])
         .env("RUNE_HOME", dir.path().join("state"))
         .env("XDG_CONFIG_HOME", dir.path().join("config"))
         .env("XDG_DATA_HOME", dir.path().join("data"))
@@ -2316,13 +2338,9 @@ fn connecting_with_the_key_exported_succeeds() {
     assert_eq!(out.status, Some(0), "stderr: {}", out.stderr);
     let value: serde_json::Value = serde_json::from_str(&out.stdout).expect("valid json");
     assert_eq!(value["provider"], "anthropic");
-    assert!(value["model"].is_null());
-    assert!(
-        value["next_step"]
-            .as_str()
-            .expect("next step")
-            .contains("rune connect anthropic --model <id>")
-    );
+    assert_eq!(value["model"], "claude-sonnet-5-6");
+    assert_eq!(value["checked"], false);
+    assert!(value.get("next_step").is_none(), "{value}");
     assert!(!out.stdout.contains("sk-ant-test"), "{}", out.stdout);
 }
 
@@ -2344,7 +2362,7 @@ fn an_alias_or_a_number_connects_under_the_preset_name() {
     ] {
         let dir = tempfile::TempDir::new().expect("tempdir");
         let output = Command::new(binary())
-            .args(["connect", named, "--json"])
+            .args(["--offline", "connect", named, "--json"])
             .isolated_env()
             .env("HOME", dir.path())
             .env("RUNE_HOME", dir.path().join("state"))
@@ -2402,7 +2420,7 @@ fn concurrent_connect_processes_preserve_both_credentials_after_reopening() {
         // state root. This isolates credential concurrency from config writes.
         children.push(
             Command::new(binary())
-                .args(["connect", provider, "--json"])
+                .args(["--offline", "connect", provider, "--json"])
                 .isolated_env()
                 .env("HOME", dir.path())
                 .env("RUNE_HOME", &state)
@@ -2499,7 +2517,7 @@ fn connecting_in_a_fresh_home_creates_private_state_and_opens_a_session() {
             assert!(!state.exists(), "the home already has Rune state");
 
             let connected = command()
-                .args(["connect", "anthropic", "--json"])
+                .args(["--offline", "connect", "anthropic", "--json"])
                 .env("ANTHROPIC_API_KEY", "sk-ant-test")
                 .output()
                 .expect("connect");

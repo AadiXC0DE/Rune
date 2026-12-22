@@ -12,11 +12,26 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - A command left running as a shell session that ends while nothing waits on it
   is announced to the model once, after its next tool result, with how much of
   its output is unread.
+- The first start offers what is already there: providers whose API key is
+  exported, naming the variable, and local model servers that are running come
+  first, and Enter alone takes the first. Nothing is sent to a provider before you
+  pick it.
+- Every preset has a default model, so connecting always ends with a model chosen
+  and named: the one saved for that provider, the default if the account lists it,
+  or the first listed model that can call tools.
 - `rune models` and the model picker list Anthropic's models. Listings that come in
   pages, from Anthropic and Gemini, are read to the end.
 
 ### Changed
 
+- `rune connect` checks that the endpoint answers before it saves anything, with
+  `--json` too. If nothing answers it says so and exits 1; `--offline` still saves a
+  connection unchecked. It asks which model to use only for a server without a
+  default model that lists several.
+- `rune connect NAME` with a name that is not a preset suggests the closest ones
+  instead of asking for an endpoint.
+- The provider list describes what you have, such as "an Anthropic API key",
+  rather than the protocol a provider speaks.
 - An error for something too large now says by how much, such as "`content`
   holds 5000 bytes, 904 over the limit of 4096", so the model knows how much to
   cut. Limits on a number of things (questions, edits, plan steps, tool calls,
@@ -48,8 +63,13 @@ Notable changes, newest first. Each entry describes what a user can observe.
   `sudo` or `git push`. You are asked now.
 - When a removal or another command only you may approve held a line of several
   commands, the refusal blamed a different one. It names the right one.
+- With a valid Anthropic key, `rune connect anthropic` ended without a model,
+  pointed at `rune models`, which failed, and `rune` then opened an empty model
+  list.
 - `rune connect` and `rune workspace add` rewrote `config.toml`, dropping its
   comments and changing its order. They now change only the lines they have to.
+- Connecting a second provider saved the first one's model for it, and kept
+  `api_key_env`, so the first provider's key could be sent to the second.
 - One permission rule that could not be read, such as a misspelled `decision`,
   dropped the whole configuration file, so a command denied by another rule in it
   was allowed. Rules are now read one at a time, and a mistake never loosens

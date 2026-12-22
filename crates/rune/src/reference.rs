@@ -208,6 +208,7 @@ pub fn render_json() -> String {
         json.text("dialect", dialect(&preset.provider()));
         json.optional("base_url", preset.base_url);
         json.optional("key_variable", preset.key_variable);
+        json.optional("default_model", preset.default_model);
         json.boolean("anonymous", anonymous);
         json.text(
             "notes",

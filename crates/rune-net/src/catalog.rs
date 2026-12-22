@@ -436,6 +436,9 @@ pub fn from_endpoint_listing(provider: &str, body: &str) -> Option<Catalog> {
             .and_then(serde_json::Value::as_str)
             .filter(|name| *name != id)
             .map(str::to_owned);
+        if states_no_tools(entry) {
+            model.capabilities.tools = false;
+        }
         if native_gemini {
             model.context_window = number(entry, &["inputTokenLimit"]).or(model.context_window);
             model.max_output_tokens =
@@ -449,6 +452,51 @@ pub fn from_endpoint_listing(provider: &str, body: &str) -> Option<Catalog> {
         catalog.models.push(model);
     }
     Some(catalog)
+}
+
+/// Returns whether a listing entry says its model cannot call tools.
+///
+/// Reads only what the gateways that describe their models state: a list of
+/// request parameters without `tools`, a tool capability set to false, or a
+/// kind of model that does not answer in text. An entry that says nothing is
+/// not one of them.
+fn states_no_tools(entry: &serde_json::Value) -> bool {
+    use serde_json::Value;
+
+    let parameters = entry.get("supported_parameters").and_then(Value::as_array);
+    if parameters.is_some_and(|list| !list.iter().any(|name| name == "tools")) {
+        return true;
+    }
+    let capabilities = entry.get("capabilities");
+    let stated = [
+        capabilities.and_then(|value| value.get("function_calling")),
+        capabilities.and_then(|value| value.get("tools")),
+        capabilities
+            .and_then(|value| value.get("tools"))
+            .and_then(|value| value.get("supported")),
+    ];
+    if stated
+        .into_iter()
+        .flatten()
+        .any(|value| value == &Value::Bool(false))
+    {
+        return true;
+    }
+    entry
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| {
+            matches!(
+                kind,
+                "embedding"
+                    | "image"
+                    | "realtime"
+                    | "reranking"
+                    | "speech"
+                    | "transcription"
+                    | "video"
+            )
+        })
 }
 
 /// Reads the first present numeric field among `keys`.
@@ -591,6 +639,28 @@ mod tests {
             let catalog = from_endpoint_listing("p", body).expect("parsed");
             assert_eq!(catalog.models[0].context_window, Some(4096), "{body}");
         }
+    }
+
+    #[test]
+    fn an_entry_that_says_it_takes_no_tools_is_believed() {
+        let body = r#"{"data":[
+            {"id":"silent"},
+            {"id":"router","supported_parameters":["max_tokens","tools"]},
+            {"id":"router-bare","supported_parameters":["max_tokens"]},
+            {"id":"flag","capabilities":{"function_calling":false}},
+            {"id":"nested","capabilities":{"tools":{"supported":false}}},
+            {"id":"nested-yes","capabilities":{"tools":{"supported":true}}},
+            {"id":"vectors","type":"embedding"},
+            {"id":"chat","type":"model"}
+        ]}"#;
+        let catalog = from_endpoint_listing("p", body).expect("parsed");
+        let with_tools: Vec<&str> = catalog
+            .models
+            .iter()
+            .filter(|model| model.capabilities.tools)
+            .map(|model| model.id.as_str())
+            .collect();
+        assert_eq!(with_tools, ["silent", "router", "nested-yes", "chat"]);
     }
 
     #[test]
