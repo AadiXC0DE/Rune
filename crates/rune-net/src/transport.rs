@@ -1139,6 +1139,10 @@ pub fn percent_encode_query(query: &str) -> String {
 /// A failure is returned rather than swallowed, because an empty list and an
 /// unreachable endpoint are different answers and only one of them means the
 /// provider has no models.
+///
+/// A listing served in pages is read to its end and returned as one document,
+/// all within `timeout`. A page that fails fails the listing: a partial one
+/// would say that a model the endpoint serves is not there.
 pub fn list_models(
     client: &dyn Fetch,
     endpoint: &Endpoint,
@@ -1163,6 +1167,82 @@ pub fn list_models(
         .with_hint("the model is used as given; check the provider's documentation")
     })?;
 
+    let started = Instant::now();
+    let first = list_page(client, endpoint, provider, path, timeout)?;
+    let Ok(mut listing) = serde_json::from_str::<serde_json::Value>(&first) else {
+        return Ok(first);
+    };
+    let Some(mut cursor) = next_page(&listing) else {
+        return Ok(first);
+    };
+    let separator = if path.contains('?') { '&' } else { '?' };
+    for _ in 1..MAX_LISTING_PAGES {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(NetError::new(
+                FailureKind::Timeout,
+                "the model list did not arrive in time",
+            ));
+        }
+        let page = format!("{path}{separator}{cursor}");
+        let body = list_page(client, endpoint, provider, &page, remaining)?;
+        let mut page: serde_json::Value = serde_json::from_str(&body).map_err(|err| {
+            NetError::new(
+                FailureKind::ProtocolViolation,
+                format!("a page of the model list was not JSON: {err}"),
+            )
+        })?;
+        let next = next_page(&page);
+        for key in ["data", "models"] {
+            if let (Some(all), Some(more)) = (
+                listing
+                    .get_mut(key)
+                    .and_then(serde_json::Value::as_array_mut),
+                page.get_mut(key).and_then(serde_json::Value::as_array_mut),
+            ) {
+                all.append(more);
+            }
+        }
+        match next {
+            // The same cursor again would ask for the same page for ever.
+            Some(next) if next != cursor => cursor = next,
+            _ => break,
+        }
+    }
+    Ok(listing.to_string())
+}
+
+/// Most pages read from one model listing.
+const MAX_LISTING_PAGES: usize = 50;
+
+/// Largest page of a model listing. A gateway that describes several hundred
+/// models sends about a megabyte.
+const MAX_LISTING_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Returns the query that asks for the page after this one, when there is one:
+/// `after_id` from Anthropic's `last_id`, or `pageToken` from Gemini's
+/// `nextPageToken`.
+fn next_page(listing: &serde_json::Value) -> Option<String> {
+    let text = |key: &str| {
+        listing
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())
+    };
+    if listing.get("has_more").and_then(serde_json::Value::as_bool) == Some(true) {
+        return text("last_id").map(|id| format!("after_id={}", percent_encode_query(id)));
+    }
+    text("nextPageToken").map(|token| format!("pageToken={}", percent_encode_query(token)))
+}
+
+/// Fetches one page of a model listing.
+fn list_page(
+    client: &dyn Fetch,
+    endpoint: &Endpoint,
+    provider: &dyn Provider,
+    path: &str,
+    timeout: Duration,
+) -> NetResult<String> {
     let mut request = endpoint.authenticate(
         FetchRequest::get(endpoint.url_for(path)).with_header("accept", "application/json"),
     )?;
@@ -1181,7 +1261,7 @@ pub fn list_models(
     let trace = begin_trace(endpoint, &request);
     let response = client.send(request)?;
 
-    let text = read_bounded_text(response.body, 1024 * 1024);
+    let text = read_bounded_text(response.body, MAX_LISTING_BYTES);
     if let Some(mut entry) = trace {
         entry.status(response.status);
         entry.chunk(text.as_bytes());

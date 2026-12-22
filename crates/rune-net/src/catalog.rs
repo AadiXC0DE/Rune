@@ -419,7 +419,15 @@ pub fn from_endpoint_listing(provider: &str, body: &str) -> Option<Catalog> {
         // every session budgeting against a compiled default, which understates
         // a large model so badly that a million-token model reported as nearly
         // full before anything had been said.
-        model.context_window = number(entry, &["context_window", "context_length", "context"]);
+        model.context_window = number(
+            entry,
+            &[
+                "context_window",
+                "context_length",
+                "context",
+                "max_input_tokens",
+            ],
+        );
         model.max_output_tokens =
             number(entry, &["max_output_tokens", "max_tokens", "output_tokens"]);
         model.display_name = entry
@@ -578,6 +586,7 @@ mod tests {
             r#"{"data":[{"id":"m","context_window":4096}]}"#,
             r#"{"data":[{"id":"m","context_length":4096}]}"#,
             r#"{"data":[{"id":"m","context":4096}]}"#,
+            r#"{"data":[{"id":"m","max_input_tokens":4096}]}"#,
         ] {
             let catalog = from_endpoint_listing("p", body).expect("parsed");
             assert_eq!(catalog.models[0].context_window, Some(4096), "{body}");

@@ -64,6 +64,11 @@ impl Provider for Anthropic {
         Box::new(Reducer::new())
     }
 
+    fn models_path(&self) -> Option<&'static str> {
+        // The default page holds twenty models; the transport follows the rest.
+        Some("/v1/models?limit=100")
+    }
+
     fn extra_headers(&self) -> Vec<(&'static str, String)> {
         vec![("anthropic-version", "2023-06-01".to_owned())]
     }

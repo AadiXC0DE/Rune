@@ -12,6 +12,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - A command left running as a shell session that ends while nothing waits on it
   is announced to the model once, after its next tool result, with how much of
   its output is unread.
+- `rune models` and the model picker list Anthropic's models. Listings that come in
+  pages, from Anthropic and Gemini, are read to the end.
 
 ### Changed
 
