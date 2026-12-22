@@ -13,7 +13,7 @@ use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 use rune_core::error::{ErrorCode, Result, RuneError};
 
 use crate::approval::is_command_tool;
-use crate::command::known_to_write;
+use crate::command::{does_more_than_read, is_reader, program_name};
 use crate::command_line::{self, Command};
 use crate::decision::{ConsideredRule, Decision, Layer, Outcome};
 
@@ -143,16 +143,22 @@ impl Rule {
                 self.matches(line) || command.deny.iter().any(|form| self.matches(form))
             }
             Outcome::Allow => {
-                if self.layer == Layer::Default && command.known_to_write {
+                let shipped = self.layer == Layer::Default;
+                if shipped && command.known_to_write {
                     return false;
                 }
+                let allow = if shipped {
+                    &command.shipped_allow
+                } else {
+                    &command.allow
+                };
                 if !self.is_pattern() {
-                    return self.pattern == command.raw || self.pattern == command.allow;
+                    return self.pattern == command.raw || self.pattern == *allow;
                 }
                 if command.needs_exact && self.pattern != "*" {
                     return false;
                 }
-                self.matches(&command.allow)
+                self.matches(allow)
             }
         }
     }
@@ -172,6 +178,10 @@ impl Rule {
 struct Spellings {
     raw: String,
     allow: String,
+    /// The form a rule this build ships is matched against, which passes over
+    /// what stands before the program and changes nothing. A rule someone wrote
+    /// covers only what it says.
+    shipped_allow: String,
     deny: Vec<String>,
     needs_exact: bool,
     known_to_write: bool,
@@ -179,12 +189,30 @@ struct Spellings {
 
 impl Spellings {
     fn of(command: &Command) -> Self {
+        let stripped = command.stripped();
+        // A build or a test may act on any variable, a reader does not.
+        let reads = stripped
+            .argv()
+            .first()
+            .is_some_and(|program| is_reader(program_name(program)));
+        let plain = if command.is_assigned() && !reads {
+            command
+        } else {
+            &stripped
+        };
+        let mut deny = command.deny_forms();
+        // A refusal holds behind `timeout` too.
+        let behind = command.behind_prefixes().join(" ");
+        if !deny.contains(&behind) {
+            deny.push(behind);
+        }
         Self {
             raw: command.raw.clone(),
             allow: command.allow_form(),
-            deny: command.deny_forms(),
+            shipped_allow: plain.allow_form(),
+            deny,
             needs_exact: command.needs_exact,
-            known_to_write: known_to_write(command.argv()),
+            known_to_write: does_more_than_read(plain),
         }
     }
 }

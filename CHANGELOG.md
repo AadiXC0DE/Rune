@@ -92,6 +92,11 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - In `auto` mode loading a discovered skill, stopping a command the session
   started, starting a subagent and fetching an address exactly as you wrote it no
   longer wait for a review. A rule you wrote to be asked still applies.
+- In `auto` mode `sed` and `awk` count as reading when their program only prints, and so
+  does a reading command behind `NAME=value` or `timeout`.
+- `docker push` and `kubectl delete` are never cleared by the safety reviewer alone; you
+  are asked.
+
 - In an editor session (`rune acp`), images attached to a prompt stay in the
   conversation for later prompts instead of being dropped after the turn, so
   every request extends the one before it and the provider's prompt cache is

@@ -533,6 +533,11 @@ pub fn builtin_rules_with(mode: &PermissionMode, web: bool) -> RuleSet {
         rules.push(Rule::allow("shell", program, Layer::Default));
         rules.push(Rule::allow("shell", format!("{program} *"), Layer::Default));
     }
+    // These read when the program they are given does, which is looked at as
+    // for the writing options above.
+    for program in rune_policy::command::TEXT_TOOLS {
+        rules.push(Rule::allow("shell", format!("{program} *"), Layer::Default));
+    }
     for subcommand in rune_policy::command::git_read_only_subcommands() {
         rules.push(Rule::allow(
             "shell",
@@ -1351,6 +1356,36 @@ mod tests {
                 "{line}"
             );
         }
+    }
+
+    #[test]
+    fn a_reader_is_allowed_by_what_it_does_and_not_by_its_name() {
+        let rules = builtin_rules(&PermissionMode::Auto);
+        for (line, outcome) in [
+            ("sed -n 1,5p a.txt", Outcome::Allow),
+            ("awk '{print $1}' a.txt | sort", Outcome::Allow),
+            ("FOO=1 ls", Outcome::Allow),
+            ("timeout 5 ls", Outcome::Allow),
+            ("timeout 60 cargo test", Outcome::Allow),
+            ("sed -i s/a/b/ a.txt", Outcome::Ask),
+            ("sed -n 'w out' a.txt", Outcome::Ask),
+            ("awk '{print > \"out\"}' a.txt", Outcome::Ask),
+            ("awk 'BEGIN{system(\"id\")}'", Outcome::Ask),
+            ("PATH=/tmp ls", Outcome::Ask),
+            // A test acts on more variables than anyone can list.
+            ("FOO=1 cargo test", Outcome::Ask),
+            ("timeout 5 rm a.txt", Outcome::Ask),
+        ] {
+            let decided = rules.evaluate("shell", line, Outcome::Ask);
+            assert_eq!(decided.outcome, outcome, "{line}");
+        }
+        // A rule someone wrote covers what it says, and a refusal more.
+        let mut rules = builtin_rules(&PermissionMode::Auto);
+        rules.push(Rule::allow("shell", "deploy *", Layer::User));
+        rules.push(Rule::deny("shell", "ls *", Layer::User));
+        let decide = |line: &str| rules.evaluate("shell", line, Outcome::Ask).outcome;
+        assert_eq!(decide("timeout 5 deploy x"), Outcome::Ask);
+        assert_eq!(decide("timeout 5 ls x"), Outcome::Deny);
     }
 
     #[test]

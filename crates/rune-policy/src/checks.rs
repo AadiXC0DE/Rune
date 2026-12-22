@@ -3,7 +3,7 @@
 //! One list serves the default permission rules, the verification state of a
 //! turn and the guard that answers a repeated check without running it again.
 
-use crate::command::{classify, is_assignment, program_name, script_argument};
+use crate::command::{is_assignment, program_name, script_argument};
 use crate::command_line::{Command, split};
 
 /// Commands that run a project's tests, build, type checker or linter, as leading words.
@@ -161,7 +161,7 @@ fn only_reads(command: &Command) -> bool {
     let passive = argv
         .first()
         .is_some_and(|program| matches!(program.as_str(), "cd" | "exit" | ":"));
-    !command.needs_exact && (passive || classify(argv).is_read_only())
+    !command.needs_exact && (passive || crate::command::only_reads(command))
 }
 
 /// True for a line that is exactly one check, optionally piped into readers, with no

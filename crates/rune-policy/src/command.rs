@@ -13,6 +13,9 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::command_line::Command;
+use crate::text_tools;
+
 /// What a command can do to the machine.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -167,6 +170,18 @@ pub fn default_allowed_readers() -> impl Iterator<Item = &'static str> {
         .filter(|program| !WRAPPERS.contains(program))
 }
 
+/// Programs that print what a program of their own makes of the input. They
+/// only read when that program does, which [`does_more_than_read`] decides.
+pub const TEXT_TOOLS: &[&str] = &["awk", "gawk", "mawk", "nawk", "sed"];
+
+/// Returns true for a program that only reads, given arguments that do not
+/// make it write.
+pub(crate) fn is_reader(program: &str) -> bool {
+    program == "git"
+        || TEXT_TOOLS.contains(&program)
+        || default_allowed_readers().any(|reader| reader == program)
+}
+
 /// Returns the git subcommands the classifier knows only read.
 #[must_use]
 pub const fn git_read_only_subcommands() -> &'static [&'static str] {
@@ -267,9 +282,12 @@ fn destroys(program: &str) -> bool {
 const PUBLISHERS: &[(&str, &[&str])] = &[
     ("bun", &["publish"]),
     ("cargo", &["publish"]),
+    ("docker", &["push"]),
     ("gem", &["push"]),
+    ("kubectl", &["delete"]),
     ("npm", &["publish"]),
     ("pnpm", &["publish"]),
+    ("podman", &["push"]),
     ("poetry", &["publish"]),
     ("twine", &["upload"]),
     ("yarn", &["publish"]),
@@ -478,6 +496,48 @@ pub fn known_to_write(argv: &[String]) -> bool {
             | REASON_GIT_OPTION
             | REASON_CREATES_BRANCH)
     )
+}
+
+/// Returns true when a command does more than a rule this build ships for its
+/// program would expect: [`known_to_write`] for a whole command, which also
+/// reads the programs `sed` and `awk` are given.
+#[must_use]
+pub fn does_more_than_read(command: &Command) -> bool {
+    let words = command.shaped();
+    let Some((program, arguments)) = words.split_first() else {
+        return false;
+    };
+    match program_name(&program.text) {
+        "sed" => text_tools::sed(arguments).is_none_or(|sed| sed.in_place),
+        "awk" | "gawk" | "mawk" | "nawk" => !text_tools::awk_only_prints(arguments),
+        _ => known_to_write(command.argv()),
+    }
+}
+
+/// Returns true for a command that only reads, by its program and arguments.
+/// Whether its output goes to a file is not looked at.
+#[must_use]
+pub fn only_reads(command: &Command) -> bool {
+    let command = command.stripped();
+    let program = command
+        .argv()
+        .first()
+        .map_or("", |program| program_name(program));
+    if TEXT_TOOLS.contains(&program) {
+        return !does_more_than_read(&command);
+    }
+    classify(command.argv()).is_read_only()
+}
+
+/// Returns why only a person may approve a command, when that is so: what it
+/// destroys, publishes or changes the machine with, whatever stands before it.
+#[must_use]
+pub fn consequence(command: &Command) -> Option<&'static str> {
+    [command.argv(), command.behind_prefixes()]
+        .into_iter()
+        .map(classify)
+        .find(|class| class.kind == CommandKind::Consequential)
+        .map(|class| class.reason)
 }
 
 /// Returns the destructive classification, when one applies.

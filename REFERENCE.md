@@ -1742,9 +1742,12 @@ Among the written rules the most specific match wins, so a `deny` for `rm *`
 refuses `rm -rf x` and leaves every other allow in place. The built-in set allows,
 in `auto` mode, commands that only read (`ls`, `cat`, `echo`, `which`, `git
 status`, `git rev-parse`, `cd`, a toolchain's `--version` and their PowerShell
-spellings), the project's own test, build and lint commands, and file edits inside
+spellings, and `sed` and `awk` when the program they are given only prints), the
+project's own test, build and lint commands, and file edits inside
 the workspace; a built-in rule never covers a command that writes through a flag,
-an output operand or a redirection. A file edit still asks, in every mode but
+an output operand or a redirection. It looks past `timeout` with its limit, and for
+a reading command past variables no program acts on, as in `LC_ALL=C sort`; one such
+as `PATH` or `GIT_PAGER` keeps the command from being covered. A file edit still asks, in every mode but
 `full_access`, where the file is one a program later runs on its own: anything
 under `.git/`, `.github/workflows/`, `.husky/`, `.vscode/` or `.idea/`,
 `.gitlab-ci.yml`, `.envrc`, `.mcp.json`, `.rune.toml`, and other coding agents'
