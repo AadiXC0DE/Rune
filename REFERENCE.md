@@ -2336,6 +2336,13 @@ helper also includes Rust runtime startup and exit.
 If no baseline is available, the budget fails: startup work ceilings cannot be enforced.
 Baseline-subtracted work is an estimate of additional work, not process latency.
 
+`budget` also replays two scripted sessions against the release binary, one of four
+steps and one of ten, and compares the first request and all requests together with the
+byte counts stored in `xtask`. Every step sends the whole conversation again, so a
+longer prompt, tool schema or tool result is paid for on each of them. When a session
+sends more than is stored, CI fails and says by how much. A change that is worth it
+raises the number and says beside it what the bytes are for.
+
 CI also builds `rune-web` for `wasm32-wasip1` and runs a fixture prompt through
 `rune_alloc`, `rune_configure`, and `rune_prompt` with Node.js 22's WASI runtime.
 The smoke test checks the configured provider request, streamed UTF-8 answer,

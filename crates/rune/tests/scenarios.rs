@@ -9,6 +9,7 @@ use rune_testkit::scripted::{ScriptedCall, Turn};
 
 const SCENARIOS: &[&str] = &[
     "fix_one_file",
+    "ten_steps",
     "three_test_runs",
     "repeat_read",
     "run_counters",

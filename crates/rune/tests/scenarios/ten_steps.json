@@ -1,0 +1,128 @@
+{
+  "prompt": "The check in check.sh fails. Read the notes, fix the configuration and run the check until it passes.",
+  "workspace": "workspaces/ten_steps.json",
+  "turns": [
+    {
+      "tool_calls": [
+        {
+          "id": "call_1",
+          "name": "glob_files",
+          "arguments": {
+            "pattern": "**/*"
+          }
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "call_2",
+          "name": "read_file",
+          "arguments": {
+            "path": "notes.md"
+          }
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "call_3",
+          "name": "read_file",
+          "arguments": {
+            "path": "config/limits.conf"
+          }
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "call_4",
+          "name": "grep_files",
+          "arguments": {
+            "pattern": "discount"
+          }
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "call_5",
+          "name": "shell",
+          "arguments": {
+            "action": "run",
+            "command": "sh check.sh"
+          }
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "call_6",
+          "name": "edit_file",
+          "arguments": {
+            "path": "config/limits.conf",
+            "old_string": "max_items = 5",
+            "new_string": "max_items = 10"
+          }
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "call_7",
+          "name": "shell",
+          "arguments": {
+            "action": "run",
+            "command": "sh check.sh"
+          }
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "call_8",
+          "name": "edit_file",
+          "arguments": {
+            "path": "config/rates.conf",
+            "old_string": "discount = 50",
+            "new_string": "discount = 5"
+          }
+        }
+      ]
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "call_9",
+          "name": "shell",
+          "arguments": {
+            "action": "run",
+            "command": "sh check.sh"
+          }
+        }
+      ]
+    },
+    {
+      "text": "Set max_items to 10 and discount to 5; check.sh passes."
+    }
+  ],
+  "expect": {
+    "files": {
+      "config/limits.conf": "# How much one order may hold.\nmax_items = 10\nmax_weight_kg = 30\n",
+      "config/rates.conf": "# Whole percent.\ntax = 19\ndiscount = 5\n"
+    },
+    "exit_code": 0,
+    "error_code": null,
+    "final_output": "Set max_items to 10 and discount to 5; check.sh passes.",
+    "min_steps": 10,
+    "requests": 10,
+    "prefix_breaks": 0,
+    "stop_reason": "end_turn"
+  }
+}
