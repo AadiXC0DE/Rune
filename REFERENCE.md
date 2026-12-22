@@ -1108,8 +1108,11 @@ capacity. Requests above capacity remain eligible for compaction when the retain
 tail fits with instructions, tool schemas, and the output reserve. A failed summary,
 including one stopped at the token limit, preserves the conversation and stops
 that request with an explicit error. `rune ask` uses the configured
-`context_window`, else the cached models.dev window, else 128,000 tokens, and
-its reported usage and cost include the summary requests.
+`context_window`, else the cached models.dev window, else 128,000 tokens, as an
+interactive session does, because some servers drop the start of a prompt that
+is too long instead of refusing it. A provider's token count that is too small to
+be the request's size is not used to decide this. `rune ask` counts the summary
+requests in its reported usage and cost.
 A request the provider rejects as longer than the context window is compacted
 and sent again, at most twice per step and without using a provider attempt.
 

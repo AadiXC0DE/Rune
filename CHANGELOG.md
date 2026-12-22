@@ -52,6 +52,11 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - Editor sessions ignored permission rules. The shipped rules, your
   `[[permission.rules]]` and the project's now apply, so reads and safe commands
   no longer ask and a `deny` holds. The rules follow the mode the client picks.
+- A conversation with a model whose context window nothing states was never
+  compacted, though the documentation promised 128,000 tokens. A server that
+  silently drops the start of a long prompt then lost it unnoticed. The
+  documented default now applies in every host, and a reported token count too
+  small to be the request's size no longer hides how large it is.
 - Claude Sonnet 5.6 refused requests that ask for as little reasoning as
   possible: `--effort none`, and the summary that recovers a conversation which
   outgrew the context window.

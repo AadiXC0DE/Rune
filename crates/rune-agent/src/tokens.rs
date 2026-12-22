@@ -44,6 +44,25 @@ pub struct Anchor {
     pub measure: Measure,
 }
 
+/// Most bytes of a request one token can be expected to cover.
+///
+/// Prose and code run at three to five bytes a token. A count that leaves each
+/// token with more than this is not the size of the request: some servers
+/// report only the part they had not cached, or a constant.
+const MOST_BYTES_PER_TOKEN: u64 = 12;
+
+/// Requests below this many bytes are too small to judge a count by.
+const JUDGED_BYTES: u64 = 16 * 1024;
+
+impl Anchor {
+    /// Returns false when the reported count cannot be the request's size, so
+    /// trusting it would let a conversation outgrow its window unseen.
+    fn is_plausible(&self) -> bool {
+        self.measure.text_bytes < JUDGED_BYTES
+            || self.input_tokens.saturating_mul(MOST_BYTES_PER_TOKEN) >= self.measure.text_bytes
+    }
+}
+
 /// Measures a plan as the dialect would send it.
 pub fn measure(dialect: &dyn Provider, plan: &RequestPlan) -> Result<Measure> {
     let body = dialect.build_request(plan)?;
@@ -84,6 +103,7 @@ pub fn estimate_input(
         && anchor.model == model
         && now.text_bytes >= anchor.measure.text_bytes
         && now.images >= anchor.measure.images
+        && anchor.is_plausible()
     {
         let appended = estimate_tokens(now.text_bytes.saturating_sub(anchor.measure.text_bytes));
         let images = now
@@ -792,6 +812,23 @@ mod tests {
             estimate_input(now, Some(&anchor), "anthropic", "model-a"),
             (1_101, false)
         );
+    }
+
+    #[test]
+    fn a_count_too_small_for_its_request_is_not_an_anchor() {
+        let now = Measure {
+            text_bytes: 400_400,
+            images: 0,
+        };
+        let estimate = |reported| {
+            let anchor = anchor(reported, 400_000);
+            estimate_input(now, Some(&anchor), "chat_completions", "model-a")
+        };
+        // A constant, or only the part that was not cached.
+        assert_eq!(estimate(100), (100_100, false));
+        assert_eq!(estimate(20_000), (100_100, false));
+        // Dense text is still counted as the provider counts it.
+        assert_eq!(estimate(40_000), (40_100, true));
     }
 
     #[test]

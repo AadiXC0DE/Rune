@@ -302,3 +302,59 @@ provider_request_timeout_ms = 5000
         "search must preserve the original record and position"
     );
 }
+
+/// Nothing states this model's window: no setting, no catalog, no listing.
+#[test]
+fn a_model_whose_window_is_unknown_is_compacted_at_the_documented_default() {
+    use rune_testkit::scripted::{ScriptedProvider, Turn};
+    const FILES: usize = 30;
+    const DEFAULT_WINDOW: u64 = 128_000;
+
+    let root = tempfile::tempdir().expect("temporary directory");
+    let workspace = root.path().join("project");
+    std::fs::create_dir(&workspace).expect("workspace");
+    let mut turns = Vec::new();
+    for index in 0..FILES {
+        let line = format!("file {index} holds this line of text, one of many\n");
+        let text = line.repeat(30_000 / line.len());
+        std::fs::write(workspace.join(format!("{index}.txt")), text).expect("file");
+        let arguments = json!({"path": format!("{index}.txt")}).to_string();
+        turns.push(Turn::call(&format!("c{index}"), "read_file", &arguments));
+    }
+    turns.push(Turn::text("all read"));
+    for _ in 0..4 {
+        turns.push(Turn {
+            match_text: Some("Write a checkpoint of the conversation above".to_owned()),
+            ..Turn::text(
+                "## Goal\n- read the files\n## State\n### Done\n- the first files\n\
+                 ## Next steps\n- read the rest\n",
+            )
+        });
+    }
+    let provider = ScriptedProvider::start(turns);
+    let output = Command::new(env!("CARGO_BIN_EXE_rune"))
+        .isolated_env()
+        .env("HOME", root.path())
+        .env("RUNE_HOME", root.path().join("state"))
+        .env("XDG_CONFIG_HOME", root.path().join("config"))
+        .env("XDG_DATA_HOME", root.path().join("data"))
+        .env("RUNE_PROVIDER", "chat_completions")
+        .env("RUNE_BASE_URL", provider.base_url())
+        .env("RUNE_MODEL", "a-model-nobody-describes")
+        .env("RUNE_API_KEY_ENV", "RUNE_WINDOW_TEST_KEY")
+        .env("RUNE_WINDOW_TEST_KEY", "fixture-key")
+        .current_dir(&workspace)
+        .args(["ask", "--json", "read every file"])
+        .output()
+        .expect("headless run");
+    assert!(output.status.success(), "{output:?}");
+    let largest = provider
+        .requests()
+        .iter()
+        .map(|request| request.prompt_tokens)
+        .max()
+        .expect("a request");
+    assert!(largest < DEFAULT_WINDOW, "{largest} tokens were sent");
+    let report: Value = serde_json::from_slice(&output.stdout).expect("report");
+    assert_eq!(report["final_output"], "all read");
+}

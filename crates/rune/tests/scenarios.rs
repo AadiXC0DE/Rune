@@ -566,9 +566,8 @@ fn compaction_keeps_instructions() {
 
 #[test]
 fn unknown_window_no_compaction() {
-    // The model is in no catalog and nothing declares its window, so the
-    // low trigger has nothing to measure against and every request is sent
-    // as it is.
+    // The model is in no catalog and nothing declares its window. The window
+    // assumed instead leaves a conversation of this size as it is.
     run_scenario("unknown_window_no_compaction");
 }
 
