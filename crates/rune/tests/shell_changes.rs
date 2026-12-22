@@ -287,3 +287,32 @@ fn outside_a_repository_nothing_seen_is_unknown_and_not_nothing() {
         run.result
     );
 }
+
+#[test]
+fn the_explanation_of_a_change_stays_in_the_answer_after_the_reminder() {
+    let run = Run::new().play(vec![
+        shell("edit", "sed -i 's/a - b/a + b/' src/calc.py"),
+        Turn::text("`add` subtracted; it now adds."),
+        shell("check", "sh check.sh"),
+        Turn::text("The check passes."),
+    ]);
+    for key in ["output", "final_output"] {
+        assert_eq!(
+            run.result[key], "`add` subtracted; it now adds.\n\nThe check passes.",
+            "{}",
+            run.result
+        );
+    }
+    // An answer that says it all again is not doubled.
+    let run = Run::new().play(vec![
+        shell("edit", "sed -i 's/a - b/a + b/' src/calc.py"),
+        Turn::text("It now adds."),
+        shell("check", "sh check.sh"),
+        Turn::text("It now adds. The check passes."),
+    ]);
+    assert_eq!(
+        run.result["final_output"], "It now adds. The check passes.",
+        "{}",
+        run.result
+    );
+}

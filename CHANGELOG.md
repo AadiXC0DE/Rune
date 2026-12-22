@@ -128,6 +128,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
   its work nor about tests it had changed.
 - `changed_files` leaves out build output in a repository without a rule for it. A
   Rust build was reported as 161 changed files when two had been edited.
+- After a run is asked to check its work, its answer keeps the explanation of the
+  change and adds what the check showed. Only the last part was kept.
 - `python -m unittest discover` with a file pattern that matches every test, such as
   `-p "*.py"`, counts as running the whole suite.
 - The safety reviewer of `auto` mode held git steps that keep your work, such as a

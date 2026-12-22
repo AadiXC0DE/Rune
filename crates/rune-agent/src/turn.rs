@@ -939,6 +939,10 @@ pub struct TurnOutcome {
     pub stop_reason: StopReason,
     /// Assistant text of the last step.
     pub text: String,
+    /// The turn's answer: `text`, after the answer the turn had already given
+    /// when it was asked to check its work, because what follows such a
+    /// question reports the check and not the change.
+    pub answer: String,
     /// Text and tool calls across every step, in order.
     pub narration: Vec<Narration>,
     /// Reasoning the model produced, kept apart from its answer.
@@ -1324,6 +1328,8 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
     // The latest step's answer, kept so a turn stopped at the step limit still
     // returns what the model said in its last step.
     let mut text = String::new();
+    // The answer given before a note asked about finished work.
+    let mut explained = String::new();
     let mut narration: Vec<Narration> = Vec::new();
     let mut judge: Option<JudgeReport> = None;
     // The judge's last reason, normalized, and how many times in a row it came.
@@ -1353,6 +1359,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
             });
             return Ok(TurnOutcome {
                 stop_reason,
+                answer: with_check(&explained, &text),
                 text,
                 narration,
                 reasoning,
@@ -1401,6 +1408,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
             record_changes(&mut watcher, &mut calls, history);
             let outcome = TurnOutcome {
                 stop_reason,
+                answer: with_check(&explained, &text),
                 text,
                 narration,
                 reasoning,
@@ -1425,8 +1433,11 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
         }
 
         // Drain steering before building the request, so the model sees the
-        // latest guidance in the same turn rather than the next one.
-        apply_steering(history, steering, Boundary::Model, host);
+        // latest guidance in the same turn rather than the next one. What it
+        // asks for replaces the answer given so far.
+        if apply_steering(history, steering, Boundary::Model, host) {
+            explained.clear();
+        }
 
         let last_step = step_limit > 0
             && u64::from(steps).saturating_add(1) == step_limit
@@ -1565,6 +1576,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
             // arrived at.
             if !last_step && !steering.is_empty() && host.objective_tokens_remaining() != Some(0) {
                 apply_steering(history, steering, Boundary::Finalizing, host);
+                explained.clear();
                 continue;
             }
             // A reply cut off before any answer is asked for once more, shorter.
@@ -1627,6 +1639,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                     let rewritten = verify::rewritten_tests(&calls);
                     if !rewritten.is_empty() {
                         tests_noted = true;
+                        explained = with_check(&explained, &text);
                         push_note(
                             history,
                             host,
@@ -1642,6 +1655,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                     && let Some(record) = verify::summarize(&calls, stall_noted).last_check
                 {
                     failure_noted = true;
+                    explained = with_check(&explained, &text);
                     push_note(history, host, "check_failed", &check_failed_note(&record));
                     host.emit(Event::VerificationRequested);
                     continue;
@@ -1651,6 +1665,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                     && let Some(record) = verify::summarize(&calls, stall_noted).last_check
                 {
                     reminders = reminders.saturating_sub(1);
+                    explained = with_check(&explained, &text);
                     push_user_note(
                         history,
                         host,
@@ -1662,6 +1677,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                 }
                 if verdict == Verification::Unverified && reminders > 0 {
                     reminders = reminders.saturating_sub(1);
+                    explained = with_check(&explained, &text);
                     push_user_note(history, host, "verification", VERIFICATION_REMINDER);
                     host.emit(Event::VerificationRequested);
                     continue;
@@ -1674,6 +1690,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                     )
                 {
                     contract_noted = true;
+                    explained = with_check(&explained, &text);
                     push_user_note(history, host, "contract", CONTRACT_NOTE);
                     host.emit(Event::VerificationRequested);
                     continue;
@@ -1773,6 +1790,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                 // otherwise be dropped with the turn.
                 if !steering.is_empty() && host.objective_tokens_remaining() != Some(0) {
                     apply_steering(history, steering, Boundary::Finalizing, host);
+                    explained.clear();
                     continue;
                 }
             }
@@ -1784,6 +1802,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
             });
             return Ok(TurnOutcome {
                 stop_reason: reason,
+                answer: with_check(&explained, &text),
                 text,
                 narration,
                 reasoning,
@@ -1975,6 +1994,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
             });
             return Ok(TurnOutcome {
                 stop_reason: StopReason::ProviderFailure,
+                answer: with_check(&explained, &text),
                 text,
                 narration,
                 reasoning,
@@ -1993,10 +2013,22 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
 
         // Drain steering that arrived during the successful request, then
         // continue so the next step sees it.
-        if steering_arrived {
-            apply_steering(history, steering, Boundary::AfterFailure, host);
+        if steering_arrived && apply_steering(history, steering, Boundary::AfterFailure, host) {
+            explained.clear();
         }
     }
+}
+
+/// Joins an answer and what a later check of it reported. A reply that says
+/// the first again stands alone.
+fn with_check(answer: &str, report: &str) -> String {
+    if answer.trim().is_empty() || report.contains(answer.trim()) {
+        return report.to_owned();
+    }
+    if report.trim().is_empty() {
+        return answer.to_owned();
+    }
+    format!("{}\n\n{}", answer.trim_end(), report.trim_start())
 }
 
 /// Adds the finished comparisons to the calls they were made for, waiting for
@@ -4389,10 +4421,10 @@ fn apply_steering(
     queue: &SteeringQueue,
     boundary: Boundary,
     host: &dyn Host,
-) {
+) -> bool {
     let drained = queue.drain(boundary);
     if drained.is_empty() {
-        return;
+        return false;
     }
     let text = crate::steering::render_steering(&drained);
     history.push_user(text.clone());
@@ -4401,6 +4433,7 @@ fn apply_steering(
         count: drained.len(),
         text,
     });
+    true
 }
 
 /// Returns the effective outcome for a call given the permission mode.

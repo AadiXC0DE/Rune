@@ -2634,11 +2634,11 @@ pub fn run(
         // The answer is usable when the run finished, a limit ended it, or a
         // signal stopped it; after a failure it is only the raw `output`.
         final_output: if matches!(exit_code, EXIT_OK | EXIT_LIMIT | EXIT_SIGINT | EXIT_SIGTERM) {
-            outcome.text.clone()
+            outcome.answer.clone()
         } else {
             String::new()
         },
-        output: outcome.text,
+        output: outcome.answer,
         exit_code: i32::from(exit_code),
         stop_reason: Some(outcome.stop_reason.as_str()),
         model: settings.model.clone(),

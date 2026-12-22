@@ -1697,6 +1697,7 @@ mod tests {
             judge: None,
             stop_reason: StopReason::Completed,
             text: text.to_owned(),
+            answer: String::new(),
             narration: Vec::new(),
             reasoning: String::new(),
             usage: Usage {

@@ -953,7 +953,9 @@ A turn that changed a file and then stops with no command run since the last
 change is asked once to check it, by running a test, build or other command, or
 to say why it cannot. A plain read such as `cat` or `git diff` is not a check.
 The reminder costs one model step and no other request; set
-`verification_reminders = 0` in `[limits]` to turn it off. A turn that removed or changed lines
+`verification_reminders = 0` in `[limits]` to turn it off. The turn's answer
+(`final_output`, and what `rune ask` prints) is then the one given before the
+reminder followed by what the check showed. A turn that removed or changed lines
 of existing tests is asked once, by name, to put them back unless the task asked
 for it. A turn
 whose last check ran only part of the suite (it named tests, files or a package,

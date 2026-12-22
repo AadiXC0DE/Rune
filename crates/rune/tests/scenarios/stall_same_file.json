@@ -79,7 +79,7 @@
     },
     "exit_code": 0,
     "error_code": null,
-    "final_output": "It cannot be checked.",
+    "final_output": "Two explanations: the check ignores a.txt, or it always fails.\n\nIt cannot be checked.",
     "requests": 7,
     "request_contains": [
       {

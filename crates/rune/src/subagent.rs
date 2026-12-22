@@ -428,9 +428,9 @@ impl Delegate for Runner<'_> {
             // A role is reusable; it is not the name of a persistent child.
             name: None,
             summary: if capped {
-                partial_findings(&outcome.text)
+                partial_findings(&outcome.answer)
             } else {
-                outcome.text
+                outcome.answer
             },
         })
     }
