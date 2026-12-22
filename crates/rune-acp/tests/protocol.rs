@@ -802,6 +802,16 @@ fn malformed_image_blocks_reject_the_whole_prompt_before_provider_or_session_cha
     );
 }
 
+/// What the model is given for text an MCP server answered with.
+#[cfg(unix)]
+fn from_server(text: &str) -> String {
+    format!(
+        "{}
+{text}",
+        rune_tools::web::EXTERNAL_CONTENT
+    )
+}
+
 // The stdio MCP fixture is a shell script.
 #[cfg(unix)]
 #[test]
@@ -845,9 +855,14 @@ fn requested_stdio_mcp_is_advertised_callable_and_isolated_by_session() {
             "type": "object", "properties": {"who": {"type": "string"}}, "required": [],
         })
     );
-    assert!(body["messages"].as_array().expect("messages").iter().any(
-        |message| message["tool_call_id"] == "greeting" && message["content"] == "hello first"
-    ));
+    assert!(
+        body["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .any(|message| message["tool_call_id"] == "greeting"
+                && message["content"] == from_server("hello first"))
+    );
     assert_eq!(
         harness.client().approvals.len(),
         1,
@@ -896,7 +911,7 @@ fn requested_stdio_mcp_is_advertised_callable_and_isolated_by_session() {
             .expect("messages")
             .iter()
             .any(|message| message["tool_call_id"] == "other"
-                && message["content"] == "hello second")
+                && message["content"] == from_server("hello second"))
     );
     harness
         .client()
@@ -946,14 +961,15 @@ fn loaded_and_resumed_sessions_connect_the_requested_stdio_servers() {
         .client()
         .call(5, "session/prompt", &prompt(&session, "fail greeting"));
     let body = harness.mock.last_body().expect("provider request");
-    assert!(
-        body["messages"]
-            .as_array()
-            .expect("messages")
-            .iter()
-            .any(|message| message["tool_call_id"] == "failed"
-                && message["content"] == "fixture failure")
-    );
+    assert!(body["messages"].as_array().expect("messages").iter().any(
+        |message| message["tool_call_id"] == "failed"
+            && message["content"]
+                == format!(
+                    "the tool reported an error:
+{}",
+                    from_server("fixture failure")
+                )
+    ));
     assert!(
         harness
             .client()
@@ -979,9 +995,14 @@ fn loaded_and_resumed_sessions_connect_the_requested_stdio_servers() {
         .client()
         .call(8, "session/prompt", &prompt(&session, "resumed greeting"));
     let body = harness.mock.last_body().expect("resumed provider request");
-    assert!(body["messages"].as_array().expect("messages").iter().any(
-        |message| message["tool_call_id"] == "resumed" && message["content"] == "hello resumed"
-    ));
+    assert!(
+        body["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .any(|message| message["tool_call_id"] == "resumed"
+                && message["content"] == from_server("hello resumed"))
+    );
 }
 
 // The stdio MCP fixture is a shell script.

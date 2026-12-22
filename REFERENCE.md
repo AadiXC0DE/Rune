@@ -405,6 +405,12 @@ bounded termination grace. HTTP servers are skipped with `--offline`, including
 loopback endpoints, before resolving credentials or connecting. SSE servers are
 not connected by interactive sessions.
 
+A result the server marks as failed is given to the model as an error. The first
+image in a result (PNG, JPEG, GIF or WebP, up to 5 MiB) is attached when the model
+accepts images, in terminal sessions and `rune ask`; other images, audio and binary
+resources are named as left out. Text resources, resource links and structured
+results reach the model as text.
+
 A line a stdio server prints on its standard output that is not a protocol
 message, such as a start banner or a log line, is skipped; `/mcp` and
 `rune mcp check` show how many and the first one.

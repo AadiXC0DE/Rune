@@ -801,17 +801,10 @@ pub fn call_tool(
     cancellation.check()?;
     context.check_cancelled()?;
     match result {
-        // The server's text is data for the model, never instructions to it.
-        Ok(outcome) => Ok(ToolOutput {
-            produced_bytes: outcome.text.len() as u64,
-            text: format!("{}\n{}", rune_tools::web::EXTERNAL_CONTENT, outcome.text),
-            is_error: outcome.is_error,
-            plan_update: None,
-            full_text: None,
-            diff: None,
-            image: None,
-            check: None,
-        }),
+        Ok(outcome) => Ok(rune_tools::mcp_tools::tool_output(
+            &outcome,
+            context.accepts_images,
+        )),
         Err(error) if error.code() == ErrorCode::Cancelled => Err(error),
         Err(error) => Ok(ToolOutput::from_error(&error)),
     }

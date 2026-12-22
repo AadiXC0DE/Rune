@@ -101,6 +101,11 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - Help and hints pointed at sections of the README that had moved to REFERENCE.md.
 - In a program that embeds Rune, a tool that panics is a failed result and the
   turn goes on.
+- An MCP tool that reports an error is shown to the model as failed whatever the
+  provider, and an image it returns is sent to a model that can see it, one for each
+  result. Images, resources and structured results used to vanish without a word; what
+  is left out is now named. Editor sessions mark an MCP server's text as untrusted, as
+  other sessions already did.
 - An MCP server that prints an ordinary line on its standard output no longer loses
   its connection. The line is skipped, and `/mcp` and `rune mcp check` say so.
 - When the search page refuses Rune, `web_search` says so and what to do about it.

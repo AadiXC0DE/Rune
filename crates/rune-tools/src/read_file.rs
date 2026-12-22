@@ -502,6 +502,15 @@ fn render(display: &str, size: u64, window: &Window, line_bytes: usize) -> (Stri
     (body, footer)
 }
 
+/// The image these bytes are, when it is one a model can be sent.
+pub(crate) fn tool_image(bytes: Vec<u8>) -> Option<ToolImage> {
+    let format = image_format(&bytes)?;
+    (bytes.len() as u64 <= MAX_ATTACHED_IMAGE_BYTES).then(|| ToolImage {
+        media_type: format.media_type(),
+        bytes,
+    })
+}
+
 /// The image formats recognised by magic bytes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ImageFormat {

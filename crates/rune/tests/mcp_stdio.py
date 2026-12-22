@@ -158,8 +158,10 @@ def run_fixture(scenario, terminal=False):
                         elif scenario == "policy":
                             assert "denied" in result["content"].lower(), result
                         else:
-                            # A call the server reports as failed says so.
-                            failed = "error: " if scenario == "call-error" else ""
+                            # A call the server reports as failed says so, and
+                            # this dialect marks every failure in the text.
+                            said = "error: the tool reported an error:\n"
+                            failed = said if scenario == "call-error" else ""
                             assert result["content"] == failed + MARKED_ECHO, result
                     else:
                         assert step == 1, requests

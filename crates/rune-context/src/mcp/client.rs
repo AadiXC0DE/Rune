@@ -156,6 +156,17 @@ pub struct CallOutcome {
     pub text: String,
     /// True when `text` was cut to fit.
     pub truncated: bool,
+    /// Images among the content blocks, in order.
+    pub images: Vec<ResultImage>,
+}
+
+/// An image a tool returned, as the server sent it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ResultImage {
+    /// Media type the server named.
+    pub media_type: String,
+    /// The bytes in base64.
+    pub data: String,
 }
 
 /// Connects to MCP servers and dispatches their tools.
@@ -1102,18 +1113,25 @@ fn reduce_result(server: &str, tool: &str, result: &Value, limit: usize) -> Call
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let content = result.get("content").cloned().unwrap_or(Value::Null);
-    let mut text = String::new();
-    if let Some(blocks) = content.as_array() {
-        for block in blocks {
-            let Some(part) = block.get("text").and_then(Value::as_str) else {
-                continue;
-            };
-            if !text.is_empty() {
-                text.push('\n');
-            }
-            text.push_str(part);
+    let mut parts: Vec<String> = Vec::new();
+    let mut images = Vec::new();
+    for block in content.as_array().into_iter().flatten() {
+        match block_text(block) {
+            Some(part) => parts.push(part),
+            None => images.extend(block_image(block)),
         }
     }
+    // A server that answers with structured data is asked to repeat it as text,
+    // and one that did not is still understood.
+    if parts.is_empty()
+        && images.is_empty()
+        && let Some(structured) = result
+            .get("structuredContent")
+            .filter(|value| !value.is_null())
+    {
+        parts.push(structured.to_string());
+    }
+    let mut text = parts.join("\n");
     let truncated = text.len() > limit;
     if truncated {
         text = cut(&text, limit);
@@ -1125,7 +1143,48 @@ fn reduce_result(server: &str, tool: &str, result: &Value, limit: usize) -> Call
         content,
         text,
         truncated,
+        images,
     }
+}
+
+/// What a content block says in text: its own, that of the resource it holds,
+/// or, for one the model cannot be given, what was left out. `None` for an
+/// image, which is kept apart.
+fn block_text(block: &Value) -> Option<String> {
+    let field = |pointer: &str| block.pointer(pointer).and_then(Value::as_str);
+    let kind = field("/type").unwrap_or_default();
+    match kind {
+        "image" => None,
+        "resource_link" => Some(format!(
+            "[resource {}: {}]",
+            field("/name").unwrap_or_default(),
+            field("/uri").unwrap_or_default()
+        )),
+        "resource" => Some(field("/resource/text").map_or_else(
+            || {
+                format!(
+                    "[binary resource {} left out]",
+                    field("/resource/uri").unwrap_or_default()
+                )
+            },
+            str::to_owned,
+        )),
+        _ => field("/text")
+            .map(str::to_owned)
+            .or_else(|| (!kind.is_empty()).then(|| format!("[{kind} content left out]"))),
+    }
+}
+
+/// The image a content block carries, still encoded.
+fn block_image(block: &Value) -> Option<ResultImage> {
+    Some(ResultImage {
+        media_type: block
+            .get("mimeType")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown type")
+            .to_owned(),
+        data: block.get("data")?.as_str()?.to_owned(),
+    })
 }
 
 /// Returns the largest prefix of `text` that fits in `limit` bytes.
@@ -2643,6 +2702,31 @@ mod tests {
         assert_eq!(outcome.text, "first\nsecond");
         assert!(!outcome.is_error);
         assert!(!outcome.truncated);
+    }
+
+    #[test]
+    fn every_kind_of_content_reaches_the_text_or_the_images() {
+        let result = json!({ "content": [
+            { "type": "image", "data": "AA==", "mimeType": "image/png" },
+            { "type": "resource", "resource": { "uri": "file:///a", "text": "inside" } },
+            { "type": "resource", "resource": { "uri": "file:///b", "blob": "AA==" } },
+            { "type": "resource_link", "uri": "file:///c", "name": "notes" },
+            { "type": "audio", "data": "AA==", "mimeType": "audio/wav" }
+        ] });
+        let outcome = reduce_result("s", "t", &result, 1024);
+        assert_eq!(
+            outcome.text,
+            "inside\n[binary resource file:///b left out]\n[resource notes: file:///c]\n\
+             [audio content left out]"
+        );
+        assert_eq!(outcome.images.len(), 1);
+        assert_eq!(outcome.images[0].media_type, "image/png");
+        // Structured data speaks for itself only where nothing else does.
+        let structured = json!({ "content": [], "structuredContent": { "total": 3 } });
+        assert_eq!(
+            reduce_result("s", "t", &structured, 1024).text,
+            r#"{"total":3}"#
+        );
     }
 
     #[test]

@@ -1473,7 +1473,9 @@ impl Host for SessionHost {
     fn execute(&self, name: &str, arguments: &serde_json::Value) -> Result<ToolOutput> {
         // The session's network choice is read per call, so `/network` and an
         // answer to the network question reach the next command.
-        let context = self.context();
+        let context = self
+            .context()
+            .with_accepts_images(name.starts_with("mcp_") && self.accepts_images());
         if let Some(client) = &self.mcp
             && client.tools().iter().any(|tool| tool.name == name)
         {

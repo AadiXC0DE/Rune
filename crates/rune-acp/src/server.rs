@@ -2169,16 +2169,8 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
             let output = match client
                 .call_cancellable(name, arguments, &|| self.context.check_cancelled().is_err())
             {
-                Ok(outcome) => ToolOutput {
-                    produced_bytes: outcome.text.len() as u64,
-                    text: outcome.text,
-                    is_error: outcome.is_error,
-                    plan_update: None,
-                    full_text: None,
-                    diff: None,
-                    image: None,
-                    check: None,
-                },
+                // Nothing here attaches an image to a result, so one is named.
+                Ok(outcome) => rune_tools::mcp_tools::tool_output(&outcome, false),
                 Err(err) => ToolOutput::from_error(&err),
             };
             self.context.check_cancelled()?;

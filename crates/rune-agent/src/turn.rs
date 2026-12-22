@@ -3855,7 +3855,7 @@ fn authorize(
                 host.decide_quietly("read_file", Some(path)) == Outcome::Allow
             }));
     }
-    if call.name == "read_file" {
+    if call.name == "read_file" || call.name.starts_with("mcp_") {
         context = context.with_accepts_images(host.accepts_images());
     }
 
