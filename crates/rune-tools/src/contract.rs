@@ -123,6 +123,10 @@ pub struct ToolOutput {
     pub image: Option<ToolImage>,
     /// What a command reported when the call saw it end.
     pub check: Option<CheckRun>,
+    /// What the call did to the workspace's files, for a call that names none.
+    /// The turn loop fills it in once the files have been compared, which may
+    /// be after the result was reported.
+    pub changes: Option<Box<crate::changes::Changes>>,
 }
 
 /// What a finished command reported, for the turn's verification state.
@@ -160,6 +164,7 @@ impl ToolOutput {
             diff: None,
             image: None,
             check: None,
+            changes: None,
         }
     }
 
@@ -180,6 +185,7 @@ impl ToolOutput {
             diff: None,
             image: None,
             check: None,
+            changes: None,
         }
     }
 

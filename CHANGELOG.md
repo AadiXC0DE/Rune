@@ -31,6 +31,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
   prints one answer, as `rune ask` does. `rune update` is another name for
   `rune upgrade`.
 - `rune session delete <id>` removes one saved session. `--dry-run` only names it.
+- `verification` can be `unknown`: a command may have changed files that were not
+  seen, because the workspace is not a git repository or is too large to compare.
 
 ### Changed
 
@@ -121,6 +123,11 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - When the search page refuses Rune, `web_search` says so and what to do about it.
   It reported "no results", for any query. After a refusal the tool is not offered to
   the model in sessions started within a day, unless there is a key.
+- Files changed by a command, and not by an edit tool, count as changes. A run that
+  edited through the shell reported `not_applicable` and was asked neither to check
+  its work nor about tests it had changed.
+- `changed_files` leaves out build output in a repository without a rule for it. A
+  Rust build was reported as 161 changed files when two had been edited.
 - `python -m unittest discover` with a file pattern that matches every test, such as
   `-p "*.py"`, counts as running the whole suite.
 - The safety reviewer of `auto` mode held git steps that keep your work, such as a

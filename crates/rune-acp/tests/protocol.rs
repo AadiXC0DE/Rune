@@ -91,6 +91,8 @@ struct Client {
     tool_calls: Vec<Value>,
     /// The result to answer a host tool call with; none leaves it unanswered.
     tool_answer: Option<Value>,
+    /// A file the client writes when a host tool is called.
+    tool_writes: Option<std::path::PathBuf>,
 }
 
 impl Client {
@@ -107,6 +109,7 @@ impl Client {
             approval: Approval::Once,
             tool_calls: Vec::new(),
             tool_answer: Some(json!({"content": [{"type": "text", "text": "host says hi"}]})),
+            tool_writes: None,
         }
     }
 
@@ -172,6 +175,9 @@ impl Client {
         if frame.get("method").and_then(Value::as_str) == Some("_rune/tool/call") {
             self.tool_calls.push(frame.clone());
             let id = frame.get("id").cloned().expect("the request carries an id");
+            if let Some(path) = &self.tool_writes {
+                std::fs::write(path, "written by the client").expect("write");
+            }
             let result = self.tool_answer.clone()?;
             return Some(json!({"jsonrpc": "2.0", "id": id, "result": result}));
         }
@@ -2019,6 +2025,32 @@ fn a_host_tool_is_offered_called_and_answered_by_the_client() {
             .contains("host says hi"),
         "{finished:?}"
     );
+}
+
+#[test]
+fn files_a_tool_changed_are_asked_about_as_in_every_host() {
+    let mut harness = Harness::start(
+        vec![
+            Script::tool_call("h1", "close_ticket", "{}"),
+            Script::text("Closed it."),
+            Script::text("Nothing can check that."),
+        ],
+        PermissionMode::Ask,
+    );
+    let written = harness.root.path().join("workspace").join("ticket.txt");
+    let opened = open_with_tools(&mut harness, &host_tool_list());
+    let session = opened["result"]["sessionId"]
+        .as_str()
+        .expect("a session id")
+        .to_owned();
+    harness.client().tool_writes = Some(written);
+    harness
+        .client()
+        .request(3, "session/prompt", &prompt(&session, "close it"));
+    let answered = harness.client().response(3);
+    assert_eq!(answered["result"]["stopReason"], "end_turn", "{answered}");
+    let last = harness.mock.last_body().expect("request").to_string();
+    assert!(last.contains("nothing has run since the last"), "{last}");
 }
 
 #[test]

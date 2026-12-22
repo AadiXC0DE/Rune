@@ -296,6 +296,7 @@ fn render(exit: Exit, stderr: &Reading, path: &str, cap: usize) -> ToolOutput {
         diff: None,
         image: None,
         check: None,
+        changes: None,
     }
 }
 

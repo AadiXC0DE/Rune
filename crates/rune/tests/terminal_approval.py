@@ -105,7 +105,8 @@ with tempfile.TemporaryDirectory(prefix="rune-r003-") as directory:
     config = root / "config" / "rune"
     config.mkdir(parents=True, mode=0o700)
     config_file = config / "config.toml"
-    config_file.write_text("auto_upgrade = false\n")
+    # The approved command writes a file; no check of it is asked for here.
+    config_file.write_text("auto_upgrade = false\n[limits]\nverification_reminders = 0\n")
     config_file.chmod(0o600)
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider)
     server.daemon_threads = True

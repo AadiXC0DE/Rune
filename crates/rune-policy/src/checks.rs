@@ -3,7 +3,7 @@
 //! One list serves the default permission rules, the verification state of a
 //! turn and the guard that answers a repeated check without running it again.
 
-use crate::command::{is_assignment, program_name, script_argument};
+use crate::command::{classify, is_assignment, program_name, script_argument};
 use crate::command_line::{Command, split};
 
 /// Commands that run a project's tests, build, type checker or linter, as leading words.
@@ -110,27 +110,58 @@ pub fn runs_check(line: &str) -> bool {
 /// `sh X`, `bash X`, `zsh X` or `./X`. Never used for permissions.
 #[must_use]
 pub fn runs_check_script(line: &str) -> bool {
-    split(line).iter().any(|command| {
-        let words = program_words(command);
-        let Some((program, arguments)) = words.split_first() else {
-            return false;
-        };
-        let script = if program.starts_with("./") {
-            Some(program.as_str())
-        } else if SCRIPT_SHELLS.contains(&program.as_str()) && script_argument(arguments).is_none()
-        {
-            arguments
-                .iter()
-                .find(|argument| !argument.starts_with('-'))
-                .map(String::as_str)
-        } else {
-            None
-        };
-        script.is_some_and(|script| {
-            let name = script.rsplit('/').next().unwrap_or(script).to_lowercase();
-            name.contains("test") || name.contains("check")
-        })
+    split(line).iter().any(is_check_script)
+}
+
+fn is_check_script(command: &Command) -> bool {
+    let words = program_words(command);
+    let Some((program, arguments)) = words.split_first() else {
+        return false;
+    };
+    let script = if program.starts_with("./") {
+        Some(program.as_str())
+    } else if SCRIPT_SHELLS.contains(&program.as_str()) && script_argument(arguments).is_none() {
+        arguments
+            .iter()
+            .find(|argument| !argument.starts_with('-'))
+            .map(String::as_str)
+    } else {
+        None
+    };
+    script.is_some_and(|script| {
+        let name = script.rsplit('/').next().unwrap_or(script).to_lowercase();
+        name.contains("test") || name.contains("check")
     })
+}
+
+/// True when the last thing the line does, reading aside, is a check, so that
+/// the check saw whatever the line changed before it.
+#[must_use]
+pub fn ends_with_check(line: &str) -> bool {
+    split(line)
+        .iter()
+        .rev()
+        // A shell handed a script is listed beside the commands of the script.
+        .filter(|command| command.scripts().is_empty())
+        .find(|command| is_check(command) || is_check_script(command) || !only_reads(command))
+        .is_some_and(|command| is_check(command) || is_check_script(command))
+}
+
+/// True when every command the line runs is known only to read, so running it
+/// cannot have changed a file.
+#[must_use]
+pub fn reads_only(line: &str) -> bool {
+    let commands = split(line);
+    !commands.is_empty() && commands.iter().all(only_reads)
+}
+
+fn only_reads(command: &Command) -> bool {
+    let argv = command.argv();
+    // A line that only changes directory or says how it ended writes nothing.
+    let passive = argv
+        .first()
+        .is_some_and(|program| matches!(program.as_str(), "cd" | "exit" | ":"));
+    !command.needs_exact && (passive || classify(argv).is_read_only())
 }
 
 /// True for a line that is exactly one check, optionally piped into readers, with no
@@ -440,6 +471,56 @@ mod tests {
             assert!(runs_filtered_check(line), "{line} runs part of the suite");
         }
         assert!(!runs_filtered_check("ls -la"));
+    }
+
+    #[test]
+    fn a_check_covers_the_line_only_when_nothing_writes_after_it() {
+        for line in [
+            "cargo test",
+            "sed -i s/a/b/ src/a.rs && cargo test",
+            "sed -i s/a/b/ src/a.rs; cargo test 2>&1 | tail -20",
+            "cat > a.py <<'EOF'\nx = 1\nEOF\npython -m pytest -q",
+            "cd sub && gofmt -w . && go test ./...; echo done",
+            "bash -c 'sed -i s/a/b/ a.txt; npm test'",
+            "echo x > a.txt && sh check.sh",
+        ] {
+            assert!(ends_with_check(line), "{line}");
+        }
+        for line in [
+            "cargo test; sed -i s/a/b/ src/a.rs",
+            "cargo test && cargo fmt",
+            "cargo test; echo x > notes.txt",
+            "bash -c 'npm test; sed -i s/a/b/ a.txt'",
+            "sed -i s/a/b/ src/a.rs",
+            "cat src/a.rs",
+        ] {
+            assert!(!ends_with_check(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_line_only_reads_when_every_command_in_it_does() {
+        for line in [
+            "ls -la",
+            "cd src && cat a.rs | head -20",
+            "git status && git diff",
+            "grep -n main src/a.rs; wc -l src/a.rs",
+        ] {
+            assert!(reads_only(line), "{line}");
+        }
+        for line in [
+            "",
+            "cat a > b",
+            "ls; rm a",
+            "sed -i s/a/b/ a.rs",
+            "python script.py",
+            "git checkout -- a.rs",
+            "sort -o a a",
+            "echo $(touch a)",
+            "find . -delete",
+        ] {
+            assert!(!reads_only(line), "{line}");
+        }
     }
 
     #[test]

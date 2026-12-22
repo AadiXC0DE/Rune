@@ -705,7 +705,8 @@ pub struct JsonResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub experiment: Option<String>,
     /// Whether a check ran after the last change to a file and how it ended:
-    /// `verified`, `checked`, `failed`, `unverified`, or `not_applicable` when
+    /// `verified`, `partial`, `checked`, `failed`, `unverified`, `unknown` when
+    /// a command's changes could not all be seen, or `not_applicable` when
     /// nothing changed. Absent when the run failed before finishing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verification: Option<&'static str>,
@@ -720,7 +721,8 @@ pub struct JsonResult {
     /// `verification` or `question_nudge`. Absent when there were none.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub notes: std::collections::BTreeMap<&'static str, u32>,
-    /// Files changed during the run, by the edit tools or by commands. Absent when `verification` is.
+    /// Files changed during the run, by the edit tools or by commands, without
+    /// ignored paths and build output. Absent when `verification` is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub changed_files: Option<u32>,
     /// What the harness did during the run, counted, for comparing runs.
@@ -2460,13 +2462,7 @@ pub fn run(
             tools.cancel();
         })?
     };
-    // Files a command changes are seen by comparing the repository status
-    // before and after the run; outside a repository only tool changes count.
     let workspace = host.context.workspace().to_owned();
-    let status_before = options
-        .tool_loop
-        .then(|| rune_tools::git_diff::status_entries(&workspace, STATUS_LIMIT))
-        .flatten();
     let turn_number = host.log.as_ref().map_or(1, |log| log.turn);
     if let Some(checkpoints) = &host.checkpoints {
         checkpoints.turn_started(turn_number);
@@ -2496,9 +2492,6 @@ pub fn run(
         ),
         &warn_on_stderr,
     );
-    let command_changes = status_before
-        .map(|before| changed_by_commands(&workspace, &before))
-        .unwrap_or_default();
     let timed_out = watchdog.is_some_and(Watchdog::finish);
     let signal = shutdown.received();
     let outcome = match (signal, outcome) {
@@ -2679,20 +2672,14 @@ pub fn run(
         verification_facts: (error.is_none()
             && outcome.verification != rune_agent::verify::Verification::NotApplicable)
             .then(|| VerificationFacts::of(&outcome.checks, &workspace)),
-        tests_modified: error.is_none().then(|| {
-            outcome.checks.tests_modified
-                || command_changes
-                    .iter()
-                    .any(|path| rune_agent::verify::is_test_path(path))
-        }),
+        tests_modified: error.is_none().then_some(outcome.checks.tests_modified),
         changed_files: error.is_none().then(|| {
-            let mut changed: std::collections::BTreeSet<String> = outcome
+            let changed: std::collections::BTreeSet<String> = outcome
                 .checks
                 .changed_files
                 .iter()
                 .map(|path| workspace_relative(&workspace, path))
                 .collect();
-            changed.extend(command_changes.iter().cloned());
             u32::try_from(changed.len()).unwrap_or(u32::MAX)
         }),
         stall_notes: outcome.checks.stall_notes,
@@ -2712,32 +2699,6 @@ pub fn run(
             .filter(|error| !error.detail().is_empty())
             .map(|error| error.detail().clone()),
     })
-}
-
-/// How long one repository status snapshot may take before it is given up.
-const STATUS_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
-
-/// Returns the workspace-relative paths whose repository status entry is new
-/// or different since `before`, or nothing when a snapshot cannot be taken.
-fn changed_by_commands(
-    workspace: &camino::Utf8Path,
-    before: &std::collections::BTreeMap<String, String>,
-) -> Vec<String> {
-    let Some(after) = rune_tools::git_diff::status_entries(workspace, STATUS_LIMIT) else {
-        return Vec::new();
-    };
-    // Status paths are relative to the repository root.
-    let Some(prefix) =
-        rune_tools::git_diff::git_output(workspace, &["rev-parse", "--show-prefix"], STATUS_LIMIT)
-    else {
-        return Vec::new();
-    };
-    let prefix = prefix.trim_end_matches('\n');
-    after
-        .into_iter()
-        .filter(|(path, status)| before.get(path) != Some(status))
-        .filter_map(|(path, _)| path.strip_prefix(prefix).map(str::to_owned))
-        .collect()
 }
 
 /// Returns a path an edit tool named, relative to the workspace.
@@ -3106,6 +3067,14 @@ fn verification_line(result: &JsonResult) -> Option<String> {
                 command(check)
             ),
         },
+        ("unknown", Some(check)) => format!(
+            "not verified: `{}` passed, but a later command may have changed files that were \
+             not seen",
+            command(check)
+        ),
+        ("unknown", None) => {
+            "not verified: a command may have changed files that were not seen".to_owned()
+        }
         ("checked", _) => {
             "not verified: no test ran after the last change, though a command exited 0".to_owned()
         }
@@ -3535,6 +3504,17 @@ mod tests {
                 "verified: `{}...` passed after the last change",
                 "x".repeat(60)
             ))
+        );
+        assert_eq!(
+            line("unknown", facts(None, &[])).as_deref(),
+            Some("not verified: a command may have changed files that were not seen")
+        );
+        assert_eq!(
+            line("unknown", facts(check("cargo test", true, false, 0), &[])).as_deref(),
+            Some(
+                "not verified: `cargo test` passed, but a later command may have changed files \
+                 that were not seen"
+            )
         );
         // Nothing changed, or the run failed: no line.
         assert_eq!(line("not_applicable", None), None);

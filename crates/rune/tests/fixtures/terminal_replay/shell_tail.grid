@@ -10,7 +10,7 @@ shell-finished: 80x24, caret 2,14
 08|  ✓ shell for i in 1 2 3 4; d…-$i; sleep 0.3; done                exit 0 · <t>|
 09||
 10|SHELL-DONE|
-11|  <t>|
+11|  changes unknown · <t>|
 12|/ commands   @ files   shift-tab mode   ctrl-j newline|
 13|replay-fixture | full access | ctx ~###k (request bytes)|
 14|>|

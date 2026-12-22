@@ -1753,6 +1753,7 @@ impl rune_agent::turn::Host for SdkHost<'_> {
             diff: None,
             image: None,
             check: None,
+            changes: None,
         })
     }
 
@@ -1778,6 +1779,12 @@ impl rune_agent::turn::Host for SdkHost<'_> {
 
     fn context(&self) -> ExecutionContext {
         ExecutionContext::new(Utf8PathBuf::from("/"))
+    }
+
+    // The tools are the embedder's, so only the snapshots say where they work.
+    fn changes_workspace(&self) -> Option<Utf8PathBuf> {
+        let snapshots = self.context.snapshots.as_ref()?;
+        Some(snapshots.workspace.clone())
     }
 
     fn limits(&self) -> BudgetSet {

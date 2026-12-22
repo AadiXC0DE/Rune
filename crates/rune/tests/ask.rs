@@ -2645,10 +2645,12 @@ fn ask_counts_files_changed_by_commands() {
         vec![
             completion_response(&call_delta("shell", &arguments), "tool_calls"),
             completion_response(&json!({"content": "Made the file."}), "stop"),
+            // Files changed, so the run is asked once to check them.
+            completion_response(&json!({"content": "Nothing can check it."}), "stop"),
         ],
         Some("--json"),
         true,
-        Some(3),
+        Some(4),
         (&["--permission-mode", "full-access", "ask"], &[]),
         |dir, command| {
             command.with_external_programs();

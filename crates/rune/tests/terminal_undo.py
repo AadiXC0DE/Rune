@@ -84,7 +84,7 @@ with tempfile.TemporaryDirectory(prefix="rune-undo-") as directory:
 
     try:
         wait_for("/ commands")
-        command("make the file", "Made.")
+        command("make the file", "Nothing to check it with.")
         assert made.read_text() == "x\n"
         command("/undo preview", "A made-by-command")
         assert made.exists(), "a preview changes nothing"

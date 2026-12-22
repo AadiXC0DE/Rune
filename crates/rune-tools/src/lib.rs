@@ -5,6 +5,7 @@
 
 pub mod apply_patch;
 pub mod ask_user;
+pub mod changes;
 pub mod command_tool;
 pub mod contract;
 pub mod create_directory;

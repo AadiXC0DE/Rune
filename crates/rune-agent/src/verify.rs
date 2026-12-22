@@ -4,14 +4,18 @@
 //! returned, so the same calls always give the same verdict.
 
 use rune_policy::checks;
+use rune_tools::changes::Gap;
 
-use crate::turn::CallResult;
+use crate::turn::{CallResult, PreparedCall};
 
 /// Whether a turn checked its own change.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Verification {
     /// The turn changed no file.
     NotApplicable,
+    /// A command may have changed files and the comparison that would tell
+    /// could not promise to see them all.
+    Unknown,
     /// A listed check ran after the last change and passed, and it ran the
     /// whole suite.
     Verified,
@@ -33,6 +37,7 @@ impl Verification {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::NotApplicable => "not_applicable",
+            Self::Unknown => "unknown",
             Self::Verified => "verified",
             Self::Partial => "partial",
             Self::Checked => "checked",
@@ -45,34 +50,48 @@ impl Verification {
     ///
     /// The latest check after the last change decides. Without one, a command
     /// other than a plain read that exited 0 after the change counts as
-    /// checked, though never as verified.
+    /// checked, though never as verified. A pass followed by a command whose
+    /// changes could not be seen is unknown, as is a turn whose only commands
+    /// were such.
     #[must_use]
     pub fn of(calls: &[CallResult]) -> Self {
-        let Some(last_change) = calls.iter().rposition(is_change) else {
-            return Self::NotApplicable;
+        let Some(start) = checks_start(calls) else {
+            let unseen = |call: &CallResult| gap(call).is_some();
+            return if calls.iter().any(unseen) {
+                Self::Unknown
+            } else {
+                Self::NotApplicable
+            };
         };
-        let after = || {
+        let after = || calls.iter().enumerate().skip(start).rev();
+        let unseen_after = |index: usize| {
             calls
                 .iter()
-                .enumerate()
-                .skip(last_change.saturating_add(1))
-                .rev()
+                .skip(index.saturating_add(1))
+                .any(|call| gap(call) == Some(Gap::CutShort))
         };
         if let Some(record) = after().find_map(|(index, call)| check_record(index, call)) {
             return match (record.passed, record.filtered) {
+                (true, _) if unseen_after(record.index) => Self::Unknown,
                 (true, false) => Self::Verified,
                 (true, true) => Self::Partial,
                 (false, _) => Self::Failed,
             };
         }
-        let other = after().map(|(_, call)| call).find(|call| {
-            call.executed
+        let other = after().find_map(|(index, call)| {
+            let ran = call.executed
                 && call.call.name == "shell"
-                && call.output.check.is_some()
-                && is_check_command(&call.call.arguments)
+                && is_check_command(&call.call.arguments);
+            Some((index, call.output.check.as_ref().filter(|_| ran)?))
         });
-        match other.and_then(|call| call.output.check.as_ref()) {
-            Some(check) if check.exit_code == Some(0) => Self::Checked,
+        match other {
+            Some((index, check)) if check.exit_code == Some(0) => {
+                if unseen_after(index) {
+                    Self::Unknown
+                } else {
+                    Self::Checked
+                }
+            }
             _ => Self::Unverified,
         }
     }
@@ -104,7 +123,8 @@ pub struct CheckRecord {
 pub struct CheckSummary {
     /// Whether any changed path looks like a test file.
     pub tests_modified: bool,
-    /// Distinct paths changed by the edit tools, in first-change order.
+    /// Distinct paths changed by the edit tools and by commands, in
+    /// first-change order.
     pub changed_files: Vec<String>,
     /// The latest check after the last change.
     pub last_check: Option<CheckRecord>,
@@ -135,24 +155,78 @@ pub enum Stall {
 /// Changes to one path, at this count or more, while the latest check fails.
 const SAME_FILE_CHANGES: usize = 4;
 
-/// Returns true for a call that changed a file.
+/// Returns true for a call that changed a file: an edit tool that succeeded,
+/// or a command after which files differed, whatever it returned.
 #[must_use]
 pub fn is_change(call: &CallResult) -> bool {
-    call.executed
-        && !call.output.is_error
-        && matches!(
-            call.call.name.as_str(),
-            "write_file" | "edit_file" | "rename_file" | "apply_patch"
-        )
+    match &call.output.changes {
+        Some(changes) => !changes.files.is_empty(),
+        None => call.executed && !call.output.is_error && names_paths(&call.call.name),
+    }
 }
 
-/// Returns the paths a change call names, in the order it names them.
+/// Whether a tool's arguments say which files it changes.
+pub(crate) fn names_paths(tool: &str) -> bool {
+    matches!(
+        tool,
+        "write_file" | "edit_file" | "rename_file" | "apply_patch"
+    )
+}
+
+/// Why a call may have changed files that were not seen.
+fn gap(call: &CallResult) -> Option<Gap> {
+    call.output.changes.as_ref()?.gap
+}
+
+/// Where the checks that saw the turn's last change begin: the call after it,
+/// or the call itself when its command went on to run a check. None when
+/// nothing changed.
+fn checks_start(calls: &[CallResult]) -> Option<usize> {
+    let last = calls.iter().rposition(is_change)?;
+    let checked = calls.get(last).is_some_and(checks_own_change);
+    Some(last.saturating_add(usize::from(!checked)))
+}
+
+/// Whether a command that changed files ended by running a check, which then
+/// saw those changes.
+pub(crate) fn checks_own_change(call: &CallResult) -> bool {
+    call.executed && shell_command(call).is_some_and(|command| checks::ends_with_check(&command))
+}
+
+/// The command a shell call ran, or that the session it read was started with.
+fn shell_command(call: &CallResult) -> Option<String> {
+    if call.call.name != "shell" {
+        return None;
+    }
+    let arguments = serde_json::from_str::<serde_json::Value>(&call.call.arguments).ok()?;
+    let field = |name: &str| arguments.get(name).and_then(serde_json::Value::as_str);
+    match field("action")? {
+        "run" => Some(field("command")?.trim().to_owned()),
+        // A session's output starts with the command it was started with.
+        "interact" => {
+            let first = call.output.text.lines().next()?;
+            Some(first.strip_prefix("$ ")?.trim().to_owned())
+        }
+        _ => None,
+    }
+}
+
+/// Returns the paths a call changed: those the comparison found after a
+/// command, or those an edit names, in the order it names them.
 #[must_use]
 pub fn changed_paths(call: &CallResult) -> Vec<String> {
     if !is_change(call) {
         return Vec::new();
     }
-    let Ok(arguments) = serde_json::from_str::<serde_json::Value>(&call.call.arguments) else {
+    if let Some(changes) = &call.output.changes {
+        return changes.files.clone();
+    }
+    named_paths(&call.call)
+}
+
+/// The paths a call to an edit tool names.
+pub(crate) fn named_paths(call: &PreparedCall) -> Vec<String> {
+    let Ok(arguments) = serde_json::from_str::<serde_json::Value>(&call.arguments) else {
         return Vec::new();
     };
     let field = |name: &str| {
@@ -161,7 +235,7 @@ pub fn changed_paths(call: &CallResult) -> Vec<String> {
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned)
     };
-    match call.call.name.as_str() {
+    match call.name.as_str() {
         "apply_patch" => field("input")
             .map(|input| rune_tools::apply_patch::paths(&input))
             .unwrap_or_default(),
@@ -194,19 +268,7 @@ pub fn check_record(index: usize, call: &CallResult) -> Option<CheckRecord> {
         }),
         "shell" => {
             let check = call.output.check.as_ref()?;
-            let command = match field("action")? {
-                "run" => field("command")?.trim().to_owned(),
-                // A session's output starts with the command it was started with.
-                "interact" => call
-                    .output
-                    .text
-                    .lines()
-                    .next()?
-                    .strip_prefix("$ ")?
-                    .trim()
-                    .to_owned(),
-                _ => return None,
-            };
+            let command = shell_command(call)?;
             if !(checks::runs_check(&command) || checks::runs_check_script(&command)) {
                 return None;
             }
@@ -282,7 +344,18 @@ pub fn stall_at(calls: &[CallResult], index: usize) -> Option<Stall> {
 #[must_use]
 pub fn rewritten_tests(calls: &[CallResult]) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
-    for call in calls.iter().filter(|call| !call.output.is_error) {
+    for call in calls {
+        if let Some(changes) = &call.output.changes {
+            for path in &changes.rewritten {
+                if is_test_path(path) && !found.contains(path) {
+                    found.push(path.clone());
+                }
+            }
+            continue;
+        }
+        if call.output.is_error {
+            continue;
+        }
         let paths: Vec<String> = changed_paths(call)
             .into_iter()
             .filter(|path| is_test_path(path))
@@ -339,16 +412,8 @@ pub fn is_test_path(path: &str) -> bool {
 /// Summarizes a turn's changes and its latest check after the last change.
 #[must_use]
 pub fn summarize(calls: &[CallResult], stall_noted: bool) -> CheckSummary {
-    let mut changed_files: Vec<String> = Vec::new();
-    for path in calls.iter().flat_map(changed_paths) {
-        if !changed_files.contains(&path) {
-            changed_files.push(path);
-        }
-    }
-    let start = calls
-        .iter()
-        .rposition(is_change)
-        .map_or(0, |last| last.saturating_add(1));
+    let changed_files = distinct(calls.iter().flat_map(changed_paths));
+    let start = checks_start(calls).unwrap_or(0);
     let last_check = calls
         .iter()
         .enumerate()
@@ -360,13 +425,13 @@ pub fn summarize(calls: &[CallResult], stall_noted: bool) -> CheckSummary {
         .enumerate()
         .rev()
         .find_map(|(index, call)| check_record(index, call))
-        .map_or(0, |record| record.index.saturating_add(1));
-    let mut unchecked_files: Vec<String> = Vec::new();
-    for path in calls.iter().skip(latest_check).flat_map(changed_paths) {
-        if !unchecked_files.contains(&path) {
-            unchecked_files.push(path);
-        }
-    }
+        .map_or(0, |record| {
+            // A check that ran before the rest of its command did not see
+            // what that changed.
+            let covered = calls.get(record.index).is_none_or(checks_own_change);
+            record.index.saturating_add(usize::from(covered))
+        });
+    let unchecked_files = distinct(calls.iter().skip(latest_check).flat_map(changed_paths));
     CheckSummary {
         tests_modified: changed_files.iter().any(|path| is_test_path(path)),
         changed_files,
@@ -374,6 +439,12 @@ pub fn summarize(calls: &[CallResult], stall_noted: bool) -> CheckSummary {
         unchecked_files,
         stall_notes: u32::from(stall_noted),
     }
+}
+
+/// The paths without repeats, in their first order.
+fn distinct(paths: impl Iterator<Item = String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    paths.filter(|path| seen.insert(path.clone())).collect()
 }
 
 /// Returns true when a shell call ran something other than a plain read.
@@ -601,6 +672,95 @@ mod tests {
         assert_eq!(Verification::of(&calls), Verification::Unverified);
         let reads = [edit("src/a.rs"), run("cat src/a.rs", 0, None)];
         assert_eq!(Verification::of(&reads), Verification::Unverified);
+    }
+
+    /// A command that exited with `exit_code` after which `files` differed.
+    fn changing(command: &str, exit_code: i32, files: &[&str], gap: Option<Gap>) -> CallResult {
+        let mut result = run(command, exit_code, None);
+        result.output.changes = Some(Box::new(rune_tools::changes::Changes {
+            files: files.iter().map(|file| (*file).to_owned()).collect(),
+            rewritten: Vec::new(),
+            gap,
+        }));
+        result
+    }
+
+    #[test]
+    fn a_command_is_a_change_by_the_files_it_changed() {
+        let edit = || changing("sed -i s/a/b/ src/a.rs", 0, &["src/a.rs"], None);
+        assert_eq!(Verification::of(&[edit()]), Verification::Unverified);
+        assert_eq!(
+            Verification::of(&[edit(), run("cargo test", 0, Some(0))]),
+            Verification::Verified
+        );
+        // A command that failed changed what it changed.
+        let failed = changing("python fix.py", 1, &["src/a.rs"], None);
+        assert_eq!(Verification::of(&[failed]), Verification::Unverified);
+        // So did one that was stopped, though it counts as not run.
+        let mut stopped = edit();
+        stopped.executed = false;
+        assert_eq!(Verification::of(&[stopped]), Verification::Unverified);
+        // One after which nothing differed is no change.
+        let nothing = changing("sed -i s/x/y/ src/a.rs", 0, &[], None);
+        assert_eq!(Verification::of(&[nothing]), Verification::NotApplicable);
+
+        let summary = summarize(&[edit(), edit(), edit()], false);
+        assert_eq!(summary.changed_files, ["src/a.rs"]);
+        assert_eq!(summary.unchecked_files, ["src/a.rs"]);
+    }
+
+    #[test]
+    fn a_check_that_ends_a_changing_command_covers_it() {
+        let command = "sed -i s/a/b/ src/a.rs && cargo test";
+        let both = changing(command, 0, &["src/a.rs"], None);
+        assert_eq!(
+            Verification::of(std::slice::from_ref(&both)),
+            Verification::Verified
+        );
+        let summary = summarize(&[both], false);
+        assert_eq!(summary.last_check.expect("a check").command, command);
+        assert_eq!(summary.unchecked_files, [""; 0]);
+
+        let failed = changing(command, 101, &["src/a.rs"], None);
+        assert_eq!(Verification::of(&[failed]), Verification::Failed);
+
+        let after = changing("cargo test; cargo fmt", 0, &["src/a.rs"], None);
+        assert_eq!(
+            Verification::of(std::slice::from_ref(&after)),
+            Verification::Unverified
+        );
+        assert_eq!(summarize(&[after], false).unchecked_files, ["src/a.rs"]);
+    }
+
+    #[test]
+    fn a_command_whose_changes_were_not_seen_leaves_the_verdict_unknown() {
+        let blind = |gap| changing("python script.py", 0, &[], Some(gap));
+        for gap in [Gap::NoRepository, Gap::CutShort] {
+            assert_eq!(Verification::of(&[blind(gap)]), Verification::Unknown);
+        }
+        // A pass says nothing of a later command that could have changed files.
+        let passed = || run("cargo test", 0, Some(0));
+        assert_eq!(
+            Verification::of(&[edit("src/a.rs"), passed(), blind(Gap::CutShort)]),
+            Verification::Unknown
+        );
+        assert_eq!(
+            Verification::of(&[edit("src/a.rs"), blind(Gap::CutShort), passed()]),
+            Verification::Verified
+        );
+        // Outside a repository every file was still compared.
+        assert_eq!(
+            Verification::of(&[edit("src/a.rs"), passed(), blind(Gap::NoRepository)]),
+            Verification::Verified
+        );
+        // What was seen to change is reported whatever else was not.
+        let partly = changing(
+            "python script.py",
+            0,
+            &["src/a.rs"],
+            Some(Gap::NoRepository),
+        );
+        assert_eq!(Verification::of(&[partly]), Verification::Unverified);
     }
 
     #[test]

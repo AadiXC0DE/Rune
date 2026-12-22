@@ -132,6 +132,8 @@ fn ask_checkpoints_capture_a_command_made_file() {
             r#"{"action": "run", "command": "echo x > made-by-command"}"#,
         ),
         Turn::text("done"),
+        // The command changed files, so the run is asked once to check them.
+        Turn::text("nothing can check it"),
     ]);
     let output = rune(
         root,
@@ -234,6 +236,8 @@ fn command_turn(root: &Path) -> (PathBuf, ScriptedProvider) {
             r#"{"action": "run", "command": "mkdir -p out && echo x > out/made-by-command"}"#,
         ),
         Turn::text("done"),
+        // The command changed files, so the run is asked once to check them.
+        Turn::text("nothing can check it"),
     ]);
     let output = rune(
         root,

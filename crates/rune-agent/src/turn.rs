@@ -28,6 +28,7 @@ use rune_net::stream::{FinishReason, Usage};
 use rune_net::transport::{self, Endpoint, StreamOutcome};
 use rune_policy::decision::Outcome;
 use rune_policy::rules::RuleSet;
+use rune_tools::changes::Watcher;
 use rune_tools::contract::{Activity, ExecutionContext, ToolOutput};
 use rune_tools::{Registry, Tool};
 
@@ -533,9 +534,10 @@ pub trait Host {
     fn note_added(&self, _kind: &'static str) {}
 
     /// Whether a turn that changed lines of existing tests is asked, once,
-    /// to put them back unless the task asked for the change.
+    /// to put them back unless the task asked for the change. True by default,
+    /// so that every host says the same of the same change.
     fn guards_tests(&self) -> bool {
-        false
+        true
     }
 
     /// Whether a turn that changed files and checked them is asked, once,
@@ -671,6 +673,13 @@ pub trait Host {
 
     /// Returns the execution context for this turn.
     fn context(&self) -> ExecutionContext;
+
+    /// The directory whose files tell what a command or a tool of the host's
+    /// own changed. None when the host does not say where its tools work, so
+    /// what they change is unknown.
+    fn changes_workspace(&self) -> Option<Utf8PathBuf> {
+        Some(self.context().workspace().to_owned())
+    }
 
     /// Returns the limits in force.
     fn limits(&self) -> BudgetSet {
@@ -928,7 +937,7 @@ pub enum Narration {
 pub struct TurnOutcome {
     /// How the turn ended.
     pub stop_reason: StopReason,
-    /// Assistant text produced across every step.
+    /// Assistant text of the last step.
     pub text: String,
     /// Text and tool calls across every step, in order.
     pub narration: Vec<Narration>,
@@ -1320,6 +1329,8 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
     // The judge's last reason, normalized, and how many times in a row it came.
     let mut judge_reason = String::new();
     let mut judge_same: u32 = 0;
+    // What commands change, compared beside the requests that follow them.
+    let mut watcher = Watcher::new(host.changes_workspace().as_deref(), verify::is_test_path);
 
     // Ends the turn with what it has so far. The two-argument form ends it on
     // a failure, counting only the requests that completed.
@@ -1331,6 +1342,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
             settle!(@end $reason, completed, Some($error))
         }};
         (@end $reason:expr, $steps:expr, $error:expr) => {{
+            record_changes(&mut watcher, &mut calls, history);
             let stop_reason = $reason;
             let steps = $steps;
             host.emit(Event::Finished {
@@ -1386,6 +1398,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
             None
         };
         if let Some(stop_reason) = stop_reason {
+            record_changes(&mut watcher, &mut calls, history);
             let outcome = TurnOutcome {
                 stop_reason,
                 text,
@@ -1455,6 +1468,9 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
             }
             Err(err) => fail!(err),
         };
+
+        // Everything below judges the calls so far by the files they changed.
+        record_changes(&mut watcher, &mut calls, history);
 
         // A local server that failed to parse a call hands it back as text;
         // read it as the call it is rather than ending the turn on it.
@@ -1830,8 +1846,11 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                 &limits,
                 &calls,
                 &mut repaired,
+                &mut watcher,
             )
         };
+        // Started once the calls are done, so it takes no time from them.
+        watcher.warm();
 
         // The next request shows a repaired call as it ran, next to its
         // result. A call beside signed reasoning is left as the model sent
@@ -1947,6 +1966,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
         // A provider error with tool calls in flight still ends the turn after
         // the results are recorded, so nothing is lost.
         if finish == FinishReason::ProviderError {
+            record_changes(&mut watcher, &mut calls, history);
             host.emit(Event::Finished {
                 reason: StopReason::ProviderFailure,
                 usage,
@@ -1975,6 +1995,18 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
         // continue so the next step sees it.
         if steering_arrived {
             apply_steering(history, steering, Boundary::AfterFailure, host);
+        }
+    }
+}
+
+/// Adds the finished comparisons to the calls they were made for, waiting for
+/// the one still running. The history already holds the results, which say
+/// nothing of this, so no earlier message changes.
+fn record_changes(watcher: &mut Watcher, calls: &mut [CallResult], history: &mut History) {
+    for (id, changes) in watcher.take() {
+        if let Some(call) = calls.iter_mut().rev().find(|call| call.call.id == id) {
+            call.output.changes = Some(Box::new(changes));
+            history.ledger_mut().record_changes(call);
         }
     }
 }
@@ -2583,6 +2615,7 @@ fn execute_batch(
     limits: &BudgetSet,
     previous: &[CallResult],
     repaired: &mut Vec<(String, Resolved)>,
+    watcher: &mut Watcher,
 ) -> (Vec<CallResult>, Option<(PreparedCall, String)>) {
     let mut results = Vec::with_capacity(calls.len());
     let mut cancelled = false;
@@ -2761,6 +2794,7 @@ fn execute_batch(
                     cap,
                     tool_cap,
                     repaired,
+                    watcher,
                 )
             });
         retain_result(
@@ -3931,6 +3965,7 @@ fn execute_call(
     output_cap: usize,
     tool_cap: usize,
     repaired: &mut Vec<(String, Resolved)>,
+    watcher: &mut Watcher,
 ) -> CallResult {
     let Cleared {
         call,
@@ -3951,6 +3986,12 @@ fn execute_call(
                 (raw, path, before)
             })
             .collect();
+    let writes = Writes::of(&call, host);
+    match writes {
+        Writes::Nothing => {}
+        Writes::Named => watcher.settle(),
+        Writes::Anything => watcher.begin(),
+    }
     // Retained output is owned by the history rather than the host. Supply
     // that store only after advertisement and policy checks have passed.
     let started = Instant::now();
@@ -3974,7 +4015,19 @@ fn execute_call(
         }
         output
     });
-    let result = finish_call(&call, host, execution, started.elapsed(), cancelled);
+    let elapsed = started.elapsed();
+    match writes {
+        Writes::Nothing => {}
+        Writes::Named => {
+            let paths: Vec<Utf8PathBuf> = verify::named_paths(&call)
+                .iter()
+                .map(|raw| resolved_path(host, raw))
+                .collect();
+            watcher.touched(&paths);
+        }
+        Writes::Anything => watcher.end(&call.id),
+    }
+    let result = finish_call(&call, host, execution, elapsed, cancelled);
     with_note(result, note.as_deref())
 }
 
@@ -3999,6 +4052,36 @@ fn panicked(name: &str, payload: &(dyn std::any::Any + Send)) -> RuneError {
         format!("the tool `{name}` stopped on an internal error: {message}"),
     )
     .with_hint("the call may have done part of its work; check before repeating it")
+}
+
+/// Which files a call can change, as far as its arguments tell.
+#[derive(Clone, Copy)]
+enum Writes {
+    /// None: it reads, asks or fetches.
+    Nothing,
+    /// The ones it names.
+    Named,
+    /// Any, so they have to be compared.
+    Anything,
+}
+
+impl Writes {
+    fn of(call: &PreparedCall, host: &dyn Host) -> Self {
+        if verify::names_paths(&call.name) {
+            return Self::Named;
+        }
+        let activity = host
+            .tool_activity(&call.name)
+            .unwrap_or_else(|| infer_activity(&call.name));
+        let reads = call.name == "shell"
+            && shell_run_command(&call.arguments)
+                .is_some_and(|command| rune_policy::checks::reads_only(&command));
+        if activity == Activity::Execute && !reads {
+            Self::Anything
+        } else {
+            Self::Nothing
+        }
+    }
 }
 
 /// After a successful change, records what the model now knows of each path

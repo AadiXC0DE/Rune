@@ -1865,6 +1865,8 @@ fn snapshots_record_start_and_end_trees() {
     let endpoint = MockEndpoint::start(vec![
         Script::tool_call("call_1", "write", "{}"),
         Script::text("wrote it"),
+        // Files changed, so the first prompt is asked once to check them.
+        Script::text("nothing can check it"),
         Script::text("nothing to do"),
     ]);
     let fetch = Arc::new(CountingFetch::new());
@@ -1892,8 +1894,14 @@ fn snapshots_record_start_and_end_trees() {
     let mut turn = agent
         .prompt("write b", PromptOptions::default())
         .expect("turn");
-    let (start, end) = turn.result().expect("result").snapshot.expect("both trees");
+    let result = turn.result().expect("result");
+    let (start, end) = result.snapshot.expect("both trees");
     assert_ne!(start, end, "the tool's file is not in the end tree");
+    // The call says which files it changed, as in every other host.
+    let changes = result.calls[0].output.changes.as_ref().expect("compared");
+    assert_eq!(changes.files, ["b.txt"]);
+    let body = endpoint.last_body().expect("a request").to_string();
+    assert!(body.contains("nothing has run since the last"), "{body}");
     drop(turn);
 
     // A prompt that changes nothing starts and ends on the tree the last one

@@ -427,6 +427,11 @@ impl Host for Session {
         self.context.fork()
     }
 
+    // The page's tools work in the page, not in files this could compare.
+    fn changes_workspace(&self) -> Option<Utf8PathBuf> {
+        None
+    }
+
     fn limits(&self) -> BudgetSet {
         self.limits.clone()
     }

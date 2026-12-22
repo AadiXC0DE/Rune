@@ -189,8 +189,11 @@ def run_fixture(scenario, terminal=False):
         (root / "mcp_fixture.py").write_text(FIXTURE)
         config = base / "config" / "rune"
         config.mkdir(parents=True, mode=0o700)
+        # The fixture server logs into the workspace, which is a change made by
+        # the call; asking for a check of it is not what these cases are about.
         (config / "config.toml").write_text(
             "auto_upgrade = false\n[limits]\nmax_agent_steps = 4\nprovider_max_attempts = 1\n"
+            "verification_reminders = 0\n"
             "mcp_startup_timeout_ms = 300\n"
             f"mcp_operation_timeout_ms = {10000 if scenario == 'cancel' else 300}\n"
         )

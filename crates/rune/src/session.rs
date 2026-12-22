@@ -15841,7 +15841,8 @@ fn summary_segments(
     }
     let mut changed: Vec<String> = Vec::new();
     let (mut added, mut removed) = (0usize, 0usize);
-    for call in &executed {
+    // A command that was stopped may have changed files before it was.
+    for call in &outcome.calls {
         let paths = rune_agent::verify::changed_paths(call);
         if paths.is_empty() {
             continue;
@@ -15850,6 +15851,10 @@ fn summary_segments(
             if !changed.contains(&path) {
                 changed.push(path);
             }
+        }
+        // What a command prints says nothing about the lines it changed.
+        if call.output.changes.is_some() {
+            continue;
         }
         let (plus, minus) = changed_line_counts(&call.output.text);
         added = added.saturating_add(plus);
@@ -15889,6 +15894,7 @@ fn summary_segments(
     }
     match outcome.verification {
         turn::Verification::NotApplicable => {}
+        turn::Verification::Unknown => push!(3, "changes unknown".to_owned(), None),
         turn::Verification::Verified => push!(3, "verified".to_owned(), None),
         turn::Verification::Partial => push!(3, "partial check".to_owned(), Some(Slot::Warning)),
         turn::Verification::Checked => push!(3, "checked".to_owned(), None),
@@ -26565,6 +26571,7 @@ mod tests {
             (turn::Verification::Checked, "checked"),
             (turn::Verification::Failed, "check failed"),
             (turn::Verification::Unverified, "unverified"),
+            (turn::Verification::Unknown, "changes unknown"),
         ] {
             let judged = turn::TurnOutcome {
                 verification,

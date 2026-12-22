@@ -119,7 +119,7 @@ impl Command {
     }
 
     /// Returns the command lines this command hands to another interpreter.
-    fn scripts(&self) -> Vec<String> {
+    pub(crate) fn scripts(&self) -> Vec<String> {
         let mut scripts = Vec::new();
         let unwrapped = unwrap(&self.words, &mut scripts);
         if let Some((program, arguments)) = unwrapped.split_first() {

@@ -949,21 +949,41 @@ a running command that sent it nothing), `subagents`, `compactions` and
 `cache_read_tokens` and `cache_write_tokens` when the provider reports them;
 both are parts of `input_tokens`.
 
-A turn that wrote, edited or renamed a file and then stops with no command run
-since the last change is asked once to check it, by running a test, build or
-other command, or to say why it cannot. A plain read such as `cat` or
-`git diff` is not a check. The reminder costs one model step and no other
-request; set `verification_reminders = 0` in `[limits]` to turn it off. A turn
+A turn that changed a file and then stops with no command run since the last
+change is asked once to check it, by running a test, build or other command, or
+to say why it cannot. A plain read such as `cat` or `git diff` is not a check.
+The reminder costs one model step and no other request; set
+`verification_reminders = 0` in `[limits]` to turn it off. A turn that removed or changed lines
+of existing tests is asked once, by name, to put them back unless the task asked
+for it. A turn
 whose last check ran only part of the suite (it named tests, files or a package,
 or used a filter such as `-k`, `--test` or `-run`) is asked once to run the whole
 suite or say which tests it did not run. JSON reports `verification` as
 `verified` (a whole-suite check passed after the last change), `partial` (only
 a filtered check did), `checked` (another command succeeded), `failed`,
-`unverified`, or `not_applicable` when nothing changed. `verification_facts`
+`unverified`, `unknown` when a command may have changed files that were not
+seen, or `not_applicable` when nothing changed. `verification_facts`
 says what the verdict rests on: `check` is the latest check after the last change
 (`command`, `exit_code`, `passed`, and `scope`, `full` or `filtered`), and
 `unchecked_files` lists the files changed after the latest check ran. In text
 mode at a terminal, one dim line under the answer says the same.
+
+What a command changed is read from the files, not from the command: after every
+command that does more than read, the sizes and times of the workspace's files
+are compared with what they were before it, and a file that looks different is
+read to see whether it is. A check at the end of the same command line covers the
+changes before it. The same comparison follows tools from MCP servers, command
+tools and tools a client of `rune acp` defines. `changed_files` counts these files
+and the ones the edit tools changed, without paths git ignores and without build
+output: `node_modules`, `__pycache__`, Python environments and any directory
+marked with `CACHEDIR.TAG`, as cargo's `target` is, unless files in it are
+tracked. Rune's own state is never counted, nor, outside a repository, anything
+in a hidden directory. A file someone else changed between two commands is not counted. The
+comparison runs beside the next model request, so it does not hold up a
+command's result. Outside a git repository a command after which no difference
+is seen counts as `unknown`, since it is not known which files belong to the
+project, and so does one in a workspace of more than 250,000 files or whose files
+take longer than three seconds to list.
 Completed exchanges are saved as sessions for the current workspace, and
 `--json` reports their `session_id`. Pass `--no-save` to create no session and
 return an empty ID.
