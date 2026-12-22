@@ -164,11 +164,15 @@ with tempfile.TemporaryDirectory(prefix="rune-rewind-") as directory:
         while len(requests) == count:
             assert time.monotonic() < deadline, "no request"
             time.sleep(0.02)
+        # A message sent before the turn has ended would steer it instead.
+        wait_for(" · idle", transcript.index(reply.encode(), begin))
         settle()
 
     def rewind(begin):
+        # Two Escape bytes in one read are taken for one press, so the second
+        # waits until the first has been drawn.
         os.write(master, b"\x1b")
-        time.sleep(0.06)
+        wait_for("\x1b[?25h", begin)
         os.write(master, b"\x1b")
         wait_for("rewind to before which message?", begin)
         settle()
@@ -233,11 +237,7 @@ with tempfile.TemporaryDirectory(prefix="rune-rewind-") as directory:
         ], requests[-1]
 
         begin = len(transcript)
-        os.write(master, b"\x1b")
-        time.sleep(0.06)
-        os.write(master, b"\x1b")
-        wait_for("rewind to before which message?", begin)
-        settle()
+        rewind(begin)
         listed = transcript[begin:].decode(errors="replace")
         assert listed.find("three") < listed.find("two") < listed.find("one"), listed
         os.write(master, b"\x1b[B")
