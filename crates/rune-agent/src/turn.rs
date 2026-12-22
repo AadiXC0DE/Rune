@@ -2681,14 +2681,14 @@ fn execute_batch(
                         let name = call.name.clone();
                         let worker = scope.spawn(move || {
                             let started = Instant::now();
-                            let execution = (|| {
+                            let execution = caught(&name, || {
                                 let executor = executor.ok_or_else(|| {
                                     RuneError::new(ErrorCode::Internal, "read executor disappeared")
                                 })?;
                                 executor.cancellation().check()?;
                                 context.check_cancelled()?;
                                 executor.execute_with_context(&name, &arguments, &context)
-                            })();
+                            });
                             (execution, started.elapsed())
                         });
                         (call, note, worker)
@@ -2705,10 +2705,9 @@ fn execute_batch(
                 .map(|pending| match pending {
                     Err(result) => result,
                     Ok((call, note, worker)) => {
-                        let (execution, elapsed) = match worker.join() {
-                            Ok(finished) => finished,
-                            Err(payload) => std::panic::resume_unwind(payload),
-                        };
+                        let (execution, elapsed) = worker.join().unwrap_or_else(|payload| {
+                            (Err(panicked(&call.name, payload.as_ref())), Duration::ZERO)
+                        });
                         let result = finish_call(&call, host, execution, elapsed, &mut cancelled);
                         with_note(result, note.as_deref())
                     }
@@ -3964,11 +3963,10 @@ fn execute_call(
                 .with_result_store(history.shared_result_store()),
         )
     } else {
-        host.execute_with_context(
-            &call.name,
-            &arguments,
-            &context.with_live_plan(history.shared_live_plan()),
-        )
+        let context = context.with_live_plan(history.shared_live_plan());
+        caught(&call.name, || {
+            host.execute_with_context(&call.name, &arguments, &context)
+        })
     };
     let execution = execution.map(|mut output| {
         if !output.is_error {
@@ -3978,6 +3976,29 @@ fn execute_call(
     });
     let result = finish_call(&call, host, execution, started.elapsed(), cancelled);
     with_note(result, note.as_deref())
+}
+
+/// Runs a tool, turning a panic in it into a failed call.
+///
+/// One broken tool must not end the turn: the model is told and can go another
+/// way. A build that aborts on a panic ends the process before this matters.
+fn caught(name: &str, run: impl FnOnce() -> Result<ToolOutput>) -> Result<ToolOutput> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
+        .unwrap_or_else(|payload| Err(panicked(name, payload.as_ref())))
+}
+
+/// The error a call that panicked fails with.
+fn panicked(name: &str, payload: &(dyn std::any::Any + Send)) -> RuneError {
+    let message = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or("no message");
+    RuneError::new(
+        ErrorCode::Internal,
+        format!("the tool `{name}` stopped on an internal error: {message}"),
+    )
+    .with_hint("the call may have done part of its work; check before repeating it")
 }
 
 /// After a successful change, records what the model now knows of each path

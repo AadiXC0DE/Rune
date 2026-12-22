@@ -1802,6 +1802,102 @@ fn leading_subagent_calls_run_four_at_a_time() {
 }
 
 #[test]
+fn a_tool_that_panics_is_a_failed_result_and_the_turn_goes_on() {
+    use rune_tools::{Activity, Tool};
+
+    struct Broken {
+        name: &'static str,
+        read_only: bool,
+    }
+
+    impl Tool for Broken {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+
+        fn description(&self) -> &'static str {
+            "Stop on a defect."
+        }
+
+        fn input_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+
+        fn activity(&self) -> Activity {
+            Activity::Read
+        }
+
+        fn is_read_only(&self) -> bool {
+            self.read_only
+        }
+
+        fn call(
+            &self,
+            _arguments: &serde_json::Value,
+            _context: &ExecutionContext,
+        ) -> Result<ToolOutput> {
+            panic!("fixture defect")
+        }
+    }
+
+    // Two reads run side by side on threads of their own; the change runs alone
+    // on the turn's.
+    let names = ["broken_read", "broken_read", "broken_change"];
+    let mut frames: Vec<String> = names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            serde_json::json!({"choices": [{"index": 0, "delta": {"tool_calls": [{
+                "index": index, "id": format!("call_{index}"), "function": {"name": name,
+                "arguments": serde_json::json!({"part": index}).to_string()}
+            }]}}]})
+            .to_string()
+        })
+        .collect();
+    frames.push(r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#.to_owned());
+    frames.push("[DONE]".to_owned());
+    let endpoint = MockEndpoint::start(vec![
+        Script::Frames(frames),
+        Script::text("went another way"),
+    ]);
+    let mut registry = Registry::new();
+    for (name, read_only) in [("broken_read", true), ("broken_change", false)] {
+        registry
+            .insert(Box::new(Broken { name, read_only }))
+            .expect("fixture registration");
+    }
+    let mut host = TestHost::new(endpoint).with_tools(registry.all_schemas());
+    host.registry = Some(registry);
+    let mut history = rune_agent::History::new();
+    history.push_user("try the broken tools");
+
+    let outcome = run_turn(&mut history, &host).expect("the turn survives");
+    assert_eq!(outcome.stop_reason, StopReason::Completed);
+    assert_eq!(outcome.calls.len(), 3);
+    for call in &outcome.calls {
+        assert!(call.output.is_error, "{}", call.output.text);
+        assert!(
+            call.output.text.contains("fixture defect"),
+            "{}",
+            call.output.text
+        );
+    }
+    let request = host
+        .server
+        .as_ref()
+        .expect("endpoint")
+        .last_body()
+        .expect("request");
+    let answered = request["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .count();
+    assert_eq!(answered, 3, "every call is answered");
+}
+
+#[test]
 fn reads_overlap_at_cap_two_and_drain_before_a_pending_mutation() {
     let calls = [
         ("fixture_read", "a"),
