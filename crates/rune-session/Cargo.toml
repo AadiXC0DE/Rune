@@ -14,6 +14,9 @@ workspace = true
 
 [dependencies]
 rune-core = { workspace = true }
+# A saved conversation is rebuilt into the history a turn runs on.
+rune-agent = { workspace = true }
+rune-net = { workspace = true }
 # The snapshot store runs git as a supervised command with a deadline, and
 # keys a workspace by the canonical path the trust store also uses.
 rune-exec = { workspace = true }

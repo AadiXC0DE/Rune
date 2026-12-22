@@ -1,5 +1,5 @@
-//! An editor session follows the same permission rules as the terminal, and an
-//! approved command runs on every host.
+//! An editor session follows the same permission rules as the terminal, runs
+//! what is approved on every host, and is whole again when it is reopened.
 
 #![allow(clippy::expect_used, clippy::panic)]
 
@@ -104,6 +104,27 @@ impl Editor {
         self.call(2, "session/new", &params)["sessionId"].clone()
     }
 
+    /// Reopens a stored session, as an editor does after it was closed.
+    fn load(&mut self, session: &Value, workspace: &Path) {
+        let params = json!({"sessionId": session, "cwd": workspace, "mcpServers": []});
+        self.call(2, "session/load", &params);
+    }
+
+    /// Sends a prompt and returns once the tool call of this title is running.
+    fn prompt_until(&mut self, id: u64, session: &Value, title: &str) {
+        let params = json!({"sessionId": session, "prompt": [{"type": "text", "text": "go"}]});
+        self.send(
+            &json!({"jsonrpc": "2.0", "id": id, "method": "session/prompt", "params": params}),
+        );
+        loop {
+            let frame = self.frames.recv_timeout(TIMEOUT).expect("a frame in time");
+            let update = &frame["params"]["update"];
+            if update["sessionUpdate"] == "tool_call" && update["title"] == title {
+                return;
+            }
+        }
+    }
+
     fn prompt(&mut self, id: u64, session: &Value) {
         let params = json!({"sessionId": session, "prompt": [{"type": "text", "text": "go"}]});
         self.call(id, "session/prompt", &params);
@@ -198,4 +219,76 @@ fn a_mode_the_client_chooses_brings_its_own_rules() {
     editor.call(6, "session/set_mode", &mode("auto"));
     editor.prompt(7, &session);
     assert_eq!(editor.asked, ["Running ls"]);
+}
+
+/// The conversation the newest request carried.
+fn conversation(provider: &ScriptedProvider) -> Vec<Value> {
+    let requests = provider.requests();
+    let body: Value =
+        serde_json::from_str(&requests.last().expect("a request").body).expect("request body");
+    body["messages"].as_array().expect("messages").clone()
+}
+
+#[test]
+fn a_reopened_session_holds_the_conversation_it_had() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let workspace = root.path().join("project");
+    std::fs::create_dir(&workspace).expect("workspace");
+    std::fs::write(workspace.join("notes.txt"), "note text\n").expect("notes");
+    let provider = ScriptedProvider::start(vec![
+        Turn::call("read", "read_file", r#"{"path":"notes.txt"}"#),
+        // A failed call is part of the conversation too.
+        Turn::call("missing", "read_file", r#"{"path":"absent.txt"}"#),
+        Turn::text("first answer"),
+        Turn::text("second answer"),
+        Turn::text("third answer"),
+    ]);
+    let mut editor = Editor::start(root.path(), &provider, "");
+    let session = editor.open(&workspace);
+    editor.prompt(3, &session);
+    let before = conversation(&provider);
+    drop(editor);
+
+    let mut editor = Editor::start(root.path(), &provider, "");
+    editor.load(&session, &workspace);
+    editor.prompt(3, &session);
+    let after = conversation(&provider);
+    assert_eq!(after[..before.len()], before[..], "the saved part changed");
+    let answer = &after[before.len()];
+    assert_eq!(answer["role"], "assistant");
+    assert!(answer["content"].to_string().contains("first answer"));
+    drop(editor);
+
+    // What the second process added is saved after what the first one wrote.
+    let mut editor = Editor::start(root.path(), &provider, "");
+    editor.load(&session, &workspace);
+    editor.prompt(3, &session);
+    let last = conversation(&provider);
+    assert_eq!(last[..after.len()], after[..], "the saved part changed");
+}
+
+#[test]
+fn a_session_killed_during_a_command_can_be_continued() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let workspace = root.path().join("project");
+    std::fs::create_dir(&workspace).expect("workspace");
+    std::fs::write(workspace.join("notes.txt"), "note text\n").expect("notes");
+    let provider = ScriptedProvider::start(vec![
+        Turn::call("read", "read_file", r#"{"path":"notes.txt"}"#),
+        shell("slow", "sleep 20"),
+        Turn::text("continued"),
+    ]);
+    let config =
+        "[[permission.rules]]\ntool = \"shell\"\nmatch = \"sleep *\"\ndecision = \"allow\"\n";
+    let mut editor = Editor::start(root.path(), &provider, config);
+    let session = editor.open(&workspace);
+    editor.prompt_until(3, &session, "Running sleep 20");
+    drop(editor);
+
+    let mut editor = Editor::start(root.path(), &provider, config);
+    editor.load(&session, &workspace);
+    editor.prompt(3, &session);
+    let results = results(&provider);
+    assert!(results[0].contains("note text"), "{results:?}");
+    assert!(results[1].contains("interrupted"), "{results:?}");
 }

@@ -260,6 +260,8 @@ pub enum Event {
         boundary: Boundary,
         /// How many messages were applied.
         count: usize,
+        /// The user turn they became.
+        text: String,
     },
     /// A line for the user about how the run is going, outside the reply.
     Notice {
@@ -4242,10 +4244,11 @@ fn apply_steering(
         return;
     }
     let text = crate::steering::render_steering(&drained);
-    history.push_user(text);
+    history.push_user(text.clone());
     host.emit(Event::SteeringApplied {
         boundary,
         count: drained.len(),
+        text,
     });
 }
 

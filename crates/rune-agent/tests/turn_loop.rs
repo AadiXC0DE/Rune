@@ -3177,7 +3177,9 @@ fn steering_during_a_failed_stream_reaches_the_retry_request() {
         .events()
         .into_iter()
         .filter_map(|event| match event {
-            Event::SteeringApplied { boundary, count } => Some((boundary, count)),
+            Event::SteeringApplied {
+                boundary, count, ..
+            } => Some((boundary, count)),
             _ => None,
         })
         .collect();
@@ -3842,7 +3844,8 @@ fn steering_submitted_mid_stream_gets_a_response_in_the_same_turn() {
             event,
             Event::SteeringApplied {
                 boundary: rune_agent::Boundary::Finalizing,
-                count: 1
+                count: 1,
+                ..
             }
         )
     });
@@ -3895,7 +3898,8 @@ fn steering_submitted_before_a_turn_reaches_the_model() {
             event,
             Event::SteeringApplied {
                 boundary: rune_agent::Boundary::Model,
-                count: 1
+                count: 1,
+                ..
             }
         )
     });

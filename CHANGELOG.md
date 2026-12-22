@@ -39,6 +39,11 @@ Notable changes, newest first. Each entry describes what a user can observe.
   could not run any shell command on Windows: an approved command was still
   refused because Windows has no command sandbox. They now follow
   `allow_unsandboxed` as the terminal and `rune ask` do.
+- An editor session that was closed and opened again had lost every tool call
+  and result, and kept only the prompts and final answers. Each response, result
+  and correction is now saved as it happens, so a reopened session continues the
+  same conversation, even after the server was killed during a command. Sessions
+  saved before this change stay as they were written.
 - Editor sessions ignored permission rules. The shipped rules, your
   `[[permission.rules]]` and the project's now apply, so reads and safe commands
   no longer ask and a `deny` holds. The rules follow the mode the client picks.

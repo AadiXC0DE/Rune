@@ -14,7 +14,7 @@
 //!   admitted. It is queued, or refused with a named reason once the queue is
 //!   full. Output failure cancels the turn and discards its queue.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::fs::OpenOptions;
 use std::io::{BufRead, Write};
@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use camino::{Utf8Path, Utf8PathBuf};
 use rune_agent::history::History;
 use rune_agent::steering::{Cancellation, SteeringQueue};
-use rune_agent::turn::{Event, Host, PLAN_MODE_NOTE, StopReason, run_turn};
+use rune_agent::turn::{self, Event, Host, PLAN_MODE_NOTE, StopReason, run_turn};
 use rune_context::mcp::Client;
 use rune_core::budget::{BudgetSet, LimitName};
 use rune_core::config::{Effort, PermissionMode};
@@ -1332,6 +1332,10 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
             text: expanded.clone(),
         },
     );
+    let saved = SavedTurn {
+        turn: server.begin_turn(&session),
+        ..SavedTurn::default()
+    };
     server.send(&Message::Notification(message_chunk(
         &session,
         "user_message_chunk",
@@ -1381,10 +1385,10 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
         thought: Mutex::default(),
         permission_timeout: OnceLock::new(),
         proposed: Mutex::default(),
+        saved: Mutex::new(saved),
     };
 
-    let outcome =
-        run_turn(&mut history, &host).and_then(rune_agent::turn::TurnOutcome::into_strict);
+    let outcome = run_turn(&mut history, &host).and_then(turn::TurnOutcome::into_strict);
     // The host cancels work when an approval expires. Preserve the deadline
     // error so the prompt reports a timeout rather than a user cancellation.
     let permission_timeout = host.permission_timeout.get();
@@ -1400,15 +1404,7 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
             // The text has already reached the client, one delta per chunk as
             // it was produced. Only the record is written here: sending the
             // whole answer again would duplicate everything the client saw.
-            if !outcome.text.is_empty() {
-                server.record(
-                    &session,
-                    SessionEvent::AssistantMessage {
-                        turn: u64::from(outcome.steps),
-                        text: outcome.text.clone(),
-                    },
-                );
-            }
+            host.save_outcome(&outcome);
             server.absorb(&session, history, rules);
             if outcome.stop_reason == StopReason::ProviderFailure {
                 return Message::Response(Response::failed(
@@ -1429,6 +1425,8 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
             if permission_timeout.is_none()
                 && (cancellation.is_cancelled() || err.code() == ErrorCode::Cancelled) =>
         {
+            let turn = host.saved_turn();
+            server.record(&session, SessionEvent::TurnCancelled { turn });
             server.absorb(&session, history, rules);
             server.retire_tools();
             Message::Response(Response::ok(
@@ -1437,6 +1435,14 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
             ))
         }
         Err(err) => {
+            server.record(
+                &session,
+                SessionEvent::TurnFailed {
+                    turn: host.saved_turn(),
+                    code: err.code(),
+                    message: err.message().to_owned(),
+                },
+            );
             server.absorb(&session, history, rules);
             server.retire_tools();
             server.note(format_args!("the turn failed: {err}"));
@@ -1502,6 +1508,22 @@ impl<W: Write + Send + 'static> Server<W> {
                 }
                 Err(err) => self.note(format_args!("could not record an event: {err}")),
             }
+        }
+    }
+
+    /// Starts a turn in a session's log, reporting a failure without stopping.
+    fn begin_turn(&self, session: &str) -> u64 {
+        let begun = self
+            .sessions
+            .lock()
+            .map(|mut sessions| sessions.begin_turn(session));
+        match begun {
+            Ok(Ok(turn)) => turn,
+            Ok(Err(err)) => {
+                self.note(format_args!("could not record the turn: {err}"));
+                0
+            }
+            Err(_) => 0,
         }
     }
 
@@ -1602,9 +1624,77 @@ struct TurnHost<W: Write + Send + 'static> {
     /// What the call awaiting a decision would change, for its permission
     /// request.
     proposed: Mutex<Vec<rune_tools::preview::ProposedChange>>,
+    /// What this turn has written to the session's log.
+    saved: Mutex<SavedTurn>,
+}
+
+/// What a running turn has written to its session's log so far.
+///
+/// Responses and results are written as they arrive, so a session reopened
+/// later, even after the process was killed, holds what the model saw.
+#[derive(Default)]
+struct SavedTurn {
+    /// The turn's number in the log.
+    turn: u64,
+    /// Whether a response was written, which then holds the answer's text.
+    response: bool,
+    /// The calls written with no result yet.
+    waiting: BTreeSet<String>,
 }
 
 impl<W: Write + Send + 'static> TurnHost<W> {
+    fn saved(&self) -> std::sync::MutexGuard<'_, SavedTurn> {
+        self.saved
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Returns the number this turn has in the session's log.
+    fn saved_turn(&self) -> u64 {
+        self.saved().turn
+    }
+
+    /// Writes a call's result, as the conversation holds it.
+    fn save_result(&self, result: &turn::CallResult) {
+        self.saved().waiting.remove(&result.call.id);
+        self.server.record(
+            &self.session,
+            SessionEvent::ToolResult {
+                call_id: result.call.id.clone(),
+                ok: !result.output.is_error,
+                output: result.output.text.clone(),
+            },
+        );
+    }
+
+    /// Writes what a finished turn has not written yet, and that it finished.
+    fn save_outcome(&self, outcome: &turn::TurnOutcome) {
+        for call in &outcome.calls {
+            if self.saved().waiting.contains(&call.call.id) {
+                self.save_result(call);
+            }
+        }
+        let turn = self.saved_turn();
+        if !self.saved().response && !outcome.text.is_empty() {
+            let text = outcome.text.clone();
+            self.server
+                .record(&self.session, SessionEvent::AssistantMessage { turn, text });
+        }
+        if let (Some(input_tokens), Some(output_tokens)) =
+            (outcome.usage.input_tokens, outcome.usage.output_tokens)
+        {
+            self.server.record(
+                &self.session,
+                SessionEvent::UsageRecorded {
+                    input_tokens,
+                    output_tokens,
+                },
+            );
+        }
+        self.server
+            .record(&self.session, SessionEvent::TurnFinished { turn });
+    }
+
     /// Returns the client's tool of this name, when it defined one.
     fn host_tool(&self, name: &str) -> Option<&HostTool> {
         self.host_tools.iter().find(|tool| tool.name == name)
@@ -1626,13 +1716,10 @@ impl<W: Write + Send + 'static> TurnHost<W> {
     }
 
     /// Reports a tool call to the client.
-    fn announce(&self, call: &rune_agent::turn::PreparedCall) {
+    fn announce(&self, call: &turn::PreparedCall) {
         let arguments: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
-        let target = rune_agent::turn::permission_target_for(
-            &self.server.config.registry,
-            &call.name,
-            &arguments,
-        );
+        let target =
+            turn::permission_target_for(&self.server.config.registry, &call.name, &arguments);
         self.server.send(&Message::Notification(tool_call(
             &self.session,
             &call.id,
@@ -1742,9 +1829,9 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
         &self,
         history: &mut History,
         client: &dyn rune_net::fetch::Fetch,
-        reason: rune_agent::turn::CompactReason,
+        reason: turn::CompactReason,
     ) -> Result<bool> {
-        let rune_agent::turn::CompactReason::Overflow { target_tokens, .. } = reason;
+        let turn::CompactReason::Overflow { target_tokens, .. } = reason;
         rune_agent::compaction::compact_now(history, self, client, target_tokens)
     }
 
@@ -1793,7 +1880,7 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
     }
 
     fn tool_permission_target(&self, name: &str, arguments: &Value) -> Option<String> {
-        rune_agent::turn::permission_target_for(&self.server.config.registry, name, arguments)
+        turn::permission_target_for(&self.server.config.registry, name, arguments)
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -1813,8 +1900,55 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
         self.config.effort
     }
 
+    fn observe_response(&self, outcome: &rune_net::transport::StreamOutcome) {
+        let (parts, _) = turn::assistant_parts(outcome);
+        if parts.is_empty() {
+            return;
+        }
+        let mut message = rune_agent::history::Turn::assistant(0, parts);
+        message.replay.clone_from(&outcome.replay);
+        let events = match rune_session::conversation::message_events(
+            &message,
+            self.saved_turn(),
+            str::to_owned,
+        ) {
+            Ok(events) => events,
+            Err(err) => {
+                self.server
+                    .note(format_args!("could not record a response: {err}"));
+                return;
+            }
+        };
+        {
+            let mut saved = self.saved();
+            saved.response = true;
+            for (id, _, _) in message.tool_calls() {
+                saved.waiting.insert(id.to_string());
+            }
+        }
+        for event in events {
+            self.server.record(&self.session, event);
+        }
+    }
+
+    fn step_results(&self, results: &[turn::CallResult]) {
+        for result in results {
+            self.save_result(result);
+        }
+    }
+
+    fn journal(&self, entry: &turn::JournalEntry) {
+        self.server.record(
+            &self.session,
+            rune_session::conversation::journal_event(entry),
+        );
+    }
+
     fn emit(&self, event: Event) {
         match event {
+            Event::SteeringApplied { text, .. } => self
+                .server
+                .record(&self.session, SessionEvent::UserMessage { text }),
             Event::TextDelta { delta } => self.stream(&self.answer, "agent_message_chunk", &delta),
             Event::ReasoningDelta { delta } => {
                 self.stream(&self.thought, "agent_thought_chunk", &delta);
@@ -1873,7 +2007,6 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
             }
             Event::CallRepaired { .. }
             | Event::ToolRewritten { .. }
-            | Event::SteeringApplied { .. }
             | Event::VerificationRequested
             | Event::ContextPruned { .. }
             | Event::ContextCompacted { .. }
@@ -1990,7 +2123,7 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
                 rules.push(rule.clone());
             }
         }
-        let (outcome, reason) = rune_agent::turn::decide_call_in_workspace(
+        let (outcome, reason) = turn::decide_call_in_workspace(
             &rules,
             self.config.mode,
             name,

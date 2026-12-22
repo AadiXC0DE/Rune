@@ -13,6 +13,7 @@
 // shipped build, where a panic on corrupt input is a defect.
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used, clippy::panic))]
 
+pub mod conversation;
 pub mod event;
 pub mod fork;
 pub mod recovery;

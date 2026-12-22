@@ -19,12 +19,13 @@ use rune_context::mcp::Client;
 use rune_core::budget::{BudgetSet, LimitName};
 use rune_core::config::{Effort, PermissionMode};
 use rune_core::error::{ErrorCode, Result, RuneError};
-use rune_core::id::{SessionId, ToolCallId};
+use rune_core::id::SessionId;
 use rune_core::paths::Paths;
 use rune_net::message::{ContentPart, Role};
 use rune_policy::decision::Layer;
 use rune_policy::rules::{Rule, RuleSet};
-use rune_session::event::{EventFrame, SessionEvent};
+use rune_session::conversation::history_from_events;
+use rune_session::event::SessionEvent;
 use rune_session::store::{SessionStore, load_read_only};
 use rune_tools::contract::ExecutionContext;
 use serde_json::{Value, json};
@@ -130,6 +131,8 @@ pub struct Session {
     host_tools: Arc<Vec<HostTool>>,
     /// Images its prompts attached, kept in memory for the session's life.
     images: Arc<SessionImages>,
+    /// The number of the latest turn begun, zero before the first.
+    turn: u64,
     store: SessionStore,
 }
 
@@ -295,6 +298,7 @@ impl Sessions {
                             mcp: None,
                             host_tools: Arc::default(),
                             images: Arc::default(),
+                            turn: 0,
                             store,
                         },
                     );
@@ -450,6 +454,7 @@ impl Sessions {
                 mcp: None,
                 host_tools: Arc::default(),
                 images: Arc::default(),
+                turn: latest_turn(&state.events),
                 store,
             },
         );
@@ -643,6 +648,18 @@ impl Sessions {
         Ok(())
     }
 
+    /// Starts a turn in a session's log and returns its number.
+    pub(crate) fn begin_turn(&mut self, id: &str) -> Result<u64> {
+        let session = self
+            .entries
+            .get_mut(id)
+            .ok_or_else(|| unknown_session(id))?;
+        let turn = session.turn.saturating_add(1);
+        session.store.append(SessionEvent::TurnStarted { turn })?;
+        session.turn = turn;
+        Ok(turn)
+    }
+
     /// Appends one event to a session's log.
     pub fn record(&mut self, id: &str, event: SessionEvent) -> Result<rune_session::AppendReport> {
         let session = self
@@ -651,6 +668,18 @@ impl Sessions {
             .ok_or_else(|| unknown_session(id))?;
         session.store.append(event)
     }
+}
+
+/// Returns the number of the last turn a log started, zero when it has none.
+fn latest_turn(frames: &[rune_session::event::EventFrame]) -> u64 {
+    frames
+        .iter()
+        .filter_map(|frame| match frame.event {
+            SessionEvent::TurnStarted { turn } => Some(turn),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0)
 }
 
 /// Builds the error for a session this connection does not hold.
@@ -839,196 +868,6 @@ pub fn replay_updates(session: &str, history: &History) -> Vec<Notification> {
         }
     }
     out
-}
-
-/// Rebuilds a conversation from a stored event log.
-#[must_use]
-pub fn history_from_events(frames: &[EventFrame]) -> History {
-    let mut history = History::new();
-    let mut calls: Vec<ContentPart> = Vec::new();
-    let mut results: Vec<ContentPart> = Vec::new();
-    let mut native_assistant = false;
-    let mut queue = rune_agent::history::JournalQueue::default();
-
-    for frame in rune_session::replay::replay_events(frames) {
-        if let Some(entry) = journal_entry(&frame.event) {
-            queue.push(entry);
-            queue.apply_ready(&mut history);
-            continue;
-        }
-        match &frame.event {
-            // Model settings are metadata, not conversation boundaries. A
-            // client may change them while a tool batch is still being saved.
-            SessionEvent::ModelSet { .. } => {}
-            // A workspace snapshot can be written while a tool batch runs.
-            SessionEvent::WorkspaceCheckpoint { .. } | SessionEvent::Restored { .. } => {}
-            // The call it describes is already recorded as it ran.
-            SessionEvent::ToolCallRepaired { .. } => {}
-            SessionEvent::AssistantContent { message } => {
-                flush_calls(&mut history, &mut calls, &mut queue);
-                flush_results(&mut history, &mut results, &mut queue);
-                if let Ok(message) = serde_json::from_str::<rune_net::message::Message>(message) {
-                    history.push_assistant_with_replay(
-                        message.parts,
-                        message.replay,
-                        message.origin,
-                    );
-                    queue.apply_ready(&mut history);
-                    native_assistant = true;
-                }
-            }
-            SessionEvent::ToolCall { .. } | SessionEvent::AssistantMessage { .. }
-                if native_assistant => {}
-            SessionEvent::ConstraintPinned { text } => {
-                let _ = history.pin_constraint(text.clone());
-            }
-            SessionEvent::ToolCall {
-                call_id,
-                name,
-                arguments,
-            } => {
-                // A result run always follows the calls it answers, so a new
-                // call closes the previous result group.
-                flush_results(&mut history, &mut results, &mut queue);
-                if let Ok(id) = ToolCallId::new(call_id.clone()) {
-                    calls.push(ContentPart::ToolCall {
-                        id,
-                        name: name.clone(),
-                        arguments: arguments.clone(),
-                    });
-                }
-            }
-            SessionEvent::ToolResult {
-                call_id,
-                ok,
-                output,
-            } => {
-                flush_calls(&mut history, &mut calls, &mut queue);
-                if let Ok(id) = ToolCallId::new(call_id.clone()) {
-                    results.push(ContentPart::ToolResult {
-                        id,
-                        name: history
-                            .turns()
-                            .iter()
-                            .rev()
-                            .flat_map(rune_agent::history::Turn::tool_calls)
-                            .find(|(called, _, _)| called.as_str() == call_id)
-                            .map_or_else(String::new, |(_, name, _)| name.to_owned()),
-                        content: output.clone(),
-                        is_error: !ok,
-                    });
-                }
-            }
-            SessionEvent::UserMessage { text } => {
-                native_assistant = false;
-                flush_calls(&mut history, &mut calls, &mut queue);
-                flush_results(&mut history, &mut results, &mut queue);
-                history.push_user(text.clone());
-                queue.apply_ready(&mut history);
-            }
-            SessionEvent::AssistantMessage { text, .. } => {
-                flush_calls(&mut history, &mut calls, &mut queue);
-                flush_results(&mut history, &mut results, &mut queue);
-                if !text.is_empty() {
-                    history.push_assistant(vec![ContentPart::Text { text: text.clone() }]);
-                    queue.apply_ready(&mut history);
-                }
-            }
-            SessionEvent::HarnessNote { .. }
-            | SessionEvent::Checkpoint { .. }
-            | SessionEvent::ResultReplaced { .. } => {}
-            SessionEvent::AssistantDelta { .. }
-            | SessionEvent::AssistantReset { .. }
-            | SessionEvent::TurnInterrupted { .. }
-            | SessionEvent::TurnStarted { .. }
-            | SessionEvent::TurnFinished { .. }
-            | SessionEvent::TurnCancelled { .. }
-            | SessionEvent::TurnFailed { .. }
-            | SessionEvent::Compaction { .. }
-            | SessionEvent::UsageRecorded { .. }
-            | SessionEvent::TitleSet { .. }
-            | SessionEvent::ObjectiveSet { .. }
-            | SessionEvent::ObjectiveBudgetSet { .. }
-            | SessionEvent::ObjectiveTokensRecorded { .. }
-            | SessionEvent::WorkspaceSet { .. }
-            | SessionEvent::ForkedFrom { .. }
-            | SessionEvent::ChildOf { .. } => {
-                flush_calls(&mut history, &mut calls, &mut queue);
-                flush_results(&mut history, &mut results, &mut queue);
-            }
-        }
-    }
-    flush_calls(&mut history, &mut calls, &mut queue);
-    flush_results(&mut history, &mut results, &mut queue);
-    queue.apply_ready(&mut history);
-    history
-}
-
-/// Decodes a journaled history change; `None` for any other event.
-fn journal_entry(event: &SessionEvent) -> Option<rune_agent::turn::JournalEntry> {
-    use rune_agent::turn::{JournalEntry, NotePlacement};
-    match event.clone() {
-        SessionEvent::HarnessNote {
-            at,
-            placement,
-            text,
-        } => Some(JournalEntry::Note {
-            at,
-            placement: match placement {
-                rune_session::NotePlacement::PromptPrefix => NotePlacement::PromptPrefix,
-                rune_session::NotePlacement::PromptSuffix => NotePlacement::PromptSuffix,
-                rune_session::NotePlacement::UserPart => NotePlacement::UserPart,
-                rune_session::NotePlacement::UserTurn => NotePlacement::UserTurn,
-                rune_session::NotePlacement::AssistantTurn => NotePlacement::AssistantTurn,
-            },
-            text,
-        }),
-        SessionEvent::Checkpoint {
-            at,
-            through,
-            message,
-        } => Some(JournalEntry::Checkpoint {
-            at,
-            through,
-            message,
-        }),
-        SessionEvent::ResultReplaced {
-            at,
-            call_id,
-            content,
-        } => Some(JournalEntry::ResultReplaced {
-            at,
-            call_id,
-            content,
-        }),
-        _ => None,
-    }
-}
-
-/// Appends the collected assistant turn, when there is one.
-fn flush_calls(
-    history: &mut History,
-    calls: &mut Vec<ContentPart>,
-    queue: &mut rune_agent::history::JournalQueue,
-) {
-    if calls.is_empty() {
-        return;
-    }
-    history.push_assistant(std::mem::take(calls));
-    queue.apply_ready(history);
-}
-
-/// Appends the collected tool results, when there are any.
-fn flush_results(
-    history: &mut History,
-    results: &mut Vec<ContentPart>,
-    queue: &mut rune_agent::history::JournalQueue,
-) {
-    if results.is_empty() {
-        return;
-    }
-    history.push_tool_results(std::mem::take(results));
-    queue.apply_ready(history);
 }
 
 /// Formats milliseconds since the epoch as an ISO 8601 timestamp.
