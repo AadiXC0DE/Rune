@@ -192,26 +192,13 @@ fn thinking_config(model: &str, effort: Effort) -> Option<Value> {
         return Some(config);
     }
     if version.is_none_or(|version| version >= (3, 0)) {
-        let level = match effort {
+        let accepted = crate::compat::gemini_dialect_efforts(model);
+        let level = match crate::compat::clamp_effort(effort, accepted) {
             Effort::Low => "LOW",
             Effort::Medium => "MEDIUM",
-            Effort::High | Effort::Xhigh | Effort::Max => "HIGH",
+            Effort::High => "HIGH",
+            Effort::Xhigh | Effort::Max => "XHIGH",
             Effort::Auto | Effort::None | Effort::Minimal => "MINIMAL",
-        };
-        let level = if id.contains("gemini-3-pro") {
-            match level {
-                "MINIMAL" => "LOW",
-                "MEDIUM" => "HIGH",
-                other => other,
-            }
-        } else if ["pro", "argon", "carbon", "3.8-flash"]
-            .iter()
-            .any(|name| id.contains(name))
-            && level == "MINIMAL"
-        {
-            "LOW"
-        } else {
-            level
         };
         config["thinkingLevel"] = json!(level);
     } else {

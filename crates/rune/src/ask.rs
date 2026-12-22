@@ -2017,6 +2017,12 @@ pub fn run(
         settings.source_of("effort") != Layer::Default,
         &compat.resolve(&settings.model).1,
     );
+    if settings.effort != rune_core::config::Effort::Auto && effort != settings.effort {
+        eprintln!(
+            "rune: effort {} is not accepted by {}; using {effort}",
+            settings.effort, settings.model
+        );
+    }
 
     crate::provider_setup::refresh_catalog_in_background(settings, paths);
     // Read from configuration and the cache only, so a run never waits on the

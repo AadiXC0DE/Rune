@@ -25929,7 +25929,7 @@ mod tests {
         "claude-sonnet-4-6".clone_into(&mut lock_model(&host.model));
         assert_eq!(
             set_effort(&host, None),
-            "effort is auto; claude-sonnet-4-6 accepts auto, none, minimal, low, medium, high, max"
+            "effort is auto; claude-sonnet-4-6 accepts auto, none, low, medium, high, max"
         );
         assert_eq!(
             set_effort(&host, Some("xhigh")),
@@ -25949,14 +25949,13 @@ mod tests {
         let host = test_host();
         "claude-sonnet-4-6".clone_into(&mut lock_model(&host.model));
         let mut seen = Vec::new();
-        for _ in 0..8 {
+        for _ in 0..7 {
             seen.push(cycle_effort(&host));
         }
         assert_eq!(
             seen,
             [
                 "effort: none",
-                "effort: minimal",
                 "effort: low",
                 "effort: medium",
                 "effort: high",

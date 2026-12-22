@@ -36,6 +36,14 @@ Notable changes, newest first. Each entry describes what a user can observe.
   model. Every refusal used to say to store a new key. `rune doctor` follows the
   same words. In `--json`, `error_code` is now `limit_exceeded` for a plan or
   credit refused with status 401 or 403, and `not_found` for a model the key may not use.
+- `rune capabilities` reports the selected model rather than the protocol: its own
+  effort levels, and `images: false` for a model images are not sent to. `scope` is
+  now `model`.
+- Each model family has one list of reasoning levels. A level the model does not
+  take is changed with a notice, in `rune ask` too, instead of silently: `none` and
+  `max` were sent to GPT models as `low` and `xhigh`, and Gemini, GLM and others
+  merged levels without a word. GPT models that take `none` or `max` now get them,
+  and GLM 5.2 and later get the level you choose.
 - `rune connect` checks that the endpoint answers before it saves anything, with
   `--json` too. If nothing answers it says so and exits 1; `--offline` still saves a
   connection unchecked. It asks which model to use only for a server without a

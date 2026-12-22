@@ -122,6 +122,35 @@ fn a_session_starts_with_the_prompt_of_the_command_line() {
     assert!(requests[1].body.contains("and then"));
 }
 
+#[test]
+fn an_effort_the_model_does_not_take_is_changed_out_loud() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let provider = ScriptedProvider::start(vec![Turn::text("ok"), Turn::text("ok")]);
+    let ask = |effort: &str| {
+        ran(connected(
+            dir.path(),
+            &provider,
+            &[
+                "--model", "gpt-5.4", "--effort", effort, "ask", "--json", "hi",
+            ],
+        )
+        .env_remove("RUNE_MODEL"))
+    };
+    let out = ask("max");
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert!(
+        out.stderr
+            .contains("effort max is not accepted by gpt-5.4; using xhigh"),
+        "{}",
+        out.stderr
+    );
+    let result: serde_json::Value = serde_json::from_str(&out.stdout).expect("json");
+    assert_eq!(result["effort"], "xhigh");
+    assert!(provider.requests()[0].body.contains("\"xhigh\""));
+    let out = ask("high");
+    assert!(!out.stderr.contains("effort"), "{}", out.stderr);
+}
+
 /// What each problem with an account tells the person to do.
 const REFUSALS: &[(u16, &str, &str, &str)] = &[
     (

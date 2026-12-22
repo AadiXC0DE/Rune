@@ -103,7 +103,10 @@ impl Provider for Responses {
         );
 
         let summary = plan.reasoning_summary;
-        let reasoning = match effort_wire(plan.effort) {
+        let reasoning = match effort_wire(crate::compat::clamp_effort(
+            plan.effort,
+            crate::compat::responses_dialect_efforts(&plan.model),
+        )) {
             Some(effort) if summary => {
                 Some(serde_json::json!({ "effort": effort, "summary": "auto" }))
             }
@@ -288,19 +291,16 @@ fn encode_tool(message: &Message, plan: &RequestPlan, out: &mut Vec<serde_json::
     }
 }
 
-/// Maps a reasoning effort onto the dialect's spelling.
+/// Maps a reasoning effort onto the dialect's spelling, one word for one level.
 ///
-/// `minimal` is not accepted by this endpoint, so it becomes `low`.
+/// Which levels a model takes is the compatibility table's business, so a level
+/// is moved there, where the user can be told, and never here.
 #[must_use]
 pub fn effort_wire(effort: rune_core::config::Effort) -> Option<&'static str> {
     use rune_core::config::Effort;
     match effort {
         Effort::Auto => None,
-        Effort::None | Effort::Minimal => Some("low"),
-        Effort::Low => Some("low"),
-        Effort::Medium => Some("medium"),
-        Effort::High => Some("high"),
-        Effort::Xhigh | Effort::Max => Some("xhigh"),
+        other => Some(other.as_str()),
     }
 }
 
@@ -1160,10 +1160,10 @@ mod tests {
     fn effort_maps_minimal_onto_low() {
         use rune_core::config::Effort;
         assert_eq!(effort_wire(Effort::Auto), None);
-        assert_eq!(effort_wire(Effort::Minimal), Some("low"));
-        assert_eq!(effort_wire(Effort::None), Some("low"));
+        assert_eq!(effort_wire(Effort::Minimal), Some("minimal"));
+        assert_eq!(effort_wire(Effort::None), Some("none"));
         assert_eq!(effort_wire(Effort::High), Some("high"));
-        assert_eq!(effort_wire(Effort::Max), Some("xhigh"));
+        assert_eq!(effort_wire(Effort::Max), Some("max"));
     }
 
     /// Runs a reducer over frames.

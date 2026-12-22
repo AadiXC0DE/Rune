@@ -9,7 +9,8 @@ use rune_core::error::{Result, RuneError};
 use rune_core::id::ToolCallId;
 
 use crate::compat::{
-    CacheMarkers, EmptyContent, Family, ReasoningReplay, SchemaRules, ThinkingFormat, shape_call_id,
+    CacheMarkers, EmptyContent, Family, ReasoningReplay, SchemaRules, ThinkingFormat, clamp_effort,
+    efforts_of, shape_call_id,
 };
 use crate::message::{ContentPart, Message, Role};
 use crate::provider::{MarkerPolicy, Provider, RequestPlan};
@@ -622,13 +623,21 @@ fn insert_thinking(body: &mut serde_json::Map<String, serde_json::Value>, plan: 
             }
         }
         ThinkingFormat::Zai => {
-            // GLM-5.3 cannot turn thinking off, so it stays enabled there.
-            let thinking = if effort == Effort::None && !id.contains("glm-5.3") {
+            let accepted = efforts_of(Family::Glm, &id);
+            // GLM-5.3 and later cannot turn thinking off, so it stays enabled.
+            let thinking = if effort == Effort::None && accepted.contains(&Effort::None) {
                 serde_json::json!({ "type": "disabled" })
             } else {
                 serde_json::json!({ "type": "enabled", "clear_thinking": false })
             };
             body.insert("thinking".to_owned(), thinking);
+            // Only the models with more than an on and an off read a level.
+            if accepted.contains(&Effort::Max)
+                && !matches!(effort, Effort::Auto | Effort::None)
+                && let Some(level) = effort_wire(clamp_effort(effort, accepted))
+            {
+                body.insert("reasoning_effort".to_owned(), serde_json::json!(level));
+            }
         }
         ThinkingFormat::MiniMax => {
             body.insert("reasoning_split".to_owned(), serde_json::json!(true));
@@ -637,7 +646,9 @@ fn insert_thinking(body: &mut serde_json::Map<String, serde_json::Value>, plan: 
                 Effort::Minimal => Some("low"),
                 other => effort_wire(other),
             };
-            if let Some(level) = level.filter(|_| id.contains("m3.1-flash")) {
+            if let Some(level) =
+                level.filter(|_| efforts_of(Family::MiniMax, &id).contains(&Effort::Max))
+            {
                 body.insert("reasoning_effort".to_owned(), serde_json::json!(level));
             }
         }
@@ -2889,6 +2900,26 @@ mod tests {
         }
         let off = thinking_body("zai", None, "glm-5", Effort::None);
         assert_eq!(off["thinking"], serde_json::json!({ "type": "disabled" }));
+    }
+
+    #[test]
+    fn glm_reads_a_level_from_5_2_on() {
+        for (model, effort, level) in [
+            ("glm-5.2", Effort::Low, Some("high")),
+            ("glm-5.2", Effort::None, None),
+            ("glm-5.3", Effort::Low, Some("low")),
+            ("glm-5.4", Effort::Medium, Some("high")),
+            ("glm-5.4", Effort::Max, Some("max")),
+            ("glm-5.4", Effort::Auto, None),
+        ] {
+            let body = thinking_body("zai", None, model, effort);
+            assert_eq!(
+                body.get("reasoning_effort")
+                    .and_then(serde_json::Value::as_str),
+                level,
+                "{model} {effort}"
+            );
+        }
     }
 
     #[test]

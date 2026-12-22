@@ -48,13 +48,11 @@ fn diagnostics_report_support_and_configured_context_without_credentials_or_a_tu
     assert!(out.status.success(), "{out:?}");
     assert!(out.stderr.is_empty(), "{out:?}");
     let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("report");
-    assert_eq!(report["scope"], "dialect");
+    assert_eq!(report["scope"], "model");
     assert_eq!(report["dialect"], "responses");
     assert_eq!(
         report["capabilities"]["efforts"],
-        serde_json::json!([
-            "auto", "none", "minimal", "low", "medium", "high", "xhigh", "max"
-        ])
+        serde_json::json!(["auto", "low", "medium", "high", "xhigh"])
     );
     assert_eq!(report["capabilities"]["images"], true);
     assert_eq!(report["capabilities"]["tool_streaming"], "incremental");
@@ -69,7 +67,7 @@ fn diagnostics_report_support_and_configured_context_without_credentials_or_a_tu
     assert!(out.status.success(), "{out:?}");
     let text = String::from_utf8(out.stdout).expect("text");
     for expected in [
-        "effort         auto, none",
+        "effort         auto, low, medium, high, xhigh\n",
         "images         true",
         "tool streaming incremental",
         "context source configured:user",
@@ -100,9 +98,7 @@ fn unsupported_controls_are_reviewable_and_rejected_before_credentials_or_reques
         assert!(report["selection_error"].is_string());
         assert_eq!(
             report["capabilities"]["efforts"],
-            serde_json::json!([
-                "auto", "none", "minimal", "low", "medium", "high", "xhigh", "max"
-            ])
+            serde_json::json!(["auto", "minimal", "low", "medium", "high"])
         );
         assert_eq!(report["capabilities"]["tool_streaming"], "complete_calls");
         let stderr = String::from_utf8(out.stderr).expect("stderr");
@@ -122,6 +118,52 @@ fn unsupported_controls_are_reviewable_and_rejected_before_credentials_or_reques
         assert!(stderr.contains("fast_mode"), "{stderr}");
         assert!(!stderr.contains("credential"), "{stderr}");
         assert!(!dir.path().join("state").exists());
+    }
+}
+
+#[test]
+fn the_report_is_about_the_selected_model() {
+    for (provider, model, efforts, images) in [
+        (
+            "openai",
+            "gpt-6.1-sol",
+            &["auto", "low", "medium", "high", "xhigh", "max"][..],
+            true,
+        ),
+        (
+            "gemini",
+            "gemini-3.8-flash",
+            &["auto", "low", "medium", "high"],
+            true,
+        ),
+        (
+            "deepseek",
+            "deepseek-v4-pro",
+            &["auto", "none", "low", "high", "max"],
+            false,
+        ),
+    ] {
+        let dir = profile(&format!(
+            "provider = '{provider}'\n[models]\n{provider} = '{model}'\n"
+        ));
+        let out = run(dir.path(), &["capabilities", "--offline", "--json"]);
+        assert!(out.status.success(), "{out:?}");
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("report");
+        assert_eq!(
+            report["capabilities"]["efforts"],
+            serde_json::json!(efforts),
+            "{model}"
+        );
+        assert_eq!(report["capabilities"]["images"], images, "{model}");
+        let out = run(
+            dir.path(),
+            &["capabilities", "--offline", "--require-images"],
+        );
+        assert_eq!(out.status.success(), images, "{out:?}");
+        if !images {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(stderr.contains("does not take images"), "{stderr}");
+        }
     }
 }
 

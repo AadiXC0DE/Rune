@@ -278,8 +278,10 @@ published catalog, falling back to the compiled default. `--offline` uses only
 configuration and the existing catalog cache. The check creates no conversation
 and sends no completion request.
 
-Capabilities describe Rune's dialect implementation. Individual servers and
-models may impose further restrictions. Gemini reports complete tool calls in
+The report is about the selected model: the effort levels are the ones its family
+and version take, and `images` is false for a model Rune takes images out for. A
+model Rune knows nothing about gets everything the dialect can say, and its server
+may still refuse some of it. Gemini reports complete tool calls in
 stream frames; the other dialects support incremental tool arguments. Use
 `--require-images` or `--require-tool-streaming` to require image content or
 incremental tool arguments. An unsupported requirement or selected control,
@@ -586,8 +588,8 @@ otherwise.
 unset. Set `models.gemini` to the model identifier, with or without `models/`.
 Text, function calls and results, thought-signature replay, and reported token
 usage use the native wire format. The Rust SDK selects it with `Dialect::Gemini`.
-This dialect uses the model's automatic thinking settings; explicit reasoning
-effort and fast mode currently return `unsupported`.
+An effort becomes a thinking level, or a token budget on Gemini 2.5. Fast mode
+returns `unsupported`.
 
 ### Linux sandbox
 
@@ -1095,8 +1097,10 @@ is refused at the session layer whatever the permission mode or a remembered
 approval says. Each prompt sent in plan mode tells the model it is planning.
 `/plan <task>` enters plan mode and places the task in the composer to send;
 `/plan off` leaves it so the plan can be carried out. `/effort` shows the
-reasoning effort in force and the levels the provider accepts, and
-`/effort <level>` sets it for the requests that follow. `/permissions` shows
+reasoning effort in force and the levels the model accepts, and
+`/effort <level>` sets it for the requests that follow. A level the model does not
+take becomes the nearest one above it that it does, or else the nearest below, and
+Rune says so once; `rune ask` says it on standard error. `/permissions` shows
 the permission mode, the session's remembered approvals and the configured rules
 with where each came from, and `/permissions ask|auto|full-access` switches it
 for the calls that follow, rebuilding the rules as if the session had started in

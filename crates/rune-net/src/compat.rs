@@ -756,9 +756,27 @@ pub struct Resolution {
     pub model: ModelTraits,
     /// One entry per field of both, the endpoint settings first.
     pub applied: Vec<Applied>,
+    /// The efforts of the model alone, before what the endpoint can carry.
+    model_efforts: &'static [Effort],
 }
 
 impl Resolution {
+    /// Limits the model's efforts to what the endpoint's thinking format can
+    /// say, so a level that would be dropped or merged is never offered.
+    fn settle_efforts(&mut self) {
+        let format = self.endpoint.thinking_format;
+        self.model.efforts = match format {
+            ThinkingFormat::None => FIXED,
+            ThinkingFormat::QwenEnable | ThinkingFormat::ChatTemplate => SWITCH,
+            _ => self.model_efforts,
+        };
+        record(
+            &mut self.applied[ENDPOINT_FIELDS.len()..],
+            &self.model.fields(),
+            &format!("thinking_format {}", format.as_str()),
+        );
+    }
+
     /// Returns the provenance of the endpoint settings.
     #[must_use]
     pub fn compat_rows(&self) -> &[Applied] {
@@ -806,6 +824,7 @@ fn traits_for(model: &str) -> (ModelTraits, Vec<Applied>) {
     let mut applied = defaults(&traits.fields());
 
     traits.family = family;
+    traits.efforts = efforts_of(family, &id);
     traits.prompt_overlay = overlay_of(family);
     match family {
         Family::Gpt => {
@@ -973,7 +992,8 @@ const fn effort_rank(effort: Effort) -> Option<u8> {
 
 /// Moves a requested level to one the model accepts: the same level, else the
 /// nearest accepted level above it, else the nearest below. `Auto` and an
-/// empty list pass through.
+/// empty list pass through. A list with no level but `Auto` gives `Auto`: the
+/// model has nothing to choose.
 #[must_use]
 pub fn clamp_effort(requested: Effort, accepted: &[Effort]) -> Effort {
     let Some(rank) = effort_rank(requested) else {
@@ -995,7 +1015,7 @@ pub fn clamp_effort(requested: Effort, accepted: &[Effort]) -> Effort {
                 .filter(|(place, _)| *place < rank)
                 .max_by_key(|(place, _)| *place)
         })
-        .map_or(requested, |(_, effort)| effort)
+        .map_or(Effort::Auto, |(_, effort)| effort)
 }
 
 /// The level to send: the model's default when the user set none, then
@@ -1010,8 +1030,130 @@ pub fn effective_effort(requested: Effort, user_set: bool, traits: &ModelTraits)
     clamp_effort(requested, traits.efforts)
 }
 
-/// Every effort except `xhigh`.
-const EFFORTS_WITHOUT_XHIGH: &[Effort] = &[
+/// A model whose reasoning takes no setting, or that does not reason.
+const FIXED: &[Effort] = &[Effort::Auto];
+
+/// A model whose reasoning is only ever on or off.
+const SWITCH: &[Effort] = &[Effort::Auto, Effort::None, Effort::High];
+
+/// `low`, `medium` and `high`.
+const LOW_TO_HIGH: &[Effort] = &[Effort::Auto, Effort::Low, Effort::Medium, Effort::High];
+
+/// `minimal` to `high`.
+const MINIMAL_TO_HIGH: &[Effort] = &[
+    Effort::Auto,
+    Effort::Minimal,
+    Effort::Low,
+    Effort::Medium,
+    Effort::High,
+];
+
+/// `minimal` to `xhigh`.
+const MINIMAL_TO_XHIGH: &[Effort] = &[
+    Effort::Auto,
+    Effort::Minimal,
+    Effort::Low,
+    Effort::Medium,
+    Effort::High,
+    Effort::Xhigh,
+];
+
+/// `low` to `xhigh`.
+const LOW_TO_XHIGH: &[Effort] = &[
+    Effort::Auto,
+    Effort::Low,
+    Effort::Medium,
+    Effort::High,
+    Effort::Xhigh,
+];
+
+/// The levels every reasoning model of the Responses dialect has taken, for a
+/// model whose name says nothing.
+const RESPONSES_EFFORTS: &[Effort] = LOW_TO_XHIGH;
+
+/// `low` to `max`.
+const LOW_TO_MAX: &[Effort] = &[
+    Effort::Auto,
+    Effort::Low,
+    Effort::Medium,
+    Effort::High,
+    Effort::Xhigh,
+    Effort::Max,
+];
+
+/// `medium` to `xhigh`.
+const MEDIUM_TO_XHIGH: &[Effort] = &[Effort::Auto, Effort::Medium, Effort::High, Effort::Xhigh];
+
+/// `none`, then `low` to `high`.
+const OFF_OR_LOW_TO_HIGH: &[Effort] = &[
+    Effort::Auto,
+    Effort::None,
+    Effort::Low,
+    Effort::Medium,
+    Effort::High,
+];
+
+/// `none`, then `low` to `xhigh`.
+const OFF_OR_LOW_TO_XHIGH: &[Effort] = &[
+    Effort::Auto,
+    Effort::None,
+    Effort::Low,
+    Effort::Medium,
+    Effort::High,
+    Effort::Xhigh,
+];
+
+/// `none`, then `low` to `max`.
+const OFF_OR_LOW_TO_MAX: &[Effort] = &[
+    Effort::Auto,
+    Effort::None,
+    Effort::Low,
+    Effort::Medium,
+    Effort::High,
+    Effort::Xhigh,
+    Effort::Max,
+];
+
+/// `none`, then `low` to `max` without `xhigh`.
+const OFF_OR_LOW_TO_MAX_WITHOUT_XHIGH: &[Effort] = &[
+    Effort::Auto,
+    Effort::None,
+    Effort::Low,
+    Effort::Medium,
+    Effort::High,
+    Effort::Max,
+];
+
+/// `low` and `high`.
+const LOW_OR_HIGH: &[Effort] = &[Effort::Auto, Effort::Low, Effort::High];
+
+/// `low`, `high` and `max`.
+const LOW_HIGH_MAX: &[Effort] = &[Effort::Auto, Effort::Low, Effort::High, Effort::Max];
+
+/// `none`, `low`, `high` and `max`.
+const OFF_OR_LOW_HIGH_MAX: &[Effort] = &[
+    Effort::Auto,
+    Effort::None,
+    Effort::Low,
+    Effort::High,
+    Effort::Max,
+];
+
+/// `none`, `high` and `max`.
+const OFF_OR_HIGH_MAX: &[Effort] = &[Effort::Auto, Effort::None, Effort::High, Effort::Max];
+
+/// A token budget from `minimal` up. `xhigh` would ask for the same as `max`.
+const BUDGETS: &[Effort] = &[
+    Effort::Auto,
+    Effort::Minimal,
+    Effort::Low,
+    Effort::Medium,
+    Effort::High,
+    Effort::Max,
+];
+
+/// [`BUDGETS`] on a model that can also stop reasoning.
+const OFF_OR_BUDGETS: &[Effort] = &[
     Effort::Auto,
     Effort::None,
     Effort::Minimal,
@@ -1021,36 +1163,162 @@ const EFFORTS_WITHOUT_XHIGH: &[Effort] = &[
     Effort::Max,
 ];
 
+/// Reads the `<major>.<minor>` or `<major>` version that follows `marker` in a
+/// lower-case model id.
+fn version_after(id: &str, marker: &str) -> Option<(u32, u32)> {
+    let (_, rest) = id.split_once(marker)?;
+    let mut numbers = rest
+        .split(|c: char| !c.is_ascii_digit() && c != '.')
+        .next()?
+        .split('.');
+    let major = numbers.next()?.parse().ok()?;
+    let minor = match numbers.next() {
+        Some(minor) if !minor.is_empty() => minor.parse().ok()?,
+        _ => 0,
+    };
+    Some((major, minor))
+}
+
+/// The efforts a model accepts, by family and version: the one place that says
+/// so. Every dialect sends what this allows, and a level outside it is moved
+/// with a notice.
+///
+/// Taken from the vendors' documentation and the published model catalog. A
+/// version newer than any known one gets the levels its family has kept, not
+/// the ones it might have gained. A family nothing is known about gets all.
+pub(crate) fn efforts_of(family: Family, id: &str) -> &'static [Effort] {
+    let has = |names: &[&str]| names.iter().any(|name| id.contains(name));
+    match family {
+        Family::Gpt => gpt_efforts(id),
+        Family::Gemini => gemini_efforts(id),
+        // Read from the thinking controls, with the rest of a Claude model.
+        Family::Claude => LOW_TO_MAX,
+        Family::DeepSeek => OFF_OR_LOW_HIGH_MAX,
+        Family::Kimi => match version_after(id, "kimi-k") {
+            Some((2, 6)) => SWITCH,
+            Some((2, _)) => FIXED,
+            _ => LOW_HIGH_MAX,
+        },
+        Family::Glm => match version_after(id, "glm-") {
+            Some(version) if version < (5, 2) => SWITCH,
+            Some((5, 2)) => OFF_OR_HIGH_MAX,
+            _ => LOW_HIGH_MAX,
+        },
+        Family::MiniMax => match version_after(id, "minimax-m") {
+            Some((3, 1)) if has(&["flash"]) => LOW_TO_MAX,
+            Some(version) if version >= (4, 0) => LOW_TO_MAX,
+            _ => FIXED,
+        },
+        Family::Grok => match version_after(id, "grok-") {
+            Some((3, _)) if has(&["mini"]) => LOW_OR_HIGH,
+            // 4.20 is a line of its own, older than 4.3 whatever the number says.
+            Some((4, 20)) if has(&["multi-agent"]) => LOW_TO_XHIGH,
+            Some((4, 20)) => FIXED,
+            Some((4, 3)) => OFF_OR_LOW_TO_XHIGH,
+            Some(version) if version < (4, 3) => FIXED,
+            _ => LOW_TO_XHIGH,
+        },
+        Family::Qwen | Family::Mistral | Family::Llama | Family::Other => ALL_EFFORTS,
+    }
+}
+
+/// [`efforts_of`] for GPT models.
+fn gpt_efforts(id: &str) -> &'static [Effort] {
+    let has = |name: &str| id.contains(name);
+    if has("gpt-oss") {
+        return LOW_TO_HIGH;
+    }
+    let Some(version) = version_after(id, "gpt-") else {
+        let bare = id.rsplit('/').next().unwrap_or(id);
+        return if ["o1", "o3", "o4"].iter().any(|name| bare.starts_with(name)) {
+            LOW_TO_HIGH
+        } else {
+            LOW_TO_XHIGH
+        };
+    };
+    match version {
+        (..5, _) => FIXED,
+        (5, 0) if has("codex") => LOW_TO_HIGH,
+        (5, 0) => MINIMAL_TO_HIGH,
+        (5, 2..) if has("-pro") => MEDIUM_TO_XHIGH,
+        (5, 1) => OFF_OR_LOW_TO_HIGH,
+        (5, 2..6) => OFF_OR_LOW_TO_XHIGH,
+        (5, _) => OFF_OR_LOW_TO_MAX,
+        // The larger models stopped taking `none`; the smaller ones did not.
+        _ if has("luna") || has("terra") => OFF_OR_LOW_TO_MAX,
+        (6, 0) if !has("astra") => OFF_OR_LOW_TO_MAX,
+        _ => LOW_TO_MAX,
+    }
+}
+
+/// [`efforts_of`] for Gemini models.
+fn gemini_efforts(id: &str) -> &'static [Effort] {
+    let has = |name: &str| id.contains(name);
+    match version_after(id, "gemini-") {
+        Some(version) if version < (2, 5) => FIXED,
+        Some((2, _)) if has("pro") => BUDGETS,
+        Some((2, _)) => OFF_OR_BUDGETS,
+        Some((3, 0)) if has("pro") => LOW_OR_HIGH,
+        Some((3, minor)) if minor < 7 && !has("pro") => MINIMAL_TO_HIGH,
+        Some((3, _)) => LOW_TO_HIGH,
+        Some(_) if has("hydrogen") || has("neon") => LOW_TO_XHIGH,
+        Some(_) => LOW_TO_HIGH,
+        None if has("helium") => MINIMAL_TO_XHIGH,
+        None if has("flash-lite") => MINIMAL_TO_HIGH,
+        // The names without a version follow the newest model of their kind.
+        None if has("flash") || has("pro") => LOW_TO_HIGH,
+        None => MINIMAL_TO_HIGH,
+    }
+}
+
+/// The efforts a model accepts when the Gemini dialect carries it.
+pub(crate) fn gemini_dialect_efforts(model: &str) -> &'static [Effort] {
+    gemini_efforts(&model.to_ascii_lowercase())
+}
+
+/// The efforts a model accepts when the Responses dialect carries it.
+pub(crate) fn responses_dialect_efforts(model: &str) -> &'static [Effort] {
+    match family_of(model) {
+        Family::Other => RESPONSES_EFFORTS,
+        family => efforts_of(family, &model.to_ascii_lowercase()),
+    }
+}
+
 /// Sets the thinking controls of a Claude model and returns the rule name.
 fn claude_controls(id: &str, traits: &mut ModelTraits) -> String {
     let Some((tier, major, minor)) = claude_version(id) else {
         traits.claude_thinking = ClaudeThinking::AdaptiveAlwaysOn;
         traits.forced_tool_choice = false;
+        traits.efforts = LOW_TO_MAX;
         return "model claude".to_owned();
     };
     let version = (major, minor);
     let (thinking, forced, efforts) = match tier {
         Tier::Fable | Tier::Mythos if version >= (5, 1) => {
-            (ClaudeThinking::AdaptiveAlwaysOn, false, ALL_EFFORTS)
+            (ClaudeThinking::AdaptiveAlwaysOn, false, LOW_TO_MAX)
         }
-        Tier::Fable | Tier::Mythos => (ClaudeThinking::AdaptiveAlwaysOn, true, ALL_EFFORTS),
+        Tier::Fable | Tier::Mythos => (ClaudeThinking::AdaptiveAlwaysOn, true, LOW_TO_MAX),
         // Sonnet 5.5 alone thinks only between tool calls when asked to think
         // as little as possible. Later versions refuse that form.
-        Tier::Sonnet if version == (5, 5) => {
-            (ClaudeThinking::AdaptiveBetweenTools, false, ALL_EFFORTS)
-        }
+        Tier::Sonnet if version == (5, 5) => (
+            ClaudeThinking::AdaptiveBetweenTools,
+            false,
+            OFF_OR_LOW_TO_MAX,
+        ),
         Tier::Opus | Tier::Sonnet if version >= (5, 5) => {
-            (ClaudeThinking::AdaptiveAlwaysOn, false, ALL_EFFORTS)
+            (ClaudeThinking::AdaptiveAlwaysOn, false, LOW_TO_MAX)
         }
         Tier::Opus | Tier::Sonnet | Tier::Haiku if major >= 5 => {
-            (ClaudeThinking::Adaptive, true, ALL_EFFORTS)
+            (ClaudeThinking::Adaptive, true, OFF_OR_LOW_TO_MAX)
         }
         Tier::Opus if version == (4, 7) || version == (4, 8) => {
-            (ClaudeThinking::Adaptive, true, ALL_EFFORTS)
+            (ClaudeThinking::Adaptive, true, OFF_OR_LOW_TO_MAX)
         }
-        Tier::Opus | Tier::Sonnet if version == (4, 6) => {
-            (ClaudeThinking::Adaptive, true, EFFORTS_WITHOUT_XHIGH)
-        }
+        Tier::Opus | Tier::Sonnet if version == (4, 6) => (
+            ClaudeThinking::Adaptive,
+            true,
+            OFF_OR_LOW_TO_MAX_WITHOUT_XHIGH,
+        ),
         _ => (ClaudeThinking::Budget, true, ALL_EFFORTS),
     };
     traits.claude_thinking = thinking;
@@ -1088,11 +1356,32 @@ pub fn explain(provider: &str, base_url: Option<&str>, model: &str) -> Resolutio
     }
     let (model_traits, traits_applied) = traits_for(model);
     applied.extend(traits_applied);
-    Resolution {
+    let mut resolution = Resolution {
         endpoint,
         model: model_traits,
         applied,
+        model_efforts: model_traits.efforts,
+    };
+    // A name that tells nothing about the model still goes through a dialect
+    // that spells only some levels.
+    if model_traits.family == Family::Other {
+        let named = match target.preset.as_str() {
+            "openai" => Some(RESPONSES_EFFORTS),
+            "gemini" => Some(MINIMAL_TO_HIGH),
+            _ => None,
+        };
+        if let Some(efforts) = named {
+            resolution.model_efforts = efforts;
+            resolution.model.efforts = efforts;
+            record(
+                &mut resolution.applied[ENDPOINT_FIELDS.len()..],
+                &resolution.model.fields(),
+                &format!("preset {}", target.preset),
+            );
+        }
     }
+    resolution.settle_efforts();
+    resolution
 }
 
 /// Resolves the settings for a provider, endpoint and model.
@@ -1148,6 +1437,7 @@ pub fn apply_overrides(
             rule.clone_into(&mut entry.rule);
         }
     }
+    resolution.settle_efforts();
     Ok(())
 }
 
@@ -1467,6 +1757,135 @@ mod tests {
     }
 
     #[test]
+    fn every_family_accepts_the_levels_its_models_are_published_with() {
+        // (provider, model, levels besides `auto`)
+        let cases = [
+            ("openai", "gpt-4.1", ""),
+            ("openai", "gpt-5", "minimal,low,medium,high"),
+            ("openai", "gpt-5.1", "none,low,medium,high"),
+            ("openai", "gpt-5.4", "none,low,medium,high,xhigh"),
+            ("openai", "gpt-5.4-pro", "medium,high,xhigh"),
+            ("openai", "gpt-5.6-sol", "none,low,medium,high,xhigh,max"),
+            ("openai", "gpt-6-sol", "none,low,medium,high,xhigh,max"),
+            ("openai", "gpt-6-astra", "low,medium,high,xhigh,max"),
+            ("openai", "gpt-6-luna", "none,low,medium,high,xhigh,max"),
+            ("openai", "gpt-6.1-sol", "low,medium,high,xhigh,max"),
+            ("openai", "gpt-6.1-terra", "none,low,medium,high,xhigh,max"),
+            ("openai", "gpt-6.3-astra", "low,medium,high,xhigh,max"),
+            ("openai", "o3", "low,medium,high"),
+            ("openai", "house-model", "low,medium,high,xhigh"),
+            ("groq", "openai/gpt-oss-120b", "low,medium,high"),
+            ("gemini", "gemini-2.0-flash", ""),
+            (
+                "gemini",
+                "gemini-2.5-flash",
+                "none,minimal,low,medium,high,max",
+            ),
+            ("gemini", "gemini-2.5-pro", "minimal,low,medium,high,max"),
+            ("gemini", "gemini-3-pro-preview", "low,high"),
+            ("gemini", "gemini-3.1-pro-preview", "low,medium,high"),
+            ("gemini", "gemini-3.5-flash-lite", "minimal,low,medium,high"),
+            ("gemini", "gemini-3.8-flash", "low,medium,high"),
+            ("gemini", "gemini-4-argon", "low,medium,high"),
+            ("gemini", "gemini-4-neon", "low,medium,high,xhigh"),
+            ("gemini", "gemini-flash-latest", "low,medium,high"),
+            ("anthropic", "claude-opus-4-6", "none,low,medium,high,max"),
+            (
+                "anthropic",
+                "claude-opus-5",
+                "none,low,medium,high,xhigh,max",
+            ),
+            (
+                "anthropic",
+                "claude-sonnet-5-6",
+                "low,medium,high,xhigh,max",
+            ),
+            ("deepseek", "deepseek-flash", "none,low,high,max"),
+            ("zai", "glm-4.7", "none,high"),
+            ("zai", "glm-5.2", "none,high,max"),
+            ("zai", "glm-5.4", "low,high,max"),
+            ("moonshot", "kimi-k2.6", "none,high"),
+            ("moonshot", "kimi-k2.7-code", ""),
+            ("moonshot", "kimi-k3.1-pro", "low,high,max"),
+            ("minimax", "MiniMax-M2.7", ""),
+            ("minimax", "MiniMax-M3.1-Flash", "low,medium,high,xhigh,max"),
+            ("minimax", "MiniMax-M4", "low,medium,high,xhigh,max"),
+            ("xai", "grok-4.3", "none,low,medium,high,xhigh"),
+            ("xai", "grok-4.7", "low,medium,high,xhigh"),
+            ("mistral", "mistral-large-latest", ""),
+            ("llamacpp", "my-model", "none,high"),
+            (
+                "chat_completions",
+                "my-model",
+                "none,minimal,low,medium,high,xhigh,max",
+            ),
+        ];
+        for (provider, model, levels) in cases {
+            let (_, traits) = resolve(provider, None, model);
+            let accepted: Vec<&str> = traits
+                .efforts
+                .iter()
+                .filter(|effort| **effort != Effort::Auto)
+                .map(|effort| effort.as_str())
+                .collect();
+            assert_eq!(accepted.join(","), levels, "{provider} {model}");
+            assert!(traits.efforts.contains(&Effort::Auto), "{model}");
+        }
+        // A thinking format the user sets is what decides.
+        let mut resolution = explain("mistral", None, "mistral-large-latest");
+        let format =
+            BTreeMap::from([("thinking_format".to_owned(), "reasoning_effort".to_owned())]);
+        apply_overrides(&mut resolution, "mistral", &format).expect("override");
+        assert_eq!(resolution.model.efforts, ALL_EFFORTS);
+    }
+
+    #[test]
+    fn no_dialect_sends_a_level_the_table_leaves_out() {
+        use crate::provider::{Provider, RequestPlan};
+        let sent = |dialect: &dyn Provider, provider: &str, model: &str, effort: Effort| {
+            let mut plan = RequestPlan::new(model);
+            plan.messages = vec![crate::message::Message::user("hi")];
+            (plan.compat, plan.traits) = resolve(provider, None, model);
+            plan.effort = effective_effort(effort, true, &plan.traits);
+            let body = dialect.build_request(&plan).expect("body");
+            let level = [
+                "/reasoning/effort",
+                "/generationConfig/thinkingConfig/thinkingLevel",
+                "/reasoning_effort",
+            ]
+            .iter()
+            .find_map(|at| body.pointer(at)?.as_str())
+            .map(str::to_ascii_lowercase);
+            (plan.effort, level)
+        };
+        let responses = crate::responses::Responses;
+        let gemini = crate::gemini::Gemini;
+        let chat = crate::chat_completions::ChatCompletions;
+        let cases: [(&dyn Provider, &str, &str); 9] = [
+            (&responses, "openai", "gpt-5"),
+            (&responses, "openai", "gpt-5.4"),
+            (&responses, "openai", "gpt-6-luna"),
+            (&responses, "openai", "gpt-6.1-sol"),
+            (&gemini, "gemini", "gemini-3.6-flash"),
+            (&gemini, "gemini", "gemini-3.8-flash"),
+            (&gemini, "gemini", "gemini-4-neon"),
+            (&chat, "zai", "glm-5.4"),
+            (&chat, "minimax", "MiniMax-M4"),
+        ];
+        for (dialect, provider, model) in cases {
+            for requested in ALL_EFFORTS.iter().skip(1) {
+                let (effective, level) = sent(dialect, provider, model, *requested);
+                // What the user is told is what goes on the wire.
+                assert_eq!(
+                    level.as_deref(),
+                    Some(effective.as_str()),
+                    "{provider} {model} {requested}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn an_unknown_endpoint_keeps_the_shapes_sent_today() {
         let (compat, traits) = resolve(
             "chat_completions",
@@ -1646,7 +2065,7 @@ mod tests {
         assert_eq!(clamp_effort(Effort::None, &accepted), Effort::Low);
         assert_eq!(clamp_effort(Effort::Medium, &accepted), Effort::Medium);
         assert_eq!(
-            clamp_effort(Effort::Xhigh, EFFORTS_WITHOUT_XHIGH),
+            clamp_effort(Effort::Xhigh, OFF_OR_LOW_TO_MAX_WITHOUT_XHIGH),
             Effort::Max
         );
     }
