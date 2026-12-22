@@ -479,7 +479,20 @@ pub struct KeyReader {
     images_allowed: bool,
     /// Whether an image paste was refused since the session last asked.
     image_refused: bool,
+    /// Whether the plain side arrows are reported instead of moving the caret.
+    side_keys: bool,
+    /// The side arrow pressed since the last look, while they are reported.
+    side: Option<Side>,
     burst: Burst,
+}
+
+/// A plain left or right arrow, for a menu that gives them a meaning.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Side {
+    /// The left arrow.
+    Left,
+    /// The right arrow.
+    Right,
 }
 
 impl KeyReader {
@@ -524,6 +537,8 @@ impl KeyReader {
                 || std::env::var_os("RUNE_PASTE_BURST").is_some_and(|value| value == "1"),
             images_allowed: true,
             image_refused: false,
+            side_keys: false,
+            side: None,
             burst: Burst::default(),
         }
     }
@@ -543,6 +558,8 @@ impl KeyReader {
             burst_enabled: false,
             images_allowed: true,
             image_refused: false,
+            side_keys: false,
+            side: None,
             burst: Burst::default(),
         }
     }
@@ -631,6 +648,19 @@ impl KeyReader {
         let refused = self.image_refused;
         self.image_refused = false;
         refused
+    }
+
+    /// Says whether the plain side arrows belong to an open menu. While they
+    /// do they leave the caret alone, and [`Self::take_side`] tells which was
+    /// pressed.
+    pub const fn set_side_keys(&mut self, on: bool) {
+        self.side_keys = on;
+        self.side = None;
+    }
+
+    /// Returns the side arrow pressed since the last call, once.
+    pub const fn take_side(&mut self) -> Option<Side> {
+        self.side.take()
     }
 
     /// Replaces the paste chip at or before the caret with its text, as one
@@ -1207,6 +1237,14 @@ impl KeyReader {
                 self.composer.delete_forward();
                 KeyAction::Ignored
             }
+            (KeyCode::Left, false, false) if self.side_keys => {
+                self.side = Some(Side::Left);
+                KeyAction::Ignored
+            }
+            (KeyCode::Right, false, false) if self.side_keys => {
+                self.side = Some(Side::Right);
+                KeyAction::Ignored
+            }
             (KeyCode::Left, _, _) => {
                 self.composer.move_left();
                 KeyAction::Ignored
@@ -1732,6 +1770,8 @@ mod tests {
             burst_enabled: false,
             images_allowed: true,
             image_refused: false,
+            side_keys: false,
+            side: None,
             burst: Burst::default(),
         }
     }
@@ -1740,6 +1780,26 @@ mod tests {
         for c in text.chars() {
             reader.apply(key(KeyCode::Char(c)));
         }
+    }
+
+    #[test]
+    fn a_menu_can_take_the_side_arrows() {
+        let mut reader = reader();
+        typed(&mut reader, "ab");
+        reader.apply(key(KeyCode::Left));
+        assert_eq!(reader.column(), 1, "the arrow moves the caret");
+        assert_eq!(reader.take_side(), None);
+
+        reader.set_side_keys(true);
+        assert_eq!(reader.apply(key(KeyCode::Left)), KeyAction::Ignored);
+        assert_eq!(reader.column(), 1, "the caret moved behind the menu");
+        assert_eq!(reader.take_side(), Some(Side::Left));
+        assert_eq!(reader.take_side(), None, "one press counts once");
+        reader.apply(key(KeyCode::Right));
+        reader.set_side_keys(false);
+        assert_eq!(reader.take_side(), None);
+        reader.apply(key(KeyCode::Right));
+        assert_eq!(reader.column(), 2);
     }
 
     #[test]
