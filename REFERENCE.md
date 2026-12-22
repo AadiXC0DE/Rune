@@ -1545,7 +1545,8 @@ The command receives `RUNE_POST_TOOL_RESULT`, a JSON object containing `event`
 (`post_tool`), `id`, `name`, `executed`, `is_error`, `output`, and
 `output_truncated`. Rune applies result budgets first, redacts the active provider
 credential and credential-shaped content, and truncates the redacted output to
-4 KiB at a UTF-8 boundary. JSON results also redact nested credential fields.
+4 KiB at a UTF-8 boundary. JSON results also redact nested credential fields;
+counts such as `max_tokens` and `input_tokens` are kept.
 Arguments are omitted. The complete event is limited to 32 KiB.
 
 Post-tool commands use the same workspace directory, explicit argv, minimal

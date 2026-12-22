@@ -715,6 +715,33 @@ pub fn redact(text: &str, credential: &str) -> String {
     rune_net::redact::redact(&text)
 }
 
+/// Whether a field of this lower-case name holds a secret.
+///
+/// `token` ends the name of one. Anywhere else it counts tokens, as in
+/// `max_tokens` and `input_tokens`, unless what it holds is text.
+fn names_a_secret(key: &str, value: &Value) -> bool {
+    fn holds_text(value: &Value) -> bool {
+        match value {
+            Value::String(_) => true,
+            Value::Array(values) => values.iter().any(holds_text),
+            _ => false,
+        }
+    }
+    [
+        "api_key",
+        "api-key",
+        "apikey",
+        "authorization",
+        "secret",
+        "credential",
+        "password",
+    ]
+    .iter()
+    .any(|name| key.contains(name))
+        || key.ends_with("token")
+        || (key.contains("token") && holds_text(value))
+}
+
 // Structured results can carry short secrets in nested fields. Redact those
 // values before applying the normal diagnostic redactor to individual strings.
 fn redact_value(value: &mut Value, credential: &str) {
@@ -722,19 +749,7 @@ fn redact_value(value: &mut Value, credential: &str) {
         Value::Object(fields) => {
             for (key, value) in fields {
                 let key = key.to_ascii_lowercase();
-                if [
-                    "api_key",
-                    "api-key",
-                    "apikey",
-                    "authorization",
-                    "token",
-                    "secret",
-                    "credential",
-                    "password",
-                ]
-                .iter()
-                .any(|name| key.contains(name))
-                {
+                if names_a_secret(&key, value) {
                     *value = Value::String("[redacted]".to_owned());
                 } else {
                     redact_value(value, credential);
@@ -1425,5 +1440,35 @@ mod tests {
             }
         }
         assert!(parsed > 500, "only {parsed} variants parsed as JSON");
+    }
+
+    #[test]
+    fn token_counts_reach_a_hook_and_tokens_do_not() {
+        let mut value = serde_json::json!({
+            "max_tokens": 4096,
+            "usage": {"input_tokens": 11, "output_tokens": 2, "total_tokens": null},
+            "tokens": {"cached": 5},
+            "token": "abc",
+            "accessToken": "abc",
+            "token_id": "abc",
+            "old_tokens": ["abc"],
+            "otp_token": 123_456,
+            "password": "abc",
+        });
+        redact_value(&mut value, "");
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "max_tokens": 4096,
+                "usage": {"input_tokens": 11, "output_tokens": 2, "total_tokens": null},
+                "tokens": {"cached": 5},
+                "token": "[redacted]",
+                "accessToken": "[redacted]",
+                "token_id": "[redacted]",
+                "old_tokens": "[redacted]",
+                "otp_token": "[redacted]",
+                "password": "[redacted]",
+            })
+        );
     }
 }

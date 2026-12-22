@@ -93,6 +93,7 @@ Notable changes, newest first. Each entry describes what a user can observe.
   failed. A server that reads the field gets it with `tool_result_is_error = true`
   under `[providers.<name>.compat]`.
 - A stream with `"audio": null` in it ended the turn.
+- Hooks saw `max_tokens`, `input_tokens` and other counts as `[redacted]`.
 - Help and hints pointed at sections of the README that had moved to REFERENCE.md.
 - In a program that embeds Rune, a tool that panics is a failed result and the
   turn goes on.
