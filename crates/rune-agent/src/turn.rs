@@ -3648,9 +3648,8 @@ fn authorize(
     };
     host.deciding(call);
     let (outcome, reason) = if let Some(patch) = &patch {
-        for (name, path) in patch_decisions(patch) {
-            let (outcome, reason) =
-                host.decide_with_arguments(name, Some(path), &serde_json::json!({ "path": path }));
+        for (name, path, arguments) in patch_decisions(patch) {
+            let (outcome, reason) = host.decide_with_arguments(name, Some(path), &arguments);
             if outcome != Outcome::Allow {
                 host.emit(Event::ToolDenied {
                     call: call.clone(),
@@ -3714,7 +3713,7 @@ fn authorize(
     {
         for path in paths.iter().skip(1).filter_map(serde_json::Value::as_str) {
             let path = path.trim();
-            let (outcome, reason) = host.decide(&call.name, Some(path));
+            let (outcome, reason) = host.decide_with_arguments(&call.name, Some(path), &arguments);
             if outcome != Outcome::Allow {
                 host.emit(Event::ToolDenied {
                     call: call.clone(),
@@ -3738,7 +3737,8 @@ fn authorize(
             .get("new_path")
             .and_then(serde_json::Value::as_str)
     {
-        let (outcome, reason) = host.decide(&call.name, Some(destination));
+        let (outcome, reason) =
+            host.decide_with_arguments(&call.name, Some(destination), &arguments);
         if outcome != Outcome::Allow {
             host.emit(Event::ToolDenied {
                 call: call.clone(),
@@ -3842,11 +3842,10 @@ fn authorize(
         );
     }
     if let Some(patch) = &patch {
-        context = context.with_quote_files(
-            patch_decisions(patch)
-                .iter()
-                .all(|(_, path)| host.decide_quietly("read_file", Some(path)) == Outcome::Allow),
-        );
+        context =
+            context.with_quote_files(patch_decisions(patch).iter().all(|(_, path, _)| {
+                host.decide_quietly("read_file", Some(path)) == Outcome::Allow
+            }));
     }
     if call.name == "read_file" {
         context = context.with_accepts_images(host.accepts_images());
@@ -3861,17 +3860,51 @@ fn authorize(
 
 /// Every path a patch touches with the tool it is decided as, in patch order:
 /// sources it changes or deletes as `edit_file`, files it creates as `write_file`.
-fn patch_decisions(patch: &rune_tools::apply_patch::Patch) -> Vec<(&'static str, &str)> {
+///
+/// Each comes with the arguments of that edit or write, so whoever decides
+/// sees what the patch does to the file and not only where it is.
+fn patch_decisions(
+    patch: &rune_tools::apply_patch::Patch,
+) -> Vec<(&'static str, &str, serde_json::Value)> {
     use rune_tools::apply_patch::Section;
     let mut decisions = Vec::new();
     for section in &patch.sections {
         match section {
-            Section::Add { path, .. } => decisions.push(("write_file", path.as_str())),
-            Section::Delete { path } => decisions.push(("edit_file", path.as_str())),
-            Section::Update { path, move_to, .. } => {
-                decisions.push(("edit_file", path.as_str()));
+            Section::Add { path, contents } => decisions.push((
+                "write_file",
+                path.as_str(),
+                serde_json::json!({ "path": path, "content": contents }),
+            )),
+            Section::Delete { path } => decisions.push((
+                "edit_file",
+                path.as_str(),
+                serde_json::json!({ "path": path, "delete": true }),
+            )),
+            Section::Update {
+                path,
+                move_to,
+                chunks,
+            } => {
+                let edits: Vec<serde_json::Value> = chunks
+                    .iter()
+                    .map(|chunk| {
+                        serde_json::json!({
+                            "old_string": chunk.old_lines().join("\n"),
+                            "new_string": chunk.new_lines().join("\n"),
+                        })
+                    })
+                    .collect();
+                decisions.push((
+                    "edit_file",
+                    path.as_str(),
+                    serde_json::json!({ "path": path, "edits": edits }),
+                ));
                 if let Some(dest) = move_to {
-                    decisions.push(("write_file", dest.as_str()));
+                    decisions.push((
+                        "write_file",
+                        dest.as_str(),
+                        serde_json::json!({ "path": dest, "moved_from": path, "edits": edits }),
+                    ));
                 }
             }
         }

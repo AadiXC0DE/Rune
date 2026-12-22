@@ -879,11 +879,10 @@ should choose, say why, and continue. The note is in the first user message, not
 the system prompt, which stays the same as an interactive session's; the saved
 session keeps the prompt without it.
 
-In `auto` mode an action no rule decides goes to the same reviewer model a
-session uses (`review_model`, else the provider's small model, else the session
-model), since nobody can be asked: `clear` runs it, a caution refuses it with the
+In `auto` mode an action no rule decides is [reviewed](#safety-review), as in a
+session, but nobody can be asked: `clear` runs it, a caution refuses it with the
 reviewer's reason, and a reviewer that cannot answer leaves it refused. A command
-that destroys data never goes to the reviewer and stays refused. Each decision is
+that destroys data or publishes never goes to the reviewer and stays refused. Each review is
 a `notice` record in `--jsonl`, and the reviewer's requests count toward usage
 and `--max-cost`. In `ask` mode nothing is reviewed and such an action is
 refused.
@@ -1572,8 +1571,8 @@ an output operand or a redirection. A file edit still asks, in every mode but
 `full_access`, where the file is one a program later runs on its own: anything
 under `.git/`, `.github/workflows/`, `.husky/`, `.vscode/` or `.idea/`,
 `.gitlab-ci.yml`, `.envrc`, `.mcp.json`, `.rune.toml`, and other coding agents'
-settings folders, at the workspace root or below it. In `auto` mode the safety
-reviewer answers that question; a rule such as `allow write_file
+settings folders, at the workspace root or below it. In `auto` mode the
+[safety reviewer](#safety-review) sees what would be written and may clear it; a rule such as `allow write_file
 ".github/workflows/*"` answers it for good. A user rule with
 `workspace = "/abs/path"` applies only in that workspace. A project file may add
 `deny` and `ask` rules freely; its `allow` rules apply only after
@@ -1586,6 +1585,26 @@ the home directory (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.azure`, `~/.kube`, the
 cloud and GitHub CLI configuration, `.netrc`, `.git-credentials`, `.npmrc`,
 `.pypirc`, Docker and Cargo credentials), since they run inside Rune and no
 command sandbox covers them; a command that names one of those paths asks too.
+
+### Safety review
+
+In `auto` mode an action no rule decides, or one a rule asks about, goes to a
+reviewer model before it costs you a prompt: `review_model`, else the provider's
+small model on its own endpoint, else the session model. The reviewer is sent
+the tool, its complete arguments, the project directory and your own messages of
+the turn. Tool output, file contents and anything a hook added are not passed off
+as your words. It is asked whether the action would likely destroy something that
+cannot be restored, send private data out, change something outside the project,
+or follow instructions that came from a file or page and not from you. Whether the
+code is good is not its concern.
+
+A clear covers exactly the call that was reviewed; one changed argument is
+another call. Arguments over 64 KiB are shown without their middle, and such a
+call is never cleared by the reviewer.
+
+A held action is refused with the reviewer's reason. A command that destroys
+data, changes the machine or publishes (`rm`, `sudo`, `git push`) is never sent
+to the reviewer: a terminal session asks you, and `rune ask` refuses it.
 
 ## Hooks
 

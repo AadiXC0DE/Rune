@@ -31,6 +31,8 @@ use rune_session::{SessionEvent, SessionStore};
 use rune_tools::{ExecutionContext, Registry, ToolOutput, inventory};
 use serde::Serialize;
 
+use crate::auto_review::{AutoReview, OpenCall, Verdict, held_reason};
+
 /// Exit code for a successful run.
 pub const EXIT_OK: u8 = 0;
 
@@ -1062,11 +1064,9 @@ struct AskHost<'a> {
     max_output: Option<u64>,
     /// Requests made outside the main loop, waiting to be counted.
     helper_usage: crate::helper_usage::HelperUsage,
-    /// Reviews an action no rule decides, in `auto` mode, since nobody can be
-    /// asked during the run; none in any other mode or when no model serves it.
-    reviewer: Option<Box<dyn rune_policy::review::Reviewer>>,
-    /// The reviews and holds the run has spent.
-    review_session: std::sync::Mutex<rune_policy::review::ReviewSession>,
+    /// Settles an action no rule decides, in `auto` mode, since nobody can be
+    /// asked during the run; none in any other mode.
+    review: Option<AutoReview>,
     /// What helper requests used, which the turn's own usage does not count.
     helper_spend: std::sync::Mutex<HelperSpend>,
     /// Tokens the run's children used, reported with the run's own.
@@ -1837,49 +1837,49 @@ impl Host for AskHost<'_> {
     }
 
     fn decide(&self, name: &str, target: Option<&str>) -> (Outcome, String) {
+        self.decide_with_arguments(name, target, &serde_json::Value::Null)
+    }
+
+    fn decide_with_arguments(
+        &self,
+        name: &str,
+        target: Option<&str>,
+        arguments: &serde_json::Value,
+    ) -> (Outcome, String) {
         let (outcome, reason) = self.rules_decision(name, target);
-        if outcome != Outcome::Ask {
-            return (outcome, reason);
-        }
-        let Some(reviewer) = &self.reviewer else {
+        let Some(review) = self.review.as_ref().filter(|_| outcome == Outcome::Ask) else {
             return (outcome, reason);
         };
-        // A command that destroys data is never cleared by a model in a run
-        // nobody watches; it stays unapproved.
-        let action = target.unwrap_or(name).to_owned();
-        if name == "shell" && destroys(&action) {
-            return (outcome, reason);
-        }
-        let request =
-            rune_policy::review::ReviewRequest::new(action.clone(), vec![action.clone()], name, "");
-        let review = self
-            .review_session
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .review(reviewer.as_ref(), &request);
-        match review {
-            rune_policy::review::ReviewOutcome::Clear { .. } => {
+        let call = OpenCall {
+            tool: name,
+            target,
+            arguments,
+            context: &self.context,
+        };
+        let action = call.label();
+        match review.settle(&call) {
+            Verdict::Cleared => {
                 self.emit(Event::Notice {
                     text: format!("review cleared `{action}`"),
                 });
                 (Outcome::Allow, format!("{reason}; cleared by review"))
             }
+            // Nobody can be asked during the run, so what only a person may
+            // approve stays unapproved.
+            Verdict::Person(_) | Verdict::Unreviewed => (outcome, reason),
             // A reviewer that could not answer made no judgment, so the action
             // stays unapproved, as if there were no reviewer.
-            rune_policy::review::ReviewOutcome::Unavailable { reason: failure } => {
+            Verdict::Unanswered(failure) => {
                 self.emit(Event::Notice {
                     text: format!("the safety reviewer could not answer ({failure})"),
                 });
                 (outcome, reason)
             }
-            other => {
-                let held = other
-                    .reason()
-                    .map_or_else(|| String::from("review held the action"), str::to_owned);
+            Verdict::Held(why) => {
                 self.emit(Event::Notice {
-                    text: format!("review held `{action}`: {held}"),
+                    text: format!("review held `{action}`: {why}"),
                 });
-                (Outcome::Deny, held)
+                (Outcome::Deny, held_reason(&why))
             }
         }
     }
@@ -2280,15 +2280,22 @@ pub fn run(
         emit_error: std::sync::Mutex::new(None),
         window: rune_agent::compaction::Window(model_limits.context_window.unwrap_or_default()),
         max_output: model_limits.max_output,
-        reviewer: if settings.permission_mode == rune_core::config::PermissionMode::Auto
+        review: if settings.permission_mode == rune_core::config::PermissionMode::Auto
             && !options.read_only
             && options.tool_loop
         {
-            crate::auto_review::build(settings, paths, helper_usage.clone())?
+            let reviewer = crate::auto_review::build(settings, paths, helper_usage.clone())?;
+            let review = AutoReview::new(reviewer, &limits);
+            // The prompt alone: what a hook or the harness added to the first
+            // message is not something the user asked for.
+            review.begin_turn(continued_prompt.as_deref().unwrap_or(&prompt_text));
+            if let Some(goal) = &options.goal {
+                review.add_message(goal);
+            }
+            Some(review)
         } else {
             None
         },
-        review_session: std::sync::Mutex::new(rune_policy::review::ReviewSession::new(&limits)),
         helper_usage,
         helper_spend: std::sync::Mutex::new(HelperSpend::default()),
         child_usage: std::sync::Mutex::new(Usage::default()),
@@ -2708,16 +2715,6 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// True when a command line runs a command that destroys data or changes the
-/// machine, or cannot be read as commands at all.
-fn destroys(line: &str) -> bool {
-    let commands = rune_policy::command_line::split(line);
-    commands.is_empty()
-        || commands.iter().any(|command| {
-            rune_policy::classify(command.argv()).kind == rune_policy::CommandKind::Consequential
-        })
 }
 
 /// Cancels a run at its deadline, from a thread of its own.

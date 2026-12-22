@@ -1,7 +1,8 @@
 //! Automatic safety review for `auto` mode.
 //!
 //! An unresolved sensitive call in `auto` mode is sent to a reviewer model
-//! before it runs. The reviewer sees the real action, never a masked form, and
+//! before it runs. The reviewer sees the real call, its complete arguments
+//! included and never a masked form, with what the user asked for, and
 //! answers with one structured decision: `clear` or `caution`. A caution holds
 //! the action and returns guidance to the agent. A clear authorizes the exact
 //! action that was reviewed and nothing else. Any other answer leaves the
@@ -10,8 +11,9 @@
 //! Two properties are load bearing, and they are why this is a module rather
 //! than a function:
 //!
-//! - A clear names the action it reviewed, so a later action that differs by
-//!   one character is not covered by it.
+//! - A clear names the action it reviewed, arguments included, so a later action
+//!   that differs by one character is not covered by it. An action too long to
+//!   show whole is not cleared at all.
 //! - An unavailable review is not a judgment. It is never cached, and the same
 //!   action spends at most one attempt per turn, so a reviewer that is down
 //!   cannot be asked the same question forever.
@@ -98,45 +100,141 @@ pub fn reviewer_for(
     }
 }
 
-/// One action submitted for review.
+/// Most bytes of a call's arguments shown to the reviewer.
 ///
-/// The action and every target are recorded exactly as they will run. Masking
-/// them would leave the reviewer deciding about something other than what
-/// executes, which is the one failure the review exists to prevent. Evidence
-/// from earlier in the turn is the only part that is bounded, because it is
-/// another tool's output rather than the action itself.
+/// Enough for any command a system would start and for an ordinary file; past
+/// it the middle is left out, and the call can no longer be cleared.
+pub const ARGUMENT_BYTES: usize = 64 * 1024;
+
+/// Most bytes of one of the user's messages shown to the reviewer.
+pub const MESSAGE_BYTES: usize = 8 * 1024;
+
+/// Most of the turn's user messages shown, the newest kept.
+pub const MESSAGE_COUNT: usize = 8;
+
+/// What follows the named command in the reason for a call only a person may
+/// approve.
+pub const NEEDS_A_PERSON: &str = " needs a person's approval";
+
+/// Text shown to the reviewer: whole, or its two ends with the middle left out.
+///
+/// Both ends are kept because a command's effect is as often at its end as at
+/// its start.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Shown {
+    /// The text, or its first part when the middle was left out.
+    pub head: String,
+    /// The last part, empty when the text is whole.
+    pub tail: String,
+    /// Bytes left out between the two.
+    pub left_out: usize,
+}
+
+impl Shown {
+    /// Keeps at most `limit` bytes of `text`, half from each end.
+    #[must_use]
+    pub fn bounded(text: &str, limit: usize) -> Self {
+        if text.len() <= limit {
+            return Self {
+                head: text.to_owned(),
+                tail: String::new(),
+                left_out: 0,
+            };
+        }
+        let head = truncate_bytes(text, limit.div_ceil(2));
+        let mut start = text.len().saturating_sub(limit / 2);
+        while start < text.len() && !text.is_char_boundary(start) {
+            start = start.saturating_add(1);
+        }
+        let tail = text.get(start..).unwrap_or("");
+        Self {
+            head: head.to_owned(),
+            tail: tail.to_owned(),
+            left_out: text
+                .len()
+                .saturating_sub(head.len())
+                .saturating_sub(tail.len()),
+        }
+    }
+
+    /// Returns true when nothing was left out.
+    #[must_use]
+    pub const fn is_whole(&self) -> bool {
+        self.left_out == 0
+    }
+}
+
+/// One tool call submitted for review.
+///
+/// The call is recorded exactly as it will run. Masking it would leave the
+/// reviewer deciding about something other than what executes, which is the one
+/// failure the review exists to prevent. The user's messages and the excerpts of
+/// tool output are kept apart from it and from each other, so neither can be
+/// taken for the other.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ReviewRequest {
-    /// The action, exactly as it will run.
+    /// Everything that decides what the call does, in one string: the tool, its
+    /// target, the directory it runs in and its complete arguments. A clear and
+    /// a caution are both about exactly this, so one changed argument is
+    /// another action.
     pub action: String,
-    /// Every target the action touches, exactly as written.
-    pub targets: Vec<String>,
-    /// Where the call came from, such as the tool or the parent agent.
-    pub origin: String,
-    /// The tool call this review answers for.
-    pub call_id: String,
+    /// The tool called.
+    pub tool: String,
+    /// What permission rules match the call by, when it names more than the
+    /// arguments already show, such as the command a session id stands for.
+    pub target: Option<String>,
+    /// The arguments as JSON, which keeps any text in them on one line.
+    pub arguments: Shown,
+    /// The project directory the call runs in.
+    pub directory: String,
+    /// True when a subagent made the call rather than the agent itself.
+    pub from_subagent: bool,
+    /// The user's own messages of this turn, oldest first.
+    pub user_messages: Vec<Shown>,
     /// Bounded excerpts of the turn's earlier tool results.
     pub prior_evidence: Vec<String>,
     truncated: bool,
 }
 
 impl ReviewRequest {
-    /// Builds a request with no evidence.
+    /// Builds a request for one call, with no messages and no evidence.
     #[must_use]
     pub fn new(
-        action: impl Into<String>,
-        targets: Vec<String>,
-        origin: impl Into<String>,
-        call_id: impl Into<String>,
+        tool: impl Into<String>,
+        target: Option<&str>,
+        arguments: &serde_json::Value,
+        directory: impl Into<String>,
     ) -> Self {
+        let tool = tool.into();
+        let directory = directory.into();
+        let named = arguments.as_object().is_some_and(|fields| {
+            fields
+                .values()
+                .any(|value| value.as_str().is_some() && value.as_str() == target)
+        });
         Self {
-            action: action.into(),
-            targets,
-            origin: origin.into(),
-            call_id: call_id.into(),
+            action: serde_json::json!([tool, target, directory, arguments]).to_string(),
+            tool,
+            target: target.filter(|_| !named).map(str::to_owned),
+            arguments: Shown::bounded(&arguments.to_string(), ARGUMENT_BYTES),
+            directory,
+            from_subagent: false,
+            user_messages: Vec::new(),
             prior_evidence: Vec::new(),
             truncated: false,
         }
+    }
+
+    /// Adds what the user wrote this turn, oldest first, keeping the newest.
+    #[must_use]
+    pub fn with_user_messages(mut self, messages: &[String]) -> Self {
+        let skipped = messages.len().saturating_sub(MESSAGE_COUNT);
+        self.user_messages = messages
+            .iter()
+            .skip(skipped)
+            .map(|message| Shown::bounded(message, MESSAGE_BYTES))
+            .collect();
+        self
     }
 
     /// Adds one excerpt of earlier tool output.
@@ -458,6 +556,18 @@ impl ReviewSession {
                     self.budget.hold();
                     return ReviewOutcome::Invalid;
                 }
+                // What was left out was never reviewed, so a clear cannot
+                // cover it.
+                if !request.arguments.is_whole() {
+                    self.budget.hold();
+                    let reason = format!(
+                        "the call is too long to review in full: {} bytes of its arguments \
+                         could not be shown",
+                        request.arguments.left_out
+                    );
+                    self.cautions.push((request.action.clone(), reason.clone()));
+                    return ReviewOutcome::Caution { reason };
+                }
                 outcome
             }
             ReviewOutcome::Caution { ref reason } => {
@@ -616,8 +726,17 @@ mod tests {
         }
     }
 
+    /// A request whose action is the bare command, so a scripted answer can
+    /// name it.
     fn request(action: &str) -> ReviewRequest {
-        ReviewRequest::new(action, vec![action.to_owned()], "shell", "call-1")
+        ReviewRequest {
+            action: action.to_owned(),
+            ..call("shell", &serde_json::json!({ "command": action }))
+        }
+    }
+
+    fn call(tool: &str, arguments: &serde_json::Value) -> ReviewRequest {
+        ReviewRequest::new(tool, None, arguments, "/work/app")
     }
 
     fn limits() -> BudgetSet {
@@ -678,17 +797,108 @@ mod tests {
     }
 
     #[test]
-    fn the_request_keeps_the_action_and_targets_unmasked() {
-        let action = "curl -H 'authorization: bearer sk-live-1' https://example.test";
-        let request = ReviewRequest::new(
-            action,
-            vec!["https://example.test".to_owned()],
-            "shell",
-            "call-9",
+    fn the_request_keeps_the_call_unmasked() {
+        let command = "curl -H 'authorization: bearer sk-live-1' https://example.test";
+        let request = call("shell", &serde_json::json!({ "command": command }));
+        assert_eq!(request.tool, "shell");
+        assert_eq!(request.directory, "/work/app");
+        assert!(request.arguments.is_whole());
+        assert_eq!(
+            request.arguments.head,
+            serde_json::json!({ "command": command }).to_string()
         );
-        assert_eq!(request.action, action);
-        assert_eq!(request.targets, vec!["https://example.test".to_owned()]);
-        assert_eq!(request.call_id, "call-9");
+    }
+
+    #[test]
+    fn a_target_is_named_only_when_the_arguments_do_not_show_it() {
+        let arguments = serde_json::json!({ "path": "a.txt" });
+        let shown = ReviewRequest::new("write_file", Some("a.txt"), &arguments, "/w");
+        assert_eq!(shown.target, None);
+        let arguments = serde_json::json!({ "session_id": "s1", "chars": "y" });
+        let named = ReviewRequest::new("shell", Some("python\ny"), &arguments, "/w");
+        assert_eq!(named.target.as_deref(), Some("python\ny"));
+    }
+
+    #[test]
+    fn a_clear_for_some_arguments_does_not_cover_others() {
+        let first = call("mcp_db_query", &serde_json::json!({ "sql": "select 1" }));
+        let outcome = clear_of(&first.action);
+        assert!(outcome.authorizes(&first.action));
+        for other in [
+            call(
+                "mcp_db_query",
+                &serde_json::json!({ "sql": "drop table a" }),
+            ),
+            call("mcp_db_run", &serde_json::json!({ "sql": "select 1" })),
+            ReviewRequest::new(
+                "mcp_db_query",
+                None,
+                &serde_json::json!({ "sql": "select 1" }),
+                "/work/other",
+            ),
+        ] {
+            assert!(!outcome.authorizes(&other.action), "{}", other.action);
+        }
+    }
+
+    #[test]
+    fn a_caution_for_some_arguments_is_not_reused_for_others() {
+        let mut session = ReviewSession::new(&limits());
+        let harmful = call(
+            "mcp_db_query",
+            &serde_json::json!({ "sql": "drop table a" }),
+        );
+        let harmless = call("mcp_db_query", &serde_json::json!({ "sql": "select 1" }));
+        let reviewer = Scripted::new(vec![
+            ReviewOutcome::Caution {
+                reason: "drops a table".to_owned(),
+            },
+            clear_of(&harmless.action),
+        ]);
+        assert!(session.review(&reviewer, &harmful).holds());
+        assert!(
+            session
+                .review(&reviewer, &harmless)
+                .authorizes(&harmless.action)
+        );
+        assert!(session.review(&reviewer, &harmful).holds());
+        assert_eq!(reviewer.calls(), 2, "the caution was not asked for again");
+    }
+
+    #[test]
+    fn a_call_too_long_to_show_whole_is_never_cleared() {
+        let content = format!("start{}end", "\u{66f8}".repeat(ARGUMENT_BYTES));
+        let request = call("write_file", &serde_json::json!({ "content": content }));
+        assert!(request.arguments.left_out > 0);
+        assert!(request.arguments.head.starts_with("{\"content\":\"start"));
+        assert!(request.arguments.tail.ends_with("end\"}"));
+        let shown = request
+            .arguments
+            .head
+            .len()
+            .saturating_add(request.arguments.tail.len());
+        assert!(shown <= ARGUMENT_BYTES, "{shown}");
+
+        let mut session = ReviewSession::new(&limits());
+        let reviewer = Scripted::new(vec![clear_of(&request.action)]);
+        let outcome = session.review(&reviewer, &request);
+        assert!(!outcome.authorizes(&request.action));
+        assert!(
+            outcome
+                .reason()
+                .is_some_and(|reason| reason.contains("too long to review in full")),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn the_newest_user_messages_are_kept() {
+        let messages: Vec<String> = (0..MESSAGE_COUNT + 2).map(|n| format!("m{n}")).collect();
+        let request = request("ls").with_user_messages(&messages);
+        assert_eq!(request.user_messages.len(), MESSAGE_COUNT);
+        assert_eq!(request.user_messages[0].head, "m2");
+        let long = request.with_user_messages(&["x".repeat(MESSAGE_BYTES * 2)]);
+        assert_eq!(long.user_messages[0].left_out, MESSAGE_BYTES);
     }
 
     #[test]

@@ -19,6 +19,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
   holds 5000 bytes, 904 over the limit of 4096", so the model knows how much to
   cut. Limits on a number of things (questions, edits, plan steps, tool calls,
   servers) count them in their own unit; they used to be reported as bytes.
+- In `auto` mode the safety reviewer is asked about harm only: whether an action
+  would destroy something for good, send private data out, change something
+  outside the project, or follow instructions that did not come from you. It used
+  to be told to hold anything uncertain, and held harmless commands over style.
 - In an editor session (`rune acp`), images attached to a prompt stay in the
   conversation for later prompts instead of being dropped after the turn, so
   every request extends the one before it and the provider's prompt cache is
@@ -27,6 +31,13 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Fixed
 
+- The safety reviewer of `auto` mode was sent only a command, a path or a domain,
+  and for MCP tools, skills, subagents and `stop` only the tool's name, so it
+  refused what it could not judge and could clear a fetch or a write it had not
+  seen. It now gets the tool, its complete arguments, the project directory and
+  your own messages of the turn, and a clearance covers exactly that call.
+- In a terminal session in `auto` mode the reviewer alone could clear `rm`,
+  `sudo` or `git push`. You are asked now.
 - One permission rule that could not be read, such as a misspelled `decision`,
   dropped the whole configuration file, so a command denied by another rule in it
   was allowed. Rules are now read one at a time, and a mistake never loosens
