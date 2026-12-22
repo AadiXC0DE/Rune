@@ -27,6 +27,14 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Fixed
 
+- One permission rule that could not be read, such as a misspelled `decision`,
+  dropped the whole configuration file, so a command denied by another rule in it
+  was allowed. Rules are now read one at a time, and a mistake never loosens
+  anything: an unreadable decision asks, a `deny` keeps denying, and an `allow`
+  with an unknown key is ignored.
+- `rune`, `rune ask`, `rune review` and `rune acp` say on standard error which
+  settings they did not understand. Only `rune doctor` and `rune status --json`
+  used to.
 - Editor sessions (`rune acp`, `rune rpc` and the libraries that start them)
   could not run any shell command on Windows: an approved command was still
   refused because Windows has no command sandbox. They now follow

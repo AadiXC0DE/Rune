@@ -251,6 +251,10 @@ fn run(launch: &Launch) -> Result<ExitCode> {
         settings.sources.record("offline", Layer::CommandLine);
     }
 
+    if takes_agent(launch.command) || matches!(launch.command, Command::Acp | Command::Review) {
+        warn_about_configuration(&settings);
+    }
+
     // Before anything asks which shell commands run in, so the prompt, the
     // checks and every command agree on it.
     match rune_exec::command::ShellPreference::parse(&settings.shell) {
@@ -381,6 +385,24 @@ fn run(launch: &Launch) -> Result<ExitCode> {
         Command::Uninstall => run_uninstall(&paths, launch, &output_flags),
         Command::Reference => run_reference(launch),
         Command::Help | Command::Version | Command::Completion => Ok(ExitCode::from(EXIT_OK)),
+    }
+}
+
+/// Says on standard error what in the configuration files was not understood.
+///
+/// Printed by every command that starts a session, because a rule or setting
+/// that silently does nothing is worst exactly where nobody runs `doctor`.
+fn warn_about_configuration(settings: &Settings) {
+    let mut out = std::io::stderr();
+    for diagnostic in &settings.diagnostics {
+        let place = diagnostic.path.as_ref().map_or_else(
+            || format!("{} settings", diagnostic.layer),
+            ToString::to_string,
+        );
+        let _ = writeln!(out, "warning: {place}: {}", diagnostic.message);
+        if let Some(hint) = &diagnostic.hint {
+            let _ = writeln!(out, "hint: {hint}");
+        }
     }
 }
 
