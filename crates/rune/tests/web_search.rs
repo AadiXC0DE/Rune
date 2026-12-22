@@ -1,5 +1,5 @@
 //! What `web_search` tells the model when it is refused, finds nothing, or is
-//! given a key.
+//! given a key, and when it is offered at all.
 
 #![allow(clippy::expect_used, clippy::panic)]
 
@@ -178,7 +178,7 @@ fn stdout(output: &Output) -> String {
 }
 
 #[test]
-fn a_refused_search_says_so() {
+fn a_refused_search_says_so_and_later_runs_do_not_offer_it() {
     let root = tempfile::tempdir().expect("temporary directory");
     let search = FakeSearch::start("202 Accepted", CHALLENGE);
     let first = search_once(root.path(), &search, &json!({"query": "rust"}), &[]);
@@ -199,6 +199,28 @@ fn a_refused_search_says_so() {
         asked[0]
     );
     assert!(asked[0].headers.contains("rune/"), "{}", asked[0].headers);
+
+    // Nothing can answer a search here, so the next run leaves the tool out
+    // and keeps the one that still works.
+    let second = search_once(root.path(), &search, &json!({"query": "rust"}), &[]);
+    assert!(!offers(&second, "web_search"));
+    assert!(offers(&second, "web_fetch"));
+    assert_eq!(search.asked().len(), 1, "an unoffered search was sent");
+
+    // A key brings it back.
+    let brave = FakeSearch::start("200 OK", r#"{"type":"search","web":{"results":[]}}"#);
+    let keyed = search_once(
+        root.path(),
+        &brave,
+        &json!({"query": "rust"}),
+        &[("BRAVE_API_KEY", "fixture-search-key")],
+    );
+    assert!(offers(&keyed, "web_search"));
+    assert!(
+        keyed.result.contains("no results were found"),
+        "{}",
+        keyed.result
+    );
 }
 
 #[test]

@@ -78,7 +78,8 @@ local model keeps working.
 The web tools are on by default. When the model calls `web_search`, Rune sends one GET request to
 `lite.duckduckgo.com` with the query in the URL and reads the results page. It runs without asking.
 The search page needs no key and receives no other data from Rune. It refuses requests it takes for
-automated ones; Rune does not disguise itself and reports the refusal.
+automated ones; Rune does not disguise itself, reports the refusal, and does not offer `web_search`
+in sessions started within a day of it.
 
 With a key for Brave Search or Tavily, from `rune connect brave`, `rune connect tavily`,
 `BRAVE_API_KEY` or `TAVILY_API_KEY`, the query goes to that service instead and the search page is

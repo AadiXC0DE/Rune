@@ -460,7 +460,8 @@ CLI does this for a configured HTTP server with `rune mcp login <server>` and
 The web tools are on by default. `web_search` runs without asking. It sends the
 query to a search page that needs no key, which refuses requests it takes for
 automated ones, on some networks every one. The model is then told that the
-search was refused, not that nothing was found. A key makes search dependable:
+search was refused, not that nothing was found, and sessions started in the
+following day are not offered `web_search`. A key makes search dependable:
 `rune connect brave` ([Brave Search](https://api-dashboard.search.brave.com/app/keys))
 or `rune connect tavily` ([Tavily](https://app.tavily.com)) asks for one, checks it
 with one search and stores it with the provider keys; an exported `BRAVE_API_KEY`

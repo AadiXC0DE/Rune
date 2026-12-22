@@ -19,6 +19,10 @@ use crate::search_service::{self, Service};
 /// The host of the search page that needs no key.
 const SEARCH_PAGE: &str = "https://lite.duckduckgo.com";
 
+/// How long a refusal by the search page counts against offering the tool. The
+/// page refuses by network and by rate, and both can change within a day.
+const REFUSAL_STANDS: Duration = Duration::from_hours(24);
+
 /// Fetches a URL over the network.
 #[derive(Debug, Default)]
 pub struct NetworkFetch;
@@ -67,24 +71,35 @@ impl FetchBackend for NetworkFetch {
 #[derive(Debug)]
 pub struct NetworkSearch {
     paths: Paths,
+    /// Decided once, because the tools a session offers may not change while it
+    /// runs: they lead every request the provider caches.
+    offered: bool,
 }
 
 impl NetworkSearch {
-    /// Builds the backend, which finds the user's key under `paths`.
+    /// Builds the backend, offering it unless there is no key and the page
+    /// refused Rune within the last day.
     #[must_use]
     pub fn new(paths: &Paths) -> Self {
         Self {
             paths: paths.clone(),
+            offered: search_service::configured(paths).is_some() || refused_ago(paths).is_none(),
         }
     }
 
-    fn search_page(query: &str, filters: &SearchFilters, max: usize) -> Result<Vec<SearchResult>> {
+    fn search_page(
+        &self,
+        query: &str,
+        filters: &SearchFilters,
+        max: usize,
+    ) -> Result<Vec<SearchResult>> {
         let endpoint = search_service::address(SEARCH_PAGE, "/lite/");
         let page =
             rune_net::transport::search_html(query, &endpoint, search_service::SEARCH_TIMEOUT)
                 .map_err(|err| err.to_rune_error())?;
         let text = String::from_utf8_lossy(&page.body);
         if is_refusal(page.status, &text) {
+            record_refusal(&self.paths);
             return Err(RuneError::new(
                 ErrorCode::RequestRejected,
                 "the search service refused this request because it looks automated; that says \
@@ -104,6 +119,7 @@ impl NetworkSearch {
                 format!("the search page answered HTTP {}", page.status),
             ));
         }
+        clear_refusal(&self.paths);
         Ok(rune_tools::web::parse_results(&text, filters, max))
     }
 }
@@ -119,8 +135,12 @@ impl SearchBackend for NetworkSearch {
         // without starting a new session.
         match search_service::configured(&self.paths) {
             Some((service, key)) => service.search(key.expose().trim(), query, filters, max),
-            None => Self::search_page(query, filters, max),
+            None => self.search_page(query, filters, max),
         }
+    }
+
+    fn is_configured(&self) -> bool {
+        self.offered
     }
 }
 
@@ -130,6 +150,34 @@ impl SearchBackend for NetworkSearch {
 /// is a success: 202, not an error.
 fn is_refusal(status: u16, page: &str) -> bool {
     matches!(status, 202 | 401 | 403 | 418 | 429) || page.contains("anomaly-modal")
+}
+
+/// When the search page last refused Rune.
+fn refusal_file(paths: &Paths) -> camino::Utf8PathBuf {
+    paths.state_root.join("web-search-refused.json")
+}
+
+/// Notes a refusal for later sessions. One that cannot be written costs them a
+/// refused search, not this one its error.
+fn record_refusal(paths: &Paths) {
+    let record = serde_json::json!({ "refused_at": crate::upgrade::unix_now() });
+    let _ = rune_core::paths::create_dir_private(&paths.state_root).and_then(|()| {
+        rune_core::paths::write_private_atomic(&refusal_file(paths), &record.to_string())
+    });
+}
+
+fn clear_refusal(paths: &Paths) {
+    let _ = std::fs::remove_file(refusal_file(paths));
+}
+
+/// How long ago the search page refused Rune, while that still counts.
+#[must_use]
+pub fn refused_ago(paths: &Paths) -> Option<Duration> {
+    let text = std::fs::read_to_string(refusal_file(paths)).ok()?;
+    let record: serde_json::Value = serde_json::from_str(&text).ok()?;
+    // A time ahead of the clock is one nothing can be concluded from.
+    let ago = crate::upgrade::unix_now().checked_sub(record.get("refused_at")?.as_u64()?)?;
+    Some(Duration::from_secs(ago)).filter(|ago| *ago < REFUSAL_STANDS)
 }
 
 /// Builds the clients the web tools run on, when the run may reach the network.
@@ -367,6 +415,28 @@ mod tests {
         // Both are present, so neither tool is left refusing.
         let _ = &built.fetch;
         let _ = &built.search;
+    }
+
+    #[test]
+    fn a_refusal_counts_for_a_day() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = paths_in(Utf8Path::from_path(dir.path()).expect("utf8 path"));
+        assert_eq!(refused_ago(&paths), None);
+        record_refusal(&paths);
+        assert!(refused_ago(&paths).is_some());
+        let now = crate::upgrade::unix_now();
+        for (refused_at, counts) in [
+            (now.saturating_sub(23 * 3600), true),
+            (now.saturating_sub(25 * 3600), false),
+            (now.saturating_add(3600), false),
+        ] {
+            let record = serde_json::json!({ "refused_at": refused_at }).to_string();
+            std::fs::write(refusal_file(&paths), record).expect("record");
+            assert_eq!(refused_ago(&paths).is_some(), counts, "{refused_at}");
+        }
+        record_refusal(&paths);
+        clear_refusal(&paths);
+        assert_eq!(refused_ago(&paths), None);
     }
 
     #[test]

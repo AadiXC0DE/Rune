@@ -320,7 +320,7 @@ pub fn catalogue() -> Vec<(&'static str, &'static str, &'static str)> {
         ),
         (
             "web search",
-            "the service web_search asks",
+            "the service web_search asks, and whether it refuses Rune here",
             "run rune connect brave or rune connect tavily to use a key",
         ),
         (
@@ -573,7 +573,22 @@ fn web_search_check(settings: &Settings, paths: &Paths) -> Check {
             ),
         );
     }
-    Check::ok("web search", "the search page that needs no key")
+    let Some(ago) = crate::web_client::refused_ago(paths) else {
+        return Check::ok("web search", "the search page that needs no key");
+    };
+    let hours = ago.as_secs() / 3600;
+    let when = match hours {
+        0 => "within the last hour".to_owned(),
+        1 => "an hour ago".to_owned(),
+        hours => format!("{hours} hours ago"),
+    };
+    Check::warn(
+        "web search",
+        format!(
+            "the search page refused Rune {when}, so web_search is not offered for a day after"
+        ),
+    )
+    .with_hint("run rune connect brave or rune connect tavily to search with a key")
 }
 
 /// The shell commands run through, named by its kind where the path alone
