@@ -24,6 +24,7 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - `rune "fix the bug"` starts a session with that prompt, and `rune -p "..."`
   prints one answer, as `rune ask` does. `rune update` is another name for
   `rune upgrade`.
+- `rune session delete <id>` removes one saved session. `--dry-run` only names it.
 
 ### Changed
 

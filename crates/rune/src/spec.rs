@@ -393,8 +393,8 @@ pub const SESSIONS: &[CommandSpec] = &[
     CommandSpec {
         name: "session",
         aliases: &[],
-        summary: "Inspect, search, export, fork, migrate, or recover one session",
-        usage: "rune session <last|id> [--search <text> | --record <id|all>] [--json] | rune session --id <id> [--search <text> | --record <id|all>] [--json] | rune session export <last|id> [--html [path]] | rune session export --id <id> [--html [path]] | rune session fork <last|id> --at <seq> [--json] | rune session fork --id <id> --at <seq> [--json] | rune session migrate <id> | rune session recover <id> | rune session restore <last|id> --turn <n> [--dry-run] [--force] [--json]",
+        summary: "Inspect, search, export, fork, migrate, recover, or delete one session",
+        usage: "rune session <last|id> [--search <text> | --record <id|all>] [--json] | rune session --id <id> [--search <text> | --record <id|all>] [--json] | rune session export <last|id> [--html [path]] | rune session export --id <id> [--html [path]] | rune session fork <last|id> --at <seq> [--json] | rune session fork --id <id> --at <seq> [--json] | rune session migrate <id> | rune session recover <id> | rune session restore <last|id> --turn <n> [--dry-run] [--force] [--json] | rune session delete <id> [--dry-run] [--json]",
         flags: &[
             option(
                 "--id",
@@ -419,7 +419,7 @@ pub const SESSIONS: &[CommandSpec] = &[
             ),
             flag(
                 "--dry-run",
-                "List the files a restore would change and change nothing.",
+                "List the files a restore would change, or the session a delete would remove, and change nothing.",
             ),
             flag(
                 "--force",

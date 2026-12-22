@@ -1544,6 +1544,7 @@ fn run_session(
         Some("migrate") => return run_session_migrate(paths, launch, output),
         Some("fork") => return run_session_fork(paths, launch, workspace, output),
         Some("restore") => return run_session_restore(paths, launch, workspace, output),
+        Some("delete") => return run_session_delete(paths, launch, output),
         _ => {}
     }
 
@@ -2534,6 +2535,74 @@ fn run_permissions(
     Ok(ExitCode::from(EXIT_OK))
 }
 
+/// Removes a saved session with its checkpoints, unless this is a dry run, and
+/// returns how many bytes it held.
+fn remove_session(paths: &Paths, summary: &session_log::Summary, dry_run: bool) -> Result<u64> {
+    let size = directory_size(&summary.dir);
+    if !dry_run {
+        std::fs::remove_dir_all(&summary.dir)?;
+        if let Some(workspace) = &summary.workspace {
+            let _ = checkpoint::remove_session(paths, Utf8Path::new(workspace), &summary.id);
+        }
+    }
+    Ok(size)
+}
+
+/// Says which session was removed, or would be.
+fn removal_line(summary: &session_log::Summary, dry_run: bool) -> String {
+    format!(
+        "{} {}  {}  {}",
+        if dry_run { "would remove" } else { "removed" },
+        summary.id,
+        summary.title.as_deref().unwrap_or("untitled"),
+        summary.updated_at.as_deref().unwrap_or("-"),
+    )
+}
+
+/// Runs `session delete`: removes the one session named by its identifier.
+///
+/// `last` is not taken, because a session that ended a moment ago changes what
+/// it means.
+fn run_session_delete(paths: &Paths, launch: &Launch, output: &OutputFlags) -> Result<ExitCode> {
+    let raw = launch
+        .flag("--id")
+        .or_else(|| launch.args.get(1).map(String::as_str))
+        .ok_or_else(|| {
+            RuneError::missing_field("session")
+                .with_hint("name the session to delete; `rune sessions` lists them")
+        })?;
+    if raw == "last" {
+        return Err(
+            RuneError::invalid_field("session", "a session is deleted by its identifier")
+                .with_hint("`rune sessions` lists them"),
+        );
+    }
+    let id: rune_core::id::SessionId = raw.parse()?;
+    let summary = session_log::list_scoped(paths, None)
+        .into_iter()
+        .find(|summary| summary.id == id.as_str())
+        .ok_or_else(|| {
+            RuneError::new(ErrorCode::NotFound, format!("there is no session {id}"))
+                .with_hint("`rune sessions --all` lists every saved session")
+        })?;
+    // A session that is still open somewhere is refused.
+    drop(rune_session::store::SessionStore::open_with_deadline(
+        &summary.dir,
+        0,
+    )?);
+    let dry_run = launch.has_flag("--dry-run");
+    let bytes = remove_session(paths, &summary, dry_run)?;
+    if output.json {
+        println!(
+            "{}",
+            serde_json::json!({ "removed": [summary.id], "bytes": bytes, "dry_run": dry_run })
+        );
+    } else {
+        println!("{}", removal_line(&summary, dry_run));
+    }
+    Ok(ExitCode::from(EXIT_OK))
+}
+
 /// Removes old sessions on request: those last updated more than
 /// `--older-than` days ago, never the `--keep` most recent, never a child of a
 /// kept session, and never one another process holds open. Nothing prunes
@@ -2593,21 +2662,8 @@ fn run_prune(paths: &Paths, launch: &Launch, output: &OutputFlags) -> Result<Exi
             Ok(store) => drop(store),
             Err(_) => continue,
         }
-        let size = directory_size(&summary.dir);
-        if !dry_run {
-            std::fs::remove_dir_all(&summary.dir)?;
-            if let Some(workspace) = &summary.workspace {
-                let _ = checkpoint::remove_session(paths, Utf8Path::new(workspace), &summary.id);
-            }
-        }
-        bytes = bytes.saturating_add(size);
-        lines.push(format!(
-            "{} {}  {}  {}",
-            if dry_run { "would remove" } else { "removed" },
-            summary.id,
-            summary.title.as_deref().unwrap_or("untitled"),
-            summary.updated_at.as_deref().unwrap_or("-"),
-        ));
+        bytes = bytes.saturating_add(remove_session(paths, summary, dry_run)?);
+        lines.push(removal_line(summary, dry_run));
         removed.push(summary.id.clone());
     }
     if output.json {

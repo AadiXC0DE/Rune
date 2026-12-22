@@ -261,3 +261,39 @@ fn the_doctor_tells_a_missing_key_from_a_refused_one() {
         assert!(hint.contains(advice), "{hint}");
     }
 }
+
+#[test]
+fn one_saved_session_can_be_deleted() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let provider = ScriptedProvider::start(vec![Turn::text("ok"), Turn::text("ok")]);
+    let mut ids = Vec::new();
+    for prompt in ["keep this", "drop this"] {
+        let out = ran(&mut connected(
+            dir.path(),
+            &provider,
+            &["ask", "--json", prompt],
+        ));
+        let result: serde_json::Value = serde_json::from_str(&out.stdout).expect("json");
+        ids.push(result["session_id"].as_str().expect("id").to_owned());
+    }
+    let delete = |args: &[&str]| {
+        let mut all = vec!["session", "delete"];
+        all.extend(args);
+        ran(&mut rune(dir.path(), &all))
+    };
+    let listed = || ran(&mut rune(dir.path(), &["sessions"])).stdout;
+    let out = delete(&[&ids[1], "--dry-run"]);
+    assert!(out.stdout.contains("would remove"), "{}", out.stderr);
+    assert!(listed().contains("drop this"));
+    let out = delete(&[&ids[1]]);
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert!(out.stdout.contains("drop this"), "{}", out.stdout);
+    let left = listed();
+    assert!(left.contains("keep this"), "{left}");
+    assert!(!left.contains("drop this"), "{left}");
+    // Which one has to be said: nothing is deleted by position or by mistake.
+    for args in [&[][..], &["last"], &[&ids[1]]] {
+        assert_eq!(delete(args).code, Some(1), "{args:?}");
+    }
+    assert!(listed().contains("keep this"));
+}
