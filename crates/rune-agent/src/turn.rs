@@ -3580,19 +3580,28 @@ fn heredoc_patch(resolved: &Resolved) -> Option<String> {
 /// Appends a repaired call's note to the end of its result text.
 /// The result for a call that needed an approval nothing in the session could give.
 ///
-/// When a line ran several commands it names the one no rule covers, so the
-/// model knows which part held the call. It also says what to do instead,
+/// When a line ran several commands it names the one that held the call: the
+/// one only a person may approve, else the one no rule covers. It also says
+/// what to do instead,
 /// including not editing project files, such as a test script, to get a
 /// command past the rules.
 fn unapproved_text(tool: &str, action: &str, reason: &str) -> String {
-    let uncovered = reason
-        .split_once("no rule matched `")
-        .and_then(|(_, rest)| rest.split_once('`'))
-        .map(|(part, _)| part)
-        .filter(|part| *part != action.trim());
-    let part = uncovered.map_or_else(String::new, |part| {
-        format!(" (the part no rule covers is `{part}`)")
-    });
+    let held = reason
+        .split_once(rune_policy::review::NEEDS_A_PERSON)
+        .and_then(|(part, _)| part.strip_prefix('`')?.strip_suffix('`'))
+        .map(|part| ("that needs a person's approval", part));
+    let uncovered = || {
+        reason
+            .split_once("no rule matched `")
+            .and_then(|(_, rest)| rest.split_once('`'))
+            .map(|(part, _)| ("no rule covers", part))
+    };
+    let part = held
+        .or_else(uncovered)
+        .filter(|(_, part)| *part != action.trim())
+        .map_or_else(String::new, |(why, part)| {
+            format!(" (the part {why} is `{part}`)")
+        });
     format!(
         "`{tool}` was not run: no rule allows `{action}`{part}, and this session has no way \
          to ask for approval. Do not send it again in another form. Continue with the tools \
@@ -4442,6 +4451,18 @@ mod tests {
             "ask: no rule matched `make deploy`, so the mode's default applies",
         );
         assert!(!text.contains("the part no rule covers"), "{text}");
+        // A command only a person may approve is what held the line, whatever
+        // else in it no rule covers.
+        let text = unapproved_text(
+            "shell",
+            "python gen.py && rm a.txt",
+            "`rm a.txt` needs a person's approval: the program destroys data",
+        );
+        assert!(
+            text.contains("(the part that needs a person's approval is `rm a.txt`)"),
+            "{text}"
+        );
+        assert!(!text.contains("is `python gen.py`"), "{text}");
         // A reason in another form is left out rather than guessed at.
         let text = unapproved_text("web_fetch", "https://example.com", "ask: a rule asks");
         assert!(text.starts_with("`web_fetch` was not run"), "{text}");

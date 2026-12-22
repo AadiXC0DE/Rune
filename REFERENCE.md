@@ -883,7 +883,8 @@ session keeps the prompt without it.
 In `auto` mode an action no rule decides is [reviewed](#safety-review), as in a
 session, but nobody can be asked: `clear` runs it, a caution refuses it with the
 reviewer's reason, and a reviewer that cannot answer leaves it refused. A command
-that destroys data or publishes never goes to the reviewer and stays refused. Each review is
+that destroys data or publishes never goes to the reviewer and stays refused, and
+the refusal names that command when the line ran several. Each review is
 a `notice` record in `--jsonl`, and the reviewer's requests count toward usage
 and `--max-cost`. In `ask` mode nothing is reviewed and such an action is
 refused.

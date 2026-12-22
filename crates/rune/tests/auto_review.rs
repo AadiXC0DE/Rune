@@ -440,6 +440,26 @@ fn a_fetch_of_the_address_the_user_wrote_needs_no_review_and_any_other_does() {
 }
 
 #[test]
+fn a_refusal_names_the_command_that_caused_it() {
+    let run = ask(
+        vec![
+            shell("chain", "python gen.py && rm a.txt"),
+            Turn::text("done"),
+        ],
+        &[("a.txt", "x\n")],
+        "Regenerate.",
+    );
+    assert!(run.reviews().is_empty(), "a model never clears a removal");
+    let refusal = run.result("chain");
+    assert!(
+        refusal.contains("(the part that needs a person's approval is `rm a.txt`)"),
+        "{refusal}"
+    );
+    assert!(!refusal.contains("is `python gen.py`"), "{refusal}");
+    assert!(run.dir.path().join("work/a.txt").exists());
+}
+
+#[test]
 fn a_headless_run_refuses_a_held_action() {
     let run = ask(
         vec![

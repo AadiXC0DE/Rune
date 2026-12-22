@@ -1869,7 +1869,8 @@ impl Host for AskHost<'_> {
             }
             // Nobody can be asked during the run, so what only a person may
             // approve stays unapproved.
-            Verdict::Person(_) | Verdict::Unreviewed => (outcome, reason),
+            Verdict::Person(why) => (outcome, why),
+            Verdict::Unreviewed => (outcome, reason),
             // A reviewer that could not answer made no judgment, so the action
             // stays unapproved, as if there were no reviewer.
             Verdict::Unanswered(failure) => {

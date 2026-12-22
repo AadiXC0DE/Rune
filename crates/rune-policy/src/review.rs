@@ -113,7 +113,7 @@ pub const MESSAGE_BYTES: usize = 8 * 1024;
 pub const MESSAGE_COUNT: usize = 8;
 
 /// What follows the named command in the reason for a call only a person may
-/// approve.
+/// approve. The refusal a model reads finds the command by it.
 pub const NEEDS_A_PERSON: &str = " needs a person's approval";
 
 /// Text shown to the reviewer: whole, or its two ends with the middle left out.
