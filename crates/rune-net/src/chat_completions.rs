@@ -896,7 +896,8 @@ impl Reducer {
                 "the stream used the deprecated function_call field",
             ));
         }
-        if delta.get("audio").is_some() {
+        // A field present and null carries nothing.
+        if delta.get("audio").is_some_and(|audio| !audio.is_null()) {
             return Err(protocol_violation("the stream carried audio content"));
         }
 
@@ -2307,6 +2308,19 @@ mod tests {
             )
             .expect_err("rejected");
         assert!(err.message().contains("function_call"));
+    }
+
+    #[test]
+    fn a_null_audio_field_is_ignored() {
+        let mut reducer = Reducer::new();
+        let mut events = Vec::new();
+        reducer
+            .apply(
+                Some(r#"{"choices":[{"index":0,"delta":{"content":"hi","audio":null}}]}"#),
+                &mut events,
+            )
+            .expect("nothing was carried");
+        assert!(!events.is_empty());
     }
 
     #[test]

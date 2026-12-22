@@ -88,6 +88,7 @@ Notable changes, newest first. Each entry describes what a user can observe.
   Completions protocol and that strict servers refuse. The text now says the call
   failed. A server that reads the field gets it with `tool_result_is_error = true`
   under `[providers.<name>.compat]`.
+- A stream with `"audio": null` in it ended the turn.
 - Help and hints pointed at sections of the README that had moved to REFERENCE.md.
 - The safety reviewer of `auto` mode held git steps that keep your work, such as a
   rebase, and held discarding changes when you had asked for exactly that.
