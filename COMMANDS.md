@@ -28,6 +28,7 @@ Accepted anywhere on the command line.
 | `--provider-order` | `a,b` | Prefer these upstream providers in order. |
 | `--provider-strict` | - | Restrict requests to the listed providers. |
 | `--trace` | `dir` | Write each provider request and response, redacted, to this directory. |
+| `-p, --print` | - | Run the prompt once and print the answer, like `rune ask`. |
 | `-h, --help` | - | Print help. |
 | `-v, --version` | - | Print the version. |
 
@@ -313,6 +314,10 @@ Check the local setup, or one provider with a short round trip
 ### `rune upgrade [--check] [--json] | rune upgrade --from <path> --checksum <hex> [--target <path>] [--json]`
 
 Replace the installed binary with a verified artifact
+
+Aliases:
+
+- `update`: Same as `rune upgrade`; installs the newest release.
 
 | Flag | Description |
 |---|---|

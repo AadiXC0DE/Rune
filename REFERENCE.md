@@ -659,11 +659,19 @@ have the container's network unless the container itself restricts it.
 
 ```sh
 rune                        # interactive session
+rune "fix the bug"          # interactive session that starts with this prompt
 rune ask "..."              # one bounded turn, prints the answer
+rune -p "..."               # the same as rune ask
 rune review                 # review the pending changes in this repository
 rune resume last            # continue the most recent session here
 rune bench tasks/           # measure the configured model on coding tasks
 ```
+
+Only quoted text, with a space in it, is taken for a prompt. A single word that is
+not a command is refused with the nearest command, so `rune aks hi` costs nothing.
+The text is sent as written: a leading `/` or `!` has no meaning there. Without a
+terminal, `rune "..."` prints one answer as `rune ask` does, and what is piped in
+goes with the prompt. `rune -c "..."` continues the latest session with a prompt.
 
 `rune review` can read files and search the workspace through a bounded tool
 loop. Its named `read-only review` rule refuses tools that do not declare

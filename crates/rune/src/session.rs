@@ -55,6 +55,8 @@ pub struct SessionConfig {
     pub paths: Paths,
     /// Session to resume, when the launch asked to resume one.
     pub resume: Option<SessionId>,
+    /// The prompt given on the command line, sent before anything is typed.
+    pub first_prompt: Option<String>,
     /// Primary workspace.
     pub workspace: Utf8PathBuf,
     /// Endpoint for model requests.
@@ -5242,7 +5244,10 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     // The Escape gesture spans presses, so it outlives a single read.
     let mut cancellation_gesture = rune_term::shell::EscapeGesture::default();
     // A message `/retry` or a finished `/connect` sends again next.
-    let mut retry_next: Option<String> = None;
+    // The prompt of the command line goes the same way, and is only ever text:
+    // a script may have put someone else's words there, so a leading `!` or `/`
+    // means nothing.
+    let mut retry_next: Option<String> = config.first_prompt.clone();
 
     // A session with no model asks for one now, before the first turn, because
     // a turn cannot be sent without an identifier. A terminal drives the picker,
@@ -16407,6 +16412,7 @@ pub fn prepare(
         command_tool_notices: command_tools.notices(),
         helper_usage,
         accessible: false,
+        first_prompt: None,
         settings: settings.clone(),
         paths: paths.clone(),
         resume,
@@ -26657,6 +26663,7 @@ mod tests {
         SessionConfig {
             helper_usage: crate::helper_usage::HelperUsage::default(),
             accessible: false,
+            first_prompt: None,
             settings: Settings::default(),
             paths: Paths::resolve(Some("/tmp"), None, None, None, Some("/tmp/s")),
             resume: None,

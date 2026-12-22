@@ -48,6 +48,7 @@ Release archives for each platform are on the
 
 ```sh
 rune                                  # start a session in the current directory
+rune "fix the failing test"           # start one with a prompt
 rune ask "why does the build fail?"   # one request, then exit
 ```
 

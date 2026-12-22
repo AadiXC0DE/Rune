@@ -134,7 +134,7 @@ fn handle_runtime_free(launch: &Launch) -> Option<ExitCode> {
                     None => (
                         format!(
                             "rune: `{name}` is not a command\n{}\n",
-                            help::unknown_command_hint()
+                            help::unknown_command_hint(name)
                         ),
                         EXIT_FAILURE,
                     ),
@@ -184,6 +184,11 @@ const fn takes_agent(command: Command) -> bool {
         command,
         Command::Interactive | Command::Resume | Command::Ask
     )
+}
+
+/// Whether text came with the command, as in `rune "fix the bug"`.
+fn has_prompt(launch: &Launch) -> bool {
+    launch.args.iter().any(|text| !text.trim().is_empty())
 }
 
 /// Runs a command that needs the resolved environment.
@@ -378,6 +383,20 @@ fn run(launch: &Launch) -> Result<ExitCode> {
         Command::Workspace => run_workspace(&settings, &paths, launch, &output_flags),
         Command::Ask => run_ask(&settings, &paths, launch, &output_flags),
         Command::Acp => run_acp(&settings, &paths, &workspace, launch),
+        Command::Interactive
+            if has_prompt(launch) && !interactive_stdin() && !launch.accessible =>
+        {
+            // Nobody can answer a session here, and its input would be read as
+            // more prompts. What is piped in goes with the prompt instead.
+            if launch.resume.is_some() {
+                return Err(RuneError::new(
+                    ErrorCode::InvalidField,
+                    "continuing a session with a prompt needs a terminal",
+                )
+                .with_hint("run `rune ask \"<prompt>\"` for one answer from a new session"));
+            }
+            run_ask(&settings, &paths, launch, &output_flags)
+        }
         Command::Interactive | Command::Resume => {
             run_interactive(&settings, &paths, &workspace, launch)
         }
@@ -938,6 +957,10 @@ fn run_interactive(
     };
     let mut config = session::prepare(&settings, paths, workspace, resume)?;
     config.accessible = launch.accessible;
+    // `rune "fix the bug"` sends that first, and the session goes on from it.
+    if launch.command == Command::Interactive && has_prompt(launch) {
+        config.first_prompt = Some(launch.args.join(" "));
+    }
     // Unlocked, so an accessible session can read it on a thread of its own.
     let input = std::io::BufReader::new(std::io::stdin());
     let code = session::run(config, input, rune_term::inline::TerminalOutput)?;

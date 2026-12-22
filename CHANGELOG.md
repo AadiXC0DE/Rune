@@ -21,9 +21,15 @@ Notable changes, newest first. Each entry describes what a user can observe.
   or the first listed model that can call tools.
 - `rune models` and the model picker list Anthropic's models. Listings that come in
   pages, from Anthropic and Gemini, are read to the end.
+- `rune "fix the bug"` starts a session with that prompt, and `rune -p "..."`
+  prints one answer, as `rune ask` does. `rune update` is another name for
+  `rune upgrade`.
 
 ### Changed
 
+- A word that is not a command is answered with the nearest one, or with what does
+  the job: `rune aks hi` suggests `rune ask`, and `rune undo` says how to go back.
+  It is never sent to a model. A misspelled flag is answered the same way.
 - `rune connect` checks that the endpoint answers before it saves anything, with
   `--json` too. If nothing answers it says so and exits 1; `--offline` still saves a
   connection unchecked. It asks which model to use only for a server without a

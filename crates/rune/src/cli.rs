@@ -248,7 +248,7 @@ pub fn parse_process() -> Result<Launch> {
 /// global flags, which apply wherever they are written.
 #[allow(clippy::too_many_lines)]
 pub fn parse(args: Vec<OsString>, benchmark: bool) -> Result<Launch> {
-    let tokens = to_strings(args)?;
+    let mut tokens = to_strings(args)?;
 
     let mut launch = Launch {
         command: Command::Interactive,
@@ -285,7 +285,8 @@ pub fn parse(args: Vec<OsString>, benchmark: bool) -> Result<Launch> {
     // Leading global flags.
     while index < tokens.len() {
         let token = tokens.get(index).cloned().unwrap_or_default();
-        if !token.starts_with('-') || token == "-" {
+        // What follows a bare `--` is text, so it is a prompt.
+        if !token.starts_with('-') || token == "-" || token == "--" {
             break;
         }
         if take_global(&mut launch, &tokens, &mut index)? {
@@ -318,6 +319,13 @@ pub fn parse(args: Vec<OsString>, benchmark: bool) -> Result<Launch> {
                     index = index.saturating_add(2);
                 }
                 resume_requested = true;
+            }
+            // One answer, printed: `ask` under the name people try first.
+            "-p" | "--print" => {
+                launch.command = Command::Ask;
+                index = index.saturating_add(1);
+                let launch = finish(launch, &tokens, index)?;
+                return refuse_resumed_ask(launch);
             }
             "-h" | "--help" => {
                 launch.command = Command::Help;
@@ -381,16 +389,35 @@ pub fn parse(args: Vec<OsString>, benchmark: bool) -> Result<Launch> {
                     resume_requested = true;
                     Command::Resume
                 }
+                // Quoted text is a prompt. One bare word never is: it is more
+                // likely a mistyped command, and a prompt costs money.
+                text if text.contains(char::is_whitespace) => {
+                    launch.args.push(text.to_owned());
+                    Command::Interactive
+                }
                 other => {
                     return Err(RuneError::new(
                         ErrorCode::InvalidField,
                         format!("`{other}` is not a command"),
                     )
-                    .with_hint("run `rune help` to list the commands"));
+                    .with_hint(crate::help::unknown_command_hint(other)));
                 }
             };
             index = index.saturating_add(1);
         }
+    }
+
+    // `rune "a prompt" -p` asks for the same as `rune -p "a prompt"`.
+    if launch.command == Command::Interactive
+        && !launch.args.is_empty()
+        && let Some(at) = tokens
+            .iter()
+            .skip(index)
+            .take_while(|token| *token != "--")
+            .position(|token| matches!(token.as_str(), "-p" | "--print"))
+    {
+        tokens.remove(index.saturating_add(at));
+        launch.command = Command::Ask;
     }
 
     // `resume_requested` distinguishes an explicit resume from the default
@@ -409,6 +436,19 @@ pub fn parse(args: Vec<OsString>, benchmark: bool) -> Result<Launch> {
         && let Some(name) = launch.flag("--provider")
     {
         launch.provider = Some(name.to_owned());
+    }
+    refuse_resumed_ask(launch)
+}
+
+/// Refuses to resume a session for one printed answer: `ask` starts a session
+/// of its own, so the resume would be dropped without a word.
+fn refuse_resumed_ask(launch: Launch) -> Result<Launch> {
+    if launch.command == Command::Ask && launch.resume.is_some() {
+        return Err(RuneError::new(
+            ErrorCode::InvalidField,
+            "one printed answer starts a session of its own and cannot resume one",
+        )
+        .with_hint("run `rune -c \"<prompt>\"` to continue the latest session with that prompt"));
     }
     Ok(launch)
 }
@@ -668,11 +708,23 @@ pub(crate) fn classify_resume(raw: &str) -> ResumeTarget {
     }
 }
 
-/// Builds an unknown-flag error naming the closest known flag.
+/// Builds an unknown-flag error naming the closest known flag, or all of them
+/// when none is close.
 fn unknown_flag(raw: &str) -> RuneError {
-    let known: Vec<&str> = spec::GLOBAL_FLAGS.iter().map(|f| f.name).collect();
-    RuneError::new(ErrorCode::InvalidField, format!("`{raw}` is not a flag"))
-        .with_hint(format!("global flags are {}", known.join(", ")))
+    let name = raw.split_once('=').map_or(raw, |(name, _)| name);
+    let closest = spec::GLOBAL_FLAGS
+        .iter()
+        .flat_map(|flag| flag.name.split(", "))
+        .filter(|known| known.starts_with("--"))
+        .filter_map(|known| Some((rune_core::config::typo_distance(name, known)?, known)))
+        .min();
+    let hint = if let Some((_, known)) = closest {
+        format!("did you mean `{known}`? run `rune help` for every flag")
+    } else {
+        let known: Vec<&str> = spec::GLOBAL_FLAGS.iter().map(|f| f.name).collect();
+        format!("global flags are {}", known.join(", "))
+    };
+    RuneError::new(ErrorCode::InvalidField, format!("`{raw}` is not a flag")).with_hint(hint)
 }
 
 /// Consumes the value following a flag.
@@ -949,6 +1001,80 @@ mod tests {
     }
 
     #[test]
+    fn what_people_type_starts_the_right_thing() {
+        // (typed, command, arguments joined, resumes)
+        let cases: &[(&[&str], Command, &str, bool)] = &[
+            (&["fix the bug"], Command::Interactive, "fix the bug", false),
+            (
+                &["fix the bug", "--model", "m"],
+                Command::Interactive,
+                "fix the bug",
+                false,
+            ),
+            (&["--", "aks"], Command::Interactive, "aks", false),
+            (
+                &["-c", "go on then"],
+                Command::Interactive,
+                "go on then",
+                true,
+            ),
+            (&["-p", "hi"], Command::Ask, "hi", false),
+            (&["--print", "hi"], Command::Ask, "hi", false),
+            (
+                &["-p", "why", "is", "this"],
+                Command::Ask,
+                "why is this",
+                false,
+            ),
+            (&["--model", "m", "-p", "hi"], Command::Ask, "hi", false),
+            (&["-p", "--no-save", "hi"], Command::Ask, "hi", false),
+            (&["fix the bug", "-p"], Command::Ask, "fix the bug", false),
+            (&["-p"], Command::Ask, "", false),
+            (&["update"], Command::Upgrade, "", false),
+        ];
+        for (typed, command, text, resumes) in cases {
+            let launch = parse_list(typed).unwrap_or_else(|err| panic!("{typed:?}: {err}"));
+            assert_eq!(launch.command, *command, "{typed:?}");
+            assert_eq!(launch.args.join(" "), *text, "{typed:?}");
+            assert_eq!(launch.resume.is_some(), *resumes, "{typed:?}");
+        }
+        assert!(parse_list(&["-c", "-p", "hi"]).is_err());
+        assert!(parse_list(&["-c", "ask", "hi"]).is_err());
+        // `-p` inside a prompt is part of it.
+        let launch = parse_list(&["ask", "what", "does", "mkdir", "-p", "do"]).expect("prompt");
+        assert_eq!(launch.args.join(" "), "what does mkdir -p do");
+    }
+
+    #[test]
+    fn a_near_command_is_suggested_and_never_becomes_a_prompt() {
+        for (typed, expected) in [
+            (&["aks", "hi"][..], "`rune ask`"),
+            (&["askk"], "`rune ask`"),
+            (&["sesion", "last"], "`rune session`"),
+            (&["docter"], "`rune doctor`"),
+            (&["model"], "`rune models`"),
+            (&["conect", "anthropic"], "`rune connect`"),
+            (&["upgarde"], "`rune upgrade`"),
+            (&["updaet"], "`rune update`"),
+            (&["-c", "aks"], "`rune ask`"),
+            (&["undo"], "/undo"),
+            (&["continue"], "`rune -c`"),
+            (&["exec", "hi"], "`rune ask"),
+            (&["fix", "the", "bug"], "rune \"fix the bug\""),
+            (&["frobnicate"], "`rune help`"),
+        ] {
+            let err = parse_list(typed).expect_err("not a command");
+            let hint = err.hint().unwrap_or_default();
+            assert!(hint.contains(expected), "{typed:?}: {hint}");
+        }
+        for (typed, expected) in [("--modle", "`--model`"), ("--offlin", "`--offline`")] {
+            let err = parse_list(&[typed]).expect_err("not a flag");
+            let hint = err.hint().unwrap_or_default();
+            assert!(hint.contains(expected), "{typed}: {hint}");
+        }
+    }
+
+    #[test]
     fn global_flags_before_the_command_are_parsed() {
         let launch =
             parse_list(&["--model", "m", "--effort", "high", "ask", "hello"]).expect("parse");
@@ -1168,7 +1294,8 @@ mod tests {
     #[test]
     fn every_global_setting_flag_is_accepted_after_a_command() {
         for flag in spec::GLOBAL_FLAGS {
-            if flag.name.starts_with("-h") || flag.name.starts_with("-v") {
+            // `-p`, `-h` and `-v` choose what runs rather than a setting.
+            if flag.name.contains(", ") {
                 continue;
             }
             let mut list = vec!["status", flag.name];

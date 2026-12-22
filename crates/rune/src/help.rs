@@ -13,7 +13,7 @@ pub fn render_top_level() -> String {
     let mut out = String::new();
     out.push_str("rune: a tiny, native coding agent harness\n\n");
     out.push_str("Usage:\n  rune [global flags] [command] [flags] [arguments]\n\n");
-    out.push_str("Run `rune` with no command to start an interactive session.\n\n");
+    out.push_str("Run `rune` with no command to start an interactive session, `rune \"<prompt>\"` to\nstart one with a prompt, or `rune -p \"<prompt>\"` to print one answer.\n\n");
 
     for (group, specs) in spec::GROUPS {
         out.push_str(group);
@@ -81,10 +81,67 @@ fn render_flag(flag: &FlagSpec, indent: usize) -> String {
     format!("{padding}{label}\n{padding}    {}\n", flag.description)
 }
 
-/// Renders the error shown for an unknown command.
+/// Words people try that no command has, and what does the job.
+const HABITS: &[(&[&str], &str)] = &[
+    (
+        &["undo", "revert"],
+        "type /undo in a session; after `rune ask --checkpoints`, `rune session restore last --turn 1 --dry-run` lists what going back would change, and the same without `--dry-run` does it",
+    ),
+    (
+        &["run", "exec", "print"],
+        "run `rune ask \"<prompt>\"` to print one answer, or `rune \"<prompt>\"` to start a session with it",
+    ),
+    (
+        &["chat", "start", "new", "interactive"],
+        "run `rune` to start a session",
+    ),
+    (
+        &["continue"],
+        "run `rune -c` to continue the latest session in this directory",
+    ),
+    (
+        &["history", "list", "ls"],
+        "run `rune sessions` to list saved sessions",
+    ),
+    (&["init"], "type /init in a session"),
+];
+
+/// Says what to run instead of a word that is not a command: the one that
+/// does the job, else the nearest names, else where the list is.
 #[must_use]
-pub fn unknown_command_hint() -> String {
-    "run `rune help` to list the commands".to_owned()
+pub fn unknown_command_hint(name: &str) -> String {
+    let wanted = name.trim().to_ascii_lowercase();
+    if let Some((_, hint)) = HABITS
+        .iter()
+        .find(|(words, _)| words.contains(&wanted.as_str()))
+    {
+        return (*hint).to_owned();
+    }
+    let mut near: Vec<(usize, &str)> = spec::all_commands()
+        .flat_map(|item| {
+            std::iter::once(item.name).chain(item.aliases.iter().map(|alias| alias.name))
+        })
+        .filter(|known| !known.starts_with('-'))
+        .filter_map(|known| {
+            // Half of a short name has to survive, or every short word is
+            // close to one.
+            rune_core::config::typo_distance(&wanted, known)
+                .filter(|distance| distance.saturating_mul(2) <= known.len())
+                .map(|distance| (distance, known))
+        })
+        .collect();
+    near.sort_unstable();
+    if let Some((best, _)) = near.first().copied() {
+        let names: Vec<String> = near
+            .iter()
+            .take_while(|(distance, _)| *distance == best)
+            .take(3)
+            .map(|(_, known)| format!("`rune {known}`"))
+            .collect();
+        return format!("did you mean {}?", names.join(" or "));
+    }
+    "run `rune help` to list the commands; to send text to the model, quote it, as in `rune \"fix the bug\"`"
+        .to_owned()
 }
 
 #[cfg(test)]

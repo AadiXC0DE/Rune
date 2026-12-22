@@ -2626,11 +2626,17 @@ pub fn typo_distance(name: &str, known: &str) -> Option<usize> {
         .filter(|distance| *distance <= (known.chars().count() / 3).max(2))
 }
 
+/// Counts the insertions, deletions, substitutions and swaps of neighbouring
+/// characters that separate two names. A swap counts once, because it is one
+/// slip of the fingers.
 fn edit_distance(left: &str, right: &str) -> usize {
     let right: Vec<char> = right.chars().collect();
+    let mut before: Vec<usize> = Vec::new();
     let mut previous: Vec<usize> = (0..=right.len()).collect();
+    let mut last = None;
     for (i, a) in left.chars().enumerate() {
         let mut current = vec![i.saturating_add(1)];
+        let mut beside = None;
         for (j, b) in right.iter().enumerate() {
             let above = previous.get(j).copied().unwrap_or(usize::MAX);
             let left_cell = current.get(j).copied().unwrap_or(usize::MAX);
@@ -2641,9 +2647,19 @@ fn edit_distance(left: &str, right: &str) -> usize {
             let substitution = above.saturating_add(usize::from(a != *b));
             let insertion = left_cell.saturating_add(1);
             let deletion = diagonal.saturating_add(1);
-            current.push(substitution.min(insertion).min(deletion));
+            let swap = if last == Some(*b) && beside == Some(a) {
+                j.checked_sub(1)
+                    .and_then(|at| before.get(at))
+                    .map_or(usize::MAX, |cell| cell.saturating_add(1))
+            } else {
+                usize::MAX
+            };
+            current.push(substitution.min(insertion).min(deletion).min(swap));
+            beside = Some(*b);
         }
+        before = previous;
         previous = current;
+        last = Some(a);
     }
     previous.last().copied().unwrap_or(0)
 }

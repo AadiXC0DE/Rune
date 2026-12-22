@@ -187,6 +187,10 @@ pub const GLOBAL_FLAGS: &[FlagSpec] = &[
         "dir",
         "Write each provider request and response, redacted, to this directory.",
     ),
+    flag(
+        "-p, --print",
+        "Run the prompt once and print the answer, like `rune ask`.",
+    ),
     flag("-h, --help", "Print help."),
     flag("-v, --version", "Print the version."),
 ];
@@ -705,7 +709,10 @@ pub const MAINTENANCE: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "upgrade",
-        aliases: &[],
+        aliases: &[alias(
+            "update",
+            "Same as `rune upgrade`; installs the newest release.",
+        )],
         summary: "Replace the installed binary with a verified artifact",
         usage: "rune upgrade [--check] [--json] | rune upgrade --from <path> --checksum <hex> [--target <path>] [--json]",
         flags: &[
