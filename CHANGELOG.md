@@ -100,6 +100,7 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Fixed
 
+- On Windows, closing an MCP server took about two seconds.
 - A session started with `--offline`, `--network` or a limit on the command line lost
   it when the first start connected a provider.
 - `/connect` in an `--accessible` session read its answers from the same input as the

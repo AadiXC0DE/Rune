@@ -1553,8 +1553,9 @@ struct StdioSession {
     frames: Receiver<Event>,
     /// The child, kept so it can be terminated.
     child: Child,
-    /// Ends the server's whole tree if this process ends without closing it.
-    _tree: Option<rune_exec::TreeGuard>,
+    /// Ends the server's whole tree if this process ends without closing it, and
+    /// on Windows whenever it is dropped.
+    tree: Option<rune_exec::TreeGuard>,
     /// Counter behind request identifiers.
     next_id: u64,
     /// Whether the last request failed before it was written.
@@ -1661,7 +1662,7 @@ impl StdioSession {
             stdin: Some(stdin),
             frames,
             child,
-            _tree: tree,
+            tree,
             next_id: 1,
             unsent: false,
             stderr_tail,
@@ -1863,8 +1864,29 @@ impl StdioSession {
         }
     }
 
-    /// Ends the child process group and closes the pipes.
+    /// Closes the server's input, which asks it to leave, and ends its whole
+    /// tree when it has not after a moment.
+    ///
+    /// No signal can ask it here, and a program that ends another by its id takes
+    /// about a second each time it runs.
+    #[cfg(windows)]
     fn terminate(&mut self) {
+        self.stdin = None;
+        wait_for(&mut self.child, TERMINATE_GRACE);
+        // Dropping the guard ends what the server started too, also when the
+        // server itself has left.
+        if self.tree.take().is_none() {
+            signal_group(self.child.id(), "KILL");
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
+    /// Ends the child process group and closes the pipes.
+    #[cfg(not(windows))]
+    fn terminate(&mut self) {
+        // Nothing to do for the guard here: the group is signalled.
+        let _ = self.tree.take();
         signal_group(self.child.id(), "TERM");
         if !wait_for(&mut self.child, TERMINATE_GRACE) {
             signal_group(self.child.id(), "KILL");
