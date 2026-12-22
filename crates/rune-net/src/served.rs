@@ -127,7 +127,7 @@ pub fn ask(
         },
         _ => {
             let listed = asked.listing()?;
-            if listed.is_some() || !transport::is_loopback_url(&endpoint.base_url) {
+            if listed.is_some() || !transport::is_own_network_url(&endpoint.base_url) {
                 return Ok(listed);
             }
             asked.probe()

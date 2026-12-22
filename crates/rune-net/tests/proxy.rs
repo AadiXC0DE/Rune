@@ -129,3 +129,22 @@ fn a_loopback_endpoint_skips_the_proxy() {
         "the proxy saw a connection for a loopback endpoint"
     );
 }
+
+#[test]
+fn a_private_address_over_plain_http_is_never_handed_to_the_proxy() {
+    let proxy = TcpListener::bind("127.0.0.1:0").expect("bind proxy");
+    proxy.set_nonblocking(true).expect("nonblocking");
+    let port = proxy.local_addr().expect("addr").port();
+    let agent = agent_with(vec![("HTTPS_PROXY", format!("http://127.0.0.1:{port}"))]);
+
+    // Whether anything answers there does not matter, only who was asked.
+    let _ = agent.send(
+        FetchRequest::get("http://10.255.255.1:9/v1/models")
+            .with_timeout(Some(Duration::from_millis(200))),
+    );
+
+    assert!(
+        matches!(proxy.accept(), Err(err) if err.kind() == std::io::ErrorKind::WouldBlock),
+        "the proxy was handed a request for the user's own network"
+    );
+}

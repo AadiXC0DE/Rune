@@ -986,6 +986,10 @@ pub struct ProviderEntry {
     /// Headers added to every request to this provider, after the ones it requires.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub headers: Option<BTreeMap<String, String>>,
+    /// The private address the user agreed to reach over plain HTTP, where the
+    /// key and the code travel unencrypted. No other address is meant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plain_http: Option<String>,
 }
 
 /// The resolved settings of one provider.
@@ -997,6 +1001,8 @@ pub struct ProviderSettings {
     pub head_timeout_ms: Option<u64>,
     /// Headers added to every request, in name order.
     pub headers: Vec<(String, String)>,
+    /// The private address that may be reached over plain HTTP.
+    pub plain_http: Option<String>,
 }
 
 /// A diagnostic produced while loading configuration.
@@ -3242,6 +3248,13 @@ fn apply_providers(
                 .entry(name.clone())
                 .or_default()
                 .head_timeout_ms = Some(head);
+        }
+        if let Some(address) = &entry.plain_http {
+            settings
+                .providers
+                .entry(name.clone())
+                .or_default()
+                .plain_http = Some(address.trim().to_ascii_lowercase());
         }
         if let Some(headers) = &entry.headers {
             apply_provider_headers(settings, name, headers, layer);

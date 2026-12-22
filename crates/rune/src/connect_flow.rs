@@ -19,6 +19,7 @@ use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::Paths;
 use rune_net::providers::{self, CredentialKind, KnownProvider};
 
+use crate::config_lines::Edit;
 use crate::provider_setup::{self, Answer, Ready};
 
 /// Where the numbered questions are answered from.
@@ -316,9 +317,62 @@ pub fn ask_endpoint(name: &str, answers: &mut dyn Answers) -> Result<String> {
         );
     }
     // Validated before anything is stored, so a typo is refused while the user
-    // is still looking at the prompt rather than at the first request.
-    rune_net::transport::validate_url(&value)?;
+    // is still looking at the prompt rather than at the first request. Whether
+    // plain HTTP to a private address is agreed to is asked next.
+    let private = rune_net::transport::private_http_host(&value);
+    rune_net::transport::validate_url_agreed(&value, private.as_deref())?;
     Ok(value)
+}
+
+/// Settles whether a connection may use plain HTTP to a private address, and
+/// returns the settings to connect with.
+///
+/// The user is asked every time such an address is connected, unless they said
+/// so with `--plain-http`. Without anyone to ask it is refused, as every other
+/// plain address is.
+///
+/// # Errors
+///
+/// Fails when the address is one that needs agreement and there is none.
+pub fn agree_to_plain_http(
+    settings: &Settings,
+    name: &str,
+    base_url: &str,
+    accepted: bool,
+    answers: Option<&mut dyn Answers>,
+) -> Result<Settings> {
+    let mut settings = settings.clone();
+    let Some(host) = rune_net::transport::private_http_host(base_url) else {
+        return Ok(settings);
+    };
+    let warning = provider_setup::plain_http_warning(&host);
+    if accepted {
+        eprintln!("rune: warning: {warning}");
+    } else {
+        let Some(answers) = answers else {
+            return rune_net::transport::validate_url(base_url).map(|()| settings);
+        };
+        println!();
+        println!("Warning: {warning}.");
+        let answer = answers
+            .line("Use this address anyway? [y/N] ")?
+            .unwrap_or_default();
+        if !matches!(answer.to_ascii_lowercase().as_str(), "y" | "yes") {
+            return Err(RuneError::new(
+                ErrorCode::Cancelled,
+                "nothing was saved: the address was not accepted",
+            )
+            .with_hint(
+                "put the server behind HTTPS, or reach it through a tunnel to this machine",
+            ));
+        }
+    }
+    settings
+        .providers
+        .entry(name.to_owned())
+        .or_default()
+        .plain_http = Some(host);
+    Ok(settings)
 }
 
 /// How long an endpoint has to list its models before the way in goes on
@@ -365,6 +419,7 @@ pub fn run(
         .unwrap_or_else(|| url.to_owned()),
         None => ask_endpoint(&name, answers)?,
     };
+    let settings = &agree_to_plain_http(settings, &name, &endpoint, false, Some(&mut *answers))?;
     let connected = establish(paths, settings, &name, endpoint, None, Some(answers))?;
     println!();
     report(&connected);
@@ -424,8 +479,9 @@ pub fn establish(
     mut answers: Option<&mut dyn Answers>,
 ) -> Result<Connected> {
     let target = target_settings(settings, name, &base_url);
+    let agreed = provider_setup::agreed_plain_http(&target, &base_url);
     let credential = if target.anonymous {
-        rune_net::transport::Endpoint::anonymous(&base_url)?;
+        rune_net::transport::Endpoint::anonymous_agreed(&base_url, agreed.as_deref())?;
         None
     } else {
         let variable = target.api_key_env.as_deref();
@@ -484,6 +540,7 @@ pub fn establish(
         (Choice::Unknown(why), _) => return Err(no_model(name, &why)),
     };
     save(&target, paths, credential.as_deref(), model.clone())?;
+    save_plain_http(paths, name, agreed.as_deref())?;
     if let Some(Answer::Listed(catalog)) = &answer {
         crate::connections::remember_models(paths, &target, &catalog.models);
     }
@@ -535,6 +592,23 @@ pub fn selection(target: &Settings, model: Option<String>) -> provider_setup::Se
         api_key_env: target.api_key_env.clone(),
         anonymous: target.anonymous,
     }
+}
+
+/// Stores which address a connection may reach over plain HTTP, and takes back
+/// what an earlier connection of this name was allowed.
+fn save_plain_http(paths: &Paths, name: &str, agreed: Option<&str>) -> Result<()> {
+    let key = ["providers", name, "plain_http"];
+    crate::config_edit::change(&crate::config_edit::user_file(paths), |document| {
+        let held = document
+            .get("providers")
+            .and_then(|providers| providers.get(name)?.get("plain_http"))
+            .is_some();
+        match agreed {
+            Some(host) => vec![Edit::set(&key, toml::Value::String(host.to_owned()))],
+            None if held => vec![Edit::remove(&key)],
+            None => Vec::new(),
+        }
+    })
 }
 
 /// Returns the settings a connection is tried with: the endpoint's own, and

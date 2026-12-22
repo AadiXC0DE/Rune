@@ -162,6 +162,9 @@ pub struct Endpoint {
     pub headers: Vec<(String, String)>,
     /// Whether outbound requests are refused, except to a loopback host.
     pub offline: bool,
+    /// The private address the user agreed to reach over plain HTTP, when they
+    /// did. See [`validate_url_agreed`].
+    pub plain_http: Option<String>,
     /// Where each request and its response are recorded, when tracing is on.
     pub trace: Option<std::sync::Arc<TraceSink>>,
 }
@@ -188,6 +191,7 @@ impl fmt::Debug for Endpoint {
                     .collect::<Vec<_>>(),
             )
             .field("offline", &self.offline)
+            .field("plain_http", &self.plain_http)
             .field("trace", &if self.trace.is_some() { "on" } else { "off" })
             .finish()
     }
@@ -196,7 +200,14 @@ impl fmt::Debug for Endpoint {
 impl Endpoint {
     /// Builds an explicitly anonymous loopback endpoint without a credential.
     pub fn anonymous(base_url: impl Into<String>) -> Result<Self> {
-        let endpoint = Self::new(base_url, "").with_auth(AuthStyle::Anonymous);
+        Self::anonymous_agreed(base_url, None)
+    }
+
+    /// Builds an anonymous endpoint that may also be the private address the
+    /// user agreed to reach over plain HTTP.
+    pub fn anonymous_agreed(base_url: impl Into<String>, plain_http: Option<&str>) -> Result<Self> {
+        let mut endpoint = Self::new(base_url, "").with_auth(AuthStyle::Anonymous);
+        endpoint.plain_http = plain_http.map(str::to_owned);
         endpoint.validate()?;
         Ok(endpoint)
     }
@@ -210,6 +221,7 @@ impl Endpoint {
             auth: AuthStyle::Bearer,
             headers: Vec::new(),
             offline: false,
+            plain_http: None,
             trace: None,
         }
     }
@@ -248,11 +260,11 @@ impl Endpoint {
     pub fn validate(&self) -> Result<()> {
         use rune_core::error::RuneError;
 
-        validate_url(&self.base_url)?;
+        validate_url_agreed(&self.base_url, self.plain_http.as_deref())?;
         if self.auth == AuthStyle::Anonymous {
-            let lower = self.base_url.trim().to_ascii_lowercase();
-            let rest = lower.split_once("://").map_or("", |(_, rest)| rest);
-            if !is_loopback_host(host_of(rest)) {
+            let agreed =
+                self.plain_http.is_some() && self.plain_http == private_http_host(&self.base_url);
+            if !is_loopback_url(&self.base_url) && !agreed {
                 return Err(RuneError::invalid_field(
                     "anonymous",
                     "anonymous endpoints must use a loopback host",
@@ -293,6 +305,13 @@ impl Endpoint {
 /// thing a local server provides. The authority must contain a host. Control
 /// characters are refused even at the boundaries, before trimming whitespace.
 pub fn validate_url(url: &str) -> Result<()> {
+    validate_url_agreed(url, None)
+}
+
+/// [`validate_url`], also accepting plain HTTP to the private address `agreed`,
+/// which the user allowed for this connection knowing that nothing sent there
+/// is encrypted.
+pub fn validate_url_agreed(url: &str, agreed: Option<&str>) -> Result<()> {
     use rune_core::error::{ErrorCode, RuneError};
 
     if url.chars().any(char::is_control) {
@@ -318,14 +337,26 @@ pub fn validate_url(url: &str) -> Result<()> {
     let rest = if let Some(rest) = lower.strip_prefix("https://") {
         rest
     } else if let Some(rest) = lower.strip_prefix("http://") {
-        if !is_loopback_host(host_of(rest)) {
+        let private = private_http_host(trimmed);
+        if private.is_some() && private.as_deref() == agreed {
+            rest
+        } else if let Some(host) = private {
+            return Err(RuneError::invalid_field(
+                "base_url",
+                format!("plain HTTP to {host} would send your key and your code unencrypted"),
+            )
+            .with_hint(
+                "use an https:// URL, or accept that for this connection with `rune connect NAME --url URL --plain-http`",
+            ));
+        } else if is_loopback_host(host_of(rest)) {
+            rest
+        } else {
             return Err(RuneError::invalid_field(
                 "base_url",
                 "plain HTTP is only accepted for a loopback address",
             )
             .with_hint("use an https:// URL, or a local endpoint"));
         }
-        rest
     } else {
         return Err(RuneError::invalid_field(
             "base_url",
@@ -379,6 +410,36 @@ pub(crate) fn host_of(after_scheme: &str) -> &str {
 /// Returns true when a host is a loopback address.
 pub(crate) fn is_loopback_host(host: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+/// Returns the address a plain HTTP URL names when it is one on a private
+/// network: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 or fc00::/7.
+///
+/// Only a written address counts. A name can stand for a private address now
+/// and a public one at the next request. Link-local and shared provider
+/// addresses do not count: other people's machines answer there too.
+#[must_use]
+pub fn private_http_host(url: &str) -> Option<String> {
+    let lower = url.trim().to_ascii_lowercase();
+    let host = host_of(lower.strip_prefix("http://")?);
+    is_private_host(host).then(|| host.to_owned())
+}
+
+fn is_private_host(host: &str) -> bool {
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(address)) => address.is_private(),
+        Ok(std::net::IpAddr::V6(address)) => address.is_unique_local(),
+        Err(_) => false,
+    }
+}
+
+/// Returns true when a URL names this machine or an address on a private
+/// network, where a model server is one the user runs.
+#[must_use]
+pub fn is_own_network_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    let host = host_of(lower.split_once("://").map_or("", |(_, rest)| rest));
+    is_loopback_host(host) || is_private_host(host)
 }
 
 /// Returns true when a URL names a loopback host.
@@ -587,6 +648,11 @@ fn with_bounds<Any>(
     if let Some(head_timeout) = request.head_timeout {
         config = config.timeout_recv_response(Some(head_timeout));
     }
+    // A proxy would be handed what the user agreed to send across their own
+    // network and no further.
+    if private_http_host(&request.url).is_some() {
+        config = config.proxy(None);
+    }
     if !request.follow_redirects {
         // No redirect is followed, and the redirect response is returned.
         config = config.max_redirects(0);
@@ -791,6 +857,8 @@ pub fn stream_completion_encoded(
         FetchRequest::post(url, encoded.into_bytes())
             .with_head_timeout(Some(timeouts.head))
             .with_timeout(timeouts.total)
+            // Agreed for one address, which must not pass the request on.
+            .with_redirects(endpoint.plain_http.is_none())
             .with_header("content-type", "application/json")
             .with_header("accept", "text/event-stream"),
     )?;
@@ -1295,7 +1363,9 @@ fn list_page(
     timeout: Duration,
 ) -> NetResult<String> {
     let mut request = endpoint.authenticate(
-        FetchRequest::get(endpoint.url_for(path)).with_header("accept", "application/json"),
+        FetchRequest::get(endpoint.url_for(path))
+            .with_redirects(endpoint.plain_http.is_none())
+            .with_header("accept", "application/json"),
     )?;
     for (name, value) in provider
         .extra_headers()
@@ -3334,6 +3404,55 @@ mod tests {
         ] {
             validate_url(url).unwrap_or_else(|err| panic!("rejected {url}: {err}"));
         }
+    }
+
+    #[test]
+    fn plain_http_needs_a_private_address_and_the_user_s_agreement_to_it() {
+        for (url, host) in [
+            ("http://192.168.1.20:11434/v1", "192.168.1.20"),
+            ("HTTP://10.0.0.7/v1", "10.0.0.7"),
+            ("http://172.31.255.1", "172.31.255.1"),
+            ("http://[fd12:3456::1]:8000/v1", "fd12:3456::1"),
+        ] {
+            let refused = validate_url(url).expect_err(url);
+            assert!(refused.message().contains("unencrypted"), "{refused}");
+            assert!(
+                refused
+                    .hint()
+                    .is_some_and(|hint| hint.contains("--plain-http")),
+                "{refused}"
+            );
+            validate_url_agreed(url, Some(host)).expect(url);
+            validate_url_agreed(url, Some("192.168.9.9")).expect_err("another address");
+            Endpoint::anonymous(url).expect_err("not agreed");
+            Endpoint::anonymous_agreed(url, Some(host)).expect(url);
+        }
+        // Agreement changes nothing for an address anyone else could answer at.
+        for (url, host) in [
+            ("http://example.com/v1", "example.com"),
+            ("http://8.8.8.8/v1", "8.8.8.8"),
+            ("http://172.32.0.1/v1", "172.32.0.1"),
+            ("http://100.64.0.1/v1", "100.64.0.1"),
+            ("http://169.254.169.254/v1", "169.254.169.254"),
+            ("http://0.0.0.0/v1", "0.0.0.0"),
+            ("http://homeserver.local/v1", "homeserver.local"),
+            (
+                "http://192.168.1.20.example.com/v1",
+                "192.168.1.20.example.com",
+            ),
+            ("http://192.168.1.20.example.com/v1", "192.168.1.20"),
+            ("http://192.168.1.20@example.com/v1", "192.168.1.20"),
+            ("http://example.com/192.168.1.20", "192.168.1.20"),
+            ("http://[::ffff:192.168.1.20]/v1", "::ffff:192.168.1.20"),
+            ("http://[fe80::1]/v1", "fe80::1"),
+            ("http://[2001:db8::1]/v1", "2001:db8::1"),
+        ] {
+            validate_url_agreed(url, Some(host)).expect_err(url);
+            Endpoint::anonymous_agreed(url, Some(host)).expect_err(url);
+        }
+        // Without encryption between, an anonymous server elsewhere stays out.
+        Endpoint::anonymous_agreed("https://192.168.1.20/v1", Some("192.168.1.20"))
+            .expect_err("a secure private address takes no consent");
     }
 
     #[test]

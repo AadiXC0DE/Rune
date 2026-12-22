@@ -348,8 +348,19 @@ pub const RUN: &[CommandSpec] = &[
             ),
         ],
         summary: "Connect a model provider, choosing from a list",
-        usage: "rune connect [<name> | brave | tavily] [--json]",
-        flags: &[flag("--json", "Emit JSON.")],
+        usage: "rune connect [<name> | brave | tavily] [--url <url>] [--plain-http] [--json]",
+        flags: &[
+            option(
+                "--url",
+                "url",
+                "Address of the server, with its version path, as in http://127.0.0.1:8000/v1.",
+            ),
+            flag(
+                "--plain-http",
+                "Accept an http:// address on your own network. Your key and your code are then sent unencrypted.",
+            ),
+            flag("--json", "Emit JSON."),
+        ],
         requirements: Requirements::CONFIG,
         supports_json: true,
     },

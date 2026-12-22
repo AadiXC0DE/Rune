@@ -69,10 +69,12 @@ pub fn configured_endpoint(
     paths: &Paths,
 ) -> Result<rune_net::transport::Endpoint> {
     let base_url = require_base_url(settings)?;
-    rune_net::transport::validate_url(&base_url)?;
+    let agreed = agreed_plain_http(settings, &base_url);
+    rune_net::transport::validate_url_agreed(&base_url, agreed.as_deref())?;
     let configured = configured_headers(settings);
     if settings.anonymous {
-        let mut anonymous = rune_net::transport::Endpoint::anonymous(&base_url)?;
+        let mut anonymous =
+            rune_net::transport::Endpoint::anonymous_agreed(&base_url, agreed.as_deref())?;
         anonymous.headers = endpoint(
             &settings.provider,
             &base_url,
@@ -86,16 +88,25 @@ pub fn configured_endpoint(
     let provider = settings.provider.as_str();
     let credential = auth::resolve(paths, provider, settings.api_key_env.as_deref())?
         .ok_or_else(|| auth::missing_credential_error(provider, settings.api_key_env.as_deref()))?;
-    traced(
-        settings,
-        endpoint(
-            &settings.provider,
-            &base_url,
-            credential.expose(),
-            settings.offline,
-            configured,
-        ),
-    )
+    let mut endpoint = endpoint(
+        &settings.provider,
+        &base_url,
+        credential.expose(),
+        settings.offline,
+        configured,
+    );
+    endpoint.plain_http = agreed;
+    traced(settings, endpoint)
+}
+
+/// Returns the address of `base_url` when it is the private one the user agreed
+/// to reach over plain HTTP for the active provider.
+pub fn agreed_plain_http(settings: &Settings, base_url: &str) -> Option<String> {
+    let canonical = rune_net::compat::canonical_preset(settings.provider.as_str());
+    let agreed = settings
+        .provider_settings(&canonical)
+        .and_then(|(_, provider)| provider.plain_http.clone())?;
+    rune_net::transport::private_http_host(base_url).filter(|host| *host == agreed)
 }
 
 /// The headers the active provider's `[providers.<name>.headers]` table adds.
@@ -216,6 +227,15 @@ fn ready_among(set: &dyn Fn(&str) -> bool, running: &(dyn Fn(&str) -> bool + Syn
 fn authority(url: &str) -> &str {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     rest.split('/').next().unwrap_or(rest)
+}
+
+/// What the user is told before, and whenever they look at, a connection over
+/// plain HTTP.
+#[must_use]
+pub fn plain_http_warning(host: &str) -> String {
+    format!(
+        "requests to {host} are not encrypted: your key, your code and the answers can be read and changed by anyone on that network"
+    )
 }
 
 /// Reads a credential from the environment for a provider.
@@ -351,6 +371,9 @@ pub fn render_connection(settings: &Settings, paths: &Paths) -> String {
     match &configured_base_url(settings) {
         Some(url) => {
             let _ = writeln!(out, "endpoint  {url}");
+            if let Some(host) = agreed_plain_http(settings, url) {
+                let _ = writeln!(out, "warning   {}", plain_http_warning(&host));
+            }
         }
         None => {
             let _ = writeln!(out, "endpoint  not set");
@@ -358,7 +381,7 @@ pub fn render_connection(settings: &Settings, paths: &Paths) -> String {
     }
 
     if settings.anonymous {
-        let _ = writeln!(out, "credential anonymous (loopback only)");
+        let _ = writeln!(out, "credential anonymous (this machine or network only)");
         return out.trim_end().to_owned();
     }
     let resolved = auth::resolve(paths, &provider, settings.api_key_env.as_deref())
@@ -616,7 +639,8 @@ pub fn ask_for_models(
     timeout: std::time::Duration,
 ) -> Result<Answer> {
     let base_url = require_base_url(settings)?;
-    rune_net::transport::validate_url(&base_url)?;
+    let agreed = agreed_plain_http(settings, &base_url);
+    rune_net::transport::validate_url_agreed(&base_url, agreed.as_deref())?;
     let mut target = endpoint(
         &settings.provider,
         &base_url,
@@ -626,9 +650,11 @@ pub fn ask_for_models(
     );
     if credential.is_none() {
         let headers = std::mem::take(&mut target.headers);
-        target = rune_net::transport::Endpoint::anonymous(&base_url)?.offline(settings.offline);
+        target = rune_net::transport::Endpoint::anonymous_agreed(&base_url, agreed.as_deref())?
+            .offline(settings.offline);
         target.headers = headers;
     }
+    target.plain_http = agreed;
     let target = traced(settings, target)?;
     Ok(match list_endpoint(&settings.provider, &target, timeout) {
         Ok(catalog) => Answer::Listed(catalog),
@@ -1136,7 +1162,9 @@ pub fn resolve_endpoint(provider: &Provider, configured: Option<&str>) -> Result
             )
             .with_hint("pass the endpoint, or set `base_url` in the config")
         })?;
-    rune_net::transport::validate_url(&url)?;
+    // Whether plain HTTP to a private address is agreed to is asked next.
+    let private = rune_net::transport::private_http_host(&url);
+    rune_net::transport::validate_url_agreed(&url, private.as_deref())?;
     Ok(url)
 }
 

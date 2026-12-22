@@ -24,7 +24,7 @@ use crate::model_limits::LimitSource;
 /// How long a server has to answer a question about itself.
 const QUICK: Duration = Duration::from_secs(2);
 
-/// How long an answer about a server on this machine holds. The local servers
+/// How long an answer about a server on this machine or network holds. The local servers
 /// unload an idle model after about this long, and may load it differently.
 const LOCAL_ANSWER_HOLDS: Duration = Duration::from_mins(5);
 
@@ -77,7 +77,7 @@ pub fn before_request(
     }
     let endpoint = host.endpoint();
     let model = host.model();
-    let local = rune_net::transport::is_loopback_url(&endpoint.base_url);
+    let local = rune_net::transport::is_own_network_url(&endpoint.base_url);
     let configured = configured_window(settings, paths, &model);
     // A server that refuses what is too long needs no second opinion.
     if configured.is_some() && (!local || provider == "llamacpp") {

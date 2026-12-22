@@ -378,6 +378,23 @@ A model whose server does not separate its thinking sends it in the answer betwe
 answer opens with the tag. Set `thinking_tags = false` under
 `[providers.<name>.compat]` to keep such text as it comes.
 
+#### A server elsewhere on your network
+
+`rune connect ollama --url http://192.168.1.20:11434/v1` connects a server on another
+machine. Plain HTTP is refused there by default, because your key, your code and the
+answers can then be read and changed by anyone on that network. Rune warns and asks
+before it accepts such an address; `--plain-http` accepts it without the question,
+and `--json` needs that flag. The answer is kept as `plain_http` under
+`[providers.<name>]` in the user config and holds for that one address, for that one
+connection. A project file cannot give it.
+
+Only a written address on a private network can be accepted: 10.0.0.0/8,
+172.16.0.0/12, 192.168.0.0/16 or fc00::/7. A name such as `homeserver.local` cannot,
+since it may point somewhere else tomorrow, nor can a public, link-local or carrier
+address (100.64.0.0/10). These requests skip any proxy and follow no redirect. Where
+you can, prefer HTTPS or a tunnel to this machine, such as
+`ssh -L 11434:127.0.0.1:11434 homeserver`, which needs no exception.
+
 For a local server that needs no credential, explicitly set `anonymous = true`
 in the user config alongside its provider and loopback endpoint:
 
@@ -1023,8 +1040,8 @@ set there replaces a header the provider requires under the same name:
 ```
 
 Model requests go through the proxy in `HTTPS_PROXY`, `ALL_PROXY` or
-`HTTP_PROXY` (first set wins), except for hosts in `NO_PROXY` and loopback
-addresses. `SSL_CERT_FILE` names extra certificate authorities, trusted for
+`HTTP_PROXY` (first set wins), except for hosts in `NO_PROXY`, loopback addresses
+and a private address reached over plain HTTP. `SSL_CERT_FILE` names extra certificate authorities, trusted for
 model and MCP requests together with the system bundle; `rune doctor` shows
 which roots are in use.
 Rejected credentials never retry. Retries consume no extra model steps or usage.

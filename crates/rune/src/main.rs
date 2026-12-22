@@ -1323,12 +1323,14 @@ fn run_connect(
     // it is only reused when this connection is for that same provider.
     // Reusing it otherwise would point a second provider at the first one's
     // endpoint, which succeeds and then sends every request to the wrong host.
-    let configured =
-        provider_setup::inherited_endpoint(&settings.provider, settings.base_url.as_deref(), &name);
+    let configured = launch.flag("--url").map(str::to_owned).or_else(|| {
+        provider_setup::inherited_endpoint(&settings.provider, settings.base_url.as_deref(), &name)
+    });
     let base_url = match provider_setup::resolve_endpoint(&parsed, configured.as_deref()) {
         Ok(url) => url,
         // A name nobody knows is a mistake rather than a service to be asked
         // the address of: the preset for those has a name of its own.
+        Err(err) if launch.flag("--url").is_some() => return Err(err),
         Err(_) if rune_net::providers::lookup(&name).is_none() => {
             return Err(connect_flow::unknown_provider(&name));
         }
@@ -1340,6 +1342,17 @@ fn run_connect(
     };
 
     // A machine caller is asked nothing.
+    let settings = &connect_flow::agree_to_plain_http(
+        settings,
+        &name,
+        &base_url,
+        launch.has_flag("--plain-http"),
+        if output.json {
+            None
+        } else {
+            Some(&mut *answers)
+        },
+    )?;
     let asked: Option<&mut dyn connect_flow::Answers> =
         if output.json { None } else { Some(answers) };
     let connected = connect_flow::establish(

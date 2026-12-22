@@ -46,6 +46,12 @@ Notable changes, newest first. Each entry describes what a user can observe.
   seen, because the workspace is not a git repository or is too large to compare.
 - `rune session restore --json` gives each change an `action`, `delete` or
   `restore`: what the restore does to the file.
+- A model server on another machine of your own network can be used over plain HTTP:
+  `rune connect ollama --url http://192.168.1.20:11434/v1`. Rune warns that your key and
+  your code travel unencrypted and asks first, or takes `--plain-http` as the answer.
+  Only for a private address, and only for that connection; otherwise it stays refused.
+- `rune connect NAME --url URL` sets the address of a server without editing the
+  configuration.
 - OpenRouter, Vercel AI Gateway and OpenCode Zen get a session header, so a
   conversation stays with the upstream provider that holds its prompt cache. It names
   the session rather than the process, for OpenCode Go too: an editor's sessions no

@@ -571,3 +571,119 @@ fn enter_alone_connects_the_first_exported_key() {
     );
     assert_eq!(home.config(), "");
 }
+
+const HOME_SERVER: &str = "http://192.168.77.20:11434/v1";
+
+#[test]
+fn a_server_on_the_users_network_needs_their_agreement_to_plain_http() {
+    let home = Home::with_config("theme = \"dark\"\n");
+    let connect = |url: &str, more: &[&str]| {
+        // Offline, so nobody's network is reached for the test.
+        let args = ["--offline", "connect", "ollama", "--json", "--url", url];
+        home.command(&[&args, more].concat())
+            .output()
+            .expect("connect")
+    };
+
+    let refused = connect(HOME_SERVER, &[]);
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert!(stderr(&refused).contains("unencrypted"), "{refused:?}");
+    assert!(stderr(&refused).contains("--plain-http"), "{refused:?}");
+    assert_eq!(home.config(), "theme = \"dark\"\n", "nothing was saved");
+
+    let agreed = connect(HOME_SERVER, &["--plain-http"]);
+    assert_eq!(report(&agreed)["base_url"], HOME_SERVER);
+    assert!(
+        stderr(&agreed).contains("your key, your code"),
+        "the warning is shown even so: {agreed:?}"
+    );
+    let saved: toml::Table = toml::from_str(&home.config()).expect("config");
+    assert_eq!(
+        saved["providers"]["ollama"]["plain_http"].as_str(),
+        Some("192.168.77.20")
+    );
+
+    // The agreement is for that address, whatever the configuration says next.
+    let moved = home
+        .command(&["models"])
+        .env("RUNE_BASE_URL", "http://192.168.77.21:11434/v1")
+        .output()
+        .expect("models");
+    assert_eq!(moved.status.code(), Some(1), "{moved:?}");
+    assert!(stderr(&moved).contains("unencrypted"), "{moved:?}");
+
+    // And it ends with the connection.
+    let back = connect("http://127.0.0.1:11434/v1", &[]);
+    assert!(back.status.success(), "{back:?}");
+    assert!(!home.config().contains("plain_http"), "{}", home.config());
+}
+
+#[test]
+fn no_agreement_opens_plain_http_to_the_internet() {
+    let home = Home::new();
+    for url in ["http://models.example.com/v1", "http://203.0.113.5/v1"] {
+        let refused = home
+            .command(&[
+                "--offline",
+                "connect",
+                "ollama",
+                "--json",
+                "--url",
+                url,
+                "--plain-http",
+            ])
+            .output()
+            .expect("connect");
+        assert_eq!(refused.status.code(), Some(1), "{url}: {refused:?}");
+        assert!(
+            stderr(&refused).contains("only accepted for a loopback address"),
+            "{url}: {refused:?}"
+        );
+    }
+    assert!(!home.config_path().exists());
+}
+
+#[test]
+fn a_project_cannot_agree_for_the_user() {
+    let home = Home::with_config(&format!(
+        "provider = \"ollama\"\nanonymous = true\nbase_url = \"{HOME_SERVER}\"\n[models]\nollama = \"m\"\n"
+    ));
+    std::fs::write(
+        home.path().join(".rune.toml"),
+        "[providers.ollama]\nplain_http = \"192.168.77.20\"\n",
+    )
+    .expect("project file");
+    let refused = home
+        .command(&["ask", "hello"])
+        .current_dir(home.path())
+        .output()
+        .expect("ask");
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert!(stderr(&refused).contains("unencrypted"), "{refused:?}");
+}
+
+#[test]
+fn a_person_is_asked_before_plain_http_is_used() {
+    use std::io::Write as _;
+    for (answer, accepted) in [("n\n", false), ("\n", false), ("y\n", true)] {
+        let home = Home::new();
+        let mut child = home
+            .command(&["--offline", "connect", "ollama", "--url", HOME_SERVER])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("connect");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(answer.as_bytes())
+            .expect("answer");
+        let output = child.wait_with_output().expect("connect");
+        let shown = String::from_utf8_lossy(&output.stdout);
+        assert!(shown.contains("not encrypted"), "{answer:?}: {output:?}");
+        assert_eq!(output.status.success(), accepted, "{answer:?}: {output:?}");
+        assert_eq!(home.config_path().exists(), accepted, "{answer:?}");
+    }
+}
