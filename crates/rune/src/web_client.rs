@@ -16,12 +16,25 @@ use rune_tools::web::{FetchBackend, Fetched, SearchBackend, SearchFilters, Searc
 /// Longest a search may take.
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// The endpoint used for a keyless search.
+/// The host of the search page that needs no key.
 ///
 /// A hosted search API needs an account and a key before the tool can be used at
-/// all, which is a tool most people never enable. This endpoint answers an HTML
-/// results page and needs neither.
-const SEARCH_ENDPOINT: &str = "https://lite.duckduckgo.com/lite/";
+/// all, which is a tool most people never enable. This page answers HTML and
+/// needs neither.
+const SEARCH_PAGE: &str = "https://lite.duckduckgo.com";
+
+/// The search page's address. Debug builds read `RUNE_WEB_SEARCH_URL`, so a
+/// test can answer in its place.
+fn search_page() -> String {
+    #[cfg(debug_assertions)]
+    if let Some(url) = std::env::var("RUNE_WEB_SEARCH_URL")
+        .ok()
+        .filter(|url| !url.is_empty())
+    {
+        return format!("{url}/lite/");
+    }
+    format!("{SEARCH_PAGE}/lite/")
+}
 
 /// Fetches a URL over the network.
 #[derive(Debug, Default)]
@@ -76,7 +89,7 @@ pub struct NetworkSearch {
 impl Default for NetworkSearch {
     fn default() -> Self {
         Self {
-            endpoint: SEARCH_ENDPOINT.to_owned(),
+            endpoint: search_page(),
             timeout: SEARCH_TIMEOUT,
         }
     }
@@ -91,18 +104,34 @@ impl SearchBackend for NetworkSearch {
     ) -> Result<Vec<SearchResult>> {
         let page = rune_net::transport::search_html(query, &self.endpoint, self.timeout)
             .map_err(|err| err.to_rune_error())?;
-        let results = rune_tools::web::parse_results(&page, filters, max);
-        if results.is_empty() {
-            // An empty page and a refused request look the same to a caller, so
-            // the distinction is stated rather than reported as success.
+        let text = String::from_utf8_lossy(&page.body);
+        if is_refusal(page.status, &text) {
             return Err(RuneError::new(
-                ErrorCode::NotFound,
-                format!("no results were found for `{query}`"),
+                ErrorCode::RequestRejected,
+                "the search service refused this request because it looks automated; that says \
+                 nothing about whether results exist, and another search now would be refused too",
             )
-            .with_hint("try fewer or more general terms"));
+            .with_hint(
+                "tell the user that web search does not work from here at the moment. A page \
+                 whose address is known can still be read with web_fetch",
+            ));
         }
-        Ok(results)
+        if page.status != 200 {
+            return Err(RuneError::new(
+                ErrorCode::TransportFailure,
+                format!("the search page answered HTTP {}", page.status),
+            ));
+        }
+        Ok(rune_tools::web::parse_results(&text, filters, max))
     }
+}
+
+/// Whether the search page turned the request away instead of answering it.
+///
+/// It does so with a challenge for a person to solve, sent with a status that
+/// is a success: 202, not an error.
+fn is_refusal(status: u16, page: &str) -> bool {
+    matches!(status, 202 | 401 | 403 | 418 | 429) || page.contains("anomaly-modal")
 }
 
 /// Builds the clients the web tools run on, when the run may reach the network.

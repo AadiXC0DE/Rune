@@ -1080,30 +1080,21 @@ fn fetch_over(
     })
 }
 
-/// Searches the web through an HTML results endpoint.
+/// Asks an HTML results endpoint for a query.
 ///
-/// Returns the page rather than parsed results, because parsing belongs with the
-/// tool that defines what a result is. What lives here is the request, so this
-/// module remains the only place that opens a connection.
+/// Returns the answer as it came, status included, rather than parsed results:
+/// what a result is, and which answers are a refusal, belongs with the tool.
+/// What lives here is the request, so this module remains the only place that
+/// opens a connection.
 #[cfg(not(target_family = "wasm"))]
-pub fn search_html(query: &str, endpoint: &str, timeout: Duration) -> NetResult<String> {
+pub fn search_html(query: &str, endpoint: &str, timeout: Duration) -> NetResult<Fetched> {
     let escaped = percent_encode_query(query);
     let separator = if endpoint.contains('?') { '&' } else { '?' };
-    let url = format!("{endpoint}{separator}q={escaped}");
-    let fetched = fetch_url(
-        &url,
+    fetch_url(
+        &format!("{endpoint}{separator}q={escaped}"),
         "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
         timeout,
-    )?;
-    if fetched.status >= 400 {
-        return Err(NetError::new(
-            FailureKind::Network,
-            format!("the search endpoint returned HTTP {}", fetched.status),
-        )
-        .with_status(fetched.status)
-        .with_hint("the endpoint may be rate limiting or refusing this client"));
-    }
-    Ok(String::from_utf8_lossy(&fetched.body).into_owned())
+    )
 }
 
 /// Escapes a query for a URL.

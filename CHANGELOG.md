@@ -98,6 +98,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - Help and hints pointed at sections of the README that had moved to REFERENCE.md.
 - In a program that embeds Rune, a tool that panics is a failed result and the
   turn goes on.
+- When the search page refuses Rune, `web_search` says so and what to do about it.
+  It reported "no results", for any query.
 - The safety reviewer of `auto` mode held git steps that keep your work, such as a
   rebase, and held discarding changes when you had asked for exactly that.
 - The context window a vLLM or llama.cpp server states in its model list is used

@@ -1371,6 +1371,17 @@ impl Tool for WebSearch {
                 self.results
             );
         }
+        if accepted.is_empty() {
+            let _ = writeln!(
+                out,
+                "\nno results were found; try fewer or more general terms{}",
+                if filters == SearchFilters::default() {
+                    ""
+                } else {
+                    ", or drop the domain filters"
+                }
+            );
+        }
         let hostile = accepted.iter().any(|result| {
             looks_like_instructions(&result.title) || looks_like_instructions(&result.snippet)
         });
@@ -2515,6 +2526,22 @@ mod tests {
             "the backend is asked for the capped number"
         );
         assert_eq!(requests[0].1.blocked_domains, vec!["forum.example.com"]);
+    }
+
+    #[test]
+    fn a_search_that_found_nothing_says_so_and_is_not_a_failure() {
+        let backend = Arc::new(RecordingSearch::new());
+        backend.push(Vec::new());
+        let tool = WebSearch::new(backend, &budget());
+        let output = tool
+            .call(&serde_json::json!({ "query": "zxqv" }), &context())
+            .expect("the call ran");
+        assert!(!output.is_error, "{}", output.text);
+        assert!(
+            output.text.contains("no results were found"),
+            "{}",
+            output.text
+        );
     }
 
     #[test]
