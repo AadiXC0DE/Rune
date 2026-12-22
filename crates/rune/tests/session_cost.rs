@@ -102,7 +102,7 @@ fn resumed_three_turn_session_reports_saved_requests_and_tokens() {
     saved_cost(
         three_turns(false),
         "last",
-        "spent - this session (3 requests, 600 in, 60 out)",
+        "cost unknown this session (3 requests, 600 in, 60 out)",
     );
 }
 
@@ -116,7 +116,7 @@ fn legacy_usage_survives_resume_and_compaction_without_finish_markers() {
     saved_cost(
         events,
         "savedcost001",
-        "spent - this session (3 requests, 600 in, 60 out)",
+        "cost unknown this session (3 requests, 600 in, 60 out)",
     );
 }
 
@@ -161,7 +161,7 @@ fn completed_requests_without_usage_count_but_failed_attempts_do_not() {
     saved_cost(
         events,
         "last",
-        "spent - this session (5 requests, 600 in, 60 out)",
+        "cost unknown this session (5 requests, 600 in, 60 out)",
     );
 }
 
@@ -183,6 +183,6 @@ fn legacy_completed_requests_without_usage_still_count() {
     saved_cost(
         events,
         "last",
-        "spent - this session (3 requests, 0 in, 0 out)",
+        "cost unknown this session (3 requests, 0 in, 0 out)",
     );
 }

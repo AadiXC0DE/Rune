@@ -23,6 +23,7 @@ use rune_core::config::{AutoUpgrade, Effort, PermissionMode, Settings};
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::id::SessionId;
 use rune_core::paths::Paths;
+use rune_net::cost::{Cost, Tally};
 use rune_net::message::ToolSpec;
 use rune_net::provider::Provider;
 use rune_net::transport::Endpoint;
@@ -554,8 +555,8 @@ struct SessionHost {
     context_used: std::sync::atomic::AtomicU64,
     /// Largest answer the current model produces, or zero when unknown.
     output_limit: std::sync::atomic::AtomicU64,
-    /// Published prices of the current model, when a catalog lists them.
-    prices: Mutex<Option<rune_net::models_dev::Prices>>,
+    /// What the provider's models cost.
+    prices: crate::spend::PriceBook,
     /// Whether the fetched catalog says the current model takes images.
     vision: std::sync::atomic::AtomicBool,
     /// Images tools returned, carried into every request.
@@ -1000,11 +1001,8 @@ impl Host for SessionHost {
     }
 
     fn step_cost(&self, usage: &rune_net::stream::Usage) -> Option<u64> {
-        rune_net::models_dev::cost_of(
-            *lock_value(&self.prices),
-            usage,
-            rune_net::transport::now_timestamp(),
-        )
+        self.prices
+            .cost_now(self.provider_name(), &self.model(), usage)
     }
 
     fn conversation(&self) -> Option<String> {
@@ -1185,10 +1183,7 @@ impl Host for SessionHost {
     }
 
     fn record_child_usage(&self, model: &str, usage: &rune_net::stream::Usage) {
-        let cost = self.usage_paths.as_ref().and_then(|paths| {
-            crate::helper_usage::cost(&self.permission_settings, paths, model, usage)
-        });
-        self.count_main_usage(model, usage, 1, cost);
+        self.charge(HelperKind::Main, model, usage, 1);
         if let Some(recorder) = &self.recorder {
             let mut recorder = recorder
                 .lock()
@@ -2380,16 +2375,7 @@ impl SessionHost {
     /// left over from a larger model would understate how full the smaller one
     /// is, and a window invented for a model nothing describes would be a guess
     /// presented as a fact.
-    fn set_model(
-        &self,
-        model: &str,
-        context_window: Option<u64>,
-        output: Option<u64>,
-        prices: Option<rune_net::models_dev::Prices>,
-    ) {
-        if let Ok(mut current) = self.prices.lock() {
-            *current = prices;
-        }
+    fn set_model(&self, model: &str, context_window: Option<u64>, output: Option<u64>) {
         let overlay = self.overlay_id();
         {
             let mut current = lock_model(&self.model);
@@ -2554,14 +2540,6 @@ impl SessionHost {
         }
     }
 
-    /// Adds one turn's usage to the session total.
-    fn record_usage(&self, usage: &rune_net::stream::Usage) {
-        self.totals
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .record(usage);
-    }
-
     /// Counts what the main model used in the turn that just ended, however it
     /// ended, and returns its estimated cost.
     fn settle_main_usage(&self) -> Option<u64> {
@@ -2569,36 +2547,38 @@ impl SessionHost {
         if requests == 0 {
             return None;
         }
-        let cost = self.step_cost(&usage);
         // The model is read back rather than captured at start, so a turn that
         // ran after `/model` is billed to the model that ran.
-        self.count_main_usage(&self.model(), &usage, requests, cost);
-        cost
+        self.charge(HelperKind::Main, &self.model(), &usage, requests)
     }
 
-    /// Counts requests made for the user in what the session used and cost, and
-    /// in the ledger.
+    /// Adds requests to one model, of a turn or of a helper, to the session's
+    /// totals and the usage ledger, and returns what they cost.
     ///
     /// A ledger write must never end a session, so a failure is only reported.
-    fn count_main_usage(
+    ///
+    /// A ledger write must never end a session, so a failure is only reported.
+    fn charge(
         &self,
+        kind: HelperKind,
         model: &str,
         usage: &rune_net::stream::Usage,
         requests: u64,
-        cost: Option<u64>,
-    ) {
-        self.record_usage(usage);
-        {
-            let mut totals = lock_value(&self.totals);
-            if let Some(cost) = cost {
-                totals.cost = Some(totals.cost.unwrap_or_default().saturating_add(cost));
-            }
-            totals.record_model(model, usage, cost);
-        }
+    ) -> Option<u64> {
+        let provider = self.provider_name();
+        let cost = self.prices.cost_now(provider, model, usage);
+        lock_value(&self.totals).record(
+            crate::helper_usage::label(kind),
+            provider,
+            model,
+            usage,
+            cost,
+        );
         if let Some(paths) = &self.usage_paths
             && let Err(error) = crate::helper_usage::append_to_ledger(
                 paths,
-                HelperKind::Main,
+                &self.permission_settings.provider,
+                kind,
                 model,
                 usage,
                 requests,
@@ -2607,30 +2587,26 @@ impl SessionHost {
         {
             self.draw_notice(&format!("usage was not recorded: {error}"));
         }
+        cost
     }
 
-    /// Moves finished helper requests into the session total and the ledger.
-    ///
-    /// A ledger write must never end a session, so a failure is only reported.
+    /// Moves finished helper requests into the session total and the ledger,
+    /// and prices what was made before its price was known.
     fn absorb_helper_usage(&self) {
         for (kind, model, usage) in self.helper_usage.drain() {
-            let Some(label) = crate::helper_usage::label(kind) else {
-                continue;
-            };
-            let cost = self.usage_paths.as_ref().and_then(|paths| {
-                crate::helper_usage::cost(&self.permission_settings, paths, &model, &usage)
-            });
-            self.totals
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .record_helper(label, &model, &usage, cost);
-            if let Some(paths) = &self.usage_paths
-                && let Err(error) =
-                    crate::helper_usage::append_to_ledger(paths, kind, &model, &usage, 1, cost)
-            {
-                self.draw_notice(&format!("helper usage was not recorded: {error}"));
-            }
+            self.charge(kind, &model, &usage, 1);
         }
+        lock_value(&self.totals).settle(&self.prices);
+    }
+
+    /// The provider requests go to now.
+    fn provider_name(&self) -> &str {
+        self.permission_settings.provider.as_str()
+    }
+
+    /// Returns what the session has cost, as far as it is known.
+    fn spend(&self) -> Cost {
+        lock_value(&self.totals).cost()
     }
 
     /// Records a path for `@` ranking, when it lies in the workspace.
@@ -3225,12 +3201,15 @@ impl SessionHost {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone(),
+            // A server nobody publishes prices for would say nothing but
+            // "unknown" for as long as it is used; `/cost` says it once.
             cost: self
-                .totals
-                .lock()
-                .ok()
-                .and_then(|totals| totals.cost)
-                .map(|micro| format!("${}.{:04}", micro / 1_000_000, (micro % 1_000_000) / 100)),
+                .spend()
+                .words(rune_net::cost::short_dollars)
+                .filter(|cost| {
+                    cost != rune_net::cost::UNKNOWN
+                        || rune_net::models_dev::catalog_key(self.provider_name()).is_some()
+                }),
             ui: ui.unwrap_or(if running {
                 UiState::Running
             } else {
@@ -4528,8 +4507,7 @@ impl SessionHost {
     fn check_spend(&self) -> Result<()> {
         self.absorb_helper_usage();
         let limit = self.spend_limit.lock().ok().and_then(|limit| *limit);
-        let spent = self.totals.lock().ok().and_then(|totals| totals.cost);
-        crate::spend::check(spent, limit, "session").map_err(|err| {
+        crate::spend::check(self.spend().known, limit, "session").map_err(|err| {
             err.with_hint("raise it with /budget <dollars> or session_spend_cents, or start /new")
         })
     }
@@ -5117,7 +5095,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         goal_judge: std::sync::atomic::AtomicBool::new(false),
         provider_retry: Mutex::new(None),
         context_used: std::sync::atomic::AtomicU64::new(initial_context),
-        prices: Mutex::new(None),
+        prices: crate::spend::PriceBook::new(&config.settings, &config.paths),
         vision: std::sync::atomic::AtomicBool::new(false),
         tool_images: crate::attachments::ToolImages::default(),
         network: std::sync::atomic::AtomicBool::new(config.settings.shell_network),
@@ -6085,7 +6063,7 @@ fn converse(live: Live) -> Result<Ended> {
                         // other source states leaves the one in force.
                         let resolved =
                             crate::model_limits::resolve(&settings, &config.paths, &model, None);
-                        host.set_model(&model, resolved.context_window, resolved.max_output, None);
+                        host.set_model(&model, resolved.context_window, resolved.max_output);
                         lock_value(&host.model_vision).take();
                         note(format!("model set to {}", host.model_name()));
                     }
@@ -12237,29 +12215,32 @@ fn render_status(info: &SessionInfo<'_>) -> String {
 /// which session asked for it, and a command that reported the machine's whole
 /// spend would be answering a different question.
 ///
-/// Only tokens are reported. No provider in this build reports a monetary cost,
-/// so a currency figure here would be one this program invented.
+/// Amounts are estimates from the prices known for each model. A request no
+/// price is known for is counted as unknown, never as free.
 #[must_use]
 fn render_cost(info: &SessionInfo<'_>) -> String {
     let totals = &info.totals;
     if totals.requests == 0 {
         return "no requests have been made in this session yet".to_owned();
     }
-    let dollars = |cost: Option<u64>| {
-        cost.map_or_else(
-            || "-".to_owned(),
-            |cost| format!("${}", rune_net::models_dev::dollars(cost)),
-        )
-    };
+    let cost = totals.cost();
+    let words = |cost: Cost| cost.words(dollars).unwrap_or_default();
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "spent {} this session ({} requests, {} in, {} out)",
-        dollars(totals.cost),
+        "{} this session ({} requests, {} in, {} out)",
+        spent_words(cost),
         totals.requests,
         footer::format_tokens(totals.input_tokens),
         footer::format_tokens(totals.output_tokens)
     );
+    if cost.unpriced > 0 && cost.known.is_some() {
+        let _ = writeln!(
+            out,
+            "no price is known for {} of these requests",
+            cost.unpriced
+        );
+    }
     let row = |out: &mut String, model: &str, used: &ModelTotals| {
         let percent = (used.cached.saturating_mul(100))
             .checked_div(used.input)
@@ -12272,7 +12253,7 @@ fn render_cost(info: &SessionInfo<'_>) -> String {
             footer::format_tokens(used.cached),
             footer::format_tokens(used.output),
             footer::format_tokens(used.reasoning),
-            dollars(used.cost)
+            words(used.tally.cost())
         );
     };
     for (model, used) in &totals.by_model {
@@ -12285,12 +12266,13 @@ fn render_cost(info: &SessionInfo<'_>) -> String {
         }
     }
     if let Some(limit) = info.spend_limit {
-        let left = limit.saturating_sub(totals.cost.unwrap_or(0));
+        let left = limit.saturating_sub(cost.known.unwrap_or(0));
         let _ = writeln!(
             out,
-            "budget ${}: ${} left",
-            rune_net::models_dev::dollars(limit),
-            rune_net::models_dev::dollars(left)
+            "budget {}: {}{} left",
+            dollars(limit),
+            if cost.unpriced > 0 { "at most " } else { "" },
+            dollars(left)
         );
     }
     out.trim_end().to_owned()
@@ -12712,16 +12694,22 @@ fn set_network(host: &SessionHost, requested: Option<&str>) -> String {
     }
 }
 
+/// An amount to the millionth of a dollar, with its currency sign.
+fn dollars(micro: u64) -> String {
+    format!("${}", rune_net::models_dev::dollars(micro))
+}
+
+/// Says what a session spent: `spent $0.001234`, or `cost unknown`.
+fn spent_words(cost: Cost) -> String {
+    match cost.words(dollars) {
+        Some(words) if words != rune_net::cost::UNKNOWN => format!("spent {words}"),
+        Some(words) => words,
+        None => "nothing spent yet".to_owned(),
+    }
+}
+
 fn set_budget(host: &SessionHost, requested: Option<&str>) -> String {
-    let spent = host
-        .totals
-        .lock()
-        .ok()
-        .and_then(|totals| totals.cost)
-        .map_or_else(
-            || "nothing priced yet".to_owned(),
-            |spent| format!("${} spent", rune_net::models_dev::dollars(spent)),
-        );
+    let spent = spent_words(host.spend());
     let Some(requested) = requested else {
         let limit = host.spend_limit.lock().ok().and_then(|limit| *limit);
         return match limit {
@@ -13086,7 +13074,6 @@ fn cycle_model(host: &SessionHost) -> String {
         &chosen,
         resolved.as_ref().and_then(|limits| limits.context_window),
         resolved.as_ref().and_then(|limits| limits.max_output),
-        None,
     );
     lock_value(&host.model_vision).take();
     format!("model: {chosen}")
@@ -13170,7 +13157,7 @@ fn set_agent(
     }
     if let Some(model) = &profile.model {
         let resolved = crate::model_limits::resolve(settings, paths, model, None);
-        host.set_model(model, resolved.context_window, resolved.max_output, None);
+        host.set_model(model, resolved.context_window, resolved.max_output);
         lock_value(&host.model_vision).take();
         lines.push(format!("model set to {}", host.model_name()));
     }
@@ -13282,13 +13269,6 @@ fn resolve_context_window(host: &SessionHost, settings: &Settings, paths: &Paths
         std::sync::atomic::Ordering::Relaxed,
     );
     *lock_value(&host.model_vision) = known_vision(model);
-    if let Some(prices) = model
-        .and_then(|model| model.prices)
-        .or_else(|| crate::provider_setup::cached_prices(settings, paths))
-        && let Ok(mut current) = host.prices.lock()
-    {
-        *current = Some(prices);
-    }
     if !stated_before_listing(resolved.output_source)
         && let Some(output) = resolved.max_output
     {
@@ -14390,19 +14370,17 @@ struct Totals {
     cache_write_tokens: u64,
     /// Reasoning tokens reported across those requests.
     reasoning_tokens: u64,
-    /// Estimated cost of the turns run since the session started, in
-    /// millionths of a dollar, each priced when it ran. Absent until one is.
-    cost: Option<u64>,
-    /// The share of these totals each helper accounts for, by its label.
-    helpers: BTreeMap<&'static str, HelperTotals>,
     /// The main requests of this session, by the model that served them.
     by_model: BTreeMap<String, ModelTotals>,
     /// The helper requests of this session, by model and helper label.
     helper_models: BTreeMap<String, ModelTotals>,
+    /// Requests made before the session was resumed. The log keeps their tokens
+    /// but not their model, so they can never be priced.
+    earlier: u64,
 }
 
 /// What one model has used in a session.
-#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
 struct ModelTotals {
     /// Requests made.
     requests: u64,
@@ -14414,13 +14392,19 @@ struct ModelTotals {
     output: u64,
     /// Reasoning tokens reported.
     reasoning: u64,
-    /// Estimated cost in millionths of a dollar. Absent until a request is priced.
-    cost: Option<u64>,
+    /// What those requests cost.
+    tally: Tally,
 }
 
 impl ModelTotals {
     /// Adds one request.
-    fn add(&mut self, usage: &rune_net::stream::Usage, cost: Option<u64>) {
+    fn add(
+        &mut self,
+        provider: &str,
+        model: &str,
+        usage: &rune_net::stream::Usage,
+        cost: Option<u64>,
+    ) {
         self.requests = self.requests.saturating_add(1);
         self.input = self.input.saturating_add(usage.input_tokens.unwrap_or(0));
         self.cached = self
@@ -14430,27 +14414,8 @@ impl ModelTotals {
         self.reasoning = self
             .reasoning
             .saturating_add(usage.reasoning_tokens.unwrap_or(0));
-        if let Some(cost) = cost {
-            self.cost = Some(self.cost.unwrap_or(0).saturating_add(cost));
-        }
+        self.tally.add(provider, model, usage, cost);
     }
-}
-
-/// What one kind of helper request has used in a session.
-#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
-struct HelperTotals {
-    /// Requests made.
-    requests: u64,
-    /// Input tokens reported across those requests.
-    input_tokens: u64,
-    /// Output tokens reported across those requests.
-    output_tokens: u64,
-    /// Prompt-cache reads reported across those requests.
-    cache_read_tokens: u64,
-    /// Prompt-cache writes reported across those requests.
-    cache_write_tokens: u64,
-    /// Estimated cost in millionths of a dollar. Absent until a request is priced.
-    cost: Option<u64>,
 }
 
 impl Totals {
@@ -14494,58 +14459,59 @@ impl Totals {
                 _ => {}
             }
         }
+        let requests = u64::try_from(requests.len()).unwrap_or(u64::MAX);
         Self {
-            requests: u64::try_from(requests.len()).unwrap_or(u64::MAX),
+            requests,
+            earlier: requests,
             input_tokens: state.usage.input_tokens,
             output_tokens: state.usage.output_tokens,
             ..Self::default()
         }
     }
 
-    /// Adds one main request to the row of the model that served it.
-    fn record_model(&mut self, model: &str, usage: &rune_net::stream::Usage, cost: Option<u64>) {
+    /// Returns what the session has cost, as far as it is known.
+    fn cost(&self) -> Cost {
+        let earlier = Cost {
+            known: None,
+            unpriced: self.earlier,
+        };
         self.by_model
-            .entry(model.to_owned())
-            .or_default()
-            .add(usage, cost);
+            .values()
+            .chain(self.helper_models.values())
+            .fold(earlier, |cost, row| cost.plus(row.tally.cost()))
     }
 
-    /// Adds one helper request to the session's totals and to its own label.
-    fn record_helper(
+    /// Prices the requests that were made before their price was known.
+    fn settle(&mut self, prices: &crate::spend::PriceBook) {
+        for row in self
+            .by_model
+            .values_mut()
+            .chain(self.helper_models.values_mut())
+        {
+            row.tally
+                .settle(|provider, model, usage, at| prices.cost(provider, model, usage, at));
+        }
+    }
+
+    /// Adds one turn's usage, or one helper's under its label, to the totals and
+    /// to the row of the model that served it.
+    ///
+    /// A provider that reports no count leaves that field as it was rather than
+    /// adding zero, so an absent figure does not look like a measured zero.
+    fn record(
         &mut self,
-        label: &'static str,
+        label: Option<&'static str>,
+        provider: &str,
         model: &str,
         usage: &rune_net::stream::Usage,
         cost: Option<u64>,
     ) {
-        fn add(total: &mut u64, value: Option<u64>) {
-            *total = total.saturating_add(value.unwrap_or(0));
+        match label {
+            Some(label) => self.helper_models.entry(format!("{model} ({label})")),
+            None => self.by_model.entry(model.to_owned()),
         }
-        fn add_cost(total: &mut Option<u64>, cost: u64) {
-            *total = Some(total.unwrap_or(0).saturating_add(cost));
-        }
-        self.helper_models
-            .entry(format!("{model} ({label})"))
-            .or_default()
-            .add(usage, cost);
-        self.record(usage);
-        let helper = self.helpers.entry(label).or_default();
-        helper.requests = helper.requests.saturating_add(1);
-        add(&mut helper.input_tokens, usage.input_tokens);
-        add(&mut helper.output_tokens, usage.output_tokens);
-        add(&mut helper.cache_read_tokens, usage.cache_read_tokens);
-        add(&mut helper.cache_write_tokens, usage.cache_write_tokens);
-        if let Some(cost) = cost {
-            add_cost(&mut helper.cost, cost);
-            add_cost(&mut self.cost, cost);
-        }
-    }
-
-    /// Adds one turn's usage.
-    ///
-    /// A provider that reports no count leaves that field as it was rather than
-    /// adding zero, so an absent figure does not look like a measured zero.
-    fn record(&mut self, usage: &rune_net::stream::Usage) {
+        .or_default()
+        .add(provider, model, usage, cost);
         self.requests = self.requests.saturating_add(1);
         if let Some(value) = usage.input_tokens {
             self.input_tokens = self.input_tokens.saturating_add(value);
@@ -16843,15 +16809,15 @@ mod tests {
         });
         host.context = ExecutionContext::new(workspace);
         host.permission_settings.experiments.overlay = rune_core::experiment::OverlaySwitch::On;
-        host.set_model("deepseek-chat", None, None, None);
+        host.set_model("deepseek-chat", None, None);
         host.rebuild_prefix();
         let first = host.instructions();
         assert!(first.contains("Never write a tool call as text"), "{first}");
 
-        host.set_model("deepseek-reasoner", None, None, None);
+        host.set_model("deepseek-reasoner", None, None);
         assert_eq!(host.instructions(), first);
 
-        host.set_model("claude-sonnet-5-5", None, None, None);
+        host.set_model("claude-sonnet-5-5", None, None);
         let switched = host.instructions();
         let stable = &switched[..host.stable_instructions_len()];
         assert!(
@@ -16864,8 +16830,8 @@ mod tests {
         let mut quiet = test_host();
         quiet.usage_paths = host.usage_paths.clone();
         quiet.instructions = Mutex::new("Kept prefix".to_owned());
-        quiet.set_model("deepseek-chat", None, None, None);
-        quiet.set_model("claude-sonnet-5-5", None, None, None);
+        quiet.set_model("deepseek-chat", None, None);
+        quiet.set_model("claude-sonnet-5-5", None, None);
         assert_eq!(quiet.instructions(), "Kept prefix");
     }
 
@@ -21909,7 +21875,7 @@ mod tests {
     fn switching_the_model_changes_what_the_session_sends() {
         let host = test_host();
         assert_eq!(host.model(), "test");
-        host.set_model("other/model", None, None, None);
+        host.set_model("other/model", None, None);
         assert_eq!(host.model(), "other/model");
     }
 
@@ -21973,20 +21939,20 @@ mod tests {
         let before = host
             .context_limit
             .load(std::sync::atomic::Ordering::Relaxed);
-        host.set_model("small", None, None, None);
+        host.set_model("small", None, None);
         assert_eq!(
             host.context_limit
                 .load(std::sync::atomic::Ordering::Relaxed),
             before
         );
-        host.set_model("large", Some(1_000_000), None, None);
+        host.set_model("large", Some(1_000_000), None);
         assert_eq!(
             host.context_limit
                 .load(std::sync::atomic::Ordering::Relaxed),
             1_000_000
         );
         // A zero means nothing is known, not a window of nothing.
-        host.set_model("zero", Some(0), None, None);
+        host.set_model("zero", Some(0), None);
         assert_eq!(
             host.context_limit
                 .load(std::sync::atomic::Ordering::Relaxed),
@@ -21997,7 +21963,7 @@ mod tests {
     #[test]
     fn the_status_command_names_the_model_in_effect() {
         let host = test_host();
-        host.set_model("picked/model", None, None, None);
+        host.set_model("picked/model", None, None);
         let info = host.info("chat_completions", "https://example.invalid/v1");
         let rendered = render_status(&info);
         assert!(rendered.contains("picked/model"), "{rendered}");
@@ -22215,19 +22181,17 @@ mod tests {
             render_cost(&test_info_with(totals.clone())),
             "no requests have been made in this session yet"
         );
-        totals.record(&rune_net::stream::Usage {
-            input_tokens: Some(1200),
-            output_tokens: Some(450),
-            ..rune_net::stream::Usage::default()
-        });
-        totals.record(&rune_net::stream::Usage {
-            input_tokens: None,
-            output_tokens: Some(50),
-            ..rune_net::stream::Usage::default()
-        });
+        for (input_tokens, output_tokens) in [(Some(1200), Some(450)), (None, Some(50))] {
+            let usage = rune_net::stream::Usage {
+                input_tokens,
+                output_tokens,
+                ..rune_net::stream::Usage::default()
+            };
+            totals.record(None, "p", "m", &usage, None);
+        }
         let rendered = render_cost(&test_info_with(totals));
         assert!(
-            rendered.starts_with("spent - this session (2 requests, 1.2k in, 500 out)"),
+            rendered.starts_with("cost unknown this session (2 requests, 1.2k in, 500 out)"),
             "{rendered}"
         );
     }
@@ -22407,7 +22371,8 @@ mod tests {
         host.absorb_helper_usage();
         let rendered = render_cost(&host.info("p", "e"));
         assert!(
-            rendered.starts_with("spent - this session (6 requests, 66 in, 42 out)\nhelpers\n"),
+            rendered
+                .starts_with("cost unknown this session (6 requests, 66 in, 42 out)\nhelpers\n"),
             "{rendered}"
         );
         assert!(
@@ -22419,11 +22384,16 @@ mod tests {
     #[test]
     fn helper_usage_appears_under_its_label_in_cost() {
         let host = test_host();
-        host.record_usage(&rune_net::stream::Usage {
-            input_tokens: Some(1_000),
-            output_tokens: Some(100),
-            ..rune_net::stream::Usage::default()
-        });
+        host.charge(
+            HelperKind::Main,
+            "m",
+            &rune_net::stream::Usage {
+                input_tokens: Some(1_000),
+                output_tokens: Some(100),
+                ..rune_net::stream::Usage::default()
+            },
+            1,
+        );
         let usage = |input, output| rune_net::stream::Usage {
             input_tokens: Some(input),
             output_tokens: Some(output),
@@ -22445,11 +22415,12 @@ mod tests {
         });
         assert_eq!(
             render_cost(&host.info("p", "e")),
-            "spent - this session (5 requests, 5.0k in, 620 out)\n\
+            "cost unknown this session (5 requests, 5.0k in, 620 out)\n  \
+             m   1 req   in 1.0k  cached 0 (0%)  out 100  reasoning 0   cost unknown\n\
              helpers\n  \
-             eyes (image analysis)   1 req   in 1.5k  cached 0 (0%)  out 90  reasoning 0   -\n  \
-             small (permission review)   2 req   in 500  cached 0 (0%)  out 30  reasoning 0   -\n  \
-             test (compaction)   1 req   in 2.0k  cached 0 (0%)  out 400  reasoning 0   -"
+             eyes (image analysis)   1 req   in 1.5k  cached 0 (0%)  out 90  reasoning 0   cost unknown\n  \
+             small (permission review)   2 req   in 500  cached 0 (0%)  out 30  reasoning 0   cost unknown\n  \
+             test (compaction)   1 req   in 2.0k  cached 0 (0%)  out 400  reasoning 0   cost unknown"
         );
         assert!(host.helper_usage.drain().is_empty());
     }
@@ -22462,16 +22433,18 @@ mod tests {
             output_tokens: Some(10),
             ..rune_net::stream::Usage::default()
         };
-        totals.record_helper("image analysis", "m", &usage, Some(1_500_000));
-        totals.record_helper("image analysis", "m", &usage, Some(500_000));
-        totals.record_helper("permission review", "m", &usage, None);
-        assert_eq!(totals.cost, Some(2_000_000));
+        totals.record(Some("image analysis"), "p", "m", &usage, Some(1_500_000));
+        totals.record(Some("image analysis"), "p", "m", &usage, Some(500_000));
+        totals.record(Some("permission review"), "p", "m", &usage, None);
+        let cost = totals.cost();
+        assert_eq!((cost.known, cost.unpriced), (Some(2_000_000), 1));
         assert_eq!(totals.requests, 3);
         let rendered = render_cost(&test_info_with(totals));
         let dollars = rune_net::models_dev::dollars(2_000_000);
         assert!(
             rendered.starts_with(&format!(
-                "spent ${dollars} this session (3 requests, 300 in, 30 out)\n"
+                "spent at least ${dollars} this session (3 requests, 300 in, 30 out)\n\
+                 no price is known for 1 of these requests\n"
             )),
             "{rendered}"
         );
@@ -22483,7 +22456,7 @@ mod tests {
         );
         assert!(
             rendered.ends_with(
-                "  m (permission review)   1 req   in 100  cached 0 (0%)  out 10  reasoning 0   -"
+                "  m (permission review)   1 req   in 100  cached 0 (0%)  out 10  reasoning 0   cost unknown"
             ),
             "{rendered}"
         );
@@ -22584,6 +22557,34 @@ mod tests {
     }
 
     #[test]
+    fn the_status_row_never_shows_an_unknown_or_tiny_cost_as_nothing() {
+        let host = test_host();
+        let usage = rune_net::stream::Usage {
+            input_tokens: Some(10),
+            ..rune_net::stream::Usage::default()
+        };
+        let review = |cost| {
+            lock_value(&host.totals).record(
+                Some("permission review"),
+                "p",
+                "m",
+                &usage,
+                Some(cost),
+            );
+        };
+        review(40);
+        let tiny = host.status_line_in(200, None);
+        assert!(tiny.contains("<$0.0001"), "{tiny}");
+        // The answer has no price yet, so what the reviewer cost is only a part.
+        host.record_child_usage("unpriced", &usage);
+        let part = host.status_line_in(200, None);
+        assert!(!part.contains('$'), "{part}");
+        review(1_960);
+        let part = host.status_line_in(200, None);
+        assert!(part.contains("at least $0.0020"), "{part}");
+    }
+
+    #[test]
     fn cost_lists_each_model_and_helpers() {
         let mut totals = Totals::default();
         let usage = rune_net::stream::Usage {
@@ -22594,18 +22595,17 @@ mod tests {
             ..rune_net::stream::Usage::default()
         };
         for model in ["alpha", "beta"] {
-            totals.record(&usage);
-            totals.record_model(model, &usage, None);
+            totals.record(None, "p", model, &usage, None);
         }
-        totals.record_helper("permission review", "small", &usage, None);
+        totals.record(Some("permission review"), "p", "small", &usage, None);
         let rendered = render_cost(&test_info_with(totals));
         assert_eq!(
             rendered,
-            "spent - this session (3 requests, 3.0k in, 300 out)\n  \
-             alpha   1 req   in 1.0k  cached 500 (50%)  out 100  reasoning 20   -\n  \
-             beta   1 req   in 1.0k  cached 500 (50%)  out 100  reasoning 20   -\n\
+            "cost unknown this session (3 requests, 3.0k in, 300 out)\n  \
+             alpha   1 req   in 1.0k  cached 500 (50%)  out 100  reasoning 20   cost unknown\n  \
+             beta   1 req   in 1.0k  cached 500 (50%)  out 100  reasoning 20   cost unknown\n\
              helpers\n  \
-             small (permission review)   1 req   in 1.0k  cached 500 (50%)  out 100  reasoning 20   -"
+             small (permission review)   1 req   in 1.0k  cached 500 (50%)  out 100  reasoning 20   cost unknown"
         );
     }
 
@@ -22616,9 +22616,7 @@ mod tests {
             input_tokens: Some(10),
             ..rune_net::stream::Usage::default()
         };
-        totals.record(&usage);
-        totals.record_model("alpha", &usage, Some(250_000));
-        totals.cost = Some(250_000);
+        totals.record(None, "p", "alpha", &usage, Some(250_000));
         let mut info = test_info_with(totals);
         info.spend_limit = Some(1_000_000);
         let rendered = render_cost(&info);
@@ -22663,31 +22661,47 @@ mod tests {
         let state = session_log::inspect(&paths, &id).expect("saved state");
         let host = test_host();
         *host.totals.lock().expect("totals") = Totals::from_saved(&state);
-        host.record_usage(&rune_net::stream::Usage {
-            input_tokens: Some(100),
-            output_tokens: Some(10),
-            ..rune_net::stream::Usage::default()
-        });
+        host.charge(
+            HelperKind::Main,
+            "m",
+            &rune_net::stream::Usage {
+                input_tokens: Some(100),
+                output_tokens: Some(10),
+                ..rune_net::stream::Usage::default()
+            },
+            1,
+        );
         assert_eq!(
             render_cost(&host.info("p", "e")),
-            "spent - this session (4 requests, 700 in, 70 out)"
+            "cost unknown this session (4 requests, 700 in, 70 out)\n  \
+             m   1 req   in 100  cached 0 (0%)  out 10  reasoning 0   cost unknown"
         );
     }
 
     #[test]
     fn usage_from_a_turn_is_added_to_the_session_total() {
         let host = test_host();
-        host.record_usage(&rune_net::stream::Usage {
-            input_tokens: Some(10),
-            output_tokens: Some(4),
-            ..rune_net::stream::Usage::default()
-        });
-        host.record_usage(&rune_net::stream::Usage {
-            input_tokens: Some(5),
-            output_tokens: Some(1),
-            cache_read_tokens: Some(3),
-            ..rune_net::stream::Usage::default()
-        });
+        host.charge(
+            HelperKind::Main,
+            "m",
+            &rune_net::stream::Usage {
+                input_tokens: Some(10),
+                output_tokens: Some(4),
+                ..rune_net::stream::Usage::default()
+            },
+            1,
+        );
+        host.charge(
+            HelperKind::Main,
+            "m",
+            &rune_net::stream::Usage {
+                input_tokens: Some(5),
+                output_tokens: Some(1),
+                cache_read_tokens: Some(3),
+                ..rune_net::stream::Usage::default()
+            },
+            1,
+        );
         let info = host.info("p", "e");
         assert_eq!(info.totals.requests, 2);
         assert_eq!(info.totals.input_tokens, 15);
@@ -25918,10 +25932,16 @@ mod tests {
         let host = test_host();
         assert_eq!(
             set_budget(&host, Some("0.05")),
-            "spend limit set to $0.050000; nothing priced yet"
+            "spend limit set to $0.050000; nothing spent yet"
         );
         assert!(host.check_spend().is_ok());
-        host.totals.lock().expect("totals").cost = Some(60_000);
+        host.totals.lock().expect("totals").record(
+            None,
+            "p",
+            "m",
+            &rune_net::stream::Usage::default(),
+            Some(60_000),
+        );
         let err = host.check_spend().expect_err("over the limit");
         assert_eq!(err.code(), ErrorCode::LimitExceeded);
         assert!(err.message().contains("$0.060000"), "{}", err.message());
@@ -25930,7 +25950,7 @@ mod tests {
         assert!(set_budget(&host, Some("lots")).contains("is not an amount"));
         assert_eq!(
             set_budget(&host, Some("off")),
-            "spend limit removed; $0.060000 spent"
+            "spend limit removed; spent $0.060000"
         );
     }
 
@@ -26256,8 +26276,8 @@ mod tests {
         let host = test_host();
         assert_eq!(cycle_model(&host), NO_MODEL_TO_CYCLE);
         assert_eq!(host.model_name(), "test");
-        host.set_model("deepseek-v4.1-flash", None, None, None);
-        host.set_model("glm-4.6", None, None, None);
+        host.set_model("deepseek-v4.1-flash", None, None);
+        host.set_model("glm-4.6", None, None);
         // Newest first: glm-4.6, deepseek-v4.1-flash, test.
         assert_eq!(cycle_model(&host), "model: deepseek-v4.1-flash");
         // Switching made it the newest, so the key goes back.
@@ -26266,7 +26286,7 @@ mod tests {
             *lock_value(&host.recent_models),
             ["glm-4.6", "deepseek-v4.1-flash", "test"]
         );
-        host.set_model("a", None, None, None);
+        host.set_model("a", None, None);
         assert_eq!(
             lock_value(&host.recent_models).len(),
             RECENT_MODELS,
@@ -28302,7 +28322,10 @@ mod tests {
             goal_judge: std::sync::atomic::AtomicBool::new(false),
             provider_retry: Mutex::new(None),
             context_used: std::sync::atomic::AtomicU64::new(0),
-            prices: Mutex::new(None),
+            prices: crate::spend::PriceBook::new(
+                &Settings::default(),
+                &Paths::resolve(Some("/nonexistent/rune-test"), None, None, None, None),
+            ),
             vision: std::sync::atomic::AtomicBool::new(false),
             tool_images: crate::attachments::ToolImages::default(),
             spend_limit: Mutex::new(None),

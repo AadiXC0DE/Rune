@@ -44,6 +44,11 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - `rune session delete <id>` removes one saved session. `--dry-run` only names it.
 - `verification` can be `unknown`: a command may have changed files that were not
   seen, because the workspace is not a git repository or is too large to compare.
+- Prices and context windows of the models Rune starts on are built in, so the first
+  run knows them: the status row shows a cost, and `rune ask --max-cost` works on a
+  new machine, without a network too.
+- Editor sessions report what the session cost, in `usage_update` and in
+  `_rune/session/state`.
 - `rune session restore --json` gives each change an `action`, `delete` or
   `restore`: what the restore does to the file.
 - A model server on another machine of your own network can be used over plain HTTP:
@@ -152,6 +157,16 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - `provider_order` had no effect on Vercel AI Gateway, which reads it elsewhere.
 - Thinking that a local model wraps in `<think>` tags is shown as thinking. It used to
   open the answer, in `final_output` too.
+- A cost that is not known is called unknown. The status row could show `$0.0000`
+  and `/cost` only what the reviewer spent, because requests made before the price
+  list arrived were left out. They are now priced when it arrives, in `/cost`, the
+  spending limits and `rune usage`; until then `/cost` says `cost unknown` or
+  `at least`, and `unpriced_requests` counts them in `rune ask --json` and
+  `rune usage --json`. `cost_usd` is left out when any part of it is unknown.
+- `rune ask --max-cost` refused to run when no price list had been downloaded. It
+  now downloads the list first.
+- Requests of subagents were missing from a session's cost, and switching models
+  with the model key or an agent profile lost the new model's prices.
 - `context = false` had no effect: `AGENTS.md` and the other instruction files were
   sent anyway. It now keeps them out of `ask`, the terminal and editor sessions.
 - The first search of a large project on Windows was slow, because `grep_files`

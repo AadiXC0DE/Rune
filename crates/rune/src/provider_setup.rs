@@ -19,6 +19,7 @@ pub use rune_net::providers::{dialect_for, endpoint};
 
 use crate::config_edit;
 use crate::config_lines::Edit;
+use crate::model_limits::LimitSource;
 
 /// Endpoint used when a provider is connected without one given.
 ///
@@ -571,12 +572,11 @@ pub fn fetch_catalog_quickly(
     Ok(catalog)
 }
 
-/// Fills in sizes and prices from the cached catalog, never the network.
+/// Fills in sizes and prices from what is on this machine, never the network.
 pub fn enrich_from_cache(settings: &Settings, paths: &Paths, models: &mut [ModelMetadata]) {
-    let limits = rune_net::models_dev::catalog_key(settings.provider.as_str())
-        .and_then(|key| read_cached_limits(&paths.models_cache_file(), key));
-    if let Some(limits) = limits {
-        fill_in(&limits, models);
+    if let Some(key) = rune_net::models_dev::catalog_key(settings.provider.as_str()) {
+        let cached = read_cached_limits(&paths.models_cache_file(), key);
+        fill_in(cached.as_ref(), key, models);
     }
 }
 
@@ -727,23 +727,31 @@ pub fn enrich_with_capacity(settings: &Settings, paths: &Paths, catalog: &mut Ca
     let Some(key) = rune_net::models_dev::catalog_key(&provider_name) else {
         return;
     };
-    let Some(limits) = fetch_provider_limits(settings, paths, key, MODELS_DEV_TIMEOUT) else {
-        return;
-    };
-    fill_in(&limits, &mut catalog.models);
+    let published = fetch_provider_limits(settings, paths, key, MODELS_DEV_TIMEOUT);
+    fill_in(published.as_ref(), key, &mut catalog.models);
 }
 
-/// Copies what the published catalog says about each model into what its
-/// endpoint left unsaid.
-fn fill_in(limits: &rune_net::models_dev::ProviderLimits, models: &mut [ModelMetadata]) {
+/// Copies what is published about each model into what its endpoint left
+/// unsaid: from the catalog, or else from the table in this binary.
+fn fill_in(
+    published: Option<&rune_net::models_dev::ProviderLimits>,
+    key: &str,
+    models: &mut [ModelMetadata],
+) {
+    let built_in = rune_net::models_dev::built_in(key);
     for model in models {
-        let Some(limit) = limits.get(&model.id) else {
+        let from = |limits: Option<&rune_net::models_dev::ProviderLimits>, source| {
+            Some((limits?.get(&model.id)?, source))
+        };
+        let Some((limit, source)) = from(published, "models.dev:limit.context")
+            .or_else(|| from(built_in.as_ref(), "built_in:limit.context"))
+        else {
             continue;
         };
         if model.context_window.is_none() {
             model.context_window = limit.context;
             if limit.context.is_some() {
-                model.context_source = Some("models.dev:limit.context".to_owned());
+                model.context_source = Some(source.to_owned());
             }
         }
         if model.max_output_tokens.is_none() {
@@ -810,15 +818,57 @@ fn fetch_provider_limits(
     Some(limits)
 }
 
-/// Returns the published prices of the configured model from the cache alone.
+/// Returns what is published about a model without reaching the network, and
+/// where it was found: the cached catalog, or else the table in this binary.
+pub fn published(
+    settings: &Settings,
+    paths: &Paths,
+    model: &str,
+) -> Option<(rune_net::models_dev::Limits, LimitSource)> {
+    let key = rune_net::models_dev::catalog_key(settings.provider.as_str())?;
+    if let Some(limits) =
+        read_cached_limits(&paths.models_cache_file(), key).and_then(|cached| cached.get(model))
+    {
+        return Some((limits, LimitSource::Catalog));
+    }
+    let limits = rune_net::models_dev::built_in(key)?.get(model)?;
+    Some((limits, LimitSource::BuiltIn))
+}
+
+/// Returns the prices of the configured model, as [`prices_of`] does.
+pub fn cached_prices(settings: &Settings, paths: &Paths) -> Option<rune_net::models_dev::Prices> {
+    prices_of(settings, paths, &settings.model)
+}
+
+/// Returns the configured model's prices, downloading the catalog when nothing
+/// on this machine states them.
+///
+/// For a caller that cannot go on without a price. Absent offline, with the
+/// catalog turned off, and for a model the catalog does not list.
+pub fn find_prices(settings: &Settings, paths: &Paths) -> Option<rune_net::models_dev::Prices> {
+    cached_prices(settings, paths).or_else(|| {
+        rune_net::models_dev::catalog_key(settings.provider.as_str())?;
+        if settings.offline || !settings.model_catalog {
+            return None;
+        }
+        download_catalog(paths, MODELS_DEV_TIMEOUT).ok()?;
+        cached_prices(settings, paths)
+    })
+}
+
+/// Returns the prices of a model of the configured provider.
 ///
 /// Never reaches the network, so a caller on the request path can price a run
-/// without delaying it. Absent when nothing has been cached yet or the catalog
-/// does not describe the provider or model.
-pub fn cached_prices(settings: &Settings, paths: &Paths) -> Option<rune_net::models_dev::Prices> {
+/// without delaying it. Absent when nothing states them: the configuration, the
+/// cached catalog, or the table in this binary.
+pub fn prices_of(
+    settings: &Settings,
+    paths: &Paths,
+    model: &str,
+) -> Option<rune_net::models_dev::Prices> {
     // Prices declared for the model come first: they exist for endpoints the
     // catalog does not price, or prices it has wrong.
-    if let Some(declared) = settings.model_prices() {
+    if let Some(declared) = settings.prices_declared_for(model) {
         return Some(rune_net::models_dev::Prices {
             input: declared.input,
             output: declared.output,
@@ -828,21 +878,14 @@ pub fn cached_prices(settings: &Settings, paths: &Paths) -> Option<rune_net::mod
             schedule: None,
         });
     }
-    let key = rune_net::models_dev::catalog_key(&settings.provider.to_string())?;
-    read_cached_limits(&paths.models_cache_file(), key)?
-        .get(&settings.model)?
-        .prices
+    published(settings, paths, model)?.0.prices
 }
 
-/// Returns whether the configured model takes images, from the cache alone.
+/// Returns whether the configured model takes images, without the network.
 ///
-/// Absent when nothing has been cached yet or the catalog does not list the
-/// model's inputs.
+/// Absent when nothing published on this machine lists the model's inputs.
 pub fn cached_vision(settings: &Settings, paths: &Paths) -> Option<bool> {
-    let key = rune_net::models_dev::catalog_key(&settings.provider.to_string())?;
-    read_cached_limits(&paths.models_cache_file(), key)?
-        .get(&settings.model)?
-        .vision
+    published(settings, paths, &settings.model)?.0.vision
 }
 
 /// What shell commands receive beyond the minimal environment: the configured

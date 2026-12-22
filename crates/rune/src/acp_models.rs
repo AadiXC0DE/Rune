@@ -8,6 +8,7 @@ use rune_session::usage::HelperKind;
 
 use crate::helper_usage::HelperUsage;
 use crate::provider_setup::CompatSource;
+use crate::spend::PriceBook;
 
 /// Describes models from the settings and the cached catalog, exactly as `ask`
 /// and the terminal do.
@@ -17,6 +18,7 @@ pub struct ConfiguredModels {
     compat: CompatSource,
     /// Requests made outside a turn's own, waiting to be counted.
     helpers: HelperUsage,
+    prices: PriceBook,
 }
 
 impl ConfiguredModels {
@@ -28,6 +30,7 @@ impl ConfiguredModels {
             paths: paths.clone(),
             compat: CompatSource::from_settings(settings),
             helpers,
+            prices: PriceBook::new(settings, paths),
         }
     }
 }
@@ -42,6 +45,11 @@ impl Models for ConfiguredModels {
             context_window: limits.context_window,
             max_output: limits.max_output,
         }
+    }
+
+    fn cost(&self, model: &str, usage: &Usage, at: jiff::Timestamp) -> Option<u64> {
+        self.prices
+            .cost(self.settings.provider.as_str(), model, usage, at)
     }
 
     fn served_window(
@@ -69,9 +77,11 @@ impl Models for ConfiguredModels {
                 .map(|(kind, model, usage)| (kind, model, usage, 1)),
         );
         for (kind, model, usage, requests) in finished {
-            let cost = crate::helper_usage::cost(&self.settings, &self.paths, &model, &usage);
+            let provider = &self.settings.provider;
+            let cost = self.prices.cost_now(provider.as_str(), &model, &usage);
             if let Err(err) = crate::helper_usage::append_to_ledger(
                 &self.paths,
+                provider,
                 kind,
                 &model,
                 &usage,

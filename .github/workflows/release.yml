@@ -15,6 +15,20 @@ permissions:
   contents: read
 
 jobs:
+  # A price that changed since the table was written does not stop the build: the
+  # draft is published by hand, and a red job here says to refresh it first.
+  prices:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the pinned toolchain
+        run: rustup show
+
+      - name: Check the built-in prices against the public catalog
+        run: cargo xtask prices --check
+
   macos:
     runs-on: macos-latest
     timeout-minutes: 25

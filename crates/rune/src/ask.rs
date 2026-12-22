@@ -22,6 +22,7 @@ use rune_core::config::{Layer, Settings};
 use rune_core::error::{ErrorCode, ErrorDetail, Result, RuneError};
 use rune_core::id::SessionId;
 use rune_core::paths::Paths;
+use rune_net::cost::{Cost, Tally};
 use rune_net::message::{ContentPart, ToolSpec};
 use rune_net::provider::Provider;
 use rune_net::stream::{FinishReason, Usage};
@@ -397,22 +398,13 @@ enum JsonlEvent<'a> {
 struct HelperSpend {
     /// Usage of each helper, by its name in the JSON result.
     by_helper: std::collections::BTreeMap<String, Usage>,
-    /// Helper usage served by the run's own model, priced with its steps.
-    same_model: Usage,
-    /// Priced helper requests served by another model, in millionths of a dollar.
-    other_models_cost: u64,
 }
 
 impl HelperSpend {
     /// Adds one request.
-    fn add(&mut self, label: &str, usage: &Usage, cost: Option<u64>, same_model: bool) {
+    fn add(&mut self, label: &str, usage: &Usage) {
         let helper = self.by_helper.entry(label.replace(' ', "_")).or_default();
         *helper = helper.merge_sum(*usage);
-        if same_model {
-            self.same_model = self.same_model.merge_sum(*usage);
-        } else if let Some(cost) = cost {
-            self.other_models_cost = self.other_models_cost.saturating_add(cost);
-        }
     }
 
     /// Returns what every helper used.
@@ -693,10 +685,14 @@ pub struct JsonResult {
     /// happened, so text written between calls keeps its place.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub narration: Vec<NarrationReport>,
-    /// Estimated cost in US dollars as a decimal string, from the published
-    /// prices of a cached model catalog. Absent when no price is known.
+    /// Estimated cost in US dollars as a decimal string, from the declared or
+    /// published prices. Absent when any request's cost is unknown, so it is
+    /// always the whole.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<String>,
+    /// Requests whose cost is unknown.
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub unpriced_requests: u64,
     /// The last request's estimated tokens by part, with `--context-report`.
     /// Absent when no request was built.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -930,6 +926,7 @@ impl JsonResult {
             repaired_calls: 0,
             narration: Vec::new(),
             cost_usd: None,
+            unpriced_requests: 0,
             context: None,
             experiment: None,
             verification: None,
@@ -1146,8 +1143,8 @@ struct AskHost<'a> {
     step_cap: Option<u64>,
     /// The request `prepare_request` serialized, for the loop to send.
     encoded_request: std::sync::Mutex<Option<String>>,
-    /// Prices of the model, when known, to estimate what the run spends.
-    prices: Option<rune_net::models_dev::Prices>,
+    /// Prices, to estimate what the run spends.
+    prices: crate::spend::PriceBook,
     /// Notes the harness added, counted by kind.
     notes: std::sync::Mutex<std::collections::BTreeMap<&'static str, u32>>,
     /// What the harness did, counted for the JSON result.
@@ -1156,9 +1153,8 @@ struct AskHost<'a> {
     vision: bool,
     /// Images tools returned, carried into every request.
     tool_images: crate::attachments::ToolImages,
-    /// Estimated spend so far in millionths of a dollar; unknown until a
-    /// priced response arrives.
-    spent: std::sync::Mutex<Option<u64>>,
+    /// What every request of the run has cost so far.
+    spent: std::sync::Mutex<Tally>,
     /// Spending limit in millionths of a dollar.
     spend_limit: Option<u64>,
     /// Calls of the current step that have a `tool_call` record.
@@ -1360,16 +1356,18 @@ impl AskHost<'_> {
             let Some(label) = crate::helper_usage::label(kind) else {
                 continue;
             };
-            let cost = crate::helper_usage::cost(self.settings, self.paths, &model, &usage);
-            lock(&self.helper_spend).add(label, &usage, cost, model == self.settings.model);
-            if let Some(cost) = cost {
-                let mut spent = lock(&self.spent);
-                *spent = Some(spent.unwrap_or(0).saturating_add(cost));
-            }
+            let cost = self.add_spend(&model, &usage);
+            lock(&self.helper_spend).add(label, &usage);
             self.log(|log| log.usage(&usage));
-            if let Err(err) =
-                crate::helper_usage::append_to_ledger(self.paths, kind, &model, &usage, 1, cost)
-            {
+            if let Err(err) = crate::helper_usage::append_to_ledger(
+                self.paths,
+                &self.settings.provider,
+                kind,
+                &model,
+                &usage,
+                1,
+                cost,
+            ) {
                 let _ = writeln!(std::io::stderr(), "usage was not recorded: {err}");
             }
         }
@@ -1385,9 +1383,11 @@ impl AskHost<'_> {
     ///
     /// A ledger write must not end a run, so a failure is only reported.
     fn record_in_ledger(&self, model: &str, usage: &Usage, requests: u64) {
-        let cost = crate::helper_usage::cost(self.settings, self.paths, model, usage);
+        let provider = &self.settings.provider;
+        let cost = self.prices.cost_now(provider.as_str(), model, usage);
         if let Err(err) = crate::helper_usage::append_to_ledger(
             self.paths,
+            provider,
             rune_session::usage::HelperKind::Main,
             model,
             usage,
@@ -1398,12 +1398,19 @@ impl AskHost<'_> {
         }
     }
 
-    /// Adds one request's cost to the run's spend.
-    fn add_spend(&self, usage: &Usage) {
-        if let Some(cost) = self.step_cost(usage) {
-            let mut spent = lock(&self.spent);
-            *spent = Some(spent.unwrap_or(0).saturating_add(cost));
-        }
+    /// Adds one request's estimated cost to the run's spend and returns it.
+    fn add_spend(&self, model: &str, usage: &Usage) -> Option<u64> {
+        let provider = self.settings.provider.as_str();
+        let cost = self.prices.cost_now(provider, model, usage);
+        lock(&self.spent).add(provider, model, usage, cost);
+        cost
+    }
+
+    /// Returns what the run has cost, pricing what had no price before.
+    fn spend(&self) -> Cost {
+        let mut spent = lock(&self.spent);
+        spent.settle(|provider, model, usage, at| self.prices.cost(provider, model, usage, at));
+        spent.cost()
     }
 }
 
@@ -1464,7 +1471,7 @@ impl Host for AskHost<'_> {
 
     fn record_judge_usage(&self, usage: &Usage) {
         self.main_usage.add(*usage);
-        self.add_spend(usage);
+        self.add_spend(&self.settings.model, usage);
         self.log(|log| log.usage(usage));
     }
 
@@ -1577,7 +1584,7 @@ impl Host for AskHost<'_> {
         self.tool_images.hydrate(plan);
         self.absorb_helper_usage();
         // Checked before compacting, whose summary request costs money too.
-        crate::spend::check(*lock(&self.spent), self.spend_limit, "run").map_err(|err| {
+        crate::spend::check(self.spend().known, self.spend_limit, "run").map_err(|err| {
             err.with_hint("raise it with --max-cost, or with session_spend_cents")
         })?;
         let served =
@@ -1640,7 +1647,7 @@ impl Host for AskHost<'_> {
         let mut total = lock(&self.child_usage);
         *total = total.merge_sum(*usage);
         drop(total);
-        self.add_spend(usage);
+        self.add_spend(model, usage);
     }
 
     fn tool_attachments(&self, result: &turn::CallResult) -> Vec<ContentPart> {
@@ -1682,7 +1689,8 @@ impl Host for AskHost<'_> {
     }
 
     fn step_cost(&self, usage: &Usage) -> Option<u64> {
-        rune_net::models_dev::cost_of(self.prices, usage, rune_net::transport::now_timestamp())
+        self.prices
+            .cost_now(self.settings.provider.as_str(), &self.settings.model, usage)
     }
 
     fn conversation(&self) -> Option<String> {
@@ -1768,7 +1776,7 @@ impl Host for AskHost<'_> {
 
     fn observe_response(&self, outcome: &StreamOutcome) {
         self.main_usage.add(outcome.usage);
-        self.add_spend(&outcome.usage);
+        self.add_spend(&self.settings.model, &outcome.usage);
         {
             let mut counters = lock(&self.counters);
             if counters.first_input_tokens.is_none() {
@@ -2141,9 +2149,26 @@ pub fn run(
         );
     }
 
+    // A spending limit cannot be kept without prices, so only then does the run
+    // wait for the published list, and only when nothing here states them.
+    // A gateway that says what it charged needs no price list to be stopped.
+    let billed = compat.resolve(&settings.model).0.billed_cost;
+    if options.max_cost_cents.is_some()
+        && !billed
+        && crate::provider_setup::find_prices(settings, paths).is_none()
+    {
+        return Err(RuneError::invalid_field(
+            "--max-cost",
+            format!(
+                "`--max-cost` needs prices for `{}`, and none are known",
+                settings.model
+            ),
+        )
+        .with_hint("declare prices for the model under [models.<provider>] in config.toml; the published list was not reached or does not have it"));
+    }
     crate::provider_setup::refresh_catalog_in_background(settings, paths);
-    // Read from configuration and the cache only, so a run never waits on the
-    // network for its limits.
+    // Read from configuration and what is on this machine only, so a run never
+    // waits on the network for its limits.
     let model_limits = crate::model_limits::resolve(settings, paths, &settings.model, None);
 
     let attachments = crate::attachments::Attachments::read(&options.images)?;
@@ -2156,19 +2181,6 @@ pub fn run(
             Budget::Bounded(cents),
             Layer::CommandLine,
         )?;
-    }
-    let prices = crate::provider_setup::cached_prices(settings, paths);
-    // A gateway that says what it charged needs no price list to be stopped.
-    let billed = compat.resolve(&settings.model).0.billed_cost;
-    if options.max_cost_cents.is_some() && prices.is_none() && !billed {
-        return Err(RuneError::invalid_field(
-            "--max-cost",
-            format!(
-                "`--max-cost` needs prices for `{}`, and none are known",
-                settings.model
-            ),
-        )
-        .with_hint("declare prices for the model under [models.<provider>] in config.toml, or run rune models once while online to cache the catalog"));
     }
     let spend_limit = limits
         .get(LimitName::SessionSpendCents)
@@ -2509,12 +2521,12 @@ pub fn run(
         child_usage: std::sync::Mutex::new(Usage::default()),
         step_cap,
         encoded_request: std::sync::Mutex::new(None),
-        prices,
+        prices: crate::spend::PriceBook::new(settings, paths),
         notes: std::sync::Mutex::new(std::collections::BTreeMap::new()),
         counters: std::sync::Mutex::new(RunCounters::default()),
         vision: crate::provider_setup::cached_vision(settings, paths).unwrap_or(false),
         tool_images: crate::attachments::ToolImages::default(),
-        spent: std::sync::Mutex::new(None),
+        spent: std::sync::Mutex::default(),
         spend_limit,
         announced: std::sync::Mutex::new(std::collections::BTreeSet::new()),
         checkpoints: match log.as_ref().filter(|_| options.checkpoints) {
@@ -2672,10 +2684,7 @@ pub fn run(
         .usage
         .merge_sum(helpers.total())
         .merge_sum(child_usage);
-    let priced_at_run_rates = outcome
-        .usage
-        .merge_sum(helpers.same_model)
-        .merge_sum(child_usage);
+    let cost = host.spend();
     // A turn that failed after a completed request still reports its usage,
     // steps and calls, with the failure as the error.
     let error = if let Some(error) = outcome.error.clone() {
@@ -2776,13 +2785,8 @@ pub fn run(
         tool_calls,
         repaired_calls: outcome.repaired_calls,
         narration,
-        cost_usd: rune_net::models_dev::cost_of(
-            crate::provider_setup::cached_prices(settings, paths),
-            &priced_at_run_rates,
-            rune_net::transport::now_timestamp(),
-        )
-        .map(|cost| cost.saturating_add(helpers.other_models_cost))
-        .map(rune_net::models_dev::dollars),
+        cost_usd: cost.whole().map(rune_net::models_dev::dollars),
+        unpriced_requests: cost.unpriced,
         context: lock(&host.last_plan).take().and_then(|plan| {
             rune_agent::tokens::context_breakdown(
                 host.dialect(),
@@ -3712,6 +3716,7 @@ mod tests {
             repaired_calls: 0,
             narration: Vec::new(),
             cost_usd: None,
+            unpriced_requests: 0,
             context: None,
             experiment: None,
             verification: Some("not_applicable"),
@@ -3741,12 +3746,10 @@ mod tests {
             ..Usage::default()
         };
         let mut spend = HelperSpend::default();
-        spend.add("compaction", &usage(100), None, true);
-        spend.add("image analysis", &usage(20), Some(7), false);
-        spend.add("image analysis", &usage(30), Some(5), false);
+        spend.add("compaction", &usage(100));
+        spend.add("image analysis", &usage(20));
+        spend.add("image analysis", &usage(30));
         assert_eq!(spend.total().input_tokens, Some(150));
-        assert_eq!(spend.same_model.input_tokens, Some(100));
-        assert_eq!(spend.other_models_cost, 12);
 
         let mut result =
             JsonResult::failure("m", "auto", &RuneError::new(ErrorCode::Internal, "x"), 1);

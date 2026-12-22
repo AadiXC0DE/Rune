@@ -160,7 +160,7 @@ impl Models {
             used: connections.used().to_vec(),
             current: host.model_name(),
             current_window: (window > 0).then_some(window),
-            current_prices: *lock_value(&host.prices),
+            current_prices: host.prices.prices(host.provider_name(), &host.model_name()),
         }
     }
 
@@ -735,12 +735,7 @@ fn use_here(
     // than a number invented for it.
     *lock_value(&host.model_vision) = known_vision(entry);
     let resolved = crate::model_limits::resolve(&config.settings, &config.paths, chosen, entry);
-    host.set_model(
-        chosen,
-        resolved.context_window,
-        resolved.max_output,
-        entry.and_then(|model| model.prices),
-    );
+    host.set_model(chosen, resolved.context_window, resolved.max_output);
     // Written after the change takes effect, so a failed write cannot leave the
     // session on a model the file does not name.
     let selection = provider_setup::Selection {

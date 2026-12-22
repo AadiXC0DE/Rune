@@ -8,7 +8,7 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use rune_core::config::Settings;
+use rune_core::config::Provider;
 use rune_core::error::Result;
 use rune_core::paths::Paths;
 use rune_net::stream::{ProviderEvent, Usage};
@@ -70,22 +70,11 @@ pub const fn label(kind: HelperKind) -> Option<&'static str> {
     }
 }
 
-/// Prices one helper request at the rates of the model that served it.
-#[must_use]
-pub fn cost(settings: &Settings, paths: &Paths, model: &str, usage: &Usage) -> Option<u64> {
-    let mut priced = settings.clone();
-    model.clone_into(&mut priced.model);
-    rune_net::models_dev::cost_of(
-        crate::provider_setup::cached_prices(&priced, paths),
-        usage,
-        rune_net::transport::now_timestamp(),
-    )
-}
-
 /// Appends what `requests` requests to one model used to the usage ledger.
 /// Nothing is written for none.
 pub fn append_to_ledger(
     paths: &Paths,
+    provider: &Provider,
     kind: HelperKind,
     model: &str,
     usage: &Usage,
@@ -97,6 +86,7 @@ pub fn append_to_ledger(
     }
     let mut record = UsageRecord::new(now_ms(), model, kind);
     record.request_count = requests;
+    record.provider = Some(provider.to_string());
     record.total_cost = cost.map(rune_net::models_dev::dollars);
     record.input_tokens = usage.input_tokens;
     record.output_tokens = usage.output_tokens;
@@ -260,6 +250,7 @@ mod tests {
         );
         append_to_ledger(
             &paths,
+            &Provider::Anthropic,
             HelperKind::Compaction,
             "m",
             &Usage {
@@ -270,12 +261,21 @@ mod tests {
             Some(1_500_000),
         )
         .expect("append");
-        append_to_ledger(&paths, HelperKind::Main, "m", &Usage::default(), 0, None)
-            .expect("nothing to write");
+        append_to_ledger(
+            &paths,
+            &Provider::Anthropic,
+            HelperKind::Main,
+            "m",
+            &Usage::default(),
+            0,
+            None,
+        )
+        .expect("nothing to write");
         let read = Ledger::from_paths(&paths).read().expect("read");
         assert_eq!(read.records.len(), 1);
         assert_eq!(read.records[0].request_count, 4);
         assert_eq!(read.records[0].helper, HelperKind::Compaction);
+        assert_eq!(read.records[0].provider.as_deref(), Some("anthropic"));
         assert_eq!(read.records[0].output_tokens, Some(3));
         assert!(read.records[0].total_cost.is_some());
     }

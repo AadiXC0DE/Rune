@@ -11,6 +11,7 @@ use std::process::{Command, ExitCode};
 mod fixture;
 mod live;
 mod macos;
+mod prices;
 mod site;
 mod windows;
 
@@ -147,6 +148,7 @@ fn main() -> ExitCode {
         "verify-web" => verify_web(&extra),
         "fixture" => fixture::run(&extra),
         "live-models" => live::run(&extra),
+        "prices" => workspace_root().and_then(|root| prices::run(&root, &extra)),
         "help" | "--help" | "-h" => {
             print_help();
             Ok(())
@@ -194,6 +196,7 @@ fn print_help() {
     println!(
         "  verify-web  fail unless the generated site and site/demo/rune.wasm match their sources"
     );
+    println!("  prices   refresh the built-in prices and context windows from the public catalog");
     println!("  fixture  copy one traced provider exchange into a conformance fixture");
     println!(
         "  live-models  before a release: one tiny paid request to each model Rune picks itself"
@@ -206,6 +209,7 @@ fn print_help() {
         "  verify-release takes: cargo xtask verify-release <manifest-path> <certificate SHA-1>"
     );
     println!("  benchmark takes: cargo xtask benchmark <executable-path>");
+    println!("  prices takes: cargo xtask prices [--check] [--from <saved catalog>]");
     println!("  fixture takes: cargo xtask fixture <trace-dir> <name> [--pair NNNN]");
     println!("  live-models takes: cargo xtask live-models [--yes] [--only <provider>]...");
     println!();

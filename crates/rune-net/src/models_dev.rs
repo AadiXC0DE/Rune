@@ -274,6 +274,18 @@ pub fn catalog_key(provider: &str) -> Option<&'static str> {
     crate::providers::lookup(provider).and_then(|entry| entry.models_dev_key)
 }
 
+/// Prices and capacity of the models Rune picks by itself, cut from the catalog
+/// by `cargo xtask prices`. Run that when a default model changes and before a
+/// release.
+const BUILT_IN: &str = include_str!("models.json");
+
+/// Returns what this build knows of one provider's models without any download:
+/// its default model and the one that reviews actions.
+#[must_use]
+pub fn built_in(key: &str) -> Option<ProviderLimits> {
+    parse(BUILT_IN, key)
+}
+
 /// Reads the capacity for one provider out of a catalog document.
 ///
 /// Returns `None` when the document is not the shape this reads or the provider

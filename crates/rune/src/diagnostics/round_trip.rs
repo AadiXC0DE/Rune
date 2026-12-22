@@ -168,20 +168,11 @@ pub fn estimate_line(settings: &Settings, paths: &Paths) -> String {
             };
             prices.cost_at(&usage, rune_net::transport::now_timestamp())
         })
-        .map_or_else(
-            || "unknown".to_owned(),
-            |micro| format!("${}", four_places(micro)),
-        );
+        .map_or_else(|| "unknown".to_owned(), rune_net::cost::short_dollars);
     format!(
         "sending 2 short requests to {} ({}); estimated cost {estimate}",
         settings.provider, settings.model
     )
-}
-
-/// Millionths of a dollar as dollars with four decimal places.
-fn four_places(micro: u64) -> String {
-    let hundreds = micro.saturating_add(50) / 100;
-    format!("{}.{:04}", hundreds / 10_000, hundreds % 10_000)
 }
 
 /// Sends one short tool round trip to the configured provider and reports
@@ -741,13 +732,5 @@ mod tests {
         assert_eq!(status(&report, "reachable").1, "failed: connection refused");
         assert_eq!(status(&report, "authenticated").0, Status::NotApplicable);
         assert_eq!(status(&report, "usage reported").0, Status::NotApplicable);
-    }
-
-    #[test]
-    fn the_estimate_has_four_decimal_places() {
-        assert_eq!(four_places(0), "0.0000");
-        assert_eq!(four_places(1_234), "0.0012");
-        assert_eq!(four_places(1_250_049), "1.2500");
-        assert_eq!(four_places(9_999_950), "10.0000");
     }
 }

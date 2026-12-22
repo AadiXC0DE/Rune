@@ -142,7 +142,7 @@ fn reload_from_files(paths: &Paths, workspace: &Utf8Path, chosen: &Selection) ->
 /// The conversation, its log, what can be undone, approvals already given,
 /// running commands and MCP servers all stay. What depends on the provider is
 /// replaced: where and how requests go, the tools and instructions they open
-/// with, the reviewer, the prices and the window. Reasoning another model wrote
+/// with, the reviewer and the window. Reasoning another model wrote
 /// is left out of requests where they are built.
 pub(super) fn arrive(live: &mut Live, to: Destination) -> Result<()> {
     use std::sync::atomic::Ordering;
@@ -201,10 +201,6 @@ pub(super) fn arrive(live: &mut Live, to: Destination) -> Result<()> {
         .store(limits.context_window.unwrap_or_default(), Ordering::Relaxed);
     host.output_limit
         .store(limits.max_output.unwrap_or_default(), Ordering::Relaxed);
-    *lock_value(&host.prices) = listed
-        .as_ref()
-        .and_then(|listed| listed.prices)
-        .or_else(|| crate::provider_setup::cached_prices(&settings, paths));
     *lock_value(&host.model_vision) = known_vision(listed.as_ref());
     host.vision.store(
         listed

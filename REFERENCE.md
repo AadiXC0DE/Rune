@@ -682,9 +682,12 @@ Setting `RUNE_MODEL` to a different identifier discards the configured model's
 declared window. Until the new model's capacity is resolved, configuration
 reports the default 128000-token window.
 
-A model the models.dev catalog does not price can declare its prices, in
-millionths of a dollar per million tokens ($0.28 and $0.42 here). Costs, `/budget`
-and `rune ask --max-cost` then use them:
+A model's prices are the ones you declare, else those in the cached models.dev
+catalog, else the ones built into Rune for the models it starts on, so a first run
+knows them before anything was downloaded. The catalog is fetched in the
+background when it is missing or a day old. You declare prices for a model the
+catalog does not have, or has wrong, in millionths of a dollar per million tokens
+($0.28 and $0.42 here):
 
 ```toml
 [models.chat_completions]
@@ -696,9 +699,10 @@ prices = { input = 280000, output = 420000 }
 
 `rune ask --timeout SECONDS` and `rune ask --max-cost USD` bound a run. Reaching
 either stops it with the steps, usage and answer so far, and an error naming the
-limit; `--max-cost` needs known prices, or a gateway that reports what it charged,
-and checks the spend before each request, so the request that crosses the limit is
-the last.
+limit; `--max-cost` checks the spend before each request, so the request that
+crosses the limit is the last. It needs prices, or a gateway that reports what it
+charged: when no price is known on this machine it downloads the catalog first, and
+fails before the first request if that does not have the model either.
 
 The providers that ship in the table are:
 
@@ -1235,12 +1239,14 @@ one retained record per line in ledger order. `--period <24h|7d|30d>` selects
 the same inclusive time window as the usage report; without it all retained
 records are exported. Each line uses `schema_version: 1`, `created_at_ms`,
 `model`, `helper` (`main`, `permission_review`, or `vision`), and `request_count`.
-Reported token counts and the exact `total_cost` string are included; unreported
-values stay absent and reported zeroes stay zero. No session or provider
-dimensions are inferred. The ledger holds what sessions, `rune ask`, `rune review`,
-`rune bench` and editor sessions used: the main model, the reviewer and other helpers,
-and subagents, also for a turn that failed or was stopped. A record covers the
-requests of one turn to one model. An incomplete ledger tail is omitted with a warning
+`provider` is included where the record has it. Reported token counts and the exact
+`total_cost` string are included; unreported values stay absent and reported zeroes
+stay zero. A request made before its price was known has no `total_cost` here;
+`rune usage` prices it when it can. No session is named. The ledger holds what
+sessions, `rune ask`, `rune review`, `rune bench` and editor sessions used: the main
+model, the reviewer and other helpers, and subagents, also for a turn that failed or
+was stopped. A record covers the requests of one turn to one model. An incomplete
+ledger tail is omitted with a warning
 on stderr; other ledger corruption fails before writing any records. Export
 does not rewrite or lock the ledger. `rune usage --json` remains a summary.
 
@@ -1298,8 +1304,12 @@ remembered and runs only after `y` and then Enter, so a held key never runs it.
 `/fork` copies the conversation into a new
 session and continues there, leaving the earlier session as it was.
 
-When the model's prices are known, each turn's summary line, `/cost`, the status
-row and the usage ledger carry its estimated cost. `/budget <dollars>` sets a
+Each turn's summary line, `/cost`, the status row, `rune usage`, `rune ask --json`
+and editor sessions show the same estimated cost. A request whose price is not
+known is never counted as free: the status row and `/cost` say `cost unknown`, or
+`at least` when only a part of it is known, and the request is priced as soon as
+the catalog arrives. In JSON the amount is left out and `unpriced_requests` counts
+them. `/budget <dollars>` sets a
 spend limit for the session, and `session_spend_cents` in `[limits]` sets one
 for every session: once the turns run so far reach it, the next request is
 refused with `limit_exceeded` until the limit is raised, removed with
@@ -1353,7 +1363,8 @@ capacity. Requests above capacity remain eligible for compaction when the retain
 tail fits with instructions, tool schemas, and the output reserve. A failed summary,
 including one stopped at the token limit, preserves the conversation and stops
 that request with an explicit error. `rune ask` uses the configured
-`context_window`, else the cached models.dev window, else what [the server
+`context_window`, else the cached models.dev window, else the one built in for the
+models Rune starts on, else what [the server
 says it loaded](#the-window-a-local-server-loaded), else 128,000 tokens, as an
 interactive session does, because some servers drop the start of a prompt that
 is too long instead of refusing it. A provider's token count that is too small to
@@ -2152,7 +2163,7 @@ Three more requests round out a session for an embedding program:
 | Request | Parameters | Result |
 | --- | --- | --- |
 | `_rune/session/steer` | `sessionId`, `text` | `{}`; the text reaches the running turn at its next model step. With no turn running it fails with `data.code` `no_turn`, and `session/prompt` is the request to send. |
-| `_rune/session/state` | `sessionId` | `cwd`, `model`, `mode`, `running`, `messages`, `usage` (`inputTokens`, `outputTokens`) |
+| `_rune/session/state` | `sessionId` | `cwd`, `model`, `mode`, `running`, `messages`, `usage` (`inputTokens`, `outputTokens`, and `costUsd` when all of it is known) |
 | `_rune/session/fork` | `sessionId` | A new `sessionId` with its `modes` and `configOptions`, opened from a copy of the saved conversation with the same roots and tools; refused with `data.code` `turn_running` while a turn runs. |
 
 `rune-acp` serves the Agent Client Protocol over stdin and stdout, so an editor
@@ -2309,7 +2320,13 @@ Issues and pull requests are welcome. Before opening a pull request:
 ```sh
 cargo xtask check      # format, lint, and test
 cargo xtask gate       # the above plus the size and startup budgets
+cargo xtask prices     # refresh the built-in prices from the public catalog
 ```
+
+`prices` rewrites `crates/rune-net/src/models.json`, the prices and context windows
+of the models Rune starts on, from models.dev. Run it before a release and when a
+default model changes; with `--check` it writes nothing and fails if the table is
+out of date, which the release workflow does.
 
 `gate` checks formatting and lint first, then the size and startup budgets,
 then the workspace tests. A failed step stops the gate immediately.

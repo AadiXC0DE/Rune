@@ -20,6 +20,8 @@ pub enum LimitSource {
     ConfiguredModel,
     /// The cached published catalog.
     Catalog,
+    /// The table of default models in this binary.
+    BuiltIn,
     /// The smallest request the model rejected as too long in an earlier run.
     Observed,
     /// The endpoint's own model listing.
@@ -43,8 +45,8 @@ pub struct ModelLimits {
 
 /// Resolves the limits of `model` on the configured provider.
 ///
-/// Never reaches the network: the catalog is read from the cache only, and an
-/// endpoint listing is used only when the caller already holds one.
+/// Never reaches the network: what is published is read from the cached catalog
+/// or the table in this binary, and an endpoint listing is used only when the caller already holds one.
 pub fn resolve(
     settings: &Settings,
     paths: &Paths,
@@ -72,10 +74,10 @@ pub fn resolve(
     });
 
     if (context.is_none() || output.is_none())
-        && let Some(cached) = cached(settings, paths, model)
+        && let Some((limits, source)) = crate::provider_setup::published(settings, paths, model)
     {
-        context = context.or_else(|| pick(cached.context, LimitSource::Catalog));
-        output = output.or_else(|| pick(cached.output, LimitSource::Catalog));
+        context = context.or_else(|| pick(limits.context, source));
+        output = output.or_else(|| pick(limits.output, source));
     }
     if context.is_none() {
         context = pick(
@@ -122,12 +124,6 @@ fn configured_entry<'a>(settings: &'a Settings, model: &str) -> Option<&'a Model
         .get(&provider_key(&settings.provider))
         .or_else(|| settings.configured_models.get("default"))
         .filter(|entry| entry.id() == model)
-}
-
-/// Returns the cached catalog record for `model` on this provider.
-fn cached(settings: &Settings, paths: &Paths, model: &str) -> Option<rune_net::models_dev::Limits> {
-    let key = rune_net::models_dev::catalog_key(&settings.provider.to_string())?;
-    crate::provider_setup::read_cached_limits(&paths.models_cache_file(), key)?.get(model)
 }
 
 /// File under the state root holding the observed window bounds.

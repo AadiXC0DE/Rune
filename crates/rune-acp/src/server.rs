@@ -1711,8 +1711,23 @@ impl<W: Write + Send + 'static> TurnHost<W> {
         }
     }
 
+    /// Adds a request to what the session has cost.
+    fn charge(&self, usage: &Usage) {
+        if let Some(models) = &self.server.config.models
+            && let Ok(mut sessions) = self.server.sessions.lock()
+        {
+            sessions.charge(
+                &self.session,
+                &self.config.model,
+                usage,
+                |model, usage, at| models.cost(model, usage, at),
+            );
+        }
+    }
+
     /// Counts a request that summarized the conversation.
     fn count_summary(&self, usage: &Usage) {
+        self.charge(usage);
         if let Some(models) = &self.server.config.models {
             models.used(HelperKind::Compaction, &self.config.model, usage, 1);
         }
@@ -2077,6 +2092,7 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
             used.0 = used.0.merge_sum(outcome.usage);
             used.1 = used.1.saturating_add(1);
         }
+        self.charge(&outcome.usage);
         let (parts, _) = turn::assistant_parts(outcome);
         if parts.is_empty() {
             return;
@@ -2177,10 +2193,17 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
             // The update reports how full the context window is, which is the
             // last request's size rather than the turn's billed total.
             Event::Finished { last_request, .. } => {
+                let cost = self
+                    .server
+                    .sessions
+                    .lock()
+                    .ok()
+                    .and_then(|sessions| sessions.get(&self.session).ok()?.cost());
                 self.server.send(&Message::Notification(usage_update(
                     &self.session,
                     reported_tokens(last_request),
                     self.window(),
+                    cost,
                 )));
             }
             Event::PlanUpdated { update } => {

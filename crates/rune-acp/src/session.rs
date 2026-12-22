@@ -21,7 +21,9 @@ use rune_core::config::{Effort, PermissionMode};
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::id::SessionId;
 use rune_core::paths::Paths;
+use rune_net::cost::Tally;
 use rune_net::message::{ContentPart, Role};
+use rune_net::stream::Usage;
 use rune_policy::decision::Layer;
 use rune_policy::rules::{Rule, RuleSet};
 use rune_session::conversation::history_from_events;
@@ -133,6 +135,10 @@ pub struct Session {
     images: Arc<SessionImages>,
     /// The number of the latest turn begun, zero before the first.
     turn: u64,
+    /// What its requests on this connection cost.
+    spent: Tally,
+    /// Whether it was reopened: its log does not say what came before cost.
+    reopened: bool,
     store: SessionStore,
 }
 
@@ -162,16 +168,32 @@ impl Session {
         self.history.len()
     }
 
-    /// Returns the tokens the session has used, from its saved record.
+    /// Returns the tokens the session has used, from its saved record, and what
+    /// it cost when that is known.
     #[must_use]
     pub fn usage_report(&self) -> Value {
         match self.store.read() {
-            Ok(state) => serde_json::json!({
-                "inputTokens": state.usage.input_tokens,
-                "outputTokens": state.usage.output_tokens,
-            }),
+            Ok(state) => {
+                let mut usage = serde_json::json!({
+                    "inputTokens": state.usage.input_tokens,
+                    "outputTokens": state.usage.output_tokens,
+                });
+                if let Some(cost) = self.cost() {
+                    usage["costUsd"] = rune_net::models_dev::dollars(cost).into();
+                }
+                usage
+            }
             Err(_) => Value::Null,
         }
+    }
+
+    /// Returns what the whole session cost, in millionths of a dollar.
+    ///
+    /// Absent while any part of it is unknown: a client shows the figure as the
+    /// total, with no way to say that something is missing from it.
+    #[must_use]
+    pub fn cost(&self) -> Option<u64> {
+        self.spent.cost().whole().filter(|_| !self.reopened)
     }
 }
 
@@ -299,6 +321,8 @@ impl Sessions {
                             host_tools: Arc::default(),
                             images: Arc::default(),
                             turn: 0,
+                            spent: Tally::default(),
+                            reopened: false,
                             store,
                         },
                     );
@@ -455,6 +479,8 @@ impl Sessions {
                 host_tools: Arc::default(),
                 images: Arc::default(),
                 turn: latest_turn(&state.events),
+                spent: Tally::default(),
+                reopened: latest_turn(&state.events) > 0,
                 store,
             },
         );
@@ -660,6 +686,24 @@ impl Sessions {
         Ok(turn)
     }
 
+    /// Adds a request to what a session has cost, pricing the ones that had no
+    /// price before.
+    pub(crate) fn charge(
+        &mut self,
+        id: &str,
+        model: &str,
+        usage: &Usage,
+        price: impl Fn(&str, &Usage, jiff::Timestamp) -> Option<u64>,
+    ) {
+        if let Some(session) = self.entries.get_mut(id) {
+            // One connection has one provider, so it goes without a name.
+            session.spent.add("", model, usage, None);
+            session
+                .spent
+                .settle(|_, model, usage, at| price(model, usage, at));
+        }
+    }
+
     /// Appends one event to a session's log.
     pub fn record(&mut self, id: &str, event: SessionEvent) -> Result<rune_session::AppendReport> {
         let session = self
@@ -803,15 +847,17 @@ pub fn tool_call_update(
     )
 }
 
-/// Builds a context usage notification.
+/// Builds a context usage notification. `cost` is what the session has cost, in
+/// millionths of a dollar, left out when it is not known.
 #[must_use]
-pub fn usage_update(session: &str, used: u64, size: u64) -> Notification {
+pub fn usage_update(session: &str, used: u64, size: u64, cost: Option<u64>) -> Notification {
+    let mut update = json!({ "sessionUpdate": "usage_update", "used": used, "size": size });
+    if let Some(cost) = cost {
+        update["cost"] = json!({ "amount": cost as f64 / 1e6, "currency": "USD" });
+    }
     Notification::new(
         "session/update",
-        json!({
-            "sessionId": session,
-            "update": { "sessionUpdate": "usage_update", "used": used, "size": size },
-        }),
+        json!({ "sessionId": session, "update": update }),
     )
 }
 

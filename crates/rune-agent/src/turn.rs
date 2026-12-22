@@ -837,11 +837,7 @@ fn meter_line(meter: &Meter) -> String {
         parts.push(tokens.join(" "));
     }
     if let Some(cost) = meter.cost {
-        parts.push(format!(
-            "${}.{:04}",
-            cost / 1_000_000,
-            (cost % 1_000_000) / 100
-        ));
+        parts.push(rune_net::cost::short_dollars(cost));
     }
     let tenths = meter.elapsed.as_secs() / 6;
     parts.push(format!("{}.{} min", tenths / 10, tenths % 10));

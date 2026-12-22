@@ -120,6 +120,11 @@ pub struct UsageRecord {
     pub created_at_ms: i64,
     /// Model that served the request.
     pub model: String,
+    /// Provider the request went to, absent in records written before it was
+    /// kept. A model has a price only at a provider, so this is what lets a
+    /// request be priced after it was made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
     /// Input tokens, absent when the provider reported none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input_tokens: Option<u64>,
@@ -163,6 +168,7 @@ impl UsageRecord {
         Self {
             created_at_ms,
             model: model.into(),
+            provider: None,
             input_tokens: None,
             output_tokens: None,
             cache_read_tokens: None,

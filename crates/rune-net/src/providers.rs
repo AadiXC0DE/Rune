@@ -883,10 +883,6 @@ mod tests {
         }
     }
 
-    /// Every id of the published catalog's entries for the presets, cut down to
-    /// the models named here; refresh it together with a `default_model`.
-    const CATALOG: &str = include_str!("../tests/fixtures/models_dev/presets.json");
-
     #[test]
     fn every_preset_with_known_models_has_a_default_that_calls_tools() {
         for entry in KNOWN_PROVIDERS {
@@ -897,13 +893,16 @@ mod tests {
             let model = entry
                 .default_model
                 .unwrap_or_else(|| panic!("{} has no default model", entry.name));
-            let listed = crate::models_dev::parse(CATALOG, key)
-                .unwrap_or_else(|| panic!("the catalog has no {key}"));
-            let described = listed
-                .get(model)
-                .unwrap_or_else(|| panic!("{key} does not list {model}"));
-            assert_eq!(described.tools, Some(true), "{key} {model}");
-            assert!(described.context.is_some(), "{key} {model}");
+            let listed = crate::models_dev::built_in(key)
+                .unwrap_or_else(|| panic!("the built-in table has no {key}"));
+            for model in [Some(model), entry.review_model].into_iter().flatten() {
+                let described = listed.get(model).unwrap_or_else(|| {
+                    panic!("no {key} {model} in the built-in table; run cargo xtask prices")
+                });
+                assert_eq!(described.tools, Some(true), "{key} {model}");
+                assert!(described.context.is_some(), "{key} {model}");
+                assert!(described.prices.is_some(), "{key} {model}");
+            }
         }
     }
 

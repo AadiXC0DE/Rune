@@ -35,6 +35,14 @@ pub trait Models: Send + Sync {
     /// Describes a model of the configured provider. Never reaches the network.
     fn profile(&self, model: &str) -> ModelProfile;
 
+    /// Returns what a request to a model cost, in millionths of a dollar.
+    ///
+    /// Asked again later for a request it could not price, since a price list may
+    /// arrive after the first requests. Never reaches the network.
+    fn cost(&self, _model: &str, _usage: &Usage, _at: jiff::Timestamp) -> Option<u64> {
+        None
+    }
+
     /// Returns the window a server of the user's own loaded the model of `host`
     /// with. The one question here that may reach the network, asked when a
     /// request is about to go there anyway.

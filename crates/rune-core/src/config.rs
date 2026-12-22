@@ -1333,9 +1333,15 @@ impl Settings {
     /// Returns the prices declared for the selected model, when any are.
     #[must_use]
     pub fn model_prices(&self) -> Option<ModelPrices> {
+        self.prices_declared_for(&self.model)
+    }
+
+    /// Returns the prices declared for a model, when any are.
+    #[must_use]
+    pub fn prices_declared_for(&self, model: &str) -> Option<ModelPrices> {
         self.configured_models
             .values()
-            .filter(|entry| entry.id() == self.model)
+            .filter(|entry| entry.id() == model)
             .find_map(ModelEntry::prices)
     }
 

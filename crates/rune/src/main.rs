@@ -384,7 +384,7 @@ fn run(launch: &Launch) -> Result<ExitCode> {
         Command::Sessions => run_sessions(&paths, launch, &workspace, &output_flags),
         Command::Tree => run_tree(&paths, launch, &workspace, &output_flags),
         Command::Session => run_session(&paths, launch, &workspace, &output_flags),
-        Command::Usage => run_usage(&paths, launch, &output_flags),
+        Command::Usage => run_usage(&settings, &paths, launch, &output_flags),
         Command::Auth => run_auth(&settings, &paths, launch, &output_flags),
         Command::Connect => run_connect(&settings, &paths, launch, &output_flags),
         Command::Models => run_models(&settings, &paths, launch, &output_flags),
@@ -2095,7 +2095,12 @@ fn run_session_fork(
 }
 
 /// Reports token usage over a period or exports the retained ledger as JSONL.
-fn run_usage(paths: &Paths, launch: &Launch, output: &OutputFlags) -> Result<ExitCode> {
+fn run_usage(
+    settings: &Settings,
+    paths: &Paths,
+    launch: &Launch,
+    output: &OutputFlags,
+) -> Result<ExitCode> {
     if launch.args.first().map(String::as_str) == Some("export") {
         if launch.args.len() != 1 {
             return Err(RuneError::invalid_field(
@@ -2127,7 +2132,8 @@ fn run_usage(paths: &Paths, launch: &Launch, output: &OutputFlags) -> Result<Exi
     )?;
 
     let ledger = Ledger::from_paths(paths);
-    let read = ledger.read()?;
+    let mut read = ledger.read()?;
+    spend::price_records(&mut read.records, settings, paths);
     let summary = summarize(&read.records, period, now_ms());
 
     if output.json {
