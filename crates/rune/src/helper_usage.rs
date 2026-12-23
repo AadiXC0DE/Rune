@@ -111,6 +111,11 @@ impl MainUsage {
         pending.1 = pending.1.saturating_add(1);
     }
 
+    /// Returns the sum so far, leaving it to be written later.
+    pub fn pending(&self) -> Usage {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).0
+    }
+
     /// Removes and returns the sum and how many requests it is of.
     pub fn take(&self) -> (Usage, u64) {
         std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))

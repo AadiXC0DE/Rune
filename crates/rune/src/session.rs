@@ -1204,6 +1204,13 @@ impl Host for SessionHost {
         }
     }
 
+    /// What a child may still spend counts the turn that started it, which is
+    /// priced only once it ends.
+    fn check_spending(&self) -> Result<()> {
+        let running = self.step_cost(&self.main_usage.pending());
+        self.check_spend_with(running.unwrap_or_default())
+    }
+
     fn observe_response(&self, outcome: &rune_net::transport::StreamOutcome) {
         self.main_usage.add(outcome.usage);
         if let Some(recorder) = &self.recorder {
@@ -4549,9 +4556,18 @@ impl SessionHost {
     /// Spend is what earlier turns were priced at, so the request that crosses
     /// the limit completes and the one after it is refused.
     fn check_spend(&self) -> Result<()> {
+        self.check_spend_with(0)
+    }
+
+    /// [`Self::check_spend`], with `unsettled` spent beyond the totals.
+    fn check_spend_with(&self, unsettled: u64) -> Result<()> {
         self.absorb_helper_usage();
         let limit = self.spend_limit.lock().ok().and_then(|limit| *limit);
-        crate::spend::check(self.spend().known, limit, "session").map_err(|err| {
+        let spent = match self.spend().known {
+            None if unsettled == 0 => None,
+            spent => Some(spent.unwrap_or_default().saturating_add(unsettled)),
+        };
+        crate::spend::check(spent, limit, "session").map_err(|err| {
             err.with_hint("raise it with /budget <dollars> or session_spend_cents, or start /new")
         })
     }

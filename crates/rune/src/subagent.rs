@@ -1,6 +1,7 @@
 //! Synchronous, read-only delegation through the live interactive host.
 
 use std::cell::Cell;
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -393,14 +394,14 @@ impl Delegate for Runner<'_> {
             cancellation: cancellation.clone(),
             board: Some((self.board, seq)),
             limits,
+            images: crate::attachments::ToolImages::default(),
         };
         let mut history = History::new();
         history.push_user(task);
         let finished = run_child_turn(&mut history, &child);
-        let state = if finished.is_ok() {
-            AgentState::Done
-        } else {
-            AgentState::Failed
+        let state = match &finished {
+            Ok((_, None | Some(Stop::Steps))) => AgentState::Done,
+            _ => AgentState::Failed,
         };
         let row = self.board.finish(seq, state);
         if self.board.announces()
@@ -418,7 +419,7 @@ impl Delegate for Runner<'_> {
                 format!("the user stopped {name}"),
             ));
         }
-        let (outcome, capped) = finished?;
+        let (outcome, stopped) = finished?;
         let id = rune_agent::ChildId {
             session: SessionId::generate(),
             seq,
@@ -428,40 +429,101 @@ impl Delegate for Runner<'_> {
             label: format!("child-{seq}"),
             // A role is reusable; it is not the name of a persistent child.
             name: None,
-            summary: if capped {
-                partial_findings(&outcome.answer)
-            } else {
-                outcome.answer
+            summary: match stopped {
+                None => outcome.answer,
+                Some(Stop::Steps) => partial_findings("at its step limit", &outcome.answer),
+                Some(Stop::Early(why)) => {
+                    partial_findings(&format!("early: {why}"), &work_so_far(&outcome))
+                }
             },
         })
     }
 }
 
-/// Runs a child's turn and returns it with whether it stopped at its step
-/// limit. A child at its step limit returns what it found so far; any other
-/// stop short of completion is a failure.
+/// Why a child ended before it was done, with something to report.
+enum Stop {
+    /// It used the steps it was given, and was told which one was the last.
+    Steps,
+    /// Something else ended it, for this reason.
+    Early(String),
+}
+
+/// Runs a child's turn and returns it with why it stopped short, if it did.
+///
+/// A child that did part of its work returns that part, since it is paid for
+/// and the parent would only ask for it again. One that did none, or was
+/// cancelled, is an error.
 fn run_child_turn(
     history: &mut History,
     child: &ChildHost<'_>,
-) -> Result<(turn::TurnOutcome, bool)> {
-    let outcome = turn::run_turn(history, child).and_then(turn::TurnOutcome::into_strict)?;
-    let capped = outcome.stop_reason == StopReason::StepLimit;
-    if outcome.stop_reason != StopReason::Completed && !capped {
+) -> Result<(turn::TurnOutcome, Option<Stop>)> {
+    let outcome = turn::run_turn(history, child)?;
+    let stopped = match (&outcome.error, outcome.stop_reason) {
+        (Some(error), _) if error.code() == ErrorCode::Cancelled => return Err(error.clone()),
+        (Some(error), _) => Some(Stop::Early(error.message().to_owned())),
+        (None, StopReason::Completed) => None,
+        (None, StopReason::StepLimit) => Some(Stop::Steps),
+        (None, reason) => Some(Stop::Early(reason.as_str().replace('_', " "))),
+    };
+    if outcome.steps == 0
+        && let Some(Stop::Early(why)) = &stopped
+    {
         return Err(RuneError::new(
             ErrorCode::LimitExceeded,
-            format!("child stopped: {}", outcome.stop_reason.as_str()),
+            format!("child stopped: {why}"),
         ));
     }
-    Ok((outcome, capped))
+    Ok((outcome, stopped))
 }
 
-/// The result of a child stopped at its step limit.
-fn partial_findings(text: &str) -> String {
-    if text.trim().is_empty() {
-        "child stopped at its step limit; findings so far: none".to_owned()
+/// The result of a child that stopped, `how`, before it was done.
+fn partial_findings(how: &str, found: &str) -> String {
+    if found.trim().is_empty() {
+        format!("child stopped {how}; findings so far: none")
     } else {
-        format!("child stopped at its step limit; findings so far:\n{text}")
+        format!("child stopped {how}; findings so far:\n{found}")
     }
+}
+
+/// Calls named in the report of a child that stopped early.
+const REPORTED_CALLS: usize = 40;
+
+/// Everything a child said, then what it looked at, for one that had no chance
+/// to sum up.
+fn work_so_far(outcome: &turn::TurnOutcome) -> String {
+    let mut parts: Vec<String> = outcome
+        .narration
+        .iter()
+        .filter_map(|entry| match entry {
+            turn::Narration::Text(text) if !text.trim().is_empty() => Some(text.trim().to_owned()),
+            _ => None,
+        })
+        .collect();
+    let done: Vec<String> = outcome
+        .calls
+        .iter()
+        .filter(|call| call.executed && !call.output.is_error)
+        .map(|call| {
+            let subject = crate::session::call_subject(&call.call.arguments);
+            format!("{} {subject}", call.call.name)
+                .trim_end()
+                .to_owned()
+        })
+        .collect();
+    if !done.is_empty() {
+        let more = done.len().saturating_sub(REPORTED_CALLS);
+        let mut line = format!(
+            "It had run: {}",
+            done.get(..done.len().min(REPORTED_CALLS))
+                .unwrap_or_default()
+                .join("; ")
+        );
+        if more > 0 {
+            let _ = write!(line, "; and {more} more");
+        }
+        parts.push(line);
+    }
+    parts.join("\n\n")
 }
 
 struct ChildHost<'a> {
@@ -482,6 +544,8 @@ struct ChildHost<'a> {
     cancellation: Cancellation,
     /// Where the child's progress is shown, with its ordinal there.
     board: Option<(&'a Board, u64)>,
+    /// Images its tools returned, carried into its own requests.
+    images: crate::attachments::ToolImages,
 }
 
 impl ChildHost<'_> {
@@ -493,6 +557,20 @@ impl ChildHost<'_> {
     /// The child's ordinal on the board.
     fn seq(&self) -> Option<u64> {
         self.board.map(|(_, seq)| seq)
+    }
+
+    /// Counts one request of the child, whatever it was for.
+    fn count(&self, usage: &rune_net::stream::Usage) {
+        self.parent.record_child_usage(&self.model, usage);
+        if let Some((board, seq)) = self.board {
+            board.tokens(
+                seq,
+                usage
+                    .input_tokens
+                    .unwrap_or(0)
+                    .saturating_add(usage.output_tokens.unwrap_or(0)),
+            );
+        }
     }
 
     /// Records what the child did in its transcript on the board.
@@ -548,17 +626,13 @@ impl Host for ChildHost<'_> {
         self.parent.fetch()
     }
     fn observe_response(&self, outcome: &rune_net::transport::StreamOutcome) {
-        self.parent.record_child_usage(&self.model, &outcome.usage);
-        if let Some((board, seq)) = self.board {
-            let usage = &outcome.usage;
-            board.tokens(
-                seq,
-                usage
-                    .input_tokens
-                    .unwrap_or(0)
-                    .saturating_add(usage.output_tokens.unwrap_or(0)),
-            );
-        }
+        self.count(&outcome.usage);
+    }
+    fn context_replaced(&self, report: &rune_agent::compaction::CompactionReport) {
+        self.count(&report.usage);
+    }
+    fn compaction_abandoned(&self, usage: &rune_net::stream::Usage) {
+        self.count(usage);
     }
     fn model(&self) -> String {
         self.model.clone()
@@ -572,22 +646,98 @@ impl Host for ChildHost<'_> {
     fn context_window(&self) -> Option<u64> {
         self.context_window
     }
-    /// Keeps a child inside the window of a server that may cut what is too
-    /// long without a word.
+    fn compaction_model(&self) -> Option<String> {
+        self.parent.compaction_model()
+    }
+    fn compaction_window(&self) -> Option<u64> {
+        self.parent.compaction_window()
+    }
+    fn observed_overflow(&self, model: &str, tokens: u64) {
+        self.parent.observed_overflow(model, tokens);
+    }
+    /// Stops at the parent's spending limit, and keeps the child inside its
+    /// window.
     fn prepare_request(
         &self,
         history: &mut History,
         plan: &mut rune_net::provider::RequestPlan,
         client: &dyn rune_net::fetch::Fetch,
     ) -> Result<()> {
-        let Some(served) = self.limit_inputs.and_then(|(settings, paths)| {
+        self.images.hydrate(plan);
+        // Before compacting, whose summary request costs money too.
+        self.parent.check_spending()?;
+        let served = self.limit_inputs.and_then(|(settings, paths)| {
             crate::served_window::before_request(self, settings, paths, client, plan)
-        }) else {
-            return Ok(());
-        };
-        rune_agent::compaction::auto_compact(history, plan, self, client, served.to_fit())
+        });
+        let window = served.as_ref().map_or_else(
+            || rune_agent::compaction::Window(self.context_window.unwrap_or_default()),
+            rune_agent::compaction::ServedWindow::to_fit,
+        );
+        rune_agent::compaction::auto_compact(history, plan, self, client, window)
             .map(|_| ())
-            .map_err(|err| served.explain(err))
+            .map_err(|err| match &served {
+                Some(served) => served.explain(err),
+                None => err,
+            })
+    }
+    fn compact_now(
+        &self,
+        history: &mut History,
+        client: &dyn rune_net::fetch::Fetch,
+        reason: turn::CompactReason,
+    ) -> Result<bool> {
+        let turn::CompactReason::Overflow { target_tokens, .. } = reason;
+        rune_agent::compaction::compact_now(history, self, client, target_tokens)
+    }
+    fn lowest_effort(&self) -> Effort {
+        turn::lowest_accepted_effort(self)
+    }
+    fn provider_head_timeout_ms(&self) -> Option<u64> {
+        self.parent.provider_head_timeout_ms()
+    }
+    fn retry_policy(&self, max_attempts: usize) -> rune_agent::retry::RetryPolicy {
+        self.parent.retry_policy(max_attempts)
+    }
+    fn stopped_by(&self) -> &'static str {
+        self.parent.stopped_by()
+    }
+    fn concurrent_tool_host(&self, name: &str) -> Option<&(dyn Host + Sync)> {
+        // Every tool of a child reads; the parent knows which may run together.
+        (self.allowed(name) && self.parent.concurrent_tool_host(name).is_some()).then_some(self)
+    }
+    fn accepts_images(&self) -> bool {
+        if self.model == self.parent.model() {
+            return self.parent.accepts_images();
+        }
+        self.dialect().capabilities().images
+            && self.limit_inputs.is_some_and(|(settings, paths)| {
+                let mut settings = settings.clone();
+                settings.model.clone_from(&self.model);
+                crate::provider_setup::cached_vision(&settings, paths).unwrap_or(false)
+            })
+    }
+    fn tool_attachments(&self, result: &turn::CallResult) -> Vec<rune_net::message::ContentPart> {
+        self.images.attach(result)
+    }
+    /// Instruction files of the folders the child works in reach it as they
+    /// reach its parent.
+    fn step_appendix(
+        &self,
+        history: &History,
+        results: &[turn::CallResult],
+    ) -> Option<turn::Appendix> {
+        let (settings, _) = self.limit_inputs?;
+        settings
+            .context
+            .then(|| {
+                crate::context_watch::scoped_rules(
+                    history,
+                    results,
+                    self.context.workspace(),
+                    &self.limits,
+                )
+            })
+            .flatten()
     }
     fn instructions(&self) -> String {
         self.instructions.clone()
@@ -869,7 +1019,7 @@ mod tests {
             CHILD_STEPS
         );
         assert_eq!(
-            partial_findings("  "),
+            partial_findings("at its step limit", "  "),
             "child stopped at its step limit; findings so far: none"
         );
     }
@@ -947,6 +1097,7 @@ mod tests {
             steering: Arc::new(SteeringQueue::new(4)),
             cancellation: parent.cancellation.child(),
             board: None,
+            images: crate::attachments::ToolImages::default(),
         };
         assert_eq!(child.objective_tokens_remaining(), Some(15));
         let mut plan = rune_net::provider::RequestPlan::new(child.model());
@@ -986,6 +1137,7 @@ mod tests {
             steering: Arc::new(SteeringQueue::new(4)),
             cancellation: parent.cancellation.child(),
             board: None,
+            images: crate::attachments::ToolImages::default(),
         };
         assert!(child.context().offline);
         assert_eq!(
@@ -1138,6 +1290,7 @@ mod tests {
             steering: Arc::new(SteeringQueue::new(4)),
             cancellation: parent.cancellation.child(),
             board: None,
+            images: crate::attachments::ToolImages::default(),
         };
         assert_eq!(
             child.decide("read_file", Some("secret.txt")).0,

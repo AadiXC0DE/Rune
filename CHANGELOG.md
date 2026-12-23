@@ -201,6 +201,15 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - Rewinding with the files works for a message whose turn changed no file, too.
 - Two quick presses of Escape are two presses again when a slow link or a busy machine
   delivers them together, so rewinding and interrupting no longer need another try.
+- A subagent summarizes earlier work when its conversation nears its model's window. It
+  used to fail there, and everything it had read was lost. One that stops early for
+  any other reason now returns what it said and which files it had looked at.
+- A subagent checks the spending limit, `--max-cost` and `session_spend_cents`, before
+  each of its requests. One could go three times over it. A subagent on a model of its
+  own is priced as that model.
+- A subagent follows the instruction files of the folders it works in, sees images it
+  reads, reads several files at once, and waits for a slow or failing provider as long
+  as the run that started it.
 - On Windows, closing an MCP server took about two seconds.
 - A session started with `--offline`, `--network` or a limit on the command line lost
   it when the first start connected a provider.

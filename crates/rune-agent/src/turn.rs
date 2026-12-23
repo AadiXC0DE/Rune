@@ -582,6 +582,13 @@ pub trait Host {
     /// Records delegated provider usage without adding child conversation events.
     fn record_child_usage(&self, _model: &str, _usage: &Usage) {}
 
+    /// Refuses more spending once this host's limit is reached. A subagent asks
+    /// its parent before each of its own requests; a host checks its own turns
+    /// in `prepare_request`. The default has no limit.
+    fn check_spending(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Reports an event.
     fn emit(&self, event: Event);
 

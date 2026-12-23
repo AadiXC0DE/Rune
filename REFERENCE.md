@@ -1455,7 +1455,8 @@ them. `/budget <dollars>` sets a
 spend limit for the session, and `session_spend_cents` in `[limits]` sets one
 for every session: once the turns run so far reach it, the next request is
 refused with `limit_exceeded` until the limit is raised, removed with
-`/budget off`, or a new session starts. The turn that crosses the limit finishes.
+`/budget off`, or a new session starts. The turn that crosses the limit finishes,
+but a subagent in it stops.
 
 Interactive assistant text is journalled in bounded, durable frames before it is
 displayed.
@@ -1877,6 +1878,10 @@ intersect the parent's advertised tools, the tools captured at admission, and
 the registered read-only tools. A role cannot grant permissions, expand roots,
 enable shell commands, or bypass parent policy or hooks; `tools: []` permits no
 tools. Each call starts a separate synchronous child, so a role can be reused.
+A child compacts its own conversation as a session does, and checks the run's or
+the session's spending limit before each request; what it spends counts toward
+it at the price of the model it runs on. A child stopped by a limit or a failure
+returns what it has said so far and the calls it made, with the reason.
 Child messages and nested delegation are unavailable.
 
 Role names use 1 to 64 ASCII letters, digits, hyphens, or underscores. Definitions

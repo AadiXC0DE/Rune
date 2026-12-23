@@ -1812,11 +1812,8 @@ impl Host for AskHost<'_> {
     ) -> Result<()> {
         self.tool_images.hydrate(plan);
         plan.output_schema.clone_from(&self.enforced_schema);
-        self.absorb_helper_usage();
         // Checked before compacting, whose summary request costs money too.
-        crate::spend::check(self.spend().known, self.spend_limit, "run").map_err(|err| {
-            err.with_hint("raise it with --max-cost, or with session_spend_cents")
-        })?;
+        self.check_spending()?;
         let served =
             crate::served_window::before_request(self, self.settings, self.paths, client, plan);
         if let Some(served) = &served {
@@ -1878,6 +1875,12 @@ impl Host for AskHost<'_> {
         *total = total.merge_sum(*usage);
         drop(total);
         self.add_spend(model, usage);
+    }
+
+    fn check_spending(&self) -> Result<()> {
+        self.absorb_helper_usage();
+        crate::spend::check(self.spend().known, self.spend_limit, "run")
+            .map_err(|err| err.with_hint("raise it with --max-cost, or with session_spend_cents"))
     }
 
     fn tool_attachments(&self, result: &turn::CallResult) -> Vec<ContentPart> {
