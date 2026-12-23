@@ -75,6 +75,7 @@ fn an_accessible_turn_prints_plan_diff_and_summary_as_plain_lines() {
         "Tool: failed read_file missing.txt - `missing.txt` does not exist",
         "Tool: - helo",
         "Tool: + hello",
+        "Summary: not verified: nothing checked notes.txt after it changed",
     ] {
         assert!(
             lines.contains(&expected),

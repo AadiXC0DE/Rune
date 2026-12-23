@@ -6702,7 +6702,7 @@ fn converse(live: Live) -> Result<Ended> {
                         .join(", ");
                     lines.push(format!("Summary: {}", transcript::sanitize(&text)));
                     if let Some(proof) = &proof {
-                        lines.push(transcript::sanitize(proof));
+                        lines.push(format!("Summary: {}", transcript::sanitize(proof)));
                     }
                 }
                 if !host.accessible
