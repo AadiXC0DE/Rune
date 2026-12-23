@@ -131,7 +131,7 @@ impl MockEndpoint {
                 let Ok(stream) = stream else { break };
                 let handler = Arc::clone(&thread_handler);
                 std::thread::spawn(move || {
-                    let _ = serve(stream, &handler);
+                    let _ = serve(&stream, &handler);
                 });
             }
         });
@@ -189,9 +189,9 @@ impl Drop for MockEndpoint {
 }
 
 /// Serves one connection.
-fn serve(stream: TcpStream, handler: &Arc<Mutex<Handler>>) -> std::io::Result<()> {
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut stream = stream;
+fn serve(stream: &TcpStream, handler: &Arc<Mutex<Handler>>) -> std::io::Result<()> {
+    let mut reader = BufReader::new(stream);
+    let mut out = stream;
 
     let mut content_length = 0_usize;
     let mut line = String::new();
@@ -241,16 +241,16 @@ fn serve(stream: TcpStream, handler: &Arc<Mutex<Handler>>) -> std::io::Result<()
 
     match script {
         Script::Frames(frames) => {
-            stream.write_all(
+            out.write_all(
                 b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n",
             )?;
             for frame in frames {
-                stream.write_all(format!("data: {frame}\n\n").as_bytes())?;
-                stream.flush()?;
+                out.write_all(format!("data: {frame}\n\n").as_bytes())?;
+                out.flush()?;
             }
         }
         Script::Status { code, body } => {
-            stream.write_all(
+            out.write_all(
                 format!(
                     "HTTP/1.1 {code} Error\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
@@ -260,8 +260,7 @@ fn serve(stream: TcpStream, handler: &Arc<Mutex<Handler>>) -> std::io::Result<()
         }
     }
 
-    stream.flush()?;
-    Ok(())
+    crate::finish(stream)
 }
 
 #[cfg(test)]

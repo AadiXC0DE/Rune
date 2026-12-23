@@ -279,7 +279,7 @@ impl ScriptedProvider {
                 let Ok(stream) = stream else { break };
                 let state = Arc::clone(&thread_state);
                 std::thread::spawn(move || {
-                    let _ = serve(stream, &state);
+                    let _ = serve(&stream, &state);
                 });
             }
         });
@@ -458,9 +458,9 @@ fn newest_shell_session(body: &str) -> Option<&str> {
 }
 
 /// Serves one connection.
-fn serve(stream: TcpStream, state: &Arc<Mutex<State>>) -> std::io::Result<()> {
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut stream = stream;
+fn serve(stream: &TcpStream, state: &Arc<Mutex<State>>) -> std::io::Result<()> {
+    let mut reader = BufReader::new(stream);
+    let mut out = stream;
 
     let mut line = String::new();
     reader.read_line(&mut line)?;
@@ -485,14 +485,14 @@ fn serve(stream: TcpStream, state: &Arc<Mutex<State>>) -> std::io::Result<()> {
 
     if method == "GET" {
         let body = r#"{"data":[{"id":"scripted"}]}"#;
-        stream.write_all(
+        out.write_all(
             format!(
                 "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                 body.len()
             )
             .as_bytes(),
         )?;
-        return stream.flush();
+        return crate::finish(stream);
     }
 
     let mut raw = vec![0_u8; content_length];
@@ -582,13 +582,13 @@ fn serve(stream: TcpStream, state: &Arc<Mutex<State>>) -> std::io::Result<()> {
 
     let turn = match turn {
         Ok(turn) => turn,
-        Err(message) => return write_error(&mut stream, 400, &message, &BTreeMap::new()),
+        Err(message) => return write_error(stream, 400, &message, &BTreeMap::new()),
     };
     if turn.delay_ms > 0 {
         std::thread::sleep(Duration::from_millis(turn.delay_ms));
     }
     if let Some(error) = &turn.http_error {
-        return write_error(&mut stream, error.status, &error.body, &error.headers);
+        return write_error(stream, error.status, &error.body, &error.headers);
     }
 
     let mut payload = stream_body(&turn, usage);
@@ -600,15 +600,15 @@ fn serve(stream: TcpStream, state: &Arc<Mutex<State>>) -> std::io::Result<()> {
         };
         payload.truncate(at);
     }
-    stream.write_all(
+    out.write_all(
         b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\nconnection: close\r\n\r\n",
     )?;
-    stream.write_all(&payload)?;
-    stream.flush()
+    out.write_all(&payload)?;
+    crate::finish(stream)
 }
 
 fn write_error(
-    stream: &mut TcpStream,
+    mut stream: &TcpStream,
     status: u16,
     body: &str,
     headers: &BTreeMap<String, String>,
@@ -623,7 +623,7 @@ fn write_error(
     head.push_str("connection: close\r\n\r\n");
     head.push_str(body);
     stream.write_all(head.as_bytes())?;
-    stream.flush()
+    crate::finish(stream)
 }
 
 /// Builds the server-sent event body for a turn.

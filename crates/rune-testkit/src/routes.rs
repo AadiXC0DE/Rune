@@ -144,7 +144,7 @@ impl RouteServer {
                 let Ok(stream) = stream else { continue };
                 let (answer, seen) = (Arc::clone(&answer), Arc::clone(&seen));
                 std::thread::spawn(move || {
-                    let _ = serve(stream, answer.as_ref(), &seen);
+                    let _ = serve(&stream, answer.as_ref(), &seen);
                 });
             }
         });
@@ -182,13 +182,14 @@ impl Drop for RouteServer {
 }
 
 fn serve(
-    stream: TcpStream,
+    stream: &TcpStream,
     answer: &(dyn Fn(&Asked) -> Reply + Send + Sync),
     seen: &Mutex<Vec<Asked>>,
 ) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut stream = stream;
+    // One handle for both directions: on Windows the end said on one of two can
+    // get lost.
+    let mut reader = BufReader::new(stream);
     let mut line = String::new();
     if reader.read_line(&mut line)? == 0 {
         return Ok(());
@@ -224,13 +225,14 @@ fn serve(
     seen.lock()
         .unwrap_or_else(PoisonError::into_inner)
         .push(request);
+    let mut out = stream;
     write!(
-        stream,
+        out,
         "HTTP/1.1 {} Status\r\ncontent-type: {}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
         reply.status,
         reply.content_type,
         reply.body.len(),
         reply.body
     )?;
-    stream.flush()
+    crate::finish(stream)
 }
