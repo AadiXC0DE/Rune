@@ -355,11 +355,15 @@ impl Place<'_> {
         if !plain || !path.is_absolute() {
             return None;
         }
-        // Where the folder really is, so that no link leads out of it.
-        let folder = folder.canonicalize_utf8().ok()?;
+        // Where the folder really is, so that no link leads out of it. A Mac has
+        // one for each user, and commands name the common one all the same.
         let parent = path.parent()?.canonicalize_utf8().ok()?;
-        parent
-            .starts_with(folder)
+        let common = cfg!(unix).then(|| Utf8PathBuf::from("/tmp"));
+        [Some(folder), common]
+            .into_iter()
+            .flatten()
+            .filter_map(|folder| folder.canonicalize_utf8().ok())
+            .any(|folder| parent.starts_with(folder))
             .then(|| parent.join(path.file_name().unwrap_or_default()))
     }
 

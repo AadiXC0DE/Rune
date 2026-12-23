@@ -69,6 +69,7 @@ Exit status:
   2    a user_prompt hook blocked the prompt
   3    a limit ended the run and its output is usable: max_model_turns, max_output_tokens, time_limit, spend_limit, objective_token_budget
   4    the answer does not match --output-schema
+  5    with --judge: the run ended by itself, but its goal is not met, cannot be reached, or could not be checked
   130  interrupted by SIGINT
   143  stopped by SIGTERM or SIGHUP
 ```

@@ -1352,7 +1352,9 @@ arguments: {"action":"run","command":"rm -rf build"}
             ("rm -- $(git ls-files -o)", "person", "person"),
             ("xargs rm < a.txt", "review", "review"),
             ("echo hi > .git/hooks/pre-commit", "review", "review"),
-            ("echo hi > /tmp/zz_probe", "review", "review"),
+            ("echo hi > /etc/zz_probe", "review", "review"),
+            // New in the temporary folder, where models keep their own scripts.
+            ("echo hi > /tmp/zz_probe", "undo", "sandbox"),
             ("cd / && rm a.txt", "person", "person"),
             ("alias ls=rm; rm a.txt", "person", "person"),
             ("ls && git push", "person", "person"),
