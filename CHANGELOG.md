@@ -391,6 +391,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
   spent, so a limit could be passed again and again. It now counts the sessions you reach
   that way together. After `/new` it starts again, as its message says; it went on refusing.
   `/cost` shows the session on screen, with the price of what is left after a rewind.
+- A request that failed or was stopped after the provider had reported what it used cost
+  nothing in `/cost`, `rune usage` and the limits. It is counted now.
+- A session opened again had lost what its stopped and failed turns used, and in
+  `rune ask` and editor sessions what its subagents used.
 - An answer to `/btw` that arrives after the session moved to another provider is
   counted and priced at the provider that gave it, not at the new one.
 

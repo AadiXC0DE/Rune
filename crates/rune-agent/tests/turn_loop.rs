@@ -276,6 +276,7 @@ impl Host for TestHost {
         journal,
         step_results,
         record_child_usage,
+        request_cut,
         late_work,
         host_refused,
         check_spending,

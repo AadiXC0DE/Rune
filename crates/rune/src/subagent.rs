@@ -1035,6 +1035,9 @@ impl Host for ChildHost<'_> {
     fn observe_response(&self, outcome: &rune_net::transport::StreamOutcome) {
         self.count(&outcome.usage);
     }
+    fn request_cut(&self, usage: &rune_net::stream::Usage) {
+        self.count(usage);
+    }
     fn context_replaced(
         &self,
         report: &rune_agent::compaction::CompactionReport,
@@ -1378,6 +1381,7 @@ mod tests {
             journal,
             step_results,
             record_child_usage,
+            request_cut,
             late_work,
             host_refused,
             check_spending,

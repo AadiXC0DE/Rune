@@ -2274,6 +2274,25 @@ impl<W: Write + Send + 'static> TurnHost<W> {
         drop(self.spent());
     }
 
+    /// Counts one request of the turn's own steps.
+    fn count_step(&self, usage: &Usage) {
+        if let Ok(mut used) = self.used.lock() {
+            used.0 = used.0.merge_sum(*usage);
+            used.1 = used.1.saturating_add(1);
+        }
+        if let Some(models) = &self.setup.models {
+            models.charge(&mut self.spent(), None, &self.config.model, usage);
+        }
+    }
+
+    /// Writes what a request used as it ends, so that it counts however the turn
+    /// does.
+    fn log_usage(&self, usage: &Usage) {
+        if let Some(event) = rune_session::conversation::usage_event(usage) {
+            self.server.record(&self.session, event);
+        }
+    }
+
     /// Counts a finished request that is none of the turn's own steps.
     fn count(&self, kind: HelperKind, provider: Option<&str>, model: &str, usage: &Usage) {
         if let Some(models) = &self.setup.models {
@@ -2333,17 +2352,6 @@ impl<W: Write + Send + 'static> TurnHost<W> {
             let text = outcome.text.clone();
             self.server
                 .record(&self.session, SessionEvent::AssistantMessage { turn, text });
-        }
-        if let (Some(input_tokens), Some(output_tokens)) =
-            (outcome.usage.input_tokens, outcome.usage.output_tokens)
-        {
-            self.server.record(
-                &self.session,
-                SessionEvent::UsageRecorded {
-                    input_tokens,
-                    output_tokens,
-                },
-            );
         }
         self.server
             .record(&self.session, SessionEvent::TurnFinished { turn });
@@ -2656,6 +2664,12 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
 
     fn record_child_usage(&self, model: &str, usage: &Usage) {
         self.count(HelperKind::Main, None, model, usage);
+        self.log_usage(usage);
+    }
+
+    fn request_cut(&self, usage: &Usage) {
+        self.count_step(usage);
+        self.log_usage(usage);
     }
 
     fn prepare_request(
@@ -2901,15 +2915,10 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
     }
 
     fn observe_response(&self, outcome: &rune_net::transport::StreamOutcome) {
-        if let Ok(mut used) = self.used.lock() {
-            used.0 = used.0.merge_sum(outcome.usage);
-            used.1 = used.1.saturating_add(1);
-        }
-        if let Some(models) = &self.setup.models {
-            models.charge(&mut self.spent(), None, &self.config.model, &outcome.usage);
-        }
+        self.count_step(&outcome.usage);
         let (message, _) = turn::answer_turn(outcome);
         if message.parts.is_empty() {
+            self.log_usage(&outcome.usage);
             return;
         }
         let events = match rune_session::conversation::message_events(
@@ -2934,6 +2943,7 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
         for event in events {
             self.server.record(&self.session, event);
         }
+        self.log_usage(&outcome.usage);
     }
 
     fn pre_tool_outcome(&self, call: &turn::PreparedCall) -> Result<turn::PreToolOutcome> {

@@ -1742,6 +1742,10 @@ impl rune_agent::turn::Host for SdkHost<'_> {
         self.context.store_usage(outcome.usage);
     }
 
+    fn request_cut(&self, usage: &Usage) {
+        self.context.store_usage(*usage);
+    }
+
     fn prepare_request(
         &self,
         history: &mut History,

@@ -13,8 +13,8 @@ use rune_agent::turn::{JournalEntry, TurnOutcome};
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::id::SessionId;
 use rune_core::paths::Paths;
-use rune_session::conversation::history_from_events;
 pub use rune_session::conversation::{INTERRUPTED_CALL, journal_event};
+use rune_session::conversation::{history_from_events, usage_event};
 use rune_session::event::SessionEvent;
 use rune_session::live::{Glance, Status, look};
 use rune_session::store::{SessionState, SessionStore, load_read_only};
@@ -151,6 +151,8 @@ impl Summary {
 struct LiveTurn {
     /// Whether any response was written as it arrived.
     written: bool,
+    /// Whether the usage of its requests was written as they ended.
+    counted: bool,
     /// Visible text of the written responses, as the terminal showed it.
     text: String,
     /// Calls of the written responses.
@@ -515,7 +517,7 @@ impl Recorder {
         self.begin_turn()?;
         let (message, _) = rune_agent::turn::answer_turn(outcome);
         if message.parts.is_empty() {
-            return Ok(());
+            return self.usage(&outcome.usage);
         }
         for event in message_events(&message, self.turn)? {
             self.append(event)?;
@@ -530,7 +532,14 @@ impl Recorder {
                 .map(|(id, _, _)| id.to_string()),
         );
         self.live.written = true;
-        Ok(())
+        self.usage(&outcome.usage)
+    }
+
+    /// Writes what one request of the running turn used, so that it counts
+    /// however the turn ends.
+    pub fn usage(&mut self, usage: &rune_net::stream::Usage) -> Result<()> {
+        self.live.counted = true;
+        self.child_usage(usage)
     }
 
     /// Writes one step's results as the history holds them, in call order.
@@ -620,13 +629,8 @@ impl Recorder {
             }
         }
 
-        if let (Some(input), Some(output)) =
-            (outcome.usage.input_tokens, outcome.usage.output_tokens)
-        {
-            self.append(SessionEvent::UsageRecorded {
-                input_tokens: input,
-                output_tokens: output,
-            })?;
+        if !self.live.counted {
+            self.child_usage(&outcome.usage)?;
         }
         self.append(SessionEvent::TurnFinished { turn })?;
         self.active_turn = false;
@@ -635,19 +639,13 @@ impl Recorder {
 
     /// Adds child usage without child messages or turn boundaries.
     pub fn child_usage(&self, usage: &rune_net::stream::Usage) -> Result<()> {
-        if let (Some(input), Some(output)) = (usage.input_tokens, usage.output_tokens) {
-            self.append(SessionEvent::UsageRecorded {
-                input_tokens: input,
-                output_tokens: output,
-            })?;
-        }
-        Ok(())
+        usage_event(usage).map_or(Ok(()), |event| self.append(event))
     }
 
     /// Records the visible answer and boundary of a cancelled exchange.
     ///
-    /// A cancellation is numbered even when no text arrived. Unknown usage is
-    /// left absent rather than recorded as a completed request with zero usage.
+    /// A cancellation is numbered even when no text arrived. What its requests
+    /// used was written as they ended.
     pub fn cancelled_turn(&mut self, partial: &str) -> Result<()> {
         self.begin_turn()?;
         let turn = self.turn;
@@ -665,8 +663,8 @@ impl Recorder {
 
     /// Records the visible answer and cause of a failed exchange.
     ///
-    /// A failure is numbered even when no text arrived. Unknown usage is left
-    /// absent rather than recorded as a completed request with zero usage.
+    /// A failure is numbered even when no text arrived. What its requests used
+    /// was written as they ended.
     pub fn failed_turn(&mut self, partial: &str, error: &RuneError) -> Result<()> {
         self.begin_turn()?;
         let turn = self.turn;
@@ -1161,8 +1159,8 @@ pub fn load(paths: &Paths, id: &SessionId) -> Result<(Recorder, History)> {
     let mut history = history_from(&state);
     history.name_answers(&rune_session::origin::of_unnamed(&dir));
     let mut recorder = Recorder::open(paths, id)?;
-    // Usage is per turn and can include several requests. It is an estimate,
-    // not an exact current request count. Never sum repeated conversation input.
+    // Usage is per request, and per turn in the logs of earlier versions. It is
+    // an estimate, not an exact current request count. Never sum repeated conversation input.
     let saved = state
         .events
         .iter()

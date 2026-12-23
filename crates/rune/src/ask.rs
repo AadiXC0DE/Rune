@@ -1190,8 +1190,9 @@ struct AskHost<'a> {
     main_usage: crate::helper_usage::MainUsage,
     /// What helper requests used, which the turn's own usage does not count.
     helper_spend: std::sync::Mutex<HelperSpend>,
-    /// Tokens the run's children used, reported with the run's own.
-    child_usage: std::sync::Mutex<Usage>,
+    /// Tokens of the run's children and of requests that broke off, reported
+    /// with the run's own.
+    beside: std::sync::Mutex<Usage>,
     /// The run's step limit, when it is bounded.
     step_cap: Option<u64>,
     /// The request `prepare_request` serialized, for the loop to send.
@@ -1606,6 +1607,15 @@ impl AskHost<'_> {
         cost
     }
 
+    /// Counts a request that is not among those of the turn's outcome.
+    fn count_beside(&self, model: &str, usage: &Usage) {
+        let mut total = lock(&self.beside);
+        *total = total.merge_sum(*usage);
+        drop(total);
+        self.add_spend(model, usage);
+        self.log(|log| log.usage(usage));
+    }
+
     /// Returns what the run has cost, pricing what had no price before.
     fn spend(&self) -> Cost {
         let mut spent = lock(&self.spent);
@@ -1814,10 +1824,12 @@ impl Host for AskHost<'_> {
 
     fn record_child_usage(&self, model: &str, usage: &Usage) {
         self.record_in_ledger(model, usage, 1);
-        let mut total = lock(&self.child_usage);
-        *total = total.merge_sum(*usage);
-        drop(total);
-        self.add_spend(model, usage);
+        self.count_beside(model, usage);
+    }
+
+    fn request_cut(&self, usage: &Usage) {
+        self.main_usage.add(*usage);
+        self.count_beside(&self.settings.model, usage);
     }
 
     fn check_spending(&self) -> Result<()> {
@@ -2780,7 +2792,7 @@ pub fn run(
         helper_usage,
         main_usage: crate::helper_usage::MainUsage::default(),
         helper_spend: std::sync::Mutex::new(HelperSpend::default()),
-        child_usage: std::sync::Mutex::new(Usage::default()),
+        beside: std::sync::Mutex::new(Usage::default()),
         step_cap,
         encoded_request: std::sync::Mutex::new(None),
         prices: crate::spend::PriceBook::new(settings, paths),
@@ -2958,11 +2970,8 @@ pub fn run(
     let outcome = outcome.map_err(failed)?;
     // Helper requests are billed too, so they are part of what the run used.
     let helpers = lock(&host.helper_spend);
-    let child_usage = *lock(&host.child_usage);
-    let usage = outcome
-        .usage
-        .merge_sum(helpers.total())
-        .merge_sum(child_usage);
+    let beside = *lock(&host.beside);
+    let usage = outcome.usage.merge_sum(helpers.total()).merge_sum(beside);
     let cost = host.spend();
     // A turn that failed after a completed request still reports its usage,
     // steps and calls, with the failure as the error.
@@ -3366,14 +3375,8 @@ impl LiveLog {
 
     /// Records the usage of one request; a request with no counts adds none.
     fn usage(&self, usage: &Usage) -> Result<()> {
-        if let (Some(input_tokens), Some(output_tokens)) = (usage.input_tokens, usage.output_tokens)
-        {
-            self.append(vec![SessionEvent::UsageRecorded {
-                input_tokens,
-                output_tokens,
-            }])?;
-        }
-        Ok(())
+        rune_session::conversation::usage_event(usage)
+            .map_or(Ok(()), |event| self.append(vec![event]))
     }
 
     /// Records a call's result.

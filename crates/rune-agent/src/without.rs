@@ -136,6 +136,9 @@ macro_rules! host_without {
     (@ step_results) => {
         fn step_results(&self, _results: &[$crate::turn::CallResult]) {}
     };
+    (@ request_cut) => {
+        fn request_cut(&self, _usage: &$crate::without::Usage) {}
+    };
     (@ record_child_usage) => {
         fn record_child_usage(&self, _model: &str, _usage: &$crate::without::Usage) {}
     };

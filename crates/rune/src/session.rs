@@ -1058,6 +1058,7 @@ impl Host for SessionHost {
 
     fn record_judge_usage(&self, usage: &rune_net::stream::Usage) {
         self.main_usage.add(*usage);
+        self.log_usage(usage);
     }
 
     fn cache_key(&self) -> Option<String> {
@@ -1257,6 +1258,11 @@ impl Host for SessionHost {
                 recorder.journal_failed(error);
             }
         }
+    }
+
+    fn request_cut(&self, usage: &rune_net::stream::Usage) {
+        self.main_usage.add(*usage);
+        self.log_usage(usage);
     }
 
     /// What a child may still spend counts the turn that started it, which is
@@ -2925,6 +2931,16 @@ impl SessionHost {
             self.draw_notice(&format!("usage was not recorded: {error}"));
         }
         cost
+    }
+
+    /// Writes what a request of the turn used that is no answer of its own.
+    fn log_usage(&self, usage: &rune_net::stream::Usage) {
+        if let Some(recorder) = &self.recorder {
+            let mut recorder = lock_value(recorder);
+            if let Err(error) = recorder.usage(usage) {
+                recorder.journal_failed(error);
+            }
+        }
     }
 
     /// Moves finished helper requests into the session total and the ledger,

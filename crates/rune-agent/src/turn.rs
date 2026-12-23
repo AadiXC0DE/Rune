@@ -503,6 +503,10 @@ pub trait Host {
     /// Hosts may retain finish metadata needed by their output contract.
     fn observe_response(&self, outcome: &StreamOutcome);
 
+    /// Counts a request that failed or was stopped after the provider had
+    /// reported what it used, which it charges for as for an answer.
+    fn request_cut(&self, usage: &Usage);
+
     /// Returns the request body `prepare_request` serialized, when it
     /// serialized the plan exactly as it left it, so the loop sends that text
     /// instead of serializing the whole conversation a second time.
@@ -2471,9 +2475,13 @@ fn stream_with_retry(
         // while it is being produced rather than once the response has ended.
         // A retry re-sends the request, so the host is told the step restarted
         // and the partial text of the failed attempt is dropped.
+        let mut reported = Usage::default();
         let mut observe = |event: &rune_net::stream::ProviderEvent| {
             accounting.observe(event);
             match event {
+                rune_net::stream::ProviderEvent::Usage(usage) => {
+                    reported = reported.merge_max(*usage);
+                }
                 rune_net::stream::ProviderEvent::TextDelta { delta } if !quiet => {
                     host.emit(Event::TextDelta {
                         delta: delta.clone(),
@@ -2518,6 +2526,10 @@ fn stream_with_retry(
             }
             other => other,
         };
+        if response.is_err() && !reported.is_empty() {
+            reported.priced_micros = host.step_cost(None, &plan.model, &reported);
+            host.request_cut(&reported);
+        }
         accounting.finish(host, response.as_ref().ok().map(|outcome| outcome.usage))?;
         match response {
             Ok(mut outcome) => {

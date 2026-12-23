@@ -1743,7 +1743,8 @@ stay zero. A request made before its price was known has no `total_cost` here;
 `rune usage` prices it when it can. No session is named. The ledger holds what
 sessions, `rune ask`, `rune review`, `rune bench` and editor sessions used: the main
 model, the reviewer and other helpers, and subagents, also for a turn that failed or
-was stopped. A record covers the requests of one turn to one model. An incomplete
+was stopped, and for a request that broke off once the provider had said what it
+used. A record covers the requests of one turn to one model. An incomplete
 ledger tail is omitted with a warning
 on stderr; other ledger corruption fails before writing any records. Export
 does not rewrite or lock the ledger. `rune usage --json` remains a summary.
