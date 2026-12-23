@@ -84,6 +84,9 @@ jobs:
         run: python3 -c "import fcntl, pty, termios"
 
       - name: Test workspace including the real PTY replay gate
+        env:
+          # This runner has a sandbox, so what it holds commands to is tested.
+          RUNE_REQUIRE_NETWORK_HOSTS: '1'
         # Every failure in one run: a push costs half an hour.
         run: cargo test --workspace --no-fail-fast
 
