@@ -21,10 +21,11 @@ use rune_term::transcript;
 use rune_tools::contract::ToolOutput;
 
 use super::calls::edit_hunks;
+use super::permissions::lock_rules;
 use super::pickers::draw_field;
 use super::screen::{LockedSink, RowKind};
 use super::text::{escape_controls, styled};
-use super::{SessionHost, hosts, lock_rules, lock_value};
+use super::{SessionHost, hosts, lock_value};
 use crate::auto_review::{Left, OpenCall};
 
 /// The approval being asked for, and those given for the session.
@@ -1162,8 +1163,8 @@ mod tests {
 
     use super::*;
     use crate::auto_review::AutoReview;
+    use crate::session::permissions::set_network;
     use crate::session::screen::LiveSink;
-    use crate::session::set_network;
     use crate::session::test_support::{SharedSink, test_host};
 
     /// A reviewer that answers with whatever it was given. A clear names the

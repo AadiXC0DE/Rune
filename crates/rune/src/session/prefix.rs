@@ -313,7 +313,7 @@ mod tests {
     use rune_tools::contract::ExecutionContext;
 
     use super::*;
-    use crate::session::set_permissions;
+    use crate::session::permissions::set_permissions;
     use crate::session::test_support::{appendix_text, test_host};
     use crate::session_log::Recorder;
 

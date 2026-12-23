@@ -338,7 +338,7 @@ mod tests {
     use super::*;
     use crate::agent_board::AgentState;
     use crate::session::approval::{ApprovalRequest, approval_lines};
-    use crate::session::lock_rules;
+    use crate::session::permissions::lock_rules;
     use crate::session::test_support::{SharedSink, test_host};
 
     #[test]
