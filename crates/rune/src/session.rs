@@ -6308,7 +6308,14 @@ fn converse(live: Live) -> Result<Ended> {
                         // Handled here because this closure already mutably
                         // borrows the conversation, and a second borrower would
                         // not compile for the right reason.
-                        return compact_history(&host, &mut history, sink);
+                        return compact_history(
+                            &host,
+                            &mut history,
+                            sink,
+                            reader,
+                            gesture,
+                            line_input,
+                        );
                     }
                     Handled::CompactPreview => {
                         return preview_compaction(&host, &history, sink);
@@ -11576,11 +11583,14 @@ fn preview_compaction(
 /// The summary is produced by the model, because nothing else can compress a
 /// conversation without discarding what makes it useful. When the request fails
 /// the history is left exactly as it was, so a failed compaction costs nothing
-/// but the attempt.
+/// but the attempt. It runs as a turn does, so the same keys stop it.
 fn compact_history(
     host: &SessionHost,
     history: &mut History,
     sink: &mut LockedSink,
+    reader: &mut rune_term::input::KeyReader,
+    gesture: &mut rune_term::shell::EscapeGesture,
+    line_input: Option<&mut dyn InputSource>,
 ) -> Result<Step> {
     let Some(plan) = rune_agent::compaction::plan_for(history, &host.limits, host.dialect.as_ref())
     else {
@@ -11599,7 +11609,23 @@ fn compact_history(
         );
     }
 
-    match compact_session(host, history, &plan, &rune_net::transport::agent(), true) {
+    if let Err(err) = host.check_spend() {
+        return report(host, sink, &error_note(&err));
+    }
+
+    let work = |taken: &mut History| {
+        compact_session(host, taken, &plan, &rune_net::transport::agent(), true)
+    };
+    let steered = if let Some(input) = line_input {
+        run_accessible(history, host, input, work)
+    } else {
+        if reader.is_active() {
+            host.draw_notice("compacting the conversation; esc stops it");
+        }
+        run_steerable(history, host, reader, gesture, None, work)
+    };
+    host.clear_events();
+    let said = match steered.outcome {
         Ok(done) => {
             let removed = done.removed_turns;
             // The meter keeps the largest reading, so without a reset it would
@@ -11608,18 +11634,30 @@ fn compact_history(
             if let Err(err) = host.estimate_context(history) {
                 host.draw_notice(&format!("context size was not estimated: {err}"));
             }
-            report(
-                host,
-                sink,
-                &format!(
-                    "compacted {removed} earlier turn(s); {} turn(s) remain; originals: rune session {} --record all",
-                    history.len(),
-                    host.session_id_name()
-                ),
+            format!(
+                "compacted {removed} earlier turn(s); {} turn(s) remain; originals: rune session {} --record all",
+                history.len(),
+                host.session_id_name()
             )
         }
-        Err(err) => report(host, sink, err.message()),
-    }
+        Err(err) if err.code() == ErrorCode::Cancelled => {
+            "compaction stopped; the conversation is as it was".to_owned()
+        }
+        Err(err) => err.message().to_owned(),
+    };
+    let mut lines: Vec<String> = steered.diagnostic.into_iter().collect();
+    lines.extend(output_lines(said.as_bytes()));
+    flush_lines(host, sink, &lines)?;
+    close_turn(
+        host,
+        sink,
+        reader,
+        &[],
+        None,
+        &steered.unsent,
+        steered.interrupted || steered.failed,
+    )?;
+    Ok(Step::Continue)
 }
 
 /// Estimates the actual dialect body, including instructions and tool schemas.
@@ -11674,7 +11712,9 @@ fn compact_session(
     let archive: Option<&dyn rune_agent::compaction::Archive> = archive
         .as_ref()
         .map(|archive| -> &dyn rune_agent::compaction::Archive { archive });
-    let report = rune_agent::compaction::compact(history, plan, host, client, archive, &|| false)?;
+    let report = rune_agent::compaction::compact(history, plan, host, client, archive, &|| {
+        host.cancellation.is_cancelled()
+    })?;
     host.context_replaced(&report, None);
     Ok(report)
 }
@@ -24660,7 +24700,15 @@ mod tests {
         let mut sink = LockedSink {
             stream: Arc::new(Mutex::new(SharedBuffer(Arc::clone(&captured)))),
         };
-        compact_history(&host, &mut history, &mut sink).expect("compacted");
+        compact_history(
+            &host,
+            &mut history,
+            &mut sink,
+            &mut rune_term::input::KeyReader::line_mode(),
+            &mut rune_term::shell::EscapeGesture::default(),
+            None,
+        )
+        .expect("compacted");
         let text = String::from_utf8(captured.lock().expect("lock").clone()).expect("utf8");
         assert!(text.contains("nothing to compact"), "{text}");
         assert_eq!(history.len(), 1, "the conversation was changed anyway");

@@ -130,8 +130,13 @@ struct Typed {
 
 impl Typed {
     fn start(provider: &ScriptedProvider, arguments: &[&str]) -> Self {
+        Self::start_with(provider, arguments, "")
+    }
+
+    fn start_with(provider: &ScriptedProvider, arguments: &[&str], config: &str) -> Self {
         let root = tempfile::tempdir().expect("workspace");
         let base = root.path();
+        std::fs::write(base.join("fixture.toml"), config).expect("config");
         let mut child = Command::new(env!("CARGO_BIN_EXE_rune"))
             .isolated_env()
             .with_external_programs()
@@ -288,4 +293,56 @@ fn a_line_typed_before_a_question_does_not_answer_it() {
     assert!(!result.contains("Alpha"), "{result}\n{shown}");
     assert_eq!(result.matches("Beta").count(), 2, "{result}\n{shown}");
     assert_eq!(prompts(&provider).last().map(String::as_str), Some("1"));
+}
+
+/// Keeps only the newest exchange, so that two are enough to compact.
+const SHORT_TAIL: &str = "[limits]\ncompaction_keep_tokens = 0\n";
+
+#[test]
+fn a_compaction_stops_on_cancel_and_leaves_the_conversation() {
+    let held = Turn {
+        delay_ms: 120_000,
+        ..Turn::text("A summary that comes too late.")
+    };
+    let provider = ScriptedProvider::start(vec![
+        Turn::text("One."),
+        Turn::text("Two."),
+        held,
+        Turn::text("Three."),
+    ]);
+    let mut session = Typed::start_with(&provider, &["full-access"], SHORT_TAIL);
+    session.write("first\n");
+    session.wait_for("One.");
+    session.write("second\n");
+    session.wait_for("Two.");
+    session.write("/compact\n");
+    let started = std::time::Instant::now();
+    while provider.request_count() < 3 {
+        assert!(started.elapsed().as_secs() < 30, "no summary was asked for");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    session.write("/cancel\n");
+    session.wait_for("Notice: compaction stopped; the conversation is as it was");
+    session.write("third\n");
+    session.wait_for("Three.");
+    session.quit();
+    assert_eq!(prompts(&provider), ["first", "second", "third"]);
+}
+
+#[test]
+fn a_compaction_is_held_to_the_spending_limit() {
+    let provider = ScriptedProvider::start(vec![Turn::text("One."), Turn::text("Two.")]);
+    let config = format!(
+        "{SHORT_TAIL}[models.chat_completions]\nid = \"fixture-model\"\n\
+         prices = {{ input = 10000000, output = 10000000 }}\n"
+    );
+    let mut session = Typed::start_with(&provider, &["full-access"], &config);
+    session.write("first\n");
+    session.wait_for("One.");
+    session.write("second\n");
+    session.wait_for("Two.");
+    session.write("/budget 0.01\n/compact\n");
+    session.wait_for("raise it with /budget");
+    session.quit();
+    assert_eq!(provider.request_count(), 2);
 }

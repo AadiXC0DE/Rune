@@ -1287,7 +1287,7 @@ with the keys.
 | `/diff [path]` | show what this session changed |
 | `/new`, `/fork`, `/resume [id]`, `/rename <title>` | start, branch, open or name a session |
 | `/tree`, `/history [here\|session-id\|clear]` | the turns of this session; recorded prompts |
-| `/compact [preview]`, `/context` | summarize older turns; show what fills the context window |
+| `/compact [preview]`, `/context` | summarize older turns, which Escape stops as it stops a turn; show what fills the context window |
 | `/reload` | read instructions, skills and the repository map again |
 | `/init` | have the model write an `AGENTS.md` for this repository |
 | `/image <path>` | attach an image to the next message |
