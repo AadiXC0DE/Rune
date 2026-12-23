@@ -979,7 +979,6 @@ test("askStream validates final results and JSONL framing", async (t) => {
     ["invalid delta", start + '{"type":"text_delta","step":1,"delta":3}\n', /invalid text delta/],
     ["invalid step", start + '{"type":"step_start","step":0}\n', /invalid event step/],
     ["invalid plan", start + '{"type":"plan_updated","update":{}}\n', /invalid plan update/],
-    ["unknown event", start + '{"type":"unknown"}\n', /unknown JSONL/],
     ["invalid final", start + '{"type":"final","result":{"output":"ok"}}\n', /missing fields/],
     ["event after final", start + final + start, /event after final/],
     ["missing final", start, /missing final/],
@@ -993,6 +992,10 @@ test("askStream validates final results and JSONL framing", async (t) => {
   }
   assert.deepEqual(await collectEvents(askStream("hello", { bin, env: { FIXTURE_OUTPUT: start + final } })), [
     { type: "start" }, { type: "final", result: validResult },
+  ]);
+  const later = '{"type":"from_a_later_version","value":[1]}\n';
+  assert.deepEqual(await collectEvents(askStream("hello", { bin, env: { FIXTURE_OUTPUT: start + later + final } })), [
+    { type: "start" }, { type: "from_a_later_version", value: [1] }, { type: "final", result: validResult },
   ]);
 });
 

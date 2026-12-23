@@ -130,9 +130,11 @@ for await (const event of askStream("Summarize the staged changes", {
 }
 ```
 
-`askStream` starts the subprocess on the first iterator pull and yields `start`,
-`step_start`, `step_restart`, `text_delta`, and `plan_updated` records as they
-arrive. The successful `final` event carries the same validated result as `ask`
+`askStream` starts the subprocess on the first iterator pull and yields the records
+of `rune ask --jsonl` as they arrive: `start`, `prompt`, `step_start`, `text_delta`,
+`reasoning`, `tool_call`, `tool_result`, `step_finish`, `plan_updated`, `notice` and
+others. The types list them all. A later version of Rune may add some, so ignore a
+type you do not know. The successful `final` event carries the same validated result as `ask`
 and is yielded after the subprocess finishes. A failed run throws `RuneExitError`
 with its validated final result in `error.result`. Malformed records, invalid
 event fields, events after `final`, and incomplete streams throw `RuneOutputError`.

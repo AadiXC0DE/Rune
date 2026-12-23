@@ -8,7 +8,7 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { RuneRequestError, createRune, tool } from "./index.js";
+import { RuneRequestError, askStream, createRune, tool } from "./index.js";
 
 const root = resolve(fileURLToPath(new URL(".", import.meta.url)), "..", "..");
 const bin =
@@ -82,8 +82,22 @@ async function fixture(t, turns) {
     await provider.close();
     rmSync(dir, { recursive: true, force: true });
   });
-  return { rune, provider, workspace };
+  return { rune, provider, workspace, env };
 }
+
+test("askStream yields every record of a run of the real program", async (t) => {
+  const { workspace, env } = await fixture(t, [
+    { toolCalls: [{ id: "c1", name: "read_file", arguments: { path: "notes.txt" } }] },
+    { text: "it says alpha" },
+  ]);
+  const events = [];
+  for await (const event of askStream("read the notes", { bin, env, cwd: workspace, noSave: true })) events.push(event);
+  const types = new Set(events.map((event) => event.type));
+  for (const type of ["start", "prompt", "step_start", "tool_call", "tool_result", "text_delta", "step_finish", "final"]) {
+    assert.ok(types.has(type), `${type} in ${[...types]}`);
+  }
+  assert.match(events.at(-1).result.output, /it says alpha/);
+});
 
 test("a prompt resolves with the answer and streams it", async (t) => {
   const { rune, workspace } = await fixture(t, [{ text: "hello from rune" }]);

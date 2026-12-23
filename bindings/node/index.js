@@ -435,8 +435,9 @@ async function* streamAsk(prompt, options, setCancel) {
         result = parsed.result;
         break;
       }
+      // The rest, and what a later version adds, is handed on as it came.
       default:
-        throw outputError(text, `unknown JSONL event type: ${event.type}`);
+        break;
     }
     return event;
   };
