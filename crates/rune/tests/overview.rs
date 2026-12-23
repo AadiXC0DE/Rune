@@ -174,6 +174,42 @@ fn an_editor_waiting_for_a_yes_comes_first_with_its_question_masked() {
 }
 
 #[test]
+fn an_editor_that_leaves_while_it_is_asked_runs_nothing_and_leaves_a_stopped_session() {
+    let dir = tempfile::tempdir().expect("temp");
+    let root = dir.path().canonicalize().expect("root");
+    let provider = ScriptedProvider::start(vec![
+        Turn::call(
+            "c1",
+            "shell",
+            r#"{"action":"run","command":"echo text > left.txt"}"#,
+        ),
+        Turn::text("must not be asked for"),
+    ]);
+    let mut editor = Editor::start(
+        &root,
+        &provider,
+        "permission_mode = 'ask'
+",
+    );
+    editor.holds = true;
+    let session = editor.open(&root);
+    editor.send(
+        &json!({"jsonrpc": "2.0", "id": 7, "method": "session/prompt",
+        "params": {"sessionId": session, "prompt": [{"type": "text", "text": "write it"}]}}),
+    );
+    editor.wait_until_asked();
+    let waiting = first_once(&root, "waiting");
+    assert_eq!(waiting["id"], session);
+    // The connection is closed, and the server ends by itself.
+    drop(editor);
+    let listed: Value = serde_json::from_str(&listing(&root, &root, &["--json"])).expect("json");
+    assert_eq!(listed["sessions"][0]["state"], "stopped", "{listed}");
+    assert_eq!(listed["sessions"][0]["open_in"], Value::Null, "{listed}");
+    assert!(!root.join("left.txt").exists());
+    assert_eq!(provider.request_count(), 1);
+}
+
+#[test]
 fn a_run_that_failed_says_why() {
     let dir = tempfile::tempdir().expect("temp");
     let root = dir.path();

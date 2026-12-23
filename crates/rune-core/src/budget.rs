@@ -248,7 +248,7 @@ pub enum LimitName {
     ProviderRequestTimeoutMs,
     /// Attempts made against a provider before failing the turn.
     ProviderMaxAttempts,
-    /// Time allowed for a client to answer an ACP permission request.
+    /// Time the user has to answer an ACP permission request or question.
     AcpPermissionTimeoutMs,
     /// Time allowed for one MCP operation.
     McpOperationTimeoutMs,
@@ -423,7 +423,7 @@ impl LimitName {
             Self::ProviderIdleTimeoutMs => Budget::Bounded(300_000),
             Self::ProviderRequestTimeoutMs => Budget::Bounded(600_000),
             Self::ProviderMaxAttempts => Budget::Bounded(10),
-            Self::AcpPermissionTimeoutMs => Budget::Bounded(120_000),
+            Self::AcpPermissionTimeoutMs => Budget::Unbounded,
             Self::McpOperationTimeoutMs => Budget::Bounded(60_000),
             Self::McpStartupTimeoutMs => Budget::Bounded(30_000),
             Self::McpRestartLimit => Budget::Bounded(1),
@@ -612,7 +612,7 @@ impl LimitName {
             Self::ProviderRequestTimeoutMs => "Total time allowed for one model request attempt.",
             Self::ProviderMaxAttempts => "Provider attempts before the turn fails.",
             Self::AcpPermissionTimeoutMs => {
-                "Time allowed for a client to answer an ACP permission request."
+                "Time an approval or a question in an editor waits for an answer, after which it is refused."
             }
             Self::McpOperationTimeoutMs => "Time allowed for one MCP operation.",
             Self::McpStartupTimeoutMs => {

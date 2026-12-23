@@ -293,6 +293,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
   was written, edited or renamed is named from the workspace, in full only outside it;
   command output ends its lines with a line feed alone and keeps only the last state
   of a progress line that was redrawn over itself.
+- An approval in an editor or an application waits for the person, not for two minutes, so
+  it can be answered from a phone after lunch. `rune sessions` lists the session as waiting
+  meanwhile. With `acp_permission_timeout_ms` set, a request nobody answers in time is
+  refused and the model goes on with that; it ended the turn with an error before.
 - In an editor session (`rune acp`), images attached to a prompt stay in the
   conversation for later prompts instead of being dropped after the turn, so
   every request extends the one before it and the provider's prompt cache is

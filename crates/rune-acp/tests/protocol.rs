@@ -1702,7 +1702,7 @@ fn the_prompt_queue_is_bounded() {
 }
 
 #[test]
-fn unanswered_permissions_time_out_without_blocking_later_prompts_or_granting_access() {
+fn an_approval_past_its_deadline_is_refused_and_the_turn_goes_on() {
     let mut limits = BudgetSet::new();
     limits
         .set(
@@ -1747,31 +1747,29 @@ fn unanswered_permissions_time_out_without_blocking_later_prompts_or_granting_ac
         .client()
         .request(3, "session/prompt", &prompt(&session, "write it"));
     let expired = harness.client().await_permission_request();
-    harness
-        .client()
-        .request(4, "session/prompt", &prompt(&session, "queued prompt"));
 
-    let timed_out = harness.client().response(3);
-    assert_eq!(timed_out["error"]["data"]["code"], "timeout");
-    assert!(
-        timed_out["error"]["message"]
-            .as_str()
-            .expect("deadline message")
-            .contains("1000 ms (`acp_permission_timeout_ms`)")
-    );
+    let ended = harness.client().response(3);
+    assert_eq!(ended["result"]["stopReason"], "end_turn", "{ended}");
     assert!(started.elapsed() >= Duration::from_millis(1000));
-    assert!(started.elapsed() < Duration::from_secs(5));
+    let told = harness.mock.last_body().expect("request").to_string();
+    assert!(
+        told.contains("nobody answered the approval for write_file within 1000 ms"),
+        "{told}"
+    );
+    let withdrawn = harness
+        .client()
+        .notifications
+        .iter()
+        .find(|frame| frame["method"] == "$/cancel_request")
+        .cloned()
+        .expect("the client is told to stop asking");
+    assert_eq!(withdrawn["params"]["requestId"], expired["id"]);
     assert_eq!(
         std::fs::read_to_string(harness.root.path().join("workspace/notes.txt"))
             .expect("unchanged file"),
         ""
     );
     assert!(harness.client().updates("tool_call").is_empty());
-    assert_eq!(
-        harness.client().response(4)["result"]["stopReason"],
-        "end_turn",
-        "the queued prompt runs after the expired permission"
-    );
     assert_eq!(harness.mock.request_count(), 2);
 
     // A late session grant must not authorize this tool in the following turn.
@@ -1801,7 +1799,39 @@ fn unanswered_permissions_time_out_without_blocking_later_prompts_or_granting_ac
         "approved"
     );
     assert_eq!(harness.mock.request_count(), 4);
-    assert_eq!(harness.client().errors.len(), 1);
+    assert!(harness.client().errors.is_empty());
+}
+
+/// A client that takes a question away answers it as cancelled, which is how it
+/// says that the user stopped the turn.
+#[test]
+fn a_question_answered_as_cancelled_stops_the_turn() {
+    let mut harness = Harness::start_with(
+        vec![
+            Script::tool_call(
+                "c1",
+                "write_file",
+                r#"{"path":"notes.txt","content":"unapproved"}"#,
+            ),
+            Script::text("must not be asked for"),
+        ],
+        PermissionMode::Ask,
+        BudgetSet::new(),
+        vec![("notes.txt", "")],
+    );
+    harness.client().approval = Approval::Ignore;
+    let session = harness.open_session();
+    harness
+        .client()
+        .request(3, "session/prompt", &prompt(&session, "write it"));
+    let asked = harness.client().await_permission_request();
+    harness.client().send(&json!({
+        "jsonrpc": "2.0", "id": asked["id"],
+        "result": {"outcome": {"outcome": "cancelled"}},
+    }));
+    let ended = harness.client().response(3);
+    assert_eq!(ended["result"]["stopReason"], "cancelled", "{ended}");
+    assert_eq!(harness.mock.request_count(), 1);
 }
 
 #[test]

@@ -46,7 +46,7 @@ directory (or `cwd`), so pair it with a local sandbox or pass `cwd`.
 | `args` | `[]` | Arguments placed before `acp`, such as `["--offline"]`. |
 | `env` | none | Environment added to the process's own (on the host) or the sandbox's. |
 | `cwd` | the session work directory | Where Rune works and where its session is opened. |
-| `approvalTimeoutMs` | two minutes | How long Rune waits for an approval before denying the call. It is passed as `acp_permission_timeout_ms` in `RUNE_LIMITS`. |
+| `approvalTimeoutMs` | none | How long Rune waits for an approval before denying the call; without it, as long as the session lives. It is passed as `acp_permission_timeout_ms` in `RUNE_LIMITS`. |
 | `requestTimeoutMs` | 30 seconds | Deadline for each protocol request except a prompt. |
 
 `rune` is the adapter with default settings.

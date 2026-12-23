@@ -3349,11 +3349,13 @@ Connections belong to that session; clients supply them again when loading or
 resuming. Startup failures fail the request, and startup and calls use the
 configured MCP timeouts.
 
-ACP permission requests wait up to `acp_permission_timeout_ms` in `[limits]`
-(120000 ms by default). An unanswered request ends its prompt with a `timeout`
-error and leaves the tool unexecuted. The connection remains usable for later
-prompts, and late approval replies are ignored. Zero expires immediately;
-`off` still applies the limits system's hard ceiling of 67108864 ms.
+A permission request waits for the person as long as the connection lives and the turn is
+not cancelled; `rune sessions` lists the session as waiting, with its question. When the
+connection closes, the call does not run and the turn counts as stopped. A client that
+takes the request away answers it with the outcome `cancelled`, which stops the turn.
+`acp_permission_timeout_ms` in `[limits]` sets a deadline: a request unanswered by then is
+refused, the model is told and goes on, and the client gets `$/cancel_request` for it. A
+later answer is ignored. Zero refuses at once.
 
 A Node binding lives in [`bindings/node`](bindings/node).
 

@@ -123,7 +123,7 @@
 <tr><td><code>provider_idle_timeout_ms</code></td><td>300000</td><td>ms</td><td>1000 to 3600000</td><td>Silence allowed once a model response has started streaming.</td></tr>
 <tr><td><code>provider_request_timeout_ms</code></td><td>600000</td><td>ms</td><td>1000 to 7200000</td><td>Total time allowed for one model request attempt.</td></tr>
 <tr><td><code>provider_max_attempts</code></td><td>10</td><td>items</td><td>1 to 20</td><td>Provider attempts before the turn fails.</td></tr>
-<tr><td><code>acp_permission_timeout_ms</code></td><td>120000</td><td>ms</td><td>0 to unbounded</td><td>Time allowed for a client to answer an ACP permission request.</td></tr>
+<tr><td><code>acp_permission_timeout_ms</code></td><td>off</td><td>ms</td><td>0 to unbounded</td><td>Time an approval or a question in an editor waits for an answer, after which it is refused.</td></tr>
 <tr><td><code>mcp_operation_timeout_ms</code></td><td>60000</td><td>ms</td><td>0 to unbounded</td><td>Time allowed for one MCP operation.</td></tr>
 <tr><td><code>mcp_startup_timeout_ms</code></td><td>30000</td><td>ms</td><td>0 to unbounded</td><td>Time allowed for an MCP server to start and be discovered.</td></tr>
 <tr><td><code>mcp_restart_limit</code></td><td>1</td><td>items</td><td>0 to 10</td><td>Automatic restarts permitted for a local MCP server.</td></tr>

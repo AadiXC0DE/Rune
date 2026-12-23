@@ -20,7 +20,7 @@ use std::fs::OpenOptions;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -54,7 +54,7 @@ use serde_json::{Value, json};
 use crate::extras::{
     AskedCall, Extras, ModelChoice, Record, SessionSetup, Settled, Submitted, TurnScope,
 };
-use crate::jsonrpc::{FrameError, Id, Message, Request, Response, RpcError, Writer};
+use crate::jsonrpc::{FrameError, Id, Message, Notification, Request, Response, RpcError, Writer};
 use crate::models::{ModelProfile, Models, RequestSettings};
 use crate::prompt::{Prompt, SessionImages};
 use crate::session::{
@@ -68,9 +68,14 @@ pub const PROTOCOL_VERSION: i64 = 1;
 
 /// How long a blocking wait sleeps before rechecking cancellation.
 ///
-/// A cancel has to take effect within an interactive pause, and a client that
-/// never answers a permission request must not hang the turn for good.
+/// A cancel has to take effect within an interactive pause.
 const POLL: Duration = Duration::from_millis(25);
+
+/// The same once a wait has lasted for [`LONG_WAIT`].
+const SLOW_POLL: Duration = Duration::from_millis(250);
+
+/// How long a wait looks for a cancellation that often.
+const LONG_WAIT: Duration = Duration::from_secs(60);
 
 /// Longest wait for the client to run one of its own tools.
 const HOST_TOOL_TIMEOUT: Duration = Duration::from_secs(300);
@@ -85,6 +90,14 @@ enum ClientAnswer {
     TimedOut,
     /// The turn was cancelled, or the connection went away, first.
     Cancelled,
+}
+
+/// Why a question to the user has no answer.
+enum NoAnswer {
+    /// The deadline the user configured has passed.
+    TimedOut(u64),
+    /// The turn was cancelled, or the client has no answer to give.
+    None,
 }
 
 /// Time an in-flight turn is given to stop once input ends.
@@ -623,34 +636,27 @@ impl<W: Write + Send + 'static> Server<W> {
         }
     }
 
-    /// Issues a request to the client and waits for its answer.
+    /// Puts something to the person at the client and waits for the answer.
+    ///
+    /// People answer after lunch, or from a phone, so this waits as long as the
+    /// turn and the connection live, unless the user set a deadline.
     fn ask(
         &self,
         method: &str,
         params: Value,
         cancellation: &Cancellation,
-    ) -> Result<Option<Value>> {
-        let started = Instant::now();
-        let timeout = Duration::from_millis(
-            self.config
-                .limits
-                .get_bytes(LimitName::AcpPermissionTimeoutMs),
-        );
-        let id = self.next_request.fetch_add(1, Ordering::SeqCst);
-        let (sender, receiver) = std::sync::mpsc::channel();
-        if let Ok(mut guard) = self.pending.lock() {
-            guard.insert(id, sender);
+    ) -> std::result::Result<Value, NoAnswer> {
+        let limit = self
+            .config
+            .limits
+            .get(LimitName::AcpPermissionTimeoutMs)
+            .value();
+        let timeout = limit.map(Duration::from_millis);
+        match self.call_client(method, params, cancellation, timeout) {
+            ClientAnswer::Result(answer) => Ok(answer),
+            ClientAnswer::TimedOut => Err(NoAnswer::TimedOut(limit.unwrap_or_default())),
+            ClientAnswer::Error(_) | ClientAnswer::Cancelled => Err(NoAnswer::None),
         }
-        self.send(&Message::Request(Request::new(
-            Id::Number(id),
-            method,
-            params,
-        )));
-        let answer = wait_for(&receiver, cancellation, started, timeout);
-        if let Ok(mut guard) = self.pending.lock() {
-            guard.remove(&id);
-        }
-        answer
     }
 
     /// Routes one incoming message.
@@ -980,13 +986,14 @@ impl<W: Write + Send + 'static> Server<W> {
     }
 
     /// Issues a request to the client and waits up to `timeout` for its answer,
-    /// keeping an error answer rather than discarding it.
+    /// keeping an error answer rather than discarding it. A request given up is
+    /// withdrawn, so the client does not go on showing it.
     fn call_client(
         &self,
         method: &str,
         params: Value,
         cancellation: &Cancellation,
-        timeout: Duration,
+        timeout: Option<Duration>,
     ) -> ClientAnswer {
         let started = Instant::now();
         let id = self.next_request.fetch_add(1, Ordering::SeqCst);
@@ -1003,11 +1010,17 @@ impl<W: Write + Send + 'static> Server<W> {
             if cancellation.is_cancelled() {
                 break ClientAnswer::Cancelled;
             }
-            let remaining = timeout.saturating_sub(started.elapsed());
+            // Somebody who has not answered within a minute may take hours.
+            let poll = if started.elapsed() < LONG_WAIT {
+                POLL
+            } else {
+                SLOW_POLL
+            };
+            let remaining = timeout.map_or(poll, |limit| limit.saturating_sub(started.elapsed()));
             if remaining.is_zero() {
                 break ClientAnswer::TimedOut;
             }
-            match receiver.recv_timeout(POLL.min(remaining)) {
+            match receiver.recv_timeout(poll.min(remaining)) {
                 Ok(response) => {
                     break match response.into_outcome() {
                         Some(Ok(value)) => ClientAnswer::Result(value),
@@ -1023,6 +1036,12 @@ impl<W: Write + Send + 'static> Server<W> {
         };
         if let Ok(mut guard) = self.pending.lock() {
             guard.remove(&id);
+        }
+        if matches!(answer, ClientAnswer::TimedOut) {
+            self.send(&Message::Notification(Notification::new(
+                "$/cancel_request",
+                json!({ "requestId": id }),
+            )));
         }
         answer
     }
@@ -1439,38 +1458,6 @@ impl<W: Write + Send + 'static> Server<W> {
     }
 }
 
-/// Waits for a response until cancellation or the permission deadline.
-fn wait_for(
-    receiver: &Receiver<Response>,
-    cancellation: &Cancellation,
-    started: Instant,
-    timeout: Duration,
-) -> Result<Option<Value>> {
-    loop {
-        if cancellation.is_cancelled() {
-            return Ok(None);
-        }
-        let remaining = timeout.saturating_sub(started.elapsed());
-        if remaining.is_zero() {
-            return Err(RuneError::new(
-                ErrorCode::Timeout,
-                format!(
-                    "the client did not answer the permission request within {} ms \
-                     (`acp_permission_timeout_ms`)",
-                    timeout.as_millis()
-                ),
-            ));
-        }
-        match receiver.recv_timeout(POLL.min(remaining)) {
-            Ok(response) => {
-                return Ok(response.into_outcome().and_then(std::result::Result::ok));
-            }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return Ok(None),
-        }
-    }
-}
-
 /// Runs one turn, then every prompt that was queued behind it.
 ///
 /// The queue drains here rather than on the reading thread, so the order the
@@ -1630,7 +1617,6 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, mut queued: Queue
         host_tools: snapshot.host_tools,
         answer: Mutex::default(),
         thought: Mutex::default(),
-        permission_timeout: OnceLock::new(),
         proposed: Mutex::default(),
         deciding: Mutex::default(),
         asking: Mutex::default(),
@@ -1749,10 +1735,6 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, mut queued: Queue
         .unwrap_or_else(|| Err(RuneError::new(ErrorCode::Internal, "the turn did not run")))
         .and_then(turn::TurnOutcome::into_strict);
     host.count_used();
-    // The host cancels work when an approval expires. Preserve the deadline
-    // error so the prompt reports a timeout rather than a user cancellation.
-    let permission_timeout = host.permission_timeout.get();
-    let outcome = permission_timeout.map_or(outcome, |err| Err(err.clone()));
     if let Some(extras) = &host.setup.extras {
         extras.turn_ended(
             &host.scope(),
@@ -1786,10 +1768,7 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, mut queued: Queue
             }
             Message::Response(Response::ok(queued.id, answer))
         }
-        Err(err)
-            if permission_timeout.is_none()
-                && (cancellation.is_cancelled() || err.code() == ErrorCode::Cancelled) =>
-        {
+        Err(err) if cancellation.is_cancelled() || err.code() == ErrorCode::Cancelled => {
             let turn = host.saved_turn();
             server.record(&session, SessionEvent::TurnCancelled { turn });
             server.absorb(&session, history);
@@ -2105,8 +2084,6 @@ struct TurnHost<W: Write + Send + 'static> {
     answer: Mutex<StreamedStep>,
     /// Reasoning of the running step, as the client has been sent it.
     thought: Mutex<StreamedStep>,
-    /// Deadline failure retained while cancellation stops the tool batch.
-    permission_timeout: OnceLock<RuneError>,
     /// What the call awaiting a decision would change, for its permission
     /// request.
     proposed: Mutex<Vec<rune_tools::preview::ProposedChange>>,
@@ -2457,7 +2434,7 @@ impl<W: Write + Send + 'static> TurnHost<W> {
                 crate::host_tools::CALL_METHOD,
                 params,
                 &self.cancellation,
-                HOST_TOOL_TIMEOUT,
+                Some(HOST_TOOL_TIMEOUT),
             ) {
                 ClientAnswer::Result(answer) => crate::host_tools::output(&answer),
                 ClientAnswer::Error(error) => ToolOutput::failure(format!(
@@ -2611,22 +2588,25 @@ impl<W: Write + Send + 'static> TurnHost<W> {
             .server
             .ask("session/request_permission", params, &self.cancellation)
         {
-            Ok(Some(answer)) => answer,
-            Ok(None) => return Err(format!("the approval for {name} was not answered")),
-            Err(err) => {
-                let reason = err.message().to_owned();
-                let _ = self.permission_timeout.set(err);
-                self.cancellation.cancel();
-                self.context.cancellation().cancel();
-                return Err(reason);
+            Ok(answer) => answer,
+            Err(NoAnswer::None) => return Err(format!("the approval for {name} was not answered")),
+            Err(NoAnswer::TimedOut(limit)) => {
+                return Err(format!(
+                    "nobody answered the approval for {name} within {limit} ms \
+                     (`acp_permission_timeout_ms`), so it did not run"
+                ));
             }
         };
-        Ok(answer
-            .get("outcome")
-            .and_then(|outcome| outcome.get("optionId"))
-            .and_then(Value::as_str)
-            .unwrap_or("reject_once")
-            .to_owned())
+        let outcome = answer.get("outcome");
+        let said = |field: &str| outcome?.get(field)?.as_str();
+        // The answer to a question that is taken away because the user stops the
+        // turn. The client says so in a message of its own too, which may be late.
+        if said("outcome") == Some("cancelled") {
+            self.cancellation.cancel();
+            self.context.cancellation().cancel();
+            return Err("the user stopped the turn".to_owned());
+        }
+        Ok(said("optionId").unwrap_or("reject_once").to_owned())
     }
 }
 
@@ -3465,9 +3445,7 @@ mod tests {
         ending.join().expect("ended");
     }
 
-    #[test]
-    fn an_expired_permission_is_removed_from_pending_requests() {
-        let root = tempfile::tempdir().expect("tempdir");
+    fn server(root: &tempfile::TempDir, deadline: Option<u64>) -> Server<Vec<u8>> {
         let path = Utf8PathBuf::from_path_buf(root.path().to_owned()).expect("UTF-8 path");
         let mut config = ServerConfig::new(
             Paths {
@@ -3480,51 +3458,71 @@ mod tests {
             "test/model",
         )
         .expect("config");
-        config
-            .limits
-            .set(
-                LimitName::AcpPermissionTimeoutMs,
-                rune_core::budget::Budget::Bounded(0),
-                rune_core::config::Layer::User,
-            )
-            .expect("immediate deadline");
-        let server = Server::new(config, Vec::new()).expect("server");
-        let error = server
-            .ask(
-                "session/request_permission",
-                json!({}),
-                &Cancellation::new(),
-            )
-            .expect_err("deadline exceeded");
-        assert_eq!(error.code(), ErrorCode::Timeout);
-        assert!(server.pending.lock().expect("pending").is_empty());
-        server.resolve(Response::ok(Id::Number(1), json!({})));
-        assert!(server.pending.lock().expect("pending").is_empty());
+        if let Some(deadline) = deadline {
+            config
+                .limits
+                .set(
+                    LimitName::AcpPermissionTimeoutMs,
+                    rune_core::budget::Budget::Bounded(deadline),
+                    rune_core::config::Layer::User,
+                )
+                .expect("deadline");
+        }
+        Server::new(config, Vec::new()).expect("server")
     }
 
     #[test]
-    fn permission_wait_preserves_answers_cancellation_and_disconnection() {
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let cancellation = Cancellation::new();
-        sender
-            .send(Response::ok(Id::Number(1), json!({"approved": true})))
-            .expect("answer");
-        assert_eq!(
-            wait_for(&receiver, &cancellation, Instant::now(), POLL).expect("answer"),
-            Some(json!({"approved": true}))
+    fn a_question_past_its_deadline_is_forgotten_and_withdrawn() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let server = server(&root, Some(0));
+        let answer = server.ask(
+            "session/request_permission",
+            json!({}),
+            &Cancellation::new(),
         );
+        assert!(matches!(answer, Err(NoAnswer::TimedOut(0))));
+        assert!(server.pending.lock().expect("pending").is_empty());
+        server.resolve(Response::ok(Id::Number(1), json!({})));
+        let writer = server.writer.into_inner().expect("writer");
+        let written = String::from_utf8(writer.into_inner()).expect("text");
+        let withdrawn = written.lines().last().expect("a frame");
+        assert!(withdrawn.contains("$/cancel_request"), "{written}");
+        assert!(withdrawn.contains(r#""requestId":1"#), "{written}");
+    }
 
-        // Cancellation wins even when the deadline has already elapsed.
-        cancellation.cancel();
-        assert_eq!(
-            wait_for(&receiver, &cancellation, Instant::now(), Duration::ZERO).expect("cancelled"),
-            None
-        );
-        drop(sender);
-        assert_eq!(
-            wait_for(&receiver, &Cancellation::new(), Instant::now(), POLL).expect("disconnected"),
-            None
-        );
+    #[test]
+    fn without_a_deadline_only_an_answer_or_the_end_of_the_turn_ends_a_question() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let server = server(&root, None);
+        let limit = server.config.limits.get(LimitName::AcpPermissionTimeoutMs);
+        assert_eq!(limit.value(), None, "the shipped default waits");
+        let ask = |answer: &dyn Fn(&Cancellation)| {
+            let cancellation = Cancellation::new();
+            answer(&cancellation);
+            server.ask("session/request_permission", json!({}), &cancellation)
+        };
+        std::thread::scope(|scope| {
+            let answering = scope.spawn(|| {
+                loop {
+                    let asked = server
+                        .pending
+                        .lock()
+                        .expect("pending")
+                        .keys()
+                        .next()
+                        .copied();
+                    if let Some(id) = asked {
+                        server.resolve(Response::ok(Id::Number(id), json!({"yes": true})));
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+            });
+            let answer = ask(&|_| {});
+            assert!(matches!(answer, Ok(value) if value["yes"] == true));
+            answering.join().expect("answered");
+        });
+        assert!(matches!(ask(&Cancellation::cancel), Err(NoAnswer::None)));
     }
 
     #[test]
