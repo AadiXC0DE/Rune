@@ -45,6 +45,14 @@ impl Models for ConfiguredModels {
             traits,
             context_window: limits.context_window,
             max_output: limits.max_output,
+            images: crate::provider_setup::cached_vision(
+                &Settings {
+                    model: model.to_owned(),
+                    ..self.settings.clone()
+                },
+                &self.paths,
+            )
+            .unwrap_or(false),
         }
     }
 

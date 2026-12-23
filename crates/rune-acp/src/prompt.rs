@@ -224,6 +224,33 @@ impl SessionImages {
         Ok(parts)
     }
 
+    /// Takes in an image a tool returned and gives the part that follows the
+    /// tool's result. The oldest images make room for it.
+    pub fn attach(&self, image: &rune_tools::contract::ToolImage) -> ContentPart {
+        let encoded = rune_tools::contract::base64_encode(&image.bytes);
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut held: usize = state.data.values().map(|data| data.len()).sum();
+        while held.saturating_add(encoded.len()) > MAX_SESSION_IMAGE_BYTES {
+            let Some((_, oldest)) = state.data.pop_first() else {
+                break;
+            };
+            held = held.saturating_sub(oldest.len());
+        }
+        state.issued = state.issued.saturating_add(1);
+        let id = state.issued;
+        state.data.insert(id, Arc::from(encoded));
+        ContentPart::Image {
+            image: ImageRef {
+                id,
+                media_type: image.media_type.to_owned(),
+                encoded_bytes: image.bytes.len() as u64,
+            },
+        }
+    }
+
     /// Supplies the bytes of every image the request holds.
     ///
     /// An image the session holds no bytes for, as a conversation carried over

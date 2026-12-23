@@ -203,6 +203,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
   delivers them together, so rewinding and interrupting no longer need another try.
 - An editor session uses the settings, permission rules and command tools of its own
   folder. It used those of the folder the editor had started Rune in.
+- In an editor session an image a tool reads or an MCP server returns is shown to a model
+  that can see it, and a fetch from your own network can be approved.
+- An answer that goes on after Rune asked for a check starts a new paragraph in an
+  editor. The two parts ran together.
 - `auto` mode in an editor works as in the terminal: what undo can take back runs, the
   safety reviewer judges the rest, and only what neither settles is put to you, with the
   reason. It used to put every open call to you.

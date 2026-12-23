@@ -143,6 +143,37 @@ pub struct CheckRun {
     pub signature: String,
 }
 
+/// Encodes bytes as standard base64 with padding.
+///
+/// Shared by clipboard output and images sent to a model.
+#[must_use]
+pub fn base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3).saturating_mul(4));
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk.first().copied().unwrap_or(0);
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        let triple = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+        let indexes = [
+            (triple >> 18) & 0x3f,
+            (triple >> 12) & 0x3f,
+            (triple >> 6) & 0x3f,
+            triple & 0x3f,
+        ];
+        for (position, index) in indexes.iter().enumerate() {
+            // A short final chunk emits padding instead of the bytes it does
+            // not have, which is what makes the encoding decodable.
+            if position > chunk.len() {
+                out.push('=');
+            } else {
+                out.push(char::from(ALPHABET[*index as usize]));
+            }
+        }
+    }
+    out
+}
+
 /// An image a tool returns for the model to see.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ToolImage {

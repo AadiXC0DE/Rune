@@ -41,6 +41,7 @@ use rune_term::shell::{Action, Input, InputSource, Shell};
 use rune_term::theme::{ColorDepth, Slot, Theme, detect_depth};
 use rune_term::transcript::{self, Display, Entry};
 use rune_tools::ask_user::{Answer, Answerer, Question, Unavailable};
+pub(crate) use rune_tools::contract::base64_encode;
 use rune_tools::contract::{ExecutionContext, ToolOutput};
 use rune_tools::inventory;
 use rune_tools::registry::Registry;
@@ -1633,26 +1634,11 @@ impl Host for SessionHost {
     }
 
     fn decide_private_network(&self, target: Option<&str>) -> (Outcome, String) {
-        // Only a rule explicitly naming this authority at a user-controlled
-        // layer can grant it. Broad web grants and project rules cannot.
-        let mut rules = RuleSet::new();
-        for rule in lock_rules(&self.rules).rules() {
-            if rule.tool == "web_fetch_private"
-                && (rule.outcome != Outcome::Allow
-                    || rule.layer >= rune_policy::decision::Layer::User)
-            {
-                rules.push(rule.clone());
-            }
+        let (outcome, reason) = turn::private_network_by_rules(&lock_rules(&self.rules), target);
+        if outcome != Outcome::Ask {
+            return (outcome, reason);
         }
         let target = target.unwrap_or("web_fetch_private");
-        let decision = rules.evaluate("web_fetch_private", target, Outcome::Ask);
-        let reason = format!(
-            "private-network access for this fetch and its redirects; {}",
-            decision.explain()
-        );
-        if decision.outcome != Outcome::Ask {
-            return (decision.outcome, reason);
-        }
         self.request_approval("web_fetch_private", target, reason)
     }
 
@@ -11679,37 +11665,6 @@ fn diff_entries(
         ));
     }
     Ok(entries)
-}
-
-/// Encodes bytes as standard base64 with padding.
-///
-/// Shared by OSC 52 clipboard output and inline vision requests.
-#[must_use]
-pub(crate) fn base64_encode(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3).saturating_mul(4));
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk.first().copied().unwrap_or(0);
-        let b1 = chunk.get(1).copied().unwrap_or(0);
-        let b2 = chunk.get(2).copied().unwrap_or(0);
-        let triple = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
-        let indexes = [
-            (triple >> 18) & 0x3f,
-            (triple >> 12) & 0x3f,
-            (triple >> 6) & 0x3f,
-            triple & 0x3f,
-        ];
-        for (position, index) in indexes.iter().enumerate() {
-            // A short final chunk emits padding instead of the bytes it does
-            // not have, which is what makes the encoding decodable.
-            if position > chunk.len() {
-                out.push('=');
-            } else {
-                out.push(char::from(ALPHABET[*index as usize]));
-            }
-        }
-    }
-    out
 }
 
 /// Closes a styled row.

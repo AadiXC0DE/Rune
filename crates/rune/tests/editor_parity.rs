@@ -590,3 +590,99 @@ fn the_reviewer_of_auto_mode_works_in_an_editor() {
         .expect("a review");
     assert!(review.body.contains("add the marks"), "{}", review.body);
 }
+
+#[test]
+fn an_image_a_tool_reads_is_shown_to_a_model_that_can_see_it() {
+    const IMAGE: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    for sees in [true, false] {
+        let fixture = Fixture::new();
+        let input = if sees {
+            json!(["text", "image"])
+        } else {
+            json!(["text"])
+        };
+        let catalog = json!({"groq": {"models": {"fixture-model": {
+            "limit": {"context": 128_000, "output": 8_000}, "modalities": {"input": input},
+        }}}});
+        let state = camino::Utf8PathBuf::from_path_buf(fixture.root().join("state")).expect("utf8");
+        rune_core::paths::create_dir_private(&state).expect("state");
+        rune_core::paths::write_private(&state.join("models-dev.json"), &catalog.to_string())
+            .expect("catalog");
+        let bytes = std::process::Command::new(support::python())
+            .args([
+                "-c",
+                "import base64, sys; open(sys.argv[1], 'wb').write(base64.b64decode(sys.argv[2]))",
+            ])
+            .arg(fixture.project().join("dot.png"))
+            .arg(IMAGE)
+            .status()
+            .expect("python");
+        assert!(bytes.success());
+        let provider = ScriptedProvider::start(vec![
+            Turn::call("look", "read_file", r#"{"path":"dot.png"}"#),
+            Turn::text("a dot"),
+        ]);
+        let mut editor =
+            Editor::start_with(fixture.root(), &provider, "", &[("RUNE_PROVIDER", "groq")]);
+        let session = editor.open(&fixture.project());
+        editor.prompt(3, &session);
+        let sent = body(&provider, 1).to_string();
+        assert_eq!(
+            sent.contains(&format!("data:image/png;base64,{IMAGE}")),
+            sees,
+            "{sent}"
+        );
+    }
+}
+
+#[test]
+fn a_fetch_from_this_network_is_put_to_the_user_of_an_editor() {
+    let fixture = Fixture::new();
+    let page = rune_testkit::routes::RouteServer::start(|_| {
+        rune_testkit::routes::Reply::json(&json!({"page": "FROM THIS NETWORK"}))
+    });
+    let provider = ScriptedProvider::start(vec![
+        Turn::call(
+            "fetch",
+            "web_fetch",
+            &json!({"url": page.address(), "allow_private": true}).to_string(),
+        ),
+        Turn::text("done"),
+    ]);
+    let mut editor = Editor::start(
+        fixture.root(),
+        &provider,
+        "permission_mode = 'full-access'\n",
+    );
+    let session = editor.open(&fixture.project());
+    editor.prompt(3, &session);
+    assert_eq!(editor.asked.len(), 1, "{:?}", editor.asked);
+    assert!(
+        editor.permissions[0]["toolCall"]["content"]
+            .to_string()
+            .contains("private-network access")
+    );
+    let result = last_result(&provider);
+    assert!(result.contains("FROM THIS NETWORK"), "{result}");
+}
+
+#[test]
+fn an_answer_that_goes_on_after_a_check_starts_a_new_paragraph() {
+    let fixture = Fixture::new();
+    let provider = ScriptedProvider::start(vec![
+        Turn::call(
+            "write",
+            "write_file",
+            r#"{"path":"new.txt","content":"new\n"}"#,
+        ),
+        Turn::text("It is written."),
+        Turn::text("Nothing checks it."),
+    ]);
+    let mut editor = Editor::start(fixture.root(), &provider, "");
+    let session = editor.open(&fixture.project());
+    editor.prompt(3, &session);
+    assert_eq!(
+        editor.text("agent_message_chunk"),
+        "It is written.\n\nNothing checks it."
+    );
+}

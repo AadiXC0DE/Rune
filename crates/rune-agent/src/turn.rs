@@ -4618,6 +4618,30 @@ pub fn decide_call_in_workspace(
     (outcome, decision.explain())
 }
 
+/// Resolves private-network access for a fetch by the rules alone; what they
+/// leave open is `Ask`, for the user to decide.
+///
+/// Only a rule naming this authority at a layer the user controls can grant it.
+/// Broad web grants and project rules cannot.
+#[must_use]
+pub fn private_network_by_rules(rules: &RuleSet, target: Option<&str>) -> (Outcome, String) {
+    let mut naming = RuleSet::new();
+    for rule in rules.rules() {
+        if rule.tool == "web_fetch_private"
+            && (rule.outcome != Outcome::Allow || rule.layer >= rune_policy::decision::Layer::User)
+        {
+            naming.push(rule.clone());
+        }
+    }
+    let target = target.unwrap_or("web_fetch_private");
+    let decision = naming.evaluate("web_fetch_private", target, Outcome::Ask);
+    let reason = format!(
+        "private-network access for this fetch and its redirects; {}",
+        decision.explain()
+    );
+    (decision.outcome, reason)
+}
+
 /// Signature of a message the loop appends when a step limit is reached.
 #[must_use]
 pub fn step_limit_notice(limit: u64) -> String {

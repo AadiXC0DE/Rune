@@ -17,6 +17,8 @@ pub struct ModelProfile {
     pub context_window: Option<u64>,
     /// Largest answer in tokens, when known.
     pub max_output: Option<u64>,
+    /// Whether it is known to take images, so one a tool reads is shown to it.
+    pub images: bool,
 }
 
 impl ModelProfile {

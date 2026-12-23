@@ -2522,6 +2522,31 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
         }
     }
 
+    fn accepts_images(&self) -> bool {
+        self.profile.images && self.dialect.capabilities().images
+    }
+
+    fn tool_attachments(&self, result: &turn::CallResult) -> Vec<rune_net::message::ContentPart> {
+        let image = result.output.image.as_ref().filter(|_| result.executed);
+        image
+            .map(|image| self.images.attach(image))
+            .into_iter()
+            .collect()
+    }
+
+    fn decide_private_network(&self, target: Option<&str>) -> (Outcome, String) {
+        let (outcome, reason) = turn::private_network_by_rules(&self.rules_now(), target);
+        if outcome != Outcome::Ask {
+            return (outcome, reason);
+        }
+        // The user's own decision, whatever the mode.
+        self.request_permission(
+            "web_fetch_private",
+            Some(target.unwrap_or("web_fetch_private")),
+            Some(&reason),
+        )
+    }
+
     fn deciding(&self, call: &turn::PreparedCall) {
         if let Ok(mut deciding) = self.deciding.lock() {
             *deciding = Some(call.id.clone());
@@ -2616,11 +2641,16 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
             }
             Event::CallRepaired { .. }
             | Event::ToolRewritten { .. }
-            | Event::VerificationRequested
             | Event::ContextPruned { .. }
             | Event::ContextCompacted { .. }
             | Event::ProviderRetryFinished { .. } => {}
             Event::Notice { text } => self.tell(&text),
+            // The answer goes on after a question the client does not see.
+            Event::VerificationRequested => {
+                if let Ok(mut text) = self.answer.lock() {
+                    text.break_next();
+                }
+            }
             // Without this a turn that waits on a failing provider looks hung.
             Event::ProviderRetry {
                 next_attempt,
@@ -2679,8 +2709,7 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
             let output = match client
                 .call_cancellable(name, arguments, &|| self.context.check_cancelled().is_err())
             {
-                // Nothing here attaches an image to a result, so one is named.
-                Ok(outcome) => rune_tools::mcp_tools::tool_output(&outcome, false),
+                Ok(outcome) => rune_tools::mcp_tools::tool_output(&outcome, context.accepts_images),
                 Err(err) => ToolOutput::from_error(&err),
             };
             self.context.check_cancelled()?;
@@ -2798,6 +2827,8 @@ struct StreamedStep {
     sent: String,
     /// Text of a retried attempt, while it still repeats `sent`.
     retry: Option<String>,
+    /// Whether the next text starts a paragraph of its own.
+    breaks: bool,
 }
 
 impl StreamedStep {
@@ -2805,6 +2836,11 @@ impl StreamedStep {
     fn begin(&mut self) {
         self.sent.clear();
         self.retry = None;
+    }
+
+    /// Has the next step's text start a new paragraph after what was sent.
+    fn break_next(&mut self) {
+        self.breaks = !self.sent.is_empty();
     }
 
     /// Starts another attempt at the current step.
@@ -2816,7 +2852,11 @@ impl StreamedStep {
     fn accept(&mut self, delta: &str) -> Option<String> {
         let Some(retry) = self.retry.as_mut() else {
             self.sent.push_str(delta);
-            return Some(delta.to_owned());
+            return Some(if std::mem::take(&mut self.breaks) {
+                format!("\n\n{delta}")
+            } else {
+                delta.to_owned()
+            });
         };
         retry.push_str(delta);
         if self.sent.starts_with(retry.as_str()) {
