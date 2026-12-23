@@ -692,6 +692,10 @@ impl Panel {
                     Some(status) if status.cached => {
                         "not connected; offering cached tools".to_owned()
                     }
+                    // Its last call was stopped, and its process with it.
+                    Some(status) if status.last_error.is_none() && status.tools > 0 => {
+                        "not connected; the next call starts it again".to_owned()
+                    }
                     Some(status) => format!(
                         "failed: {}",
                         status.last_error.as_deref().unwrap_or("not connected")

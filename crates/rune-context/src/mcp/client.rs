@@ -1176,7 +1176,10 @@ impl ServerEntry {
             {
                 // Keep discovery for dispatch of the next call, but discard the dead transport.
                 self.session.take();
-                self.record_failure(error);
+                // Whoever stopped the call did, and not the server.
+                if error.code() != ErrorCode::Cancelled {
+                    self.record_failure(error);
+                }
             }
         }
         let result = result?;

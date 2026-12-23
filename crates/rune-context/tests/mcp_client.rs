@@ -159,8 +159,9 @@ fn failed_reconnect_keeps_discovery_until_the_restart_budget_is_spent() {
         ErrorCode::Cancelled
     );
     std::fs::write(&marker, "fail").expect("fail next startup");
+    // Being stopped was not the server's failure; not starting is.
     assert!(client.call("mcp_fixture_greet", &json!({})).is_err());
-    assert_eq!(client.server("fixture").expect("status").restarts, 1);
+    assert_eq!(client.server("fixture").expect("status").restarts, 0);
     assert!(
         client
             .tools()
@@ -175,7 +176,7 @@ fn failed_reconnect_keeps_discovery_until_the_restart_budget_is_spent() {
             .text,
         "hello from the fixture"
     );
-    assert_eq!(client.server("fixture").expect("status").restarts, 2);
+    assert_eq!(client.server("fixture").expect("status").restarts, 1);
 }
 
 #[test]
@@ -199,7 +200,31 @@ fn cancelled_stdio_transport_reconnects_on_the_next_call() {
         .call("mcp_fixture_greet", &json!({"who":"world"}))
         .expect("reconnected");
     assert_eq!(outcome.text, "hello from the fixture");
-    assert_eq!(client.server("fixture").expect("status").restarts, 1);
+    assert_eq!(client.server("fixture").expect("status").restarts, 0);
+}
+
+#[test]
+fn calls_that_are_stopped_do_not_use_up_the_reconnects() {
+    let fixture = Fixture::new("standard");
+    let client = Client::new(&budget());
+    // It allows one reconnect.
+    client
+        .connect_all(&[fixture.config("fixture")])
+        .expect("connect");
+    for _ in 0..3 {
+        let checks = std::cell::Cell::new(0);
+        let error = client
+            .call_cancellable("mcp_fixture_greet", &json!({"who":"world"}), &|| {
+                checks.set(checks.get() + 1);
+                checks.get() >= 4
+            })
+            .expect_err("cancelled");
+        assert_eq!(error.code(), ErrorCode::Cancelled, "{error}");
+    }
+    let outcome = client
+        .call("mcp_fixture_greet", &json!({"who":"world"}))
+        .expect("the server is still there");
+    assert_eq!(outcome.text, "hello from the fixture");
 }
 
 #[test]

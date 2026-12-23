@@ -599,6 +599,7 @@ Notable changes, newest first. Each entry describes what a user can observe.
   It reported "no results", for any query. After a refusal the tool is not offered to
   the model in sessions started within a day, unless there is a key.
 - Hooks saw `max_tokens`, `input_tokens` and other counts as `[redacted]`.
+- Stopping two calls to an MCP server in a row no longer removes its tools from the session.
 
 #### Editor sessions
 
