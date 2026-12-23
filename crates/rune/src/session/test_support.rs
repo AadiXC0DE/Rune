@@ -24,9 +24,9 @@ use rune_tools::contract::ExecutionContext;
 use rune_tools::registry::Registry;
 
 use super::screen::{LiveSink, Screen};
+use super::stream::{ReasoningMode, Stream};
 use super::{
-    FrozenObjective, ReasoningMode, SessionHost, SessionInfo, StreamingText, TerminalQuestions,
-    Totals, request_estimate, setup,
+    FrozenObjective, SessionHost, SessionInfo, TerminalQuestions, Totals, request_estimate, setup,
 };
 use crate::auto_review::AutoReview;
 use crate::context_watch;
@@ -335,7 +335,7 @@ pub(super) fn test_host() -> SessionHost {
         typed: Mutex::new((String::new(), 0)),
         provider_order: Vec::new(),
         provider_strict: false,
-        streaming: Arc::new(Mutex::new(StreamingText::default())),
+        stream: Stream::new("\u{1b}[2m".to_owned(), ReasoningMode::Full),
         running: Mutex::new(Vec::new()),
         held: Mutex::new(Vec::new()),
         collapse: true,
@@ -344,9 +344,6 @@ pub(super) fn test_host() -> SessionHost {
         notify_channel: Channel::None,
         last_tick: Mutex::new(None),
         turn_started: Mutex::new(None),
-        reasoning: Mutex::new("\u{1b}[2m".to_owned()),
-        reasoning_mode: Mutex::new(ReasoningMode::Full),
-        reasoning_started: Mutex::new(None),
         review: AutoReview::new(None, &BudgetSet::new()),
         helper_usage: crate::helper_usage::HelperUsage::default(),
         main_usage: crate::helper_usage::MainUsage::default(),
