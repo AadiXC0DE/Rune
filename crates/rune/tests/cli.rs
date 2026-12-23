@@ -3934,6 +3934,32 @@ fn words_and_values_a_command_cannot_use_are_refused() {
         assert_eq!(done.status, Some(0), "{args:?}: {}", done.stderr);
     }
 }
+
+#[test]
+fn auto_mode_is_said_to_run_what_it_runs_without_a_review() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    for action in ["skill:tidy", "subagent:run"] {
+        let args = ["permissions", "--explain", action];
+        let shown = alone(dir.path(), &args);
+        assert!(
+            shown.stdout.contains("in auto mode it runs without asking"),
+            "{}",
+            shown.stdout
+        );
+        let json = alone(dir.path(), &[&args[..], &["--json"]].concat());
+        let json: serde_json::Value = serde_json::from_str(&json.stdout).expect("JSON");
+        assert_eq!(json["auto"]["settled"], "runs", "{json}");
+    }
+    // Someone who wrote a rule to be asked is asked.
+    let rule = "[[permission.rules]]\ntool = 'subagent'\nmatch = '*'\ndecision = 'ask'\n";
+    std::fs::write(dir.path().join(".rune.toml"), rule).expect("project file");
+    let asks = alone(dir.path(), &["permissions", "--explain", "subagent:run"]);
+    assert!(asks.stdout.contains("asks first"), "{}", asks.stdout);
+    // The file is named as a person writes its path.
+    assert!(asks.stdout.contains(".rune.toml"), "{}", asks.stdout);
+    assert!(!asks.stdout.contains("\\\\?\\"), "{}", asks.stdout);
+}
+
 #[test]
 fn a_provider_named_for_one_run_comes_with_its_own_model() {
     let dir = tempfile::TempDir::new().expect("tempdir");

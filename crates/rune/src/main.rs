@@ -2931,12 +2931,18 @@ fn run_permissions(
         let mut value = permissions::explain_json(&rules, settings, mode, tool, target);
         // What no rule decides is settled by what the command does, which the
         // rules do not say.
-        let foreseen = (mode == config::PermissionMode::Auto
-            && tool == "shell"
-            && value["outcome"] == "ask")
-            .then(|| {
-                auto_review::foresee(settings, &Paths::from_process(), &rules, workspace, target)
-            });
+        let open = mode == config::PermissionMode::Auto && value["outcome"] == "ask";
+        let foreseen = match tool {
+            _ if !open => None,
+            "shell" => {
+                let paths = Paths::from_process();
+                Some(auto_review::foresee(
+                    settings, &paths, &rules, workspace, target,
+                ))
+            }
+            _ if value["from_rule"] == false => auto_review::foresee_tool(tool),
+            _ => None,
+        };
         if output.json {
             if let Some(foreseen) = foreseen {
                 value["auto"] = serde_json::json!({

@@ -292,12 +292,7 @@ impl AutoReview {
     fn routine(&self, call: &OpenCall<'_>) -> Option<&'static str> {
         let text = |key: &str| call.arguments.get(key).and_then(serde_json::Value::as_str);
         let reason = match call.tool {
-            // The tool finds a skill only in the catalog Rune discovered, and
-            // reads only files inside that skill's folder.
-            "skill" => "it reads a skill Rune discovered",
-            // Each of a child's calls is decided by this host like the agent's
-            // own, whether it reads or works in a copy.
-            "subagent" => "each action of a subagent is decided on its own",
+            tool if always_routine(tool).is_some() => always_routine(tool)?,
             "shell"
                 if text("action") == Some("stop")
                     && text("session_id").is_some_and(|id| {
@@ -328,6 +323,29 @@ impl AutoReview {
         let written = decided.from_rule && decided.layer != Layer::Default;
         (call.registry.contains(call.tool) && !written).then_some(reason)
     }
+}
+
+/// Why `auto` mode runs every call of a tool without a review, for the tools of
+/// which that holds.
+fn always_routine(tool: &str) -> Option<&'static str> {
+    match tool {
+        // The tool finds a skill only in the catalog Rune discovered, and
+        // reads only files inside that skill's folder.
+        "skill" => Some("it reads a skill Rune discovered"),
+        // Each of a child's calls is decided by this host like the agent's
+        // own, whether it reads or works in a copy.
+        "subagent" => Some("each action of a subagent is decided on its own"),
+        _ => None,
+    }
+}
+
+/// Says what becomes of a call of `tool` no rule decides, where that does not
+/// depend on the call.
+pub fn foresee_tool(tool: &str) -> Option<Foreseen> {
+    always_routine(tool).map(|why| Foreseen {
+        settled: "runs",
+        reason: format!("runs without asking: {why}"),
+    })
 }
 
 /// The reason shown for a held call, to the user it is put to or in a refusal.
