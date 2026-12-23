@@ -172,7 +172,7 @@ with tempfile.TemporaryDirectory(prefix="rune-r003-") as directory:
         wait_for(f"  {COMMAND}", start)
         wait_for("y  run once", start)
         wait_for("n  deny", start)
-        # Keys in the first 300 ms of a request are ignored.
+        # A request takes no answer before 300 ms without a key.
         time.sleep(0.4)
 
     def permission(prompt="permission"):
@@ -249,6 +249,8 @@ with tempfile.TemporaryDirectory(prefix="rune-r003-") as directory:
         wait_for("\x1b[10G\x1b[?25h", draft_end)
         release_draft.set()
         menu(start)
+        # The correction was typed a moment ago, so the question waits longer.
+        time.sleep(1.2)
         send(b"\x1b[200~SHOULD_NOT_STEER\x1b[201~\x15y")
         settled_reply("FIXTURE_REPLY_5", start)
         assert side_effect.read_bytes() == b"xx"
@@ -264,7 +266,7 @@ with tempfile.TemporaryDirectory(prefix="rune-r003-") as directory:
         assert event_wait(quarantine_call, master, 10, transcript), "no quarantine call"
         send(b"y")
         wait_for("permission required", start)
-        time.sleep(0.5)
+        time.sleep(1.2)
         assert side_effect.read_bytes() == b"xx", "type-ahead approved the command"
         send(b"y")
         settled_reply("FIXTURE_REPLY_6", start)

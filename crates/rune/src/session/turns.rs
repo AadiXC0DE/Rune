@@ -18,7 +18,9 @@ use rune_term::transcript::{self, Entry};
 use rune_tools::ask_user::Answer;
 use rune_tools::contract::ExecutionContext;
 
-use super::approval::{ApprovalRequest, approval_lines, collect_approval, denial_row};
+use super::approval::{
+    ApprovalRequest, approval_lines, approved_row, collect_approval, denial_row,
+};
 use super::background::choose_agent;
 use super::commands::{
     TurnCommandKind, TurnCommands, turn_command, turn_command_kind, turn_command_later,
@@ -394,9 +396,15 @@ pub(super) fn run_steerable<T: Send>(
             gesture.disarm();
             host.arm_escape_hint(false);
             let answer = collect_approval(&request, host, reader);
-            if answer.outcome == ApprovalOutcome::Deny && !host.cancellation.is_cancelled() {
+            let row = match approved_row(answer.outcome) {
+                Some(row) => Some(row.to_owned()),
+                None => (answer.outcome == ApprovalOutcome::Deny
+                    && !host.cancellation.is_cancelled())
+                .then(|| denial_row(answer.message.as_deref())),
+            };
+            if let Some(row) = row {
                 let dim = host.theme().sgr(Slot::Dim, host.depth);
-                host.commit_lines(&[styled(&dim, &denial_row(answer.message.as_deref()))]);
+                host.commit_lines(&[styled(&dim, &row)]);
             }
             let _ = request.answer.send(answer);
             host.draw_stream_with(reader.line(), reader.column());

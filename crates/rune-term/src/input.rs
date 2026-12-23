@@ -489,6 +489,10 @@ pub struct KeyReader {
     burst: Burst,
     /// An Escape still to be reported: the second of two read as one.
     escape_owed: bool,
+    /// When something was last typed or pasted into the draft.
+    typed_at: Option<Instant>,
+    /// The character behind the last key a one-key answer was read from.
+    answered_with: Option<char>,
 }
 
 /// A plain left or right arrow, for a menu that gives them a meaning.
@@ -546,6 +550,8 @@ impl KeyReader {
             side: None,
             burst: Burst::default(),
             escape_owed: false,
+            typed_at: None,
+            answered_with: None,
         }
     }
 
@@ -568,6 +574,8 @@ impl KeyReader {
             side: None,
             burst: Burst::default(),
             escape_owed: false,
+            typed_at: None,
+            answered_with: None,
         }
     }
 
@@ -920,9 +928,17 @@ impl KeyReader {
     /// approval context a key bound to an approval action is reported by
     /// the action's id, so `keys.toml` can move it.
     pub fn choice_event(&mut self, event: Event) -> Option<ChoiceKey> {
+        self.answered_with = None;
         if let Event::Key(key) = &event
             && key.kind != KeyEventKind::Release
         {
+            if let KeyCode::Char(ch) = key.code
+                && !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            {
+                self.answered_with = Some(ch);
+            }
             if self.context == Context::Approval
                 && let Some(id) = self.keymap.action(Context::Approval, key)
                 && ACTIONS
@@ -946,6 +962,71 @@ impl KeyReader {
         let action = self.handle(event);
         self.composer = draft;
         action.map(ChoiceKey::Action)
+    }
+
+    /// When something was last typed or pasted into the draft.
+    #[must_use]
+    pub const fn typed_at(&self) -> Option<Instant> {
+        self.typed_at
+    }
+
+    /// Types one character into the draft.
+    pub fn type_char(&mut self, ch: char) {
+        self.typed_at = Some(Instant::now());
+        self.composer.insert(&ch.to_string());
+    }
+
+    /// Whether the letter just read as an answer was the start of more text:
+    /// waits up to `within` for another character. If one comes both go to the
+    /// draft, where whoever types them meant them.
+    pub fn answer_was_typing(&mut self, within: Duration) -> bool {
+        let Some(first) = self.answered_with.take().filter(|_| self.active) else {
+            return false;
+        };
+        let until = Instant::now().checked_add(within);
+        loop {
+            let left = until.map_or(Duration::ZERO, |until| {
+                until.saturating_duration_since(Instant::now())
+            });
+            if !crossterm::event::poll(left).unwrap_or(false) {
+                return false;
+            }
+            let Ok(event) = read_event() else {
+                return false;
+            };
+            if let Some(typing) = self.typing_after(first, event) {
+                return typing;
+            }
+        }
+    }
+
+    /// What an event after the letter `first` says: more text, an answer that
+    /// is over, or nothing yet, as when a key is released.
+    fn typing_after(&mut self, first: char, event: Event) -> Option<bool> {
+        match &event {
+            Event::Key(key) if key.kind == KeyEventKind::Release => None,
+            Event::Key(KeyEvent {
+                code: KeyCode::Char(next),
+                modifiers,
+                kind,
+                ..
+            }) if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                // A key that is held down repeats its letter.
+                if *kind == KeyEventKind::Repeat || *next == first {
+                    return None;
+                }
+                self.composer.insert(&first.to_string());
+                let context = std::mem::replace(&mut self.context, Context::Turn);
+                self.handle(event);
+                self.context = context;
+                Some(true)
+            }
+            Event::Key(_) => Some(false),
+            _ => {
+                self.note_focus(&event);
+                None
+            }
+        }
     }
 
     /// Reads and drops every event already waiting, so keys typed before a
@@ -1002,9 +1083,11 @@ impl KeyReader {
             // A release also arrives on some terminals, and acting on it would
             // insert every character twice.
             Event::Key(key) if key.kind != KeyEventKind::Release => {
+                self.typed_at = Some(now);
                 Some(self.apply_burst(key, now, queued))
             }
             Event::Paste(text) => {
+                self.typed_at = Some(now);
                 self.paste(&text);
                 Some(KeyAction::Ignored)
             }
@@ -1919,6 +2002,8 @@ mod tests {
             side: None,
             burst: Burst::default(),
             escape_owed: false,
+            typed_at: None,
+            answered_with: None,
         }
     }
 
@@ -2803,6 +2888,34 @@ mod tests {
         let mut absent = reader();
         absent.paste(&missing.display().to_string());
         assert!(absent.images().is_empty());
+    }
+
+    #[test]
+    fn a_letter_with_more_text_behind_it_is_no_answer() {
+        let key = |code, kind| Event::Key(KeyEvent::new_with_kind(code, KeyModifiers::NONE, kind));
+        let press = |ch| key(KeyCode::Char(ch), KeyEventKind::Press);
+        let mut reader = reader();
+        reader.replace("fix ");
+        reader.set_context(Context::Approval);
+        assert_eq!(
+            reader.choice_event(press('a')),
+            Some(ChoiceKey::Bound("approve_session"))
+        );
+        assert_eq!(reader.answered_with, Some('a'));
+        // Letting go of the key, or holding it, says nothing.
+        let released = key(KeyCode::Char('a'), KeyEventKind::Release);
+        assert_eq!(reader.typing_after('a', released), None);
+        let held = key(KeyCode::Char('a'), KeyEventKind::Repeat);
+        assert_eq!(reader.typing_after('a', held), None);
+        assert_eq!(reader.typing_after('a', press('a')), None);
+        let enter = key(KeyCode::Enter, KeyEventKind::Press);
+        assert_eq!(reader.typing_after('a', enter), Some(false));
+        assert_eq!(reader.line(), "fix ");
+        assert_eq!(reader.typing_after('a', press('n')), Some(true));
+        assert_eq!(reader.line(), "fix an");
+        // A letter that answers is no longer remembered after another key.
+        reader.choice_event(key(KeyCode::Esc, KeyEventKind::Press));
+        assert_eq!(reader.answered_with, None);
     }
 
     #[test]

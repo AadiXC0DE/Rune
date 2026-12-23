@@ -10,10 +10,10 @@ use rune_term::transcript;
 use rune_tools::ask_user::{Answer, Answerer, Question, Unavailable};
 use rune_tools::contract::ExecutionContext;
 
-use super::SessionHost;
-use super::approval::{APPROVAL_QUARANTINE, draw_choice};
+use super::approval::{draw_choice, wait_for_quiet};
 use super::screen::RowKind;
 use super::turns::set_typed_aside;
+use super::{SessionHost, lock_value};
 
 /// A tool worker hands questions to the thread that owns terminal input.
 #[derive(Debug)]
@@ -164,7 +164,6 @@ fn collect_questions_inner(
             RowKind::Notice,
             &question_lines(question, usize::from(host.width())),
         );
-        reader.discard_pending();
         draw_choice(
             host,
             picker.title(),
@@ -172,14 +171,20 @@ fn collect_questions_inner(
             &lines,
             false,
         )?;
-        let opened = std::time::Instant::now();
+        // Enter sends a message as well as it takes a row.
+        let rows = picker.rows(&host.theme(), host.depth);
+        if !wait_for_quiet(host, reader, None, &mut |idle| {
+            draw_choice(host, picker.title(), &rows, &[], idle)
+        })? {
+            host.cancellation.check()?;
+        }
+        lock_value(&host.approvals.hint).take();
+        reader.set_context(rune_term::keys::Context::Menu);
         loop {
             host.cancellation.check()?;
             let key = reader.poll_choice(rune_term::shell::POLL_INTERVAL);
             let idle = key.is_none();
-            if let Some(key) = key
-                && opened.elapsed() >= APPROVAL_QUARANTINE
-            {
+            if let Some(key) = key {
                 let chosen = question_key(key, &mut picker, host);
                 host.cancellation.check()?;
                 if let Some(chosen) = chosen {

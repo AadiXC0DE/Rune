@@ -678,7 +678,10 @@ fn restore_pushes_a_context_update() {
         text: "edit".to_owned(),
         turn,
     };
-    assert_eq!(crate::session::rewind::rewind_files(&host, &message(Some(1))), Ok(1));
+    assert_eq!(
+        crate::session::rewind::rewind_files(&host, &message(Some(1))),
+        Ok(1)
+    );
     assert!(crate::session::rewind::rewind_files(&host, &message(None)).is_err());
 
     host.checkpoint_restore(RestoreAsk::Undo, true)

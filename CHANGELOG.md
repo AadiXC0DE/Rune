@@ -324,6 +324,11 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 #### Safety
 
+- Typing on while a command asked for approval could approve it: after a moment the next
+  letter counted as the answer, and an `a` in a word allowed it for the session. A request
+  now waits until you stop typing, what you type stays in your message, and a letter with
+  another one right behind it is never an answer. The transcript says `allowed once` or
+  `allowed for this session`, as it says `denied`.
 - Started in the home folder, Rune changed `.zshrc`, `.gitconfig`, a PowerShell profile and
   the like without a question, as if they were files of a project. What a shell or a login
   starts is now asked about or reviewed, as git hooks and CI workflows are.

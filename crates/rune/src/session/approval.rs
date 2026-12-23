@@ -468,9 +468,74 @@ pub(super) fn collect_approval(
     answer
 }
 
-/// How long a new approval or question ignores keys, so keys typed for
-/// something else cannot answer it.
-pub(super) const APPROVAL_QUARANTINE: std::time::Duration = std::time::Duration::from_millis(300);
+/// How long nobody may have typed before an approval or a question takes an
+/// answer, so keys typed for something else cannot answer it.
+const QUIET: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// The same while the user is writing, who also stops within a sentence.
+const QUIET_AFTER_TYPING: std::time::Duration = std::time::Duration::from_millis(800);
+
+/// How soon before a question a key still means that the user is writing.
+const WRITING: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How soon after a letter that would answer another one makes both of them text.
+const NEXT_LETTER: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// The hint row while what is typed goes to the draft.
+const TYPING_HINT: &str =
+    "you were typing: that stays in your message; stop for a moment to answer";
+
+/// Lets the user finish what they are typing before a question takes a key as
+/// its answer: until nothing is typed for a moment, everything goes to the
+/// draft, `first` before the rest. Returns false when the turn was interrupted
+/// meanwhile.
+///
+/// `draw` shows the question again.
+pub(super) fn wait_for_quiet(
+    host: &SessionHost,
+    reader: &mut rune_term::input::KeyReader,
+    first: Option<char>,
+    draw: &mut dyn FnMut(bool) -> Result<()>,
+) -> Result<bool> {
+    if !reader.is_active() {
+        return Ok(true);
+    }
+    let opened = std::time::Instant::now();
+    let was_empty = reader.line().is_empty();
+    // The key that sent a message is no part of the next one.
+    let before = reader
+        .typed_at()
+        .filter(|at| !was_empty && opened.saturating_duration_since(*at) < WRITING);
+    if let Some(first) = first {
+        reader.type_char(first);
+    }
+    reader.set_context(rune_term::keys::Context::Turn);
+    let quiet = loop {
+        if host.cancellation.is_cancelled() {
+            break false;
+        }
+        let key = reader.poll_key(rune_term::shell::POLL_INTERVAL);
+        if matches!(key, Some(KeyAction::Cancel | KeyAction::Interrupt)) {
+            host.interrupt();
+            break false;
+        }
+        let since = reader.typed_at().filter(|at| *at >= opened);
+        let writing = before.is_some() || since.is_some();
+        if since.is_some() {
+            *lock_value(&host.approvals.hint) = Some(TYPING_HINT);
+        }
+        draw(key.is_none())?;
+        let needed = if writing { QUIET_AFTER_TYPING } else { QUIET };
+        if since.or(before).unwrap_or(opened).max(opened).elapsed() >= needed {
+            break true;
+        }
+    };
+    // One key is an answer that came too soon, not the start of a message.
+    if was_empty && reader.line().chars().count() == 1 {
+        reader.replace("");
+    }
+    Ok(quiet)
+}
 
 /// The one-key approval menu: the rows offered and the highlight, which is
 /// shown only once an arrow was pressed.
@@ -734,6 +799,15 @@ pub(super) fn denial_row(message: Option<&str>) -> String {
     )
 }
 
+/// The row committed after an approval, unless saving a rule already said it.
+pub(super) const fn approved_row(outcome: ApprovalOutcome) -> Option<&'static str> {
+    match outcome {
+        ApprovalOutcome::RunOnce => Some("allowed once"),
+        ApprovalOutcome::RememberForSession => Some("allowed for this session"),
+        ApprovalOutcome::AlwaysForProject | ApprovalOutcome::Deny => None,
+    }
+}
+
 /// A saved rule as the user is shown it: `allow shell "cargo test *" in /w`.
 fn project_rule_text(tool: &str, pattern: &str, workspace: &Utf8Path) -> String {
     format!("allow {tool} \"{pattern}\" in {workspace}")
@@ -784,17 +858,16 @@ fn confirm_rule(host: &SessionHost, reader: &mut rune_term::input::KeyReader, ru
 
 /// Shows the complete request in scrollback, then waits for a one-key answer.
 ///
-/// Keys already waiting are dropped and keys in the first moments after the
-/// request appears are ignored, so type-ahead never approves anything.
+/// What the user is typing when the request appears goes on into the draft, so
+/// it never approves anything.
 fn collect_approval_inner(
     request: &ApprovalRequest,
     host: &SessionHost,
     reader: &mut rune_term::input::KeyReader,
 ) -> ApprovalAnswer {
+    use rune_term::input::ChoiceKey;
     let mut menu = ApprovalMenu::for_request(request);
     *lock_value(&host.approvals.hint) = Some(menu.hint());
-    reader.set_context(rune_term::keys::Context::Approval);
-    reader.discard_pending();
     host.refresh_size();
     let mut lines = approval_lines(request, usize::from(host.width()));
     if !request.rememberable {
@@ -808,18 +881,40 @@ fn collect_approval_inner(
     if draw_choice(host, "permission required", &rows, &lines, false).is_err() {
         return ApprovalOutcome::Deny.into();
     }
-    let opened = std::time::Instant::now();
     // An action that cannot be remembered runs only after Enter confirms it.
     let mut armed = false;
+    let mut settled = false;
+    let mut typed = None;
     loop {
         if host.cancellation.is_cancelled() {
             return ApprovalOutcome::Deny.into();
         }
+        if !settled {
+            let rows = menu.lines(&host.theme(), host.depth, reader.keymap());
+            let quiet = wait_for_quiet(host, reader, typed.take(), &mut |idle| {
+                draw_choice(host, "permission required", &rows, &[], idle)
+            });
+            if !quiet.unwrap_or(false) {
+                return ApprovalOutcome::Deny.into();
+            }
+            reader.set_context(rune_term::keys::Context::Approval);
+            *lock_value(&host.approvals.hint) = Some(menu.hint());
+            settled = true;
+        }
         let key = reader.poll_choice_key(rune_term::shell::POLL_INTERVAL);
         let idle = key.is_none();
-        if let Some(key) = key
-            && opened.elapsed() >= APPROVAL_QUARANTINE
-        {
+        if let Some(key) = key {
+            // A letter that means nothing here begins or goes on with a message.
+            if let ChoiceKey::Char(ch) = key {
+                typed = Some(ch);
+            }
+            if typed.is_some()
+                || matches!(key, ChoiceKey::Bound(_)) && reader.answer_was_typing(NEXT_LETTER)
+            {
+                armed = false;
+                settled = false;
+                continue;
+            }
             let step = if menu.confirm {
                 let step = confirmed_key(&mut armed, key, &mut menu);
                 *lock_value(&host.approvals.hint) =

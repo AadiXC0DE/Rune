@@ -334,7 +334,7 @@ fn an_approval_can_be_answered() {
     expect_screen(&mut console, "permission required");
     expect_screen(&mut console, "echo APPROVAL_RAN");
     expect_screen(&mut console, "y  run once");
-    // Keys in the first moments of a question are ignored.
+    // Keys in the first moments of a question do not answer it.
     std::thread::sleep(Duration::from_millis(400));
     assert_eq!(fixture.provider.request_count(), 1, "ran before approval");
     console.write(b"y").expect("approve");
@@ -346,6 +346,53 @@ fn an_approval_can_be_answered() {
         "the command's output did not reach the model: {}",
         requests[1].body
     );
+}
+
+/// Somebody who writes the next message while a command asks for approval has
+/// letters like `a` and `y` in it, and pauses between words.
+#[test]
+fn a_message_being_typed_approves_nothing() {
+    let fixture = Fixture::new(vec![
+        Turn {
+            delay_ms: 1_500,
+            ..Turn::call(
+                "shell-1",
+                "shell",
+                r#"{"action":"run","command":"echo APPROVAL_RAN"}"#,
+            )
+        },
+        Turn::text("APPROVAL_DONE"),
+    ]);
+    let mut console = fixture.spawn(
+        &["--permission-mode", "ask", "--allow-unsandboxed"],
+        100,
+        30,
+    );
+    expect_screen(&mut console, "session ");
+    submit(&mut console, "run it");
+    let message = "also any other package may be fine, say why and pray";
+    let type_on = |console: &mut ConPty, text: &str| {
+        for letter in text.chars() {
+            console.write(letter.to_string().as_bytes()).expect("key");
+            std::thread::sleep(Duration::from_millis(70));
+            if letter == ',' {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        }
+    };
+    type_on(&mut console, message);
+    expect_screen(&mut console, "y  run once");
+    // A longer pause, and then on again: the first letter would answer.
+    std::thread::sleep(Duration::from_millis(1_500));
+    type_on(&mut console, " and always");
+    std::thread::sleep(Duration::from_millis(1_500));
+    assert_eq!(fixture.provider.request_count(), 1, "typing approved it");
+    console.write(b"y").expect("approve");
+    let screen = expect_screen(&mut console, "APPROVAL_DONE");
+    assert!(screen.contains("allowed once"), "{screen}");
+    // Every letter is in the message.
+    let whole = format!("{message} and always");
+    expect_screen(&mut console, &whole);
 }
 
 /// Leaving the sandbox is a question of its own, also where nothing else is
