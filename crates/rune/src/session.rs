@@ -4815,7 +4815,7 @@ impl SessionHost {
 }
 
 /// The notice for project `allow` rules that do not apply until approved.
-fn unapproved_project_rules(settings: &Settings) -> Option<String> {
+pub(crate) fn unapproved_project_rules(settings: &Settings) -> Option<String> {
     let count = crate::permissions::project_allow_rules(settings).len();
     (count > 0 && !settings.project_allow_approved).then(|| {
         format!(
@@ -16981,7 +16981,7 @@ fn assemble(
         paths,
         workspace,
         &rules,
-        &questions,
+        questions.clone(),
         &helper_usage,
         &mut command_tools,
     )?;
@@ -17034,7 +17034,7 @@ pub fn advertised_tools(
         paths,
         workspace,
         &rules,
-        &questions,
+        questions.clone(),
         &helper_usage,
         &mut crate::command_tools::load(settings, paths, workspace),
     )?;
@@ -17042,12 +17042,12 @@ pub fn advertised_tools(
 }
 
 /// Builds the tool registry an interactive session advertises.
-fn session_registry(
+pub(crate) fn session_registry(
     settings: &Settings,
     paths: &Paths,
     workspace: &Utf8Path,
     rules: &RuleSet,
-    questions: &Arc<TerminalQuestions>,
+    questions: Arc<dyn Answerer>,
     helper_usage: &crate::helper_usage::HelperUsage,
     command_tools: &mut crate::command_tools::Loaded,
 ) -> Result<(
@@ -17067,7 +17067,7 @@ fn session_registry(
         &settings.limits,
         &paths.managed_skills_dir(),
         crate::web_client::backends(settings, paths),
-        questions.clone(),
+        questions,
         Arc::clone(&catalog),
         crate::vision_client::backend(settings, paths, Some(helper_usage.clone()))?,
     )?;

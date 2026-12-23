@@ -49,11 +49,12 @@ use rune_tools::contract::{ExecutionContext, ToolOutput};
 use rune_tools::workspace::FileLimits;
 use serde_json::{Value, json};
 
+use crate::extras::{Extras, SessionSetup};
 use crate::jsonrpc::{FrameError, Id, Message, Request, Response, RpcError, Writer};
 use crate::models::{ModelProfile, Models, RequestSettings};
 use crate::prompt::{Prompt, SessionImages};
 use crate::session::{
-    HostTool, SessionConfig, Sessions, available_commands_update, config_options,
+    Defaults, HostTool, SessionConfig, Sessions, available_commands_update, config_options,
     current_mode_update, kind_for_name, message_chunk, modes, plan_update, tool_call,
     tool_call_update, tool_title, usage_update,
 };
@@ -197,6 +198,27 @@ pub struct ServerConfig {
     pub allow_unsandboxed: bool,
     /// Tool cache directories sandboxed commands may write.
     pub cache_roots: Vec<Utf8PathBuf>,
+    /// Builds the configuration of each session from its folder. Without it
+    /// every session shares this one.
+    pub session_setup: Option<SessionSetup>,
+    /// What the program that embeds the server adds to the session this
+    /// configuration is for.
+    pub extras: Option<Arc<dyn Extras>>,
+}
+
+/// A configuration, with what was learned about its endpoint.
+struct Setup {
+    config: ServerConfig,
+    /// Endpoint capacities, discovered when a turn first uses another model.
+    model_catalog: OnceLock<Catalog>,
+}
+
+impl std::ops::Deref for Setup {
+    type Target = ServerConfig;
+
+    fn deref(&self) -> &ServerConfig {
+        &self.config
+    }
 }
 
 impl fmt::Debug for ServerConfig {
@@ -262,6 +284,8 @@ impl ServerConfig {
             // The configured default: Windows has no command sandbox yet.
             allow_unsandboxed: cfg!(windows),
             cache_roots: Vec::new(),
+            session_setup: None,
+            extras: None,
         })
     }
 
@@ -380,15 +404,17 @@ struct Active {
 /// Shared between the reading thread and the turn thread, so it is always held
 /// in an [`Arc`].
 pub struct Server<W: Write + Send + 'static> {
-    config: ServerConfig,
+    /// What the server was started with, for the connection itself and for a
+    /// session that has no setup of its own.
+    config: Arc<Setup>,
+    /// The setups built for open sessions, by session.
+    setups: Mutex<BTreeMap<String, Arc<Setup>>>,
     writer: Mutex<Writer<W>>,
     /// A failed frame makes this connection unusable for any further work.
     output_failed: AtomicBool,
     /// True only after an initialize request agreed on our protocol version.
     initialized: AtomicBool,
     sessions: Mutex<Sessions>,
-    /// Endpoint capacities, discovered when a turn first uses another model.
-    model_catalog: OnceLock<Catalog>,
     /// Requests this server issued, by identifier, awaiting a client answer.
     pending: Mutex<BTreeMap<i64, std::sync::mpsc::Sender<Response>>>,
     next_request: AtomicI64,
@@ -432,12 +458,12 @@ impl<W: Write + Send + 'static> Server<W> {
             config.additional_roots.clone(),
         );
         Ok(Self {
-            config,
+            config: Arc::new(Setup::new(config)),
+            setups: Mutex::default(),
             writer: Mutex::new(Writer::new(output)),
             output_failed: AtomicBool::new(false),
             initialized: AtomicBool::new(false),
             sessions: Mutex::new(sessions),
-            model_catalog: OnceLock::new(),
             pending: Mutex::new(BTreeMap::new()),
             next_request: AtomicI64::new(1),
             log: Mutex::new(log),
@@ -630,6 +656,7 @@ impl<W: Write + Send + 'static> Server<W> {
                 self.respond(id, result);
                 if let Some(session) = opened {
                     self.announce_commands(&session);
+                    self.say_notices(&session);
                 }
             }
             // A queued prompt answers itself once it runs.
@@ -680,7 +707,7 @@ impl<W: Write + Send + 'static> Server<W> {
             "session/load" => self.load_session(params).map(Some),
             "session/resume" => self.resume_session(params).map(Some),
             "session/close" => self.close_session(params).map(Some),
-            "session/list" => self.list_sessions().map(Some),
+            "session/list" => self.list_sessions(params).map(Some),
             "session/set_config_option" => self.set_config_option(params).map(Some),
             "session/set_mode" => self.set_mode(params).map(Some),
             "session/cancel" => self.cancel(params).map(Some),
@@ -763,11 +790,13 @@ impl<W: Write + Send + 'static> Server<W> {
             .map_or_else(|| self.config.workspace.clone(), Utf8PathBuf::from);
         require_absolute(&workspace, "cwd")?;
         let mcp = crate::mcp::connect(params, &self.config.limits)?;
-        let host_tools = self.host_tools(params, mcp.as_deref())?;
+        let setup = self.setup_in(&workspace)?;
+        let host_tools = host_tools(&setup, params, mcp.as_deref())?;
         let mut sessions = self.lock_sessions()?;
         let id = sessions
-            .create_in(workspace, roots)
+            .create_from(&setup.defaults(), workspace, roots)
             .map_err(|err| RpcError::from_rune(&err))?;
+        self.keep_setup(&id, setup);
         sessions
             .set_mcp(&id, mcp)
             .map_err(|err| RpcError::from_rune(&err))?;
@@ -787,12 +816,14 @@ impl<W: Write + Send + 'static> Server<W> {
         let id = string_field(params, "sessionId")?;
         let roots = additional_roots(params)?;
         let mcp = crate::mcp::connect(params, &self.config.limits)?;
-        let host_tools = self.host_tools(params, mcp.as_deref())?;
+        let setup = self.stored_setup(&id)?;
+        let host_tools = host_tools(&setup, params, mcp.as_deref())?;
         let updates = {
             let mut sessions = self.lock_sessions()?;
             let updates = sessions
-                .load_with_roots(&id, roots)
+                .load_from(&setup.defaults(), &id, roots)
                 .map_err(|err| RpcError::from_rune(&err))?;
+            self.keep_setup(&id, setup);
             sessions
                 .set_mcp(&id, mcp)
                 .map_err(|err| RpcError::from_rune(&err))?;
@@ -812,11 +843,13 @@ impl<W: Write + Send + 'static> Server<W> {
         let id = string_field(params, "sessionId")?;
         let roots = additional_roots(params)?;
         let mcp = crate::mcp::connect(params, &self.config.limits)?;
-        let host_tools = self.host_tools(params, mcp.as_deref())?;
+        let setup = self.stored_setup(&id)?;
+        let host_tools = host_tools(&setup, params, mcp.as_deref())?;
         let mut sessions = self.lock_sessions()?;
         sessions
-            .resume_with_roots(&id, roots)
+            .open(&setup.defaults(), &id, roots)
             .map_err(|err| RpcError::from_rune(&err))?;
+        self.keep_setup(&id, setup);
         sessions
             .set_mcp(&id, mcp)
             .map_err(|err| RpcError::from_rune(&err))?;
@@ -827,24 +860,46 @@ impl<W: Write + Send + 'static> Server<W> {
         self.session_state(&id)
     }
 
-    /// Reads the tools a session request defines, which may not take the name
-    /// of a built-in tool or of one of the session's MCP tools.
-    fn host_tools(
-        &self,
-        params: &Value,
-        mcp: Option<&Client>,
-    ) -> std::result::Result<Vec<HostTool>, RpcError> {
-        let mut reserved: Vec<String> = self
-            .config
-            .registry
-            .all_schemas()
-            .into_iter()
-            .map(|spec| spec.name)
-            .collect();
-        if let Some(client) = mcp {
-            reserved.extend(client.tools().into_iter().map(|tool| tool.name));
+    /// Builds the setup of a session in `workspace`, before anything is locked:
+    /// it reads files and may start servers.
+    fn setup_in(&self, workspace: &Utf8Path) -> std::result::Result<Arc<Setup>, RpcError> {
+        match &self.config.session_setup {
+            Some(build) => build(workspace)
+                .map(|config| Arc::new(Setup::new(config)))
+                .map_err(|err| RpcError::from_rune(&err)),
+            None => Ok(Arc::clone(&self.config)),
         }
-        crate::host_tools::parse(params, &reserved)
+    }
+
+    /// The setup of a stored session that is about to be opened: the one it
+    /// has, when it is open already, so what it left running stays its own.
+    fn stored_setup(&self, id: &str) -> std::result::Result<Arc<Setup>, RpcError> {
+        let open = self
+            .setups
+            .lock()
+            .map_or(None, |setups| setups.get(id).cloned());
+        if let Some(setup) = open {
+            return Ok(setup);
+        }
+        let stored = self.lock_sessions()?.stored_workspace(id);
+        self.setup_in(stored.as_deref().unwrap_or(&self.config.workspace))
+    }
+
+    /// Returns what a session runs with.
+    fn setup(&self, id: &str) -> Arc<Setup> {
+        self.setups
+            .lock()
+            .map_or(None, |setups| setups.get(id).cloned())
+            .unwrap_or_else(|| Arc::clone(&self.config))
+    }
+
+    /// Keeps the setup of an open session, unless it is the connection's own.
+    fn keep_setup(&self, id: &str, setup: Arc<Setup>) {
+        if !Arc::ptr_eq(&setup, &self.config)
+            && let Ok(mut setups) = self.setups.lock()
+        {
+            setups.insert(id.to_owned(), setup);
+        }
     }
 
     /// Issues a request to the client and waits up to `timeout` for its answer,
@@ -913,14 +968,26 @@ impl<W: Write + Send + 'static> Server<W> {
         sessions
             .close(&id)
             .map_err(|err| RpcError::from_rune(&err))?;
+        drop(sessions);
+        let setup = self
+            .setups
+            .lock()
+            .map_or(None, |mut setups| setups.remove(&id));
+        if let Some(setup) = setup {
+            // Nothing a closed session started keeps running.
+            setup.registry.shutdown();
+        }
         Ok(json!({}))
     }
 
-    /// Answers `session/list`.
-    fn list_sessions(&self) -> std::result::Result<Value, RpcError> {
+    /// Answers `session/list`, for the folder it names or the one the server
+    /// was started in.
+    fn list_sessions(&self, params: &Value) -> std::result::Result<Value, RpcError> {
+        let workspace = optional_string(params, "cwd")?
+            .map_or_else(|| self.config.workspace.clone(), Utf8PathBuf::from);
         let sessions = self.lock_sessions()?;
         let listed: Vec<Value> = sessions
-            .list()
+            .list_in(&workspace)
             .into_iter()
             .map(|summary| {
                 json!({
@@ -986,6 +1053,21 @@ impl<W: Write + Send + 'static> Server<W> {
         self.send(&Message::Notification(available_commands_update(
             session, &commands,
         )));
+    }
+
+    /// Tells the user what the session's setup has to say.
+    fn say_notices(&self, session: &str) {
+        let Some(extras) = &self.setup(session).extras else {
+            return;
+        };
+        for notice in extras.notices() {
+            self.note(format_args!("warning: {notice}"));
+            self.send(&Message::Notification(message_chunk(
+                session,
+                "agent_message_chunk",
+                &format!("{notice}\n\n"),
+            )));
+        }
     }
 
     /// Stops the active turn.
@@ -1061,10 +1143,17 @@ impl<W: Write + Send + 'static> Server<W> {
             ))
             .with_data(json!({"code": "turn_running"})));
         }
+        let workspace = {
+            let sessions = self.lock_sessions()?;
+            let session = sessions.get(&id).map_err(|err| RpcError::from_rune(&err))?;
+            session.workspace().to_owned()
+        };
+        let setup = self.setup_in(&workspace)?;
         let mut sessions = self.lock_sessions()?;
         let forked = sessions
-            .fork(&id)
+            .fork_from(&setup.defaults(), &id)
             .map_err(|err| RpcError::from_rune(&err))?;
+        self.keep_setup(&forked, setup);
         let session = sessions
             .get(&forked)
             .map_err(|err| RpcError::from_rune(&err))?;
@@ -1117,7 +1206,7 @@ impl<W: Write + Send + 'static> Server<W> {
             ));
         };
         let session = string_field(params, "sessionId")?;
-        let prompt = Prompt::parse(params, self.config.dialect.provider())?;
+        let prompt = Prompt::parse(params, self.setup(&session).dialect.provider())?;
         {
             let sessions = self.lock_sessions()?;
             sessions
@@ -1280,6 +1369,7 @@ fn run_queued<W: Write + Send + 'static>(server: &Arc<Server<W>>, first: Queued)
 /// for the caller to send once the turn's state is settled.
 fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -> Message {
     let session = queued.session.clone();
+    let setup = server.setup(&session);
     let snapshot = match server.sessions.lock() {
         Ok(sessions) => sessions.snapshot(&session),
         Err(_) => Err(RuneError::new(
@@ -1353,7 +1443,7 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
         &shown,
     )));
 
-    let mut tools = server.config.registry.all_schemas();
+    let mut tools = rune_tools::inventory::advertisement(&setup.registry);
     if let Some(client) = &snapshot.mcp {
         tools.extend(client.tools().into_iter().map(|tool| ToolSpec {
             name: tool.name,
@@ -1372,23 +1462,24 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
         server: Arc::clone(server),
         images: Arc::clone(&snapshot.images),
         dialect: WithImages {
-            dialect: server.config.dialect.provider(),
+            dialect: setup.dialect.provider(),
             images: Arc::clone(&snapshot.images),
         },
         session: session.clone(),
-        context_window: AtomicU64::new(server.context_window(&snapshot.config.model)),
-        profile: server.profile(&snapshot.config.model),
+        context_window: AtomicU64::new(setup.context_window(&snapshot.config.model)),
+        profile: setup.profile(&snapshot.config.model),
         cache_key: OnceLock::new(),
         config: snapshot.config.clone(),
         rules: Mutex::new(snapshot.rules),
         context: snapshot
             .context
             .clone()
-            .with_offline(server.config.endpoint.offline)
-            .with_environment(Arc::clone(&server.config.environment))
-            .with_network(server.config.network)
-            .with_allow_unsandboxed(server.config.allow_unsandboxed)
-            .with_cache_roots(server.config.cache_roots.clone()),
+            .with_offline(setup.endpoint.offline)
+            .with_environment(Arc::clone(&setup.environment))
+            .with_network(setup.network)
+            .with_allow_unsandboxed(setup.allow_unsandboxed)
+            .with_cache_roots(setup.cache_roots.clone())
+            .with_output_cap(setup.limits.get_usize(LimitName::MaxToolResultBytes)),
         cancellation: cancellation.clone(),
         steering: snapshot.steering,
         tools,
@@ -1402,6 +1493,7 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
         saved: Mutex::new(saved),
         used: Mutex::default(),
         spent: snapshot.spent,
+        setup,
     };
 
     let outcome = run_turn(&mut history, &host).and_then(turn::TurnOutcome::into_strict);
@@ -1487,7 +1579,22 @@ pub const fn stop_reason(reason: StopReason) -> &'static str {
     }
 }
 
-impl<W: Write + Send + 'static> Server<W> {
+impl Setup {
+    fn new(config: ServerConfig) -> Self {
+        Self {
+            config,
+            model_catalog: OnceLock::new(),
+        }
+    }
+
+    /// What a session of this setup starts from.
+    fn defaults(&self) -> Defaults {
+        Defaults {
+            config: SessionConfig::new(self.model.clone(), self.effort, self.mode),
+            roots: self.additional_roots.clone(),
+        }
+    }
+
     /// Describes a model, from its name and endpoint when the embedding program
     /// supplied nothing better.
     fn profile(&self, model: &str) -> ModelProfile {
@@ -1535,7 +1642,9 @@ impl<W: Write + Send + 'static> Server<W> {
         });
         catalog.metadata_or_default(model).usable_context()
     }
+}
 
+impl<W: Write + Send + 'static> Server<W> {
     /// Appends one event to a session log, reporting a failure without stopping.
     fn record(&self, session: &str, event: SessionEvent) {
         if let Ok(mut sessions) = self.sessions.lock() {
@@ -1642,6 +1751,8 @@ struct TurnHost<W: Write + Send + 'static> {
     /// The connection's dialect, given the session's image bytes.
     dialect: WithImages,
     server: Arc<Server<W>>,
+    /// What the session runs with.
+    setup: Arc<Setup>,
     session: String,
     config: SessionConfig,
     /// Capacity belonging to this turn's model, unaffected by later changes.
@@ -1710,7 +1821,7 @@ impl<W: Write + Send + 'static> TurnHost<W> {
             .lock()
             .map(|mut used| std::mem::take(&mut *used))
             .unwrap_or_default();
-        if let Some(models) = &self.server.config.models {
+        if let Some(models) = &self.setup.models {
             models.used(HelperKind::Main, &self.config.model, &usage, requests);
         }
         drop(self.spent());
@@ -1718,7 +1829,7 @@ impl<W: Write + Send + 'static> TurnHost<W> {
 
     /// Adds a finished request to what the session has cost.
     fn charge(&self, model: &str, usage: &Usage) {
-        if let Some(models) = &self.server.config.models {
+        if let Some(models) = &self.setup.models {
             models.charge(&mut self.spent(), model, usage);
         }
     }
@@ -1726,7 +1837,7 @@ impl<W: Write + Send + 'static> TurnHost<W> {
     /// Counts a finished request that is none of the turn's own steps.
     fn count(&self, kind: HelperKind, model: &str, usage: &Usage) {
         self.charge(model, usage);
-        if let Some(models) = &self.server.config.models {
+        if let Some(models) = &self.setup.models {
             models.used(kind, model, usage, 1);
         }
     }
@@ -1737,7 +1848,7 @@ impl<W: Write + Send + 'static> TurnHost<W> {
             .spent
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(models) = &self.server.config.models {
+        if let Some(models) = &self.setup.models {
             models.settle(&mut spent);
         }
         spent
@@ -1812,8 +1923,7 @@ impl<W: Write + Send + 'static> TurnHost<W> {
     /// Reports a tool call to the client.
     fn announce(&self, call: &turn::PreparedCall) {
         let arguments: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
-        let target =
-            turn::permission_target_for(&self.server.config.registry, &call.name, &arguments);
+        let target = turn::permission_target_for(&self.setup.registry, &call.name, &arguments);
         self.server.send(&Message::Notification(tool_call(
             &self.session,
             &call.id,
@@ -1924,8 +2034,7 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
         // Image bytes are supplied first so the size estimate counts them.
         self.images.hydrate(plan);
         let served = self
-            .server
-            .config
+            .setup
             .models
             .as_ref()
             .and_then(|models| models.served_window(self, client, plan));
@@ -1964,7 +2073,7 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
     }
 
     fn endpoint(&self) -> std::borrow::Cow<'_, Endpoint> {
-        std::borrow::Cow::Borrowed(&self.server.config.endpoint)
+        std::borrow::Cow::Borrowed(&self.setup.endpoint)
     }
 
     fn model(&self) -> String {
@@ -1972,7 +2081,7 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
     }
 
     fn instructions(&self) -> String {
-        let config = &self.server.config;
+        let config = &self.setup;
         let mut instructions = config.instructions.clone();
         if let Some(loader) = config.instruction_loader {
             instructions.push_str("\n\n");
@@ -2000,11 +2109,11 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
                 rune_tools::Activity::Execute
             });
         }
-        self.server.config.registry.activity(name)
+        self.setup.registry.activity(name)
     }
 
     fn tool_permission_target(&self, name: &str, arguments: &Value) -> Option<String> {
-        turn::permission_target_for(&self.server.config.registry, name, arguments)
+        turn::permission_target_for(&self.setup.registry, name, arguments)
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -2012,8 +2121,11 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
         if let Some(tool) = self.host_tool(name) {
             return tool.read_only.then_some(self);
         }
-        self.server
-            .config
+        // Children only read, so several of them run together.
+        if name == "subagent" && self.setup.extras.is_some() {
+            return Some(self);
+        }
+        self.setup
             .registry
             .get(name)?
             .is_read_only()
@@ -2029,7 +2141,7 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
             return (self.profile.endpoint, self.profile.traits);
         }
         // Another model, such as the one that writes summaries.
-        let profile = self.server.profile(model);
+        let profile = self.setup.profile(model);
         (profile.endpoint, profile.traits)
     }
 
@@ -2046,38 +2158,38 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
     }
 
     fn compaction_model(&self) -> Option<String> {
-        self.server.config.requests.compaction_model.clone()
+        self.setup.requests.compaction_model.clone()
     }
 
     fn compaction_window(&self) -> Option<u64> {
         let model = self.compaction_model()?;
-        self.server.profile(&model).context_window
+        self.setup.profile(&model).context_window
     }
 
     fn observed_overflow(&self, model: &str, tokens: u64) {
-        if let Some(models) = &self.server.config.models {
+        if let Some(models) = &self.setup.models {
             models.observed_overflow(model, tokens);
         }
     }
 
     fn provider_order(&self) -> Vec<String> {
-        self.server.config.requests.provider_order.clone()
+        self.setup.requests.provider_order.clone()
     }
 
     fn provider_strict(&self) -> bool {
-        self.server.config.requests.provider_strict
+        self.setup.requests.provider_strict
     }
 
     fn fast_mode(&self) -> bool {
-        self.server.config.requests.fast_mode
+        self.setup.requests.fast_mode
     }
 
     fn temperature(&self) -> Option<f64> {
-        self.server.config.requests.temperature
+        self.setup.requests.temperature
     }
 
     fn provider_head_timeout_ms(&self) -> Option<u64> {
-        self.server.config.requests.head_timeout_ms
+        self.setup.requests.head_timeout_ms
     }
 
     fn conversation(&self) -> Option<String> {
@@ -2100,7 +2212,7 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
     }
 
     fn check_spending(&self) -> Result<()> {
-        let limits = &self.server.config.limits;
+        let limits = &self.setup.limits;
         let limit = limits.get(LimitName::SessionSpendCents).value();
         let limit = limit.map(|cents| cents.saturating_mul(10_000));
         rune_agent::spend_limit::check(self.spent().cost().known, limit, "session")
@@ -2243,6 +2355,15 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
     }
 
     fn execute(&self, name: &str, arguments: &Value) -> Result<ToolOutput> {
+        self.execute_with_context(name, arguments, &self.context)
+    }
+
+    fn execute_with_context(
+        &self,
+        name: &str,
+        arguments: &Value,
+        context: &ExecutionContext,
+    ) -> Result<ToolOutput> {
         if self.host_tool(name).is_some() {
             self.context.check_cancelled()?;
             let params = crate::host_tools::call_params(&self.session, name, arguments);
@@ -2283,10 +2404,12 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
             self.context.check_cancelled()?;
             return Ok(output);
         }
-        self.server
-            .config
-            .registry
-            .call(name, arguments, &self.context)
+        if let Some(extras) = &self.setup.extras
+            && let Some(output) = extras.execute(self, &self.setup, name, arguments, context)
+        {
+            return output;
+        }
+        self.setup.registry.call(name, arguments, context)
     }
 
     fn decide_with_arguments(
@@ -2315,8 +2438,7 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
             && name != "update_plan"
             && !host_tool.is_some_and(|tool| tool.read_only)
             && !self
-                .server
-                .config
+                .setup
                 .registry
                 .get(name)
                 .is_some_and(rune_tools::Tool::is_read_only)
@@ -2335,7 +2457,7 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
         }
         // The mode's own rules first, then what this session was granted. They
         // are kept apart, so a later mode change starts from its own rules.
-        let mut rules = (self.server.config.rules)(self.config.mode);
+        let mut rules = (self.setup.rules)(self.config.mode);
         if let Ok(granted) = self.rules.lock() {
             for rule in granted.rules() {
                 rules.push(rule.clone());
@@ -2356,24 +2478,12 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
         }
     }
 
-    fn execute_with_context(
-        &self,
-        name: &str,
-        arguments: &Value,
-        context: &ExecutionContext,
-    ) -> Result<ToolOutput> {
-        if name == "update_plan" {
-            return self.server.config.registry.call(name, arguments, context);
-        }
-        self.execute(name, arguments)
-    }
-
     fn context(&self) -> ExecutionContext {
         self.context.clone()
     }
 
     fn limits(&self) -> BudgetSet {
-        self.server.config.limits.clone()
+        self.setup.limits.clone()
     }
 
     fn cancellation(&self) -> Cancellation {
@@ -2383,6 +2493,25 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
     fn steering(&self) -> &SteeringQueue {
         self.steering.as_ref()
     }
+}
+
+/// Reads the tools a session request defines, which may not take the name of a
+/// built-in tool or of one of the session's MCP tools.
+fn host_tools(
+    setup: &Setup,
+    params: &Value,
+    mcp: Option<&Client>,
+) -> std::result::Result<Vec<HostTool>, RpcError> {
+    let mut reserved: Vec<String> = setup
+        .registry
+        .all_schemas()
+        .into_iter()
+        .map(|spec| spec.name)
+        .collect();
+    if let Some(client) = mcp {
+        reserved.extend(client.tools().into_iter().map(|tool| tool.name));
+    }
+    crate::host_tools::parse(params, &reserved)
 }
 
 /// Returns the text a prompt sends the model: a custom command's expansion
@@ -2858,7 +2987,7 @@ mod tests {
         )
         .expect("config")
         .with_context_window(8192);
-        let server = Server::new(config, Vec::new()).expect("server");
+        let server = Setup::new(config);
         assert_eq!(server.context_window("test/model"), 8192);
         assert!(server.model_catalog.get().is_none());
         assert_eq!(

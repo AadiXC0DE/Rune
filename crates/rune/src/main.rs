@@ -33,6 +33,7 @@ mod context_watch;
 mod continue_turn;
 mod diagnostics;
 mod draft;
+mod editor;
 mod file_index;
 mod headless_command;
 mod help;
@@ -3060,117 +3061,33 @@ fn run_acp(
     provider_setup::validate_controls(settings)?;
     // With no model, endpoint or key the connection is still answered, so an
     // editor that started Rune can offer the login instead of seeing it exit.
-    let endpoint = match settings
+    let built = settings
         .require_model()
-        .and_then(|()| provider_setup::configured_endpoint(settings, paths))
-    {
-        Ok(endpoint) => endpoint,
-        Err(error) => {
-            eprintln!(
-                "rune: {}; answering until a provider is connected",
-                error.message()
-            );
-            let input = std::io::BufReader::new(std::io::stdin());
-            rune_acp::unconfigured::serve(input, std::io::stdout(), error.message())?;
-            return Ok(ExitCode::from(EXIT_OK));
-        }
-    };
-
-    let dialect = match settings.provider.dialect() {
-        "anthropic" => rune_acp::Dialect::Anthropic,
-        "responses" => rune_acp::Dialect::Responses,
-        "gemini" => rune_acp::Dialect::Gemini,
-        _ => rune_acp::Dialect::ChatCompletions,
-    };
-
-    let helper_usage = helper_usage::HelperUsage::default();
-    let mut registry = rune_tools::inventory::builtin_with_vision(
-        &rune_tools::workspace::FileLimits::from_budget(&settings.limits),
-        &settings.limits,
-        &paths.managed_skills_dir(),
-        web_client::backends(settings, paths),
-        std::sync::Arc::new(rune_tools::ask_user::Unavailable),
-        std::sync::Arc::new(rune_tools::skill::Empty),
-        vision_client::backend(settings, paths, Some(helper_usage.clone()))?,
-    )?;
-    rune_tools::inventory::tailor(
-        &mut registry,
-        &rune_tools::inventory::Tailoring {
-            workspace,
-            interactive: true,
-            edit_tool: rune_net::compat::edit_tool(settings.edit_tool, &settings.model),
-        },
-    );
-    // Standard output carries the protocol, so what loading left to say goes
-    // to standard error.
-    let mut command_tools = command_tools::load(settings, paths, workspace);
-    command_tools.register(
-        &mut registry,
-        &rune_tools::workspace::FileLimits::from_budget(&settings.limits),
-    );
-    for notice in command_tools.notices() {
-        eprintln!("rune: warning: {notice}");
+        .and_then(|()| provider_setup::configured_endpoint(settings, paths));
+    if let Err(error) = built {
+        eprintln!(
+            "rune: {}; answering until a provider is connected",
+            error.message()
+        );
+        let input = std::io::BufReader::new(std::io::stdin());
+        rune_acp::unconfigured::serve(input, std::io::stdout(), error.message())?;
+        return Ok(ExitCode::from(EXIT_OK));
     }
 
-    let mut rule_settings = settings.clone();
-    rule_settings.read_only_tools = command_tools.read_only_names();
-    // Checked once here, so a bad rule stops the server instead of a turn.
-    permissions::validated(&rule_settings)?;
-
-    let log_file = launch.flag("--log-file").map(Utf8PathBuf::from);
-
-    let config = rune_acp::ServerConfig {
-        paths: paths.clone(),
-        workspace: workspace.to_owned(),
-        endpoint,
-        dialect,
-        model: settings.model.clone(),
-        instructions: String::new(),
-        instruction_loader: Some(if settings.context {
-            rune_context::prompt::instructions_for
-        } else {
-            |workspace, config_root, limits| {
-                rune_context::prompt::instructions_with(
-                    workspace,
-                    config_root,
-                    limits,
-                    &rune_context::prompt::PromptOptions {
-                        without_instruction_files: true,
-                        ..rune_context::prompt::PromptOptions::default()
-                    },
-                )
-            }
-        }),
-        registry,
-        rules: std::sync::Arc::new(move |mode| {
-            let mut settings = rule_settings.clone();
-            settings.permission_mode = mode;
-            permissions::rules_for(&settings, &rune_policy::rules::RuleSet::new())
-        }),
-        mode: settings.permission_mode,
-        effort: settings.effort,
-        limits: settings.limits.clone(),
-        log_file,
-        context_window: rune_net::catalog::DEFAULT_CONTEXT_WINDOW,
-        models: Some(std::sync::Arc::new(acp_models::ConfiguredModels::new(
-            settings,
-            paths,
-            helper_usage.clone(),
-        ))),
-        requests: rune_acp::models::RequestSettings {
-            provider_order: settings.provider_order.clone(),
-            provider_strict: settings.provider_strict,
-            fast_mode: settings.fast_mode,
-            temperature: settings.temperature,
-            head_timeout_ms: provider_setup::provider_head_timeout_ms(settings),
-            compaction_model: settings.compaction_model.clone(),
-        },
-        additional_roots: settings.additional_directories.clone(),
-        environment: provider_setup::command_environment(settings),
-        network: settings.shell_network,
-        allow_unsandboxed: settings.allow_unsandboxed,
-        cache_roots: sandbox::cache_paths(settings),
-    };
+    let mut config = editor::configure(settings, paths, workspace)?;
+    config.log_file = launch.flag("--log-file").map(Utf8PathBuf::from);
+    // Each session has the settings of its own folder, flags included, which
+    // need not be the folder the editor started this process in.
+    config.session_setup = Some({
+        let (launch, paths) = (launch.clone(), paths.clone());
+        std::sync::Arc::new(move |workspace| {
+            let mut settings =
+                load_settings(&paths, workspace, &EnvironmentOverrides::from_process())?;
+            apply_flags(&launch, &paths, workspace, &mut settings)?;
+            settings.require_valid_user_config()?;
+            editor::configure(&settings, &paths, workspace)
+        })
+    });
 
     let server = std::sync::Arc::new(rune_acp::Server::new(config, std::io::stdout())?);
     let input = std::io::BufReader::new(std::io::stdin());

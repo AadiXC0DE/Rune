@@ -45,23 +45,7 @@ impl Editor {
     ) -> Self {
         let config = root.join("config.toml");
         std::fs::write(&config, user_config).expect("user configuration");
-        let mut command = Command::new(env!("CARGO_BIN_EXE_rune"));
-        command.isolated_env().with_external_programs();
-        // Windows has no command sandbox, so its default is what is tested
-        // there. Elsewhere a host without one must not decide this test.
-        #[cfg(not(windows))]
-        command.env("RUNE_ALLOW_UNSANDBOXED", "1");
-        let mut child = command
-            .env("HOME", root)
-            .env("RUNE_HOME", root.join("state"))
-            .env("RUNE_CONFIG", &config)
-            .env("XDG_CONFIG_HOME", root.join("config"))
-            .env("XDG_DATA_HOME", root.join("data"))
-            .env("RUNE_PROVIDER", "chat_completions")
-            .env("RUNE_BASE_URL", provider.base_url())
-            .env("RUNE_MODEL", "fixture-model")
-            .env("RUNE_API_KEY_ENV", "RUNE_ACP_TEST_KEY")
-            .env("RUNE_ACP_TEST_KEY", "fixture-key")
+        let mut child = rune(root, &provider.base_url())
             .envs(variables.iter().copied())
             .current_dir(root)
             .arg("acp")
@@ -185,4 +169,27 @@ impl Drop for Editor {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// `rune` with the profile an editor's server under `root` has.
+pub fn rune(root: &Path, base_url: &str) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rune"));
+    command.isolated_env().with_external_programs();
+    // Windows has no command sandbox, so its default is what is tested
+    // there. Elsewhere a host without one must not decide this test.
+    #[cfg(not(windows))]
+    command.env("RUNE_ALLOW_UNSANDBOXED", "1");
+    command
+        .env("HOME", root)
+        .env("RUNE_HOME", root.join("state"))
+        .env("RUNE_CONFIG", root.join("config.toml"))
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("XDG_DATA_HOME", root.join("data"))
+        .env("RUNE_PROVIDER", "chat_completions")
+        .env("RUNE_BASE_URL", base_url)
+        .env("RUNE_MODEL", "fixture-model")
+        .env("RUNE_API_KEY_ENV", "RUNE_ACP_TEST_KEY")
+        .env("RUNE_ACP_TEST_KEY", "fixture-key")
+        .current_dir(root);
+    command
 }

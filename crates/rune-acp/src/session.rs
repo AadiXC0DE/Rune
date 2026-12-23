@@ -225,15 +225,21 @@ pub struct Snapshot {
     pub(crate) spent: Arc<Mutex<Tally>>,
 }
 
+/// What a session starts from before the client changes anything.
+#[derive(Clone, Debug)]
+pub(crate) struct Defaults {
+    pub(crate) config: SessionConfig,
+    /// Directories it may reach whatever the client asks for.
+    pub(crate) roots: Vec<Utf8PathBuf>,
+}
+
 /// The sessions held by one connection.
 #[derive(Debug)]
 pub struct Sessions {
     entries: BTreeMap<String, Session>,
     paths: Paths,
     workspace: Utf8PathBuf,
-    defaults: SessionConfig,
-    /// Directories every created or reopened session may reach.
-    default_roots: Vec<Utf8PathBuf>,
+    defaults: Defaults,
     limits: BudgetSet,
     cap: usize,
 }
@@ -253,8 +259,10 @@ impl Sessions {
             entries: BTreeMap::new(),
             paths,
             workspace,
-            defaults,
-            default_roots,
+            defaults: Defaults {
+                config: defaults,
+                roots: default_roots,
+            },
             limits: limits.clone(),
             cap,
         }
@@ -281,7 +289,18 @@ impl Sessions {
         workspace: Utf8PathBuf,
         additional_roots: Vec<Utf8PathBuf>,
     ) -> Result<String> {
-        let additional_roots = self.effective_roots(additional_roots);
+        self.create_from(&self.defaults.clone(), workspace, additional_roots)
+    }
+
+    /// Creates a session that starts from `defaults` instead of the
+    /// connection's own.
+    pub(crate) fn create_from(
+        &mut self,
+        defaults: &Defaults,
+        workspace: Utf8PathBuf,
+        additional_roots: Vec<Utf8PathBuf>,
+    ) -> Result<String> {
+        let additional_roots = effective_roots(defaults, additional_roots);
         if self.entries.len() >= self.cap {
             return Err(RuneError::new(
                 ErrorCode::LimitExceeded,
@@ -305,16 +324,17 @@ impl Sessions {
             }
             match SessionStore::create(&self.paths, &id) {
                 Ok(store) => {
+                    // The form every host records, so each lists the others'.
                     store.append(SessionEvent::WorkspaceSet {
-                        workspace: workspace.to_string(),
+                        workspace: rune_policy::trust::canonical_workspace(&workspace).to_string(),
                     })?;
-                    store.append(self.defaults.model_event())?;
+                    store.append(defaults.config.model_event())?;
                     let name = id.to_string();
                     self.entries.insert(
                         name.clone(),
                         Session {
                             id: name.clone(),
-                            config: self.defaults.clone(),
+                            config: defaults.config.clone(),
                             workspace,
                             history: History::new(),
                             grants: RuleSet::new(),
@@ -350,6 +370,11 @@ impl Sessions {
     /// new session and opens it with the same roots and client tools. The
     /// original is left as it is.
     pub fn fork(&mut self, id: &str) -> Result<String> {
+        self.fork_from(&self.defaults.clone(), id)
+    }
+
+    /// Forks a session over `defaults`.
+    pub(crate) fn fork_from(&mut self, defaults: &Defaults, id: &str) -> Result<String> {
         let key = Self::key(id)?;
         let session = self.entries.get(&key).ok_or_else(|| unknown_session(id))?;
         if self.entries.len() >= self.cap {
@@ -379,7 +404,7 @@ impl Sessions {
         let destination = SessionId::generate();
         rune_session::fork::fork(&self.paths, &source, &destination, last)?;
         let name = destination.to_string();
-        self.open(&name, roots)?;
+        self.open(defaults, &name, roots)?;
         if let Some(forked) = self.entries.get_mut(&name) {
             forked.host_tools = host_tools;
             forked.mcp = mcp;
@@ -405,9 +430,28 @@ impl Sessions {
         id: &str,
         additional_roots: Vec<Utf8PathBuf>,
     ) -> Result<Vec<Notification>> {
-        self.open(id, additional_roots)?;
+        self.load_from(&self.defaults.clone(), id, additional_roots)
+    }
+
+    /// Loads a saved session over `defaults`.
+    pub(crate) fn load_from(
+        &mut self,
+        defaults: &Defaults,
+        id: &str,
+        additional_roots: Vec<Utf8PathBuf>,
+    ) -> Result<Vec<Notification>> {
+        self.open(defaults, id, additional_roots)?;
         let session = self.get(id)?;
         Ok(replay_updates(&session.id, &session.history))
+    }
+
+    /// Returns the workspace a saved session was recorded in.
+    pub(crate) fn stored_workspace(&self, id: &str) -> Option<Utf8PathBuf> {
+        let key: SessionId = id.parse().ok()?;
+        load_read_only(&self.paths.session_dir(&key))
+            .ok()?
+            .workspace
+            .map(|stored| Utf8PathBuf::from(rune_core::paths::display_path(&stored)))
     }
 
     /// Reconnects to a saved session without replaying its history.
@@ -421,32 +465,25 @@ impl Sessions {
         id: &str,
         additional_roots: Vec<Utf8PathBuf>,
     ) -> Result<()> {
-        self.open(id, additional_roots)
-    }
-
-    /// Merges configured and requested roots in the same order for every
-    /// lifecycle request, retaining shared roots only once.
-    fn effective_roots(&self, additional_roots: Vec<Utf8PathBuf>) -> Vec<Utf8PathBuf> {
-        let mut roots = self.default_roots.clone();
-        for root in additional_roots {
-            if !roots.contains(&root) {
-                roots.push(root);
-            }
-        }
-        roots
+        self.open(&self.defaults.clone(), id, additional_roots)
     }
 
     /// Opens a stored session, replacing any entry already held for it.
     ///
     /// The previous entry holds the writer lock for the same directory, so it is
     /// dropped before the store is opened again.
-    fn open(&mut self, id: &str, additional_roots: Vec<Utf8PathBuf>) -> Result<()> {
+    pub(crate) fn open(
+        &mut self,
+        defaults: &Defaults,
+        id: &str,
+        additional_roots: Vec<Utf8PathBuf>,
+    ) -> Result<()> {
         let key: SessionId = id.parse()?;
-        let additional_roots = self.effective_roots(additional_roots);
+        let additional_roots = effective_roots(defaults, additional_roots);
         self.entries.remove(key.as_str());
         let store = SessionStore::open(&self.paths.session_dir(&key))?;
         let state = store.read()?;
-        let mut config = self.defaults.clone();
+        let mut config = defaults.config.clone();
         if let Some((model, effort)) = state.events.iter().rev().find_map(|frame| {
             if let SessionEvent::ModelSet { model, effort } = &frame.event {
                 Some((model, effort))
@@ -471,9 +508,10 @@ impl Sessions {
             Session {
                 id: name,
                 config,
-                workspace: state
-                    .workspace
-                    .map_or_else(|| self.workspace.clone(), Utf8PathBuf::from),
+                workspace: state.workspace.map_or_else(
+                    || self.workspace.clone(),
+                    |stored| Utf8PathBuf::from(rune_core::paths::display_path(&stored)),
+                ),
                 history,
                 grants: RuleSet::new(),
                 additional_roots,
@@ -490,6 +528,12 @@ impl Sessions {
     }
 
     /// Lists stored sessions for this workspace, most recently active first.
+    #[must_use]
+    pub fn list(&self) -> Vec<SessionSummary> {
+        self.list_in(&self.workspace)
+    }
+
+    /// Lists the sessions stored for `workspace`, whichever host ran them.
     ///
     /// Sessions without a recorded workspace are omitted because their scope
     /// cannot be determined from storage.
@@ -497,7 +541,8 @@ impl Sessions {
     /// Reads all stored sessions to determine recency, then limits the returned
     /// summaries to the configured listing bound.
     #[must_use]
-    pub fn list(&self) -> Vec<SessionSummary> {
+    pub fn list_in(&self, workspace: &Utf8Path) -> Vec<SessionSummary> {
+        let wanted = rune_policy::trust::canonical_workspace(workspace);
         let Ok(entries) = std::fs::read_dir(self.paths.sessions_dir()) else {
             return Vec::new();
         };
@@ -509,15 +554,18 @@ impl Sessions {
             let Ok(state) = load_read_only(&path) else {
                 continue;
             };
-            let Some(workspace) = state.workspace else {
-                continue;
-            };
-            if workspace != self.workspace.as_str() {
+            // Older editor sessions hold the folder as the client wrote it. A
+            // child belongs to its parent's turn and is no conversation.
+            if state.parent.is_some()
+                || state
+                    .workspace
+                    .is_none_or(|stored| stored != wanted.as_str() && stored != workspace.as_str())
+            {
                 continue;
             }
             out.push(SessionSummary {
                 id: state.id.to_string(),
-                cwd: workspace,
+                cwd: workspace.to_string(),
                 title: state.title,
                 updated_at: state
                     .events
@@ -698,6 +746,18 @@ impl Sessions {
             .ok_or_else(|| unknown_session(id))?;
         session.store.append(event)
     }
+}
+
+/// Merges configured and requested roots in the same order for every
+/// lifecycle request, retaining shared roots only once.
+fn effective_roots(defaults: &Defaults, additional_roots: Vec<Utf8PathBuf>) -> Vec<Utf8PathBuf> {
+    let mut roots = defaults.roots.clone();
+    for root in additional_roots {
+        if !roots.contains(&root) {
+            roots.push(root);
+        }
+    }
+    roots
 }
 
 /// Returns the number of the last turn a log started, zero when it has none.
@@ -1485,7 +1545,7 @@ mod tests {
         assert!(sessions.load(id.as_str()).expect("load").is_empty());
         assert_eq!(
             sessions.get(id.as_str()).expect("session").config,
-            sessions.defaults
+            sessions.defaults.config
         );
     }
 

@@ -2270,6 +2270,14 @@ commands a prompt can start with (`/name`), the change an edit, write or patch
 would make in each permission request, and the modes `ask`, `auto`,
 `full_access` and `plan`; in `plan` only reads and plan updates run.
 
+Each session has what a session in the terminal has in the same folder: the
+settings of that folder and the flags `rune acp` was started with, the tools,
+skills and subagents, and the permission rules. `session/list` takes a `cwd` and
+lists the sessions of every way of running Rune there. The one tool missing is
+`ask_user_question`, because the protocol has no question to the user. What the
+session has to say when it opens, such as project rules that are not approved,
+arrives as a first message.
+
 Started before any provider is connected, `rune acp` still answers: the
 handshake offers a login that an editor runs in a terminal (`rune acp
 --login`, which chooses a provider, saves its key and exits), and session
