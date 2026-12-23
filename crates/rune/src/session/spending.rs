@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rune_net::cost::{Cost, Tally};
 
-use super::Totals;
+use super::costs::Totals;
 
 /// What was shown for a session, to show it again when it comes back.
 #[derive(Clone, Default, Debug)]

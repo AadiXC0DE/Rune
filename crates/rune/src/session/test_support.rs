@@ -25,11 +25,12 @@ use rune_tools::registry::Registry;
 
 use super::calls::Calls;
 use super::context_meter::Meter;
+use super::costs::{Costs, Totals};
 use super::plan_block::PlanBlock;
 use super::screen::{LiveSink, Screen};
 use super::stream::{ReasoningMode, Stream};
 use super::{
-    FrozenObjective, SessionHost, SessionInfo, TerminalQuestions, Totals, request_estimate, setup,
+    FrozenObjective, SessionHost, SessionInfo, TerminalQuestions, request_estimate, setup,
 };
 use crate::auto_review::AutoReview;
 use crate::context_watch;
@@ -306,7 +307,7 @@ pub(super) fn test_host() -> SessionHost {
         ),
         vision: std::sync::atomic::AtomicBool::new(false),
         tool_images: crate::attachments::ToolImages::default(),
-        spend_limit: Mutex::new(None),
+        costs: Costs::default(),
         network: std::sync::atomic::AtomicBool::new(false),
         network_asked: std::sync::atomic::AtomicBool::new(false),
         output_limit: std::sync::atomic::AtomicU64::new(0),
@@ -341,9 +342,6 @@ pub(super) fn test_host() -> SessionHost {
         turn_started: Mutex::new(None),
         review: AutoReview::new(None, &BudgetSet::new()),
         helper_usage: crate::helper_usage::HelperUsage::default(),
-        main_usage: crate::helper_usage::MainUsage::default(),
-        totals: Mutex::new(Totals::default()),
-        spending: Mutex::default(),
         undo: Mutex::new(BTreeMap::new()),
         checkpoints: None,
         checkpoint_waited: std::sync::atomic::AtomicU64::new(0),
