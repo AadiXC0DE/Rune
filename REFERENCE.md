@@ -1496,6 +1496,12 @@ changed or deleted. Outside one, what commands change is not tracked.
 `--turn <n>`, or to one checkpoint with `--checkpoint <id>`, the id Rune prints when
 it takes one in the middle of a turn.
 
+When the provider refuses a request on policy grounds, the session says so, with the
+category if the provider named one, and opens the model list. After you pick a model it
+asks whether to send that one the same request, unchanged. Leave the list and Enter on
+an empty prompt sends it to the model in use; `/model` and `/retry` do the same by hand.
+Nothing is sent, and no model is changed, without your answer.
+
 `/rewind`, or Escape twice on an empty prompt, lists your messages, newest first, and
 says which of them led to changed files. For the one you choose, the conversation, the
 files or both go back to before it. The conversation goes on in a new session, with the

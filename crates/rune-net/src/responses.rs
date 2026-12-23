@@ -702,7 +702,13 @@ impl Reducer {
             }
         }
 
-        let reason = if kind == "response.incomplete" {
+        let filtered = response
+            .and_then(|response| response.pointer("/incomplete_details/reason"))
+            .and_then(serde_json::Value::as_str)
+            == Some("content_filter");
+        let reason = if filtered {
+            FinishReason::ContentFilter
+        } else if kind == "response.incomplete" {
             FinishReason::MaxTokens
         } else {
             match response
@@ -1340,6 +1346,26 @@ mod tests {
             r#"{"type":"response.incomplete","response":{"status":"incomplete","output":[]}}"#,
         ]);
         assert_eq!(reducer.finish().expect("finished"), FinishReason::MaxTokens);
+    }
+
+    #[test]
+    fn a_response_cut_by_a_content_filter_is_not_the_token_limit() {
+        let (_, reducer) = reduce(&[
+            r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"content_filter"},"output":[]}}"#,
+        ]);
+        assert_eq!(
+            reducer.finish().expect("finished"),
+            FinishReason::ContentFilter
+        );
+    }
+
+    #[test]
+    fn a_failure_on_policy_grounds_is_a_refusal_and_not_retried() {
+        let (err, _) = fail_with(
+            r#"{"type":"response.failed","response":{"status":"failed","error":{"code":"invalid_prompt","message":"Your prompt was flagged as potentially violating our usage policy."}}}"#,
+        );
+        assert!(!err.is_retryable());
+        assert!(crate::error::is_refusal(&err.to_rune_error()));
     }
 
     #[test]

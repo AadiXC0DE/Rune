@@ -335,6 +335,9 @@ impl NetError {
         if let Some(millis) = self.retry_after_ms {
             error = error.with_retry_after(millis);
         }
+        if self.kind == FailureKind::ContentFiltered {
+            error = error.with_invariant(REFUSED);
+        }
         error
     }
 
@@ -412,6 +415,10 @@ impl NetError {
         }
         if let Some(hint) = hint {
             error = error.with_hint(hint);
+        }
+        if kind == FailureKind::ContentFiltered {
+            let body = serde_json::from_str(body).unwrap_or_default();
+            error = error.with_hint(refusal_hint(&body));
         }
         error.overflow_inferred = kind == FailureKind::ContextTooLong && body.trim().is_empty();
         error
@@ -573,10 +580,61 @@ const WRONG_KEY: &[&str] = &[
     "api key has expired",
 ];
 
+/// The invariant of an error that says a provider declined on policy grounds.
+const REFUSED: &str = "provider_policy";
+
+/// Whether `error` says that the provider declined the request on policy
+/// grounds, which another model may not.
+#[must_use]
+pub fn is_refusal(error: &RuneError) -> bool {
+    error.detail().invariant.as_deref() == Some(REFUSED)
+}
+
+/// The failure of a request whose answer ended with the provider declining.
+#[must_use]
+pub fn refusal(category: Option<&str>) -> RuneError {
+    NetError::new(FailureKind::ContentFiltered, refusal_words(category)).to_rune_error()
+}
+
+/// Whether an endpoint's words say it declined on policy grounds.
+pub(crate) fn is_policy(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    POLICY.iter().any(|phrase| lower.contains(phrase))
+}
+
+/// Names what a refusal's body says it was for, when it says so.
+pub(crate) fn refusal_hint(body: &serde_json::Value) -> String {
+    let error = body.get("error").unwrap_or(body);
+    let category = error
+        .pointer("/innererror/content_filter_result")
+        .and_then(crate::stream::filtered);
+    refusal_words(category.as_deref())
+}
+
+/// Says that a provider declined, and for what when it is known.
+#[must_use]
+pub fn refusal_words(category: Option<&str>) -> String {
+    let said = "the provider refused this request on policy grounds";
+    // The name is the endpoint's own text, and it is shown in a terminal.
+    let name: String = category
+        .unwrap_or_default()
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(60)
+        .collect();
+    if name.is_empty() {
+        said.to_owned()
+    } else {
+        format!("{said} (category: {name})")
+    }
+}
+
 const POLICY: &[&str] = &[
     "content_policy",
     "content policy",
     "content management policy",
+    "content filtering policy",
+    "violating our usage polic",
     "safety system",
     "content_filter",
     "flagged by",
@@ -737,10 +795,15 @@ impl From<RuneError> for NetError {
                 FailureKind::ContextTooLong
             }
             ErrorCode::TooLarge | ErrorCode::InvalidField => FailureKind::InvalidRequest,
+            ErrorCode::RequestRejected if is_refusal(&err) => FailureKind::ContentFiltered,
             ErrorCode::RequestRejected => FailureKind::ProviderError,
             _ => FailureKind::Decode,
         };
-        Self::new(kind, err.message().to_owned())
+        let mut error = Self::new(kind, err.message().to_owned());
+        if kind == FailureKind::ContentFiltered {
+            error.hint = err.hint().map(str::to_owned);
+        }
+        error
     }
 }
 
@@ -876,6 +939,36 @@ mod tests {
     fn a_cancellation_is_never_retried() {
         // Retrying a cancellation would resurrect work the user stopped.
         assert!(!FailureKind::Cancelled.is_retryable());
+    }
+
+    #[test]
+    fn a_providers_refusal_is_told_from_other_rejections() {
+        let named = NetError::classify_status(
+            400,
+            r#"{"error":{"code":"content_filter","message":"x","innererror":{"content_filter_result":{"violence":{"filtered":true},"hate":{"filtered":false}}}}}"#,
+        );
+        assert_eq!(
+            named.hint(),
+            Some("the provider refused this request on policy grounds (category: violence)")
+        );
+        let unnamed = NetError::classify_status(
+            400,
+            r#"{"error":{"message":"Output blocked by content filtering policy"}}"#,
+        );
+        for refusal in [&named, &unnamed] {
+            assert!(!refusal.is_retryable());
+            assert!(is_refusal(&refusal.to_rune_error()));
+            // A failure that passed through the shared error type stays one.
+            let restored = NetError::from(refusal.to_rune_error());
+            assert_eq!(restored.kind(), FailureKind::ContentFiltered);
+            assert_eq!(restored.hint(), refusal.hint());
+        }
+        let other = NetError::classify_status(400, r#"{"error":{"message":"bad field"}}"#);
+        assert!(!is_refusal(&other.to_rune_error()));
+        assert_eq!(
+            refusal_words(Some("a\u{1b}[2Jb")),
+            "the provider refused this request on policy grounds (category: a[2Jb)"
+        );
     }
 
     #[test]
@@ -1147,6 +1240,7 @@ mod tests {
             let error = NetError::classify_status(status, body);
             assert_eq!(error.kind(), expected, "{status} {body}");
             assert_eq!(error.status(), Some(status));
+            let refused = refusal_words(None);
             let hint = match expected {
                 ContextTooLong => Some(OVERFLOW_HINT),
                 InvalidRequest if status == 413 => Some(BODY_TOO_LARGE_HINT),
@@ -1154,6 +1248,7 @@ mod tests {
                 Unauthorized if status == 403 => Some(FORBIDDEN_HINT),
                 Unauthorized => Some(AUTH_HINT),
                 ModelNotFound => Some(MODEL_HINT),
+                ContentFiltered => Some(refused.as_str()),
                 _ => None,
             };
             assert_eq!(error.hint(), hint, "{status} {body}");

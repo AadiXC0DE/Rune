@@ -803,6 +803,10 @@ pub trait Host {
     /// Called with the usage of each judge request, which reaches no other
     /// per-request record. The turn's usage includes it as well.
     fn record_judge_usage(&self, _usage: &Usage) {}
+
+    /// Called when a turn ends because the provider declined on policy grounds,
+    /// with the category when it named one.
+    fn refused(&self, _category: Option<&str>) {}
 }
 
 /// The lowest effort both the model and the dialect accept, or `Auto`.
@@ -1743,6 +1747,9 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                     FinishReason::ProviderError => StopReason::ProviderFailure,
                 }
             };
+            if matches!(reason, StopReason::Refused | StopReason::ContentFilter) {
+                host.refused(outcome.refusal.as_deref());
+            }
             // The judge sees a turn that is about to end by itself. It never
             // runs on the last step the run allows.
             if reason == StopReason::Completed
@@ -2221,6 +2228,7 @@ fn kept_from_cut(err: &rune_net::error::NetError) -> Option<StreamOutcome> {
         events,
         usage: partial.usage,
         replay: partial.replay.clone(),
+        refusal: None,
         finish: Some(finish),
         interrupted: true,
     })

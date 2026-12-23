@@ -1,0 +1,131 @@
+//! A provider that declines a request on policy grounds is said to have done
+//! so, and the same request can go to another model unchanged.
+
+#![allow(clippy::expect_used, clippy::panic)]
+
+mod support;
+use support::CommandExt as _;
+
+use std::io::Write as _;
+use std::process::{Command, Stdio};
+
+use rune_testkit::routes::{Asked, Reply, RouteServer};
+use serde_json::{Value, json};
+
+/// Runs `lines` in a session of `provider` and returns what it printed with
+/// the bodies of the requests for an answer.
+fn session(provider: &str, server: &RouteServer, lines: &str) -> (String, Vec<Value>) {
+    let dir = tempfile::tempdir().expect("root");
+    let root = dir.path();
+    let work = root.join("work");
+    std::fs::create_dir(&work).expect("workspace");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rune"))
+        .isolated_env()
+        .env("HOME", root)
+        .env("RUNE_HOME", root.join("state"))
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("XDG_DATA_HOME", root.join("data"))
+        .env("RUNE_PROVIDER", provider)
+        .env("RUNE_BASE_URL", format!("{}/v1", server.address()))
+        .env("RUNE_MODEL", "careful")
+        .env("RUNE_API_KEY_ENV", "RUNE_REFUSAL_KEY")
+        .env("RUNE_REFUSAL_KEY", "fixture-key")
+        .current_dir(&work)
+        .arg("--accessible")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("CLI");
+    let mut input = child.stdin.take().expect("stdin");
+    write!(input, "{lines}").expect("lines");
+    drop(input);
+    let output = child.wait_with_output().expect("output");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        output.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let bodies = server
+        .asked()
+        .iter()
+        .filter(|asked| asked.line().starts_with("POST "))
+        .map(Asked::json)
+        .collect();
+    (stdout, bodies)
+}
+
+/// Takes the model out of a request, which is all that may differ.
+fn without_model(body: &Value) -> (String, Value) {
+    let mut rest = body.clone();
+    let model = rest
+        .as_object_mut()
+        .and_then(|fields| fields.remove("model"))
+        .expect("model");
+    (model.as_str().expect("name").to_owned(), rest)
+}
+
+#[test]
+fn a_refused_request_goes_to_another_model_unchanged() {
+    let server = RouteServer::start(|asked| {
+        if !asked.line().starts_with("POST ") {
+            return Reply::missing();
+        }
+        if asked.json()["model"] == "careful" {
+            return Reply::error(
+                400,
+                &json!({"error": {
+                    "code": "content_filter",
+                    "message": "The response was filtered.",
+                    "innererror": {"content_filter_result": {"violence": {"filtered": true}}},
+                }}),
+            );
+        }
+        Reply::chat(&["Of course."], &json!({}))
+    });
+    let (stdout, bodies) = session(
+        "chat_completions",
+        &server,
+        "sharpen the knife module\n/model open\n\n/quit\n",
+    );
+    for said in [
+        "the provider refused this request on policy grounds (category: violence)",
+        "/model picks another model; enter sends it the same message",
+        "sending the same message to open",
+        "Of course.",
+    ] {
+        assert!(stdout.contains(said), "missing {said:?} in\n{stdout}");
+    }
+    let [refused, sent] = bodies.as_slice() else {
+        panic!("not retried, then sent once: {}", bodies.len());
+    };
+    let (refused, sent) = (without_model(refused), without_model(sent));
+    assert_eq!((refused.0.as_str(), sent.0.as_str()), ("careful", "open"));
+    assert_eq!(refused.1, sent.1);
+}
+
+#[test]
+fn an_answer_that_ends_in_a_refusal_leaves_no_trace_in_the_next_request() {
+    let server = RouteServer::start(|asked| {
+        if !asked.line().starts_with("POST ") {
+            return Reply::missing();
+        }
+        Reply::events(&[
+            json!({"type": "message_start", "message": {"usage": {"input_tokens": 9}}}),
+            json!({"type": "content_block_start", "index": 0,
+                   "content_block": {"type": "text", "text": ""}}),
+            json!({"type": "content_block_delta", "index": 0,
+                   "delta": {"type": "text_delta", "text": "The first step"}}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "message_delta", "usage": {"output_tokens": 3},
+                   "delta": {"stop_reason": "refusal",
+                             "stop_details": {"type": "refusal", "category": "cyber"}}}),
+            json!({"type": "message_stop"}),
+        ])
+    });
+    let (stdout, bodies) = session("anthropic", &server, "check this parser\n/retry\n/quit\n");
+    assert!(stdout.contains("(category: cyber)"), "{stdout}");
+    assert_eq!(bodies.len(), 2, "never sent again unasked: {stdout}");
+    assert_eq!(bodies[0], bodies[1]);
+}

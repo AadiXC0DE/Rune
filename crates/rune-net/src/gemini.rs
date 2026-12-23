@@ -172,6 +172,22 @@ impl Provider for Gemini {
 }
 
 /// Reads the `<major>.<minor>` or `<major>` version after `gemini-` in a model id.
+/// What a prompt or an answer was blocked for: the rated category when one says
+/// it blocked, else the reason itself, unless that says nothing.
+fn blocked_for(blocked: &Value, reason: &str) -> Option<String> {
+    let rated = blocked
+        .get("safetyRatings")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|rating| rating.get("blocked").and_then(Value::as_bool) == Some(true))
+        .and_then(|rating| rating.get("category"))
+        .and_then(Value::as_str)
+        .map(|category| category.trim_start_matches("HARM_CATEGORY_"));
+    let name = rated.or_else(|| Some(reason).filter(|reason| *reason != "OTHER"))?;
+    Some(name.to_ascii_lowercase().replace('_', " "))
+}
+
 fn gemini_version(model: &str) -> Option<(u32, u32)> {
     let model = model.to_ascii_lowercase();
     let (_, rest) = model.split_once("gemini-")?;
@@ -324,6 +340,8 @@ pub struct Reducer {
     ids: std::collections::HashSet<String>,
     usage: Usage,
     reason: Option<FinishReason>,
+    /// What a block was for, as the endpoint named it.
+    refusal: Option<String>,
     finished: bool,
     events: usize,
     total_bytes: usize,
@@ -448,13 +466,14 @@ impl StreamReducer for Reducer {
             self.usage = self.usage.merge_max(usage);
             out.push(ProviderEvent::Usage(usage));
         }
-        if value
-            .get("promptFeedback")
-            .and_then(|feedback| feedback.get("blockReason"))
-            .and_then(Value::as_str)
-            .is_some_and(|reason| reason != "BLOCK_REASON_UNSPECIFIED")
+        if let Some(feedback) = value.get("promptFeedback")
+            && let Some(reason) = feedback
+                .get("blockReason")
+                .and_then(Value::as_str)
+                .filter(|reason| *reason != "BLOCK_REASON_UNSPECIFIED")
         {
             self.reason = Some(FinishReason::ContentFilter);
+            self.refusal = blocked_for(feedback, reason);
         }
         if let Some(candidates) = value.get("candidates").and_then(Value::as_array) {
             for candidate in candidates {
@@ -491,6 +510,9 @@ impl StreamReducer for Reducer {
                         }
                         _ => FinishReason::Stop,
                     });
+                    if self.reason == Some(FinishReason::ContentFilter) {
+                        self.refusal = blocked_for(candidate, reason);
+                    }
                 }
             }
         }
@@ -510,6 +532,10 @@ impl StreamReducer for Reducer {
             Some(json!({"gemini_parts": self.parts}).to_string())
         }
     }
+    fn refusal(&self) -> Option<String> {
+        self.refusal.clone()
+    }
+
     fn finish(&self) -> Result<FinishReason> {
         self.reason.ok_or_else(incomplete_stream)
     }
@@ -882,6 +908,24 @@ mod tests {
         );
         assert_eq!(reducer.usage().input_tokens, Some(0));
         assert_eq!(reducer.usage().output_tokens, None);
+        assert_eq!(reducer.refusal().as_deref(), Some("safety"));
+    }
+
+    #[test]
+    fn a_block_names_the_category_that_was_rated() {
+        for (rated, expected) in [(true, "dangerous content"), (false, "safety")] {
+            let mut reducer = Reducer::default();
+            let mut out = Vec::new();
+            let ratings = json!([
+                {"category": "HARM_CATEGORY_HARASSMENT", "probability": "LOW"},
+                {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "blocked": rated},
+            ]);
+            let frame =
+                json!({"candidates": [{"finishReason": "SAFETY", "safetyRatings": ratings}]});
+            feed(&mut reducer, &frame, &mut out).expect("frame");
+            assert_eq!(reducer.refusal().as_deref(), Some(expected));
+        }
+        assert_eq!(blocked_for(&json!({}), "OTHER"), None);
     }
 
     #[test]

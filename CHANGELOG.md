@@ -108,6 +108,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
   are installed. Nothing is run, fetched or added when the file is fine.
 - In a terminal that brings programs back after its own restart (the Program Resume
   Protocol, OSC 7577), a session comes back too, with the options it was started with.
+- When a provider refuses a request on policy grounds, Rune says so, with the category if
+  one was sent, opens the model list and asks before it sends the same request to the
+  model you pick. What the refused answer began to say is left out of that request.
 
 ### Changed
 

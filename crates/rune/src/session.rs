@@ -533,6 +533,8 @@ struct SessionHost {
     /// Where the resumed session's last turn stopped, while Enter on an empty
     /// draft can still continue it.
     continue_offer: Mutex<Option<crate::continue_turn::StopPoint>>,
+    /// What the running turn's refusal was for, as the provider named it.
+    refusal: Mutex<Option<String>>,
     /// The newest plan the model reported, pinned above the prompt.
     plan: Mutex<Option<rune_tools::PlanUpdate>>,
     /// Whether the pinned plan is drawn; Ctrl+T flips it.
@@ -826,6 +828,10 @@ fn lock_model(model: &Mutex<String>) -> std::sync::MutexGuard<'_, String> {
 }
 
 impl Host for SessionHost {
+    fn refused(&self, category: Option<&str>) {
+        *lock_value(&self.refusal) = category.map(str::to_owned);
+    }
+
     fn dialect(&self) -> &dyn Provider {
         self.dialect.as_ref()
     }
@@ -5091,6 +5097,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         recent_models: Mutex::new(vec![config.settings.model.clone()]),
         last_failed: Mutex::new(interrupted.map(|text| (text, Recovery::None))),
         continue_offer: Mutex::new(unfinished),
+        refusal: Mutex::new(None),
         plan: Mutex::new(None),
         plan_visible: std::sync::atomic::AtomicBool::new(terminal_height() >= PLAN_PIN_MIN_HEIGHT),
         files: crate::file_index::SharedIndex::default(),
@@ -5681,6 +5688,13 @@ fn converse(live: Live) -> Result<Ended> {
                             },
                         ));
                     }
+                    // A refused request goes out again as it was.
+                    Handled::Retry
+                        if *lock_value(&host.continue_offer)
+                            == Some(crate::continue_turn::StopPoint::Refused) =>
+                    {
+                        return Ok(Step::Retry(String::new()));
+                    }
                     Handled::Retry => match lock_value(&host.last_failed).clone() {
                         Some((text, _)) => return Ok(Step::Retry(text)),
                         None => note("nothing to retry".to_owned()),
@@ -5751,6 +5765,7 @@ fn converse(live: Live) -> Result<Ended> {
                             .clear();
                         *lock_value(&host.results) = None;
                         host.follow_session(&config.paths, &id, true);
+                        lock_value(&host.continue_offer).take();
                         // Approvals were given for the conversation that ended.
                         if let Ok(mut grants) = host.grants.lock() {
                             grants.clear();
@@ -6222,7 +6237,12 @@ fn converse(live: Live) -> Result<Ended> {
                 let pending = lock_value(&host.pending_model).take();
                 let _turn_model = pending.map(|model| TurnModel::apply(&host, &model));
                 if let Some(stop) = continuing {
-                    let notice = Entry::notice(CONTINUING_TURN);
+                    let notice = if stop == crate::continue_turn::StopPoint::Refused {
+                        let model = host.model_name();
+                        Entry::notice(format!("sending the same message to {model}"))
+                    } else {
+                        Entry::notice(CONTINUING_TURN)
+                    };
                     let echo = host.entry_rows(std::slice::from_ref(&notice));
                     let (prompt_row, caret) = host.idle_prompt();
                     let painted = host.paint(&echo, None, &prompt_row, &[], caret)?;
@@ -6422,7 +6442,18 @@ fn converse(live: Live) -> Result<Ended> {
                     }
                 }
                 let cost = host.settle_main_usage();
-                let outcome = match steered.outcome {
+                // A provider that declines ends its answer like any other, and
+                // nothing was done: the exchange failed, for a reason to name.
+                let refusal = lock_value(&host.refusal).take();
+                let settled = steered
+                    .outcome
+                    .and_then(|outcome| match outcome.stop_reason {
+                        StopReason::Refused | StopReason::ContentFilter => {
+                            Err(rune_net::error::refusal(refusal.as_deref()))
+                        }
+                        _ => Ok(outcome),
+                    });
+                let outcome = match settled {
                     Ok(outcome) => {
                         lock_value(&host.last_failed).take();
                         outcome
@@ -6455,7 +6486,20 @@ fn converse(live: Live) -> Result<Ended> {
                             .transcript_history_len
                             .load(std::sync::atomic::Ordering::Relaxed)
                             .min(history.len());
-                        retain_partial_answer(&mut history, history_start, &partial);
+                        let refused = rune_net::error::is_refusal(&err);
+                        if refused {
+                            // What a refused request began to answer is no part of
+                            // the conversation, so the same request can go out again.
+                            while history.len() > history_start
+                                && history.turns().last().is_some_and(|turn| {
+                                    turn.role == rune_net::message::Role::Assistant
+                                })
+                            {
+                                history.truncate_to(history.len().saturating_sub(1));
+                            }
+                        } else {
+                            retain_partial_answer(&mut history, history_start, &partial);
+                        }
                         host.capture_history(&history);
                         {
                             let mut transcript = host
@@ -6505,6 +6549,11 @@ fn converse(live: Live) -> Result<Ended> {
                             &steered.unsent,
                             steered.interrupted || steered.failed,
                         )?;
+                        if refused {
+                            *lock_value(&host.continue_offer) =
+                                Some(crate::continue_turn::StopPoint::Refused);
+                            return Ok(Step::AnotherModel);
+                        }
                         return Ok(Step::Continue);
                     }
                 };
@@ -6807,6 +6856,30 @@ fn converse(live: Live) -> Result<Ended> {
                         }
                     }
                 }
+                Step::AnotherModel => {
+                    let model = match model_picker::choose(&mut reader, &host, &out, &config)? {
+                        model_picker::Picked::Nothing => None,
+                        model_picker::Picked::Here => Some(host.model_name()),
+                        model_picker::Picked::Add => {
+                            host.setup.open_again();
+                            None
+                        }
+                        model_picker::Picked::Elsewhere(after) => {
+                            moving = follow(&host, &mut sink, after)?;
+                            moving.as_ref().map(|to| to.model().to_owned())
+                        }
+                    };
+                    if let Some(model) = model
+                        && confirm_choice(
+                            &mut reader,
+                            &host,
+                            &out,
+                            &format!("send the same message to {model}?"),
+                        )?
+                    {
+                        retry_next = Some(String::new());
+                    }
+                }
                 Step::UseModel(model) => {
                     let after = model_picker::named_elsewhere(&host, &config, &model);
                     if let Some(after) = after {
@@ -6931,7 +7004,8 @@ fn converse(live: Live) -> Result<Ended> {
                 Step::Tasks => {
                     flush_lines(&host, &mut sink, &task_list(&host))?;
                 }
-                Step::Continue => {}
+                // What helps was said with the failure.
+                Step::AnotherModel | Step::Continue => {}
             }
             if moving.is_some() {
                 break ExitReason::Requested;
@@ -6947,7 +7021,7 @@ fn converse(live: Live) -> Result<Ended> {
             };
             match handle_input(input, &mut sink, &mut history_file, &mut reader, &mut cancellation_gesture, None)? {
                 Step::Exit => Ok(Action::Exit),
-                Step::Continue => Ok(Action::Continue),
+                Step::AnotherModel | Step::Continue => Ok(Action::Continue),
                 Step::Restore(ask) => {
                     report_undo(&host, &mut sink, ask)?;
                     Ok(Action::Continue)
@@ -14979,6 +15053,8 @@ enum Step {
     Tasks,
     /// Send this message again as a new turn.
     Retry(String),
+    /// The provider refused: offer to send the same request to another model.
+    AnotherModel,
     /// Connect a provider, then maybe send the failed message again.
     Connect(Option<String>),
     /// Go on with this model, named without the list.
@@ -16645,12 +16721,17 @@ enum Recovery {
     Model,
     /// The conversation is too long for the model.
     Compact,
+    /// The provider declined; another model may not.
+    Refused,
     /// Nothing in particular.
     None,
 }
 
 /// Chooses the recovery a failure offers from its error code.
 fn recovery(err: &RuneError, provider: &str) -> Recovery {
+    if rune_net::error::is_refusal(err) {
+        return Recovery::Refused;
+    }
     match err.code() {
         ErrorCode::AuthenticationRequired
             if err.detail().observed.as_deref() == Some("http 403") =>
@@ -16689,6 +16770,9 @@ fn recovery_row(recovery: &Recovery, model: &str) -> Option<String> {
             "the conversation is too long for this model; /compact summarises it, /new starts fresh"
                 .to_owned(),
         ),
+        Recovery::Refused => {
+            Some("/model picks another model; enter sends it the same message".to_owned())
+        }
         Recovery::None => None,
     }
 }
@@ -28626,6 +28710,7 @@ mod tests {
             recent_models: Mutex::new(vec!["test".to_owned()]),
             last_failed: Mutex::new(None),
             continue_offer: Mutex::new(None),
+            refusal: Mutex::new(None),
             plan: Mutex::new(None),
             plan_visible: std::sync::atomic::AtomicBool::new(true),
             files: crate::file_index::SharedIndex::default(),

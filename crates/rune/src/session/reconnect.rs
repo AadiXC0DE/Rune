@@ -34,6 +34,11 @@ pub(super) struct Destination {
 }
 
 impl Destination {
+    /// The model the session goes on with.
+    pub(super) fn model(&self) -> &str {
+        &self.config.settings.model
+    }
+
     /// Adds a line to what is said on arrival.
     pub(super) fn say(&mut self, line: String) {
         self.lines.push(line);

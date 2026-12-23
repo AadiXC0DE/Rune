@@ -464,6 +464,8 @@ pub struct StreamOutcome {
     pub replay: Option<String>,
     /// Normalized stop reason.
     pub finish: Option<crate::stream::FinishReason>,
+    /// What the provider named as the reason, when it declined on policy grounds.
+    pub refusal: Option<String>,
     /// Whether this is what arrived before the stream was cut.
     pub interrupted: bool,
 }
@@ -1740,6 +1742,7 @@ impl<'a> StreamState<'a> {
             usage: self.reducer.usage(),
             replay: self.reducer.replay(),
             finish: None,
+            refusal: None,
             interrupted: false,
         };
         err.with_partial(partial)
@@ -1777,6 +1780,7 @@ impl<'a> StreamState<'a> {
         self.outcome.finish = Some(self.reducer.finish().map_err(NetError::from)?);
         self.outcome.usage = self.reducer.usage();
         self.outcome.replay = self.reducer.replay();
+        self.outcome.refusal = self.reducer.refusal();
         Ok(std::mem::take(&mut self.outcome))
     }
 }

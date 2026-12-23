@@ -24,6 +24,8 @@ pub enum StopPoint {
     BetweenSteps,
     /// While tool calls ran: at least one call has no saved result.
     MidTool,
+    /// At a request the provider declined, which can be sent again as it was.
+    Refused,
 }
 
 impl StopPoint {
@@ -34,16 +36,18 @@ impl StopPoint {
             Self::MidStream => "while an answer was streaming",
             Self::BetweenSteps => "between steps",
             Self::MidTool => "while a tool call was running",
+            Self::Refused => "at a request the provider refused",
         }
     }
 
-    /// The harness note the continued turn starts with.
+    /// The harness note the continued turn starts with, if it needs one.
     #[must_use]
-    pub const fn note(self) -> &'static str {
+    pub const fn note(self) -> Option<&'static str> {
         match self {
-            Self::MidStream => MID_STREAM_NOTE,
-            Self::BetweenSteps => BETWEEN_STEPS_NOTE,
-            Self::MidTool => MID_TOOL_NOTE,
+            Self::MidStream => Some(MID_STREAM_NOTE),
+            Self::BetweenSteps => Some(BETWEEN_STEPS_NOTE),
+            Self::MidTool => Some(MID_TOOL_NOTE),
+            Self::Refused => None,
         }
     }
 }
@@ -186,7 +190,9 @@ pub fn classify(state: &SessionState, history: &History) -> Result<Unfinished, S
 /// Appends the note that starts the continued turn. The caller then runs the
 /// turn loop on the same history.
 pub fn begin(history: &mut History, host: &dyn Host, stop: StopPoint) {
-    rune_agent::turn::push_user_note(history, host, NOTE_KIND, stop.note());
+    if let Some(note) = stop.note() {
+        rune_agent::turn::push_user_note(history, host, NOTE_KIND, note);
+    }
 }
 
 #[cfg(test)]
@@ -360,7 +366,10 @@ mod tests {
             StopPoint::BetweenSteps,
             StopPoint::MidTool,
         ] {
-            assert!(stop.note().starts_with("<harness_check>"));
+            assert!(
+                stop.note()
+                    .is_some_and(|note| note.starts_with("<harness_check>"))
+            );
             assert!(offer(stop).contains("press Enter to continue it"));
             assert!(offer(stop).contains(stop.describe()));
         }

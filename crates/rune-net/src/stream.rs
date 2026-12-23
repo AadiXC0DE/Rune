@@ -306,6 +306,12 @@ pub trait StreamReducer {
         None
     }
 
+    /// What the provider named as the reason, when it declined on policy grounds
+    /// and gave one.
+    fn refusal(&self) -> Option<String> {
+        None
+    }
+
     /// Checks that the stream ended cleanly.
     ///
     /// Called after the transport reports end of stream. A reducer that never
@@ -372,7 +378,26 @@ pub fn stream_failure(error: &serde_json::Value, fallback: &str) -> RuneError {
         return RuneError::new(ErrorCode::TooLarge, message.to_owned())
             .with_provider_code("context_overflow");
     }
+    if crate::error::is_policy(&format!("{} {message}", code.unwrap_or_default())) {
+        return crate::error::NetError::new(crate::FailureKind::ContentFiltered, message)
+            .with_hint(crate::error::refusal_hint(error))
+            .to_rune_error();
+    }
     RuneError::new(ErrorCode::InvalidField, message.to_owned())
+}
+
+/// The names in a map of content filters that stopped something, as
+/// `{"violence": {"filtered": true}}`.
+pub(crate) fn filtered(filters: &serde_json::Value) -> Option<String> {
+    let names: Vec<String> = filters
+        .as_object()?
+        .iter()
+        .filter(|(_, filter)| {
+            filter.get("filtered").and_then(serde_json::Value::as_bool) == Some(true)
+        })
+        .map(|(name, _)| name.replace('_', " "))
+        .collect();
+    (!names.is_empty()).then(|| names.join(", "))
 }
 
 /// Returns true when a reported failure names a transient condition.

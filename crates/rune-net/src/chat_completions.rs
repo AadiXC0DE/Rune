@@ -785,6 +785,8 @@ pub struct Reducer {
     content: String,
     usage: Usage,
     finish_reason: Option<FinishReason>,
+    /// The content filters that stopped the answer, where a host names them.
+    refusal: Option<String>,
     saw_terminal: bool,
     saw_done: bool,
     /// Whether the endpoint must end the stream with `[DONE]`.
@@ -822,6 +824,7 @@ impl Reducer {
             content: String::new(),
             usage: Usage::default(),
             finish_reason: None,
+            refusal: None,
             saw_terminal: false,
             saw_done: false,
             needs_done_marker: false,
@@ -946,6 +949,11 @@ impl Reducer {
         {
             self.finish_reason = Some(map_finish_reason(reason));
             self.saw_terminal = true;
+        }
+        if let Some(filters) = choice.get("content_filter_results")
+            && let Some(names) = crate::stream::filtered(filters)
+        {
+            self.refusal = Some(names);
         }
 
         Ok(())
@@ -1390,6 +1398,10 @@ impl StreamReducer for Reducer {
             });
             slot.ended = true;
         }
+    }
+
+    fn refusal(&self) -> Option<String> {
+        self.refusal.clone()
     }
 
     fn finish(&self) -> Result<FinishReason> {
@@ -2548,6 +2560,16 @@ mod tests {
             reducer.finish().expect("finished"),
             FinishReason::ContentFilter
         );
+        assert_eq!(reducer.refusal(), None);
+    }
+
+    #[test]
+    fn a_content_filter_names_what_it_stopped() {
+        let (_, reducer) = reduce(&[
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"content_filter","content_filter_results":{"hate":{"filtered":false,"severity":"safe"},"self_harm":{"filtered":true,"severity":"high"}}}]}"#,
+            "[DONE]",
+        ]);
+        assert_eq!(reducer.refusal().as_deref(), Some("self harm"));
     }
 
     #[test]
