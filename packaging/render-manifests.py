@@ -11,13 +11,15 @@ left to the owner.
 import filecmp
 import json
 import pathlib
+import re
 import shutil
 import sys
 import tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 REPOSITORY = "https://github.com/AadiXC0DE/Rune"
-DESCRIPTION = "A tiny, native coding agent harness."
+WEBSITE = "https://rune.heyaadi.com"
+DESCRIPTION = "Coding agent for the terminal, editors and CI. Any model provider, no account."
 LICENSE = "Apache-2.0"
 WINDOWS_TARGET = "x86_64-pc-windows-msvc"
 WINGET_ID = "AadiXC0DE.Rune"
@@ -46,7 +48,7 @@ def scoop(version, url, digest):
     manifest = {
         "version": version,
         "description": DESCRIPTION,
-        "homepage": REPOSITORY,
+        "homepage": WEBSITE,
         "license": LICENSE,
         "architecture": {"64bit": {"url": url, "hash": digest}},
         "bin": "rune.exe",
@@ -75,7 +77,7 @@ def winget(version, url, digest):
         + f"    InstallerSha256: {digest.upper()}\n"
         + f"ManifestType: installer\nManifestVersion: {WINGET_SCHEMA}\n",
         f"{WINGET_ID}.locale.en-US.yaml": header.format(kind="defaultLocale") + common
-        + f"PackageLocale: en-US\nPublisher: AadiXC0DE\nPackageName: Rune\nPackageUrl: {REPOSITORY}\n"
+        + f"PackageLocale: en-US\nPublisher: AadiXC0DE\nPackageName: Rune\nPackageUrl: {WEBSITE}\n"
         + f"License: {LICENSE}\nShortDescription: {DESCRIPTION}\n"
         + f"ManifestType: defaultLocale\nManifestVersion: {WINGET_SCHEMA}\n",
     }
@@ -116,7 +118,7 @@ def agent_entry(version, sums):
         "version": version,
         "description": DESCRIPTION,
         "repository": REPOSITORY,
-        "website": REPOSITORY,
+        "website": WEBSITE,
         "authors": ["AadiXC0DE"],
         "license": LICENSE,
         "license_url": f"{REPOSITORY}/blob/main/LICENSE",
@@ -173,6 +175,28 @@ def differing(left, right):
     return None
 
 
+def agent_entry_problems(entry):
+    """What the agent list's agent.schema.json would refuse in an entry."""
+    problems = [
+        f"no {key}"
+        for key in ("id", "name", "version", "description", "distribution", "license_url")
+        if not entry.get(key)
+    ]
+    for key, pattern in (("id", r"[a-z][a-z0-9-]*"), ("version", r"[0-9]+\.[0-9]+\.[0-9]+")):
+        if not re.fullmatch(pattern, str(entry.get(key))):
+            problems.append(f"{key} is {entry.get(key)}")
+    platforms = {f"{system}-{cpu}" for system in ("darwin", "linux", "windows") for cpu in ("aarch64", "x86_64")}
+    platforms |= {"linux-aarch64-musl", "linux-x86_64-musl"}
+    for platform, target in entry.get("distribution", {}).get("binary", {}).items():
+        if platform not in platforms:
+            problems.append(f"platform {platform}")
+        if not target.get("archive") or not target.get("cmd") or set(target) - {"archive", "cmd", "args", "sha256", "env"}:
+            problems.append(f"the fields of {platform}")
+        if not re.fullmatch(r"[a-fA-F0-9]{64}", target.get("sha256", "")):
+            problems.append(f"the digest of {platform}")
+    return problems
+
+
 def self_test():
     fixtures = HERE / "fixtures"
     with tempfile.TemporaryDirectory() as directory:
@@ -181,6 +205,10 @@ def self_test():
         found = differing(out, fixtures / "expected")
         if found:
             raise SystemExit(f"render-manifests: {found} differs from packaging/fixtures/expected")
+        entry = json.loads((out / "acp" / "rune" / "agent.json").read_text(encoding="utf-8"))
+        problems = agent_entry_problems(entry)
+        if problems:
+            raise SystemExit(f"render-manifests: the agent list would refuse the entry: {', '.join(problems)}")
     print("ok")
 
 

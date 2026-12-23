@@ -4,6 +4,13 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ## Unreleased
 
+`rune` opens a session at once and lets you connect a provider from inside it: a key in
+your shell, a model server on your machine, or a ChatGPT plan. `/model` goes on with
+another provider's model in the same conversation. In `auto`, commands that undo can take
+back run without a question, and undo gives back what a command did to your files. On
+Windows 11 commands can run in a sandbox, off until you turn it on. Runs can go on in the
+background, and secrets Rune recognizes are masked before a model sees them.
+
 ### Added
 
 #### Providers and models
@@ -233,6 +240,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
   you see, for trying Rune before you let it into a project of your own.
 - The README and the site say when they describe a version that is not released yet, and
   link to the README of the one the installer gives.
+- Each release carries `package-manifests.tar.gz`: the files for Scoop, winget, npm and the
+  editors' agent list, made from its own checksums. Its text begins with what is new.
 - CONTRIBUTING.md, and forms for reporting a bug or a provider that does not work.
 
 ### Changed
@@ -918,9 +927,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - `model_catalog = false` in the user configuration stops the automatic
   downloads of the public model catalog (the daily background refresh and the
   fetch when nothing is cached); `rune models --refresh` still fetches it.
-- Each release renders an entry for the editor agent list (`acp/rune/agent.json`
-  and a monochrome icon) from its checksums, naming the archive for every
-  platform, ready to submit.
+- `packaging/render-manifests.py` writes an entry for the editor agent list
+  (`acp/rune/agent.json` and a monochrome icon) from the checksums of a release,
+  naming the archive for every platform. The release itself does not hold it.
 - `rune acp` answers an editor even before a provider is connected: the
   handshake offers a login the editor runs in a terminal (`rune acp --login`
   connects a provider and exits), and session requests are refused as needing
@@ -1287,9 +1296,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
   window left the conversation just under the trigger, so the next result
   crossed it again; the kept tail is now at most 30% of the trigger, and a
   scripted 60-step run in that window compacts 12 times instead of 49.
-- The release's npm package now carries `bin/download.mjs`, which its
-  launcher loads; the rendered package listed the file but left it out, so the
-  package would have failed on its first run.
+- The npm package that `packaging/render-manifests.py` writes now carries
+  `bin/download.mjs`, which its launcher loads; it listed the file but left it out,
+  so the package would have failed on its first run. It is not published on npm.
 - "Always allow in this project" for an interpreter running a script saves a
   rule that names the script, such as `python scripts/check.py*`, rather than
   `python*`, which would also have allowed `python -c` with any code. `cmd /c`,

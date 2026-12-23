@@ -1,7 +1,7 @@
 {
     "version": "1.2.3",
-    "description": "A tiny, native coding agent harness.",
-    "homepage": "https://github.com/AadiXC0DE/Rune",
+    "description": "Coding agent for the terminal, editors and CI. Any model provider, no account.",
+    "homepage": "https://rune.heyaadi.com",
     "license": "Apache-2.0",
     "architecture": {
         "64bit": {

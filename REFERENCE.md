@@ -3443,6 +3443,31 @@ the published prices, refuses to start above five cents, and sends nothing witho
 `--yes`; `--only <provider>` narrows it. It exits 1 when a vendor refuses. It does not
 run in CI and never prints a key.
 
+The README and the site describe this tree, and people who read them install the latest
+release. `python3 scripts/front_page.py --latest` installs that release into a temporary
+folder and lists what the pages name and it does not do; CI runs it on every push. While
+there is any, both carry a line that says so (`--next VERSION` puts it in), and the
+documentation pages say that they are of the development version.
+
+To make a release:
+
+1. Raise the version where `git grep -F` finds the old one: `crates/rune/src/version.rs`,
+   `Cargo.toml`, the packages in `bindings` and `packaging/wasm`, and `rune.h`. Then
+   `cargo xtask web`.
+2. In CHANGELOG.md, put the version in place of `Unreleased` and leave a new, empty
+   `Unreleased` above it. Under the version, before its first `###`, stands what is new
+   in at most ten lines. The text of the release begins with them.
+3. `python3 scripts/front_page.py --release VERSION` takes the line out and lets the
+   examples of the GitHub action name this release; `cargo xtask site` writes the pages.
+4. `scripts/preflight.sh`, merge, and start the `release` workflow. It stops before it
+   builds when step 2 or 3 is missing. It leaves a draft with the archives, their
+   checksums and `package-manifests.tar.gz`: the files for Scoop, winget, npm and the
+   editors' agent list, for whoever hands them in.
+5. Read the draft and publish it. The Homebrew tap gets its pull request by itself.
+6. Measure the published archives with `bench/nomodel.py --archive` and write the README's
+   table with `scripts/readme-numbers.py`. `scripts/record-first-fix.py` records the
+   session of `examples/first-fix` with the released binary.
+
 `budget` reports raw process latency for `--version` and `--help`, including
 minimum-of-31, median and p95 (nearest rank, the 30th sorted sample). Each run
 measures wall time from process spawn through exit with stdout and stderr discarded.

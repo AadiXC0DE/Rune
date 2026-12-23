@@ -4,8 +4,8 @@ PackageVersion: 1.2.3
 PackageLocale: en-US
 Publisher: AadiXC0DE
 PackageName: Rune
-PackageUrl: https://github.com/AadiXC0DE/Rune
+PackageUrl: https://rune.heyaadi.com
 License: Apache-2.0
-ShortDescription: A tiny, native coding agent harness.
+ShortDescription: Coding agent for the terminal, editors and CI. Any model provider, no account.
 ManifestType: defaultLocale
 ManifestVersion: 1.6.0
