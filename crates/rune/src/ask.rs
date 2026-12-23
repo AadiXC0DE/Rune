@@ -467,6 +467,23 @@ enum JsonlEvent<'a> {
     },
 }
 
+/// Characters of an action that a line about it shows.
+const BRIEF_ACTION: usize = 120;
+
+/// An action as a part of one line: a command can be a script of many.
+fn in_brief(action: &str) -> String {
+    let lines = action.lines().count();
+    let first = action.lines().next().unwrap_or_default();
+    let mut brief: String = first.chars().take(BRIEF_ACTION).collect();
+    if lines > 1 {
+        return format!("{brief} ... ({lines} lines)");
+    }
+    if brief.len() < first.len() {
+        brief.push_str(" ...");
+    }
+    brief
+}
+
 /// What a run's helper requests used, kept apart from its own steps.
 #[derive(Debug, Default)]
 struct HelperSpend {
@@ -2259,7 +2276,7 @@ impl Host for AskHost<'_> {
             Verdict::Routine(why) => (Outcome::Allow, why),
             Verdict::Cleared => {
                 self.emit(Event::Notice {
-                    text: format!("review cleared `{action}`"),
+                    text: format!("review cleared `{}`", in_brief(action)),
                 });
                 (Outcome::Allow, format!("{reason}; cleared by review"))
             }
@@ -2277,7 +2294,7 @@ impl Host for AskHost<'_> {
             }
             Verdict::Held(why) => {
                 self.emit(Event::Notice {
-                    text: format!("review held `{action}`: {why}"),
+                    text: format!("review held `{}`: {why}", in_brief(action)),
                 });
                 (Outcome::Deny, held_reason(&why))
             }

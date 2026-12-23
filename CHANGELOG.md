@@ -307,6 +307,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 #### Safety
 
+- `cat < ~/.netrc` and other commands that read a private file through a redirection ran in
+  `auto` mode without a question. They are judged like `cat ~/.netrc`.
 - In an editor a custom command that came with the project spoke to the safety reviewer
   in your name, and so did a file you attached and what a `user_prompt` hook added, there
   and elsewhere. The reviewer is now told only what you wrote, also when the turn is
@@ -744,6 +746,18 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 #### Everything else
 
+- In `auto` mode the text of a here-document is no longer taken for commands, so
+  `cat > script.py <<'EOF'` is not refused for a line of Python in it. It still is judged
+  as commands where something in the line could run it.
+- `cd /c/work/app && rm old.txt` in Git Bash on Windows runs like `rm old.txt`, since that is
+  the project itself. Models begin many commands that way, and their own temporary files
+  stayed behind.
+- A command that edits files and then runs the tests counts as checked. The model was asked
+  to run them again, and the answer came twice.
+- After an automatic check the model no longer answers it as if you had written it, and taking
+  back a test of its own is no longer called a change to your tests.
+- `rune ask` names a long command by its first line when the reviewer has looked at it.
+  `--json` keeps the names of folders that look like keys.
 - A command that keeps running and has printed more than 32 KiB, such as a development
   server, is heard again: `interact` gives what it printed since the last look. It gave
   nothing, and `wait_for` could match a line without showing it.
