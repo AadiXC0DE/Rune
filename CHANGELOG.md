@@ -426,6 +426,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 - `rune auth` lists every connection, not only the one in use, and `rune auth logout NAME`
   removes the key of any of them. `--json` has the others in `also_connected`.
+- `rune --provider openai ask "..."` without a model named said that none is selected. It
+  takes the model used there last, or the provider's default.
 - With a valid Anthropic key, `rune connect anthropic` ended without a model,
   pointed at `rune models`, which failed, and `rune` then opened an empty model
   list.

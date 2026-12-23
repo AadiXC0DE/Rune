@@ -3883,3 +3883,34 @@ fn agents_lists_profiles_and_roles_with_their_sources() {
     assert!(out.stdout.contains("scout"), "{}", out.stdout);
     assert!(out.stdout.contains("warning: "), "{}", out.stdout);
 }
+
+/// Runs `rune` in a folder of its own, which is also its profile.
+fn alone(dir: &std::path::Path, args: &[&str]) -> Output {
+    let output = Command::new(binary())
+        .isolated_env()
+        .args(args)
+        .env("HOME", dir)
+        .env("RUNE_HOME", dir.join("state"))
+        .env("RUNE_CONFIG", dir.join("config.toml"))
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("XDG_DATA_HOME", dir.join("data"))
+        .env("OPENAI_API_KEY", "fixture-key")
+        .current_dir(dir)
+        .output()
+        .expect("run binary");
+    Output {
+        status: output.status.code(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+#[test]
+fn a_provider_named_for_one_run_comes_with_its_own_model() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let shown = alone(dir.path(), &["--provider", "openai", "auth", "--json"]);
+    let shown: serde_json::Value = serde_json::from_str(&shown.stdout).expect("JSON");
+    let preset = rune_net::providers::lookup("openai").and_then(|entry| entry.default_model);
+    assert!(preset.is_some());
+    assert_eq!(shown["model"].as_str(), preset, "{shown}");
+}

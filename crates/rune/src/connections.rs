@@ -130,6 +130,28 @@ impl Connections {
             .map_or(&[], |known| known.models.as_slice())
     }
 
+    /// How long ago a provider was used last, counted in models used since.
+    fn last_used(&self, provider: &str) -> Option<usize> {
+        self.used.iter().position(|used| used.provider == provider)
+    }
+
+    /// The model to go on with at a provider: the one used there last, the one
+    /// configured for it, the preset's own, or the first it listed.
+    fn model_for(&self, settings: &Settings, provider: &str) -> Option<String> {
+        self.last_used(provider)
+            .and_then(|at| self.used.get(at))
+            .map(|used| used.model.clone())
+            .or_else(|| {
+                let model = settings.configured_models.get(provider)?;
+                Some(model.id().to_owned())
+            })
+            .or_else(|| {
+                let entry = rune_net::providers::lookup(provider)?;
+                entry.default_model.map(str::to_owned)
+            })
+            .or_else(|| Some(self.models(provider).first()?.id.clone()))
+    }
+
     /// The settings of every other provider that can be used right now: one
     /// that was connected before, whose address is known and whose key is
     /// still there. A key that is only exported does not count, because its
@@ -189,33 +211,16 @@ pub struct Other {
 #[must_use]
 pub fn elsewhere(settings: &Settings, paths: &Paths) -> Vec<Other> {
     let known = Connections::load(paths);
-    let last = |provider: &str| known.used.iter().position(|used| used.provider == provider);
     let mut others: Vec<Other> = known
         .others(settings, paths)
         .into_iter()
         .map(|target| {
             let provider = provider_key(&target.provider);
-            let model = last(&provider)
-                .and_then(|at| known.used.get(at))
-                .map(|used| used.model.clone())
-                .or_else(|| {
-                    let model = settings.configured_models.get(&provider)?;
-                    Some(model.id().to_owned())
-                })
-                .or_else(|| {
-                    let entry = rune_net::providers::lookup(&provider)?;
-                    entry.default_model.map(str::to_owned)
-                })
-                .or_else(|| {
-                    known
-                        .models(&provider)
-                        .first()
-                        .map(|model| model.id.clone())
-                });
+            let model = known.model_for(settings, &provider);
             Other { provider, model }
         })
         .collect();
-    others.sort_by_key(|other| last(&other.provider).unwrap_or(usize::MAX));
+    others.sort_by_key(|other| known.last_used(&other.provider).unwrap_or(usize::MAX));
     others
 }
 
@@ -230,11 +235,17 @@ pub fn either(names: &[String]) -> String {
 }
 
 /// Points settings that were just switched to another provider by name at the
-/// place it was connected at before. The name alone finds only the providers
-/// Rune ships with.
+/// place it was connected at before, and at a model there when none is named.
+/// The name alone finds only the providers Rune ships with.
 pub fn reach(settings: &mut Settings, paths: &Paths) {
-    let mut known = Connections::load(paths).providers;
-    let Some(known) = known.remove(&provider_key(&settings.provider)) else {
+    let mut connections = Connections::load(paths);
+    let provider = provider_key(&settings.provider);
+    if settings.model.is_empty()
+        && let Some(model) = connections.model_for(settings, &provider)
+    {
+        settings.model = model;
+    }
+    let Some(known) = connections.providers.remove(&provider) else {
         return;
     };
     if settings.base_url.is_none() && known.base_url.is_some() && !known.for_one_run {
