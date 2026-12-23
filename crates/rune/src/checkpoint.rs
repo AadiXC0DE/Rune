@@ -72,8 +72,16 @@ pub struct Timeline {
     /// Turns whose start and end trees differ, oldest first.
     changed: Vec<u64>,
     undone: BTreeSet<u64>,
-    /// Turn and saved commit of each undo not yet redone, oldest first.
-    redo: Vec<(u64, String)>,
+    /// Each step back not yet redone, oldest first.
+    redo: Vec<Undone>,
+}
+
+/// One step back: the turns it took back, oldest first, and the commit that
+/// holds the files as they were before it.
+#[derive(Clone, Debug)]
+struct Undone {
+    turns: Vec<u64>,
+    saved: String,
 }
 
 impl Timeline {
@@ -165,25 +173,52 @@ impl Timeline {
                 turn,
                 direction,
                 target,
-                ..
+                saved,
             } => {
                 match direction {
-                    RestoreDirection::Undo => {
-                        self.undone.insert(*turn);
-                        if let SessionEvent::Restored { saved, .. } = event {
-                            self.redo.push((*turn, saved.clone()));
+                    RestoreDirection::Undo => self.took_back(vec![*turn], saved),
+                    RestoreDirection::Redo => {
+                        self.undone.remove(turn);
+                        for turn in self.redo.pop().map(|step| step.turns).unwrap_or_default() {
+                            self.undone.remove(&turn);
                         }
                     }
-                    RestoreDirection::Redo => {
-                        self.redo.pop();
-                        self.undone.remove(turn);
+                    // Going back to before a turn takes back every turn from it
+                    // on. A checkpoint in the middle of one takes back a part,
+                    // which is no step of its own here.
+                    RestoreDirection::Turn => {
+                        let before = self.before_turn(*turn);
+                        if before.is_some_and(|before| before.tree == *target) {
+                            let turns = self
+                                .changed
+                                .iter()
+                                .copied()
+                                .filter(|changed| changed >= turn && !self.undone.contains(changed))
+                                .collect();
+                            self.took_back(turns, saved);
+                        }
                     }
-                    RestoreDirection::Turn => {}
                 }
                 self.current = Some(target.clone());
             }
             _ => {}
         }
+    }
+
+    /// Notes a step back over `turns`, if there were any.
+    fn took_back(&mut self, turns: Vec<u64>, saved: &str) {
+        if !turns.is_empty() {
+            self.undone.extend(&turns);
+            self.redo.push(Undone {
+                turns,
+                saved: saved.to_owned(),
+            });
+        }
+    }
+
+    /// Whether `turn` changed files.
+    pub fn changed_files(&self, turn: u64) -> bool {
+        self.changed.contains(&turn)
     }
 
     /// Turn and start tree of the newest turn that changed files and is not undone.
@@ -199,14 +234,10 @@ impl Timeline {
             })
     }
 
-    /// Turn and saved commit of the newest undo not yet redone.
+    /// Last turn and saved commit of the newest step back not yet redone.
     pub fn redo_target(&self) -> Option<(u64, String)> {
-        self.redo.last().cloned()
-    }
-
-    /// The start checkpoint recorded for a turn.
-    pub fn turn_start(&self, turn: u64) -> Option<&TurnStart> {
-        self.starts.get(&turn)
+        let step = self.redo.last()?;
+        Some((*step.turns.last()?, step.saved.clone()))
     }
 
     /// The tree the workspace held before `turn`: its start checkpoint, or the
@@ -329,6 +360,8 @@ struct Job {
 /// What the worker publishes to the threads that wait on it.
 #[derive(Default)]
 struct State {
+    /// The session snapshots are taken for.
+    session: String,
     /// Turn of the latest start snapshot asked for.
     requested: u64,
     /// Turn of the latest start snapshot taken.
@@ -414,7 +447,6 @@ pub struct Checkpoints {
     shared: Arc<Shared>,
     worker: Option<JoinHandle<()>>,
     shadow: Arc<Mutex<Shadow>>,
-    session: String,
     record: Record,
 }
 
@@ -443,14 +475,16 @@ impl Checkpoints {
         delay: Duration,
     ) -> Self {
         let shared = Arc::new(Shared {
-            state: Mutex::new(State::default()),
+            state: Mutex::new(State {
+                session,
+                ..State::default()
+            }),
             ready: Condvar::new(),
         });
         let (sender, receiver) = mpsc::channel::<Job>();
         let worker_shared = Arc::clone(&shared);
         let shadow = Arc::new(Mutex::new(shadow));
         let worker_shadow = Arc::clone(&shadow);
-        let worker_session = session.clone();
         let worker_record = Arc::clone(&record);
         let worker = std::thread::Builder::new()
             .name("rune-checkpoints".to_owned())
@@ -462,16 +496,11 @@ impl Checkpoints {
                         std::thread::sleep(delay);
                     }
                     let shadow = worker_shadow.lock().unwrap_or_else(PoisonError::into_inner);
-                    let mut outcome = take(
-                        &shadow,
-                        &worker_session,
-                        &worker_record,
-                        &worker_shared,
-                        &job,
-                    );
+                    let session = worker_shared.lock().session.clone();
+                    let mut outcome = take(&shadow, &session, &worker_record, &worker_shared, &job);
                     if outcome.is_ok() && job.boundary == Boundary::End && !capped {
                         capped = true;
-                        outcome = shadow.enforce_cap(&worker_session, STORE_CAP);
+                        outcome = shadow.enforce_cap(&session, STORE_CAP);
                     }
                     drop(shadow);
                     {
@@ -497,14 +526,40 @@ impl Checkpoints {
             shared,
             worker,
             shadow,
-            session,
             record,
         }
     }
 
-    /// Starts from the checkpoints and restores a resumed session already recorded.
-    pub fn seed(&self, timeline: Timeline) {
-        self.shared.lock().timeline = timeline;
+    /// Goes on for `session`, from the checkpoints and restores it recorded.
+    ///
+    /// Turn numbers start over or repeat in another session, so nothing known
+    /// of the one before may answer for them. Only the files can carry over:
+    /// with `same_files`, what the workspace was last known to hold.
+    pub fn follow(&self, session: &str, mut timeline: Timeline, same_files: bool) {
+        let mut state = self.shared.lock();
+        if same_files && state.timeline.current.is_some() {
+            timeline.current = state.timeline.current.take();
+        }
+        session.clone_into(&mut state.session);
+        state.timeline = timeline;
+        // The next turn records its start even when no file changed since, and
+        // is waited for although an earlier session counted further.
+        state.latest = None;
+        state.late.clear();
+        state.requested = 0;
+        if self.worker.is_some() {
+            state.started = 0;
+        }
+    }
+
+    /// Waits until the snapshots asked for are written, so none of them is
+    /// recorded in a session opened next.
+    pub fn settle(&self) {
+        self.wait_idle(RESTORE_WAIT);
+    }
+
+    fn session(&self) -> String {
+        self.shared.lock().session.clone()
     }
 
     /// The session's checkpoints and restores so far.
@@ -546,7 +601,7 @@ impl Checkpoints {
         };
         let report = restore_to(
             &shadow,
-            &self.session,
+            &self.session(),
             &mut timeline,
             &request,
             force,
@@ -634,7 +689,12 @@ impl Checkpoints {
             });
         }
         let snapshot = shadow
-            .commit(&self.session, &format!("turn {turn} middle"), tree, skipped)
+            .commit(
+                &self.session(),
+                &format!("turn {turn} middle"),
+                tree,
+                skipped,
+            )
             .map_err(|error| failed(&error))?;
         let commit = snapshot.commit.clone();
         let checkpoint = CheckpointRecord {

@@ -243,6 +243,35 @@ with tempfile.TemporaryDirectory(prefix="rune-rewind-") as directory:
             ("user", "next\n\n<context-update>\n"
                      "Files were restored to their state before turn 2.\n</context-update>"),
         ], sent
+        # The files alone go back, and the conversation stays where it is. A file
+        # another program changed is named before the question.
+        send("make x", "Made.")
+        assert made.read_text() == "x\n"
+        (workspace / "outside.txt").write_text("o\n")
+        begin = len(transcript)
+        rewind(begin)
+        wait_for("make x (changed files)", begin)
+        begin = len(transcript)
+        os.write(master, b"\r")
+        wait_for("restore the files only", begin)
+        settle()
+        for _ in range(4):
+            os.write(master, b"\x1b[B")
+            time.sleep(0.05)
+        settle()
+        begin = len(transcript)
+        os.write(master, b"\r")
+        wait_for("restore these files to before that message?", begin)
+        settle()
+        preview = transcript[begin:].decode(errors="replace")
+        assert "these files changed outside this session" in preview, preview
+        assert "delete outside.txt" in preview, preview
+        begin = len(transcript)
+        os.write(master, b"y")
+        wait_for("restored the workspace to before turn 3", begin)
+        settle()
+        assert not made.exists() and not (workspace / "outside.txt").exists()
+        assert b"forked into session" not in transcript[begin:]
         os.write(master, b"/quit\r")
         assert drain_wait(child, master, 15, transcript) == 0
 

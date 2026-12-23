@@ -41,51 +41,51 @@ pub fn derive_title(prompt: &str) -> String {
     title
 }
 
-/// The index and text of every user message in the log, in log order.
-/// Corrections sent while a turn ran are user messages too.
-pub fn user_messages(recorder: &Recorder) -> Result<Vec<(usize, String)>> {
-    Ok(recorder
-        .store
-        .read()?
-        .events
-        .into_iter()
-        .filter_map(|frame| match frame.event {
-            SessionEvent::UserMessage { text } => Some(text),
-            _ => None,
-        })
-        .enumerate()
-        .collect())
+/// A user message of a session's log.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct UserMessage {
+    /// Its place among the log's user messages.
+    pub index: usize,
+    /// Its text, as sent.
+    pub text: String,
+    /// The turn it started. A correction sent while a turn ran started none.
+    pub turn: Option<u64>,
 }
 
-/// The turn the `message`-th user message started, when it started one. A
-/// correction sent while a turn ran started none.
-pub fn turn_started_by(recorder: &Recorder, message: usize) -> Result<Option<u64>> {
-    let events = recorder.store.read()?.events;
-    let Some(position) = events
-        .iter()
-        .enumerate()
-        .filter(|(_, frame)| matches!(frame.event, SessionEvent::UserMessage { .. }))
-        .nth(message)
-        .map(|(position, _)| position)
-    else {
-        return Ok(None);
-    };
-    for frame in events.iter().skip(position.saturating_add(1)) {
+/// Every user message in the log, in log order.
+/// Corrections sent while a turn ran are user messages too.
+pub fn user_messages(recorder: &Recorder) -> Result<Vec<UserMessage>> {
+    let mut messages: Vec<UserMessage> = Vec::new();
+    // Whether nothing came yet between the last message and a turn it starts.
+    let mut waiting = false;
+    for frame in recorder.store.read()?.events {
         match frame.event {
-            SessionEvent::TurnStarted { turn } => return Ok(Some(turn)),
-            SessionEvent::UserMessage { .. }
-            | SessionEvent::AssistantMessage { .. }
+            SessionEvent::UserMessage { text } => {
+                messages.push(UserMessage {
+                    index: messages.len(),
+                    text,
+                    turn: None,
+                });
+                waiting = true;
+            }
+            SessionEvent::TurnStarted { turn } => {
+                if let Some(message) = messages.last_mut().filter(|_| waiting) {
+                    message.turn = Some(turn);
+                }
+                waiting = false;
+            }
+            SessionEvent::AssistantMessage { .. }
             | SessionEvent::AssistantContent { .. }
             | SessionEvent::ToolCall { .. }
             | SessionEvent::ToolResult { .. }
             | SessionEvent::TurnFinished { .. }
             | SessionEvent::TurnCancelled { .. }
             | SessionEvent::TurnFailed { .. }
-            | SessionEvent::TurnInterrupted { .. } => return Ok(None),
+            | SessionEvent::TurnInterrupted { .. } => waiting = false,
             _ => {}
         }
     }
-    Ok(None)
+    Ok(messages)
 }
 
 /// One session as a listing shows it.
@@ -1563,28 +1563,41 @@ mod tests {
                 store.append(event).expect("event");
             }
         }
+        for event in [
+            SessionEvent::UserMessage {
+                text: "correction".into(),
+            },
+            SessionEvent::AssistantMessage {
+                turn: 3,
+                text: "A3".into(),
+            },
+        ] {
+            store.append(event).expect("event");
+        }
         drop(store);
         let recorder = Recorder::open(&paths, &id).expect("open");
-        let listed = user_messages(&recorder).expect("messages");
+        let listed = |recorder: &Recorder| -> Vec<(usize, String, Option<u64>)> {
+            user_messages(recorder)
+                .expect("messages")
+                .into_iter()
+                .map(|message| (message.index, message.text, message.turn))
+                .collect()
+        };
         assert_eq!(
-            listed,
+            listed(&recorder),
             vec![
-                (0, "one".to_owned()),
-                (1, "two".to_owned()),
-                (2, "three".to_owned())
+                (0, "one".to_owned(), Some(1)),
+                (1, "two".to_owned(), Some(2)),
+                (2, "three".to_owned(), Some(3)),
+                (3, "correction".to_owned(), None)
             ]
         );
-        assert_eq!(turn_started_by(&recorder, 1).expect("turn"), Some(2));
-        assert_eq!(turn_started_by(&recorder, 5).expect("none"), None);
         let fork = recorder.fork_before(&paths, 1).expect("fork");
         let (forked, history) = load(&paths, &fork).expect("load the fork");
-        assert_eq!(
-            user_messages(&forked).expect("forked messages"),
-            vec![(0, "one".to_owned())]
-        );
+        assert_eq!(listed(&forked), vec![(0, "one".to_owned(), Some(1))]);
         assert_eq!(history.turns().len(), 2);
-        assert_eq!(user_messages(&recorder).expect("source").len(), 3);
-        assert!(recorder.fork_before(&paths, 3).is_err());
+        assert_eq!(listed(&recorder).len(), 4);
+        assert!(recorder.fork_before(&paths, 4).is_err());
         let first = Recorder::create(&paths, &SessionId::generate()).expect("create");
         first.user_message("alone").expect("message");
         let err = first.fork_before(&paths, 0).expect_err("first frame");

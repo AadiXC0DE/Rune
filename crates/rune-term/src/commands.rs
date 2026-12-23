@@ -59,8 +59,8 @@ pub const BUILTINS: &[Builtin] = &[
     },
     Builtin {
         name: "rewind",
-        arguments: "",
-        summary: "go back to before an earlier message",
+        arguments: "[<n> [conversation|files|both]]",
+        summary: "take the conversation, the files or both back to before a message",
     },
     Builtin {
         name: "permissions",

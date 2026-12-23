@@ -98,6 +98,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
   as the one Rune takes just before a command that removes files.
 - `rune permissions --explain shell:'...'` says what `auto` mode does with a command no
   rule decides: runs it, asks you or has it reviewed, and why. `--json` has it in `auto`.
+- `/rewind` can take back the files alone, and by number too: `/rewind <n>
+  [conversation|files|both]`, also in sessions without a full screen. The list says which
+  messages led to changed files, files changed outside the session are named before
+  anything is replaced, and `/redo` brings the files back.
 
 ### Changed
 
@@ -174,6 +178,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Fixed
 
+- After `/new`, `/resume` or a rewind, `/undo` could take back what the conversation
+  before it had changed as well. Each conversation now undoes its own turns only.
+- Rewinding with the files works for a message whose turn changed no file, too.
 - Two quick presses of Escape are two presses again when a slow link or a busy machine
   delivers them together, so rewinding and interrupting no longer need another try.
 - On Windows, closing an MCP server took about two seconds.

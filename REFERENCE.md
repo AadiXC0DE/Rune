@@ -1488,6 +1488,18 @@ changed or deleted. Outside one, what commands change is not tracked.
 `--turn <n>`, or to one checkpoint with `--checkpoint <id>`, the id Rune prints when
 it takes one in the middle of a turn.
 
+`/rewind`, or Escape twice on an empty prompt, lists your messages, newest first, and
+says which of them led to changed files. For the one you choose, the conversation, the
+files or both go back to before it. The conversation goes on in a new session, with the
+message in the prompt to edit unless you pick `fork here`; `/resume <id>` returns to the
+earlier session, which is left as it was. Before files are restored you see what would
+change, files changed outside the session named first, and are asked. `/redo` brings
+them back. A message sent while a turn ran has no checkpoint of its own, so only the
+conversation can go back to it, as in a folder that is not a git repository.
+`/rewind <n> [conversation|files|both]` does it at once, where 1 is the newest message;
+files changed outside the session are only replaced with `confirm` at the end. In a
+session that reads whole lines, `/rewind` prints the numbered list.
+
 A call you interrupt tells the model that you stopped it and what it had printed
 by then. A command left running as a session keeps running.
 
