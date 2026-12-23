@@ -252,6 +252,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
   told that a turn was still running.
 - On Linux and macOS, `rune ask --no-save` as the very first command left a state folder
   others could read, and the next saved run was refused for it.
+- On Windows `rune mcp login` opened the browser on a login address that was cut off at
+  its first `&`, so the login page refused it.
 - `/undo`, `/redo` and `/rewind` put many files back at once. On Windows it took over 10 s
   for 150 files, since git was started twice for each.
 - An editor session opened again under another name of its folder, such as a link or the

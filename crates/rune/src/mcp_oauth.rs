@@ -102,7 +102,7 @@ pub fn login(
     )?;
     out.flush()?;
     if open_browser {
-        open(flow.authorization_url());
+        open_in_browser(flow.authorization_url());
     }
     flow.complete(store)?;
     paths::create_dir_private(directory)?;
@@ -145,25 +145,31 @@ fn read_login(path: &Utf8Path) -> Result<Option<Login>> {
     })
 }
 
-/// Opens an address in the default browser, ignoring failure.
-fn open(url: &str) {
-    use std::process::{Command, Stdio};
-    #[cfg(target_os = "macos")]
-    let mut command = Command::new("open");
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let mut command = Command::new("xdg-open");
-    #[cfg(windows)]
-    let mut command = {
-        let mut command = Command::new("cmd");
-        command.args(["/c", "start", ""]);
-        command
-    };
-    let _ = command
-        .arg(url)
+/// Opens an address in the default browser. False when there is no program to
+/// do it; whether a browser appeared cannot be known.
+pub fn open_in_browser(url: &str) -> bool {
+    use std::process::Stdio;
+    opener(url)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn();
+        .spawn()
+        .is_ok()
+}
+
+/// The program that opens an address. On Windows it is not `cmd`, which takes
+/// every `&` in an address for the start of another command.
+fn opener(url: &str) -> std::process::Command {
+    let words: &[&str] = if cfg!(target_os = "macos") {
+        &["open"]
+    } else if cfg!(windows) {
+        &["rundll32.exe", "url.dll,FileProtocolHandler"]
+    } else {
+        &["xdg-open"]
+    };
+    let mut command = std::process::Command::new(words.first().copied().unwrap_or_default());
+    command.args(words.get(1..).unwrap_or_default()).arg(url);
+    command
 }
 
 /// A stored login, as the bearer token source of one HTTP server.
@@ -329,6 +335,16 @@ mod tests {
         let response = fixture.request("GET", "/stats", "");
         let body = response.split("\r\n\r\n").nth(1).expect("body");
         serde_json::from_str(body).expect("stats")
+    }
+
+    #[test]
+    fn an_address_is_opened_whole() {
+        let url = "https://auth.example/authorize?response_type=code&client_id=a&state=b";
+        let command = opener(url);
+        let last = command.get_args().last().and_then(std::ffi::OsStr::to_str);
+        assert_eq!(last, Some(url));
+        // A command line interpreter would end the address at the first `&`.
+        assert_ne!(command.get_program(), "cmd");
     }
 
     #[test]
