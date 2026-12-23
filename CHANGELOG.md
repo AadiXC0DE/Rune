@@ -488,6 +488,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - Two sessions open at once overwrote each other's prompt history.
 - Streamed text could be drawn twice within one 16 ms frame when two threads
   asked for the frame at once.
+- `/export` and `/copy all` hold the whole conversation after a compaction. Everything before
+  it was missing, and the summary and notes of Rune stood under `You`, as if you had written
+  them.
 
 #### Connecting
 

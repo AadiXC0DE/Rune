@@ -322,6 +322,31 @@ pub fn history_from_events(frames: &[EventFrame]) -> History {
     history
 }
 
+/// Builds the conversation as it happened, for a person to read.
+///
+/// The model's history has a summary where a compaction was, receipts where
+/// results were dropped, and what the harness, a hook or a file added to a
+/// message. Here every message, answer and result stands as it was, and a
+/// message holds only the words of the person who sent it.
+#[must_use]
+pub fn history_as_written(mut frames: Vec<EventFrame>) -> History {
+    frames.retain(|frame| journal_entry(&frame.event).is_none());
+    let mut sent = None;
+    for index in 0..frames.len() {
+        match &frames[index].event {
+            SessionEvent::UserMessage { .. } => sent = Some(index),
+            SessionEvent::Typed { text } => {
+                let text = text.clone();
+                if let Some(sent) = sent {
+                    frames[sent].event = SessionEvent::UserMessage { text };
+                }
+            }
+            _ => {}
+        }
+    }
+    history_from_events(&frames)
+}
+
 /// Reverses the attribute escaping of a rendered instruction file's path.
 fn unescape(value: &str) -> String {
     value

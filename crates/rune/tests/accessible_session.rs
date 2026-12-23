@@ -346,3 +346,75 @@ fn a_compaction_is_held_to_the_spending_limit() {
     session.quit();
     assert_eq!(provider.request_count(), 2);
 }
+
+/// The conversation of an export, without its title.
+fn exported(root: &std::path::Path) -> String {
+    let page = std::fs::read_to_string(root.join("out.md")).expect("the export");
+    let body = page.split_once('\n').expect("a title").1;
+    body.replace("\r\n", "\n")
+}
+
+#[test]
+fn an_export_holds_what_was_said_before_a_compaction_too() {
+    let provider = ScriptedProvider::start(vec![
+        Turn::text("One."),
+        Turn::call("look", "read_file", r#"{"path":"notes.txt"}"#),
+        Turn::text("Two."),
+        Turn::text(
+            "## Goal\n- SUMMARY of what the first two questions were about\n## Constraints\n- none\n\
+             ## Decisions\n- none\n## State\n### Done\n- both were answered\n### In progress\n- none\n### Blocked\n- none\n## Next steps\n- none\n\
+             ## Files that matter\n- none\n## Facts to keep\n- none",
+        ),
+        Turn::text("Three."),
+        Turn::text("Four."),
+    ]);
+    let mut session = Typed::start_with(&provider, &["full-access"], SHORT_TAIL);
+    std::fs::write(session.root.path().join("notes.txt"), "kept words\n").expect("notes");
+    session.write("first question\n");
+    session.wait_for("One.");
+    session.write("second question\n");
+    session.wait_for("Two.");
+    session.write("/compact\n");
+    session.wait_for("compacted");
+    session.write("third question\n");
+    session.wait_for("Three.");
+    // The prompt this sends is Rune's, and only the command was typed.
+    session.write("/init\n");
+    session.wait_for("Four.");
+    session.write("/export out.md\n");
+    session.wait_for("wrote out.md");
+    let page = exported(session.root.path());
+    session.quit();
+    assert_eq!(
+        page,
+        "\n## You\n\nfirst question\n\n## Rune\n\nOne.\n\n\
+         \n## You\n\nsecond question\n\n## Rune\n\n- read_file notes.txt: notes.txt: 1 lines, 11 bytes\n\
+         \n## Rune\n\nTwo.\n\n\
+         \n## You\n\nthird question\n\n## Rune\n\nThree.\n\n\
+         \n## You\n\n/init\n\n## Rune\n\nFour.\n\n"
+    );
+}
+
+#[test]
+fn an_export_without_a_compaction_reads_as_the_conversation_did() {
+    let provider = ScriptedProvider::start(vec![
+        Turn::call("look", "read_file", r#"{"path":"notes.txt"}"#),
+        Turn::text("One."),
+        Turn::text("Two."),
+    ]);
+    let mut session = Typed::start(&provider, &["full-access"]);
+    std::fs::write(session.root.path().join("notes.txt"), "kept words\n").expect("notes");
+    session.write("first question\n");
+    session.wait_for("One.");
+    session.write("second question\n");
+    session.wait_for("Two.");
+    session.write("/export out.md\n");
+    session.wait_for("wrote out.md");
+    let page = exported(session.root.path());
+    session.quit();
+    assert_eq!(
+        page,
+        "\n## You\n\nfirst question\n\n## Rune\n\n- read_file notes.txt: notes.txt: 1 lines, 11 bytes\n\
+         \n## Rune\n\nOne.\n\n\n## You\n\nsecond question\n\n## Rune\n\nTwo.\n\n"
+    );
+}

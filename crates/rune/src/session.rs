@@ -5912,11 +5912,12 @@ fn converse(live: Live) -> Result<Ended> {
                             &arguments,
                             last_reply(&history),
                             || {
-                                export_markdown(
+                                let written = lock_value(&recorder).conversation()?;
+                                Ok(export_markdown(
                                     title.as_deref(),
                                     &host.session_id_name(),
-                                    history.turns(),
-                                )
+                                    written.turns(),
+                                ))
                             },
                         ));
                     }
@@ -5939,15 +5940,21 @@ fn converse(live: Live) -> Result<Ended> {
                             &arguments,
                             &config.workspace,
                             &host.session_id_name(),
-                            recorder.title().as_deref(),
-                            history.turns(),
-                            |format| {
-                                if format == ExportFormat::Html {
-                                    return recorder.export_html().map(String::into_bytes);
+                            |format| match format {
+                                ExportFormat::Markdown => Ok(export_markdown(
+                                    recorder.title().as_deref(),
+                                    &host.session_id_name(),
+                                    recorder.conversation()?.turns(),
+                                )
+                                .into_bytes()),
+                                ExportFormat::Html => {
+                                    recorder.export_html().map(String::into_bytes)
                                 }
-                                let mut bytes = Vec::new();
-                                recorder.export_jsonl(&mut bytes)?;
-                                Ok(bytes)
+                                ExportFormat::Jsonl => {
+                                    let mut bytes = Vec::new();
+                                    recorder.export_jsonl(&mut bytes)?;
+                                    Ok(bytes)
+                                }
                             },
                         ));
                     }
@@ -6580,6 +6587,8 @@ fn converse(live: Live) -> Result<Ended> {
                         .take()
                         .unwrap_or_else(|| text.clone());
                     let echo = host.echo_rows(&shown);
+                    // `/init` is typed, and the prompt it sends is Rune's.
+                    let command = (shown != text).then_some(shown);
                     // The typed line is committed and an empty input row is drawn
                     // under it, so the caret has its own row from the moment the
                     // line is submitted rather than only once streaming starts.
@@ -6649,8 +6658,8 @@ fn converse(live: Live) -> Result<Ended> {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .user_message(&text)?;
-                    if typed != text {
-                        lock_value(&recorder).typed(&typed)?;
+                    if command.is_some() || typed != text {
+                        lock_value(&recorder).typed(command.as_deref().unwrap_or(&typed))?;
                     }
                     // The notes are journaled apart from the user's words, so a
                     // resumed session rebuilds this exact message.
@@ -7819,7 +7828,7 @@ fn turn_command(
                 host,
                 &arguments,
                 turn_reply(host),
-                String::new,
+                no_conversation,
             )),
             Handled::Diff(path) => match diff_entries(host, path.as_deref()) {
                 Ok(entries) => {
@@ -11866,18 +11875,26 @@ fn code_blocks(text: &str) -> Vec<String> {
     blocks
 }
 
+/// The conversation for a `/copy` that does not take it.
+fn no_conversation() -> Result<String> {
+    Ok(String::new())
+}
+
 /// Runs `/copy`: picks the text, copies it and says how, or why not.
 fn copy_command(
     host: &SessionHost,
     arguments: &str,
     reply: Option<String>,
-    conversation: impl FnOnce() -> String,
+    conversation: impl FnOnce() -> Result<String>,
 ) -> String {
     let Some(request) = parse_copy(arguments) else {
         return COPY_USAGE.to_owned();
     };
     let text = match request {
-        CopyRequest::All => conversation(),
+        CopyRequest::All => match conversation() {
+            Ok(text) => text,
+            Err(err) => return error_note(&err),
+        },
         CopyRequest::Reply | CopyRequest::Code(_) => {
             let Some(reply) = reply else {
                 return "there is no reply to copy yet".to_owned();
@@ -12015,8 +12032,6 @@ fn export_command(
     arguments: &str,
     workspace: &Utf8Path,
     session_id: &str,
-    title: Option<&str>,
-    turns: &[rune_agent::history::Turn],
     saved: impl FnOnce(ExportFormat) -> Result<Vec<u8>>,
 ) -> String {
     const USAGE: &str = "usage: /export [html] [path] [--json | --html]";
@@ -12071,12 +12086,9 @@ fn export_command(
     if path.exists() {
         return format!("{shown} exists; name another file");
     }
-    let bytes = match format {
-        ExportFormat::Markdown => export_markdown(title, session_id, turns).into_bytes(),
-        ExportFormat::Jsonl | ExportFormat::Html => match saved(format) {
-            Ok(bytes) => bytes,
-            Err(err) => return error_note(&err),
-        },
+    let bytes = match saved(format) {
+        Ok(bytes) => bytes,
+        Err(err) => return error_note(&err),
     };
     let written = std::fs::OpenOptions::new()
         .write(true)
@@ -18638,13 +18650,16 @@ mod tests {
             assert_eq!(parse_copy(bad), None, "{bad}");
         }
         let host = test_host();
-        assert_eq!(copy_command(&host, "code 0", None, String::new), COPY_USAGE);
         assert_eq!(
-            copy_command(&host, "", None, String::new),
+            copy_command(&host, "code 0", None, no_conversation),
+            COPY_USAGE
+        );
+        assert_eq!(
+            copy_command(&host, "", None, no_conversation),
             "there is no reply to copy yet"
         );
         assert_eq!(
-            copy_command(&host, "code", Some("plain".to_owned()), String::new),
+            copy_command(&host, "code", Some("plain".to_owned()), no_conversation),
             "the last reply has no code block"
         );
         assert_eq!(
@@ -18652,7 +18667,7 @@ mod tests {
                 &host,
                 "code 3",
                 Some("```\na\n```\n```\nb\n```".to_owned()),
-                String::new
+                no_conversation
             ),
             "the last reply has 2 code block(s)"
         );
@@ -18700,7 +18715,7 @@ mod tests {
         let root = Utf8PathBuf::from_path_buf(dir.path().to_owned()).expect("utf8");
         let run = |arguments: &str| {
             let mut asked = None;
-            let note = export_command(arguments, &root, "abc", None, &[], |format| {
+            let note = export_command(arguments, &root, "abc", |format| {
                 asked = Some(format);
                 Ok(b"<!doctype html>".to_vec())
             });
@@ -18720,7 +18735,7 @@ mod tests {
         assert_eq!(run("third.txt --html").1, Some(ExportFormat::Html));
         assert_eq!(run("log.jsonl --json").1, Some(ExportFormat::Jsonl));
         let (note, asked) = run("notes.md");
-        assert_eq!(asked, None, "{note}");
+        assert_eq!(asked, Some(ExportFormat::Markdown), "{note}");
         assert!(note.starts_with("wrote notes.md"), "{note}");
         for wrong in ["--json --html", "a.html b.html", "html --json"] {
             let (note, asked) = run(wrong);

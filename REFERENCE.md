@@ -1740,6 +1740,11 @@ recorded text, and passes it through the credential redactor first. Without a
 path it goes to stdout; an existing file is never overwritten. In a session,
 `/export html [path]` does the same.
 
+`/export` without `html` writes Markdown, and `/copy all` copies the same: the whole
+conversation as it happened, also what a compaction took out of the model's context, with
+one line for each tool call. Under `You` stands only what you wrote, not what a command of
+the project, an attached file, a hook or Rune itself added to it.
+
 `rune usage export` writes the global usage ledger to stdout as versioned JSONL,
 one retained record per line in ledger order. `--period <24h|7d|30d>` selects
 the same inclusive time window as the usage report; without it all retained
