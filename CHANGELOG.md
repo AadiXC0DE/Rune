@@ -414,6 +414,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - After a crash while a command ran, `/fork` and `/rewind` failed for the rest of that
   session, and `/rewind` with files had already put the files back. Both work, and files
   only go back when the conversation can.
+- A message queued while the provider declined a request was sent to the same model as soon
+  as the model list closed. It waits in the draft, as after any other failed turn.
 - A first checkpoint that took over 30 seconds failed and left a lock behind that made
   every later one fail, so nothing could be undone in that project.
 - `/undo`, `/redo` and `/rewind` put many files back at once. On Windows it took over 10 s

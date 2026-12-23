@@ -6920,15 +6920,7 @@ fn converse(live: Live) -> Result<Ended> {
                         host.clear_events();
                         host.clear_streaming();
                         host.clear_provider_retry();
-                        close_turn(
-                            &host,
-                            sink,
-                            reader,
-                            &lines,
-                            None,
-                            &steered.unsent,
-                            steered.interrupted || steered.failed,
-                        )?;
+                        close_turn(&host, sink, reader, &lines, None, &steered.unsent, true)?;
                         if refused {
                             *lock_value(&host.continue_offer) =
                                 Some(crate::continue_turn::StopPoint::Refused);

@@ -8,6 +8,9 @@ use support::CommandExt as _;
 #[path = "support/editor.rs"]
 mod editor;
 use editor::Editor;
+#[cfg(windows)]
+#[path = "support/two_providers.rs"]
+mod two_providers;
 
 use std::io::Write as _;
 use std::process::{Command, Stdio};
@@ -171,4 +174,51 @@ fn an_editor_is_told_that_the_provider_refused_and_for_what() {
         );
         assert_eq!(said.starts_with("The first step\n\n"), !early, "{said}");
     }
+}
+
+/// Queueing a message needs keys.
+#[cfg(windows)]
+#[test]
+fn a_message_queued_during_a_declined_turn_waits_for_the_user() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let queued = Arc::new(AtomicBool::new(false));
+    let ready = Arc::clone(&queued);
+    let first = RouteServer::start(move |asked| {
+        if !asked.line().starts_with("POST ") {
+            return Reply::missing();
+        }
+        while !ready.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Reply::events(&[
+            json!({"choices": [{"index": 0, "delta": {"content": "The first step"}}]}),
+            json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "content_filter"}]}),
+        ])
+    });
+    let second = RouteServer::start(|_| Reply::chat(&["Of course."], &json!({})));
+    let home = two_providers::Home::new(&first, &second, "auto_upgrade = false");
+    let mut console = two_providers::Keys::start(&home);
+    console.submit("sharpen the knife module");
+    console.see("tab queue");
+    console.type_then("and then test it", "	");
+    console.see("queued 1: and then test it");
+    queued.store(true, Ordering::SeqCst);
+    console.see("on policy grounds");
+    console.see("models from 2 providers");
+    // Leaving the list sends nothing: the message is back in the draft.
+    console.press("");
+    console.see("> and then test it");
+    let asked = |server: &RouteServer| {
+        let asked = server.asked();
+        asked
+            .iter()
+            .filter(|asked| asked.line().starts_with("POST "))
+            .count()
+    };
+    // One more key is answered only once the prompt waits for keys again.
+    console.press("!");
+    console.see("> and then test it!");
+    assert_eq!((asked(&first), asked(&second)), (1, 0));
 }

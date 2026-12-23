@@ -166,11 +166,16 @@ impl Keys {
         self.0.write(keys.as_bytes()).expect("typed");
     }
 
-    /// Types a line, then Enter once the keys no longer look like a paste.
+    /// Types a line and sends it.
     pub fn submit(&mut self, line: &str) {
+        self.type_then(line, "\r");
+    }
+
+    /// Types a line, then this key once the keys no longer look like a paste.
+    pub fn type_then(&mut self, line: &str, key: &str) {
         self.press(line);
         self.see(&format!("> {line}"));
         std::thread::sleep(std::time::Duration::from_millis(300));
-        self.press("\r");
+        self.press(key);
     }
 }
