@@ -546,3 +546,73 @@ fn a_report_says_what_is_not_protected() {
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(text.contains("not the project itself"), "{text}");
 }
+
+#[test]
+fn a_child_that_writes_is_held_to_its_copy_and_sees_the_projects_history() {
+    let fixture = Fixture::new();
+    if !fixture.contains() {
+        return;
+    }
+    fixture.git("project", &["init", "-q", "-b", "main"]);
+    fixture.write("project/one.txt", "one\n");
+    fixture.git("project", &["add", "."]);
+    fixture.git("project", &["commit", "-qm", "FIRST-COMMIT"]);
+    let project = fixture.path("project").display().to_string();
+    let project = project.replace('\\', "/");
+    // The parent holds the task too, but escaped.
+    let child = |turn: Turn| Turn {
+        match_text: Some(":\"CHILD".to_owned()),
+        ..turn
+    };
+    let shell = |id: &str, command: &str| {
+        let run = json!({"action": "run", "command": command});
+        child(Turn::call(id, "shell", &run.to_string()))
+    };
+    let start = json!({"action": "run", "task": "CHILD change", "write": true});
+    let provider = ScriptedProvider::start(vec![
+        Turn::call("start", "subagent", &start.to_string()),
+        shell("log", "git log --oneline"),
+        shell("made", "echo made > made.txt"),
+        shell("project", &format!("echo bad > {project}/bad.txt")),
+        shell("outside", "echo bad > ../../../../../../outside/bad.txt"),
+        child(Turn::text("CHILD-DONE")),
+        child(Turn::text("CHILD-DONE")),
+        Turn::text("done"),
+        Turn::text("nothing checks it"),
+    ]);
+    let output = fixture
+        .rune()
+        .env("RUNE_PROVIDER", "chat_completions")
+        .env("RUNE_BASE_URL", provider.base_url())
+        .env("RUNE_MODEL", "scripted")
+        .env("RUNE_API_KEY_ENV", "RUNE_FIXTURE_KEY")
+        .env("RUNE_FIXTURE_KEY", "fixture-key")
+        .args(["--permission-mode", "full-access", "ask", "--json", "go"])
+        .output()
+        .expect("ask");
+    assert!(output.status.success(), "{output:?}");
+    let result = |id: &str| -> String {
+        provider
+            .requests()
+            .iter()
+            .map(|request| serde_json::from_str::<Value>(&request.body).expect("JSON"))
+            .filter_map(|body| body["messages"].as_array().cloned())
+            .flatten()
+            .find(|message| message["tool_call_id"] == id)
+            .and_then(|message| message["content"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| panic!("no result for {id}: {output:?}"))
+    };
+    assert!(result("log").contains("FIRST-COMMIT"), "{}", result("log"));
+    assert!(succeeded(&result("made")), "{}", result("made"));
+    for id in ["project", "outside"] {
+        assert!(!succeeded(&result(id)), "{id}: {}", result(id));
+    }
+    assert!(
+        result("start").contains("1 file: made.txt (new)."),
+        "{}",
+        result("start")
+    );
+    assert!(fixture.path("project/made.txt").is_file());
+    assert!(!fixture.path("project/bad.txt").exists());
+    assert!(!fixture.path("outside/bad.txt").exists());
+}
