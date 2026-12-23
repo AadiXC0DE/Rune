@@ -1410,6 +1410,14 @@ told to check its effects before running it again. Nothing earlier in the
 conversation is rewritten, so the provider's cached prefix still applies. A
 session whose last turn finished, failed or was cancelled has nothing to
 continue, and `--continue-turn` says which.
+A terminal that brings programs back after it was restarted (the Program Resume
+Protocol, OSC 7577, which it announces with `OSC7577_TOKEN`) is told how to bring this
+session back: `rune`, the options it was started with, and `--resume` with the id,
+again whenever the conversation changes, and no longer once you leave. Whether it does
+so is the terminal's decision. Nothing is told when a `RUNE_*` variable is set, because
+the restarted command would run without it, nor in accessible mode. The token is never
+sent, and commands, hooks, servers and your editor do not get it.
+
 Interactive resume replays the saved exchanges above the composer before you
 type. The footer and `/status` distinguish `provider-reported` counts from
 estimates. Fresh sessions and responses without complete token usage use a

@@ -6726,6 +6726,7 @@ fn converse(live: Live) -> Result<Ended> {
         // line is finished.
         let mut reason = ExitReason::EndOfInput;
         loop {
+            write_sequence(&out, crate::program_resume::report(&host.session_id_name()));
             if !upgrade_named {
                 if upgrade_notice.is_none()
                     && upgrade_check
@@ -7019,6 +7020,7 @@ fn converse(live: Live) -> Result<Ended> {
         return Ok(Ended::Moved(Box::new(live), to));
     }
 
+    write_sequence(&out, crate::program_resume::clear().filter(|_| keyed));
     // The region is removed before the session ends, so the shell that started
     // it continues on a screen that is not half a frame.
     let cleared = host.clear_region()?;
@@ -10648,7 +10650,18 @@ fn suspend_session(host: &SessionHost, out: &LiveSink) -> Result<()> {
         sink.flush()?;
     }
     rune_term::modes::suspend();
+    crate::program_resume::repeat();
     Ok(())
+}
+
+/// Writes a sequence that draws nothing.
+fn write_sequence(out: &LiveSink, sequence: Option<String>) {
+    if let Some(sequence) = sequence
+        && let Ok(mut sink) = out.lock()
+    {
+        let _ = sink.write_all(sequence.as_bytes());
+        let _ = sink.flush();
+    }
 }
 
 /// Tells the reader how the draft is drawn, so the arrows move by drawn rows.

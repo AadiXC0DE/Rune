@@ -49,6 +49,7 @@ mod model_limits;
 mod output_schema;
 mod path_completion;
 mod permissions;
+mod program_resume;
 mod project_trust;
 mod prompt_history;
 mod provider_setup;
@@ -1100,6 +1101,7 @@ fn run_interactive(
         Err(err) => return Err(err),
     };
     config.accessible = launch.accessible;
+    program_resume::prepare(&launch.globals);
     config.reload = Some({
         let (launch, paths, workspace) = (launch.clone(), paths.clone(), workspace.to_owned());
         Box::new(move |chosen| settings_for(&launch, &paths, &workspace, chosen))

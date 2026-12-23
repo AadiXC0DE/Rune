@@ -195,6 +195,9 @@ pub struct Launch {
     pub separator: Option<usize>,
     /// Flags the command declares, given after it, with their values.
     pub flags: Vec<(String, Option<String>)>,
+    /// The global options as they were given, for a session that is resumed
+    /// with the same ones.
+    pub globals: Vec<String>,
     /// Session resume target, when the launch resumes.
     pub resume: Option<ResumeTarget>,
     /// Whether a benchmark run should exit after dispatch.
@@ -282,6 +285,7 @@ pub fn parse(args: Vec<OsString>, benchmark: bool) -> Result<Launch> {
         args: Vec::new(),
         separator: None,
         flags: Vec::new(),
+        globals: Vec::new(),
         resume: None,
         benchmark,
     };
@@ -482,6 +486,17 @@ fn flag_shaped_session_id(raw: &str) -> bool {
 /// nothing, when the token is not one of these flags. A value may follow as
 /// the next token or after an equals sign.
 fn take_global(launch: &mut Launch, tokens: &[String], index: &mut usize) -> Result<bool> {
+    let from = *index;
+    let taken = apply_global(launch, tokens, index)?;
+    if taken {
+        let given = tokens.get(from..*index).unwrap_or_default();
+        launch.globals.extend_from_slice(given);
+    }
+    Ok(taken)
+}
+
+/// Applies the global flag at `index`, if there is one, and moves past it.
+fn apply_global(launch: &mut Launch, tokens: &[String], index: &mut usize) -> Result<bool> {
     let token = tokens.get(*index).cloned().unwrap_or_default();
     let (name, inline) = match token.split_once('=') {
         Some((name, value)) if name.starts_with("--") => (name.to_owned(), Some(value.to_owned())),

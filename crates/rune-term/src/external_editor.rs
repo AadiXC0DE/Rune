@@ -83,7 +83,7 @@ fn command_for(program: &std::ffi::OsStr, path: &std::path::Path) -> Command {
     // The configured command may contain arguments and quoting. The scratch
     // path is passed separately so it never becomes shell syntax.
     #[cfg(not(windows))]
-    let command = {
+    let mut command = {
         let mut script = program.to_os_string();
         script.push(" \"$1\"");
         let mut command = Command::new("sh");
@@ -91,7 +91,7 @@ fn command_for(program: &std::ffi::OsStr, path: &std::path::Path) -> Command {
         command
     };
     #[cfg(windows)]
-    let command = {
+    let mut command = {
         let mut script = program.to_os_string();
         script.push(" \"%RUNE_EDITOR_DRAFT%\"");
         let mut command = Command::new("cmd");
@@ -99,6 +99,9 @@ fn command_for(program: &std::ffi::OsStr, path: &std::path::Path) -> Command {
         command.env("RUNE_EDITOR_DRAFT", path);
         command
     };
+    // With it the editor could register itself as what the terminal brings
+    // back after a restart, in place of this session.
+    command.env_remove("OSC7577_TOKEN");
     command
 }
 
@@ -174,6 +177,16 @@ mod tests {
             "editor"
         );
         assert_eq!(configured_editor(None, Some("".into())), "vi");
+    }
+
+    #[test]
+    fn the_editor_does_not_get_the_terminals_resume_token() {
+        let command = command_for("editor".as_ref(), "draft".as_ref());
+        assert!(
+            command
+                .get_envs()
+                .any(|(name, value)| name == "OSC7577_TOKEN" && value.is_none())
+        );
     }
 
     #[test]

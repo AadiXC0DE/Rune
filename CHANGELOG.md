@@ -106,6 +106,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
   so the model can repair it in the same step. JSON and TOML are parsed by Rune; Python,
   JavaScript, Rust and shell scripts by `python3`, `node`, `rustfmt` and `bash` when they
   are installed. Nothing is run, fetched or added when the file is fine.
+- In a terminal that brings programs back after its own restart (the Program Resume
+  Protocol, OSC 7577), a session comes back too, with the options it was started with.
 
 ### Changed
 
