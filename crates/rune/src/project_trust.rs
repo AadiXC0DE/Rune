@@ -199,6 +199,19 @@ pub struct Loaded {
     pub problem: Option<String>,
 }
 
+impl Loaded {
+    /// What to tell the user about hooks that do not run.
+    pub fn warnings(&self) -> Vec<String> {
+        self.problem
+            .iter()
+            .cloned()
+            .chain(self.unapproved.then(|| {
+                "project hooks in .rune/hooks.toml are not approved and will not run; review them with rune projects status".to_owned()
+            }))
+            .collect()
+    }
+}
+
 /// Reads the project hooks of a workspace and keeps only approved ones.
 pub fn session_hooks(paths: &Paths, workspace: &Utf8Path) -> Result<Loaded> {
     let mut loaded = Loaded {

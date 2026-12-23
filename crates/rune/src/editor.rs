@@ -4,18 +4,22 @@
 
 use std::sync::Arc;
 
-use camino::Utf8Path;
+use camino::{Utf8Path, Utf8PathBuf};
 use rune_acp::ServerConfig;
-use rune_acp::extras::Extras;
+use rune_acp::extras::{Extras, Submitted, TurnScope};
 use rune_agent::History;
-use rune_agent::turn::{Appendix, CallResult, Host};
-use rune_core::config::Settings;
+use rune_agent::turn::{
+    Appendix, CallResult, Event, Host, PostToolEffect, PreToolOutcome, PreparedCall,
+};
+use rune_core::budget::LimitName;
+use rune_core::config::{Hook, HookEvent, Settings};
 use rune_core::error::Result;
 use rune_core::paths::Paths;
 use rune_net::message::ToolSpec;
 use rune_tools::contract::{ExecutionContext, ToolOutput};
 use serde_json::Value;
 
+use crate::hooks::{self, Detached, Envelope, EventHooks, PromptOutcome, ToolHooks};
 use crate::live_prompt::LivePrompt;
 use crate::provider_setup::CompatSource;
 
@@ -45,6 +49,11 @@ pub fn configure(settings: &Settings, paths: &Paths, workspace: &Utf8Path) -> Re
     )?;
     let mut notices = command_tools.notices();
     notices.extend(crate::session::unapproved_project_rules(&settings));
+    // Approved project hooks run after the user's hooks of the same event.
+    let project_hooks = crate::project_trust::session_hooks(paths, workspace)?;
+    notices.extend(project_hooks.warnings());
+    let mut hooks = settings.hooks.clone();
+    hooks.extend(project_hooks.hooks);
     let mode_settings = settings.clone();
     let compat = CompatSource::from_settings(&settings);
     let mut tools = rune_tools::inventory::advertisement(&registry);
@@ -65,6 +74,10 @@ pub fn configure(settings: &Settings, paths: &Paths, workspace: &Utf8Path) -> Re
         prompt,
         tools,
         compat,
+        hooks,
+        credential: endpoint.credential.clone(),
+        workspace: workspace.to_owned(),
+        max_result_bytes: settings.limits.get_usize(LimitName::MaxToolResultBytes),
         subagent,
         notices,
         profile: profile.and_then(crate::agent_profiles::instructions_block),
@@ -124,6 +137,78 @@ struct EditorSession {
     compat: CompatSource,
     /// The text of the agent profile the server was started with.
     profile: Option<String>,
+    /// Every hook that applies here, in the order they run.
+    hooks: Vec<Hook>,
+    /// The provider's key, which no hook is shown.
+    credential: String,
+    workspace: Utf8PathBuf,
+    /// Longest text a hook may put in place of a result.
+    max_result_bytes: usize,
+}
+
+impl EditorSession {
+    /// Runs `body` with what the hooks of a session event need.
+    fn with_event_hooks<T>(
+        &self,
+        turn: &TurnScope<'_>,
+        body: impl FnOnce(&EventHooks<'_>) -> T,
+    ) -> T {
+        body(&EventHooks {
+            hooks: &self.hooks,
+            envelope: self.envelope(turn),
+            cancellation: &turn.host.cancellation(),
+            warn: &|message| warn(turn, message),
+            credential: &self.credential,
+        })
+    }
+
+    /// Runs `body` with what the hooks of a tool call need.
+    fn with_tool_hooks<T>(
+        &self,
+        turn: &TurnScope<'_>,
+        body: impl FnOnce(&ToolHooks<'_>) -> T,
+    ) -> T {
+        let context = turn.host.context();
+        body(&ToolHooks {
+            hooks: &self.hooks,
+            envelope: self.envelope(turn),
+            cancellation: &turn.host.cancellation(),
+            check: &|| context.check_cancelled(),
+            warn: &|message| warn(turn, message),
+            credential: &self.credential,
+            max_result_bytes: self.max_result_bytes,
+        })
+    }
+
+    fn envelope<'a>(&'a self, turn: &TurnScope<'a>) -> Envelope<'a> {
+        Envelope {
+            session_id: turn.session,
+            cwd: &self.workspace,
+            turn: turn.number,
+        }
+    }
+
+    /// The hooks, for an event outside a turn or one nobody waits for.
+    fn detached(&self, session: &str, turn: u64) -> Detached {
+        Detached {
+            hooks: self.hooks.clone(),
+            session_id: session.to_owned(),
+            cwd: self.workspace.clone(),
+            turn,
+            credential: self.credential.clone(),
+        }
+    }
+}
+
+fn warn(turn: &TurnScope<'_>, message: &str) {
+    turn.host.emit(Event::Notice {
+        text: format!("warning: {message}"),
+    });
+}
+
+/// Standard output carries the protocol.
+fn warn_on_stderr(message: &str) {
+    eprintln!("rune: warning: {message}");
 }
 
 impl Extras for EditorSession {
@@ -135,9 +220,82 @@ impl Extras for EditorSession {
         self.tools.clone()
     }
 
-    fn turn_begins(&self, model: &str) {
+    fn opened(&self, session: &str, resumed: bool) {
+        self.detached(session, 0).observe(
+            HookEvent::SessionStart,
+            &hooks::payload("resumed", resumed),
+            &warn_on_stderr,
+        );
+    }
+
+    fn closed(&self, session: &str) {
+        self.detached(session, 0).observe(
+            HookEvent::SessionEnd,
+            &hooks::payload("reason", "exit"),
+            &warn_on_stderr,
+        );
+    }
+
+    fn user_prompt(&self, turn: &TurnScope<'_>, prompt: &str) -> Submitted {
+        match self.with_event_hooks(turn, |hooks| hooks.user_prompt(prompt)) {
+            PromptOutcome::Send(context) => Submitted::Send {
+                prompt: None,
+                context,
+            },
+            PromptOutcome::Rewritten {
+                prompt,
+                by,
+                context,
+            } => {
+                turn.host.emit(Event::Notice {
+                    text: format!("hook {by} rewrote the prompt"),
+                });
+                Submitted::Send {
+                    prompt: Some(prompt),
+                    context,
+                }
+            }
+            PromptOutcome::Blocked { hook, reason } => {
+                Submitted::Blocked(format!("prompt blocked by hook {hook}: {reason}"))
+            }
+        }
+    }
+
+    fn turn_begins(&self, turn: &TurnScope<'_>, _prompt: &str) {
+        let model = turn.host.model();
         self.prompt
-            .write_for(self.compat.resolve(model).1.prompt_overlay);
+            .write_for(self.compat.resolve(&model).1.prompt_overlay);
+    }
+
+    fn pre_tool(&self, turn: &TurnScope<'_>, call: &PreparedCall) -> Result<PreToolOutcome> {
+        self.with_tool_hooks(turn, |hooks| hooks.pre_tool(call))
+    }
+
+    fn post_tool(&self, turn: &TurnScope<'_>, result: &CallResult) -> Option<PostToolEffect> {
+        self.with_tool_hooks(turn, |hooks| hooks.post_tool(result))
+    }
+
+    fn turn_end(
+        &self,
+        turn: &TurnScope<'_>,
+        text: &str,
+        continues: u32,
+    ) -> Option<(String, String)> {
+        self.with_event_hooks(turn, |hooks| hooks.turn_end(text, continues))
+    }
+
+    fn pre_compact(&self, turn: &TurnScope<'_>, automatic: bool) {
+        self.with_event_hooks(turn, |hooks| {
+            hooks.observe(
+                HookEvent::PreCompact,
+                &hooks::payload("automatic", automatic),
+            );
+        });
+    }
+
+    fn notify(&self, turn: &TurnScope<'_>, kind: &str, message: &str) {
+        self.detached(turn.session, turn.number)
+            .notify(kind, message, warn_on_stderr);
     }
 
     fn instructions(&self) -> String {

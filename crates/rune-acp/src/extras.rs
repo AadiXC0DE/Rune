@@ -2,7 +2,7 @@
 
 use camino::Utf8Path;
 use rune_agent::History;
-use rune_agent::turn::{Appendix, CallResult, Host};
+use rune_agent::turn::{Appendix, CallResult, Host, PostToolEffect, PreToolOutcome, PreparedCall};
 use rune_core::error::Result;
 use rune_net::message::ToolSpec;
 use rune_tools::contract::{ExecutionContext, ToolOutput};
@@ -14,6 +14,40 @@ use crate::server::ServerConfig;
 /// tools of that folder rather than of the one the server was started in.
 pub type SessionSetup =
     std::sync::Arc<dyn Fn(&Utf8Path) -> Result<ServerConfig> + Send + Sync + 'static>;
+
+/// The turn something is asked for.
+pub struct TurnScope<'a> {
+    /// The turn's host, for its folder, its cancellation and what to tell the
+    /// user: a notice it is sent reaches the client.
+    pub host: &'a (dyn Host + Sync),
+    /// The session's identifier.
+    pub session: &'a str,
+    /// The turn's number in the session's log; the last turn's before it began.
+    pub number: u64,
+}
+
+impl std::fmt::Debug for TurnScope<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TurnScope")
+            .field("session", &self.session)
+            .field("number", &self.number)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What becomes of a prompt.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Submitted {
+    /// It is sent.
+    Send {
+        /// The text to send instead of the user's.
+        prompt: Option<String>,
+        /// What to add after it.
+        context: Option<String>,
+    },
+    /// It is not sent, for this reason.
+    Blocked(String),
+}
 
 /// The parts of a session this crate knows nothing about.
 ///
@@ -29,8 +63,37 @@ pub trait Extras: Send + Sync {
     /// every request of the session.
     fn tools(&self) -> Vec<ToolSpec>;
 
-    /// Called when a turn is about to run on `model`.
-    fn turn_begins(&self, model: &str);
+    /// Called once the session is open. `resumed` says that it has a past.
+    fn opened(&self, session: &str, resumed: bool);
+
+    /// Called when the session is closed or the connection ends.
+    fn closed(&self, session: &str);
+
+    /// Decides what becomes of a prompt before anything is recorded.
+    fn user_prompt(&self, turn: &TurnScope<'_>, prompt: &str) -> Submitted;
+
+    /// Called when a turn is about to run for this prompt of the user.
+    fn turn_begins(&self, turn: &TurnScope<'_>, prompt: &str);
+
+    /// See [`Host::pre_tool_outcome`].
+    fn pre_tool(&self, turn: &TurnScope<'_>, call: &PreparedCall) -> Result<PreToolOutcome>;
+
+    /// See [`Host::post_tool_effect`].
+    fn post_tool(&self, turn: &TurnScope<'_>, result: &CallResult) -> Option<PostToolEffect>;
+
+    /// See [`Host::turn_end`].
+    fn turn_end(
+        &self,
+        turn: &TurnScope<'_>,
+        text: &str,
+        continues: u32,
+    ) -> Option<(String, String)>;
+
+    /// See [`Host::pre_compact`].
+    fn pre_compact(&self, turn: &TurnScope<'_>, automatic: bool);
+
+    /// Called when the user is waited for or the turn has ended.
+    fn notify(&self, turn: &TurnScope<'_>, kind: &str, message: &str);
 
     /// The instructions a request opens with, in place of the server's own. They
     /// stay the same bytes until [`Extras::context_replaced`].

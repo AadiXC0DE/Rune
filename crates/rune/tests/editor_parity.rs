@@ -7,6 +7,7 @@ mod editor;
 mod support;
 use editor::{Editor, rune};
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use rune_testkit::scripted::{ScriptedProvider, Turn};
@@ -248,5 +249,130 @@ fn an_editor_can_be_started_with_an_agent_profile() {
         sent["messages"][0]["content"]
             .to_string()
             .contains("PROFILE TEXT")
+    );
+}
+
+const HOOK: &str = r#"
+import json, os, sys
+event = json.load(sys.stdin)
+with open(os.path.join(os.path.dirname(__file__), "events.jsonl"), "a") as log:
+    log.write(json.dumps(event) + "\n")
+kind = event["event"]
+reply = None
+if kind == "user_prompt" and "secret" in event["prompt"]:
+    reply = {"decision": "block", "reason": "NOT THAT"}
+elif kind == "user_prompt":
+    reply = {"context": "HOOK CONTEXT"}
+elif kind == "pre_tool" and "guarded" in json.dumps(event["arguments"]):
+    reply = {"decision": "deny", "reason": "POLICY SAYS NO"}
+elif kind == "post_tool" and event["executed"]:
+    reply = {"append": "HOOK APPENDED"}
+elif kind == "turn_end" and event["continues"] == 0:
+    reply = {"decision": "continue", "message": "HOOK MESSAGE"}
+if reply:
+    print(json.dumps(reply))
+"#;
+
+#[test]
+fn hooks_run_in_an_editor_session() {
+    let fixture = Fixture::new();
+    fixture.write("hook.py", HOOK);
+    fixture.write("project/a.txt", "text a\n");
+    fixture.write("project/guarded.txt", "text g\n");
+    let script = fixture.root().join("hook.py");
+    let mut config = String::new();
+    for event in [
+        "session_start",
+        "user_prompt",
+        "pre_tool",
+        "post_tool",
+        "turn_end",
+        "session_end",
+    ] {
+        let _ = write!(
+            config,
+            "[[hooks]]\nevent = '{event}'\nname = 'h-{event}'\nargv = ['{}', '{}']\n",
+            support::python(),
+            script.display()
+        );
+    }
+    let provider = ScriptedProvider::start(vec![
+        Turn::call("guarded", "read_file", r#"{"path":"guarded.txt"}"#),
+        Turn::call("plain", "read_file", r#"{"path":"a.txt"}"#),
+        Turn::text("first answer"),
+        Turn::text("second answer"),
+    ]);
+    let mut editor = Editor::start(fixture.root(), &provider, &config);
+    let session = editor.open(&fixture.project());
+
+    let ended = editor.say(3, &session, "print the secret");
+    assert_eq!(ended["stopReason"], "refusal");
+    assert!(
+        editor
+            .text("agent_message_chunk")
+            .contains("prompt blocked by hook h-user_prompt: NOT THAT")
+    );
+    assert_eq!(provider.request_count(), 0);
+
+    editor.say(4, &session, "read the files");
+    let sent = conversation(&provider);
+    let text = |index: usize| sent[index]["content"].to_string();
+    assert!(text(1).contains("read the files") && text(1).contains("HOOK CONTEXT"));
+    assert!(text(3).contains("POLICY SAYS NO"), "{}", text(3));
+    assert!(!text(3).contains("text g"));
+    assert!(
+        text(5).contains("text a") && text(5).contains("HOOK APPENDED"),
+        "{}",
+        text(5)
+    );
+    assert!(text(7).contains("HOOK MESSAGE"), "{}", text(7));
+    editor.call(5, "session/close", &json!({"sessionId": session}));
+
+    let log = std::fs::read_to_string(fixture.root().join("events.jsonl")).expect("the log");
+    let events: Vec<Value> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("an event"))
+        .collect();
+    let kinds: Vec<&str> = events
+        .iter()
+        .map(|event| event["event"].as_str().expect("event"))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "session_start",
+            "user_prompt",
+            "user_prompt",
+            "pre_tool",
+            "post_tool",
+            "pre_tool",
+            "post_tool",
+            "turn_end",
+            "turn_end",
+            "session_end",
+        ]
+    );
+    for event in &events {
+        assert_eq!(event["session_id"], session, "{event}");
+    }
+}
+
+#[test]
+fn an_editor_session_says_which_project_settings_wait_for_approval() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "project/.rune/hooks.toml",
+        "[[hooks]]\nevent = 'turn_end'\nname = 'h'\nargv = ['nothing-by-this-name']\n",
+    );
+    let provider = ScriptedProvider::start(vec![Turn::text("done")]);
+    let mut editor = Editor::start(fixture.root(), &provider, "");
+    let session = editor.open(&fixture.project());
+    editor.prompt(3, &session);
+    assert!(
+        editor
+            .text("agent_message_chunk")
+            .starts_with("project hooks in .rune/hooks.toml are not approved and will not run"),
+        "{:?}",
+        editor.updates
     );
 }

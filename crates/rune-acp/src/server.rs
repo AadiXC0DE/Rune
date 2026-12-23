@@ -49,7 +49,7 @@ use rune_tools::contract::{ExecutionContext, ToolOutput};
 use rune_tools::workspace::FileLimits;
 use serde_json::{Value, json};
 
-use crate::extras::{Extras, SessionSetup};
+use crate::extras::{Extras, SessionSetup, Submitted, TurnScope};
 use crate::jsonrpc::{FrameError, Id, Message, Request, Response, RpcError, Writer};
 use crate::models::{ModelProfile, Models, RequestSettings};
 use crate::prompt::{Prompt, SessionImages};
@@ -796,7 +796,6 @@ impl<W: Write + Send + 'static> Server<W> {
         let id = sessions
             .create_from(&setup.defaults(), workspace, roots)
             .map_err(|err| RpcError::from_rune(&err))?;
-        self.keep_setup(&id, setup);
         sessions
             .set_mcp(&id, mcp)
             .map_err(|err| RpcError::from_rune(&err))?;
@@ -804,11 +803,14 @@ impl<W: Write + Send + 'static> Server<W> {
             .set_host_tools(&id, host_tools)
             .map_err(|err| RpcError::from_rune(&err))?;
         let session = sessions.get(&id).map_err(|err| RpcError::from_rune(&err))?;
-        Ok(json!({
+        let opened = json!({
             "sessionId": id,
             "modes": modes(session.config()),
             "configOptions": config_options(session.config()),
-        }))
+        });
+        drop(sessions);
+        self.keep_setup(&id, &setup, false);
+        Ok(opened)
     }
 
     /// Answers `session/load`, replaying the stored conversation first.
@@ -823,7 +825,6 @@ impl<W: Write + Send + 'static> Server<W> {
             let updates = sessions
                 .load_from(&setup.defaults(), &id, roots)
                 .map_err(|err| RpcError::from_rune(&err))?;
-            self.keep_setup(&id, setup);
             sessions
                 .set_mcp(&id, mcp)
                 .map_err(|err| RpcError::from_rune(&err))?;
@@ -832,6 +833,7 @@ impl<W: Write + Send + 'static> Server<W> {
                 .map_err(|err| RpcError::from_rune(&err))?;
             updates
         };
+        self.keep_setup(&id, &setup, true);
         for update in updates {
             self.send(&Message::Notification(update));
         }
@@ -849,7 +851,6 @@ impl<W: Write + Send + 'static> Server<W> {
         sessions
             .open(&setup.defaults(), &id, roots)
             .map_err(|err| RpcError::from_rune(&err))?;
-        self.keep_setup(&id, setup);
         sessions
             .set_mcp(&id, mcp)
             .map_err(|err| RpcError::from_rune(&err))?;
@@ -857,6 +858,7 @@ impl<W: Write + Send + 'static> Server<W> {
             .set_host_tools(&id, host_tools)
             .map_err(|err| RpcError::from_rune(&err))?;
         drop(sessions);
+        self.keep_setup(&id, &setup, true);
         self.session_state(&id)
     }
 
@@ -893,12 +895,28 @@ impl<W: Write + Send + 'static> Server<W> {
             .unwrap_or_else(|| Arc::clone(&self.config))
     }
 
-    /// Keeps the setup of an open session, unless it is the connection's own.
-    fn keep_setup(&self, id: &str, setup: Arc<Setup>) {
-        if !Arc::ptr_eq(&setup, &self.config)
-            && let Ok(mut setups) = self.setups.lock()
+    /// Keeps the setup of a session that is open now, unless it is the
+    /// connection's own. `resumed` says that the session has a past.
+    fn keep_setup(&self, id: &str, setup: &Arc<Setup>, resumed: bool) {
+        if Arc::ptr_eq(setup, &self.config) {
+            return;
+        }
+        let before = self.setups.lock().map_or(None, |mut setups| {
+            setups.insert(id.to_owned(), Arc::clone(setup))
+        });
+        // Opened again without having been closed, it goes on as it was.
+        if before.is_none()
+            && let Some(extras) = &setup.extras
         {
-            setups.insert(id.to_owned(), setup);
+            extras.opened(id, resumed);
+        }
+    }
+
+    /// Ends what a session's setup keeps running.
+    fn end_setup(id: &str, setup: &Setup) {
+        setup.registry.shutdown();
+        if let Some(extras) = &setup.extras {
+            extras.closed(id);
         }
     }
 
@@ -975,7 +993,7 @@ impl<W: Write + Send + 'static> Server<W> {
             .map_or(None, |mut setups| setups.remove(&id));
         if let Some(setup) = setup {
             // Nothing a closed session started keeps running.
-            setup.registry.shutdown();
+            Self::end_setup(&id, &setup);
         }
         Ok(json!({}))
     }
@@ -1153,15 +1171,17 @@ impl<W: Write + Send + 'static> Server<W> {
         let forked = sessions
             .fork_from(&setup.defaults(), &id)
             .map_err(|err| RpcError::from_rune(&err))?;
-        self.keep_setup(&forked, setup);
         let session = sessions
             .get(&forked)
             .map_err(|err| RpcError::from_rune(&err))?;
-        Ok(json!({
+        let opened = json!({
             "sessionId": forked,
             "modes": modes(session.config()),
             "configOptions": config_options(session.config()),
-        }))
+        });
+        drop(sessions);
+        self.keep_setup(&forked, &setup, true);
+        Ok(opened)
     }
 
     /// Requests cancellation for the active turn of one session.
@@ -1288,6 +1308,15 @@ impl<W: Write + Send + 'static> Server<W> {
                 Err(_) => return,
             }
         }
+        drop(active);
+        let setups = self
+            .setups
+            .lock()
+            .map(|mut setups| std::mem::take(&mut *setups))
+            .unwrap_or_default();
+        for (id, setup) in setups {
+            Self::end_setup(&id, &setup);
+        }
     }
 }
 
@@ -1388,41 +1417,6 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
     // reads, so a loaded session continues from the same conversation.
     let expanded = expand_command(server, snapshot.context.workspace(), &queued.prompt.text);
     let shown = queued.prompt.text.clone();
-    if let Some(extras) = &setup.extras {
-        extras.turn_begins(&snapshot.config.model);
-    }
-    // What the harness adds is saved apart from the user's words, so a reopened
-    // session rebuilds this exact message.
-    let mut notes: Vec<(turn::NotePlacement, String)> = Vec::new();
-    let news = setup.extras.as_ref().map(|extras| extras.news());
-    if let Some(news) = news.filter(|news| !news.is_empty()) {
-        notes.push((
-            turn::NotePlacement::PromptSuffix,
-            turn::context_update(&news),
-        ));
-    }
-    if snapshot.config.planning {
-        notes.push((turn::NotePlacement::PromptPrefix, PLAN_MODE_NOTE.to_owned()));
-    }
-    let text = notes.iter().fold(
-        expanded.clone(),
-        |text, (placement, note)| match placement {
-            turn::NotePlacement::PromptPrefix => format!("{note}\n\n{text}"),
-            _ => format!("{text}\n\n{note}"),
-        },
-    );
-    // The prompt's images join the session here, so a prompt that would hold
-    // too many is refused before the turn starts or anything is recorded.
-    let parts = match snapshot
-        .images
-        .adopt(queued.prompt, text, &snapshot.history)
-    {
-        Ok(parts) => parts,
-        Err(err) => {
-            return Message::Response(Response::failed(Some(queued.id), RpcError::from_rune(&err)));
-        }
-    };
-
     let cancellation = {
         // The tool handle is registered here, because this is the point a tool
         // can first be running.
@@ -1445,31 +1439,6 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
             .unwrap_or_default()
     };
 
-    server.record(
-        &session,
-        SessionEvent::UserMessage {
-            text: expanded.clone(),
-        },
-    );
-    let at = u64::try_from(snapshot.history.len()).unwrap_or(u64::MAX);
-    for (placement, text) in notes {
-        let note = turn::JournalEntry::Note {
-            at,
-            placement,
-            text,
-        };
-        server.record(&session, rune_session::conversation::journal_event(&note));
-    }
-    let saved = SavedTurn {
-        turn: server.begin_turn(&session),
-        ..SavedTurn::default()
-    };
-    server.send(&Message::Notification(message_chunk(
-        &session,
-        "user_message_chunk",
-        &shown,
-    )));
-
     let mut tools = match &setup.extras {
         Some(extras) => extras.tools(),
         None => rune_tools::inventory::advertisement(&setup.registry),
@@ -1487,7 +1456,6 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
         input_schema: tool.input_schema.clone(),
     }));
     let mut history = snapshot.history;
-    history.push_user_parts(parts);
     let host = TurnHost {
         server: Arc::clone(server),
         images: Arc::clone(&snapshot.images),
@@ -1520,11 +1488,84 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
         permission_timeout: OnceLock::new(),
         proposed: Mutex::default(),
         deciding: Mutex::default(),
-        saved: Mutex::new(saved),
+        saved: Mutex::default(),
         used: Mutex::default(),
         spent: snapshot.spent,
         setup,
     };
+
+    // From here on the prompt can be refused, and nothing was recorded yet.
+    let mut prompt_text = expanded;
+    let mut notes: Vec<(turn::NotePlacement, String)> = Vec::new();
+    if let Some(extras) = &host.setup.extras {
+        match extras.user_prompt(&host.scope(), &prompt_text) {
+            Submitted::Send { prompt, context } => {
+                if let Some(prompt) = prompt {
+                    prompt_text = prompt;
+                }
+                if let Some(context) = context {
+                    notes.push((turn::NotePlacement::PromptSuffix, context));
+                }
+            }
+            Submitted::Blocked(reason) => {
+                server.send(&Message::Notification(message_chunk(
+                    &session,
+                    "agent_message_chunk",
+                    &reason,
+                )));
+                return Message::Response(Response::ok(
+                    queued.id,
+                    json!({ "stopReason": "refusal" }),
+                ));
+            }
+        }
+        extras.turn_begins(&host.scope(), &prompt_text);
+        let news = extras.news();
+        if !news.is_empty() {
+            notes.push((
+                turn::NotePlacement::PromptSuffix,
+                turn::context_update(&news),
+            ));
+        }
+    }
+    if host.config.planning {
+        notes.push((turn::NotePlacement::PromptPrefix, PLAN_MODE_NOTE.to_owned()));
+    }
+    // What the harness adds is saved apart from the user's words, so a reopened
+    // session rebuilds this exact message.
+    let text = notes.iter().fold(
+        prompt_text.clone(),
+        |text, (placement, note)| match placement {
+            turn::NotePlacement::PromptPrefix => format!("{note}\n\n{text}"),
+            _ => format!("{text}\n\n{note}"),
+        },
+    );
+    // The prompt's images join the session here, so a prompt that would hold
+    // too many is refused before the turn starts or anything is recorded.
+    let parts = match host.images.adopt(queued.prompt, text, &history) {
+        Ok(parts) => parts,
+        Err(err) => {
+            return Message::Response(Response::failed(Some(queued.id), RpcError::from_rune(&err)));
+        }
+    };
+
+    server.record(&session, SessionEvent::UserMessage { text: prompt_text });
+    let at = u64::try_from(history.len()).unwrap_or(u64::MAX);
+    for (placement, text) in notes {
+        let note = turn::JournalEntry::Note {
+            at,
+            placement,
+            text,
+        };
+        server.record(&session, rune_session::conversation::journal_event(&note));
+    }
+    history.push_user_parts(parts);
+    host.saved().turn = server.begin_turn(&session);
+    server.send(&Message::Notification(message_chunk(
+        &session,
+        "user_message_chunk",
+        &shown,
+    )));
 
     let outcome = run_turn(&mut history, &host).and_then(turn::TurnOutcome::into_strict);
     host.count_used();
@@ -1532,6 +1573,16 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
     // error so the prompt reports a timeout rather than a user cancellation.
     let permission_timeout = host.permission_timeout.get();
     let outcome = permission_timeout.map_or(outcome, |err| Err(err.clone()));
+    if let Some(extras) = &host.setup.extras {
+        match &outcome {
+            Ok(_) => extras.notify(&host.scope(), "turn_finished", "turn finished"),
+            Err(err) => extras.notify(
+                &host.scope(),
+                "turn_failed",
+                &format!("turn failed: {}", err.message()),
+            ),
+        }
+    }
     let rules = host
         .rules
         .lock()
@@ -1833,6 +1884,24 @@ struct SavedTurn {
 }
 
 impl<W: Write + Send + 'static> TurnHost<W> {
+    /// This turn, as the session's own parts see it.
+    fn scope(&self) -> TurnScope<'_> {
+        TurnScope {
+            host: self,
+            session: &self.session,
+            number: self.saved_turn(),
+        }
+    }
+
+    /// Tells the user something that is no part of the answer.
+    fn tell(&self, text: &str) {
+        self.server.send(&Message::Notification(message_chunk(
+            &self.session,
+            "agent_thought_chunk",
+            &format!("{text}\n\n"),
+        )));
+    }
+
     /// The window of this turn's model, as far as it is known by now.
     fn window(&self) -> u64 {
         self.context_window.load(Ordering::Relaxed)
@@ -2012,6 +2081,13 @@ impl<W: Write + Send + 'static> TurnHost<W> {
                 {"optionId": "reject_once", "name": "Reject", "kind": "reject_once"},
             ],
         });
+        if let Some(extras) = &self.setup.extras {
+            extras.notify(
+                &self.scope(),
+                "approval_needed",
+                &format!("approve {name}: {}", target.unwrap_or(name)),
+            );
+        }
         let answer = match self
             .server
             .ask("session/request_permission", params, &self.cancellation)
@@ -2306,6 +2382,30 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
         }
     }
 
+    fn pre_tool_outcome(&self, call: &turn::PreparedCall) -> Result<turn::PreToolOutcome> {
+        match &self.setup.extras {
+            Some(extras) => extras.pre_tool(&self.scope(), call),
+            None => Ok(turn::PreToolOutcome::Allow),
+        }
+    }
+
+    fn post_tool_effect(&self, result: &turn::CallResult) -> Option<turn::PostToolEffect> {
+        self.setup.extras.as_ref()?.post_tool(&self.scope(), result)
+    }
+
+    fn turn_end(&self, text: &str, continues: u32) -> Option<(String, String)> {
+        self.setup
+            .extras
+            .as_ref()?
+            .turn_end(&self.scope(), text, continues)
+    }
+
+    fn pre_compact(&self, automatic: bool) {
+        if let Some(extras) = &self.setup.extras {
+            extras.pre_compact(&self.scope(), automatic);
+        }
+    }
+
     fn deciding(&self, call: &turn::PreparedCall) {
         if let Ok(mut deciding) = self.deciding.lock() {
             *deciding = Some(call.id.clone());
@@ -2399,9 +2499,20 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
             | Event::VerificationRequested
             | Event::ContextPruned { .. }
             | Event::ContextCompacted { .. }
-            | Event::ProviderRetry { .. }
-            | Event::ProviderRetryFinished { .. }
-            | Event::Notice { .. } => {}
+            | Event::ProviderRetryFinished { .. } => {}
+            Event::Notice { text } => self.tell(&text),
+            // Without this a turn that waits on a failing provider looks hung.
+            Event::ProviderRetry {
+                next_attempt,
+                max_attempts,
+                delay,
+                kind,
+                ..
+            } => self.tell(&format!(
+                "The provider request failed ({}); trying again in {:.1} s (attempt {next_attempt} of {max_attempts}).",
+                kind.replace('_', " "),
+                delay.as_secs_f64()
+            )),
         }
     }
 

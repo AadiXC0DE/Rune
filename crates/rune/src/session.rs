@@ -4862,12 +4862,8 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     adopt_skill_catalog_budget(&mut limits, config.settings.context_window);
     let project_hooks = crate::project_trust::session_hooks(&config.paths, &config.workspace)?;
     let project_hook_warnings: Vec<String> = project_hooks
-        .problem
-        .iter()
-        .cloned()
-        .chain(project_hooks.unapproved.then(|| {
-            "project hooks in .rune/hooks.toml are not approved and will not run; review them with rune projects status".to_owned()
-        }))
+        .warnings()
+        .into_iter()
         .chain(unapproved_project_rules(&config.settings))
         .chain(config.command_tool_notices.iter().cloned())
         .collect();
