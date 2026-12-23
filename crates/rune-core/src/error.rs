@@ -76,6 +76,8 @@ pub enum ErrorCode {
     UnsupportedToolCall,
     /// The model's answer does not match the schema it was asked for.
     OutputMismatch,
+    /// The run ended by itself, but its goal is not met, or nobody can say.
+    GoalNotMet,
     /// An operation is not valid in the current state.
     InvalidState,
     /// An internal invariant failed. Indicates a defect, not user input.
@@ -116,6 +118,7 @@ impl ErrorCode {
             Self::Unsupported => "unsupported",
             Self::UnsupportedToolCall => "unsupported_tool_call",
             Self::OutputMismatch => "output_mismatch",
+            Self::GoalNotMet => "goal_not_met",
             Self::InvalidState => "invalid_state",
             Self::Internal => "internal",
         }
@@ -154,6 +157,7 @@ impl ErrorCode {
             Self::Unsupported,
             Self::UnsupportedToolCall,
             Self::OutputMismatch,
+            Self::GoalNotMet,
             Self::InvalidState,
             Self::Internal,
         ]

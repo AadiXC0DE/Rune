@@ -1563,7 +1563,8 @@ The exit code says how the run ended, and `stop_reason` in the `--json` result w
 request); 2 a `user_prompt` hook blocked the prompt; 3
 a limit ended it and the output is usable (`max_model_turns`,
 `max_output_tokens`, `time_limit`, `spend_limit`, `objective_token_budget`); 4 the
-answer does not match `--output-schema`; 130 SIGINT; 143 SIGTERM or SIGHUP. `rune
+answer does not match `--output-schema`; 5 with `--judge`, the model finished and the goal
+is not met; 130 SIGINT; 143 SIGTERM or SIGHUP. `rune
 help ask` lists the same table.
 
 The other fields of the `--json` result. One that does not apply is left out, except where
@@ -1583,12 +1584,16 @@ the table says otherwise:
 | `verification`, `verification_facts`, `changed_files`, `tests_modified` | what the run changed and checked |
 | `notes`, `counters`, `stall_notes` | what the harness did |
 | `context` | with `--context-report`: the last request's estimated tokens by part |
-| `judge` | with `--judge`: its rounds, last verdict, reason and tokens |
+| `goal` | with `--judge`: `met`, `not_met`, `blocked` when it cannot be reached, or `unknown` when it could not be checked |
+| `judge` | with `--judge`: its requests, last verdict, reason and tokens |
 | `error`, `error_code`, `error_detail` | what went wrong |
 
 `--goal <objective>` adds an objective to the instructions of the run. With `--judge` a
 separate request checks the result against it before the run ends, and sends the model on
-while something is missing, at most 20 times. `--trace <dir>` writes every request to the
+while something is missing, at most 20 times. A run that ends by itself short of the goal
+exits 5 with `error_code` `goal_not_met`, says why on standard error and keeps its answer;
+`rune sessions` lists it as failed with the reason. A judge whose reply cannot be read is
+asked once more, and then the goal is `unknown`, never `met`. `--trace <dir>` writes every request to the
 provider and its response to files there, with keys removed.
 
 SIGINT, SIGTERM or SIGHUP stops a run the way its limits do: the turn is

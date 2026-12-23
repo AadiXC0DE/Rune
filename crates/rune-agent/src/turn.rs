@@ -1064,12 +1064,51 @@ pub struct JudgeReport {
     /// Judge requests made.
     pub rounds: u32,
     /// The last verdict: `done`, `continue` or `blocked`, or `failed` when
-    /// the judge request itself failed.
+    /// the judge request itself failed or no reply could be read.
     pub last_status: String,
     /// The reason given with the last verdict.
     pub last_reason: String,
     /// Usage of the judge requests, also counted in the turn's usage.
     pub usage: Usage,
+}
+
+impl JudgeReport {
+    /// Where the goal stood at the last verdict.
+    #[must_use]
+    pub fn goal(&self) -> GoalState {
+        match self.last_status.as_str() {
+            "done" => GoalState::Met,
+            "continue" => GoalState::NotMet,
+            "blocked" => GoalState::Blocked,
+            _ => GoalState::Unknown,
+        }
+    }
+}
+
+/// Where the goal of a run stands at its end.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GoalState {
+    /// The judge found it met.
+    Met,
+    /// Something is missing still.
+    NotMet,
+    /// It cannot be reached without something the run does not have.
+    Blocked,
+    /// No verdict could be had.
+    Unknown,
+}
+
+impl GoalState {
+    /// The name in results.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Met => "met",
+            Self::NotMet => "not_met",
+            Self::Blocked => "blocked",
+            Self::Unknown => "unknown",
+        }
+    }
 }
 
 /// A call that ran in a repaired form.
@@ -1359,8 +1398,12 @@ const JUDGE_TEXT_BYTES: usize = 500;
 /// Next step used when the judge asks to continue and names none.
 const JUDGE_DEFAULT_NEXT: &str = "decide the next step from the evidence above.";
 
-/// Reason recorded for a judge reply that does not decode.
+/// Reason recorded when no judge reply decodes.
 const JUDGE_UNREADABLE: &str = "the judge reply could not be read";
+
+/// Follows the question when the first reply to it did not decode.
+const JUDGE_AGAIN: &str =
+    "\nYour last reply to this could not be read. Begin the reply with { and end it with }.";
 
 /// Runs one turn to completion.
 ///
@@ -1844,7 +1887,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                 && let Some(objective) = host.goal_judge()
             {
                 let prompt = judge_prompt(&objective, &calls, stall_noted);
-                let (verdict, spent) = match ask_judge(
+                let (verdict, spent, asked) = match ask_judge(
                     client.as_ref(),
                     host,
                     history,
@@ -1870,6 +1913,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                             next: String::new(),
                         },
                         Usage::default(),
+                        1,
                     ),
                 };
                 usage = usage.merge_sum(spent);
@@ -1882,7 +1926,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                 };
                 judge_reason = key;
                 let report = judge.get_or_insert_with(JudgeReport::default);
-                report.rounds = report.rounds.saturating_add(1);
+                report.rounds = report.rounds.saturating_add(asked);
                 report.usage = report.usage.merge_sum(spent);
                 report.last_status.clone_from(&verdict.status);
                 report.last_reason.clone_from(&verdict.reason);
@@ -2671,9 +2715,9 @@ fn cut_bytes(text: &str, limit: usize) -> &str {
     text.get(..end).unwrap_or_default()
 }
 
-/// Reads the judge's reply; anything unreadable counts as `done`.
-fn parse_judge_reply(text: &str) -> JudgeVerdict {
-    let decoded = text
+/// Reads the judge's reply, or returns `None` for one that gives no verdict.
+fn parse_judge_reply(text: &str) -> Option<JudgeVerdict> {
+    let value = text
         .find('{')
         .zip(text.rfind('}'))
         .and_then(|(start, end)| text.get(start..=end))
@@ -2683,14 +2727,7 @@ fn parse_judge_reply(text: &str) -> JudgeVerdict {
                 value.get("status").and_then(serde_json::Value::as_str),
                 Some("done" | "continue" | "blocked")
             )
-        });
-    let Some(value) = decoded else {
-        return JudgeVerdict {
-            status: "done".to_owned(),
-            reason: JUDGE_UNREADABLE.to_owned(),
-            next: String::new(),
-        };
-    };
+        })?;
     let field = |name: &str| {
         let text = value
             .get(name)
@@ -2698,11 +2735,11 @@ fn parse_judge_reply(text: &str) -> JudgeVerdict {
             .unwrap_or_default();
         cut_bytes(text.trim(), JUDGE_TEXT_BYTES).to_owned()
     };
-    JudgeVerdict {
+    Some(JudgeVerdict {
         status: field("status"),
         reason: field("reason"),
         next: field("next"),
-    }
+    })
 }
 
 /// Words the note that resumes the turn with the judge's next step.
@@ -2726,7 +2763,8 @@ fn judge_effort(dialect: &str, lowest: Effort) -> Option<Effort> {
     (dialect != rune_net::anthropic::NAME).then_some(lowest)
 }
 
-/// Sends one judge request on the conversation as it stands.
+/// Asks the judge on the conversation as it stands, once more when the first
+/// reply cannot be read. Returns the verdict, what it used and the requests made.
 #[allow(clippy::too_many_arguments)]
 fn ask_judge(
     client: &dyn Fetch,
@@ -2737,24 +2775,47 @@ fn ask_judge(
     timeouts: transport::RequestTimeouts,
     max_attempts: usize,
     cancellation: &Cancellation,
-) -> Result<(JudgeVerdict, Usage)> {
-    // A cut reply cannot be decoded, so it is sent again rather than kept.
-    let mut cuts = MAX_CUT_CONTINUATIONS;
-    let (outcome, _, _) = stream_with_retry(
-        client,
-        host,
-        history,
-        step,
-        false,
-        timeouts,
-        max_attempts,
-        cancellation,
-        &mut cuts,
-        Some(prompt),
-        judge_effort(host.dialect().name(), host.lowest_effort()),
-        true,
-    )?;
-    Ok((parse_judge_reply(&outcome.text()), outcome.usage))
+) -> Result<(JudgeVerdict, Usage, u32)> {
+    let mut spent = Usage::default();
+    let again = format!("{prompt}{JUDGE_AGAIN}");
+    for (asked, question) in [(1, prompt), (2, again.as_str())] {
+        // A cut reply cannot be decoded, so it is sent again rather than kept.
+        let mut cuts = MAX_CUT_CONTINUATIONS;
+        let sent = stream_with_retry(
+            client,
+            host,
+            history,
+            step,
+            false,
+            timeouts,
+            max_attempts,
+            cancellation,
+            &mut cuts,
+            Some(question),
+            judge_effort(host.dialect().name(), host.lowest_effort()),
+            true,
+        );
+        let outcome = match sent {
+            Ok((outcome, _, _)) => outcome,
+            // What the first request used is known, and a cancellation is told.
+            Err(err) if asked == 1 || err.code() == ErrorCode::Cancelled => return Err(err),
+            Err(_) => return Ok((unreadable(), spent, asked)),
+        };
+        spent = spent.merge_sum(outcome.usage);
+        if let Some(verdict) = parse_judge_reply(&outcome.text()) {
+            return Ok((verdict, spent, asked));
+        }
+    }
+    Ok((unreadable(), spent, 2))
+}
+
+/// The verdict when the judge gave none.
+fn unreadable() -> JudgeVerdict {
+    JudgeVerdict {
+        status: "failed".to_owned(),
+        reason: JUDGE_UNREADABLE.to_owned(),
+        next: String::new(),
+    }
 }
 
 /// Most `subagent` calls run together in one group.
@@ -4984,9 +5045,13 @@ mod tests {
         );
     }
 
+    fn verdict_of(reply: &str) -> JudgeVerdict {
+        parse_judge_reply(reply).expect("a verdict")
+    }
+
     #[test]
     fn a_judge_reply_is_read_from_the_outermost_braces() {
-        let verdict = parse_judge_reply(
+        let verdict = verdict_of(
             "Verdict:\n{\"status\":\"continue\",\"reason\":\" no check ran. \",\"next\":\"run it\",\"extra\":1} thanks",
         );
         assert_eq!(verdict.status, "continue");
@@ -4995,7 +5060,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unreadable_judge_reply_counts_as_done() {
+    fn an_unreadable_judge_reply_is_no_verdict() {
         for reply in [
             "",
             "no json",
@@ -5006,25 +5071,23 @@ mod tests {
             r#"{"status":"maybe","reason":"r"}"#,
             r#"{"status":1}"#,
         ] {
-            let verdict = parse_judge_reply(reply);
-            assert_eq!(verdict.status, "done", "{reply}");
-            assert_eq!(verdict.reason, JUDGE_UNREADABLE, "{reply}");
+            assert_eq!(parse_judge_reply(reply), None, "{reply}");
         }
     }
 
     #[test]
     fn a_missing_or_null_next_is_empty() {
-        let verdict = parse_judge_reply(r#"{"status":"blocked","reason":"r","next":null}"#);
+        let verdict = verdict_of(r#"{"status":"blocked","reason":"r","next":null}"#);
         assert_eq!(verdict.status, "blocked");
         assert_eq!(verdict.next, "");
-        assert_eq!(parse_judge_reply(r#"{"status":"done"}"#).reason, "");
+        assert_eq!(verdict_of(r#"{"status":"done"}"#).reason, "");
     }
 
     #[test]
     fn a_judge_reason_and_next_are_cut_on_a_character_boundary() {
         let long = "é".repeat(400);
         let reply = serde_json::json!({"status": "continue", "reason": long, "next": long});
-        let verdict = parse_judge_reply(&reply.to_string());
+        let verdict = verdict_of(&reply.to_string());
         assert_eq!(verdict.reason.len(), 500);
         assert_eq!(verdict.next.len(), 500);
         assert!(verdict.reason.chars().all(|c| c == 'é'));

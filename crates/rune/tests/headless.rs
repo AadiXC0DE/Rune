@@ -397,6 +397,94 @@ fn a_server_said_to_enforce_a_schema_is_asked_to_for_the_answer_alone() {
     assert!(sent[1].get("response_format").is_none());
 }
 
+/// A script that waits for a goal has to learn from the exit status alone
+/// whether it was reached.
+#[test]
+fn a_run_short_of_its_goal_says_so() {
+    let more = r#"{"status":"continue","reason":"no check ran.","next":"run it"}"#;
+    let blocked = r#"{"status":"blocked","reason":"the password is missing."}"#;
+    let done = r#"{"status":"done","reason":"the check passed."}"#;
+    let prose = "I think more work is needed: the tests still fail.";
+    for (replies, code, goal, status, says) in [
+        (vec![done], 0, "met", "done", None),
+        (
+            vec![blocked],
+            5,
+            "blocked",
+            "blocked",
+            Some("the goal cannot be reached: the password is missing."),
+        ),
+        (
+            vec![more, more, more],
+            5,
+            "not_met",
+            "continue",
+            Some("the goal is not met: no check ran."),
+        ),
+        // Asked once more, and heard the second time.
+        (vec![prose, done], 0, "met", "done", None),
+        (
+            vec![prose, prose],
+            5,
+            "unknown",
+            "failed",
+            Some("it is not known whether the goal is met: the judge reply could not be read"),
+        ),
+    ] {
+        let mut turns = Vec::new();
+        for (index, reply) in replies.iter().enumerate() {
+            if index == 0 || replies[index - 1] == more {
+                turns.push(Turn::text("Worked."));
+            }
+            turns.push(Turn::text(reply));
+        }
+        let asked = turns.len();
+        let fixture = Fixture::new(turns);
+        let output = fixture.run(&["ask", "--json", "--goal", "it works", "--judge", "go"]);
+        let result: Value = serde_json::from_slice(&output.stdout).expect("a result");
+        assert_eq!(output.status.code(), Some(code), "{result}");
+        assert_eq!(result["exit_code"], code, "{result}");
+        assert_eq!(result["goal"], goal, "{result}");
+        assert_eq!(result["judge"]["status"], status, "{result}");
+        assert_eq!(result["judge"]["rounds"], replies.len(), "{result}");
+        assert_eq!(fixture.sent().len(), asked, "{result}");
+        // The work and what is known of it stand.
+        assert_eq!(result["final_output"], "Worked.", "{result}");
+        assert_eq!(result["stop_reason"], "end_turn", "{result}");
+        assert_eq!(result["verification"], "not_applicable", "{result}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let sessions = fixture.run(&["sessions"]);
+        let sessions = String::from_utf8_lossy(&sessions.stdout);
+        if let Some(says) = says {
+            assert_eq!(result["error"], says, "{result}");
+            assert_eq!(result["error_code"], "goal_not_met", "{result}");
+            assert!(
+                stderr.contains(&format!(
+                    "rune: {says}
+"
+                )),
+                "{stderr}"
+            );
+            assert!(sessions.contains("failed"), "{sessions}");
+        } else {
+            assert!(result.get("error").is_none(), "{result}");
+            assert!(!stderr.contains("goal"), "{stderr}");
+            assert!(!sessions.contains("failed"), "{sessions}");
+        }
+    }
+}
+
+#[test]
+fn a_goal_nobody_got_to_check_is_unknown() {
+    let fixture = Fixture::new(vec![Turn::text("Worked.")]);
+    let flags = ["ask", "--json", "--goal", "it works", "--judge"];
+    let result = fixture.json(&[&flags[..], &["--max-steps", "1", "go"]].concat());
+    // The limit is why it ended, and what a script can do something about.
+    assert_eq!(result["exit_code"], 3, "{result}");
+    assert_eq!(result["goal"], "unknown", "{result}");
+    assert!(result.get("judge").is_none(), "{result}");
+}
+
 #[test]
 fn a_schema_or_a_file_that_cannot_be_used_is_refused_before_the_run() {
     let fixture = Fixture::new(Vec::new());

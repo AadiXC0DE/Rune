@@ -7440,11 +7440,16 @@ fn a_blocked_verdict_settles_the_turn() {
 
 #[test]
 fn an_unreadable_judge_reply_settles_the_turn() {
-    let host = judged_host(vec![Script::text("Done."), Script::text("looks fine")]);
+    let host = judged_host(vec![
+        Script::text("Done."),
+        Script::text("looks fine"),
+        Script::text("still fine"),
+    ]);
     let outcome = run_turn(&mut judged_history(), &host).expect("turn");
     assert_eq!(outcome.text, "Done.");
     let judge = outcome.judge.expect("a report");
-    assert_eq!(judge.last_status, "done");
+    assert_eq!(judge.rounds, 2);
+    assert_eq!(judge.goal(), rune_agent::turn::GoalState::Unknown);
     assert_eq!(judge.last_reason, "the judge reply could not be read");
 }
 

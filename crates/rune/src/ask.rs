@@ -52,6 +52,9 @@ pub const EXIT_LIMIT: u8 = 3;
 /// Exit status when the answer does not match the schema asked for.
 pub const EXIT_MISMATCH: u8 = 4;
 
+/// Exit status when the run ended by itself and its goal is not met.
+pub const EXIT_GOAL: u8 = 5;
+
 /// Exit status when SIGINT stopped the run.
 pub const EXIT_SIGINT: u8 = 130;
 
@@ -61,7 +64,8 @@ pub const EXIT_SIGTERM: u8 = 143;
 /// The exit code for a finished run.
 ///
 /// A script reads the outcome from it alone: 0 finished, 1 failed, 3 a limit
-/// ended the run with a usable result, 130 and 143 a signal stopped it.
+/// ended the run with a usable result, 130 and 143 a signal stopped it. A run
+/// that finished is held to its schema and its goal after this.
 #[must_use]
 pub fn exit_code(stop: StopReason, error: Option<&RuneError>, signal: Option<i32>) -> u8 {
     if let Some(signal) = signal {
@@ -85,6 +89,25 @@ pub fn exit_code(stop: StopReason, error: Option<&RuneError>, signal: Option<i32
         | StopReason::Stalled
         | StopReason::Cancelled => EXIT_FAILURE,
     }
+}
+
+/// What a run says that ended by itself short of its goal.
+fn goal_error(goal: turn::GoalState, judge: Option<&turn::JudgeReport>) -> Option<RuneError> {
+    let what = match goal {
+        turn::GoalState::Met => return None,
+        turn::GoalState::NotMet => "the goal is not met",
+        turn::GoalState::Blocked => "the goal cannot be reached",
+        turn::GoalState::Unknown => "it is not known whether the goal is met",
+    };
+    let why = match judge.map(|judge| judge.last_reason.trim()) {
+        Some("") => String::new(),
+        Some(reason) => format!(": {reason}"),
+        None => ": the run ended before it was checked".to_owned(),
+    };
+    Some(RuneError::new(
+        ErrorCode::GoalNotMet,
+        format!("{what}{why}"),
+    ))
 }
 
 /// Largest prompt accepted from standard input.
@@ -855,6 +878,10 @@ pub struct JsonResult {
     /// The goal judge's rounds, last verdict and token use, when a judge was on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub judge: Option<JudgeJson>,
+    /// Where the goal stands, when it was to be checked: `met`, `not_met`,
+    /// `blocked` or `unknown`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub goal: Option<&'static str>,
     /// Failure detail, present only when the run failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -945,7 +972,8 @@ fn is_zero_u64(value: &u64) -> bool {
 pub struct JudgeJson {
     /// Judge requests made.
     pub rounds: u32,
-    /// The last verdict: `done`, `continue` or `blocked`.
+    /// The last verdict: `done`, `continue` or `blocked`, or `failed` when there
+    /// was none.
     pub status: String,
     /// The reason given with the last verdict.
     pub reason: String,
@@ -1020,6 +1048,7 @@ impl JsonResult {
             counters: RunCounters::default(),
             stall_notes: 0,
             judge: None,
+            goal: None,
             error: Some(error.message().to_owned()),
             error_code: Some(error.code()),
             error_detail: (!error.detail().is_empty()).then(|| error.detail().clone()),
@@ -1036,7 +1065,7 @@ impl JsonResult {
             }
             Err(problems) => {
                 self.final_output.clear();
-                if [EXIT_OK, EXIT_LIMIT]
+                if [EXIT_OK, EXIT_LIMIT, EXIT_GOAL]
                     .map(i32::from)
                     .contains(&self.exit_code)
                 {
@@ -2917,7 +2946,20 @@ pub fn run(
     } else {
         None
     };
-    let exit_code = exit_code(outcome.stop_reason, error.as_ref(), signalled);
+    let mut exit_code = exit_code(outcome.stop_reason, error.as_ref(), signalled);
+    let goal = options.judge.then(|| {
+        outcome
+            .judge
+            .as_ref()
+            .map_or(turn::GoalState::Unknown, turn::JudgeReport::goal)
+    });
+    // The answer and the facts stand; only the run did not get where it should.
+    let missed = goal
+        .filter(|_| exit_code == EXIT_OK)
+        .and_then(|goal| goal_error(goal, outcome.judge.as_ref()));
+    if missed.is_some() {
+        exit_code = EXIT_GOAL;
+    }
     let tool_calls = outcome
         .calls
         .iter()
@@ -2947,7 +2989,8 @@ pub fn run(
         .collect();
     let session_id = match &host.log {
         Some(log) => {
-            log.finish(error.as_ref()).map_err(failed)?;
+            log.finish(error.as_ref().or(missed.as_ref()))
+                .map_err(failed)?;
             if let Some(checkpoints) = host.checkpoints() {
                 checkpoints.turn_finished(turn_number);
             }
@@ -2957,13 +3000,17 @@ pub fn run(
     };
 
     session_end.reason = "exit";
+    let reported = error.as_ref().or(missed.as_ref());
     let mut result = JsonResult {
         structured_output: None,
         schema_errors: Vec::new(),
         // A run stopped by one of its bounds has a usable partial answer.
         // The answer is usable when the run finished, a limit ended it, or a
         // signal stopped it; after a failure it is only the raw `output`.
-        final_output: if matches!(exit_code, EXIT_OK | EXIT_LIMIT | EXIT_SIGINT | EXIT_SIGTERM) {
+        final_output: if matches!(
+            exit_code,
+            EXIT_OK | EXIT_LIMIT | EXIT_GOAL | EXIT_SIGINT | EXIT_SIGTERM
+        ) {
             outcome.answer.clone()
         } else {
             String::new()
@@ -3031,10 +3078,10 @@ pub fn run(
             input_tokens: report.usage.input_tokens.unwrap_or(0),
             output_tokens: report.usage.output_tokens.unwrap_or(0),
         }),
-        error: error.as_ref().map(|error| error.message().to_owned()),
-        error_code: error.as_ref().map(RuneError::code),
-        error_detail: error
-            .as_ref()
+        goal: goal.map(turn::GoalState::as_str),
+        error: reported.map(|error| error.message().to_owned()),
+        error_code: reported.map(RuneError::code),
+        error_detail: reported
             .filter(|error| !error.detail().is_empty())
             .map(|error| error.detail().clone()),
     };
@@ -3802,6 +3849,7 @@ mod tests {
             counters: RunCounters::default(),
             stall_notes: 0,
             judge: None,
+            goal: None,
             error: None,
             error_code: None,
             error_detail: None,
