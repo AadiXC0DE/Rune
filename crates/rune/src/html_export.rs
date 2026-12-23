@@ -510,6 +510,7 @@ mod tests {
             SessionEvent::ModelSet {
                 model: "model-large".into(),
                 effort: rune_core::config::Effort::High,
+                provider: None,
             },
             SessionEvent::TurnStarted { turn: 1 },
             SessionEvent::UserMessage {

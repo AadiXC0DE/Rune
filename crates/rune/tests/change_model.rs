@@ -5,6 +5,9 @@
 
 mod support;
 use support::CommandExt as _;
+#[path = "support/editor.rs"]
+mod editor;
+use editor::Editor;
 
 use std::io::Write as _;
 use std::process::{Command, Stdio};
@@ -221,5 +224,90 @@ fn helper_models_of_the_provider_left_behind_are_not_asked_of_the_next() {
     assert!(
         chats(&second).iter().all(|asked| model(asked) == "small"),
         "{shown}"
+    );
+}
+
+fn option(state: &Value, id: &str) -> Value {
+    state["configOptions"]
+        .as_array()
+        .expect("options")
+        .iter()
+        .find(|option| option["id"] == id)
+        .cloned()
+        .expect("the option")
+}
+
+#[test]
+fn an_editor_session_moves_to_another_provider_and_stays_there() {
+    let (first, second) = (server(6), server(6));
+    let home = Home::new(&first, &second, "review_model = 'large'");
+    let project = home.root.path().join("project");
+    let mut command = home.command();
+    command.arg("acp");
+    let mut editor = Editor::over(command);
+    let opened = editor.call(2, "session/new", &json!({"cwd": project, "mcpServers": []}));
+    let session = opened["sessionId"].clone();
+    let models = option(&opened, "model");
+    assert_eq!(models["currentValue"], "first::large");
+    let offered: Vec<&Value> = models["options"]
+        .as_array()
+        .expect("models")
+        .iter()
+        .map(|model| &model["value"])
+        .collect();
+    assert_eq!(offered, ["first::large", "second::small"]);
+    editor.say(3, &session, "read the files");
+    let sent = chats(&first).len();
+
+    let choose = |value: &str| json!({"sessionId": session, "configId": "model", "value": value});
+    let moved = editor.call(4, "session/set_config_option", &choose("second::small"));
+    assert_eq!(option(&moved, "model")["currentValue"], "second::small");
+    assert_eq!(chats(&first).len(), sent, "choosing a model sends nothing");
+    editor.say(5, &session, "go on");
+    assert!(
+        editor
+            .text("agent_message_chunk")
+            .contains("review_model large is not known to be served by second"),
+        "{:?}",
+        editor.updates
+    );
+    let last = chats(&first).pop().expect("the summary");
+    assert!(is_summary(&last), "{}", last.body);
+    let there = chats(&second);
+    assert_eq!(there.len(), 1);
+    assert_eq!(model(&there[0]), "small");
+    assert!(there[0].body.contains("SUMMARY OF THE LARGE MODEL"));
+    assert!(there[0].body.len() < SMALL_BYTES);
+    drop(editor);
+
+    // Opened again, it goes on where it was.
+    let mut command = home.command();
+    command.arg("acp");
+    let mut editor = Editor::over(command);
+    editor.load(&session, &project);
+    editor.say(3, &session, "and on");
+    let there = chats(&second);
+    assert_eq!(there.len(), 2);
+    assert_eq!(model(&there[1]), "small");
+    drop(editor);
+
+    // Without that provider it goes on with the one in use, and says so.
+    let sent = chats(&first).len();
+    std::fs::remove_file(home.root.path().join("state/connections.json")).expect("forgotten");
+    let mut command = home.command();
+    command.arg("acp");
+    let mut editor = Editor::over(command);
+    editor.load(&session, &project);
+    editor.say(3, &session, "once more");
+    assert_eq!(chats(&second).len(), 2);
+    let here = chats(&first);
+    assert_eq!(here.len(), sent.saturating_add(1));
+    assert_eq!(model(&here[sent]), "large");
+    assert!(
+        editor
+            .text("agent_message_chunk")
+            .contains("this session was on second, which is not connected now"),
+        "{:?}",
+        editor.updates
     );
 }

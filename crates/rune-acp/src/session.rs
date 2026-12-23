@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use camino::{Utf8Path, Utf8PathBuf};
+use rune_agent::earlier::Earlier;
 use rune_agent::history::History;
 use rune_agent::steering::SteeringQueue;
 use rune_context::mcp::Client;
@@ -31,6 +32,7 @@ use rune_session::store::{SessionStore, load_read_only};
 use rune_tools::contract::ExecutionContext;
 use serde_json::{Value, json};
 
+use crate::extras::ModelChoice;
 use crate::jsonrpc::Notification;
 use crate::prompt::SessionImages;
 
@@ -48,6 +50,8 @@ pub struct SessionConfig {
     pub mode: PermissionMode,
     /// Whether the session is planning: only reads and plan updates run.
     pub planning: bool,
+    /// The provider that serves the model, when the server knows several.
+    pub provider: Option<String>,
 }
 
 impl SessionConfig {
@@ -59,6 +63,7 @@ impl SessionConfig {
             effort,
             mode,
             planning: false,
+            provider: None,
         }
     }
 
@@ -78,6 +83,7 @@ impl SessionConfig {
         SessionEvent::ModelSet {
             model: self.model.clone(),
             effort: self.effort,
+            provider: self.provider.clone(),
         }
     }
 }
@@ -140,6 +146,9 @@ pub struct Session {
     reopened: bool,
     /// Taken from the first request, and kept while the conversation goes on.
     cache_key: Arc<OnceLock<String>>,
+    /// The model that held the conversation until another was chosen, until the
+    /// next request.
+    earlier: Arc<Mutex<Option<Earlier>>>,
     store: SessionStore,
 }
 
@@ -227,6 +236,8 @@ pub struct Snapshot {
     pub(crate) spent: Arc<Mutex<Tally>>,
     /// The key that routes the session's requests to the same cache.
     pub(crate) cache_key: Arc<OnceLock<String>>,
+    /// The model that held the conversation until another was chosen.
+    pub(crate) earlier: Arc<Mutex<Option<Earlier>>>,
 }
 
 /// What a session starts from before the client changes anything.
@@ -350,6 +361,7 @@ impl Sessions {
                             spent: Arc::default(),
                             reopened: false,
                             cache_key: Arc::default(),
+                            earlier: Arc::default(),
                             store,
                         },
                     );
@@ -450,13 +462,21 @@ impl Sessions {
         Ok(replay_updates(&session.id, &session.history))
     }
 
-    /// Returns the workspace a saved session was recorded in.
-    pub(crate) fn stored_workspace(&self, id: &str) -> Option<Utf8PathBuf> {
-        let key: SessionId = id.parse().ok()?;
-        load_read_only(&self.paths.session_dir(&key))
-            .ok()?
+    /// Returns the workspace a saved session was recorded in, and the provider
+    /// it was on last.
+    pub(crate) fn stored(&self, id: &str) -> (Option<Utf8PathBuf>, Option<String>) {
+        let state = id
+            .parse::<SessionId>()
+            .ok()
+            .and_then(|key| load_read_only(&self.paths.session_dir(&key)).ok());
+        let Some(state) = state else {
+            return (None, None);
+        };
+        let provider = last_model(&state.events).and_then(|(_, _, provider)| provider.clone());
+        let workspace = state
             .workspace
-            .map(|stored| Utf8PathBuf::from(rune_core::paths::display_path(&stored)))
+            .map(|stored| Utf8PathBuf::from(rune_core::paths::display_path(&stored)));
+        (workspace, provider)
     }
 
     /// Reconnects to a saved session without replaying its history.
@@ -489,15 +509,12 @@ impl Sessions {
         let store = SessionStore::open(&self.paths.session_dir(&key))?;
         let state = store.read()?;
         let mut config = defaults.config.clone();
-        if let Some((model, effort)) = state.events.iter().rev().find_map(|frame| {
-            if let SessionEvent::ModelSet { model, effort } = &frame.event {
-                Some((model, effort))
-            } else {
-                None
-            }
-        }) {
-            config.model.clone_from(model);
+        if let Some((model, effort, provider)) = last_model(&state.events) {
             config.effort = *effort;
+            // Another provider does not serve it.
+            if provider.is_none() || *provider == config.provider {
+                config.model.clone_from(model);
+            }
         }
         let history = history_from_events(&state.events);
         history.validate().map_err(|err| {
@@ -527,6 +544,7 @@ impl Sessions {
                 spent: Arc::default(),
                 reopened: latest_turn(&state.events) > 0,
                 cache_key: Arc::default(),
+                earlier: Arc::default(),
                 store,
             },
         );
@@ -649,6 +667,37 @@ impl Sessions {
         Ok(())
     }
 
+    /// Puts a session on a model of another provider.
+    pub(crate) fn move_model(&mut self, id: &str, provider: &str, model: &str) -> Result<()> {
+        let session = self
+            .entries
+            .get_mut(id)
+            .ok_or_else(|| unknown_session(id))?;
+        let mut config = session.config.clone();
+        model.clone_into(&mut config.model);
+        config.provider = Some(provider.to_owned());
+        session.store.append(config.model_event())?;
+        session.config = config;
+        // Nothing the last provider cached can be reached there.
+        session.cache_key = Arc::default();
+        Ok(())
+    }
+
+    /// Remembers the model a session is about to leave. Of several chosen in a
+    /// row, the one that held the conversation is kept.
+    pub(crate) fn leave_model(
+        &self,
+        id: &str,
+        earlier: impl FnOnce(&SessionConfig, &Arc<SessionImages>) -> Earlier,
+    ) {
+        if let Ok(session) = self.get(id)
+            && !session.history.is_empty()
+            && let Ok(mut slot) = session.earlier.lock()
+        {
+            slot.get_or_insert_with(|| earlier(&session.config, &session.images));
+        }
+    }
+
     /// Changes the permission mode, or turns planning on with `plan`.
     ///
     /// Planning keeps the permission mode, so leaving it for a permission
@@ -698,6 +747,7 @@ impl Sessions {
             images: Arc::clone(&session.images),
             spent: Arc::clone(&session.spent),
             cache_key: Arc::clone(&session.cache_key),
+            earlier: Arc::clone(&session.earlier),
         })
     }
 
@@ -765,6 +815,20 @@ fn effective_roots(defaults: &Defaults, additional_roots: Vec<Utf8PathBuf>) -> V
         }
     }
     roots
+}
+
+/// Returns the model, effort and provider a log set last.
+fn last_model(
+    frames: &[rune_session::event::EventFrame],
+) -> Option<(&String, &Effort, &Option<String>)> {
+    frames.iter().rev().find_map(|frame| match &frame.event {
+        SessionEvent::ModelSet {
+            model,
+            effort,
+            provider,
+        } => Some((model, effort, provider)),
+        _ => None,
+    })
 }
 
 /// Returns the number of the last turn a log started, zero when it has none.
@@ -1077,9 +1141,52 @@ pub fn available_commands_update(
     )
 }
 
-/// Renders the configuration options a client may change.
+/// Between a provider's name and a model in the value of the model option.
+const PROVIDER_SEPARATOR: &str = "::";
+
+/// Splits a value of the model option into the provider it names, when
+/// `choices` has it, and the model.
 #[must_use]
-pub fn config_options(config: &SessionConfig) -> Value {
+pub fn split_model<'a>(value: &'a str, choices: &[ModelChoice]) -> (Option<&'a str>, &'a str) {
+    match value.trim().split_once(PROVIDER_SEPARATOR) {
+        Some((provider, model)) if choices.iter().any(|choice| choice.provider == provider) => {
+            (Some(provider), model)
+        }
+        _ => (None, value.trim()),
+    }
+}
+
+/// Renders the configuration options a client may change. `choices` are the
+/// models of every connected provider; with more than one provider a value names
+/// its own.
+#[must_use]
+pub fn config_options(config: &SessionConfig, choices: &[ModelChoice]) -> Value {
+    let several = choices
+        .iter()
+        .any(|choice| Some(&choice.provider) != config.provider.as_ref());
+    let value = |provider: Option<&String>, model: &str| match provider {
+        Some(provider) if several => format!("{provider}{PROVIDER_SEPARATOR}{model}"),
+        _ => model.to_owned(),
+    };
+    let current = value(config.provider.as_ref(), &config.model);
+    let mut models = vec![json!({"value": current, "name": config.model})];
+    for choice in choices {
+        let value = value(Some(&choice.provider), &choice.id);
+        let what: Vec<&str> = several
+            .then_some(choice.provider.as_str())
+            .into_iter()
+            .chain(choice.description.as_deref())
+            .collect();
+        let mut entry = json!({"value": value, "name": choice.id});
+        if !what.is_empty() {
+            entry["description"] = json!(what.join(", "));
+        }
+        if value == current {
+            models[0] = entry;
+        } else {
+            models.push(entry);
+        }
+    }
     let efforts: Vec<Value> = [
         Effort::Auto,
         Effort::None,
@@ -1101,8 +1208,8 @@ pub fn config_options(config: &SessionConfig) -> Value {
             "description": "Model used for the next turn.",
             "category": "model",
             "type": "select",
-            "currentValue": config.model,
-            "options": [{"value": config.model, "name": config.model}],
+            "currentValue": current,
+            "options": models,
         },
         {
             "id": "effort",
@@ -1714,6 +1821,7 @@ mod tests {
             SessionEvent::ModelSet {
                 model: "other/model".to_owned(),
                 effort: Effort::High,
+                provider: None,
             },
             SessionEvent::ToolCall {
                 call_id: "c2".to_owned(),
@@ -2012,7 +2120,7 @@ mod tests {
             .filter_map(|mode| mode["id"].as_str())
             .collect();
         assert_eq!(ids, ["ask", "auto", "full_access", "plan"]);
-        let options = config_options(&config);
+        let options = config_options(&config, &[]);
         assert_eq!(options[0]["id"], "model");
         assert_eq!(options[1]["currentValue"], "low");
     }

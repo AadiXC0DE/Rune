@@ -58,10 +58,17 @@ impl Editor {
     ) -> Self {
         let config = root.join("config.toml");
         std::fs::write(&config, user_config).expect("user configuration");
-        let mut child = rune(root, &provider.base_url())
+        let mut command = rune(root, &provider.base_url());
+        command
             .envs(variables.iter().copied())
             .current_dir(root)
-            .args(args)
+            .args(args);
+        Self::over(command)
+    }
+
+    /// Starts the server with this command.
+    pub fn over(mut command: Command) -> Self {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())

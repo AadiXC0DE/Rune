@@ -3075,18 +3075,29 @@ fn run_acp(
         return Ok(ExitCode::from(EXIT_OK));
     }
 
-    let mut config = editor::configure(settings, paths, workspace, false)?;
+    let mut config = editor::configure(settings, paths, workspace, &editor::Start::Connection)?;
     config.log_file = launch.flag("--log-file").map(Utf8PathBuf::from);
     // Each session has the settings of its own folder, flags included, which
     // need not be the folder the editor started this process in.
-    config.session_setup = Some({
+    let load: editor::Load = {
         let (launch, paths) = (launch.clone(), paths.clone());
-        std::sync::Arc::new(move |workspace| {
-            let mut settings =
-                load_settings(&paths, workspace, &EnvironmentOverrides::from_process())?;
-            apply_flags(&launch, &paths, workspace, &mut settings)?;
+        std::sync::Arc::new(move |workspace, chosen| {
+            let settings = if let Some(chosen) = chosen {
+                settings_for(&launch, &paths, workspace, chosen)?
+            } else {
+                let mut settings =
+                    load_settings(&paths, workspace, &EnvironmentOverrides::from_process())?;
+                apply_flags(&launch, &paths, workspace, &mut settings)?;
+                settings
+            };
             settings.require_valid_user_config()?;
-            editor::configure(&settings, &paths, workspace, true)
+            Ok(settings)
+        })
+    };
+    config.session_setup = Some({
+        let paths = paths.clone();
+        std::sync::Arc::new(move |workspace, provider| {
+            editor::open(&load, &paths, workspace, provider)
         })
     });
 

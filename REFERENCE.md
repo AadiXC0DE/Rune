@@ -2291,6 +2291,13 @@ Notices during a turn arrive as `agent_thought_chunk`, apart from the answer. Wh
 session has to say when it opens, such as project rules that are not approved,
 arrives as a first message.
 
+The `model` option lists the models of every connected provider as they were last
+listed, those used last first. With more than one provider its values read
+`provider::model`. Choosing one of another provider continues the conversation there
+from the next prompt, as `/model` does in the terminal; while a turn runs it is refused
+with `data.code` `turn_running`. The choice is kept with the session and does not change
+your configuration.
+
 Started before any provider is connected, `rune acp` still answers: the
 handshake offers a login that an editor runs in a terminal (`rune acp
 --login`, which chooses a provider, saves its key and exits), and session

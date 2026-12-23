@@ -15,6 +15,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - The model is told your `deny` rules when a session starts, with what a narrower rule
   still allows, so it no longer spends calls on what you refuse. `rune prompt --show`
   prints the list; it is sent to your provider like the rest of the instructions.
+- An editor's model list has the models of every connected provider, the ones used last
+  first, and choosing one of another provider continues the same conversation there. A
+  session opened again goes on with the provider it was on.
 - `rune` opens a session at once, without a provider too. Setting one up is a list
   under the prompt instead of a screen before it. A message typed before that is kept
   and sent once connected, and Escape leaves a working prompt instead of quitting. The

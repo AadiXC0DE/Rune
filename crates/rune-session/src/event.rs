@@ -209,6 +209,9 @@ pub enum SessionEvent {
         model: String,
         /// Selected reasoning effort.
         effort: Effort,
+        /// The provider that serves the model, when the host has several.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
     },
     /// The session was created as a child of another.
     ///
@@ -932,6 +935,7 @@ mod tests {
             SessionEvent::ModelSet {
                 model: "fixture/model".to_owned(),
                 effort: Effort::Max,
+                provider: Some("fixture".to_owned()),
             },
         ];
 

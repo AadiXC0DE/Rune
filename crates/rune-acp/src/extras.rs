@@ -14,9 +14,21 @@ use serde_json::Value;
 use crate::server::ServerConfig;
 
 /// Builds what a session in this folder runs with: the settings, rules and
-/// tools of that folder rather than of the one the server was started in.
+/// tools of that folder rather than of the one the server was started in. The
+/// second argument is the provider a stored session was on, if it says.
 pub type SessionSetup =
-    std::sync::Arc<dyn Fn(&Utf8Path) -> Result<ServerConfig> + Send + Sync + 'static>;
+    std::sync::Arc<dyn Fn(&Utf8Path, Option<&str>) -> Result<ServerConfig> + Send + Sync + 'static>;
+
+/// A model a session can be put on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelChoice {
+    /// The provider that serves it.
+    pub provider: String,
+    /// Its identifier there.
+    pub id: String,
+    /// What a user would choose it by.
+    pub description: Option<String>,
+}
 
 /// Appends an event to the session's log.
 pub type Record = std::sync::Arc<dyn Fn(SessionEvent) -> Result<()> + Send + Sync + 'static>;
@@ -100,7 +112,21 @@ pub enum Submitted {
 pub trait Extras: Send + Sync {
     /// What to tell the user when the session opens, such as a setting that is
     /// there and does not apply.
+    /// Each is returned once.
     fn notices(&self) -> Vec<String>;
+
+    /// Adds something to tell the user when the session opens.
+    fn add_notice(&self, notice: String);
+
+    /// The models the session can be put on, of every connected provider, the
+    /// most likely first. Asks no provider.
+    fn models(&self) -> Vec<ModelChoice>;
+
+    /// Builds what the session runs with on a model of another provider. What
+    /// the session holds goes along: running commands, taken from the registry
+    /// of `from`, servers and checkpoints. On an error `from` is as it was.
+    fn move_to(&self, provider: &str, model: &str, from: &mut ServerConfig)
+    -> Result<ServerConfig>;
 
     /// The tools the model is offered before those of the client, the same for
     /// every request of the session.

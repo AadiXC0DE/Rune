@@ -8,15 +8,17 @@ use std::time::Duration;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use rune_acp::ServerConfig;
-use rune_acp::extras::{AskedCall, Extras, OwnCommand, Record, Settled, Submitted, TurnScope};
+use rune_acp::extras::{
+    AskedCall, Extras, ModelChoice, OwnCommand, Record, Settled, Submitted, TurnScope,
+};
 use rune_agent::History;
 use rune_agent::turn::{
     Appendix, CallResult, Event, Host, PostToolEffect, PreToolOutcome, PreparedCall,
 };
 use rune_context::mcp::Client;
 use rune_core::budget::LimitName;
-use rune_core::config::{Hook, HookEvent, PermissionMode, Settings};
-use rune_core::error::Result;
+use rune_core::config::{Hook, HookEvent, PermissionMode, Settings, provider_key};
+use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::Paths;
 use rune_net::message::ToolSpec;
 use rune_policy::decision::Outcome;
@@ -25,19 +27,70 @@ use serde_json::Value;
 
 use crate::auto_review::{AutoReview, Keeper, Left, OpenCall};
 use crate::checkpoint::{Checkpoints, RestoreAsk};
+use crate::connect_flow::selection;
+use crate::connections::Connections;
 use crate::hooks::{self, Detached, Envelope, EventHooks, PromptOutcome, ToolHooks};
 use crate::live_prompt::LivePrompt;
-use crate::provider_setup::CompatSource;
+use crate::provider_setup::{CompatSource, Selection};
 
-/// Builds what a session in `workspace` runs with, from settings loaded there.
-///
-/// Without `starts_servers` no MCP server is started: the connection itself
-/// needs a configuration too, and calls nothing.
+/// Loads the settings of a folder: as they are written, or on the connection
+/// that was chosen.
+pub type Load = Arc<dyn Fn(&Utf8Path, Option<&Selection>) -> Result<Settings> + Send + Sync>;
+
+/// What a configuration is for.
+pub enum Start<'a> {
+    /// The connection itself, which calls nothing and so starts no server.
+    Connection,
+    /// A session, with what loads the settings of another connection.
+    Session(&'a Load),
+    /// The same session on another connection, with what it has now.
+    Moved(&'a EditorSession),
+}
+
+/// Builds what a session in `workspace` runs with, on `provider` when the session
+/// was there before and it is still connected.
+pub fn open(
+    load: &Load,
+    paths: &Paths,
+    workspace: &Utf8Path,
+    provider: Option<&str>,
+) -> Result<ServerConfig> {
+    let mut settings = load(workspace, None)?;
+    let mut missing = None;
+    if let Some(provider) = provider.filter(|name| *name != provider_key(&settings.provider)) {
+        match connected(&settings, paths, provider) {
+            Some(target) => {
+                let model = Some(target.model.clone()).filter(|model| !model.is_empty());
+                settings = load(workspace, Some(&selection(&target, model)))?;
+            }
+            None => missing = Some(provider),
+        }
+    }
+    let config = configure(&settings, paths, workspace, &Start::Session(load))?;
+    if let (Some(provider), Some(extras)) = (missing, &config.extras) {
+        extras.add_notice(format!(
+            "this session was on {provider}, which is not connected now; it goes on with {} on {}",
+            settings.model,
+            provider_key(&settings.provider)
+        ));
+    }
+    Ok(config)
+}
+
+/// The settings of another provider that can be used now.
+fn connected(settings: &Settings, paths: &Paths, name: &str) -> Option<Settings> {
+    Connections::load(paths)
+        .others(settings, paths)
+        .into_iter()
+        .find(|target| provider_key(&target.provider) == name)
+}
+
+/// Builds a configuration from settings loaded for `workspace`.
 pub fn configure(
     settings: &Settings,
     paths: &Paths,
     workspace: &Utf8Path,
-    starts_servers: bool,
+    start: &Start<'_>,
 ) -> Result<ServerConfig> {
     let endpoint = crate::provider_setup::configured_endpoint(settings, paths)?;
     let dialect = match settings.provider.dialect() {
@@ -49,6 +102,8 @@ pub fn configure(
     let helper_usage = crate::helper_usage::HelperUsage::default();
     let mut command_tools = crate::command_tools::load(settings, paths, workspace);
     let mut settings = settings.clone();
+    let moved = matches!(start, Start::Moved(_));
+    let left_behind = crate::connections::keep_served_helpers(&mut settings, paths, moved);
     settings.read_only_tools = command_tools.read_only_names();
     // Checked here, so a bad rule stops the session from opening, not a turn.
     let rules = crate::permissions::validated(&settings)?;
@@ -61,35 +116,50 @@ pub fn configure(
         &helper_usage,
         &mut command_tools,
     )?;
-    let mut notices = command_tools.notices();
-    notices.extend(crate::session::unapproved_project_rules(&settings));
-    // Approved project hooks run after the user's hooks of the same event.
-    let project_hooks = crate::project_trust::session_hooks(paths, workspace)?;
-    notices.extend(project_hooks.warnings());
-    let mut hooks = settings.hooks.clone();
-    hooks.extend(project_hooks.hooks);
+    let mut notices = left_behind;
+    let hooks = if let Start::Moved(from) = start {
+        from.hooks.clone()
+    } else {
+        notices.extend(command_tools.notices());
+        notices.extend(crate::session::unapproved_project_rules(&settings));
+        // Approved project hooks run after the user's hooks of the same event.
+        let project_hooks = crate::project_trust::session_hooks(paths, workspace)?;
+        notices.extend(project_hooks.warnings());
+        let mut hooks = settings.hooks.clone();
+        hooks.extend(project_hooks.hooks);
+        hooks
+    };
     let mode_settings = settings.clone();
     let compat = CompatSource::from_settings(&settings);
     // A server that fails once the session runs is told of at the next turn.
-    let late: Arc<Mutex<Vec<String>>> = Arc::default();
-    let connection = if starts_servers {
-        let late = Arc::clone(&late);
-        crate::mcp::connect_interactive(
-            &settings,
-            paths,
-            workspace,
-            Box::new(move |warning| lock(&late).push(warning)),
-        )?
-    } else {
-        None
-    };
+    let mut late: Arc<Mutex<Vec<String>>> = Arc::default();
     let mut servers = None;
+    let load = match start {
+        Start::Connection => None,
+        Start::Session(load) => {
+            let late = Arc::clone(&late);
+            let connection = crate::mcp::connect_interactive(
+                &settings,
+                paths,
+                workspace,
+                Box::new(move |warning| lock(&late).push(warning)),
+            )?;
+            if let Some(connection) = connection {
+                notices.extend(connection.warnings);
+                servers = Some(connection.client);
+            }
+            Some(Arc::clone(load))
+        }
+        Start::Moved(from) => {
+            late = Arc::clone(&from.late);
+            servers.clone_from(&from.servers);
+            from.load.clone()
+        }
+    };
     let mut direct = None;
-    if let Some(connection) = connection {
-        notices.extend(connection.warnings);
-        servers = Some(Arc::clone(&connection.client));
+    if let Some(client) = &servers {
         direct = crate::mcp::attach(
-            connection.client,
+            Arc::clone(client),
             &settings,
             &mut registry,
             catalog,
@@ -117,14 +187,22 @@ pub fn configure(
         &mut tools,
         profile.and_then(|profile| profile.tools.as_deref()),
     );
+    let (checkpoints, news) = match start {
+        Start::Moved(from) => (from.checkpoints(), std::mem::take(&mut *lock(&from.news))),
+        _ => (None, Vec::new()),
+    };
+    if !matches!(start, Start::Connection) {
+        crate::connections::remember(paths, &settings);
+    }
     let session = EditorSession {
+        load,
         prompt,
         tools,
         compat,
         review,
-        checkpoints: Mutex::default(),
+        checkpoints: Mutex::new(checkpoints),
         waited: AtomicU64::default(),
-        news: Mutex::default(),
+        news: Mutex::new(news),
         paths: paths.clone(),
         settings: settings.clone(),
         hooks,
@@ -135,7 +213,7 @@ pub fn configure(
         servers,
         direct,
         late,
-        notices,
+        notices: Mutex::new(notices),
         profile: profile.and_then(crate::agent_profiles::instructions_block),
     };
 
@@ -145,6 +223,7 @@ pub fn configure(
         endpoint,
         dialect,
         model: settings.model.clone(),
+        provider: Some(provider_key(&settings.provider)),
         instructions: String::new(),
         instruction_loader: None,
         registry,
@@ -182,7 +261,10 @@ pub fn configure(
 }
 
 /// The parts of one editor session that come from the terminal's own code.
-struct EditorSession {
+pub struct EditorSession {
+    /// Loads the settings of another connection; the connection's own
+    /// configuration has none.
+    load: Option<Load>,
     /// Runs `subagent` calls.
     subagent: Arc<crate::subagent::Bridge>,
     /// The configured MCP servers of the session.
@@ -191,8 +273,8 @@ struct EditorSession {
     direct: Option<Arc<Client>>,
     /// What went wrong meanwhile and was not said yet.
     late: Arc<Mutex<Vec<String>>>,
-    /// What is said when the session opens.
-    notices: Vec<String>,
+    /// What is said when the session opens or moves.
+    notices: Mutex<Vec<String>>,
     /// What every request opens with.
     prompt: LivePrompt,
     tools: Vec<ToolSpec>,
@@ -218,6 +300,10 @@ struct EditorSession {
     /// Longest text a hook may put in place of a result.
     max_result_bytes: usize,
 }
+
+/// Models of one provider offered in an editor's list. A gateway has several
+/// hundred; the ones used last come first whatever their place in the list.
+const OFFERED_MODELS: usize = 200;
 
 /// Longest a changing tool call waits for the snapshot of the turn's start.
 const CHECKPOINT_WAIT: Duration = Duration::from_secs(5);
@@ -332,7 +418,79 @@ fn warn_on_stderr(message: &str) {
 
 impl Extras for EditorSession {
     fn notices(&self) -> Vec<String> {
-        self.notices.clone()
+        std::mem::take(&mut *lock(&self.notices))
+    }
+
+    fn add_notice(&self, notice: String) {
+        lock(&self.notices).push(notice);
+    }
+
+    fn models(&self) -> Vec<ModelChoice> {
+        let connections = Connections::load(&self.paths);
+        let connected: Vec<String> = std::iter::once(&self.settings)
+            .chain(&connections.others(&self.settings, &self.paths))
+            .map(|settings| provider_key(&settings.provider))
+            .collect();
+        let used = connections
+            .used()
+            .iter()
+            .filter(|used| connected.contains(&used.provider))
+            .map(|used| (used.provider.clone(), used.model.clone()));
+        let listed = connected.iter().flat_map(|provider| {
+            let models = connections.models(provider).iter().take(OFFERED_MODELS);
+            models.map(move |model| (provider.clone(), model.id.clone()))
+        });
+        let mut choices: Vec<ModelChoice> = Vec::new();
+        for (provider, id) in used.chain(listed) {
+            if choices
+                .iter()
+                .any(|known| known.provider == provider && known.id == id)
+            {
+                continue;
+            }
+            let description = connections
+                .models(&provider)
+                .iter()
+                .find(|model| model.id == id)
+                .and_then(|model| model.context_window)
+                .map(|window| format!("{} context", rune_term::footer::format_tokens(window)));
+            choices.push(ModelChoice {
+                provider,
+                id,
+                description,
+            });
+        }
+        choices
+    }
+
+    fn move_to(
+        &self,
+        provider: &str,
+        model: &str,
+        from: &mut ServerConfig,
+    ) -> Result<ServerConfig> {
+        let (Some(load), Some(target)) =
+            (&self.load, connected(&self.settings, &self.paths, provider))
+        else {
+            return Err(RuneError::new(
+                ErrorCode::NotFound,
+                format!("{provider} is not connected"),
+            )
+            .with_hint(format!("run rune connect {provider}")));
+        };
+        let settings = load(
+            &self.workspace,
+            Some(&selection(&target, Some(model.to_owned()))),
+        )?;
+        let mut next = configure(&settings, &self.paths, &self.workspace, &Start::Moved(self))?;
+        // The shell holds the commands still running.
+        if let Some(shell) = from.registry.take("shell") {
+            next.registry.replace(shell);
+        }
+        // The key left behind is as secret as before, and commands may still
+        // print it.
+        rune_net::redact::remember_secret(&from.endpoint.credential);
+        Ok(next)
     }
 
     fn tools(&self) -> Vec<ToolSpec> {

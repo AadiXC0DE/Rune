@@ -25,6 +25,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use camino::{Utf8Path, Utf8PathBuf};
+use rune_agent::earlier::Earlier;
 use rune_agent::history::History;
 use rune_agent::steering::{Cancellation, SteeringQueue};
 use rune_agent::turn::{self, Event, Host, PLAN_MODE_NOTE, StopReason, run_turn};
@@ -49,14 +50,16 @@ use rune_tools::contract::{ExecutionContext, ToolOutput};
 use rune_tools::workspace::FileLimits;
 use serde_json::{Value, json};
 
-use crate::extras::{AskedCall, Extras, Record, SessionSetup, Settled, Submitted, TurnScope};
+use crate::extras::{
+    AskedCall, Extras, ModelChoice, Record, SessionSetup, Settled, Submitted, TurnScope,
+};
 use crate::jsonrpc::{FrameError, Id, Message, Request, Response, RpcError, Writer};
 use crate::models::{ModelProfile, Models, RequestSettings};
 use crate::prompt::{Prompt, SessionImages};
 use crate::session::{
     Defaults, HostTool, SessionConfig, Sessions, available_commands_update, config_options,
-    current_mode_update, kind_for_name, message_chunk, modes, plan_update, text_block, tool_call,
-    tool_call_update, tool_title, usage_update,
+    current_mode_update, kind_for_name, message_chunk, modes, plan_update, split_model, text_block,
+    tool_call, tool_call_update, tool_title, usage_update,
 };
 
 /// Protocol version this server speaks.
@@ -165,6 +168,8 @@ pub struct ServerConfig {
     pub dialect: Dialect,
     /// Model used unless a session overrides it.
     pub model: String,
+    /// The provider's name, when sessions can move between several.
+    pub provider: Option<String>,
     /// Host instructions for every turn, independent of the session workspace.
     pub instructions: String,
     /// Optional loader for project instructions and skills at the session cwd.
@@ -267,6 +272,7 @@ impl ServerConfig {
             endpoint,
             dialect: Dialect::default(),
             model,
+            provider: None,
             instructions,
             instruction_loader: None,
             registry,
@@ -790,7 +796,7 @@ impl<W: Write + Send + 'static> Server<W> {
             .map_or_else(|| self.config.workspace.clone(), Utf8PathBuf::from);
         require_absolute(&workspace, "cwd")?;
         let mcp = crate::mcp::connect(params, &self.config.limits)?;
-        let setup = self.setup_in(&workspace)?;
+        let setup = self.setup_in(&workspace, None)?;
         let host_tools = host_tools(&setup, params, mcp.as_deref())?;
         let mut sessions = self.lock_sessions()?;
         let id = sessions
@@ -806,7 +812,7 @@ impl<W: Write + Send + 'static> Server<W> {
         let opened = json!({
             "sessionId": id,
             "modes": modes(session.config()),
-            "configOptions": config_options(session.config()),
+            "configOptions": setup.options(session.config()),
         });
         drop(sessions);
         self.keep_setup(&id, &setup, false);
@@ -864,9 +870,13 @@ impl<W: Write + Send + 'static> Server<W> {
 
     /// Builds the setup of a session in `workspace`, before anything is locked:
     /// it reads files and may start servers.
-    fn setup_in(&self, workspace: &Utf8Path) -> std::result::Result<Arc<Setup>, RpcError> {
+    fn setup_in(
+        &self,
+        workspace: &Utf8Path,
+        provider: Option<&str>,
+    ) -> std::result::Result<Arc<Setup>, RpcError> {
         match &self.config.session_setup {
-            Some(build) => build(workspace)
+            Some(build) => build(workspace, provider)
                 .map(|config| Arc::new(Setup::new(config)))
                 .map_err(|err| RpcError::from_rune(&err)),
             None => Ok(Arc::clone(&self.config)),
@@ -883,8 +893,11 @@ impl<W: Write + Send + 'static> Server<W> {
         if let Some(setup) = open {
             return Ok(setup);
         }
-        let stored = self.lock_sessions()?.stored_workspace(id);
-        self.setup_in(stored.as_deref().unwrap_or(&self.config.workspace))
+        let (stored, provider) = self.lock_sessions()?.stored(id);
+        self.setup_in(
+            stored.as_deref().unwrap_or(&self.config.workspace),
+            provider.as_deref(),
+        )
     }
 
     /// Returns what a session runs with.
@@ -981,11 +994,12 @@ impl<W: Write + Send + 'static> Server<W> {
 
     /// Renders the modes and configuration options of an open session.
     fn session_state(&self, id: &str) -> std::result::Result<Value, RpcError> {
+        let setup = self.setup(id);
         let sessions = self.lock_sessions()?;
         let session = sessions.get(id).map_err(|err| RpcError::from_rune(&err))?;
         Ok(json!({
             "modes": modes(session.config()),
-            "configOptions": config_options(session.config()),
+            "configOptions": setup.options(session.config()),
         }))
     }
 
@@ -1033,13 +1047,75 @@ impl<W: Write + Send + 'static> Server<W> {
     fn set_config_option(&self, params: &Value) -> std::result::Result<Value, RpcError> {
         let id = string_field(params, "sessionId")?;
         let option = string_field(params, "configId")?;
-        let value = string_field(params, "value")?;
+        let mut value = string_field(params, "value")?;
+        let setup = self.setup(&id);
+        if option == "model" {
+            let choices = setup.choices();
+            let (provider, model) = split_model(&value, &choices);
+            // The earlier model can still read all of a conversation that is too
+            // long for the next one.
+            self.lock_sessions()?
+                .leave_model(&id, |config, images| setup.earlier(config, images));
+            if let Some(provider) = provider.filter(|name| setup.provider.as_deref() != Some(name))
+            {
+                drop(setup);
+                self.move_session(&id, provider, model)?;
+                let state = self.session_state(&id)?;
+                self.say_notices(&id);
+                return Ok(json!({ "configOptions": state["configOptions"] }));
+            }
+            value = model.to_owned();
+        }
         let mut sessions = self.lock_sessions()?;
         sessions
             .set_config_option(&id, &option, &value)
             .map_err(|err| RpcError::from_rune(&err))?;
         let session = sessions.get(&id).map_err(|err| RpcError::from_rune(&err))?;
-        Ok(json!({ "configOptions": config_options(session.config()) }))
+        Ok(json!({ "configOptions": setup.options(session.config()) }))
+    }
+
+    /// Puts a session on a model of another provider. The conversation, its log
+    /// and what the session holds stay.
+    fn move_session(
+        &self,
+        id: &str,
+        provider: &str,
+        model: &str,
+    ) -> std::result::Result<(), RpcError> {
+        let busy = || {
+            RpcError::invalid_request(format!(
+                "session `{id}` has a turn running; choose a model of another provider once it ends"
+            ))
+            .with_data(json!({"code": "turn_running"}))
+        };
+        let waiting = self.active.lock().map_or(true, |active| {
+            active.session.as_deref() == Some(id)
+                || active.queue.iter().any(|queued| queued.session == id)
+        });
+        if waiting {
+            return Err(busy());
+        }
+        {
+            let mut setups = self
+                .setups
+                .lock()
+                .map_err(|_| RpcError::internal("the session state is unavailable"))?;
+            let slot = setups
+                .get_mut(id)
+                .ok_or_else(|| RpcError::from_rune(&crate::session::unknown_session(id)))?;
+            // Nothing else holds it between two turns.
+            let setup = Arc::get_mut(slot).ok_or_else(busy)?;
+            let Some(extras) = setup.config.extras.clone() else {
+                return Err(RpcError::internal("the session has no other provider"));
+            };
+            let next = extras
+                .move_to(provider, model, &mut setup.config)
+                .map_err(|err| RpcError::from_rune(&err))?;
+            *slot = Arc::new(Setup::new(next));
+        }
+        self.lock_sessions()?
+            .move_model(id, provider, model)
+            .map_err(|err| RpcError::from_rune(&err))
     }
 
     /// Answers `session/set_mode`, and announces the mode now in force.
@@ -1177,12 +1253,15 @@ impl<W: Write + Send + 'static> Server<W> {
             ))
             .with_data(json!({"code": "turn_running"})));
         }
-        let workspace = {
+        let (workspace, provider) = {
             let sessions = self.lock_sessions()?;
             let session = sessions.get(&id).map_err(|err| RpcError::from_rune(&err))?;
-            session.workspace().to_owned()
+            (
+                session.workspace().to_owned(),
+                session.config().provider.clone(),
+            )
         };
-        let setup = self.setup_in(&workspace)?;
+        let setup = self.setup_in(&workspace, provider.as_deref())?;
         let mut sessions = self.lock_sessions()?;
         let forked = sessions
             .fork_from(&setup.defaults(), &id)
@@ -1193,7 +1272,7 @@ impl<W: Write + Send + 'static> Server<W> {
         let opened = json!({
             "sessionId": forked,
             "modes": modes(session.config()),
-            "configOptions": config_options(session.config()),
+            "configOptions": setup.options(session.config()),
         });
         drop(sessions);
         self.keep_setup(&forked, &setup, true);
@@ -1502,6 +1581,7 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
         context_window: AtomicU64::new(setup.context_window(&snapshot.config.model)),
         profile: setup.profile(&snapshot.config.model),
         cache_key: snapshot.cache_key,
+        earlier: snapshot.earlier,
         config: snapshot.config.clone(),
         rules: Mutex::new(snapshot.rules),
         context: snapshot
@@ -1708,9 +1788,40 @@ impl Setup {
 
     /// What a session of this setup starts from.
     fn defaults(&self) -> Defaults {
+        let mut config = SessionConfig::new(self.model.clone(), self.effort, self.mode);
+        config.provider.clone_from(&self.provider);
         Defaults {
-            config: SessionConfig::new(self.model.clone(), self.effort, self.mode),
+            config,
             roots: self.additional_roots.clone(),
+        }
+    }
+
+    /// The models a session of this setup can be put on.
+    fn choices(&self) -> Vec<ModelChoice> {
+        self.extras
+            .as_ref()
+            .map(|extras| extras.models())
+            .unwrap_or_default()
+    }
+
+    fn options(&self, config: &SessionConfig) -> Value {
+        config_options(config, &self.choices())
+    }
+
+    /// The model a session is on, for the summary that lets it leave.
+    fn earlier(&self, config: &SessionConfig, images: &Arc<SessionImages>) -> Earlier {
+        let profile = self.profile(&config.model);
+        Earlier {
+            dialect: Box::new(WithImages {
+                dialect: self.dialect.provider(),
+                images: Arc::clone(images),
+            }),
+            endpoint: self.endpoint.clone(),
+            effort: profile.effort(config.effort),
+            compat: (profile.endpoint, profile.traits),
+            context_window: profile.context_window,
+            max_output: profile.max_output,
+            model: config.model.clone(),
         }
     }
 
@@ -1880,6 +1991,8 @@ struct TurnHost<W: Write + Send + 'static> {
     profile: ModelProfile,
     /// The key that routes the session's requests to the same cache.
     cache_key: Arc<OnceLock<String>>,
+    /// The model that held the conversation until this one was chosen.
+    earlier: Arc<Mutex<Option<Earlier>>>,
     rules: Mutex<RuleSet>,
     context: ExecutionContext,
     cancellation: Cancellation,
@@ -2267,6 +2380,11 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
             || rune_agent::compaction::Window(self.window()),
             rune_agent::compaction::ServedWindow::to_fit,
         );
+        let earlier = self.earlier.lock().map_or(None, |mut slot| slot.take());
+        if let Some(earlier) = earlier {
+            rune_agent::earlier::make_room(history, plan, self, client, window, &earlier)?;
+            self.images.hydrate(plan);
+        }
         if rune_agent::compaction::auto_compact(history, plan, self, client, window)
             .map_err(|err| match &served {
                 Some(served) => served.explain(err),

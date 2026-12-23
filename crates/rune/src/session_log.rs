@@ -2850,6 +2850,7 @@ mod tests {
                 .append(SessionEvent::ModelSet {
                     model: model.to_owned(),
                     effort: rune_core::config::Effort::Max,
+                    provider: None,
                 })
                 .expect("model");
         }

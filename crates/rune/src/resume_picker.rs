@@ -365,6 +365,7 @@ mod tests {
         events.push(SessionEvent::ModelSet {
             model: "fixture-model".to_owned(),
             effort: rune_core::config::Effort::Max,
+            provider: None,
         });
         let (_dir, paths, _) = stored(events);
         let mut listed = rows(&paths, None);
