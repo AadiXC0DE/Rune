@@ -352,7 +352,7 @@ fn render_context(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::render_status;
+    use crate::session::status::render_status;
     use crate::session::test_support::test_host;
 
     #[test]

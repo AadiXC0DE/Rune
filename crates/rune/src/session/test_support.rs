@@ -28,10 +28,9 @@ use super::context_meter::Meter;
 use super::costs::{Costs, Totals};
 use super::plan_block::PlanBlock;
 use super::screen::{LiveSink, Screen};
+use super::status::SessionInfo;
 use super::stream::{ReasoningMode, Stream};
-use super::{
-    FrozenObjective, SessionHost, SessionInfo, TerminalQuestions, request_estimate, setup,
-};
+use super::{FrozenObjective, SessionHost, TerminalQuestions, request_estimate, setup};
 use crate::auto_review::AutoReview;
 use crate::context_watch;
 

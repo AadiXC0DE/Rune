@@ -10,7 +10,8 @@ use rune_net::cost::{Cost, Tally};
 use rune_session::usage::HelperKind;
 use rune_term::footer;
 
-use super::{SessionHost, SessionInfo, lock_value, spending};
+use super::status::SessionInfo;
+use super::{SessionHost, lock_value, spending};
 
 /// What this session used and spent, and where it stops.
 #[derive(Default)]
