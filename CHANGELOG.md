@@ -62,6 +62,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
   Qwen models OpenRouter caches only on request. What OpenRouter and OpenCode say they
   charged is the cost Rune shows, records and holds `--max-cost` to, instead of an estimate,
   also before a price list has been fetched.
+- `rune config set models.<provider>.context_window 128000` gives the model of that provider
+  its window, and `get` and `unset` take the key too. `128k`, `0` and `128` are refused with
+  how to write it. `rune config set context_window` says which key to use.
 
 #### What commands may do
 

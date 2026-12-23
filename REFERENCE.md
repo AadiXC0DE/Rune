@@ -787,6 +787,10 @@ context_window = 2000000
 ```
 
 A bare identifier still works for a model whose window the endpoint reports.
+`rune config set models.opencode-go.context_window 2000000` writes that line for the model
+the entry names, `rune config unset` takes it out and `rune config get` prints it. It takes
+a whole number of tokens from 1,000 to 100,000,000.
+
 `context_window` must be greater than zero. A zero value is ignored with an
 `invalid_field` diagnostic naming `models.<provider>.context_window`; the session
 uses the endpoint's reported capacity or the default 128000-token window.

@@ -2847,6 +2847,108 @@ fn config_set_edits_one_line_and_keeps_the_rest() {
 }
 
 #[test]
+fn config_set_gives_a_model_its_window() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let root = camino::Utf8Path::from_path(dir.path()).expect("utf8");
+    let path = root.join("custom/config.toml");
+    let key = "models.ollama.context_window";
+    // The model is named alone, in a table, and with a window already.
+    for (before, after) in [
+        (
+            "# mine
+[models]
+ollama = \"qwen3:8b\"
+groq = \"m\"
+",
+            "# mine
+[models]
+ollama = { context_window = 64000, id = \"qwen3:8b\" }
+groq = \"m\"
+",
+        ),
+        (
+            "[models.ollama]
+id = \"qwen3:8b\" # small
+
+[limits]
+list_entries = 5
+",
+            "[models.ollama]
+id = \"qwen3:8b\" # small
+context_window = 64000
+
+[limits]
+list_entries = 5
+",
+        ),
+        (
+            "[models.ollama]
+id = \"qwen3:8b\"
+context_window = 9000
+",
+            "[models.ollama]
+id = \"qwen3:8b\"
+context_window = 64000
+",
+        ),
+    ] {
+        private_file(&path, before);
+        let out = config_command(root, &path, &["set", key, "64_000"]);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!(
+                "set {key} = 64000 in {path}
+"
+            )
+        );
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), after);
+        let got = config_command(root, &path, &["get", key]);
+        assert_eq!(
+            String::from_utf8_lossy(&got.stdout),
+            "64000
+",
+            "{got:?}"
+        );
+    }
+
+    let kept = std::fs::read_to_string(&path).expect("read");
+    for (arguments, says) in [
+        (&["set", key, "128k"][..], "write it out: 128000, not 128k"),
+        (&["set", key, "0"], "from 1000 to 100000000"),
+        (&["set", key, "1.5"], "from 1000 to 100000000"),
+        (&["set", key, "128"], "from 1000 to 100000000"),
+        (&["set", key, "99999999999999999999"], "from 1000 to"),
+        (
+            &["set", "models.groq.context_window", "64000"],
+            "names no model for groq",
+        ),
+        (
+            &["set", "context_window", "64000"],
+            "rune config set models.<provider>.context_window",
+        ),
+        (&["get", "models.groq.context_window"], "is not set"),
+    ] {
+        let refused = config_command(root, &path, arguments);
+        assert!(!refused.status.success(), "{arguments:?}: {refused:?}");
+        let said = String::from_utf8_lossy(&refused.stderr);
+        assert!(said.contains(says), "{arguments:?}: {said}");
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), kept);
+    }
+
+    let out = config_command(root, &path, &["unset", key]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("read"),
+        "[models.ollama]
+id = \"qwen3:8b\"
+"
+    );
+    let again = config_command(root, &path, &["unset", key]);
+    assert!(!again.status.success(), "{again:?}");
+}
+
+#[test]
 fn config_set_inserts_before_the_first_table() {
     let dir = tempfile::TempDir::new().expect("tempdir");
     let root = camino::Utf8Path::from_path(dir.path()).expect("utf8");

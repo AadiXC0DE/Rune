@@ -3444,6 +3444,14 @@ fn run_config_action(
         },
         "set" | "unset" => {
             let key = argument(1, "key")?;
+            if let Some(provider) = config_edit::window_of(key) {
+                let value = (action == "set")
+                    .then(|| argument(2, "value"))
+                    .transpose()?;
+                let line = config_edit::set_window(&user, &provider, value)?;
+                println!("{action} {line} in {user}");
+                return Ok(ExitCode::from(EXIT_OK));
+            }
             if !config::USER_KEYS.contains(&key) {
                 return unknown(&config_edit::unknown_setting(
                     key,
