@@ -4,8 +4,7 @@
 //! line typed while a turn is running is queued rather than refused, which is
 //! what makes the shell usable while the model is working.
 
-use std::collections::BTreeMap;
-use std::io::{BufRead, IsTerminal as _, Write as _};
+use std::io::Write as _;
 use std::sync::{Arc, Mutex};
 
 use camino::{Utf8Path, Utf8PathBuf};
@@ -13,7 +12,6 @@ use rune_agent::history::History;
 use rune_agent::steering::{Cancellation, SteeringQueue};
 use rune_agent::turn::{self, Event, Host, PLAN_MODE_NOTE, StopReason};
 use rune_context::mcp::Client as McpClient;
-use rune_context::prompt;
 use rune_core::budget::BudgetSet;
 use rune_core::config::{AutoUpgrade, Effort, PermissionMode, Settings};
 use rune_core::error::{ErrorCode, Result, RuneError};
@@ -25,9 +23,8 @@ use rune_net::transport::Endpoint;
 use rune_policy::rules::RuleSet;
 use rune_term::footer::{ProviderRetry, StatusField, UiState};
 use rune_term::notify::Channel;
-use rune_term::probe::TerminalEnv;
 use rune_term::shell::{Action, ExitReason, Input, InputSource, Shell};
-use rune_term::theme::{ColorDepth, Slot, Theme, detect_depth};
+use rune_term::theme::{ColorDepth, Slot, Theme};
 use rune_term::transcript::{self, Entry};
 use rune_tools::ask_user::Answerer;
 use rune_tools::contract::{ExecutionContext, ToolOutput};
@@ -35,28 +32,27 @@ use rune_tools::registry::Registry;
 
 use crate::auto_review::AutoReview;
 use crate::checkpoint::RestoreAsk;
-use crate::context_watch;
 use crate::parts::{self, Parts, Place};
 use crate::session_log::{self, Recorder};
 use approval::Approvals;
 use background::{choose_task, task_list};
-use calls::{Calls, hyperlinks_enabled};
+use calls::Calls;
 use commands::{
     GOAL_JUDGE_USAGE, Handled, INIT_PROMPT, Step, TurnCommands, handle_command, report,
 };
 use compaction::{compact_history, preview_compaction};
 use completing::{command_candidates, expand_into_draft};
-use composer::{Drafts, attach_image_command, await_submission, prompt_marker};
+use composer::{Drafts, attach_image_command, await_submission};
 use context_meter::{Meter, context_view};
-use costs::{Costs, Totals, set_budget};
+use costs::{Costs, set_budget};
 use export::{ExportFormat, copy_command, export_command, export_markdown, last_reply};
 use hooks::SessionEnd;
 use mentions::names_a_file_without_a_mention;
-use models::{TurnModel, resolve_context_window, set_effort};
+use models::{TurnModel, set_effort};
 use permissions::{set_network, set_permissions};
 use pickers::confirm_choice;
-use plan_block::{PLAN_PIN_MIN_HEIGHT, PlanBlock, plan_progress};
-use prefix::{Opening, Prefix};
+use plan_block::{PlanBlock, plan_progress};
+use prefix::Prefix;
 use profile::set_agent;
 use prompt_search::{RecordedPrompts, all_prompts, recorded_prompts};
 use questions::TerminalQuestions;
@@ -64,19 +60,13 @@ use rewind::{
     NOTHING_TO_REWIND, REWIND_HINT_TURNS, RewindAction, RewindChoice, choose_rewind, named_rewind,
     parse_rewind, restore_for_rewind, rewind_list,
 };
-use saved::{
-    CONTINUING_TURN, RESUME_USAGE, adopt_session, interrupted_prompt, open_saved, render_entries,
-    resumed_entries, unfinished_stop,
-};
-use screen::{
-    LiveSink, LockedSink, RowKind, Screen, flush_lines, supports_progress, terminal_height,
-    terminal_width, write_sequence,
-};
+use saved::{CONTINUING_TURN, RESUME_USAGE, adopt_session, open_saved, render_entries};
+use screen::{LiveSink, LockedSink, RowKind, Screen, flush_lines, write_sequence};
 use servers::{mcp_command, mcp_login};
-use status::{git_branch, set_statusline};
-use stream::{ReasoningMode, Stream};
-use text::{error_note, output_lines, shorten, styled};
-use theme::{THEME_USAGE, choose_theme, resolve_theme, set_theme_named};
+use status::set_statusline;
+use stream::Stream;
+use text::{error_note, output_lines, styled};
+use theme::{THEME_USAGE, choose_theme, set_theme_named};
 use turn_report::{
     Recovery, report_failed_turn, report_turn, retain_partial_answer, summary_segments,
     summary_separator,
@@ -86,7 +76,7 @@ use turns::{
     run_turn_steerable,
 };
 use typed::append_memory_note;
-use undo::{Undo, diff_entries, load_preimages, report_undo, start_checkpoints};
+use undo::{Undo, diff_entries, report_undo};
 use viewer::view_text;
 use warming::{Warming, ends_warming};
 
@@ -108,6 +98,7 @@ mod hosts;
 mod mentions;
 mod model_picker;
 mod models;
+mod opening;
 mod permissions;
 mod pickers;
 mod plan_block;
@@ -137,6 +128,7 @@ mod viewer;
 mod warming;
 
 pub(crate) use export::call_subject;
+pub use opening::run;
 pub(crate) use rune_tools::contract::base64_encode;
 pub(crate) use saved::attach_results;
 pub use setup::{can_open_unconnected, prepare_unconnected};
@@ -380,583 +372,6 @@ impl SessionHost {
             }
             self.commit_as(RowKind::Tool, &lines);
         }
-    }
-}
-
-/// Runs an interactive session.
-///
-/// Returns the exit code the process should use.
-pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
-    mut config: SessionConfig,
-    input: R,
-    output: W,
-) -> Result<u8> {
-    // Every width measured from here on, the first frame included, has to agree
-    // with how the terminal draws ambiguous characters.
-    rune_term::width::set_ambiguous_width(config.parts.settings.ambiguous_width);
-    // A console that does not take terminal sequences would print them as
-    // text, so it gets the line interface.
-    #[cfg(windows)]
-    let console_notice: Option<&str> = if !config.accessible
-        && std::io::IsTerminal::is_terminal(&std::io::stdout())
-        && !rune_term::modes::enable_virtual_terminal()
-    {
-        config.accessible = true;
-        Some(CONSOLE_WITHOUT_SEQUENCES)
-    } else {
-        None
-    };
-    #[cfg(not(windows))]
-    let console_notice: Option<&str> = None;
-    let Parts {
-        settings,
-        endpoint,
-        compat,
-        prices,
-        helper_usage,
-        rules,
-        registry,
-        tools,
-        subagent,
-        servers,
-        direct,
-        review,
-        context,
-        notices,
-    } = config.parts;
-    let limits = settings.limits.clone();
-    let model_limits =
-        crate::model_limits::resolve(&settings, &config.paths, &settings.model, None);
-    let checkpoint_notices = config.late;
-    let refusals = crate::permissions::refusals(&settings);
-    let prompt = prompt::base_prompt_with(
-        &config.workspace,
-        &config.paths.config_root,
-        &limits,
-        &prompt::PromptOptions {
-            variant: settings.experiments.prompt,
-            tools: &tool_names(&tools),
-            overlay: Some(compat.resolve(&settings.model).1.prompt_overlay),
-            overlay_switch: settings.experiments.overlay,
-            without_instruction_files: !settings.context,
-            refusals: refusals.as_deref(),
-        },
-    );
-    let instruction_sizes = crate::ask::instruction_sizes(&prompt);
-
-    // A resumed session continues its stored conversation; a new one starts
-    // empty and writes a fresh log.
-    let (recorder, mut history) = if let Some(id) = &config.resume {
-        session_log::load(&config.paths, id)?
-    } else {
-        let id = SessionId::generate();
-        let recorder = Recorder::create(&config.paths, &id)?;
-        // Recorded before the first turn, so the session is attributable to its
-        // workspace even if the run ends immediately.
-        recorder.set_workspace(&config.workspace)?;
-        (recorder, History::new())
-    };
-    // Pins added from here on reach the model as updates, not in the prefix.
-    history.freeze_pins();
-    let results_notice = attach_results(&mut history, &config.paths, &recorder.id());
-    let takeover_notice = recorder.takeover_notice();
-
-    // Opened once. A history that failed to load is not fatal: recall is a
-    // convenience, and losing it must not cost the session.
-    let history_file = crate::prompt_history::History::open(&config.paths).ok();
-
-    // Discovered once, because a command file that changes mid-session would
-    // otherwise make an invocation mean two different things.
-    let commands =
-        rune_context::commands::discover(&config.workspace, &Paths::from_process().config_root)
-            .unwrap_or_default();
-
-    // Read before raw mode, so a bad file stops the start on a plain terminal.
-    let keymap = crate::keys_file::load(&config.paths.keys_file())?;
-
-    // Enable raw input before announcing the session. Otherwise input sent in
-    // response to the banner can have its Enter translated by canonical mode
-    // before the key reader starts, leaving a complete prompt unsubmitted.
-    let mut reader = if config.accessible {
-        rune_term::input::KeyReader::line_mode()
-    } else {
-        rune_term::input::KeyReader::new()
-    };
-    if let Some(keymap) = keymap {
-        reader.set_keymap(keymap);
-    }
-    let keyed = reader.is_active();
-    rune_term::modes::before_exit(rune_exec::session::end_all);
-
-    let probe = rune_term::probe::run(
-        TerminalEnv::from_lookup(|k| std::env::var(k).ok()),
-        keyed && !config.accessible && std::env::var("RUNE_NO_PROBE").as_deref() != Ok("1"),
-    );
-    reader.type_ahead(&probe.typed);
-    rune_term::modes::push_keyboard(probe.caps.key_protocol());
-    if probe.ran {
-        rune_term::modes::enable_focus();
-    }
-
-    // Resolved before the host literal because the registry is moved into it,
-    // and because the reasoning lane's colour has to be read off the theme
-    // before the theme itself moves into the host.
-    let (theme, theme_warning) = resolve_theme(
-        &settings,
-        &config.paths,
-        rune_term::theme::terminal_is_light(&probe.caps),
-    );
-    let depth = detect_depth(&settings.color, std::io::stdout().is_terminal(), |key| {
-        std::env::var(key).ok()
-    });
-    let reasoning_escape = theme.sgr(Slot::Dim, depth);
-
-    let session_images = crate::attachments::SessionImages::default();
-
-    let (initial_context, context_source) = recorder.resumed_context();
-    let (transcript, initial_totals, interrupted, unfinished) = if let Some(id) = &config.resume {
-        let state = session_log::inspect(&config.paths, id)?;
-        (
-            resumed_entries(&history, &state),
-            Totals::from_saved(&state),
-            interrupted_prompt(&state),
-            unfinished_stop(&state, &history),
-        )
-    } else {
-        (Vec::new(), Totals::default(), None, None)
-    };
-    let session_id = recorder.id();
-    let recorder = Arc::new(Mutex::new(recorder));
-    let (checkpoints, no_repository) = start_checkpoints(
-        &config.paths,
-        &config.workspace,
-        settings.checkpoints,
-        session_id.as_str(),
-        &recorder,
-        &checkpoint_notices,
-    );
-    if let Some(checkpoints) = &checkpoints {
-        checkpoints.prepare();
-    }
-    // Without a repository the edit pre-images are kept on disk instead, so
-    // `/undo` still works after a restart.
-    // A resumed session can undo the turns it ran before, so its timeline is
-    // rebuilt from the checkpoints and restores its log holds.
-    if let (Some(checkpoints), Some(id)) = (&checkpoints, &config.resume) {
-        checkpoints.follow_log(&config.paths, id, false);
-    }
-    let (preimage_dir, preimage_count, resumed_undo) = if no_repository {
-        let dir = config.paths.session_dir(&session_id).join("preimages");
-        let loaded = load_preimages(&dir);
-        if let Ok(mut notices) = checkpoint_notices.lock() {
-            notices.extend(loaded.notices);
-        }
-        (Some(dir), loaded.count, loaded.undo)
-    } else {
-        (None, 0, BTreeMap::new())
-    };
-    let live_tail = Arc::new(Mutex::new(Vec::new()));
-    let context = context.with_live_tail(Arc::clone(&live_tail));
-    // A resumed session with the same provider and model opens with the
-    // instructions and tools it was started with, so the provider's cached
-    // prefix still applies; changes on disk since reach it as updates.
-    let saved_prefix = config.resume.as_ref().and_then(|id| {
-        crate::session_prefix::load(&config.paths, id).filter(|saved| {
-            saved.fits(settings.provider.as_str(), &settings.model, |name| {
-                tools.iter().any(|tool| tool.name == name) || registry.get(name).is_some()
-            })
-        })
-    });
-    let reuse_prefix = saved_prefix.is_some();
-    let (opening, tools) = match saved_prefix {
-        Some(saved) => (
-            Opening {
-                mapped: prompt::MappedInstructions::built(format!(
-                    "{}{}",
-                    saved.instructions, saved.map
-                )),
-                watched: context_watch::Watched::seeded(
-                    &saved.instruction_files,
-                    saved.skills,
-                    saved.test_command,
-                ),
-                instructions: saved.instructions,
-                stable_len: saved.stable_len,
-            },
-            saved.tools,
-        ),
-        None => (
-            Opening {
-                instructions: prompt.instructions,
-                stable_len: prompt.stable_len,
-                mapped: prompt::MappedInstructions::default(),
-                watched: context_watch::Watched::of(
-                    &config.workspace,
-                    &config.paths.config_root,
-                    settings.context,
-                ),
-            },
-            tools,
-        ),
-    };
-    let hyperlinks = hyperlinks_enabled(
-        &settings.hyperlinks,
-        &probe.caps,
-        depth,
-        config.accessible,
-        |key| std::env::var(key).ok(),
-    );
-    let notify_channel = if keyed && !config.accessible && std::io::stdout().is_terminal() {
-        rune_term::notify::channel(
-            rune_term::notify::Notify::from_setting(&settings.notify),
-            &probe.caps,
-        )
-    } else {
-        Channel::None
-    };
-    let mut host = SessionHost {
-        prefix: Prefix::new(
-            opening,
-            instruction_sizes,
-            settings
-                .agent
-                .as_ref()
-                .and_then(crate::agent_profiles::instructions_block),
-        ),
-        usage_paths: Some(config.paths.clone()),
-        hooks: settings.hooks.clone(),
-        accessible: config.accessible,
-        ascii: settings.ascii,
-        recorder: Some(Arc::clone(&recorder)),
-        endpoint: Mutex::new(endpoint),
-        compat,
-        dialect: Box::new(crate::attachments::SharedImages {
-            dialect: crate::provider_setup::dialect_for(&settings.provider),
-            data: Arc::clone(&session_images),
-        }),
-        model: Mutex::new(settings.model.clone()),
-        user_shell: Mutex::new(Vec::new()),
-        tools,
-        rules: Mutex::new(rules),
-        mode: Mutex::new(settings.permission_mode),
-        permission_settings: settings.clone(),
-        user_rules: Mutex::new(settings.user_rules.clone()),
-        effort: Mutex::new(settings.effort),
-        effort_set: std::sync::atomic::AtomicBool::new(
-            settings.source_of("effort") != rune_core::config::Layer::Default,
-        ),
-        effort_noticed: Mutex::new(std::collections::BTreeSet::new()),
-        fast_mode: settings.fast_mode,
-        limits: limits.clone(),
-        turn_context: Mutex::new(context.fork()),
-        context,
-        registry,
-        mcp: direct,
-        mcp_panel: Mutex::new(servers),
-        subagent,
-        cancellation: config.questions.cancellation.clone(),
-        steering: SteeringQueue::from_limits(&limits),
-        lanes: Lanes::default(),
-        model_ids: Mutex::new(Vec::new()),
-        recent_models: Mutex::new(vec![settings.model.clone()]),
-        last_failed: Mutex::new(interrupted.map(|text| (text, Recovery::None))),
-        continue_offer: Mutex::new(unfinished),
-        refusal: Mutex::new(None),
-        plan_block: PlanBlock::new(terminal_height() >= PLAN_PIN_MIN_HEIGHT),
-        files: crate::file_index::SharedIndex::default(),
-        touched: Mutex::new(std::collections::BTreeSet::new()),
-        drafts: Drafts::default(),
-        events: Arc::new(Mutex::new(Vec::new())),
-        goal_judge: std::sync::atomic::AtomicBool::new(false),
-        provider_retry: Mutex::new(None),
-        meter: Meter::new(
-            initial_context,
-            context_source,
-            model_limits.context_window.unwrap_or_default(),
-        ),
-        prices,
-        vision: std::sync::atomic::AtomicBool::new(false),
-        tool_images: crate::attachments::ToolImages::default(),
-        network: std::sync::atomic::AtomicBool::new(settings.shell_network),
-        approvals: Approvals::default(),
-        costs: Costs::new(
-            settings
-                .limits
-                .get(rune_core::budget::LimitName::SessionSpendCents)
-                .value()
-                .map(|cents| cents.saturating_mul(10_000)),
-            initial_totals,
-        ),
-        output_limit: std::sync::atomic::AtomicU64::new(
-            model_limits.max_output.unwrap_or_default(),
-        ),
-        theme: Mutex::new(theme),
-        theme_name: Mutex::new(settings.theme.clone().unwrap_or_else(|| "auto".to_owned())),
-        session_id: Mutex::new(
-            recorder
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .id()
-                .to_string(),
-        ),
-        workspace: config.workspace.to_string(),
-        calls: Calls::new(
-            settings.collapse_tool_calls,
-            live_tail,
-            settings.motion == "reduced",
-        ),
-        // Seeded from the terminal and refreshed on every frame, so a window
-        // resized while the session runs is picked up.
-        screen: Screen::new(
-            (terminal_width(), terminal_height()),
-            keyed && !config.accessible && supports_progress(|key| std::env::var(key).ok()),
-            keyed
-                && !config.accessible
-                && settings.terminal_title
-                && probe.caps.env.term.as_deref() != Some("dumb"),
-        ),
-        caps: probe.caps,
-        depth,
-        transcript: Mutex::new(transcript),
-        results: Mutex::new(Some(history.result_store().clone())),
-        transcript_history_len: std::sync::atomic::AtomicUsize::new(history.len()),
-        viewer_cache: transcript::SharedBodies::default(),
-        hints: Mutex::new(crate::hints::Hints::load(&config.paths.state_root)),
-        hint_shown: std::sync::atomic::AtomicBool::new(false),
-        images: Arc::clone(&session_images),
-        next_image: std::sync::atomic::AtomicU64::new(1),
-        model_vision: Mutex::new(None),
-        typed: Mutex::new((String::new(), 0)),
-        provider_order: settings.provider_order.clone(),
-        provider_strict: settings.provider_strict,
-        stream: Stream::new(
-            reasoning_escape,
-            ReasoningMode::from_setting(&settings.reasoning),
-        ),
-        hyperlinks,
-        notify_channel,
-        turn_started: Mutex::new(None),
-        review,
-        helper_usage,
-        undo: Undo::new(
-            checkpoints,
-            checkpoint_notices,
-            preimage_dir,
-            resumed_undo,
-            preimage_count,
-        ),
-        hook_notices: Arc::default(),
-        warming: Warming::new(crate::cache_warming::WARM_INTERVAL),
-        asides: Arc::default(),
-        pending_model: Mutex::new(None),
-        earlier: Mutex::new(None),
-        ignored_reported: Mutex::new(std::collections::BTreeSet::new()),
-        agent: Mutex::new(settings.agent.clone()),
-        setup: setup::Setup::new(config.connected),
-        planning: std::sync::atomic::AtomicBool::new(false),
-        unsandboxed: settings.allow_unsandboxed && !rune_exec::detect().support().is_full(),
-        branch: Mutex::new(git_branch(&config.workspace)),
-        statusline: Mutex::new(
-            settings
-                .statusline
-                .iter()
-                .filter_map(|name| StatusField::from_name(name))
-                .collect(),
-        ),
-        questions: config.questions,
-    };
-    if !reuse_prefix {
-        host.save_prefix();
-    }
-    if let Some(board) = host.agent_board() {
-        board.set_announce(host.accessible);
-    }
-    if let Ok(mut inline) = host.screen.inline.lock() {
-        inline.set_synchronized(host.caps.env.term.as_deref() != Some("dumb"));
-    }
-    if context_source.is_none() {
-        host.estimate_context(&history)?;
-    }
-
-    // The stream is shared: the loop writes to it, and the host writes to it
-    // while a turn is running so streamed text appears as it arrives. Sharing
-    // one lock rather than nesting two is what keeps those writes ordered.
-    let out: LiveSink = Arc::new(Mutex::new(output));
-    if let Ok(mut slot) = host.screen.live_out.lock() {
-        *slot = Some(Arc::clone(&out));
-    }
-
-    // The context window is resolved before anything is drawn. The session used
-    // to announce itself first and correct the figure a moment later, which
-    // meant the status line showed the compiled default for as long as the
-    // lookup took and then changed under the reader. A wrong number that
-    // corrects itself is worse than a number that arrives late: it is
-    // indistinguishable from a right one while it is on screen.
-    if config.connected && !settings.offline {
-        resolve_context_window(&host, &settings, &config.paths);
-    }
-
-    // A draft a session in this workspace could not send comes back.
-    let restored_notice = if keyed && !config.accessible {
-        let (place, left) = crate::draft::open(&config.paths, &config.workspace);
-        *lock_value(&host.drafts.autosave) = place;
-        left.map(|text| {
-            if reader.line().is_empty() {
-                reader.replace(&text);
-            }
-            crate::draft::RESTORED
-        })
-    } else {
-        None
-    };
-
-    // The session identifier is announced up front so a resumed-or-new session
-    // can be named later without consulting the listing. It goes through the
-    // renderer like everything else, so the rows it occupies are known to the
-    // component that later redraws over them.
-    {
-        let banner = format!(
-            "session {}",
-            recorder
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .id()
-        );
-        let about = settings.banner.then(|| {
-            version_row(
-                crate::version::VERSION,
-                &host.shown_model(),
-                host.mode().label(),
-                &config.workspace,
-                rune_core::paths::home_directory().as_deref(),
-                host.ascii,
-            )
-        });
-        let mut opening = if config.accessible {
-            let mut entries = vec![Entry::notice(banner)];
-            entries.extend(about.map(Entry::notice));
-            entries.push(Entry::notice(
-                "accessible mode: enter one line per prompt; /cancel stops a running turn; /exit quits",
-            ));
-            transcript::accessible_lines(&entries)
-        } else {
-            let dim = host.theme().sgr(Slot::Dim, host.depth);
-            let tip = (about.is_some() && keyed).then(|| next_tip(&config.paths.state_root));
-            // One row: the line is a summary, cut rather than wrapped.
-            let width = usize::from(host.width());
-            let about = about.map(|about| shorten(&about, width, host.ascii));
-            intro_rows(banner, about, tip, &dim)
-        };
-        let notices: Vec<Entry> = theme_warning
-            .iter()
-            .chain(notices.iter())
-            .map(Entry::warning)
-            .chain(results_notice.iter().map(Entry::notice))
-            .chain(takeover_notice.iter().map(Entry::notice))
-            .chain(restored_notice.iter().map(|text| Entry::notice(*text)))
-            .chain(console_notice.iter().map(|text| Entry::notice(*text)))
-            .collect();
-        opening.extend(host.entry_rows(&notices));
-        // Replay only for an interactive resume. These settled rows enter the
-        // terminal's scrollback once, before the composer accepts any input.
-        if (keyed || config.accessible) && config.resume.is_some() {
-            let entries = host
-                .transcript
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            opening.extend(host.entry_rows(&entries));
-        }
-        // Text typed while the terminal was queried is the first draft.
-        let (prompt_row, caret) = if reader.line().is_empty() {
-            host.idle_prompt()
-        } else {
-            transcript::render_draft_at(
-                &prompt_marker(&host),
-                reader.line(),
-                reader.column(),
-                usize::from(host.width()),
-            )
-        };
-        if host.screen.title_enabled {
-            lock_value(&host.screen.pending_escapes).extend_from_slice(b"\x1b[22;2t");
-            rune_term::modes::mark(|modes| modes.title_pushed = true);
-            host.set_title_state("idle");
-        }
-        let painted = host.paint(&opening, None, &prompt_row, &[], caret)?;
-        if let Ok(mut sink) = out.lock() {
-            sink.write_all(&painted)?;
-            sink.flush()?;
-        }
-        // Lets a terminal test check that a crash leaves the terminal usable.
-        #[cfg(debug_assertions)]
-        assert!(
-            std::env::var("RUNE_DEBUG_PANIC_AFTER_FIRST_FRAME").as_deref() != Ok("1"),
-            "debug panic after the first frame"
-        );
-    }
-    // Built after the first frame, so the banner never waits on a walk.
-    if keyed && !config.accessible {
-        host.files = crate::file_index::SharedIndex::start(host.context.workspace().to_owned());
-    }
-
-    host.with_event_hooks(&Cancellation::new(), |hooks| {
-        hooks.observe(
-            rune_core::config::HookEvent::SessionStart,
-            &crate::hooks::payload("resumed", config.resume.is_some()),
-        );
-    });
-
-    // A resumed session keeps the title it was given.
-    let is_first_prompt = settings.session_titles
-        && config.resume.is_none()
-        && recorder
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .title_is_unset();
-
-    // An accessible session reads its lines on a thread of their own, so a
-    // running turn can notice `/cancel` without waiting for a whole line.
-    let source: Box<dyn InputSource> = if config.accessible {
-        Box::new(rune_term::shell::LineChannel::spawn(input))
-    } else {
-        Box::new(rune_term::shell::StdinSource::new(input))
-    };
-    // The prompt of the command line is sent first, and is only ever text: a
-    // script may have put someone else's words there, so a leading `!` or `/`
-    // means nothing.
-    let first = config.first_prompt.take();
-    host.setup.explain(config.problem.take());
-    let mut live = Live {
-        reader,
-        source,
-        out,
-        keyed,
-        limits,
-        recorder,
-        history,
-        history_file,
-        commands,
-        is_first_prompt,
-        retry_next: first,
-        looks_for_upgrades: true,
-        config: Standing {
-            accessible: config.accessible,
-            connected: config.connected,
-            settings,
-            paths: config.paths,
-            workspace: config.workspace,
-            reload: config.reload,
-        },
-        host,
-    };
-    loop {
-        live = match converse(live)? {
-            Ended::Left(code) => return Ok(code),
-            Ended::Moved(mut live, to) => {
-                reconnect::arrive(&mut live, *to)?;
-                *live
-            }
-        };
     }
 }
 
@@ -2699,84 +2114,6 @@ fn follow(
 /// Said when `/connect` changed nothing.
 const CONNECTION_UNCHANGED: &str = "connection unchanged";
 
-/// One tip per session start, in turn. Each names a feature that exists.
-const TIPS: &[&str] = &[
-    "@ mentions a file; tab completes it",
-    "tab queues a message while a turn runs; enter steers it",
-    "ctrl-o opens the full transcript; / searches it",
-    "esc twice on an empty prompt rewinds to an earlier message",
-    "shift-tab cycles ask, auto and plan",
-    "! runs a shell command; # adds a note to AGENTS.md",
-    "/copy code copies the last code block",
-    "? on an empty prompt shows every key",
-];
-
-/// The opening line under `session {id}`: version, model, mode and the
-/// workspace with the home directory as `~`.
-fn version_row(
-    version: &str,
-    model: &str,
-    mode: &str,
-    workspace: &Utf8Path,
-    home: Option<&Utf8Path>,
-    ascii: bool,
-) -> String {
-    // A Windows path keeps its backslashes after the `~`, so the row never
-    // mixes the two separators.
-    let separator = if workspace.as_str().contains('\\') {
-        '\\'
-    } else {
-        '/'
-    };
-    let place = home
-        .and_then(|home| workspace.strip_prefix(home).ok())
-        .map_or_else(
-            || workspace.to_string(),
-            |rest| {
-                if rest.as_str().is_empty() {
-                    "~".to_owned()
-                } else {
-                    format!("~{separator}{rest}")
-                }
-            },
-        );
-    let dot = if ascii { "-" } else { "\u{b7}" };
-    format!("rune {version} {dot} {model} {dot} {mode} {dot} {place}")
-}
-
-/// The opening rows: `session {id}`, then, with the banner on, the version
-/// line and a tip, both in `dim`.
-fn intro_rows(session: String, about: Option<String>, tip: Option<&str>, dim: &str) -> Vec<String> {
-    let mut rows = vec![session];
-    rows.extend(about.map(|about| styled(dim, &about)));
-    rows.extend(tip.map(|tip| styled(dim, &format!("tip: {tip}"))));
-    rows
-}
-
-/// The tip at `index`, rotating through the list.
-fn tip_at(index: usize) -> &'static str {
-    TIPS.get(index.checked_rem(TIPS.len()).unwrap_or_default())
-        .copied()
-        .unwrap_or_default()
-}
-
-/// Shows the next tip: `<state root>/tip-index` holds the next index (missing
-/// or unreadable counts as 0) and is moved on by one. Errors are ignored.
-fn next_tip(state_root: &Utf8Path) -> &'static str {
-    let path = state_root.join("tip-index");
-    let index = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|text| text.trim().parse::<usize>().ok())
-        .unwrap_or(0);
-    let _ = rune_core::paths::create_missing_dir(state_root);
-    let _ = std::fs::write(&path, index.saturating_add(1).to_string());
-    tip_at(index)
-}
-
-/// What a Windows console without terminal sequences is told at the start.
-#[cfg(windows)]
-const CONSOLE_WITHOUT_SEQUENCES: &str = "this console does not support terminal sequences; using line mode (Windows Terminal gives the full interface)";
-
 /// Locks a mutex, recovering the value when a holder panicked.
 fn lock_value<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
@@ -2894,74 +2231,6 @@ mod tests {
     use crate::session::prompt_search::history_preview;
     use crate::session::test_support::test_host;
     use crate::session::viewer::full_transcript_rows;
-
-    #[test]
-    fn banner_rows_show_version_model_mode_and_workspace() {
-        let row = version_row(
-            "1.2.3",
-            "gpt-test",
-            "auto",
-            Utf8Path::new("/home/me/src/app"),
-            Some(Utf8Path::new("/home/me")),
-            false,
-        );
-        assert_eq!(
-            row,
-            "rune 1.2.3 \u{b7} gpt-test \u{b7} auto \u{b7} ~/src/app"
-        );
-        let elsewhere = version_row(
-            "1",
-            "m",
-            "ask",
-            Utf8Path::new("/srv/x"),
-            Some(Utf8Path::new("/home/me")),
-            true,
-        );
-        assert_eq!(elsewhere, "rune 1 - m - ask - /srv/x");
-        let rows = intro_rows("session abc".to_owned(), Some(row), Some("a tip"), "");
-        assert_eq!(rows[0], "session abc");
-        assert!(rows[1].starts_with("rune 1.2.3"));
-        assert_eq!(rows[2], "tip: a tip");
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn a_windows_workspace_under_home_keeps_its_backslashes() {
-        let row = version_row(
-            "1",
-            "m",
-            "ask",
-            Utf8Path::new(r"C:\Users\me\src\app"),
-            Some(Utf8Path::new(r"C:\Users\me")),
-            true,
-        );
-        assert_eq!(row, r"rune 1 - m - ask - ~\src\app");
-    }
-
-    #[test]
-    fn banner_false_keeps_only_the_session_row() {
-        assert_eq!(
-            intro_rows("session abc".to_owned(), None, None, ""),
-            ["session abc"]
-        );
-    }
-
-    #[test]
-    fn tips_rotate_by_index() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let root = Utf8PathBuf::from_path_buf(dir.path().to_owned()).expect("utf8");
-        let first = next_tip(&root);
-        let second = next_tip(&root);
-        assert_eq!(first, TIPS[0]);
-        assert_eq!(second, TIPS[1]);
-        assert_eq!(
-            std::fs::read_to_string(root.join("tip-index")).expect("index"),
-            "2"
-        );
-        std::fs::write(root.join("tip-index"), "not a number").expect("write");
-        assert_eq!(next_tip(&root), TIPS[0]);
-        assert_eq!(tip_at(TIPS.len()), TIPS[0]);
-    }
 
     #[test]
     fn base64_matches_the_standard_encoding() {

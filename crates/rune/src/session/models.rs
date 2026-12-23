@@ -417,9 +417,10 @@ mod tests {
     use rune_term::transcript;
 
     use super::*;
+    use crate::session::assemble;
+    use crate::session::opening::run;
     use crate::session::screen::LiveSink;
     use crate::session::test_support::{SharedBuffer, SharedSink, compaction_fixture, test_host};
-    use crate::session::{assemble, run};
 
     #[test]
     fn vision_is_known_only_from_a_described_model() {
