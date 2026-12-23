@@ -369,7 +369,7 @@ pub fn validate_url_agreed(url: &str, agreed: Option<&str>) -> Result<()> {
         } else {
             return Err(RuneError::invalid_field(
                 "base_url",
-                "plain HTTP is only accepted for a loopback address",
+                "plain HTTP is only accepted for a loopback address, or for a private one such as 192.168.1.20 when you agree",
             )
             .with_hint("use an https:// URL, or a local endpoint"));
         }
