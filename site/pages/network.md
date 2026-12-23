@@ -14,6 +14,7 @@ service. Everything below happens because you configured it or because a model t
 | `api.github.com`, `github.com` | Interactive sessions, at most once a day; `rune upgrade` | A GET request with Rune's version in the user agent | `auto_upgrade = "off"`, `RUNE_AUTO_UPGRADE=off`, or offline |
 | `models.dev` | No cached catalog, or the cache is a day old | A GET request for the public catalog | `model_catalog = false`, offline, or a provider the catalog does not describe |
 | MCP servers you configured | Starting, checking or calling an approved server | Tool calls and their arguments, and the server's credentials | Disable or remove the server; offline skips remote servers |
+| GitHub, through its own `gh` tool | You run `rune review --pr <number>` | What `gh pr view` and `gh pr diff` ask for, with the account `gh` is signed in to | Review a branch with `--branch`; refused offline |
 | `rune.heyaadi.com`, `github.com` | You run an install script | Requests for the script, the archive and `SHA256SUMS` | Install from a downloaded archive or from source |
 
 Requests use the proxy named by `https_proxy`, `all_proxy` or `http_proxy` (or their upper-case
@@ -86,6 +87,9 @@ in sessions started within a day of it.
 With a key for Brave Search or Tavily, from `rune connect brave`, `rune connect tavily`,
 `BRAVE_API_KEY` or `TAVILY_API_KEY`, the query goes to that service instead and the search page is
 not contacted. The key is sent in a request header. Connecting makes one search to check the key.
+`rune review --pr` names `cli.github.com` as the page to install `gh` from when it is missing. Rune does
+not open it.
+
 `rune connect` names `api-dashboard.search.brave.com` and `app.tavily.com` as the pages where you make
 a key; Rune never contacts them.
 
