@@ -207,7 +207,7 @@ pub(super) fn arrive(live: &mut Live, to: Destination) -> Result<()> {
     });
     host.compat = compat;
     host.prices = prices;
-    host.cache_key = Mutex::default();
+    host.prefix.cache_key = Mutex::default();
     host.review = review;
     host.helper_usage = helper_usage;
     host.rules = Mutex::new(rules);

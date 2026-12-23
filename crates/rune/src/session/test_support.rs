@@ -9,7 +9,6 @@ use rune_agent::Host;
 use rune_agent::history::History;
 use rune_agent::steering::SteeringQueue;
 use rune_agent::turn::Event;
-use rune_context::prompt;
 use rune_core::budget::BudgetSet;
 use rune_core::config::{Effort, PermissionMode, Settings};
 use rune_core::paths::Paths;
@@ -27,13 +26,13 @@ use super::calls::Calls;
 use super::context_meter::Meter;
 use super::costs::{Costs, Totals};
 use super::plan_block::PlanBlock;
+use super::prefix::Prefix;
 use super::screen::{LiveSink, Screen};
 use super::status::SessionInfo;
 use super::stream::{ReasoningMode, Stream};
 use super::warming::Warming;
-use super::{FrozenObjective, SessionHost, TerminalQuestions, request_estimate, setup};
+use super::{SessionHost, TerminalQuestions, request_estimate, setup};
 use crate::auto_review::AutoReview;
-use crate::context_watch;
 
 pub(super) fn appendix_text(host: &SessionHost) -> Option<String> {
     host.step_appendix(&History::new(), &[])
@@ -248,7 +247,7 @@ pub(super) fn test_host() -> SessionHost {
         .expect("registered");
     let questions = Arc::new(TerminalQuestions::default());
     SessionHost {
-        cache_key: Mutex::default(),
+        prefix: Prefix::default(),
         usage_paths: None,
         hooks: Vec::new(),
         accessible: false,
@@ -258,14 +257,7 @@ pub(super) fn test_host() -> SessionHost {
         compat: crate::provider_setup::CompatSource::default(),
         dialect: Box::new(rune_net::chat_completions::ChatCompletions),
         model: Mutex::new("test".to_owned()),
-        instructions: Mutex::new(String::new()),
-        mapped: prompt::MappedInstructions::default(),
-        stable_instructions_len: std::sync::atomic::AtomicUsize::new(0),
-        frozen_objective: Mutex::new(FrozenObjective::Unread),
-        pending_updates: Mutex::new(Vec::new()),
         user_shell: Mutex::new(Vec::new()),
-        watched: Mutex::new(context_watch::Watched::default()),
-        instruction_sizes: Mutex::new(rune_agent::tokens::InstructionSizes::default()),
         tools: Vec::new(),
         rules: Mutex::new(crate::permissions::validated(&Settings::default()).expect("rules")),
         mode: Mutex::new(PermissionMode::Auto),
@@ -367,7 +359,6 @@ pub(super) fn test_host() -> SessionHost {
         earlier: Mutex::new(None),
         ignored_reported: Mutex::new(std::collections::BTreeSet::new()),
         agent: Mutex::new(None),
-        frozen_agent: Mutex::new(None),
         setup: setup::Setup::new(true),
     }
 }
