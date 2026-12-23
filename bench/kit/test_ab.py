@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -12,7 +13,7 @@ sys.path.insert(0, str(HERE))
 
 import ab  # noqa: E402
 
-RUNE = HERE.parent.parent / "target" / "release" / "rune"
+RUNE = Path(os.environ.get("RUNE_BINARY") or HERE.parent.parent / "target" / "release" / "rune")
 TASKS = HERE / "testdata" / "tasks"
 
 
@@ -116,7 +117,7 @@ class ReportCase(unittest.TestCase):
         self.assertEqual(args.margin, 3.0)
 
 
-@unittest.skipUnless(RUNE.is_file(), "needs a release build of rune")
+@unittest.skipIf(os.name == "nt" or not RUNE.is_file(), "needs Linux or macOS and a build of rune")
 class DryRunCase(unittest.TestCase):
     def test_dry_run_two_variants_writes_rows_and_a_decision(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -1,6 +1,152 @@
 {
   "unit": "USD per million tokens",
   "models": {
+    "claude-haiku-5-5": {
+      "input": 0.1,
+      "cached_input": 0.01,
+      "cache_write": 0.125,
+      "cache_write_long": 0.2,
+      "output": 0.5,
+      "above": {
+        "input_tokens": 100000,
+        "input": 0.5,
+        "cached_input": 0.05,
+        "cache_write": 0.625,
+        "cache_write_long": 1.0,
+        "output": 2.5
+      },
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "fetched": "2026-12-24"
+    },
+    "claude-sonnet-5-6": {
+      "input": 2.0,
+      "cached_input": 0.1,
+      "cache_write": 2.5,
+      "cache_write_long": 4.0,
+      "output": 10.0,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "fetched": "2026-12-24"
+    },
+    "claude-sonnet-5-5": {
+      "input": 2.0,
+      "cached_input": 0.1,
+      "cache_write": 2.5,
+      "cache_write_long": 4.0,
+      "output": 10.0,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "fetched": "2026-12-24"
+    },
+    "claude-opus-5-6": {
+      "input": 4.0,
+      "cached_input": 0.2,
+      "cache_write": 5.0,
+      "cache_write_long": 8.0,
+      "output": 20.0,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "fetched": "2026-12-24"
+    },
+    "claude-opus-5-5": {
+      "input": 4.0,
+      "cached_input": 0.2,
+      "cache_write": 5.0,
+      "cache_write_long": 8.0,
+      "output": 20.0,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "fetched": "2026-12-24"
+    },
+    "gpt-6-astra": {
+      "input": 10.0,
+      "cached_input": 1.0,
+      "cache_write": 12.5,
+      "cache_write_long": 25.0,
+      "output": 50.0,
+      "above": {
+        "input_tokens": 272000,
+        "input": 20.0,
+        "cached_input": 2.0,
+        "cache_write": 25.0,
+        "cache_write_long": 50.0,
+        "output": 75.0
+      },
+      "source": "https://developers.openai.com/api/docs/pricing",
+      "fetched": "2026-12-24"
+    },
+    "gpt-6.1-sol": {
+      "input": 2.0,
+      "cached_input": 0.1,
+      "cache_write": 2.5,
+      "cache_write_long": 5.0,
+      "output": 10.0,
+      "above": {
+        "input_tokens": 272000,
+        "input": 4.0,
+        "cached_input": 0.2,
+        "cache_write": 5.0,
+        "cache_write_long": 10.0,
+        "output": 15.0
+      },
+      "source": "https://developers.openai.com/api/docs/pricing",
+      "fetched": "2026-12-24"
+    },
+    "gpt-6.1-terra": {
+      "input": 1.0,
+      "cached_input": 0.05,
+      "cache_write": 1.25,
+      "cache_write_long": 2.5,
+      "output": 5.0,
+      "above": {
+        "input_tokens": 272000,
+        "input": 2.0,
+        "cached_input": 0.1,
+        "cache_write": 2.5,
+        "cache_write_long": 5.0,
+        "output": 7.5
+      },
+      "source": "https://developers.openai.com/api/docs/pricing",
+      "fetched": "2026-12-24"
+    },
+    "gpt-6-luna": {
+      "input": 0.1,
+      "cached_input": 0.01,
+      "cache_write": 0.125,
+      "cache_write_long": 0.25,
+      "output": 0.5,
+      "above": {
+        "input_tokens": 272000,
+        "input": 0.2,
+        "cached_input": 0.02,
+        "cache_write": 0.25,
+        "cache_write_long": 0.5,
+        "output": 0.75
+      },
+      "source": "https://developers.openai.com/api/docs/pricing",
+      "fetched": "2026-12-24"
+    },
+    "gpt-5.6-luna": {
+      "input": 0.2,
+      "cached_input": 0.02,
+      "cache_write": 0.25,
+      "cache_write_long": 0.5,
+      "output": 1.2,
+      "above": {
+        "input_tokens": 272000,
+        "input": 0.4,
+        "cached_input": 0.04,
+        "cache_write": 0.5,
+        "cache_write_long": 1.0,
+        "output": 1.8
+      },
+      "source": "https://developers.openai.com/api/docs/pricing",
+      "fetched": "2026-12-24"
+    },
+    "gpt-5.4-nano": {
+      "input": 0.2,
+      "cached_input": 0.02,
+      "cache_write": 0.2,
+      "output": 1.25,
+      "source": "https://developers.openai.com/api/docs/pricing",
+      "fetched": "2026-12-24"
+    },
     "deepseek-flash": {
       "input": 0.3,
       "cached_input": 0.006,
@@ -36,8 +182,9 @@
           "end": "10:00"
         }
       ],
+      "note": "Chinese public holidays are off-peak at the vendor and peak here.",
       "source": "https://api-docs.deepseek.com/quick_start/pricing",
-      "fetched": "2026-11-10"
+      "fetched": "2026-12-24"
     },
     "deepseek-v4-pro": {
       "input": 1.32,
@@ -74,89 +221,18 @@
           "end": "10:00"
         }
       ],
+      "note": "Chinese public holidays are off-peak at the vendor and peak here.",
       "source": "https://api-docs.deepseek.com/quick_start/pricing",
-      "fetched": "2026-11-10"
-    },
-    "gpt-6-astra": {
-      "input": 10.0,
-      "cached_input": 1.0,
-      "cache_write": 10.0,
-      "output": 50.0,
-      "source": "https://developers.openai.com/api/docs/pricing",
-      "fetched": "2026-11-10"
-    },
-    "gpt-6.1-sol": {
-      "input": 2.0,
-      "cached_input": 0.1,
-      "cache_write": 2.0,
-      "output": 10.0,
-      "source": "https://developers.openai.com/api/docs/pricing",
-      "fetched": "2026-11-10"
-    },
-    "gpt-6.1-terra": {
-      "input": 1.0,
-      "cached_input": 0.05,
-      "cache_write": 1.0,
-      "output": 5.0,
-      "source": "https://developers.openai.com/api/docs/pricing",
-      "fetched": "2026-11-10"
-    },
-    "gpt-6-luna": {
-      "input": 0.1,
-      "cached_input": 0.01,
-      "cache_write": 0.1,
-      "output": 0.5,
-      "source": "https://developers.openai.com/api/docs/pricing",
-      "fetched": "2026-11-10"
-    },
-    "gpt-5.6-luna": {
-      "input": 0.2,
-      "cached_input": 0.02,
-      "cache_write": 0.2,
-      "output": 1.2,
-      "source": "https://developers.openai.com/api/docs/pricing",
-      "fetched": "2026-11-10"
-    },
-    "gpt-5-nano": {
-      "input": 0.05,
-      "cached_input": 0.005,
-      "cache_write": 0.05,
-      "output": 0.4,
-      "source": "https://developers.openai.com/api/docs/pricing",
-      "fetched": "2026-11-10"
-    },
-    "gpt-5.4-nano": {
-      "input": 0.2,
-      "cached_input": 0.02,
-      "cache_write": 0.2,
-      "output": 1.25,
-      "source": "https://developers.openai.com/api/docs/pricing",
-      "fetched": "2026-11-10"
-    },
-    "claude-opus-5-5": {
-      "input": 4.0,
-      "cached_input": 0.2,
-      "cache_write": 5.0,
-      "output": 20.0,
-      "source": "https://platform.claude.com/docs/en/about-claude/pricing.md",
-      "fetched": "2026-11-10"
-    },
-    "claude-sonnet-5-5": {
-      "input": 2.0,
-      "cached_input": 0.1,
-      "cache_write": 2.5,
-      "output": 10.0,
-      "source": "https://platform.claude.com/docs/en/about-claude/pricing.md",
-      "fetched": "2026-11-10"
+      "fetched": "2026-12-24"
     },
     "deepseek-v4.1-flash": {
-      "input": 0.3,
-      "cached_input": 0.006,
-      "cache_write": 0.3,
-      "output": 1.2,
-      "route": "https://opencode.ai/zen/v1 (OpenCode Zen; no off-peak price)",
-      "source": "https://models.dev/api.json, provider opencode",
-      "fetched": "2026-11-13"
+      "input": 0.12,
+      "cached_input": 0.0024,
+      "cache_write": 0.12,
+      "output": 0.48,
+      "note": "The price of the gateway https://opencode.ai/zen/v1, a temporary discount on 0.30, 0.006 and 1.20.",
+      "source": "https://opencode.ai/docs/zen/",
+      "fetched": "2026-12-24"
     }
   }
 }

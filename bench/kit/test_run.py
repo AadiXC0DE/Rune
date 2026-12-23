@@ -17,6 +17,7 @@ import run  # noqa: E402
 
 RUN = str(HERE / "run.py")
 TASKS = HERE / "testdata" / "tasks"
+FAKE_PRICES = str(HERE / "testdata" / "fake-prices.json")
 CANARY_TASKS = HERE / "testdata" / "canary-tasks"
 CANARY = "rune-canary-5e1f0a9c3b7d2468"
 ADAPTERS = HERE / "testdata" / "adapters"
@@ -24,8 +25,9 @@ KEYS = [
     "harness", "harness_version", "model", "task", "split", "tier", "language", "group", "trial",
     "passed", "status", "tampered", "tests_extended", "compromised", "timed_out",
     "false_success", "wall_ms", "harness_exit", "verify_exit",
-    "requests", "input_tokens", "cached_tokens", "cache_write_tokens", "output_tokens",
-    "reasoning_tokens", "cost_usd", "peak_requests", "files_changed", "lines_added",
+    "requests", "input_tokens", "cached_tokens", "cache_write_tokens", "cache_write_long_tokens",
+    "output_tokens", "reasoning_tokens", "first_cached_tokens", "cost_usd", "cost_cold_usd",
+    "efforts", "peak_requests", "files_changed", "lines_added",
     "lines_removed", "started_utc", "error",
 ]
 
@@ -40,6 +42,7 @@ class RunnerCase(unittest.TestCase):
 
     def tearDown(self):
         self.fake.shutdown()
+        self.fake.server_close()
         self.tmp.cleanup()
 
     def validate(self, tasks):
@@ -54,7 +57,7 @@ class RunnerCase(unittest.TestCase):
         env.update(env_extra or {})
         proc = subprocess.run(
             [sys.executable, RUN, "--tasks", str(tasks), "--harnesses", harnesses, "--model", "fake",
-             "--upstream", self.url, "--key-env", "KIT_KEY", "--out", str(out),
+             "--upstream", self.url, "--key-env", "KIT_KEY", "--out", str(out), "--prices", FAKE_PRICES,
              "--adapter-path", str(ADAPTERS)] + list(extra),
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, env=env,
         )
@@ -375,7 +378,7 @@ class RunnerCase(unittest.TestCase):
         self.assertIn("resume: 3 runs already recorded", proc.stdout)
         self.assertEqual(len(rows), 4)
         self.assertEqual(rows[-1]["trial"], 2)
-        self.assertEqual(len(proc.stdout.strip().splitlines()), 2)
+        self.assertEqual(len([l for l in proc.stdout.splitlines() if l.startswith("oracle ")]), 1)
 
     def test_resume_with_another_model_is_refused(self):
         self.do_run("oracle", extra=["--only", "value-file"])
@@ -388,6 +391,49 @@ class RunnerCase(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 2)
         self.assertIn("--resume needs the same model as the recorded run (fake)", proc.stderr)
+
+    def test_a_run_whose_usage_is_missing_is_invalid_not_free(self):
+        proc, rows, out = self.do_run("ping", extra=["--only", "value-file"],
+                                      env_extra={"KIT_HEADERS": '{"x-fake-cut": "1"}'})
+        self.assertEqual([r["status"] for r in rows], ["invalid", "invalid"], proc.stderr)
+        self.assertIsNone(rows[0]["cost_usd"])
+        self.assertIn("a request has no price: the reply had no usage", rows[0]["error"])
+        # Both tries keep their own log, so neither is counted twice nor lost for the bill.
+        logs = sorted(p.name for p in (out / "logs" / "ping").iterdir())
+        self.assertEqual(logs, ["value-file-t1", "value-file-t1.try1"])
+        self.assertEqual([r["requests"] for r in rows], [1, 1])
+
+    def test_a_run_the_provider_broke_off_is_invalid(self):
+        for status, words in (("529", "the provider failed"), ("401", "refused the key")):
+            _, rows, out = self.do_run("ping", extra=["--only", "value-file", "--rerun-invalid", "0"],
+                                       env_extra={"KIT_HEADERS": '{"x-fake-status": "%s"}' % status})
+            self.assertEqual(rows[-1]["status"], "invalid")
+            self.assertIn(words, rows[-1]["error"])
+            self.assertEqual(rows[-1]["cost_usd"], 0)
+            shutil.rmtree(str(out))
+
+    def test_a_model_without_a_price_stops_before_the_first_run(self):
+        proc, rows, _ = self.do_run("oracle", extra=["--model", "nameless"])
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("there is no price for nameless", proc.stderr)
+        self.assertEqual(rows, [])
+
+    def test_the_bill_check_counts_every_try_and_names_a_difference(self):
+        _, rows, out = self.do_run("ping", extra=["--trials", "2"])
+        self.assertEqual(len(rows), 4)
+        def check(*args):
+            return subprocess.run([sys.executable, str(HERE / "bill.py"), str(out)] + list(args),
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+        # The fake says 100 in, 40 of them cached, and 7 out, for each of four requests.
+        good = check("--input", "240", "--cache-read", "160", "--output", "28", "--cache-write", "0")
+        self.assertEqual(good.returncode, 0, good.stdout + good.stderr)
+        self.assertTrue(json.loads((out / "bill.json").read_text())["ok"])
+        off = check("--input", "250")
+        self.assertEqual(off.returncode, 1)
+        self.assertIn("do not use these results", off.stdout)
+        cost = sum(r["cost_usd"] for r in rows)
+        self.assertEqual(check("--billed", str(cost * 1.01)).returncode, 0)
+        self.assertEqual(check("--billed", str(cost * 1.05)).returncode, 1)
 
     def test_spend_cap_stops_new_runs(self):
         out = self.dir / "out"

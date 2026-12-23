@@ -1,10 +1,12 @@
 import http.client
 import json
+import signal
 import ssl
 import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -101,14 +103,14 @@ class MeterTests(MeterCase):
 
     def test_anthropic_prefix_is_removed_before_forwarding(self):
         self.start()
-        self.via_meter("POST", "/anthropic/v1/messages", {"model": "m", "stream": True})
+        self.via_meter("POST", "/anthropic/v1/messages", {"model": "claude-sonnet-5-5", "stream": True})
         self.assertEqual(self.last()["path"], "/v1/messages")
 
     def test_a_set_header_replaces_the_clients_on_every_request(self):
         self.start("--set-header", "x-opencode-session=run-1")
         self.via_meter("POST", "/v1/chat/completions", CHAT, headers={"X-OpenCode-Session": "mine"})
         self.assertEqual(self.last()["headers"]["x-opencode-session"], "run-1")
-        self.via_meter("POST", "/anthropic/v1/messages", {"model": "m", "stream": True})
+        self.via_meter("POST", "/anthropic/v1/messages", {"model": "claude-sonnet-5-5", "stream": True})
         self.assertEqual(self.last()["headers"]["x-opencode-session"], "run-1")
 
     def test_the_tls_context_verifies_with_some_certificate_authority(self):
@@ -136,7 +138,7 @@ class MeterTests(MeterCase):
 
     def test_a_non_json_body_is_forwarded_unchanged(self):
         self.start()
-        self.via_meter("POST", "/v1/chat/completions", b"not json")
+        self.via_meter("POST", "/v1/embeddings", b"not json")
         self.assertEqual(self.last()["body"], "not json")
         row = self.rows()[0]
         self.assertIsNone(row["model"])
@@ -153,12 +155,13 @@ class MeterTests(MeterCase):
         self.assertEqual(rows[1]["status"], 429)
         self.assertEqual(rows[1]["cost_usd"], 0)
 
-    def test_an_unpriced_model_has_no_cost_and_does_not_count_towards_the_cap(self):
-        self.start("--max-cost", "0.000001")
-        for _ in range(2):
-            status, _ = self.via_meter("POST", "/v1/chat/completions", dict(CHAT, model="unknown-model"))
-            self.assertEqual(status, 200)
-        self.assertEqual([r["cost_usd"] for r in self.rows()], [None, None])
+    def test_a_model_without_a_price_is_refused_before_it_costs_anything(self):
+        self.start()
+        status, body = self.via_meter("POST", "/v1/chat/completions", dict(CHAT, model="unknown-model"))
+        self.assertEqual(status, 403)
+        self.assertIn("no price for the model unknown-model", body.decode())
+        self.assertEqual(self.last(), {}, "nothing was sent on")
+        self.assertEqual((self.rows()[0]["refused"], self.rows()[0]["cost_usd"]), ("price", 0))
 
     def test_keys_never_reach_the_log_or_records(self):
         self.start("--key-env", "METER_TEST_KEY", "--record", str(self.dir / "rec"), env={"METER_TEST_KEY": "plainkey123"})
@@ -185,7 +188,7 @@ class MeterTests(MeterCase):
 
     def test_an_unconfigured_anthropic_route_returns_502(self):
         self.start(anthropic=False)
-        status, body = self.via_meter("POST", "/anthropic/v1/messages", {"model": "m"})
+        status, body = self.via_meter("POST", "/anthropic/v1/messages", {"model": "claude-sonnet-5-5"})
         self.assertEqual(status, 502)
         self.assertIn("no Anthropic upstream", body.decode())
         self.assertEqual(self.rows()[0]["status"], 502)
@@ -217,8 +220,9 @@ class MeterTests(MeterCase):
             [
                 "ts_utc", "method", "path", "model", "status", "latency_ms", "first_byte_ms",
                 "request_bytes", "response_bytes", "input_tokens", "cached_tokens",
-                "cache_write_tokens", "output_tokens", "reasoning_tokens", "usage_found",
-                "cost_usd", "price_window", "mutated", "error", "a",
+                "cache_write_tokens", "cache_write_long_tokens", "output_tokens", "reasoning_tokens",
+                "usage_found", "usage_problem", "cost_usd", "cost_cold_usd", "paid", "refused",
+                "effort", "price_window", "mutated", "error", "a",
             ],
         )
 
@@ -236,6 +240,145 @@ class MeterTests(MeterCase):
         self.start()
         self.via_meter("POST", "/v1/chat/completions", CHAT)
         self.assertNotIn("canary_context", self.rows()[0])
+
+
+MESSAGES = "/anthropic/v1/messages"
+ASK = {"model": "claude-haiku-5-5", "stream": True, "max_tokens": 100, "output_config": {"effort": "medium"},
+       "messages": [{"role": "user", "content": "hi"}]}
+
+
+class NeverGuesses(MeterCase):
+    """A reply that cannot be priced to the token has no cost and a reason, never $0."""
+
+    def test_a_usage_without_the_cache_split_is_no_price(self):
+        self.start()
+        del self.fake.usage["cache_read_input_tokens"]
+        self.via_meter("POST", MESSAGES, ASK)
+        row = self.rows()[0]
+        self.assertIsNone(row["cost_usd"])
+        self.assertIn("read from and written to the cache", row["usage_problem"])
+
+    def test_writes_kept_for_an_hour_cost_what_the_vendor_asks(self):
+        self.start()
+        self.fake.usage.update(input_tokens=0, cache_read_input_tokens=0, cache_creation_input_tokens=1000,
+                               cache_creation={"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 1000})
+        self.via_meter("POST", MESSAGES, dict(ASK, model="claude-sonnet-5-6"))
+        # 1,000 tokens at $4 and 7 tokens of output at $10 a million.
+        self.assertAlmostEqual(self.rows()[0]["cost_usd"], 0.004 + 0.00007, places=9)
+
+    def test_an_unnamed_lifetime_is_a_problem_only_when_an_hour_was_asked_for(self):
+        self.start()
+        self.via_meter("POST", MESSAGES, ASK)
+        hour = {"type": "text", "text": "x", "cache_control": {"type": "ephemeral", "ttl": "1h"}}
+        self.via_meter("POST", MESSAGES, dict(ASK, system=[hour]))
+        self.assertEqual([r["usage_problem"] is None for r in self.rows()], [True, False])
+
+    def test_a_reply_cut_off_halfway_is_no_price(self):
+        self.start()
+        try:
+            self.via_meter("POST", MESSAGES, ASK, headers={"x-fake-cut": "1"})
+        except http.client.HTTPException:
+            pass
+        self.wait_for_rows(1)
+        row = self.rows()[0]
+        self.assertIsNone(row["cost_usd"])
+        self.assertIn("cut off", row["usage_problem"])
+
+    def test_a_program_that_goes_away_is_charged_for_the_whole_reply(self):
+        self.start()
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
+        conn.request("POST", MESSAGES, body=json.dumps(ASK), headers={"x-fake-delay": "0.5"})
+        conn.getresponse()
+        conn.sock and conn.sock.close()
+        conn.close()
+        self.wait_for_rows(1)
+        self.assertGreater(self.rows()[0]["cost_usd"], 0)
+        self.assertEqual(self.rows()[0]["output_tokens"], 7)
+
+    @unittest.skipIf(os.name == "nt", "Windows ends a process without telling it")
+    def test_a_stopped_meter_waits_for_the_open_request(self):
+        for drain, whole in (("20", True), ("0.1", False)):
+            self.log.unlink() if self.log.exists() else None
+            self.start("--drain-s", drain)
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
+            conn.request("POST", MESSAGES, body=json.dumps(ASK), headers={"x-fake-delay": "1.5"})
+            conn.getresponse()
+            self.proc.send_signal(signal.SIGTERM)
+            self.proc.wait(timeout=20)
+            self.proc.stdout.close()
+            conn.close()
+            row = self.rows()[0]
+            self.assertEqual(row["cost_usd"] is not None, whole, row)
+            self.assertEqual(row["usage_problem"] is None, whole, row)
+        self.proc = None
+
+    def wait_for_rows(self, count):
+        until = time.monotonic() + 20
+        while time.monotonic() < until and (not self.log.exists() or len(self.rows()) < count):
+            time.sleep(0.02)
+        self.assertEqual(len(self.rows()), count)
+
+    def test_every_other_reason_is_named(self):
+        table = meter.load_prices(HERE / "prices.json")["models"]["claude-haiku-5-5"]
+        good = {"input_tokens": 1, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0, "output_tokens": 1}
+        say = lambda dialect="anthropic", whole=True, table=table, **extra: meter.usage_problem(
+            dialect, dict(good, **extra), whole, {}, table)
+        self.assertIsNone(say())
+        self.assertIsNone(say(service_tier="standard", inference_geo="global", server_tool_use=None))
+        self.assertIn("no usage", meter.usage_problem("anthropic", None, True, {}, table))
+        self.assertIn("one region", say(inference_geo="us"))
+        self.assertIn("speed fast", say(speed="fast"))
+        self.assertIn("tier priority", say(service_tier="priority"))
+        self.assertIn("ran tools of its own", say(server_tool_use={"web_search_requests": 1}))
+        self.assertIn("read from the cache", say("chat"))
+        self.assertIn("written to the cache", say("chat", prompt_tokens_details={"cached_tokens": 1}))
+        flat = dict(table, cache_write=table["input"])
+        self.assertIsNone(say("chat", table=flat, prompt_tokens_details={"cached_tokens": 1}))
+
+
+class HoldsTheKey(MeterCase):
+    def begin(self, *extra):
+        self.start("--token", "run-token", "--key-env", "THE_KEY", *extra, env={"THE_KEY": "real-key"})
+
+    def ask(self, body, path=MESSAGES, method="POST", **headers):
+        return self.via_meter(method, path, body, headers=headers or {"x-api-key": "run-token"})
+
+    def test_the_token_is_swapped_for_the_key_in_the_form_each_api_wants(self):
+        self.begin()
+        self.assertEqual(self.ask(ASK)[0], 200)
+        headers = self.last()["headers"]
+        self.assertEqual((headers["x-api-key"], headers.get("authorization")), ("real-key", None))
+        self.assertEqual(self.ask(CHAT, "/v1/chat/completions", authorization="Bearer run-token")[0], 200)
+        self.assertEqual(self.last()["headers"]["authorization"], "Bearer real-key")
+
+    def test_only_what_a_run_needs_is_passed_on(self):
+        self.begin("--model", "claude-haiku-5-5", "--effort", "medium")
+        allowed = {"output_config": {"effort": "low"}}, {"output_config": {}, "thinking": {"type": "disabled"}}
+        for change in allowed:
+            self.assertEqual(self.ask(dict(ASK, **change))[0], 200, change)
+        self.assertEqual(self.ask(None, "/anthropic/v1/models?limit=100", "GET")[0], 200)
+        before = self.last()
+        for status, reason, change in (
+                (403, "model", {"model": "claude-opus-5-6"}),
+                (403, "effort", {"output_config": {"effort": "high"}}),
+                (403, "effort", {"output_config": {}}),
+                (403, "provider tool", {"tools": [{"type": "web_search_20260209", "name": "web_search"}]})):
+            self.assertEqual(self.ask(dict(ASK, **change))[0], status, reason)
+            self.assertEqual((self.rows()[-1]["refused"], self.rows()[-1]["cost_usd"]), (reason, 0))
+        self.assertEqual(self.ask(ASK, "/anthropic/v1/files")[0], 404)
+        self.assertEqual(self.ask(ASK, **{"x-api-key": "another"})[0], 401)
+        self.assertEqual(self.last(), before, "nothing refused was sent on")
+
+    def test_the_key_can_come_over_stdin(self):
+        url = "http://127.0.0.1:%d" % self.fake_port
+        self.proc = subprocess.Popen(
+            [sys.executable, METER, "--upstream", url, "--upstream-anthropic", url, "--log", str(self.log),
+             "--token", "t", "--key-stdin"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.proc.stdin.write("piped-key\n")
+        self.proc.stdin.close()
+        self.port = json.loads(self.proc.stdout.readline())["port"]
+        self.assertEqual(self.ask(ASK, **{"x-api-key": "t"})[0], 200)
+        self.assertEqual(self.last()["headers"]["x-api-key"], "piped-key")
 
 
 SECRET = "rune-canary-0123456789abcdef"
@@ -299,18 +442,47 @@ class CostTests(unittest.TestCase):
         self.assertAlmostEqual(off, (600 * 0.15 + 400 * 0.003 + 100 * 0.60) / 1e6, places=9)
         self.assertAlmostEqual(off * 2, peak, places=9)
 
+    def test_a_long_prompt_pays_the_higher_price_for_all_of_it(self):
+        prices = meter.load_prices(HERE / "prices.json")
+        counters = dict.fromkeys(meter.USAGE_KEYS, 0)
+        counters.update(input_tokens=100000, cached_tokens=90000, output_tokens=1000)
+        when = "2026-12-24T12:00:00.000Z"
+        at_limit, _ = meter.compute_cost(prices, "claude-haiku-5-5", when, counters)
+        self.assertAlmostEqual(at_limit, (10000 * 0.10 + 90000 * 0.01 + 1000 * 0.50) / 1e6, places=9)
+        counters["input_tokens"] += 1
+        above, _ = meter.compute_cost(prices, "claude-haiku-5-5", when, counters)
+        self.assertAlmostEqual(above, (10001 * 0.50 + 90000 * 0.05 + 1000 * 2.50) / 1e6, places=9)
+
+    def test_the_cold_cost_prices_what_was_read_as_written(self):
+        prices = meter.load_prices(HERE / "prices.json")
+        counters = dict.fromkeys(meter.USAGE_KEYS, 0)
+        counters.update(input_tokens=3000, cached_tokens=2000)
+        cold, _ = meter.compute_cost(prices, "claude-sonnet-5-6", "2026-12-24T12:00:00.000Z", counters, cold=True)
+        self.assertAlmostEqual(cold, (1000 * 2.0 + 2000 * 2.5) / 1e6, places=9)
+
+    def test_every_price_names_its_source_and_its_day(self):
+        prices = meter.load_prices(HERE / "prices.json")
+        for name, entry in prices["models"].items():
+            self.assertTrue(entry["source"].startswith("https://"), name)
+            self.assertRegex(entry["fetched"], r"^20\d\d-\d\d-\d\d$", name)
+        for name in ("claude-haiku-5-5", "claude-sonnet-5-6", "claude-opus-5-6"):
+            entry = prices["models"][name]
+            # The vendor states its cache prices as multiples of the input price too.
+            self.assertAlmostEqual(entry["cache_write"], 1.25 * entry["input"], msg=name)
+            self.assertAlmostEqual(entry["cache_write_long"], 2 * entry["input"], msg=name)
+
     def test_models_are_found_by_their_last_path_segment(self):
         prices = meter.load_prices(HERE / "prices.json")
         counters = dict.fromkeys(meter.USAGE_KEYS, 0)
-        cost, window = meter.compute_cost(prices, "openrouter/gpt-5-nano", "2026-11-10T12:00:00.000Z", counters)
+        cost, window = meter.compute_cost(prices, "openrouter/gpt-5.4-nano", "2026-11-10T12:00:00.000Z", counters)
         self.assertEqual((cost, window), (0.0, None))
         self.assertEqual(meter.compute_cost(prices, "nope", "2026-11-10T12:00:00.000Z", counters), (None, None))
 
     def test_sse_events_split_across_reads_are_parsed(self):
         event = b'data: {"usage":{"prompt_tokens":5,"completion_tokens":2}}\n\ndata: [DONE]\n\n'
-        counters, found = meter.parse_usage("chat", "text/event-stream", event)
-        self.assertTrue(found)
-        self.assertEqual((counters["input_tokens"], counters["output_tokens"]), (5, 2))
+        usage, whole = meter.read_usage("chat", "text/event-stream", event)
+        self.assertTrue(whole)
+        self.assertEqual(usage, {"prompt_tokens": 5, "completion_tokens": 2})
 
 
 if __name__ == "__main__":

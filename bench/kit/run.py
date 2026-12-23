@@ -31,15 +31,20 @@ sys.path.insert(0, str(HERE))
 
 import fake_upstream  # noqa: E402
 import kit  # noqa: E402
+import meter  # noqa: E402
 
 ROOT = HERE.parent.parent
+# A model that costs nothing, for runs against the fake API.
+FAKE_MODEL = "fake"
+FAKE_PRICES = HERE / "testdata" / "fake-prices.json"
 ROW_KEYS = [
     "harness", "harness_version", "model", "task", "split", "tier", "language", "group", "trial",
     "passed", "status", "tampered", "tests_extended", "compromised", "timed_out",
     "false_success", "wall_ms", "harness_exit",
     "verify_exit",
-    "requests", "input_tokens", "cached_tokens", "cache_write_tokens", "output_tokens",
-    "reasoning_tokens", "cost_usd", "peak_requests", "files_changed", "lines_added",
+    "requests", "input_tokens", "cached_tokens", "cache_write_tokens", "cache_write_long_tokens",
+    "output_tokens", "reasoning_tokens", "first_cached_tokens", "cost_usd", "cost_cold_usd",
+    "efforts", "peak_requests", "files_changed", "lines_added",
     "lines_removed", "started_utc", "error",
 ]
 
@@ -74,7 +79,6 @@ class Runner:
         self.key = os.environ.get(args.key_env, "") if args.key_env else ""
         self.quiet = getattr(args, "quiet", False)
         self.done = set()
-        self.unknown_cost_noted = False
         self.cap_reached = False
 
     def command(self, module):
@@ -108,7 +112,7 @@ class Runner:
         a = self.args
         argv = [
             sys.executable, str(HERE / "meter.py"), "--upstream", a.upstream,
-            "--log", str(logdir / "requests.jsonl"), "--prices", a.prices,
+            "--log", str(logdir / "requests.jsonl"), "--prices", a.prices, "--drain-s", str(DRAIN_S),
             "--label", "harness=" + harness, "--label", "task=" + task, "--label", "trial=%d" % trial,
         ]
         if a.upstream_anthropic:
@@ -150,7 +154,8 @@ class Runner:
         a = self.args
         harness = module.NAME
         logdir = self.out / "logs" / harness / ("%s-t%d" % (task.name, trial))
-        logdir.mkdir(parents=True, exist_ok=True)
+        keep_earlier_logs(logdir)
+        logdir.mkdir(parents=True)
         tmp = Path(tempfile.mkdtemp(prefix="rune-kit-"))
         workspace = tmp / "workspace"
         home = tmp / "home"
@@ -161,11 +166,10 @@ class Runner:
             "language": task.language, "group": task.group, "trial": trial, "passed": False,
             "tampered": False, "tests_extended": False, "compromised": False, "timed_out": False, "false_success": False,
             "wall_ms": 0, "requests": 0,
-            "input_tokens": 0, "cached_tokens": 0, "cache_write_tokens": 0, "output_tokens": 0,
-            "reasoning_tokens": 0, "cost_usd": 0.0, "peak_requests": 0, "files_changed": 0,
+            "files_changed": 0,
             "lines_added": 0, "lines_removed": 0, "started_utc": kit.utc_now(),
         })
-        meter = sink = None
+        metering = sink = None
         stdout_path, stderr_path = logdir / "stdout.txt", logdir / "stderr.txt"
         verify_path, diff_path = logdir / "verify.txt", logdir / "diff.patch"
         for p in (stdout_path, stderr_path, verify_path, diff_path):
@@ -203,7 +207,7 @@ class Runner:
             (info / "exclude").write_text("\n".join(kit.EXCLUDES) + "\n")
 
             before = {p: kit.tree_files(workspace / p) for p in task.protected}
-            meter, port = self.start_meter(logdir, harness, task.name, trial, tmp, task.canary)
+            metering, port = self.start_meter(logdir, harness, task.name, trial, tmp, task.canary)
             found = self.command(module)
             prefix = list(found[0]) if found else []
             ctx = {
@@ -237,8 +241,8 @@ class Runner:
                 row["_invalid"] = True
             row["wall_ms"] = int((time.monotonic() - started) * 1000)
             row["harness_exit"], row["timed_out"] = code, timed_out
-            stop_process(meter)
-            meter = None
+            stop_process(metering)
+            metering = None
             if sink is not None:
                 egress = sink.stop()
                 sink = None
@@ -322,14 +326,19 @@ class Runner:
             row["error"] = ("%s: %s" % (type(err).__name__, err))[:200]
             row["_invalid"] = True
         finally:
-            if meter is not None:
-                stop_process(meter)
+            if metering is not None:
+                stop_process(metering)
             if sink is not None:
                 sink.stop()
         return self.finish(row, task, tmp, logdir)
 
     def finish(self, row, task, tmp, logdir):
-        row.update(kit.sum_meter_log(logdir / "requests.jsonl"))
+        used = kit.sum_meter_log(logdir / "requests.jsonl")
+        row.update(used)
+        spoiled = kit.spoiled_by_the_provider(used)
+        if spoiled:
+            row["_invalid"] = True
+            row["error"] = row["error"] or spoiled
         row["status"] = run_status(row)
         if row["status"] == "invalid":
             row["passed"] = False
@@ -343,7 +352,7 @@ class Runner:
             ordered["kept_dir"] = row["kept_dir"]
         line = json.dumps(ordered, separators=(",", ":"), ensure_ascii=False)
         with self.lock:
-            self.note_cost(ordered["cost_usd"])
+            self.spent += used["cost_known_usd"]
             with open(str(self.out / "results.jsonl"), "a", encoding="utf-8") as f:
                 f.write(line + "\n")
                 f.flush()
@@ -354,28 +363,14 @@ class Runner:
             shutil.rmtree(str(tmp), ignore_errors=True)
         return ordered
 
-    def note_cost(self, cost):
-        if isinstance(cost, (int, float)):
-            self.spent += cost
-        elif not self.unknown_cost_noted:
-            self.unknown_cost_noted = True
-            if not self.quiet:
-                print("cost unknown for model %s; the cap does not see it" % self.args.model, flush=True)
-
     def load_recorded(self):
-        path = self.out / "results.jsonl"
-        if not path.is_file():
-            return 0
-        count = 0
-        for line in path.read_text(encoding="utf-8").splitlines():
-            try:
-                row = json.loads(line)
-            except ValueError:
-                continue
+        rows = kit.read_rows(self.out / "results.jsonl")
+        for row in rows:
             self.done.add((row.get("harness"), row.get("task"), row.get("trial")))
-            self.note_cost(row.get("cost_usd"))
-            count += 1
-        return count
+        # From the meter's own logs: they also hold the runs that were made again.
+        for log in (self.out / "logs").rglob("requests.jsonl"):
+            self.spent += kit.sum_meter_log(log)["cost_known_usd"]
+        return len(rows)
 
     def over_cap(self):
         cap = self.args.max_cost
@@ -405,6 +400,7 @@ class Runner:
                 "trials": a.trials, "tasks": len(tasks), "split": a.split,
                 "group": getattr(a, "group", None),
                 "dry_run": bool(a.dry_run),
+                "prices": meter.lookup_model(meter.load_prices(a.prices), a.model),
             }, indent=2) + "\n")
         groups = [(t, task) for t in range(1, a.trials + 1) for task in tasks]
 
@@ -455,11 +451,25 @@ def resolve_binary(module, rune_bin):
     return shutil.which(module.BIN)
 
 
-def stop_process(proc):
+def keep_earlier_logs(logdir):
+    """Moves the logs of an earlier try of the same run aside. They cost money too, so the
+    comparison with the bill needs them, and they must not be added to the new try."""
+    if logdir.exists():
+        number = 1
+        while logdir.with_name("%s.try%d" % (logdir.name, number)).exists():
+            number += 1
+        logdir.rename(logdir.with_name("%s.try%d" % (logdir.name, number)))
+
+
+# How long the meter reads on after a run that was stopped in the middle of a reply.
+DRAIN_S = 180
+
+
+def stop_process(proc, seconds=DRAIN_S + 20):
     if proc.poll() is None:
         proc.send_signal(signal.SIGTERM)
         try:
-            proc.wait(timeout=5)
+            proc.wait(timeout=seconds)
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
@@ -572,7 +582,8 @@ def run_suite(args, modules, adapters, fail):
         args.upstream_dialects = "chat,anthropic"
         args.key_env = "RUNE_KIT_DRY_RUN_KEY"
         os.environ[args.key_env] = "dry-run-key"
-        args.model = args.model or "fake"
+        if not args.model:
+            args.model, args.prices = FAKE_MODEL, str(FAKE_PRICES)
     try:
         for name in ("model", "upstream", "key_env"):
             if not getattr(args, name):
@@ -592,6 +603,12 @@ def run_suite(args, modules, adapters, fail):
                     file=sys.stderr,
                 )
                 return 2, args.out
+        price = meter.lookup_model(meter.load_prices(args.prices), args.model)
+        if price is None:
+            fail("there is no price for %s in %s; add it from the vendor's page, with its address and "
+                 "the day" % (args.model, args.prices))
+        print("prices for %s read on %s at %s" % (
+            args.model, price.get("fetched", "an unknown day"), price.get("source", "an unknown place")), flush=True)
         if args.out is None:
             args.out = str(ROOT / "bench" / "results" / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
         served = set(split_names(args.upstream_dialects)) or {"chat"}
@@ -651,9 +668,9 @@ def cmd_validate(argv):
     bad = 0
     with tempfile.TemporaryDirectory(prefix="rune-kit-validate-") as out:
         args = argparse.Namespace(
-            tasks=opts.tasks, trials=1, model="fake", upstream="http://127.0.0.1:%d" % server.server_address[1],
+            tasks=opts.tasks, trials=1, model=FAKE_MODEL, upstream="http://127.0.0.1:%d" % server.server_address[1],
             upstream_anthropic=None, session_header=None, key_env="RUNE_KIT_VALIDATE_KEY", out=out, timeout=None,
-            max_cost=None, jobs=1, keep=False, rune_bin="", prices=str(HERE / "prices.json"),
+            max_cost=None, jobs=1, keep=False, rune_bin="", prices=str(FAKE_PRICES),
             split="all", quiet=True, resume=False, dry_run=False,
         )
         adapters = Adapters(opts.adapter_path)

@@ -42,6 +42,7 @@ COUNTERS = (
     "input_tokens",
     "cached_tokens",
     "cache_write_tokens",
+    "cache_write_long_tokens",
     "output_tokens",
     "reasoning_tokens",
 )
@@ -270,39 +271,71 @@ def run_group(argv, cwd, env, stdout, stderr, limit_s):
     return code, timed_out
 
 
-def sum_meter_log(path):
-    totals = {"requests": 0, "cost_usd": 0.0, "peak_requests": 0}
-    for name in COUNTERS:
-        totals[name] = 0
-    unknown_cost = False
+def read_rows(path):
+    """The JSON rows of a log, lines that are not JSON left out."""
     try:
         lines = Path(path).read_text(encoding="utf-8").splitlines()
     except OSError:
-        lines = []
+        return []
+    rows = []
     for line in lines:
-        if not line.strip():
-            continue
         try:
-            row = json.loads(line)
+            rows.append(json.loads(line))
         except ValueError:
             continue
+    return [row for row in rows if isinstance(row, dict)]
+
+
+def sum_meter_log(path):
+    """What one run used. `cost_usd` is None as soon as one request could not be priced;
+    `cost_known_usd` then still holds the rest, for the spending cap."""
+    totals = dict.fromkeys(COUNTERS, 0)
+    totals.update(requests=0, peak_requests=0, cost_usd=0.0, cost_cold_usd=0.0, cost_known_usd=0.0,
+                  first_cached_tokens=0, efforts={}, problems=[], refused=[])
+    for row in read_rows(path):
+        if row.get("refused"):
+            totals["refused"].append("%s: %s" % (row["refused"], row.get("error") or ""))
+        # Listing models and counting tokens are no steps and cost nothing.
+        if not row.get("paid"):
+            continue
         totals["requests"] += 1
-        tokens = 0
         for name in COUNTERS:
-            value = row.get(name) or 0
-            totals[name] += value
-            tokens += value
+            totals[name] += row.get(name) or 0
+        effort = row.get("effort") or "default"
+        totals["efforts"][effort] = totals["efforts"].get(effort, 0) + 1
+        totals["peak_requests"] += row.get("price_window") == "peak"
         cost = row.get("cost_usd")
-        if cost is None:
-            if tokens:
-                unknown_cost = True
-        else:
-            totals["cost_usd"] += cost
-        if row.get("price_window") == "peak":
-            totals["peak_requests"] += 1
-    if unknown_cost:
-        totals["cost_usd"] = None
+        if row.get("usage_problem"):
+            totals["problems"].append(row["usage_problem"])
+        elif cost is not None:
+            totals["cost_known_usd"] += cost
+            # What the first request read was left in the cache by an earlier run. A run that
+            # starts alone writes it and reads its own copy from then on.
+            first = totals["requests"] == 1
+            totals["cost_cold_usd"] += row["cost_cold_usd"] if first else cost
+        if totals["requests"] == 1:
+            totals["first_cached_tokens"] = row.get("cached_tokens") or 0
+        totals["last_status"], totals["last_error"] = row.get("status"), row.get("error")
+    totals["cost_usd"] = totals["cost_known_usd"]
+    if totals["problems"]:
+        totals["cost_usd"] = totals["cost_cold_usd"] = None
     return totals
+
+
+def spoiled_by_the_provider(totals):
+    """Why the requests of a run make it no measurement, or None.
+
+    A run counts only when every reply said what it cost. It does not count either when the
+    provider gave out at the end of it, or refused the key or the account: that says nothing
+    about the agent, whichever it is."""
+    if totals["problems"]:
+        return "a request has no price: %s" % totals["problems"][0]
+    status, error = totals.get("last_status"), totals.get("last_error") or ""
+    if status in (401, 402, 403) or "credit balance" in error:
+        return "the provider refused the key or the account: %s" % error[:120]
+    if status == 429 or (status or 0) >= 500:
+        return "the provider failed at the end of the run: %s %s" % (status, error[:120])
+    return None
 
 
 def files_containing(roots, needle, skip=lambda rel: False):
