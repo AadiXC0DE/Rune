@@ -24,6 +24,7 @@ pub mod shadow;
 pub mod store;
 pub mod tree;
 pub mod usage;
+pub mod work_copy;
 
 pub use event::{
     Boundary, EventFrame, LogRead, LogSalvage, LogStop, MAX_FRAME_BYTES, MAX_LOG_BYTES,

@@ -947,12 +947,12 @@ const PRIVATE_SHARING: &str = "0600";
 
 /// A failed git command: the error, and the exit code when it exited.
 #[derive(Debug)]
-struct GitFailure {
-    error: RuneError,
-    exit: Option<i32>,
+pub(crate) struct GitFailure {
+    pub(crate) error: RuneError,
+    pub(crate) exit: Option<i32>,
 }
 
-type GitResult = std::result::Result<Vec<u8>, GitFailure>;
+pub(crate) type GitResult = std::result::Result<Vec<u8>, GitFailure>;
 
 impl From<GitFailure> for RuneError {
     fn from(failure: GitFailure) -> Self {
@@ -1024,7 +1024,7 @@ fn names_git_directory_on(name: &str, windows: bool) -> bool {
 /// A path spelled the way git accepts it. Git for Windows refuses the `\\?\`
 /// form a canonical path has there, so the plain spelling is used whenever it
 /// names the same directory.
-fn for_git(path: Utf8PathBuf) -> Utf8PathBuf {
+pub(crate) fn for_git(path: Utf8PathBuf) -> Utf8PathBuf {
     if cfg!(windows) {
         paths::plain_spelling(path.as_str()).map_or(path, Utf8PathBuf::from)
     } else {
@@ -1097,7 +1097,7 @@ fn run_git(
 type Feed<'a> = dyn Fn(&Process) -> Result<()> + 'a;
 
 /// Runs git under a deadline and returns its standard output.
-fn run_git_named(
+pub(crate) fn run_git_named(
     args: &[String],
     name: &str,
     cwd: &Utf8Path,
@@ -1161,7 +1161,7 @@ fn run_git_named(
     Ok(stdout.bytes)
 }
 
-fn trimmed(output: &[u8]) -> String {
+pub(crate) fn trimmed(output: &[u8]) -> String {
     String::from_utf8_lossy(output).trim().to_owned()
 }
 
