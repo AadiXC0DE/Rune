@@ -12,6 +12,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
   Windows 11 and is tried out once per run; a command it cannot hold is refused, never
   run without it. The model can ask you to let one command out, and only your yes
   does. `rune sandbox explain` and `rune doctor` say what it does not protect.
+- The model is told your `deny` rules when a session starts, with what a narrower rule
+  still allows, so it no longer spends calls on what you refuse. `rune prompt --show`
+  prints the list; it is sent to your provider like the rest of the instructions.
 - `rune` opens a session at once, without a provider too. Setting one up is a list
   under the prompt instead of a screen before it. A message typed before that is kept
   and sent once connected, and Escape leaves a working prompt instead of quitting. The

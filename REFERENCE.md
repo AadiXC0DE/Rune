@@ -2026,7 +2026,10 @@ its built-in check rules, use the spaced form.
 A rule you, a project, a prompt or a session wrote outranks every built-in rule,
 so a `deny` for `git*` refuses `git status` although a built-in rule allows it.
 Among the written rules the most specific match wins, so a `deny` for `rm *`
-refuses `rm -rf x` and leaves every other allow in place. The built-in set allows,
+refuses `rm -rf x` and leaves every other allow in place. The model is told the
+written `deny` rules when a session starts, at most 20 of them with their exceptions,
+so it does not spend calls on them; `rune prompt --show` prints what it reads. The
+patterns are therefore sent to your provider. The built-in set allows,
 in `auto` mode, commands that only read (`ls`, `cat`, `echo`, `which`, `git
 status`, `git rev-parse`, `cd`, a toolchain's `--version` and their PowerShell
 spellings, and `sed` and `awk` when the program they are given only prints), the

@@ -2090,6 +2090,7 @@ impl SessionHost {
             return;
         };
         let workspace = self.context.workspace().to_owned();
+        let refusals = crate::permissions::refusals(&self.permission_settings);
         let base = prompt::base_prompt_with(
             &workspace,
             &paths.config_root,
@@ -2100,6 +2101,7 @@ impl SessionHost {
                 overlay: Some(self.overlay_id()),
                 overlay_switch: self.permission_settings.experiments.overlay,
                 without_instruction_files: !self.permission_settings.context,
+                refusals: refusals.as_deref(),
             },
         );
         *lock_value(&self.instruction_sizes) = crate::ask::instruction_sizes(&base);
@@ -4880,6 +4882,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         crate::mcp::append_tools(&mut tools, client)?;
     }
     let compat = crate::provider_setup::CompatSource::from_settings(&config.settings);
+    let refusals = crate::permissions::refusals(&config.settings);
     let prompt = build_prompt(
         &config.workspace,
         &config.paths.config_root,
@@ -4890,6 +4893,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
             overlay: Some(compat.resolve(&config.settings.model).1.prompt_overlay),
             overlay_switch: config.settings.experiments.overlay,
             without_instruction_files: !config.settings.context,
+            refusals: refusals.as_deref(),
         },
     );
     let instruction_sizes = crate::ask::instruction_sizes(&prompt);

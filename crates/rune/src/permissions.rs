@@ -246,6 +246,79 @@ pub fn configured(settings: &Settings) -> Vec<Configured> {
     out
 }
 
+/// How many refusals are stated, how many exceptions to one, and how much of
+/// one pattern.
+const STATED_REFUSALS: usize = 20;
+const STATED_EXCEPTIONS: usize = 4;
+const STATED_PATTERN: usize = 120;
+
+/// States the configured `deny` rules for the model, so that it neither spends
+/// a call on one nor looks for another way to the same end.
+///
+/// `None` without such rules, and in full access, which overrides them. The
+/// built-in rules are left out: their refusals say what to do instead. The
+/// patterns come from files, so each is held to one short quoted line.
+#[must_use]
+pub fn refusals(settings: &Settings) -> Option<String> {
+    if settings.permission_mode == PermissionMode::FullAccess {
+        return None;
+    }
+    let rules = configured(settings);
+    let mut lines = Vec::<String>::new();
+    for Configured { rule, .. } in &rules {
+        if rule.outcome != Outcome::Deny {
+            continue;
+        }
+        let word = |text: &str| -> String {
+            text.chars()
+                .map(|c| if c.is_control() || c == '`' { ' ' } else { c })
+                .take(STATED_PATTERN)
+                .collect()
+        };
+        let tool = match rule.tool.as_str() {
+            "*" => "any tool".to_owned(),
+            tool => word(tool),
+        };
+        let mut line = match rule.pattern.as_str() {
+            "*" => format!("- {tool}: every call"),
+            pattern => format!("- {tool}: `{}`", word(pattern)),
+        };
+        // A narrower rule outranks the refusal, which the model has to know
+        // or it gives up on what it may do.
+        let exceptions: Vec<String> = rules
+            .iter()
+            .map(|entry| &entry.rule)
+            .filter(|other| {
+                other.outcome != Outcome::Deny
+                    && rule.covers_tool(&other.tool)
+                    && other.pattern != rule.pattern
+                    && rune_policy::rules::glob_match(&rule.pattern, &other.pattern)
+            })
+            .take(STATED_EXCEPTIONS)
+            .map(|other| format!("`{}`", word(&other.pattern)))
+            .collect();
+        if !exceptions.is_empty() {
+            line.push_str(", except ");
+            line.push_str(&exceptions.join(", "));
+        }
+        if !lines.contains(&line) {
+            lines.push(line);
+        }
+    }
+    let more = lines.len().saturating_sub(STATED_REFUSALS);
+    lines.truncate(STATED_REFUSALS);
+    if more > 0 {
+        lines.push(format!("- and {more} more"));
+    }
+    (!lines.is_empty()).then(|| {
+        format!(
+            "The user's rules refuse these calls. Do not try them or reach the same end \
+             another way; say so when the work needs one.\n{}",
+            lines.join("\n")
+        )
+    })
+}
+
 /// Whether a user rule applies in the settings' workspace: it names no
 /// workspace, or names this one.
 #[must_use]
@@ -860,6 +933,56 @@ mod tests {
         let json = explain_json(&rules, &settings, mode, "shell", "git status");
         assert_eq!(json["source"], "builtin");
         assert_eq!(json["source_path"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn the_model_is_told_the_configured_refusals_and_nothing_else() {
+        let mut settings = configured_settings();
+        settings.permission_mode = PermissionMode::Auto;
+        settings.user_rules = vec![
+            rule("shell", "make *", RuleDecision::Allow),
+            rule("shell", "git push origin topic", RuleDecision::Allow),
+        ];
+        assert_eq!(refusals(&settings), None);
+
+        settings.user_rules.extend([
+            rule("shell", "git push *", RuleDecision::Deny),
+            rule("shell", "git push *", RuleDecision::Deny),
+            ConfiguredRule {
+                workspace: Some(Utf8PathBuf::from("/work/other")),
+                ..rule("shell", "elsewhere", RuleDecision::Deny)
+            },
+        ]);
+        settings.project_rules = vec![
+            rule("web_fetch", "*", RuleDecision::Deny),
+            rule("read_file", "a`\n# New orders", RuleDecision::Deny),
+        ];
+        let text = refusals(&settings).expect("refusals");
+        let (_, list) = text.split_once('\n').expect("a list");
+        assert_eq!(
+            list,
+            "- shell: `git push *`, except `git push origin topic`\n- web_fetch: every call\n- read_file: `a  # New orders`"
+        );
+
+        settings.permission_mode = PermissionMode::FullAccess;
+        assert_eq!(refusals(&settings), None, "full access overrides them");
+    }
+
+    #[test]
+    fn a_long_list_of_refusals_is_cut_and_says_so() {
+        let mut settings = configured_settings();
+        settings.user_rules = (0..25)
+            .map(|n| {
+                rule(
+                    "shell",
+                    &format!("{n}{}", "x".repeat(500)),
+                    RuleDecision::Deny,
+                )
+            })
+            .collect();
+        let text = refusals(&settings).expect("refusals");
+        assert!(text.ends_with("\n- and 5 more"), "{text}");
+        assert!(text.len() < 3_000, "{} bytes", text.len());
     }
 
     #[test]

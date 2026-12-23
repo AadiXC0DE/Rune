@@ -1186,6 +1186,7 @@ impl AskPrefix {
         overlay: &'static str,
     ) -> Self {
         let tools: Vec<&str> = tools.iter().map(String::as_str).collect();
+        let refusals = crate::permissions::refusals(settings);
         let base = rune_context::prompt::base_prompt_with(
             workspace,
             &paths.config_root,
@@ -1196,6 +1197,7 @@ impl AskPrefix {
                 overlay: Some(overlay),
                 overlay_switch: settings.experiments.overlay,
                 without_instruction_files: !settings.context,
+                refusals: refusals.as_deref(),
             },
         );
         let sizes = instruction_sizes(&base);

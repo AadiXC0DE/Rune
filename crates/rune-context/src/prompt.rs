@@ -504,6 +504,8 @@ pub struct PromptOptions<'a> {
     pub overlay_switch: OverlaySwitch,
     /// Whether instruction files are left out, as `context = false` asks.
     pub without_instruction_files: bool,
+    /// What the user's rules refuse, stated so that no call is spent on it.
+    pub refusals: Option<&'a str>,
 }
 
 /// Builds the system instructions for a workspace.
@@ -672,14 +674,18 @@ fn instructions_under(
         .overlay
         .filter(|id| overlay_active(id, options.overlay_switch))
         .and_then(|id| overlay_text(id, options.tools));
-    let environment = environment(workspace);
+    let host = [environment(workspace).as_deref(), options.refusals]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\n\n");
 
     let inputs = Inputs {
         system,
         tool_guidance: guidance.as_deref(),
         model_notes: notes.as_deref(),
         skills: &skills,
-        host_instructions: environment.as_deref(),
+        host_instructions: Some(host.as_str()).filter(|text| !text.is_empty()),
         project: &project,
     };
     assemble(&inputs, limits).unwrap_or_else(|_| Prompt {

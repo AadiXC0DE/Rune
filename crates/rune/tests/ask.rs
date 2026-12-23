@@ -1129,7 +1129,7 @@ fn review_refuses_mutations_by_a_named_rule_and_still_reads_in_every_permission_
 
 #[test]
 fn ask_sends_the_resolved_instructions_shown_by_prompt_show() {
-    for variant in ["workspace", "override", "bounded"] {
+    for variant in ["workspace", "override", "bounded", "refusals"] {
         let (output, dir, requests) = run_responses_fixture_with_setup(
             vec![
                 completion_response(
@@ -1162,6 +1162,19 @@ fn ask_sends_the_resolved_instructions_shown_by_prompt_show() {
                         "[limits]\nmax_agent_steps = 3\nproject_instructions_total_bytes = 512\n",
                     )
                     .expect("instruction limit");
+                } else if variant == "refusals" {
+                    std::fs::write(
+                        dir.path().join("config/rune/config.toml"),
+                        "[limits]
+max_agent_steps = 3
+
+[[permission.rules]]
+tool = \"shell\"
+                         match = \"git push *\"
+decision = \"deny\"
+",
+                    )
+                    .expect("deny rule");
                 }
             },
         );
@@ -1182,6 +1195,15 @@ fn ask_sends_the_resolved_instructions_shown_by_prompt_show() {
                 "{shown}"
             );
         }
+        assert_eq!(
+            shown.contains("rules refuse these calls")
+                && shown.contains(
+                    "- shell: `git push *`
+"
+                ),
+            variant == "refusals",
+            "{shown}"
+        );
         assert_eq!(requests.len(), 2);
         for request in requests {
             assert_eq!(request["messages"][0]["role"], "system");

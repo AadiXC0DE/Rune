@@ -3423,6 +3423,7 @@ fn run_prompt(settings: &Settings, launch: &Launch, output: &OutputFlags) -> Res
     if launch.has_flag("--show") {
         let workspace = current_workspace()?;
         let tools = session::advertised_tools(settings, &paths, &workspace)?;
+        let refusals = permissions::refusals(settings);
         let text = rune_context::prompt::instructions_with(
             &workspace,
             &paths.config_root,
@@ -3438,6 +3439,7 @@ fn run_prompt(settings: &Settings, launch: &Launch, output: &OutputFlags) -> Res
                 ),
                 overlay_switch: settings.experiments.overlay,
                 without_instruction_files: !settings.context,
+                refusals: refusals.as_deref(),
             },
         );
         print!("{text}");
