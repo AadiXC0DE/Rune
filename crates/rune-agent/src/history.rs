@@ -411,6 +411,38 @@ impl History {
         &self.ledger
     }
 
+    /// Takes in a call of an earlier process, as its log has it, so that what the
+    /// conversation did and planned is known as it was when it was left.
+    pub fn restore_call(&mut self, name: &str, arguments: &str, ok: bool, output: &str) {
+        if name == "update_plan" {
+            if ok && let Ok(plan) = serde_json::from_str(output) {
+                *self
+                    .live_plan
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = plan;
+            }
+            return;
+        }
+        // What a command printed comes after the command. A refused one has only
+        // the reason, and says nothing about the project.
+        if name == "shell" && !output.starts_with("$ ") {
+            return;
+        }
+        self.ledger.record(&crate::turn::CallResult {
+            call: crate::turn::PreparedCall {
+                id: String::new(),
+                name: name.to_owned(),
+                arguments: arguments.to_owned(),
+            },
+            output: if ok {
+                rune_tools::ToolOutput::success(output)
+            } else {
+                rune_tools::ToolOutput::failure(output)
+            },
+            executed: true,
+        });
+    }
+
     pub(crate) fn ledger_mut(&mut self) -> &mut crate::ledger::Ledger {
         &mut self.ledger
     }

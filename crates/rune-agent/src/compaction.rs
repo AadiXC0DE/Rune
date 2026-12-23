@@ -1002,6 +1002,8 @@ pub struct Plan {
     /// Whether the history carries signed replay state, so the kept tail is
     /// written into the summary as text instead of kept as messages.
     pub signed: bool,
+    /// Most bytes of the user's own messages that follow the summary.
+    pub carried_bytes: usize,
 }
 
 impl Plan {
@@ -1060,7 +1062,20 @@ fn plan_with_tail(history: &History, keep: u64) -> Option<Plan> {
         kept_turns: history.len().saturating_sub(removed_turns),
         removed_bytes,
         signed: false,
+        carried_bytes: carried_bytes(keep),
     })
+}
+
+/// Bytes of the user's own messages kept beside a verbatim tail of `keep` tokens.
+/// A small window has a small tail, and both have to fit it.
+fn carried_bytes(keep: u64) -> usize {
+    // No tail was asked for, which says nothing of the window.
+    if keep == 0 {
+        return CARRIED_MESSAGES_BYTES;
+    }
+    usize::try_from(keep.saturating_mul(3))
+        .unwrap_or(usize::MAX)
+        .clamp(CARRIED_MESSAGES_BYTES / 4, CARRIED_MESSAGES_BYTES)
 }
 
 /// Largest share of the ceiling, in percent, the verbatim tail keeps after an
@@ -1165,7 +1180,15 @@ pub fn render_summary_request(history: &History, plan: &Plan) -> String {
 /// turns removed, which is the retained count subtracted from the previous
 /// length, not the difference in length after the summary was added.
 pub fn apply(history: &mut History, plan: &Plan, summary: &str) -> usize {
-    let carried = carried_user_messages(history, plan.cut_at);
+    let messages = user_messages(history, plan.cut_at);
+    let carried = carry(&messages, plan.carried_bytes, &mut |message| {
+        let name = format!("user-message-{}", message.len());
+        let kept =
+            history
+                .result_store_mut()
+                .spill("user_message", &name, message.to_owned(), false, 0);
+        kept.ok().map(|preview| preview.handle.to_string())
+    });
     let facts = {
         let live_plan = history.shared_live_plan();
         let live_plan = live_plan
@@ -1196,11 +1219,11 @@ pub fn apply(history: &mut History, plan: &Plan, summary: &str) -> usize {
     before.saturating_sub(after.saturating_sub(1))
 }
 
-/// Characters of one carried user message.
-const CARRIED_MESSAGE_CHARS: usize = 2000;
-
 /// Bytes of all carried user messages together.
 const CARRIED_MESSAGES_BYTES: usize = 16 * 1024;
+
+/// Least bytes of a message worth carrying when it does not fit whole.
+const CARRIED_PART_BYTES: usize = 600;
 
 /// Characters of a tool result in the recent context.
 const RECENT_RESULT_CHARS: usize = 2000;
@@ -1270,27 +1293,11 @@ fn strip_harness_blocks(text: &str) -> String {
     out.trim().to_owned()
 }
 
-/// Cuts a carried message after 2,000 characters, noting how many were left
-/// out.
-fn cut_message(text: &str) -> String {
-    match text.char_indices().nth(CARRIED_MESSAGE_CHARS) {
-        Some((end, _)) => {
-            let more = text[end..].chars().count();
-            format!("{}\n[{more} more characters]", &text[..end])
-        }
-        None => text.to_owned(),
-    }
-}
-
-/// Returns the user's own messages from before `cut_at`, as the body of a
-/// `<user-messages>` block.
+/// Returns the user's own messages from before `cut_at`, oldest first.
 ///
 /// Messages a previous summary carried come first, then each user turn before
-/// the cut, oldest first. Harness-written text and earlier summaries are not
-/// user messages. Each message is cut at 2,000 characters, and the oldest are
-/// left out when the whole block would pass 16 KiB.
-#[must_use]
-pub fn carried_user_messages(history: &History, cut_at: u64) -> String {
+/// the cut. Harness-written text and earlier summaries are not user messages.
+fn user_messages(history: &History, cut_at: u64) -> Vec<String> {
     let mut entries: Vec<String> = Vec::new();
     for (index, turn) in history.turns().iter().enumerate() {
         if turn.seq >= cut_at {
@@ -1311,29 +1318,108 @@ pub fn carried_user_messages(history: &History, cut_at: u64) -> String {
         }
         let text = strip_harness_blocks(&text);
         if !text.is_empty() {
-            entries.push(cut_message(&text));
+            entries.push(text);
         }
     }
+    entries
+}
 
-    let mut kept: Vec<String> = Vec::new();
-    let mut total = 0_usize;
-    for entry in entries.iter().rev() {
-        let rendered = format!("<message>\n{entry}\n</message>\n");
-        if total.saturating_add(rendered.len()) > CARRIED_MESSAGES_BYTES {
-            break;
+/// One carried message as it stands in the block.
+fn carried_entry(message: &str) -> String {
+    format!("<message>\n{message}\n</message>\n")
+}
+
+/// Renders the body of a `<user-messages>` block of at most `budget` bytes.
+///
+/// What the user asked first and what they asked last decide what the work is, so
+/// those two are kept whole and share the budget when they do not both fit. The
+/// others follow, the newest first, for as long as there is room. One that is
+/// cut keeps its start and its end, and `store` says where the rest can be read.
+fn carry(
+    messages: &[String],
+    budget: usize,
+    store: &mut dyn FnMut(&str) -> Option<String>,
+) -> String {
+    let size = |index: usize| {
+        messages
+            .get(index)
+            .map_or(0, |text| carried_entry(text).len())
+    };
+    let last = messages.len().saturating_sub(1);
+    // First, last, then backwards from there.
+    let order = [0, last].into_iter().chain((1..last).rev());
+    let mut kept: Vec<Option<String>> = vec![None; messages.len()];
+    // One line may say how many were left out.
+    let mut room = budget.saturating_sub(40);
+    for index in order {
+        let (Some(text), Some(None)) = (messages.get(index), kept.get(index)) else {
+            continue;
+        };
+        // The first leaves the last its half, or as much of it as it needs.
+        let share = if index == 0 && last > 0 {
+            room.saturating_sub(size(last).min(room / 2))
+        } else {
+            room
+        };
+        let entry = if size(index) <= share {
+            carried_entry(text)
+        } else if share >= CARRIED_PART_BYTES {
+            carried_entry(&cut_message(text, share, store))
+        } else {
+            continue;
+        };
+        room = room.saturating_sub(entry.len());
+        if let Some(slot) = kept.get_mut(index) {
+            *slot = Some(entry);
         }
-        total = total.saturating_add(rendered.len());
-        kept.push(rendered);
     }
-    let omitted = entries.len().saturating_sub(kept.len());
-    let mut out = String::with_capacity(total.saturating_add(48));
-    if omitted > 0 {
-        let _ = writeln!(out, "[{omitted} earlier user messages omitted]");
-    }
-    for rendered in kept.iter().rev() {
-        out.push_str(rendered);
+    let mut out = String::with_capacity(budget.saturating_sub(room).saturating_add(64));
+    let mut omitted = 0_usize;
+    for entry in kept.into_iter().chain([Some(String::new())]) {
+        let Some(entry) = entry else {
+            omitted = omitted.saturating_add(1);
+            continue;
+        };
+        if omitted > 0 {
+            let _ = writeln!(out, "[{omitted} user messages omitted here]");
+            omitted = 0;
+        }
+        out.push_str(&entry);
     }
     out
+}
+
+/// Cuts the middle out of a message so that its entry takes at most `bytes`, and
+/// says how much that was and where it can be read.
+fn cut_message(text: &str, bytes: usize, store: &mut dyn FnMut(&str) -> Option<String>) -> String {
+    let place = store(text).map_or_else(String::new, |handle| {
+        format!("; the whole message is stored, read it with read_tool_result, handle {handle}")
+    });
+    // The marker with the longest number it can hold.
+    let marker = |left_out: usize| format!("\n[{left_out} characters left out{place}]\n");
+    let around = carried_entry(&marker(text.len())).len();
+    let half = bytes.saturating_sub(around) / 2;
+    let mut head = half.min(text.len());
+    while !text.is_char_boundary(head) {
+        head = head.saturating_sub(1);
+    }
+    let mut tail = text.len().saturating_sub(half).max(head);
+    while !text.is_char_boundary(tail) {
+        tail = tail.saturating_add(1);
+    }
+    let left_out = text[head..tail].chars().count();
+    format!("{}{}{}", &text[..head], marker(left_out), &text[tail..])
+}
+
+/// Returns the user's own messages from before `cut_at` as a compaction carries
+/// them, without storing what does not fit.
+#[must_use]
+pub fn carried_user_messages(history: &History, cut_at: u64) -> String {
+    carry(
+        &user_messages(history, cut_at),
+        CARRIED_MESSAGES_BYTES,
+        &mut |_| None,
+    )
 }
 
 /// Keeps the first and last halves of `keep` characters of `text`, with a
@@ -1791,6 +1877,7 @@ mod tests {
             kept_turns: 2,
             removed_bytes: 750,
             signed: false,
+            carried_bytes: CARRIED_MESSAGES_BYTES,
         };
         assert_eq!(plan.removed_percent(1000), 75);
         assert_eq!(plan.removed_percent(0), 0);
@@ -2965,41 +3052,110 @@ Copy file paths, symbols, commands, error messages and identifiers exactly. Leav
         );
     }
 
+    /// A pasted specification is what the work is measured by, and a summary
+    /// keeps only some of it.
     #[test]
-    fn long_user_messages_are_cut_with_a_marker() {
+    fn a_long_request_is_carried_whole_through_every_compaction() {
+        let rules: String = (1..=120).fold(String::new(), |mut rules, n| {
+            let _ = writeln!(
+                rules,
+                "Rule {n}: field f{n} is checked, café and 日本語 included."
+            );
+            rules
+        });
         let mut history = History::new();
-        history.push_user(format!("{}{}", "é".repeat(1999), "x".repeat(3001)));
+        history.push_user(format!("Build it.\n{rules}"));
+        for round in 0..3 {
+            for step in 0..8 {
+                history.push_assistant(vec![ContentPart::Text {
+                    text: format!("step {round}.{step}"),
+                }]);
+                history.push_user(format!("go on {round}.{step}"));
+            }
+            let plan = plan(&history, &keep_none()).expect("a plan");
+            apply(&mut history, &plan, "nothing");
+            let text = user_text(&history);
+            let found = (1..=120).filter(|n| text.contains(&format!("Rule {n}: ")));
+            assert_eq!(found.count(), 120, "after {round}");
+            assert!(text.contains(&format!("go on {round}.6")), "after {round}");
+            assert!(!text.contains("left out"), "after {round}");
+        }
+    }
+
+    #[test]
+    fn a_message_past_the_budget_keeps_both_ends_and_says_where_the_rest_is() {
+        let paste = format!("START {}END", "é日 ".repeat(6_000));
+        let mut history = History::new();
+        history.push_user("Fix what this log shows.");
+        history.push_assistant(vec![ContentPart::Text {
+            text: "send it".to_owned(),
+        }]);
+        history.push_user(paste.clone());
         history.push_assistant(vec![ContentPart::Text {
             text: "ok".to_owned(),
         }]);
         history.push_user("latest");
-
-        let carried = carried_user_messages(&history, 3);
-        assert_eq!(
-            carried,
-            format!(
-                "<message>\n{}x\n[3000 more characters]\n</message>\n",
-                "é".repeat(1999)
-            )
+        let plan = plan(&history, &keep_none()).expect("a plan");
+        apply(&mut history, &plan, "nothing");
+        let text = user_text(&history);
+        assert!(text.contains("Fix what this log shows."), "{text}");
+        assert!(text.contains("<message>\nSTART é日") && text.contains("END\n</message>"));
+        let (_, block) = text.split_once("<user-messages>\n").expect("a block");
+        let (block, _) = block.split_once("</user-messages>").expect("its end");
+        assert!(block.len() <= CARRIED_MESSAGES_BYTES, "{}", block.len());
+        assert!(
+            block.len() > CARRIED_MESSAGES_BYTES - 200,
+            "{}",
+            block.len()
+        );
+        let (_, handle) = block.split_once("handle ").expect("a handle");
+        let handle =
+            rune_tools::result_store::Handle::parse(handle.split_once(']').expect("its end").0)
+                .expect("a handle");
+        let stored = history
+            .result_store()
+            .read(&handle, 0, paste.len())
+            .expect("stored");
+        assert!(
+            stored.text == paste,
+            "{} of {}",
+            stored.text.len(),
+            paste.len()
         );
     }
 
     #[test]
-    fn user_messages_past_sixteen_kibibytes_drop_the_oldest() {
-        let mut history = History::new();
-        for index in 0..20 {
-            history.push_user(format!("{index:02}{}", "m".repeat(1498)));
-            history.push_assistant(vec![ContentPart::Text {
-                text: "ok".to_owned(),
-            }]);
-        }
-        history.push_user("latest");
+    fn two_long_messages_share_and_the_oldest_others_give_way() {
+        let carried = |messages: &[String]| carry(messages, 4_000, &mut |_| None);
+        let long = |letter: &str| letter.repeat(3_500);
+        let both = carried(&[long("a"), "between".to_owned(), long("z")]);
+        assert!(both.len() <= 4_000, "{}", both.len());
+        let count = |letter| both.matches(letter).count();
+        assert!(
+            count("aaaaaaaaaa") > 150 && count("zzzzzzzzzz") > 150,
+            "{both}"
+        );
+        // One that needs less than its half leaves the rest to the other.
+        let uneven = carried(&[long("a"), "z".to_owned()]);
+        assert!(uneven.contains(&long("a")), "{uneven}");
+        let many: Vec<String> = (0..20)
+            .map(|n| format!("{n:02}{}", "m".repeat(398)))
+            .collect();
+        let some = carried(&many);
+        assert!(some.starts_with("<message>\n00m"), "{some}");
+        assert!(
+            some.contains("</message>\n[11 user messages omitted here]\n<message>\n"),
+            "{some}"
+        );
+        assert!(some.ends_with(&format!("<message>\n{}\n</message>\n", many[19])));
+        assert_eq!(carry(&[], 4_000, &mut |_| None), "");
+    }
 
-        let carried = carried_user_messages(&history, 41);
-        assert!(carried.starts_with("[10 earlier user messages omitted]\n<message>\n10m"));
-        assert_eq!(carried.matches("<message>").count(), 10);
-        assert!(carried.ends_with(&format!("<message>\n19{}\n</message>\n", "m".repeat(1498))));
-        assert!(!carried.contains("\n09m"));
+    #[test]
+    fn a_small_window_carries_less() {
+        assert_eq!(carried_bytes(20_000), CARRIED_MESSAGES_BYTES);
+        assert_eq!(carried_bytes(2_400), 7_200);
+        assert_eq!(carried_bytes(100), CARRIED_MESSAGES_BYTES / 4);
     }
 
     #[test]

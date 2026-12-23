@@ -1933,6 +1933,12 @@ requests in its reported usage and cost.
 A request the provider rejects as longer than the context window is compacted
 and sent again, at most twice per step and without using a provider attempt.
 
+Your own messages are kept beside the summary, word for word, in up to 16 KiB, or less
+with a small window. The first and the newest are kept whole, so a long specification you
+began with stays in force; of the others the newest go first, and a line says how many were
+left out. A message that does not fit keeps its beginning and its end, and the model is told
+where to read the rest.
+
 `/btw <question>` asks something about the conversation without adding to it, such as
 what a function above does while the agent works on another. It is one request: the
 conversation as it was last sent, which the provider reads from its prompt cache, and
@@ -2046,8 +2052,8 @@ Updates replace the previous plan, and an empty array clears it. Changed
 snapshots emit versioned status events, including `plan_updated` records in
 `rune ask --jsonl`; identical retries retain the version and emit no update.
 Plans are bounded to 64 steps, 1024 bytes per description, and 4096 bytes per
-explanation. Plan state stays in memory across live turns and compaction,
-changes no workspace files, and resets for a new or reopened conversation.
+explanation. A plan lasts across turns, compaction and reopening the session, changes
+no workspace files, and starts empty in a new conversation.
 
 Models can call `syntax_diagnostics` with `{"path": "fixtures/example.rs"}`
 to check one Rust file using local `rustfmt` on PATH. Results include syntax

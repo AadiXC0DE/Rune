@@ -319,7 +319,36 @@ pub fn history_from_events(frames: &[EventFrame]) -> History {
     );
     queue.apply_ready(&mut history);
     mark_scoped_rules(&mut history);
+    restore_record(&mut history, frames);
     history
+}
+
+/// Gives the history what the calls in the log did: the files read and changed,
+/// the last checks and the plan. The next compaction tells the model of them, and
+/// they would be lost with the process that ran the calls.
+fn restore_record(history: &mut History, frames: &[EventFrame]) {
+    let mut calls: std::collections::HashMap<&str, (&str, &str)> = std::collections::HashMap::new();
+    for frame in frames {
+        match &frame.event {
+            SessionEvent::ToolCall {
+                call_id,
+                name,
+                arguments,
+            } => {
+                calls.insert(call_id, (name, arguments));
+            }
+            SessionEvent::ToolResult {
+                call_id,
+                ok,
+                output,
+            } => {
+                if let Some((name, arguments)) = calls.remove(call_id.as_str()) {
+                    history.restore_call(name, arguments, *ok, output);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Builds the conversation as it happened, for a person to read.
@@ -435,5 +464,92 @@ fn flush(
     if !results.is_empty() {
         history.push_tool_results(std::mem::take(results));
         queue.apply_ready(history);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used)]
+
+    use super::*;
+
+    /// What a session did before it was left, as its log has it.
+    #[test]
+    fn a_session_opened_again_knows_its_plan_its_files_and_its_checks() {
+        let plan = serde_json::json!({
+            "version": 2, "explanation": null, "plan": [
+                {"step": "write the parser", "status": "completed"},
+                {"step": "write the printer", "status": "in_progress"},
+            ],
+        })
+        .to_string();
+        let calls = [
+            ("read_file", r#"{"path": "notes.md"}"#, true, "1\tnotes"),
+            ("update_plan", "{}", false, "not a plan"),
+            ("update_plan", "{}", true, plan.as_str()),
+            (
+                "write_file",
+                r#"{"path": "src/parse.rs", "content": "x"}"#,
+                true,
+                "Wrote `src/parse.rs`",
+            ),
+            (
+                "edit_file",
+                r#"{"path": "src/lost.rs", "old_string": "a", "new_string": "b"}"#,
+                false,
+                "no match",
+            ),
+            (
+                "shell",
+                r#"{"action": "run", "command": "cargo test"}"#,
+                false,
+                "$ cargo test\ntest result: FAILED. 2 passed; 1 failed; 0 ignored\n[exited with status 101]\n",
+            ),
+            (
+                "shell",
+                r#"{"action": "run", "command": "npm test"}"#,
+                false,
+                "`shell` was refused by policy: denied",
+            ),
+        ];
+        let mut frames = Vec::new();
+        let mut push = |event| {
+            let seq = u64::try_from(frames.len()).expect("few") + 1;
+            frames.push(EventFrame::new(rune_core::id::EventSeq(seq), seq, event));
+        };
+        push(SessionEvent::UserMessage {
+            text: "go".to_owned(),
+        });
+        for (index, (name, arguments, ok, output)) in calls.into_iter().enumerate() {
+            let call_id = format!("call-{index}");
+            push(SessionEvent::ToolCall {
+                call_id: call_id.clone(),
+                name: name.to_owned(),
+                arguments: arguments.to_owned(),
+            });
+            push(SessionEvent::ToolResult {
+                call_id,
+                ok,
+                output: output.to_owned(),
+            });
+        }
+        let history = history_from_events(&frames);
+        assert_eq!(history.plan().version, 2);
+        let facts = history.ledger().render(&history.plan(), &[]);
+        for known in [
+            "notes.md",
+            "src/parse.rs",
+            "cargo test",
+            "101",
+            "write the parser",
+            "write the printer",
+        ] {
+            assert!(facts.contains(known), "{known}: {facts}");
+        }
+        for unknown in ["src/lost.rs", "npm test"] {
+            assert!(!facts.contains(unknown), "{unknown}: {facts}");
+        }
+        // How many lines an edit changed is not in the log, so nothing is said of it.
+        assert!(!facts.contains("+0 -0"), "{facts}");
     }
 }

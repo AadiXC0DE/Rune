@@ -408,6 +408,12 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 #### Sessions and undo
 
+- A long request survives a compaction. Of a pasted specification only the first 2,000
+  characters were kept word for word; the first and the newest message are now kept whole,
+  in up to 16 KiB for all of your messages, and one that does not fit is stored where the
+  model can read the rest.
+- A session opened again knows its plan, the files it changed and read and its last checks.
+  A later compaction told the model about none of the work done before the break.
 - `/undo` deleted a file over 2 MiB that git does not track when the turn had made it
   smaller than that. No checkpoint held it, so nothing brought it back. It stays now.
 - A conversation started with `/new` had no title. It takes one from its first message.
