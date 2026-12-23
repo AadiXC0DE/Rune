@@ -1649,27 +1649,33 @@ impl rune_agent::turn::Host for SdkHost<'_> {
     // The program that embeds this keeps its own record and limits, and has not
     // been given a way to say these.
     rune_agent::host_without!(
+        // Choices about a gateway and a provider that the options do not offer.
         fast_mode,
         provider_order,
         provider_strict,
-        observed_overflow,
-        pre_compact,
-        answer_note,
-        refused,
-        step_appendix,
+        provider_head_timeout_ms,
+        cache_key,
+        conversation,
+        // The program keeps the conversation: it reads the history and the usage, and
+        // knows the prices.
         journal,
         step_results,
+        step_cost,
+        check_spending,
+        other_providers,
+        observed_overflow,
+        // The tools and the instructions are the program's, so there is no child, no
+        // command, no file to follow and nobody to ask here.
         record_child_usage,
         late_work,
         host_refused,
-        check_spending,
-        step_cost,
-        other_providers,
-        retry_policy,
+        step_appendix,
         accepts_images,
-        provider_head_timeout_ms,
-        cache_key,
-        conversation
+        answer_note,
+        // The result of a turn says how it ended, and the defaults serve.
+        pre_compact,
+        refused,
+        retry_policy
     );
 
     fn dialect(&self) -> &dyn Provider {

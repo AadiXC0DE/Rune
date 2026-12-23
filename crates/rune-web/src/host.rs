@@ -309,39 +309,44 @@ impl Host for Session {
     // The page has no files, settings or hooks of its own, and keeps the
     // conversation in memory.
     rune_agent::host_without!(
+        // The page chooses the endpoint and the model, and nothing about how they answer.
         effort,
+        temperature,
         max_output_tokens,
         context_window,
         fast_mode,
         provider_order,
         provider_strict,
-        observed_overflow,
-        context_replaced,
-        compaction_abandoned,
-        observe_response,
-        pre_compact,
-        turn_end,
-        answer_note,
-        refused,
-        step_appendix,
-        journal,
-        step_results,
-        record_child_usage,
-        request_cut,
-        late_work,
-        host_refused,
-        check_spending,
-        step_cost,
-        other_providers,
-        pre_tool_outcome,
-        post_tool_effect,
-        retry_policy,
-        tool_attachments,
-        accepts_images,
         provider_head_timeout_ms,
         cache_key,
         conversation,
-        temperature
+        accepts_images,
+        other_providers,
+        // Nothing outlives the page: no log, no usage record, no prices.
+        journal,
+        step_results,
+        observe_response,
+        request_cut,
+        record_child_usage,
+        step_cost,
+        check_spending,
+        observed_overflow,
+        context_replaced,
+        compaction_abandoned,
+        // There are no hooks, subagents, sandboxed commands or files that change
+        // beside the conversation in a tab.
+        pre_compact,
+        turn_end,
+        pre_tool_outcome,
+        post_tool_effect,
+        late_work,
+        host_refused,
+        step_appendix,
+        tool_attachments,
+        // The page shows an error as it comes and sends again itself.
+        retry_policy,
+        refused,
+        answer_note
     );
 
     fn dialect(&self) -> &dyn Provider {
