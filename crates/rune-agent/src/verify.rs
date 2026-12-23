@@ -92,6 +92,7 @@ impl Verification {
                     Self::Checked
                 }
             }
+            _ if checks_among_changes(calls) => Self::Checked,
             _ => Self::Unverified,
         }
     }
@@ -185,6 +186,28 @@ fn checks_start(calls: &[CallResult]) -> Option<usize> {
     let last = calls.iter().rposition(is_change)?;
     let checked = calls.get(last).is_some_and(checks_own_change);
     Some(last.saturating_add(usize::from(!checked)))
+}
+
+/// Whether the command that made the last change went on to a check, reported no
+/// failure and then did nothing that usually changes files. The check most likely
+/// saw the change, which is enough not to ask for another.
+fn checks_among_changes(calls: &[CallResult]) -> bool {
+    let Some((index, call)) = calls.iter().enumerate().rfind(|(_, call)| is_change(call)) else {
+        return false;
+    };
+    let passed = call.output.check.as_ref().is_some_and(|check| {
+        check.exit_code == Some(0)
+            && check.failed_tests.unwrap_or(0) == 0
+            && check.failing.is_empty()
+    });
+    let seen = !calls
+        .iter()
+        .skip(index)
+        .any(|call| gap(call) == Some(Gap::CutShort));
+    call.executed
+        && passed
+        && seen
+        && shell_command(call).is_some_and(|command| checks::check_follows_change(&command))
 }
 
 /// Whether a command that changed files ended by running a check, which then
@@ -352,10 +375,12 @@ pub fn stall_at(calls: &[CallResult], index: usize) -> Option<Stall> {
 
 /// The test files whose existing lines the calls removed or changed, in the
 /// order first touched. Adding tests does not count: an edit whose new text
-/// keeps the old text, and a write or patch that removes no line, only add.
+/// keeps the old text, and a write or patch that removes no line, only add. Nor
+/// does an edit that takes out what an edit of the same turn had put in.
 #[must_use]
 pub fn rewritten_tests(calls: &[CallResult]) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
+    let mut added: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
     for call in calls {
         if let Some(changes) = &call.output.changes {
             for path in &changes.rewritten {
@@ -386,7 +411,21 @@ pub fn rewritten_tests(calls: &[CallResult]) -> Vec<String> {
         };
         let rewrites = match call.call.name.as_str() {
             "edit_file" => match (text("old_string"), text("new_string")) {
-                (Some(old), Some(new)) => !old.trim().is_empty() && !new.contains(old),
+                (Some(old), Some(new)) => {
+                    let named = |line: &str| (paths[0].clone(), line.trim().to_owned());
+                    let own = old
+                        .lines()
+                        .filter(|line| !line.trim().is_empty())
+                        .filter(|line| !new.lines().any(|kept| kept.trim() == line.trim()))
+                        .all(|line| added.contains(&named(line)));
+                    let before: Vec<&str> = old.lines().map(str::trim).collect();
+                    added.extend(
+                        new.lines()
+                            .filter(|line| !before.contains(&line.trim()))
+                            .map(named),
+                    );
+                    !old.trim().is_empty() && !new.contains(old) && !own
+                }
                 _ => false,
             },
             "write_file" | "apply_patch" => removes_lines(),
@@ -571,6 +610,14 @@ mod tests {
             rewritten_tests(&[edit_test("assert a == 1", "assert a == 1\nassert b == 2")])
                 .is_empty()
         );
+        // Taking back what this turn added leaves the tests as they were.
+        let more = "assert a == 1\nassert b == 2";
+        let less = "assert a == 1";
+        assert!(rewritten_tests(&[edit_test(less, more), edit_test(more, less)]).is_empty());
+        assert_eq!(
+            rewritten_tests(&[edit_test(less, more), edit_test(more, "assert b == 2")]),
+            ["tests/test_order.py"]
+        );
         // A new test file only adds lines; overwriting one removes some.
         assert!(rewritten_tests(&[write("tests/test_new.py", "+ def test_x():")]).is_empty());
         assert_eq!(
@@ -735,6 +782,15 @@ mod tests {
 
         let failed = changing(command, 101, &["src/a.rs"], None);
         assert_eq!(Verification::of(&[failed]), Verification::Failed);
+
+        // Something followed the check that may have changed files, but most
+        // likely did not. That is no proof, and no reason to ask for a test.
+        let likely = "python edit.py && cargo test | tail -3; python -c 'import a'";
+        let among = |exit| changing(likely, exit, &["src/a.rs"], None);
+        assert_eq!(Verification::of(&[among(0)]), Verification::Checked);
+        assert_eq!(Verification::of(&[among(1)]), Verification::Unverified);
+        let again = [among(0), edit("src/a.rs")];
+        assert_eq!(Verification::of(&again), Verification::Unverified);
 
         let after = changing("cargo test; cargo fmt", 0, &["src/a.rs"], None);
         assert_eq!(

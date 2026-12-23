@@ -1134,13 +1134,25 @@ fn shell_run_command(arguments: &str) -> Option<String> {
         .map(|command| command.trim().to_owned())
 }
 
+/// Ends a note that follows an answer. Without it a model thanks the user for a
+/// note they never wrote, or gives the whole answer again.
+macro_rules! after_an_answer {
+    () => {
+        " This check is automatic. The user did not write it and has your answer above, so \
+         reply only with what is new.</harness_check>"
+    };
+}
+
 /// Asks the model to check a change before the turn ends.
 ///
 /// Sent as a turn from the harness, and only once per configured reminder,
 /// so a model that has a reason not to run anything can say so and finish.
-const VERIFICATION_REMINDER: &str = "<harness_check>Files were changed and nothing has \
-run since the last change to check it. Run the focused test, build, or command that \
-exercises the change and report what it shows, or say why it cannot be run.</harness_check>";
+const VERIFICATION_REMINDER: &str = concat!(
+    "<harness_check>Files were changed and nothing has run since the last change to check it. \
+     Run the focused test, build, or command that exercises the change and report what it \
+     shows, or say why it cannot be run.",
+    after_an_answer!()
+);
 
 /// Asked once before a checked turn finishes, when the host checks the contract.
 const CONTRACT_NOTE: &str = "<harness_check>Passing tests show only what they cover. Before \
@@ -1153,8 +1165,8 @@ does not hold, then give your final answer.</harness_check>";
 fn partial_check_note(command: &str) -> String {
     format!(
         "<harness_check>The last check after your change, `{command}`, ran only part of the \
-         test suite. Run the whole suite, or say in your answer which tests you did not run.\
-         </harness_check>"
+         test suite. Run the whole suite, or say which tests you did not run.{}",
+        after_an_answer!()
     )
 }
 
@@ -1168,7 +1180,7 @@ fn hook_continue_note(name: &str, message: &str) -> String {
 
 /// Tells the model its last check after a change failed, once per turn.
 const CHECK_FAILED_NOTE: &str = "<harness_check>The last check after your changes failed: \
-`{command}` ({detail}). Fix it, or say why it cannot pass, before finishing.</harness_check>";
+`{command}` ({detail}). Fix it, or say why it cannot pass, before finishing.{end}";
 
 /// Asks for competing explanations when the work has stopped making progress.
 const STALL_NOTE: &str = "<harness_check>The same check is still failing after {n} {changes}. \
@@ -1230,8 +1242,9 @@ fn tests_changed_note(paths: &[String]) -> String {
     format!(
         "<harness_check>You changed lines of existing tests: {}. Unless the task asked you to \
          change those tests, put them back as they were and change the code so the tests pass \
-         as written. If it did ask, say so in your answer.</harness_check>",
-        named.join(", ")
+         as written. If it did ask, or they are as they were, say so in one sentence.{}",
+        named.join(", "),
+        after_an_answer!()
     )
 }
 
@@ -1262,6 +1275,7 @@ fn check_failed_note(record: &verify::CheckRecord) -> String {
         detail
     };
     CHECK_FAILED_NOTE
+        .replace("{end}", after_an_answer!())
         .replace("{command}", &command)
         .replace("{detail}", &detail)
 }
