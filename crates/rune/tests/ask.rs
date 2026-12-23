@@ -1563,9 +1563,17 @@ fn streaming_jsonl_fixture(delta: &str, complete: bool) -> (Vec<Value>, Output) 
     assert_eq!(events[2]["step"], 1);
     assert!(child.try_wait().expect("running status").is_none());
     release.send(()).expect("release provider completion");
-    while let Ok(line) = receive.recv_timeout(Duration::from_secs(5)) {
-        assert!(line.len() < 1024 * 1024, "bounded JSONL record");
-        events.push(serde_json::from_str(&line).expect("JSON event"));
+    // Until the program closes its output. Windows takes seconds to say that
+    // nobody listens any more, and a busy machine longer.
+    loop {
+        match receive.recv_timeout(Duration::from_secs(60)) {
+            Ok(line) => {
+                assert!(line.len() < 1024 * 1024, "bounded JSONL record");
+                events.push(serde_json::from_str(&line).expect("JSON event"));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("no end: {events:?}"),
+        }
     }
     reader.join().expect("stdout reader");
     let output = child.wait_with_output().expect("completion");
