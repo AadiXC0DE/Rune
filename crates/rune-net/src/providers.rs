@@ -372,7 +372,7 @@ pub const KNOWN_PROVIDERS: &[KnownProvider] = &[
     },
     KnownProvider {
         name: "ollama",
-        summary: "Ollama running on this machine",
+        summary: "models on this machine, with Ollama",
         base_url: Some("http://127.0.0.1:11434/v1"),
         key_variable: None,
         credential: CredentialKind::AnonymousLoopback,
@@ -385,7 +385,7 @@ pub const KNOWN_PROVIDERS: &[KnownProvider] = &[
     },
     KnownProvider {
         name: "lmstudio",
-        summary: "LM Studio running on this machine",
+        summary: "models on this machine, with LM Studio",
         base_url: Some("http://127.0.0.1:1234/v1"),
         key_variable: None,
         credential: CredentialKind::AnonymousLoopback,
@@ -398,7 +398,7 @@ pub const KNOWN_PROVIDERS: &[KnownProvider] = &[
     },
     KnownProvider {
         name: "llamacpp",
-        summary: "llama.cpp (llama-server) running on this machine",
+        summary: "models on this machine, with llama.cpp (llama-server)",
         base_url: Some("http://127.0.0.1:8080/v1"),
         key_variable: None,
         credential: CredentialKind::AnonymousLoopback,
@@ -1037,7 +1037,7 @@ mod tests {
             "{rendered}"
         );
         assert!(
-            rendered.contains("\n 17. ollama       Ollama running"),
+            rendered.contains("\n 17. ollama       models on this machine"),
             "{rendered}"
         );
         assert!(rendered.contains("\n 19. llamacpp "), "{rendered}");

@@ -302,7 +302,10 @@ impl Card {
             rows.push(Row::Provider(entry));
         }
         if !all {
-            items.push(format!("{:<width$}  every other provider", "more"));
+            items.push(format!(
+                "{:<width$}  every other provider, and the address of your own",
+                "more"
+            ));
             rows.push(Row::More);
         }
         let picker = Picker::new("", items, rune_term::picker::DEFAULT_WINDOW);

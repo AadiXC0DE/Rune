@@ -190,7 +190,7 @@ pub fn pick(ready: &[Ready], answers: &mut dyn Answers) -> Result<Picked> {
         println!();
     }
     println!("{}", providers::render_common());
-    println!("     {MORE:<10}  every other provider");
+    println!("     {MORE:<10}  every other provider, and the address of your own");
     println!();
 
     loop {

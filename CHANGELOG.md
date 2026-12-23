@@ -605,6 +605,8 @@ background, and secrets Rune recognizes are masked before a model sees them.
   commands that work there.
 - An unknown command names the one that was meant: `/undoo` names `/undo`, and `/clear`,
   `/config`, `/usage`, `/review` and others say what does it here.
+- The list of providers no longer says that Ollama is running when it is not, and a server
+  on this machine can be given as `localhost:11434`.
 - The safety reviewer of `auto` mode and the image model were asked in the plain request
   format, whatever the endpoint takes and whatever `[providers.<name>.compat]` says. At an
   endpoint that refuses it no command could be reviewed, so all of them were held.
