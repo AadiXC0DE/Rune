@@ -380,3 +380,43 @@ fn a_tool_call_a_local_server_did_not_parse_runs() {
     assert!(!told.asked);
     assert_eq!(told.said, "Done.");
 }
+
+#[test]
+fn a_picture_is_shown_to_a_model_whose_vendor_says_it_takes_them() {
+    let server = RouteServer::start(|asked| match asked.path.as_str() {
+        "/v1/chat/completions" if asked.body.contains("\"role\":\"tool\"") => {
+            Reply::chat(&["Seen."], &usage())
+        }
+        "/v1/chat/completions" => Reply::events(&[
+            json!({"choices": [{"index": 0, "delta": {"tool_calls": [{
+                "index": 0, "id": "c1", "type": "function",
+                "function": {"name": "read_file", "arguments": "{\"path\": \"dot.png\"}"},
+            }]}}]}),
+            json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}),
+        ]),
+        _ => Reply::missing(),
+    });
+    // No list of models was ever downloaded here.
+    let home = Home::new(&server, "chat_completions", "model_catalog = false");
+    std::fs::create_dir_all(home.0.path().join("work")).expect("workspace");
+    std::fs::write(
+        home.0.path().join("work/dot.png"),
+        include_bytes!("fixtures/attachment.png"),
+    )
+    .expect("picture");
+    for (model, shown) in [
+        ("claude-opus-5-6", true),
+        ("gpt-6.3-astra", true),
+        ("gemini-3.8-flash", true),
+        ("deepseek-flash", true),
+        ("deepseek-v4-pro", false),
+        ("gpt-oss-120b", false),
+        ("some-local-model", false),
+    ] {
+        let (result, said) = home.ask(&["--model", model, "look at dot.png"]);
+        assert_eq!(result["final_output"], "Seen.", "{model}: {result} {said}");
+        let last = chats(&server).pop().expect("a request");
+        let sent = last.body.contains("data:image/png;base64,");
+        assert_eq!(sent, shown, "{model}: {}", last.body);
+    }
+}

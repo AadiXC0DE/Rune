@@ -1007,9 +1007,18 @@ pub fn prices_of(
 
 /// Returns whether the configured model takes images, without the network.
 ///
-/// Absent when nothing published on this machine lists the model's inputs.
+/// Absent when nothing published on this machine lists the model's inputs, and
+/// its vendor's documentation, as this build knows it, does not say either.
 pub fn cached_vision(settings: &Settings, paths: &Paths) -> Option<bool> {
-    published(settings, paths, &settings.model)?.0.vision
+    published(settings, paths, &settings.model)
+        .and_then(|(limits, _)| limits.vision)
+        .or_else(
+            || match compat_for(settings, &settings.model).ok()?.model.images {
+                rune_net::compat::Images::Yes => Some(true),
+                rune_net::compat::Images::No => Some(false),
+                rune_net::compat::Images::Unknown => None,
+            },
+        )
 }
 
 /// What shell commands receive beyond the minimal environment: the configured

@@ -408,7 +408,9 @@ configuration and the existing catalog cache. The check creates no conversation
 and sends no completion request.
 
 The report is about the selected model: the effort levels are the ones its family
-and version take, and `images` is false for a model Rune takes images out for. A
+and version take, and `images` is false for a model Rune takes images out for. Whether a
+model takes images is what the published list says of it, else what its vendor's
+documentation says of Claude, GPT, Gemini and DeepSeek models. A
 model Rune knows nothing about gets everything the dialect can say, and its server
 may still refuse some of it. Gemini reports complete tool calls in
 stream frames; the other dialects support incremental tool arguments. Use

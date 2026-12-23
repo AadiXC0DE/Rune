@@ -958,18 +958,14 @@ fn traits_for(model: &str) -> (ModelTraits, Vec<Applied>) {
             {
                 traits.edit_tool = EditTool::Patch;
             }
-            traits.images = Images::Yes;
         }
-        Family::Claude => traits.images = Images::Yes,
         Family::Gemini => {
-            traits.images = Images::Yes;
             traits.sampling = Sampling {
                 temperature: Some(1.0),
                 top_p: Some(0.95),
                 top_k: Some(64),
             };
         }
-        Family::DeepSeek => traits.images = Images::No,
         Family::Qwen => traits.sampling.temperature = Some(0.55),
         Family::Glm => {
             if ["glm-4.6", "glm-4.7", "glm-5"]
@@ -983,8 +979,15 @@ fn traits_for(model: &str) -> (ModelTraits, Vec<Applied>) {
             traits.sampling.temperature = Some(1.0);
             traits.sampling.top_p = Some(0.95);
         }
-        Family::Kimi | Family::Grok | Family::Mistral | Family::Llama | Family::Other => {}
+        Family::Claude
+        | Family::DeepSeek
+        | Family::Kimi
+        | Family::Grok
+        | Family::Mistral
+        | Family::Llama
+        | Family::Other => {}
     }
+    traits.images = images_of(family, &id);
     record(
         &mut applied,
         &traits.fields(),
@@ -995,6 +998,45 @@ fn traits_for(model: &str) -> (ModelTraits, Vec<Applied>) {
         record(&mut applied, &traits.fields(), &rule);
     }
     (traits, applied)
+}
+
+/// Whether a model reads images, where its vendor's documentation says so (read
+/// 2026-12-24). A name the vendor does not use says nothing, whatever family it
+/// is taken for.
+fn images_of(family: Family, id: &str) -> Images {
+    let name = id.rsplit('/').next().unwrap_or(id);
+    let said = match family {
+        // "All current models support text and image input", of versions 4 and up:
+        // <https://platform.claude.com/docs/en/about-claude/models/overview>.
+        Family::Claude => {
+            name.starts_with("claude-")
+                && claude_version(name).is_none_or(|(_, major, _)| major >= 4)
+        }
+        // "All latest OpenAI models support text and image input", with the older
+        // ones in the table of image costs:
+        // <https://developers.openai.com/api/docs/models> and `/guides/images-vision`.
+        Family::Gpt => {
+            name.starts_with("gpt-4o")
+                || name == "o1"
+                || name == "o3"
+                || name.starts_with("o4-mini")
+                || name.starts_with("gpt-")
+                    && version_after(name, "gpt-").is_some_and(|version| version >= (4, 1))
+        }
+        // "Gemini models are built to be multimodal from the ground up":
+        // <https://ai.google.dev/gemini-api/docs/image-understanding>.
+        Family::Gemini => name.starts_with("gemini-"),
+        // `deepseek-flash` does and `deepseek-v4-pro` does not. The earlier names
+        // of the first are also those of models without it, so they stay open:
+        // <https://api-docs.deepseek.com/quick_start/pricing/>.
+        Family::DeepSeek => match name {
+            "deepseek-flash" => true,
+            "deepseek-v4-flash" | "deepseek-v4-flash-vision-exp" => return Images::Unknown,
+            _ => return Images::No,
+        },
+        _ => false,
+    };
+    if said { Images::Yes } else { Images::Unknown }
 }
 
 /// The tier of a Claude model.
@@ -1870,7 +1912,15 @@ mod tests {
         ("chat_completions", GENERIC, "gemini-3.5-pro", "family", "gemini"),
         ("chat_completions", GENERIC, "gemini-3.5-pro", "sampling", "temperature=1.0 top_p=0.95 top_k=64"),
         ("chat_completions", GENERIC, "deepseek-flash", "family", "deepseek"),
-        ("chat_completions", GENERIC, "deepseek-flash", "images", "no"),
+        ("chat_completions", GENERIC, "openai/gpt-6.3-astra", "images", "yes"),
+        ("chat_completions", GENERIC, "gpt-oss-120b", "images", "unknown"),
+        ("chat_completions", GENERIC, "gpt-3.5-turbo", "images", "unknown"),
+        ("chat_completions", GENERIC, "o3-mini", "images", "unknown"),
+        ("chat_completions", GENERIC, "claude-opus-5-6", "images", "yes"),
+        ("chat_completions", GENERIC, "qwen3-claude-distill", "images", "unknown"),
+        ("chat_completions", GENERIC, "deepseek/deepseek-flash", "images", "yes"),
+        ("chat_completions", GENERIC, "deepseek-v4-pro", "images", "no"),
+        ("chat_completions", GENERIC, "deepseek-v4-flash", "images", "unknown"),
         ("chat_completions", GENERIC, "moonshot-v1-8k", "family", "kimi"),
         ("chat_completions", GENERIC, "kimi-k3", "sampling", "none"),
         ("chat_completions", GENERIC, "glm-4.7", "family", "glm"),

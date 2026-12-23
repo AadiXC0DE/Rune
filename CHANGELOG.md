@@ -810,6 +810,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
   thousand directories is no longer missed, one added or edited during a session
   is sent as it is when its directory is first touched, and on Windows and macOS a
   path in another letter case finds it too.
+- A picture in the project is shown to Claude, GPT and Gemini models when no list of models
+  was ever downloaded, or the list does not have the model. The model was told only that
+  there is one. DeepSeek's `deepseek-flash`, which takes pictures as well, had them taken
+  out of its requests.
 - `rename_file` can change a name in case alone.
 - Help and hints name what exists. Some pointed at sections of the README that had moved
   to REFERENCE.md. `/help` left out the keys of an approval and said that Escape stops the
