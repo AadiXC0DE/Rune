@@ -16,6 +16,7 @@ use ignore::{Walk, WalkBuilder};
 use rune_core::LimitName;
 use rune_core::budget::BudgetSet;
 use rune_core::error::{ErrorCode, Result, RuneError};
+use rune_core::private_files::{Below, PrivateFiles};
 
 use crate::contract::ExecutionContext;
 
@@ -579,6 +580,13 @@ pub fn walk_notes(walker: &Walker) -> String {
     if unreadable > 0 {
         let _ = writeln!(out, "[{unreadable} entries could not be read]");
     }
+    if walker.private > 0 {
+        let _ = writeln!(
+            out,
+            "[private files passed over: {}; name one to ask for it]",
+            walker.private
+        );
+    }
     out
 }
 
@@ -608,6 +616,9 @@ pub struct Walker {
     visited: usize,
     stopped: bool,
     unreadable: usize,
+    /// Private locations this walk passes over, and how many files it met there.
+    below: Below,
+    private: usize,
 }
 
 impl std::fmt::Debug for Walker {
@@ -621,7 +632,8 @@ impl std::fmt::Debug for Walker {
             .field("visited", &self.visited)
             .field("stopped", &self.stopped)
             .field("unreadable", &self.unreadable)
-            .finish()
+            .field("private", &self.private)
+            .finish_non_exhaustive()
     }
 }
 
@@ -651,6 +663,8 @@ impl Walker {
                 visited: 0,
                 stopped: false,
                 unreadable: 0,
+                below: Below::default(),
+                private: 0,
             });
         }
         if !metadata.is_dir() {
@@ -679,7 +693,18 @@ impl Walker {
             visited: 0,
             stopped: false,
             unreadable: 0,
+            below: Below::default(),
+            private: 0,
         })
+    }
+
+    /// Passes over the user's private files, for a tool that works in
+    /// `workspace`. A private file or folder that is itself the root was asked
+    /// for by name, which the permission rules decide.
+    #[must_use]
+    pub fn without_private(mut self, workspace: &Utf8Path) -> Self {
+        self.below = PrivateFiles::current().below(workspace, &self.root);
+        self
     }
 
     /// Returns the root the walk started at.
@@ -757,6 +782,10 @@ impl Iterator for Walker {
                 self.unreadable = self.unreadable.saturating_add(1);
                 continue;
             };
+            if self.below.holds(&path) {
+                self.private = self.private.saturating_add(1);
+                continue;
+            }
             self.visited = self.visited.saturating_add(1);
             let relative = self.relative(&path);
             return Some(Walked { path, relative });

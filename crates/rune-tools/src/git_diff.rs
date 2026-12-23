@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use rune_core::error::{ErrorCode, Result, RuneError};
+use rune_core::private_files::PrivateFiles;
 use rune_exec::command::{Exit, minimal_environment};
 use rune_exec::session::{Input, POLL_INTERVAL, Process, Reading};
 
@@ -97,7 +98,25 @@ impl Tool for GitDiff {
             .with_hint("increase max_bytes and the host output budget"));
         }
         let workspace = resolve(context, ".")?.path;
-        let pathspecs = pathspecs(arguments, context, &workspace)?;
+        let mut pathspecs = pathspecs(arguments, context, &workspace)?;
+        // A diff shows what files hold, so the user's private ones stay out.
+        let private = PrivateFiles::current().below(&workspace, &workspace);
+        let literal = private.relative().is_empty();
+        if !literal {
+            if pathspecs.is_empty() {
+                pathspecs.push(".".to_owned());
+            }
+            pathspecs = pathspecs
+                .iter()
+                .map(|path| format!(":(literal){path}"))
+                .chain(
+                    private
+                        .relative()
+                        .iter()
+                        .map(|path| format!(":(exclude,icase,literal){path}")),
+                )
+                .collect();
+        }
         let started = Instant::now();
         let environment = environment();
 
@@ -159,7 +178,9 @@ impl Tool for GitDiff {
                 }
             ));
         }
-        argv.push("--literal-pathspecs".to_owned());
+        if literal {
+            argv.push("--literal-pathspecs".to_owned());
+        }
         let mut untracked_argv = argv.clone();
         argv.extend(
             [

@@ -822,6 +822,8 @@ impl Checkpoints {
         {
             return Err(if skipped.contains(&file) {
                 format!("`{file}` is too large for a checkpoint")
+            } else if shadow.leaves_out(&file) {
+                format!("`{file}` is a private file, which no checkpoint holds")
             } else if listed {
                 format!("git would store `{file}` changed, so no checkpoint holds it as it is")
             } else {

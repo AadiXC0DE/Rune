@@ -17,6 +17,7 @@ pub mod experiment;
 pub mod frontmatter;
 pub mod id;
 pub mod paths;
+pub mod private_files;
 pub mod tls;
 pub mod tool;
 

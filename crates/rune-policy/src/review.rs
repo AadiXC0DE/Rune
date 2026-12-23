@@ -28,6 +28,8 @@ use std::fmt::Write as _;
 use rune_core::budget::{BudgetSet, LimitName};
 use rune_core::error::{ErrorCode, Result, RuneError};
 
+use crate::rules::glob_match;
+
 /// A decision model qualifies as a review even when it is only the first word
 /// of what it calls a hold.
 const CLEAR: &str = "clear";
@@ -193,6 +195,8 @@ pub struct ReviewRequest {
     pub arguments: Shown,
     /// The project directory the call runs in.
     pub directory: String,
+    /// Whether the call names one of the user's private files, such as a key.
+    pub names_private_file: bool,
     /// True when a subagent made the call rather than the agent itself.
     pub from_subagent: bool,
     /// The user's own messages of this turn, oldest first.
@@ -230,7 +234,21 @@ impl ReviewRequest {
                 .values()
                 .any(|value| value.as_str().is_some() && value.as_str() == target)
         });
+        let private = rune_core::private_files::PrivateFiles::current().mentions();
+        // Read as text and not as JSON, which doubles each backslash of a path.
+        let words: Vec<&str> = target
+            .into_iter()
+            .chain(
+                arguments
+                    .as_object()
+                    .into_iter()
+                    .flat_map(|fields| fields.values().filter_map(serde_json::Value::as_str)),
+            )
+            .collect();
         Self {
+            names_private_file: words
+                .iter()
+                .any(|text| private.iter().any(|pattern| glob_match(pattern, text))),
             action: serde_json::json!([tool, target, directory, arguments]).to_string(),
             tool,
             target: target.filter(|_| !named).map(str::to_owned),

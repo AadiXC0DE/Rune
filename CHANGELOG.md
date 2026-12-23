@@ -30,6 +30,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - An editor's model list has the models of every connected provider, the ones used last
   first, and choosing one of another provider continues the same conversation there. A
   session opened again goes on with the provider it was on.
+- `private_files` in the user configuration adds files and folders to the private ones.
+- `sandbox_expose` leaves the socket of a host service, such as `/run/docker.sock`,
+  reachable from the Linux sandbox, which now covers such sockets.
 - `rune` opens a session at once, without a provider too. Setting one up is a list
   under the prompt instead of a screen before it. A message typed before that is kept
   and sent once connected, and Escape leaves a working prompt instead of quitting. The
@@ -138,6 +141,12 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Changed
 
+- One list of private files is kept to everywhere: the permission rules, the safety
+  reviewer, the search and diff tools, checkpoints and the command sandbox. The sandbox
+  now also hides `~/.npmrc`, `~/.pypirc`, Cargo credentials, `~/.vault-token`,
+  `~/.password-store` and all of `~/.kube`; reading Rune's own stored keys and
+  configuration asks; `ls ~/.ssh` and `Get-Content ~/.ssh/id_rsa` ask, as `cat` did;
+  a search or a diff leaves private files out, and so does a checkpoint.
 - Tool results are shorter, and every later request carries them again. A file that
   was written, edited or renamed is named from the workspace, in full only outside it;
   command output ends its lines with a line feed alone and keeps only the last state

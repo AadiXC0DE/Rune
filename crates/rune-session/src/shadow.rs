@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use camino::{Utf8Path, Utf8PathBuf};
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::{self, Paths};
+use rune_core::private_files::{Below, PrivateFiles};
 use rune_exec::session::{Input, POLL_INTERVAL, Process};
 use sha2::{Digest as _, Sha256};
 
@@ -227,8 +228,20 @@ impl Shadow {
 
     /// Writes the working tree into the shadow index and returns its tree and skipped files.
     pub fn stage(&self) -> Result<(String, Vec<String>)> {
+        // A private file is never copied into the store, nor kept there from
+        // before it was called private.
+        let private = self.private_files().relative().to_vec();
+        if !private.is_empty() {
+            let paths: Vec<String> = private
+                .iter()
+                .map(|path| format!(":(icase,literal){path}"))
+                .collect();
+            let mut remove = vec!["rm", "-r", "-q", "--cached", "--ignore-unmatch", "--"];
+            remove.extend(paths.iter().map(String::as_str));
+            self.snapshot_git(&remove, DEFAULT_DEADLINE)?;
+        }
         let base = self.base_excludes();
-        self.write_excludes(&base, &[])?;
+        self.write_excludes(&base, &private)?;
         let listed = self.snapshot_git(
             &["ls-files", "-z", "--others", "--exclude-standard"],
             DEFAULT_DEADLINE,
@@ -247,11 +260,22 @@ impl Shadow {
         }
         skipped.sort();
         if !skipped.is_empty() {
-            self.write_excludes(&base, &skipped)?;
+            self.write_excludes(&base, &[private, skipped.clone()].concat())?;
         }
         self.snapshot_git(&["add", "-A", "--", "."], DEFAULT_DEADLINE)?;
         let tree = trimmed(&self.snapshot_git(&["write-tree"], DEFAULT_DEADLINE)?);
         Ok((tree, skipped))
+    }
+
+    /// The user's private files in the workspace, which no snapshot holds.
+    fn private_files(&self) -> Below {
+        PrivateFiles::current().below(&self.workspace, &self.workspace)
+    }
+
+    /// Whether a file, named relative to the workspace, is one of those.
+    #[must_use]
+    pub fn leaves_out(&self, file: &str) -> bool {
+        self.private_files().holds(&self.workspace.join(file))
     }
 
     /// Commits a staged tree on top of the session ref and moves the ref to it.
@@ -305,6 +329,8 @@ impl Shadow {
             .split(|byte| *byte == 0)
             .filter(|part| !part.is_empty());
         let mut changes = Vec::new();
+        // One a store from an earlier version holds is not restored either.
+        let private = self.private_files();
         while let (Some(code), Some(path)) = (fields.next(), fields.next()) {
             let kind = match code.first() {
                 Some(b'A') => ChangeKind::Added,
@@ -312,6 +338,9 @@ impl Shadow {
                 _ => ChangeKind::Modified,
             };
             let path = String::from_utf8_lossy(path).into_owned();
+            if private.holds(&self.workspace.join(&path)) {
+                continue;
+            }
             let (added, removed) = counts.get(&path).copied().unwrap_or((None, None));
             changes.push(FileChange {
                 path,

@@ -758,6 +758,14 @@ pub struct UserConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_cache_roots: Option<Vec<String>>,
 
+    /// Files and folders that are private besides the built-in list of credential locations: paths under ~, absolute, or in the project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_files: Option<Vec<String>>,
+
+    /// Service sockets sandboxed commands on Linux may reach after all, such as /run/docker.sock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_expose: Option<Vec<String>>,
+
     /// Run commands without a sandbox when no sandbox backend works on this machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_unsandboxed: Option<bool>,
@@ -1117,6 +1125,10 @@ pub struct Settings {
     pub sandbox: String,
     /// The configured cache directory list, replacing the defaults when set.
     pub sandbox_cache_roots: Option<Vec<String>>,
+    /// The user's additions to the list of private files.
+    pub private_files: Vec<String>,
+    /// Service sockets the sandbox leaves reachable.
+    pub sandbox_expose: Vec<String>,
     /// Input capacity the configured model accepts, when one is declared.
     ///
     /// Held here rather than looked up at the point it is needed, because the
@@ -1274,6 +1286,8 @@ impl Default for Settings {
             shell_network: false,
             sandbox: "auto".to_owned(),
             sandbox_cache_roots: None,
+            private_files: Vec::new(),
+            sandbox_expose: Vec::new(),
             context_window: None,
             context_window_override: None,
             max_output_override: None,
@@ -1501,6 +1515,8 @@ impl Settings {
                     .as_ref()
                     .map_or_else(|| "default".to_owned(), |roots| listed(roots)),
             ),
+            ("private_files", listed(&self.private_files)),
+            ("sandbox_expose", listed(&self.sandbox_expose)),
             (
                 "post_tool_hook",
                 self.post_tool_hook
@@ -1961,6 +1977,8 @@ pub const USER_KEYS: &[&str] = &[
     "shell_network",
     "sandbox",
     "sandbox_cache_roots",
+    "private_files",
+    "sandbox_expose",
     "allow_unsandboxed",
     "models",
     "providers",
@@ -2257,6 +2275,14 @@ pub const SETTING_HELP: &[(&str, &str)] = &[
     (
         "sandbox_cache_roots",
         "Directories commands may write besides the workspace.",
+    ),
+    (
+        "private_files",
+        "Files and folders to treat like the credential locations.",
+    ),
+    (
+        "sandbox_expose",
+        "Service sockets sandboxed commands on Linux may reach.",
     ),
     (
         "post_tool_hook",
@@ -2977,6 +3003,31 @@ fn apply_user(settings: &mut Settings, user: &UserConfig, layer: Layer) {
         // out of the sandbox.
         settings.sandbox.clone_from(sandbox);
         settings.sources.record("sandbox", layer);
+    }
+    if let Some(files) = &user.private_files {
+        settings.private_files.clear();
+        for file in files {
+            if file.contains(['*', '?']) || matches!(file.trim(), "" | "~" | "/" | ".") {
+                settings.diagnostics.push(
+                    Diagnostic::new(
+                        layer,
+                        ErrorCode::InvalidField,
+                        format!("private_files entry `{file}` was ignored"),
+                    )
+                    .with_key("private_files")
+                    .with_hint(
+                        "name one file or folder; for a pattern write a [[permission.rules]] entry",
+                    ),
+                );
+            } else {
+                settings.private_files.push(file.clone());
+            }
+        }
+        settings.sources.record("private_files", layer);
+    }
+    if let Some(sockets) = &user.sandbox_expose {
+        settings.sandbox_expose.clone_from(sockets);
+        settings.sources.record("sandbox_expose", layer);
     }
     if let Some(allow) = user.allow_unsandboxed {
         // A user choice for machines with no working backend; a project file

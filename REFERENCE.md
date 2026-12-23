@@ -2020,9 +2020,15 @@ directory: `~/.cache`, `~/Library/Caches`, `~/.cargo/registry`, `~/.cargo/git`,
 `$CARGO_HOME/registry` and `$CARGO_HOME/git`. `sandbox_cache_roots` replaces
 that list (`sandbox_cache_roots = []` allows none). The home directory itself,
 `~/.ssh`, `~/.gnupg`, `~/.config`, `~/.aws`, `~/.cargo/bin`, `~/.local/bin` and
-the credential locations are refused, and credentials stay hidden inside every
+the [private files](#private-files) are refused, and they stay hidden inside every
 cache root. `rune sandbox explain` lists the roots and what added each. The Windows
 sandbox gives commands none of these unless `sandbox_cache_roots` names them.
+
+On Linux the sandbox also covers the sockets of services that act for whoever
+connects, since starting a container is as good as leaving the sandbox: docker, podman,
+containerd, CRI-O, libvirt, snap, LXD, Incus, the system bus and your runtime directory
+`/run/user/<uid>`. `sandbox_expose = ["/run/docker.sock"]` in the user configuration
+leaves one reachable. It needs bubblewrap 0.5 or later.
 
 `allow_unsandboxed = true` in the user configuration has the effect of
 `--allow-unsandboxed` on every run: on a machine where no sandbox backend works,
@@ -2081,11 +2087,33 @@ settings folders, at the workspace root or below it. In `auto` mode the
 rule cannot set `workspace` or `saved`, and an empty `match` is reported and the
 rule ignored. `rune permissions --explain shell:'npm test'` names the deciding
 rule and where it came from: the user file, a prompt, the project file or the
-built-in set. The file tools also ask before reading or writing credential locations in
-the home directory (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.azure`, `~/.kube`, the
-cloud and GitHub CLI configuration, `.netrc`, `.git-credentials`, `.npmrc`,
-`.pypirc`, Docker and Cargo credentials), since they run inside Rune and no
-command sandbox covers them; a command that names one of those paths asks too.
+built-in set. The file tools also ask before reading or writing a
+[private file](#private-files), and so does a command that names one, whatever
+built-in rule would allow it otherwise.
+
+### Private files
+
+One list says what is private, and every part of Rune keeps to it: under the home
+directory `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.azure`, `~/.kube`, `~/.config/gcloud`,
+`~/.config/gh`, `~/.password-store`, `~/.netrc`, `~/.git-credentials`, `~/.npmrc`,
+`~/.pypirc`, `~/.docker/config.json`, `~/.cargo/credentials`,
+`~/.cargo/credentials.toml` and `~/.vault-token`; and Rune's own stored keys, MCP
+sign-ins and user configuration. Add your own in the user configuration, as paths
+under `~`, absolute, or in the project. A folder covers what is in it:
+
+```toml
+private_files = ["~/vault", "deploy/secrets", ".env"]
+```
+
+- The file tools and commands ask before they touch one, and in `auto` mode the
+  safety reviewer is told that the call names a private file.
+- A sandboxed command cannot read or write it.
+- `grep_files`, `glob_files` and `git_diff` pass it over and say so.
+- No checkpoint holds it, so undo does not bring it back, and a command that would
+  remove it asks.
+
+A project that needs a private file at run time, such as `.env`, cannot read it from a
+sandboxed command once it is on the list.
 
 ### Safety review
 

@@ -95,7 +95,8 @@ impl GrepFiles {
 
         let normalised = roots(context);
         let label = display_in(&normalised, &query.root);
-        let mut walker = Walker::new(&query.root, self.limits.walk_files)?;
+        let mut walker =
+            Walker::new(&query.root, self.limits.walk_files)?.without_private(context.workspace());
         let mut report = Report::default();
         let mut scanned = 0_usize;
         let files = std::iter::from_fn(|| {

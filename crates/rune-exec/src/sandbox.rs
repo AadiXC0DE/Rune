@@ -35,6 +35,7 @@ use std::process::{Command, Output, Stdio};
 use camino::{Utf8Path, Utf8PathBuf};
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::Paths;
+use rune_core::private_files::PrivateFiles;
 
 use crate::command::PreparedCommand;
 
@@ -57,32 +58,12 @@ const NULL_DEVICE: &str = "/dev/null";
 /// Device paths the Seatbelt profile permits a command to write.
 const WRITABLE_DEVICES: [&str; 4] = ["/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty"];
 
-/// Locations under the home directory that hold credentials.
+/// Rune's own directories at their default places under the home directory.
 ///
-/// A sandboxed command has no business reading any of these, so each backend
-/// hides them from the command it starts. Rune's own configuration and state
-/// directories are named at their default locations, and the locations this
-/// process actually resolves are added to them, so a variable that moves the
-/// credential file widens what is hidden without ever narrowing it.
-///
-/// The entries are relative: the home directory is resolved once and each is
-/// joined onto it, and an entry that is not present is skipped, since a rule
-/// about a path that does not exist is noise in a Seatbelt profile and an error
-/// in a `bwrap` mount.
-pub const CREDENTIAL_PATHS: [&str; 12] = [
-    ".ssh",
-    ".aws",
-    ".azure",
-    ".config/gcloud",
-    ".config/gh",
-    ".git-credentials",
-    ".netrc",
-    ".gnupg",
-    ".docker/config.json",
-    ".kube/config",
-    ".config/rune",
-    ".local/state/rune",
-];
+/// Hidden whole from a sandboxed command, beside the private files every other
+/// part of Rune knows too. The places this process actually resolves are added,
+/// so a variable that moves them widens what is hidden without narrowing it.
+const RUNE_DIRECTORIES: [&str; 2] = [".config/rune", ".local/state/rune"];
 
 /// Paths inside every repository under a writable root that stay read-only.
 ///
@@ -208,7 +189,7 @@ impl SandboxPolicy {
 
     /// Resolves the same roots and exceptions used to build backend rules.
     pub fn resolved_paths(&self) -> Result<PolicyPaths> {
-        self.paths_with(&existing_credential_paths())
+        self.paths_with(&existing_credential_paths(&self.workspace))
     }
 
     fn paths_with(&self, credentials: &[Utf8PathBuf]) -> Result<PolicyPaths> {
@@ -221,6 +202,7 @@ impl SandboxPolicy {
         Ok(PolicyPaths {
             protected_paths,
             credential_paths: masked_paths(credentials, &writable_roots),
+            service_sockets: service_sockets(&writable_roots),
             writable_roots,
             readable_roots: Vec::new(),
         })
@@ -234,7 +216,10 @@ impl SandboxPolicy {
                 .map(|path| resolve(path, "a writable path"))
                 .collect::<Result<Vec<_>>>()?,
         );
-        Ok(masked_paths(&existing_credential_paths(), &writable))
+        Ok(masked_paths(
+            &existing_credential_paths(&self.workspace),
+            &writable,
+        ))
     }
 
     /// Whether a command under this policy has every credential location on
@@ -246,7 +231,7 @@ impl SandboxPolicy {
     pub fn hides_every_credential(&self) -> bool {
         home_directory().is_some()
             && self.credential_paths().is_ok_and(|hidden| {
-                existing_credential_paths()
+                existing_credential_paths(&self.workspace)
                     .iter()
                     .all(|path| hidden.iter().any(|covered| path.starts_with(covered)))
             })
@@ -265,6 +250,8 @@ pub struct PolicyPaths {
     /// The only other places a command can read, for a backend that hides
     /// everything it does not name. Empty where reading is open.
     pub readable_roots: Vec<Utf8PathBuf>,
+    /// Sockets of host services covered on Linux, when the helper can.
+    pub service_sockets: Vec<Utf8PathBuf>,
 }
 
 /// A way to restrict what a command can reach.
@@ -476,8 +463,8 @@ pub fn cache_roots(
     let protected: Vec<Utf8PathBuf> = home.as_ref().map_or_else(Vec::new, |home| {
         PROTECTED_HOME_DIRECTORIES
             .iter()
-            .chain(CREDENTIAL_PATHS.iter())
             .map(|relative| home.join(relative))
+            .chain(credential_locations(home))
             .collect()
     });
     let mut roots: Vec<CacheRoot> = Vec::new();
@@ -723,66 +710,109 @@ fn resolve(path: &Utf8Path, what: &str) -> Result<Utf8PathBuf> {
 /// point the profile is built rather than being carried on the policy. A policy
 /// that named its own home would let a caller move what is hidden.
 fn home_directory() -> Option<Utf8PathBuf> {
-    let home = std::env::var("HOME")
-        .ok()
-        .filter(|value| !value.is_empty())?;
-    let path = Utf8PathBuf::from(home);
-    path.is_dir().then_some(path)
+    rune_core::paths::home_directory().filter(|path| path.is_dir())
 }
 
-/// Returns the credential paths that exist under a home directory.
-///
-/// Each is resolved to the location the kernel sees, so a rule about it covers
-/// the same bytes a command would open. That resolution is what makes the rule
-/// match: a sandbox rule names a resolved path, and a rule about the spelling a
-/// path was built from matches nothing. A path that is not present is skipped,
-/// since it holds nothing to protect, and a rule about it is either dead weight
-/// or, on Linux, a mount that cannot be created.
-fn credential_paths_under(home: &Utf8Path) -> Vec<Utf8PathBuf> {
-    CREDENTIAL_PATHS
-        .iter()
-        .map(|relative| home.join(relative))
-        .filter(|path| path.exists())
-        .filter_map(|path| path.canonicalize_utf8().ok())
+/// Where credentials lie under a home directory: the private files every part
+/// of Rune knows, and Rune's own directories.
+fn credential_locations(home: &Utf8Path) -> Vec<Utf8PathBuf> {
+    PrivateFiles::new(Some(home), &[])
+        .locations(home)
+        .into_iter()
+        .map(|location| location.path)
+        .chain(RUNE_DIRECTORIES.map(|relative| home.join(relative)))
         .collect()
 }
 
-/// Returns the credential paths that exist on this host.
+/// Resolves the paths that exist to the location the kernel sees.
 ///
-/// The fixed locations are joined to the home directory. Rune's own roots are
-/// added where this process resolves them, because `RUNE_HOME` and the XDG
-/// variables move the credential file, and a mask that stayed at the default
-/// would leave the moved file readable. The credential file is named on its own
-/// as well, so it stays hidden even when its directory cannot be.
-fn existing_credential_paths() -> Vec<Utf8PathBuf> {
-    let mut paths = home_directory().map_or_else(Vec::new, |home| credential_paths_under(&home));
-    let own = Paths::from_process();
-    let credentials_file = own.credentials_file();
-    for path in [own.config_root, own.state_root, credentials_file] {
+/// That resolution is what makes a rule match: a sandbox rule names a resolved
+/// path, and a rule about the spelling a path was built from matches nothing. A
+/// path that is not present is skipped, since it holds nothing to protect, and a
+/// rule about it is either dead weight or, on Linux, a mount that cannot be
+/// created.
+fn existing(paths: impl IntoIterator<Item = Utf8PathBuf>) -> Vec<Utf8PathBuf> {
+    let mut found = Vec::new();
+    for path in paths {
         // A root built from an unset home is relative, and would resolve
         // against whatever directory this process happens to be in.
-        if !path.is_absolute() {
-            continue;
-        }
-        if let Ok(resolved) = path.canonicalize_utf8()
-            && !paths.contains(&resolved)
+        if path.is_absolute()
+            && let Ok(resolved) = path.canonicalize_utf8()
+            && !found.contains(&resolved)
         {
-            paths.push(resolved);
+            found.push(resolved);
         }
     }
-    paths
+    found
+}
+
+/// Returns the credential paths that exist on this host, for a command that
+/// works in `workspace`: the private files, with what the user added to them,
+/// and Rune's own directories where this process resolves them and at their
+/// defaults.
+fn existing_credential_paths(workspace: &Utf8Path) -> Vec<Utf8PathBuf> {
+    let own = Paths::from_process();
+    existing(
+        home_directory()
+            .iter()
+            .flat_map(|home| credential_locations(home))
+            .chain(
+                PrivateFiles::current()
+                    .locations(workspace)
+                    .into_iter()
+                    .map(|location| location.path),
+            )
+            .chain([own.config_root, own.state_root]),
+    )
+}
+
+/// The sockets of host services a command on Linux is kept from: whoever can
+/// reach one acts through the service, outside the sandbox. One in a directory
+/// the command works in stays visible, as a credential there does.
+#[cfg(target_os = "linux")]
+fn service_sockets(writable: &[Utf8PathBuf]) -> Vec<Utf8PathBuf> {
+    let user = rustix::process::getuid().as_raw();
+    masked_paths(&existing(PrivateFiles::current().sockets(user)), writable)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn service_sockets(_writable: &[Utf8PathBuf]) -> Vec<Utf8PathBuf> {
+    Vec::new()
+}
+
+/// Appends the mounts that hide each path. The mask is the same kind of node as
+/// what it covers.
+fn push_masks(argv: &mut Vec<String>, paths: &[Utf8PathBuf]) {
+    for path in paths {
+        if path.is_dir() {
+            // A directory is covered by an empty filesystem, which hides
+            // everything under it in one operation.
+            argv.extend(["--tmpfs".to_owned(), path.to_string()]);
+        } else {
+            // A single file cannot take a tmpfs, because that would turn it
+            // into a directory and change what the path is. It is covered by
+            // the null device instead, which carries no data. Read-only, so the
+            // mask cannot be replaced by a write.
+            argv.extend([
+                "--ro-bind".to_owned(),
+                NULL_DEVICE.to_owned(),
+                path.to_string(),
+            ]);
+        }
+    }
 }
 
 /// [`existing_credential_paths`] for the Windows container: `home` is found by
 /// the variables Windows sets, and `more` are places only Windows has.
 #[cfg(windows)]
 pub(crate) fn credential_paths_on_windows(
+    workspace: &Utf8Path,
     home: Option<&Utf8Path>,
     more: &[&str],
 ) -> Vec<Utf8PathBuf> {
-    let mut paths = existing_credential_paths();
+    let mut paths = existing_credential_paths(workspace);
     if let Some(home) = home {
-        paths.extend(credential_paths_under(home));
+        paths.extend(existing(credential_locations(home)));
         paths.extend(
             more.iter()
                 .map(|relative| home.join(relative))
@@ -1047,7 +1077,7 @@ impl MacSandbox {
     ///   contains a credential path, which is the case when the home directory
     ///   itself is the workspace, would re-grant the very path that was denied.
     pub fn profile(policy: &SandboxPolicy) -> Result<String> {
-        Self::profile_with(policy, &existing_credential_paths())
+        Self::profile_with(policy, &existing_credential_paths(&policy.workspace))
     }
 
     /// Returns the generated profile for a policy and an explicit credential
@@ -1180,6 +1210,9 @@ fn probe_seatbelt() -> Support {
 pub struct LinuxSandbox {
     support: Support,
     helper: Option<Utf8PathBuf>,
+    /// Whether the helper can cover the sockets of host services. One before
+    /// 0.5 cannot mount over anything but a plain file.
+    hides_sockets: bool,
 }
 
 impl LinuxSandbox {
@@ -1187,8 +1220,18 @@ impl LinuxSandbox {
     #[must_use]
     pub fn detect() -> Self {
         let helper = find_on_path(NAMESPACE_HELPER);
-        let support = probe_namespaces(helper.as_deref());
-        Self { support, helper }
+        let mut masks = Vec::new();
+        push_masks(&mut masks, &service_sockets(&[]));
+        let mut support = probe_namespaces(helper.as_deref(), &masks);
+        let hides_sockets = support.is_full();
+        if !hides_sockets && !masks.is_empty() {
+            support = probe_namespaces(helper.as_deref(), &[]);
+        }
+        Self {
+            support,
+            helper,
+            hides_sockets,
+        }
     }
 
     /// Builds a backend with a known probe result.
@@ -1197,6 +1240,7 @@ impl LinuxSandbox {
         Self {
             support,
             helper: None,
+            hides_sockets: true,
         }
     }
 
@@ -1210,6 +1254,7 @@ impl LinuxSandbox {
         Self {
             support: Support::Full,
             helper: Some(helper),
+            hides_sockets: true,
         }
     }
 
@@ -1218,6 +1263,7 @@ impl LinuxSandbox {
         helper: &Utf8Path,
         prepared: &PreparedCommand,
         policy: &SandboxPolicy,
+        hides_sockets: bool,
     ) -> Result<Vec<String>> {
         let mut argv = vec![
             helper.as_str().to_owned(),
@@ -1264,22 +1310,9 @@ impl LinuxSandbox {
         // The credential locations are covered last, so the mask is the rule
         // that applies to a path a writable bind would otherwise expose, which
         // is the case when the home directory is itself the workspace.
-        for credential in &paths.credential_paths {
-            if credential.is_dir() {
-                // A directory is covered by an empty filesystem, which hides
-                // everything under it in one operation.
-                argv.push(String::from("--tmpfs"));
-                argv.push(credential.as_str().to_owned());
-            } else {
-                // A single file cannot take a tmpfs, because that would turn it
-                // into a directory and change what the path is. It is covered
-                // by the null device instead, which is the same kind of node and
-                // carries no data. Read-only, so the mask cannot be replaced by
-                // a write.
-                argv.push(String::from("--ro-bind"));
-                argv.push(String::from(NULL_DEVICE));
-                argv.push(credential.as_str().to_owned());
-            }
+        push_masks(&mut argv, &paths.credential_paths);
+        if hides_sockets {
+            push_masks(&mut argv, &paths.service_sockets);
         }
         argv.push(String::from("--"));
         argv.extend(prepared.argv.iter().cloned());
@@ -1345,7 +1378,7 @@ impl Sandbox for LinuxSandbox {
             return Err(unavailable(self.name(), &self.support));
         };
         Ok(PreparedCommand {
-            argv: Self::argv(&helper, prepared, policy)?,
+            argv: Self::argv(&helper, prepared, policy, self.hides_sockets)?,
             ..prepared.clone()
         })
     }
@@ -1397,21 +1430,16 @@ fn find_helper(
 /// A helper that is installed but cannot build a namespace has to be told apart
 /// from an absent one: the command would still run, with whatever restriction
 /// the host happened to allow.
-fn probe_namespaces(helper: Option<&Utf8Path>) -> Support {
+fn probe_namespaces(helper: Option<&Utf8Path>, masks: &[String]) -> Support {
     let Some(helper) = helper else {
         return Support::Unsupported {
             reason: "the bubblewrap helper (bwrap) is not installed".to_owned(),
         };
     };
     match Command::new(helper.as_str())
-        .args([
-            "--ro-bind",
-            "/",
-            "/",
-            "--proc",
-            "/proc",
-            PROBE_NAMESPACE_PROGRAM,
-        ])
+        .args(["--ro-bind", "/", "/", "--proc", "/proc"])
+        .args(masks)
+        .arg(PROBE_NAMESPACE_PROGRAM)
         .stdin(Stdio::null())
         .output()
     {
@@ -1477,6 +1505,12 @@ mod tests {
         (dir, home)
     }
 
+    /// Every credential location, relative to the home directory.
+    fn credential_names() -> Vec<&'static str> {
+        use rune_core::private_files::{HOME_DIRECTORIES, HOME_FILES};
+        [HOME_DIRECTORIES, HOME_FILES, &RUNE_DIRECTORIES].concat()
+    }
+
     fn no_variables(_: &str) -> Option<String> {
         None
     }
@@ -1528,13 +1562,14 @@ mod tests {
     #[test]
     fn cache_roots_never_include_credential_paths() {
         // Every entry exists, as a directory, so only the protection refuses it.
-        let directories: Vec<&str> = CREDENTIAL_PATHS
+        let names = credential_names();
+        let directories: Vec<&str> = names
             .iter()
             .copied()
             .chain([".ssh/keys", ".config/rune/cache", ".cache"])
             .collect();
         let (_dir, home) = home_with(&directories);
-        let configured: Vec<String> = CREDENTIAL_PATHS
+        let configured: Vec<String> = names
             .iter()
             .map(|path| format!("~/{path}"))
             .chain(["~/.ssh/keys".to_owned(), "~/.config/rune/cache".to_owned()])
@@ -1545,7 +1580,7 @@ mod tests {
         assert!(roots.is_empty(), "{roots:?}");
         let (defaults, _) = cache_roots(None, Some(&home), &variables);
         assert!(
-            defaults.iter().all(|root| !CREDENTIAL_PATHS
+            defaults.iter().all(|root| !names
                 .iter()
                 .any(|path| root.path.starts_with(home.join(path)))),
             "{defaults:?}"
@@ -1955,8 +1990,8 @@ mod tests {
         let (_guard, policy, _credentials, _paths) = reported_paths_fixture();
         let prepared =
             prepare("echo fixture", &policy.workspace, None, environment()).expect("prepare");
-        let argv =
-            LinuxSandbox::argv(Utf8Path::new("/fixture/bwrap"), &prepared, &policy).expect("argv");
+        let argv = LinuxSandbox::argv(Utf8Path::new("/fixture/bwrap"), &prepared, &policy, true)
+            .expect("argv");
         let host_paths = policy.resolved_paths().expect("host paths");
         for path in &host_paths.writable_roots {
             assert!(
@@ -2229,7 +2264,7 @@ mod tests {
 
     #[test]
     fn an_absent_namespace_helper_is_reported_by_name() {
-        let support = probe_namespaces(None);
+        let support = probe_namespaces(None, &[]);
         assert!(!support.is_full());
         assert!(
             support
@@ -2353,7 +2388,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     fn credential_home() -> (TempDir, Utf8PathBuf) {
         let (dir, home) = tempdir();
-        for relative in CREDENTIAL_PATHS {
+        for relative in credential_names() {
             let path = home.join(relative);
             if let Some((parent, _)) = relative.rsplit_once('/') {
                 std::fs::create_dir_all(home.join(parent)).expect("credential parent");
@@ -2369,7 +2404,7 @@ mod tests {
     /// Returns a profile over a fixture home rather than this process's own.
     #[cfg(target_os = "macos")]
     fn profile_for(home: &Utf8Path, workspace: &Utf8Path) -> String {
-        MacSandbox::profile_with(&policy(workspace), &credential_paths_under(home))
+        MacSandbox::profile_with(&policy(workspace), &existing(credential_locations(home)))
             .expect("profile")
     }
 
@@ -2378,10 +2413,10 @@ mod tests {
     fn a_profile_denies_reads_of_the_credential_locations() {
         let (_home_guard, home) = credential_home();
         let (_workspace_guard, workspace) = tempdir();
-        let credentials = credential_paths_under(&home);
+        let credentials = existing(credential_locations(&home));
         assert_eq!(
             credentials.len(),
-            CREDENTIAL_PATHS.len(),
+            credential_locations(&home).len(),
             "the fixture did not produce every credential path: {credentials:?}"
         );
         let policy = policy(workspace.as_path());
@@ -2455,7 +2490,7 @@ mod tests {
         let (_guard, home) = tempdir();
         std::fs::create_dir(home.join(".ssh")).expect("ssh directory");
         let expected = home.join(".ssh").canonicalize_utf8().expect("resolved");
-        assert_eq!(credential_paths_under(&home), vec![expected]);
+        assert_eq!(existing(credential_locations(&home)), vec![expected]);
     }
 
     #[cfg(target_os = "linux")]
@@ -2584,7 +2619,7 @@ mod tests {
             .strip_prefix("/home/u")
             .expect("the default state root is under the home directory");
         assert!(
-            CREDENTIAL_PATHS.contains(&state.as_str()),
+            credential_names().contains(&state.as_str()),
             "`{state}` holds the credential file and is not masked"
         );
     }
@@ -2683,8 +2718,8 @@ mod tests {
         assert_eq!(paths.protected_paths.len(), repositories.len() * 2);
         let prepared =
             prepare("echo fixture", &policy.workspace, None, environment()).expect("prepare");
-        let argv =
-            LinuxSandbox::argv(Utf8Path::new("/fixture/bwrap"), &prepared, &policy).expect("argv");
+        let argv = LinuxSandbox::argv(Utf8Path::new("/fixture/bwrap"), &prepared, &policy, true)
+            .expect("argv");
         let last_writable_bind = argv.iter().rposition(|arg| arg == "--bind").expect("bind");
         for protected in &paths.protected_paths {
             let read_only = argv

@@ -9,6 +9,7 @@ use std::io::Read as _;
 use camino::{Utf8Path, Utf8PathBuf};
 use rune_core::config::{ConfiguredRule, PermissionMode, RuleDecision, Settings};
 use rune_core::error::{Result, RuneError};
+use rune_core::private_files::PrivateFiles;
 use rune_policy::decision::{Decision, Layer, Outcome};
 use rune_policy::rules::{Rule, RuleSet};
 use serde::{Deserialize, Serialize};
@@ -424,82 +425,32 @@ const FILE_CONTENT_TOOLS: [&str; 7] = [
     "create_directory",
 ];
 
-/// Credential locations under the home directory: directories, then files.
-const CREDENTIAL_DIRECTORIES: &[&str] = &[
-    ".ssh",
-    ".aws",
-    ".gnupg",
-    ".azure",
-    ".kube",
-    ".config/gcloud",
-    ".config/gh",
-    ".password-store",
-];
-const CREDENTIAL_FILES: &[&str] = &[
-    ".netrc",
-    ".git-credentials",
-    ".npmrc",
-    ".pypirc",
-    ".docker/config.json",
-    ".cargo/credentials",
-    ".cargo/credentials.toml",
-    ".vault-token",
-];
-
-/// Asks before a file tool touches a credential location under `home`, in
-/// every checked mode.
-fn credential_file_rules(rules: &mut RuleSet, home: Option<&Utf8Path>) {
-    let home = home.map(|home| {
-        home.as_str()
-            .replace('\\', "/")
-            .trim_end_matches('/')
-            .to_owned()
-    });
-    for tool in FILE_CONTENT_TOOLS {
-        for directory in CREDENTIAL_DIRECTORIES {
-            rules.push(Rule::ask(tool, format!("~/{directory}/*"), Layer::Default));
-            if let Some(home) = &home {
-                rules.push(Rule::ask(
-                    tool,
-                    format!("{home}/{directory}/*"),
-                    Layer::Default,
-                ));
-            }
-        }
-        for file in CREDENTIAL_FILES {
-            rules.push(Rule::ask(tool, format!("~/{file}"), Layer::Default));
-            if let Some(home) = &home {
-                rules.push(Rule::ask(tool, format!("{home}/{file}"), Layer::Default));
+/// Asks before a file tool touches a private location, in every checked mode.
+fn private_file_rules(rules: &mut RuleSet, private: &PrivateFiles) {
+    // A location in the project is written relative to it, as `shown` has it.
+    for location in private.locations(Utf8Path::new("")) {
+        let absolute = location.path.as_str().replace('\\', "/");
+        for tool in FILE_CONTENT_TOOLS {
+            let mut ask = |path: &str| {
+                rules.push(Rule::ask(tool, path, Layer::Default));
+                if location.directory {
+                    rules.push(Rule::ask(tool, format!("{path}/*"), Layer::Default));
+                }
+            };
+            ask(&location.shown);
+            if absolute != location.shown {
+                ask(&absolute);
             }
         }
     }
 }
 
-/// Asks before a command names a credential location. The patterns match a
-/// path however it is spelled (`~/.ssh/`, `$HOME/.ssh/`, an absolute path, a
-/// Windows path); a credential file in a project is asked about too.
-fn credential_shell_rules(rules: &mut RuleSet) {
-    for directory in CREDENTIAL_DIRECTORIES {
-        rules.push(Rule::ask(
-            "shell",
-            format!("*{directory}/*"),
-            Layer::Default,
-        ));
-        rules.push(Rule::ask(
-            "shell",
-            format!("*{}\\*", directory.replace('/', "\\")),
-            Layer::Default,
-        ));
-    }
-    for file in CREDENTIAL_FILES {
-        rules.push(Rule::ask("shell", format!("*{file}*"), Layer::Default));
-        if file.contains('/') {
-            rules.push(Rule::ask(
-                "shell",
-                format!("*{}*", file.replace('/', "\\")),
-                Layer::Default,
-            ));
-        }
+/// Asks before a command names a private location, however its path is spelled
+/// (`~/.ssh/`, `$HOME/.ssh/`, an absolute path, a Windows path); a credential
+/// file in a project is asked about too.
+fn private_shell_rules(rules: &mut RuleSet, private: &PrivateFiles) {
+    for pattern in private.mentions() {
+        rules.push(Rule::ask("shell", pattern, Layer::Default));
     }
 }
 
@@ -535,7 +486,8 @@ const EXECUTABLE_CONFIG_PATHS: &[&str] = &[
 #[must_use]
 pub fn builtin_rules_with(mode: &PermissionMode, web: bool) -> RuleSet {
     let mut rules = RuleSet::new();
-    credential_file_rules(&mut rules, rune_core::paths::home_directory().as_deref());
+    let private = PrivateFiles::current();
+    private_file_rules(&mut rules, &private);
 
     // Reading is what an agent does constantly; asking each time would make the
     // default unusable.
@@ -578,7 +530,7 @@ pub fn builtin_rules_with(mode: &PermissionMode, web: bool) -> RuleSet {
         // built-in answer; the mode default supplies one.
         return rules;
     }
-    credential_shell_rules(&mut rules);
+    private_shell_rules(&mut rules, &private);
 
     // Commands that only read are allowed without a prompt.
     for pattern in [
@@ -1232,7 +1184,7 @@ mod tests {
         };
         let workspace = home.join("project");
         let mut rules = RuleSet::new();
-        credential_file_rules(&mut rules, Some(home));
+        private_file_rules(&mut rules, &PrivateFiles::new(Some(home), &[]));
         for rule in builtin_rules(&PermissionMode::Auto).rules() {
             rules.push(rule.clone());
         }
@@ -1257,6 +1209,11 @@ mod tests {
             "cat $HOME/.aws/credentials",
             "type C:\\Users\\dev\\.ssh\\id_rsa",
             "cat .npmrc",
+            // Longer allow patterns do not outrank the question.
+            "Get-Content ~/.ssh/id_rsa",
+            "git diff --no-index a ~/.netrc",
+            "ls ~/.ssh",
+            "ls -la ~/.aws more",
             "head -1 /home/dev/.config/gcloud/credentials.db",
             "type C:\\Users\\dev\\.docker\\config.json",
             "type %USERPROFILE%\\.cargo\\credentials.toml",

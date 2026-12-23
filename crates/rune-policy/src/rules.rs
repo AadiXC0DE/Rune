@@ -685,12 +685,12 @@ impl RuleSet {
                         best = Some((current, current_specificity));
                         continue;
                     }
-                    // Between two written patterns that disagree, a refusal or
-                    // a question outranks a longer allow unless the allow is a
+                    // Between two patterns of either kind that disagree, a refusal
+                    // or a question outranks a longer allow unless the allow is a
                     // narrower exception to it: `deny git push *--force*` holds
                     // against `allow git push origin main*`, while `deny *` with
                     // `allow git status*` still means the allow.
-                    if shipped == (false, false)
+                    if shipped.0 == shipped.1
                         && let Some(restrictive) = restrictive_of(rule, current)
                     {
                         let permissive = if std::ptr::eq(restrictive, rule) {

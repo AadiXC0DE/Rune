@@ -332,7 +332,11 @@ fn report(
     }).chain(paths.credential_paths.iter().map(|path| PathRule {
         path: path.to_string(),
         access: "hidden",
-        source: "sandbox CREDENTIAL_PATHS and process-resolved Rune config/state/credentials locations (existing paths)".into(),
+        source: "private files, private_files and Rune's own directories (existing paths)".into(),
+    })).chain(paths.service_sockets.iter().map(|path| PathRule {
+        path: path.to_string(),
+        access: "hidden",
+        source: "sockets of host services (sandbox_expose opens one)".into(),
     })).collect();
     let named = settings.additional_directories.len().saturating_add(1);
     let cli_start = named

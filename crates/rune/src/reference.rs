@@ -423,6 +423,8 @@ fn structured_type(key: &str) -> Option<&'static str> {
         "context_window" => "number, in the models table entry of the model",
         "statusline"
         | "sandbox_cache_roots"
+        | "private_files"
+        | "sandbox_expose"
         | "additional_directories"
         | "provider_order"
         | "shell_env"

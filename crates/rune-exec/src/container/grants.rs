@@ -136,7 +136,11 @@ pub fn paths(
     }
     let readable = readable(environment, programs, home.as_deref(), &writable);
     let mut credentials: Vec<Utf8PathBuf> = Vec::new();
-    for path in crate::sandbox::credential_paths_on_windows(home.as_deref(), WINDOWS_CREDENTIALS) {
+    for path in crate::sandbox::credential_paths_on_windows(
+        &policy.workspace,
+        home.as_deref(),
+        WINDOWS_CREDENTIALS,
+    ) {
         if let Ok(path) = real(&path, "a credential")
             // Everything else is out of reach already.
             && writable.iter().chain(&readable).any(|root| path.starts_with(root))
@@ -149,6 +153,7 @@ pub fn paths(
         writable_roots: writable,
         protected_paths: protected,
         readable_roots: readable,
+        service_sockets: Vec::new(),
     })
 }
 

@@ -250,6 +250,7 @@ fn load_settings(
         Some(&paths.config_file(config_override.as_deref())),
         env,
     );
+    rune_core::private_files::configure(&settings.private_files, &settings.sandbox_expose);
     // A typo in a switch ends the run before any request.
     settings.experiments =
         rune_core::experiment::Experiments::from_lookup(|key| std::env::var(key).ok())?;

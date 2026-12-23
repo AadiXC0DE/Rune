@@ -955,6 +955,9 @@ fn render_request(request: &ReviewRequest) -> String {
         "project directory: {}",
         json_string(&request.directory)
     );
+    if request.names_private_file {
+        out.push_str("it names a file the user keeps private, such as a key or a password\n");
+    }
     if request.from_subagent {
         out.push_str("called by: a subagent the agent started\n");
     }

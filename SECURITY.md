@@ -13,10 +13,12 @@ With the sandbox in use (Seatbelt on macOS, bubblewrap on Linux):
 - Commands writing outside the workspace, the additional directories, the
   temporary directory and the cache roots. Inside a repository, `.git/config`
   and `.git/hooks` stay read-only, because git runs them outside any sandbox.
-- Commands reading the listed credential paths (`~/.ssh`, `~/.aws`, `~/.azure`,
-  `~/.config/gcloud`, `~/.config/gh`, `~/.git-credentials`, `~/.netrc`,
-  `~/.gnupg`, `~/.docker/config.json`, `~/.kube/config`) and Rune's own
-  configuration and state directories. A cache root may never be one of them.
+- Commands reading the private files listed in REFERENCE.md under Private files
+  (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.npmrc` and others, with what you
+  add in `private_files`) and Rune's own configuration and state directories. A
+  cache root may never be one of them.
+- On Linux, commands reaching the sockets of host services such as docker, podman
+  and the user's runtime directory, unless you list one in `sandbox_expose`.
 - Commands reaching the network, unless the network is allowed for the session.
 
 The Windows sandbox (`sandbox = "windows"`, off until you choose it) stops the same
@@ -44,7 +46,7 @@ and a result returned by an MCP server begin with
 
 - Anything a command does when the sandbox is off: `--allow-unsandboxed`,
   `allow_unsandboxed = true`, and Windows unless `sandbox = "windows"` is set.
-- Reads outside the credential paths. A sandboxed command can read the rest of
+- Reads outside the private files. A sandboxed command can read the rest of
   your home directory.
 - Hooks and local MCP servers. They run as you, outside the sandbox, once you
   approve them.
