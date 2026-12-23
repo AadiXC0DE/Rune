@@ -165,6 +165,16 @@ fn every_host_lists_the_sessions_of_the_others() {
         .map(|row| &row["id"])
         .collect();
     assert!(ids.contains(&&session), "{listed}");
+    let titles: Vec<&Value> = listed["sessions"]
+        .as_array()
+        .expect("sessions")
+        .iter()
+        .map(|row| &row["title"])
+        .collect();
+    assert!(
+        titles.contains(&&json!("go")) && titles.contains(&&json!("from the command line")),
+        "{listed}"
+    );
     let answer = editor.call(4, "session/list", &json!({"cwd": fixture.project()}));
     let mut seen: Vec<&Value> = answer["sessions"]
         .as_array()

@@ -560,6 +560,12 @@ impl Extras for EditorSession {
         }
     }
 
+    fn title(&self, prompt: &str) -> Option<String> {
+        self.settings
+            .session_titles
+            .then(|| crate::session_log::derive_title(prompt))
+    }
+
     fn commands(&self) -> Vec<OwnCommand> {
         if self.checkpoints().is_none() {
             return Vec::new();

@@ -142,6 +142,9 @@ pub trait Extras: Send + Sync {
     /// Decides what becomes of a prompt before anything is recorded.
     fn user_prompt(&self, turn: &TurnScope<'_>, prompt: &str) -> Submitted;
 
+    /// Names a session after its first prompt, when sessions get names.
+    fn title(&self, prompt: &str) -> Option<String>;
+
     /// The commands the user can start a prompt with, besides custom ones.
     fn commands(&self) -> Vec<OwnCommand>;
 

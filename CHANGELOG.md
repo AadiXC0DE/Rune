@@ -243,7 +243,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
   was accepted and ignored.
 - An editor session can load the skills it is told about, and start subagents.
 - `rune sessions` and `rune resume` find editor sessions on Windows, and an editor lists
-  the sessions of the terminal and `rune ask` for the folder it names.
+  the sessions of the terminal and `rune ask` for the folder it names. An editor session
+  is named after its first prompt instead of `untitled`.
 - `session_spend_cents` holds in editor sessions too. It was read and never applied.
 - A subagent summarizes earlier work when its conversation nears its model's window. It
   used to fail there, and everything it had read was lost. One that stops early for

@@ -1677,6 +1677,15 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
         };
         server.record(&session, rune_session::conversation::journal_event(&note));
     }
+    let title = host
+        .setup
+        .extras
+        .as_ref()
+        .filter(|_| history.is_empty())
+        .and_then(|extras| extras.title(&prompt_text));
+    if let Some(title) = title {
+        server.record(&session, SessionEvent::TitleSet { title });
+    }
     history.push_user_parts(parts);
     host.saved().turn = server.begin_turn(&session);
     server.send(&Message::Notification(message_chunk(
