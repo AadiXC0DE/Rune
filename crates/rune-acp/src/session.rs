@@ -479,7 +479,11 @@ impl Sessions {
     ) -> Result<Vec<Notification>> {
         self.open(defaults, id, additional_roots)?;
         let session = self.get(id)?;
-        Ok(replay_updates(&session.id, &session.history))
+        Ok(replay_updates(
+            &session.id,
+            &session.history,
+            &session.workspace,
+        ))
     }
 
     /// Returns the workspace a saved session was recorded in, and the provider
@@ -688,7 +692,7 @@ impl Sessions {
                     ErrorCode::NotFound,
                     format!("no configuration option named `{other}`"),
                 )
-                .with_hint("this server offers `model` and `effort`"));
+                .with_hint("this server offers `model`, `effort` and `mode`"));
             }
         }
         session.store.append(config.model_event())?;
@@ -913,9 +917,10 @@ pub fn kind_for_name(name: &str) -> &'static str {
     match name {
         "read_file" => "read",
         "glob_files" | "grep_files" => "search",
-        "write_file" | "edit_file" => "edit",
+        "write_file" | "edit_file" | "apply_patch" | "create_directory" => "edit",
+        "rename_file" => "move",
         "shell" => "execute",
-        "web_fetch" | "web_search" => "fetch",
+        "web_fetch" | "web_fetch_private" | "web_search" => "fetch",
         _ => "other",
     }
 }
@@ -927,6 +932,7 @@ pub fn tool_title(name: &str, target: Option<&str>) -> String {
         "read" => "Reading",
         "search" => "Searching",
         "edit" => "Editing",
+        "move" => "Moving",
         "execute" => "Running",
         "fetch" => "Fetching",
         _ => "Running",
@@ -935,6 +941,29 @@ pub fn tool_title(name: &str, target: Option<&str>) -> String {
         Some(target) => format!("{verb} {target}"),
         None => format!("{verb} {name}"),
     }
+}
+
+/// Returns the files a call is about, as the protocol wants them: absolute, so
+/// that a client can open them, follow the work, and decide by the folder they are
+/// in. A change names every file it touches.
+#[must_use]
+pub fn locations(name: &str, arguments: &Value, workspace: &Utf8Path) -> Vec<Value> {
+    if !matches!(kind_for_name(name), "read" | "search" | "edit" | "move") {
+        return Vec::new();
+    }
+    let line = arguments
+        .get("start_line")
+        .filter(|line| line.is_u64() && name == "read_file");
+    rune_agent::verify::paths_in(name, arguments)
+        .into_iter()
+        .map(|path| {
+            let mut location = json!({ "path": workspace.join(path) });
+            if let Some(line) = line {
+                location["line"] = line.clone();
+            }
+            location
+        })
+        .collect()
 }
 
 /// Builds a text content block.
@@ -946,58 +975,88 @@ pub fn text_block(text: &str) -> Value {
 /// Builds a message chunk notification.
 #[must_use]
 pub fn message_chunk(session: &str, kind: &str, text: &str) -> Notification {
+    content_chunk(session, kind, &text_block(text))
+}
+
+/// Builds a message chunk notification of any content.
+#[must_use]
+pub fn content_chunk(session: &str, kind: &str, content: &Value) -> Notification {
     Notification::new(
         "session/update",
         json!({
             "sessionId": session,
-            "update": { "sessionUpdate": kind, "content": text_block(text) },
+            "update": { "sessionUpdate": kind, "content": content },
         }),
     )
 }
 
-/// Builds a tool call notification.
+/// Builds a tool call notification. `content` is what there is to show before it
+/// has run, such as the change it makes.
 #[must_use]
 pub fn tool_call(
     session: &str,
     id: &str,
     name: &str,
     target: Option<&str>,
-    status: &str,
     raw_input: &Value,
+    workspace: &Utf8Path,
+    content: &[Value],
 ) -> Notification {
+    let mut update = json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": id,
+        "title": tool_title(name, target),
+        "name": name,
+        "kind": kind_for_name(name),
+        "status": "in_progress",
+        "rawInput": raw_input,
+    });
+    let locations = locations(name, raw_input, workspace);
+    if !locations.is_empty() {
+        update["locations"] = locations.into();
+    }
+    if !content.is_empty() {
+        update["content"] = content.into();
+    }
     Notification::new(
         "session/update",
-        json!({
-            "sessionId": session,
-            "update": {
-                "sessionUpdate": "tool_call",
-                "toolCallId": id,
-                "title": tool_title(name, target),
-                "name": name,
-                "kind": kind_for_name(name),
-                "status": status,
-                "rawInput": raw_input,
-            },
-        }),
+        json!({ "sessionId": session, "update": update }),
     )
 }
 
-/// Builds a tool call update notification.
+/// Builds the diffs a client shows of a proposed change.
+#[must_use]
+pub fn diffs(changes: &[rune_tools::preview::ProposedChange], workspace: &Utf8Path) -> Vec<Value> {
+    changes
+        .iter()
+        .map(|change| {
+            json!({
+                "type": "diff",
+                "path": workspace.join(&change.path),
+                "oldText": change.old_text,
+                "newText": change.new_text,
+            })
+        })
+        .collect()
+}
+
+/// Builds the update that ends a tool call with its output. It replaces what the
+/// client shows of the call, so `content` is what stays beside the output.
 #[must_use]
 pub fn tool_call_update(
     session: &str,
     id: &str,
     status: &str,
-    output: Option<&str>,
+    mut content: Vec<Value>,
+    output: &str,
 ) -> Notification {
-    let mut update = json!({
+    content.push(json!({ "type": "content", "content": text_block(output) }));
+    let update = json!({
         "sessionUpdate": "tool_call_update",
         "toolCallId": id,
         "status": status,
+        "content": content,
     });
-    if let Some(output) = output {
-        update["content"] = json!([{ "type": "content", "content": text_block(output) }]);
-    }
     Notification::new(
         "session/update",
         json!({ "sessionId": session, "update": update }),
@@ -1023,7 +1082,7 @@ pub fn usage_update(session: &str, used: u64, size: u64, cost: Option<u64>) -> N
 /// The sequence is the conversation itself: what the user said, what the model
 /// answered, and every tool call followed by the result that answered it.
 #[must_use]
-pub fn replay_updates(session: &str, history: &History) -> Vec<Notification> {
+pub fn replay_updates(session: &str, history: &History, workspace: &Utf8Path) -> Vec<Notification> {
     let mut out = Vec::new();
     for turn in history.turns() {
         for part in &turn.parts {
@@ -1047,9 +1106,10 @@ pub fn replay_updates(session: &str, history: &History) -> Vec<Notification> {
                         session,
                         id.as_str(),
                         name,
-                        None,
-                        "in_progress",
+                        rune_agent::turn::infer_target(name, &raw).as_deref(),
                         &raw,
+                        workspace,
+                        &[],
                     ));
                 }
                 ContentPart::ToolResult {
@@ -1063,7 +1123,8 @@ pub fn replay_updates(session: &str, history: &History) -> Vec<Notification> {
                         session,
                         id.as_str(),
                         status,
-                        Some(content),
+                        Vec::new(),
+                        content,
                     ));
                 }
                 ContentPart::Reasoning { .. } | ContentPart::Image { .. } => {}
@@ -1094,18 +1155,45 @@ pub fn grant(rules: &mut RuleSet, tool: &str, target: Option<&str>) {
     }
 }
 
+/// The modes a client may choose: identifier, name and what it does.
+const MODES: [(&str, &str, &str); 4] = [
+    ("ask", "Ask", "Request approval for unresolved tool calls."),
+    ("auto", "Auto", "Run what is safe and ask about the rest."),
+    (
+        "full_access",
+        "Full access",
+        "Run every tool call without approval.",
+    ),
+    (
+        PLAN_MODE,
+        "Plan",
+        "Read and plan only; changes and commands are refused.",
+    ),
+];
+
 /// Renders the session modes a client may choose.
 #[must_use]
 pub fn modes(config: &SessionConfig) -> Value {
+    let modes: Vec<Value> = MODES
+        .iter()
+        .map(|(id, name, what)| json!({"id": id, "name": name, "description": what}))
+        .collect();
     json!({
-        "availableModes": [
-            {"id": "ask", "name": "Ask", "description": "Request approval for unresolved tool calls."},
-            {"id": "auto", "name": "Auto", "description": "Run what is safe and ask about the rest."},
-            {"id": "full_access", "name": "Full access", "description": "Run every tool call without approval."},
-            {"id": PLAN_MODE, "name": "Plan", "description": "Read and plan only; changes and commands are refused."},
-        ],
+        "availableModes": modes,
         "currentModeId": config.mode_id(),
     })
+}
+
+/// Builds the update carrying every configuration option of the session.
+#[must_use]
+pub fn config_option_update(session: &str, options: &Value) -> Notification {
+    Notification::new(
+        "session/update",
+        json!({
+            "sessionId": session,
+            "update": {"sessionUpdate": "config_option_update", "configOptions": options},
+        }),
+    )
 }
 
 /// Builds the update announcing the session's mode.
@@ -1198,7 +1286,8 @@ pub fn split_model<'a>(value: &'a str, choices: &[ModelChoice]) -> (Option<&'a s
 
 /// Renders the configuration options a client may change. `choices` are the
 /// models of every connected provider; with more than one provider a value names
-/// its own.
+/// its own. The modes are here too: a client that knows options shows these and
+/// not the list of modes beside them.
 #[must_use]
 pub fn config_options(config: &SessionConfig, choices: &[ModelChoice]) -> Value {
     let several = choices
@@ -1240,6 +1329,10 @@ pub fn config_options(config: &SessionConfig, choices: &[ModelChoice]) -> Value 
     .into_iter()
     .map(|effort| json!({"value": effort.as_str(), "name": effort_label(effort)}))
     .collect();
+    let modes: Vec<Value> = MODES
+        .iter()
+        .map(|(id, name, what)| json!({"value": id, "name": name, "description": what}))
+        .collect();
 
     json!([
         {
@@ -1258,6 +1351,15 @@ pub fn config_options(config: &SessionConfig, choices: &[ModelChoice]) -> Value 
             "type": "select",
             "currentValue": config.effort.as_str(),
             "options": efforts,
+        },
+        {
+            "id": "mode",
+            "name": "Mode",
+            "description": "What runs without asking.",
+            "category": "mode",
+            "type": "select",
+            "currentValue": config.mode_id(),
+            "options": modes,
         },
     ])
 }
@@ -2167,6 +2269,6 @@ mod tests {
 
     #[test]
     fn an_empty_conversation_replays_nothing() {
-        assert!(replay_updates("s", &History::new()).is_empty());
+        assert!(replay_updates("s", &History::new(), Utf8Path::new("/w")).is_empty());
     }
 }

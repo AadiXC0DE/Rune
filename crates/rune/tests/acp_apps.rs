@@ -128,3 +128,149 @@ fn what_a_provider_does_not_count_is_not_made_up() {
     assert_eq!(ended["stopReason"], "end_turn");
     assert_eq!(ended.get("usage"), None, "{ended}");
 }
+
+/// An editor sends what the user mentions as links between the pieces of the text,
+/// and drops the pieces it gets back only when they are the ones it sent.
+#[test]
+fn an_editor_can_mention_a_file() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let provider = ScriptedProvider::start(vec![Turn::text("read it")]);
+    let mut editor = Editor::start(root.path(), &provider, "");
+    let session = editor.open(root.path());
+    let blocks = json!([
+        {"type": "text", "text": "Look at "},
+        {"type": "resource_link", "name": "my file.rs", "uri": "file:///work/my%20file.rs"},
+        {"type": "text", "text": " and stop."},
+    ]);
+    let params = json!({"sessionId": session, "prompt": blocks});
+    let ended = editor.call(3, "session/prompt", &params);
+    assert_eq!(ended["stopReason"], "end_turn");
+    let sent = &provider.requests()[0].body;
+    assert!(
+        sent.contains("[my file.rs](file:///work/my%20file.rs)"),
+        "{sent}"
+    );
+    let shown: Vec<&Value> = editor
+        .updates
+        .iter()
+        .filter(|update| update["sessionUpdate"] == "user_message_chunk")
+        .map(|update| &update["content"])
+        .collect();
+    assert_eq!(
+        shown,
+        blocks
+            .as_array()
+            .expect("blocks")
+            .iter()
+            .collect::<Vec<_>>()
+    );
+}
+
+/// Where a client shows options it does not show the list of modes, so the mode is
+/// one of them, and both tell of a change.
+#[test]
+fn the_mode_is_an_option_too() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let provider = ScriptedProvider::start(Vec::new());
+    let mut editor = Editor::start(root.path(), &provider, "");
+    let params = json!({"cwd": root.path(), "mcpServers": []});
+    let opened = editor.call(2, "session/new", &params);
+    let session = opened["sessionId"].clone();
+    let mode = |state: &Value| {
+        let options = state["configOptions"].as_array().expect("options");
+        let mode = options.iter().find(|option| option["category"] == "mode");
+        mode.expect("a mode")["currentValue"].clone()
+    };
+    assert_eq!(mode(&opened), "auto");
+    let params = json!({"sessionId": session, "configId": "mode", "value": "plan"});
+    let chosen = editor.call(3, "session/set_config_option", &params);
+    assert_eq!(mode(&chosen), "plan");
+    assert_eq!(
+        last(&editor, "current_mode_update")["currentModeId"],
+        "plan"
+    );
+    let params = json!({"sessionId": session, "modeId": "ask"});
+    editor.call(4, "session/set_mode", &params);
+    assert_eq!(mode(last(&editor, "config_option_update")), "ask");
+    let params = json!({"sessionId": session, "configId": "mode", "value": "anything"});
+    let refused = editor.answer_to(5, "session/set_config_option", &params);
+    assert_eq!(refused["error"]["code"], -32602, "{refused}");
+}
+
+/// Every file a patch touches is named, since a client may let changes inside the
+/// folder through by itself.
+#[test]
+fn a_change_names_every_file_it_touches_and_shows_what_it_did() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    std::fs::write(
+        root.path().join("a.txt"),
+        "one
+",
+    )
+    .expect("file");
+    std::fs::write(
+        root.path().join("old.txt"),
+        "gone
+",
+    )
+    .expect("file");
+    let patch = [
+        "*** Begin Patch",
+        "*** Update File: a.txt",
+        "*** Move to: b.txt",
+        "@@",
+        "-one",
+        "+two",
+        "*** Delete File: old.txt",
+        "*** End Patch",
+    ]
+    .join("\n");
+    let provider = ScriptedProvider::start(vec![
+        Turn::call("patch", "apply_patch", &json!({"input": patch}).to_string()),
+        Turn::text("done"),
+    ]);
+    let mut editor = Editor::start(
+        root.path(),
+        &provider,
+        "permission_mode = 'ask'\nedit_tool = 'patch'\n[limits]\nverification_reminders = 0\n\
+         [[permission.rules]]\ntool = 'edit_file'\nmatch = '*'\ndecision = 'ask'\n",
+    );
+    let session = editor.open(root.path());
+    editor.prompt(3, &session);
+    let calls: Vec<&Value> = editor
+        .updates
+        .iter()
+        .filter(|update| update["toolCallId"] == "patch")
+        .collect();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    let named = |call: &Value| -> Vec<String> {
+        let locations = call["locations"].as_array().expect("locations");
+        let paths = locations
+            .iter()
+            .map(|at| at["path"].as_str().expect("path"));
+        paths.map(str::to_owned).collect()
+    };
+    let expected = ["a.txt", "b.txt", "old.txt"].map(|name| {
+        let path = root.path().join(name);
+        path.to_str().expect("text").to_owned()
+    });
+    assert_eq!(named(calls[0]), expected);
+    // The user is asked about each file, with the call it belongs to.
+    let cards: Vec<&Value> = editor
+        .permissions
+        .iter()
+        .map(|asked| &asked["toolCall"])
+        .collect();
+    let asked: Vec<Vec<String>> = cards.iter().map(|card| named(card)).collect();
+    assert_eq!(asked, [&expected[..1], &expected[2..]]);
+    for card in cards {
+        assert_eq!(card["toolCallId"], "patch");
+        assert_eq!(card["kind"], "edit");
+        assert!(card["rawInput"]["path"].is_string(), "{card}");
+    }
+    // What the tool says in the end stands beside the change, not in its place.
+    assert_eq!(calls[1]["status"], "completed", "{calls:?}");
+    assert_eq!(calls[1]["content"][0], calls[0]["content"][0]);
+    assert_eq!(calls[1]["content"][0]["newText"], "two");
+    assert_eq!(calls[1]["content"][1]["type"], "content");
+}

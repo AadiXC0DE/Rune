@@ -3096,7 +3096,10 @@ with the file it is defined in.
 An editor that speaks it sees the session's plan as it changes, the custom
 commands a prompt can start with (`/name`), the change an edit, write or patch
 would make in each permission request, and the modes `ask`, `auto`,
-`full_access` and `plan`; in `plan` only reads and plan updates run. A mode chosen while
+`full_access` and `plan`; in `plan` only reads and plan updates run. The mode is one of the
+session's options as well, beside the model and the effort, for clients that show options.
+A tool call names every file it is about, and an edit, write or patch shows its change. A
+file or folder the user mentions (`resource_link`) reaches the model as its address. A mode chosen while
 a turn runs holds from its next call, for its subagents too, and one that allows less
 forgets what was allowed for the session, as `/permissions` does in the terminal.
 

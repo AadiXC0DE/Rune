@@ -261,16 +261,22 @@ pub(crate) fn named_paths(call: &PreparedCall) -> Vec<String> {
 }
 
 fn paths_as_named(call: &PreparedCall) -> Vec<String> {
-    let Ok(arguments) = serde_json::from_str::<serde_json::Value>(&call.arguments) else {
-        return Vec::new();
-    };
+    serde_json::from_str(&call.arguments)
+        .map(|arguments| paths_in(&call.name, &arguments))
+        .unwrap_or_default()
+}
+
+/// Every path the arguments of a call to a file tool name, as the model wrote
+/// them: of a patch each file it touches, and of a move both ends.
+#[must_use]
+pub fn paths_in(tool: &str, arguments: &serde_json::Value) -> Vec<String> {
     let field = |name: &str| {
         arguments
             .get(name)
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned)
     };
-    match call.name.as_str() {
+    match tool {
         "apply_patch" => field("input")
             .map(|input| rune_tools::apply_patch::paths(&input))
             .unwrap_or_default(),

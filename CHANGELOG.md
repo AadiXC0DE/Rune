@@ -662,6 +662,15 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - An application that knows a later version of the Agent Client Protocol can open a
   session. Rune answered with the version it speaks, as the protocol says, and then
   refused every session. T3 Code asks this way.
+- Zed shows the mode of a session again: `ask`, `auto`, `full_access` and `plan` are one of
+  the session's options too, because a client that shows options leaves out the list of
+  modes. A file or folder mentioned in a prompt no longer fails it, and a prompt with a
+  mention is not shown twice.
+- An edit, write or patch shows its change in the conversation of an editor or application,
+  whether it was asked about or not. Every tool call names the files it is about, patches
+  and moves are marked as changes, and a permission request carries the whole command or
+  the arguments. After reopening a session, a tool call is titled with its file or command,
+  not with the tool's name.
 - MCP servers of an editor session run in the project it has open, and are told of it.
   They ran where the editor had started Rune, so `./tools/server.js` was not found or a
   file server showed another folder.

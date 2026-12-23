@@ -4698,7 +4698,7 @@ fn infer_activity(name: &str) -> Activity {
 }
 
 /// Resolves built-in targets for hosts without a registry.
-fn infer_target(name: &str, arguments: &serde_json::Value) -> Option<String> {
+pub fn infer_target(name: &str, arguments: &serde_json::Value) -> Option<String> {
     static BUILTIN: std::sync::OnceLock<Option<Registry>> = std::sync::OnceLock::new();
     match BUILTIN.get_or_init(|| rune_tools::inventory::builtin_default().ok()) {
         Some(registry) => permission_target_for(registry, name, arguments),

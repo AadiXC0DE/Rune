@@ -58,9 +58,9 @@ use crate::jsonrpc::{FrameError, Id, Message, Notification, Request, Response, R
 use crate::models::{ModelProfile, Models, RequestSettings};
 use crate::prompt::{Prompt, SessionImages};
 use crate::session::{
-    Defaults, HostTool, SessionConfig, Sessions, available_commands_update, config_options,
-    current_mode_update, kind_for_name, message_chunk, modes, plan_update, split_model, text_block,
-    tool_call, tool_call_update, tool_title, usage_update,
+    Defaults, HostTool, SessionConfig, Sessions, available_commands_update, config_option_update,
+    config_options, content_chunk, current_mode_update, kind_for_name, message_chunk, modes,
+    plan_update, split_model, text_block, tool_call, tool_call_update, tool_title, usage_update,
 };
 
 /// Protocol version this server speaks.
@@ -1102,6 +1102,9 @@ impl<W: Write + Send + 'static> Server<W> {
         let id = string_field(params, "sessionId")?;
         let option = string_field(params, "configId")?;
         let mut value = string_field(params, "value")?;
+        if option == "mode" {
+            return Ok(json!({ "configOptions": self.change_mode(&id, &value)? }));
+        }
         let setup = self.setup(&id);
         if option == "model" {
             let choices = setup.choices();
@@ -1168,20 +1171,32 @@ impl<W: Write + Send + 'static> Server<W> {
             .map_err(|err| RpcError::from_rune(&err))
     }
 
-    /// Answers `session/set_mode`, and announces the mode now in force.
+    /// Answers `session/set_mode`. A client that shows the options is told that one
+    /// of them changed.
     fn set_mode(&self, params: &Value) -> std::result::Result<Value, RpcError> {
         let id = string_field(params, "sessionId")?;
-        let mode = string_field(params, "modeId")?;
-        let update = {
+        let options = self.change_mode(&id, &string_field(params, "modeId")?)?;
+        self.send(&Message::Notification(config_option_update(&id, &options)));
+        Ok(json!({}))
+    }
+
+    /// Changes a session's mode, announces the one now in force and returns the
+    /// options with it.
+    fn change_mode(&self, id: &str, mode: &str) -> std::result::Result<Value, RpcError> {
+        let setup = self.setup(id);
+        let (update, options) = {
             let mut sessions = self.lock_sessions()?;
             sessions
-                .set_mode(&id, &mode)
+                .set_mode(id, mode)
                 .map_err(|err| RpcError::from_rune(&err))?;
-            let session = sessions.get(&id).map_err(|err| RpcError::from_rune(&err))?;
-            current_mode_update(&id, session.config())
+            let session = sessions.get(id).map_err(|err| RpcError::from_rune(&err))?;
+            (
+                current_mode_update(id, session.config()),
+                setup.options(session.config()),
+            )
         };
         self.send(&Message::Notification(update));
-        Ok(json!({}))
+        Ok(options)
     }
 
     /// Returns the custom commands a session's prompts can start with.
@@ -1213,6 +1228,17 @@ impl<W: Write + Send + 'static> Server<W> {
         self.send(&Message::Notification(available_commands_update(
             session, &own, &commands,
         )));
+    }
+
+    /// Shows the client that a prompt was taken up, block by block as it sent them.
+    fn show_prompt(&self, session: &str, blocks: &[Value]) {
+        for block in blocks {
+            self.send(&Message::Notification(content_chunk(
+                session,
+                "user_message_chunk",
+                block,
+            )));
+        }
     }
 
     /// Tells the user what the session's setup has to say.
@@ -1529,19 +1555,19 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, mut queued: Queue
         .strip_prefix('/')
         .and_then(|text| setup.extras.as_ref()?.command(text));
     if let Some(answer) = own {
-        for (kind, text) in [
-            ("user_message_chunk", &queued.prompt.text),
-            ("agent_message_chunk", &answer),
-        ] {
-            server.send(&Message::Notification(message_chunk(&session, kind, text)));
-        }
+        server.show_prompt(&session, &queued.prompt.shown);
+        server.send(&Message::Notification(message_chunk(
+            &session,
+            "agent_message_chunk",
+            &answer,
+        )));
         return Message::Response(Response::ok(queued.id, json!({ "stopReason": "end_turn" })));
     }
 
     // A custom command is recorded as its expansion, which is what the model
     // reads, so a loaded session continues from the same conversation.
     let (expanded, typed) = expand_command(server, snapshot.context.workspace(), &queued.prompt);
-    let shown = queued.prompt.text.clone();
+    let shown = std::mem::take(&mut queued.prompt.shown);
     let cancellation = {
         // The tool handle is registered here, because this is the point a tool
         // can first be running.
@@ -1618,6 +1644,7 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, mut queued: Queue
         answer: Mutex::default(),
         thought: Mutex::default(),
         proposed: Mutex::default(),
+        changing: Mutex::default(),
         deciding: Mutex::default(),
         asking: Mutex::default(),
         saved: Mutex::default(),
@@ -1716,11 +1743,7 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, mut queued: Queue
     }
     history.push_user_parts(parts);
     host.saved().turn = server.begin_turn(&session);
-    server.send(&Message::Notification(message_chunk(
-        &session,
-        "user_message_chunk",
-        &shown,
-    )));
+    server.show_prompt(&session, &shown);
 
     if let Some(extras) = &host.setup.extras {
         extras.turn_begins(&host.scope(), &typed);
@@ -2091,9 +2114,12 @@ struct TurnHost<W: Write + Send + 'static> {
     answer: Mutex<StreamedStep>,
     /// Reasoning of the running step, as the client has been sent it.
     thought: Mutex<StreamedStep>,
-    /// What the call awaiting a decision would change, for its permission
-    /// request.
-    proposed: Mutex<Vec<rune_tools::preview::ProposedChange>>,
+    /// The arguments of the call awaiting a decision and the diffs of what it
+    /// would change, for its permission request.
+    proposed: Mutex<(Value, Vec<Value>)>,
+    /// The diffs of the changes that run now, by call: what they replace is gone
+    /// once they have run.
+    changing: Mutex<BTreeMap<String, Vec<Value>>>,
     /// The call being decided, which a permission request is about.
     deciding: Mutex<Option<String>>,
     /// Held while a call is decided: what a request shows is kept above, which
@@ -2404,14 +2430,28 @@ impl<W: Write + Send + 'static> TurnHost<W> {
     fn announce(&self, call: &turn::PreparedCall) {
         let arguments: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
         let target = turn::permission_target_for(&self.setup.registry, &call.name, &arguments);
+        let diffs = self.diffs(&call.name, &arguments);
         self.server.send(&Message::Notification(tool_call(
             &self.session,
             &call.id,
             &call.name,
             target.as_deref(),
-            "in_progress",
             &arguments,
+            self.context.workspace(),
+            &diffs,
         )));
+        if !diffs.is_empty()
+            && let Ok(mut changing) = self.changing.lock()
+        {
+            changing.insert(call.id.clone(), diffs);
+        }
+    }
+
+    /// The diffs of what a call would change, as long as it has not run.
+    fn diffs(&self, name: &str, arguments: &Value) -> Vec<Value> {
+        let workspace = rune_agent::acting::workspace(self.context.workspace());
+        let changes = rune_tools::preview::proposed_changes(name, arguments, &workspace);
+        crate::session::diffs(&changes, &workspace)
     }
 
     /// Asks the client to resolve a call the rules left open.
@@ -2558,21 +2598,15 @@ impl<W: Write + Send + 'static> TurnHost<W> {
                 format!("call-{reference}")
             });
         let workspace = rune_agent::acting::workspace(self.context.workspace());
-        let mut content: Vec<Value> = self
+        let (mut arguments, mut content) = self
             .proposed
             .lock()
             .map(|proposed| proposed.clone())
-            .unwrap_or_default()
-            .into_iter()
-            .map(|change| {
-                json!({
-                    "type": "diff",
-                    "path": workspace.join(&change.path),
-                    "oldText": change.old_text,
-                    "newText": change.new_text,
-                })
-            })
-            .collect();
+            .unwrap_or_default();
+        if arguments.is_null() && name == "shell" {
+            // A question about a command of the call that is running already.
+            arguments = json!({ "command": target });
+        }
         if let Some(why) = why {
             content.push(json!({"type": "content", "content": text_block(why)}));
         }
@@ -2588,6 +2622,14 @@ impl<W: Write + Send + 'static> TurnHost<W> {
         });
         if !content.is_empty() {
             tool_call["content"] = Value::Array(content);
+        }
+        // What a client decides by itself, it decides by these.
+        let locations = crate::session::locations(name, &arguments, &workspace);
+        if !locations.is_empty() {
+            tool_call["locations"] = locations.into();
+        }
+        if !arguments.is_null() {
+            tool_call["rawInput"] = arguments;
         }
         let mut options =
             vec![json!({"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"})];
@@ -3086,7 +3128,15 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
             }
             Event::ToolStarted { call, .. } => self.announce(&call),
             Event::ToolFinished { call, output, .. } => {
+                let mut content = self
+                    .changing
+                    .lock()
+                    .ok()
+                    .and_then(|mut changing| changing.remove(&call.id))
+                    .unwrap_or_default();
                 let status = if output.is_error {
+                    // It says what went wrong, and nothing was changed.
+                    content.clear();
                     "failed"
                 } else {
                     "completed"
@@ -3098,7 +3148,8 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
                     &self.session,
                     &call.id,
                     status,
-                    Some(&output.text),
+                    content,
+                    &output.text,
                 )));
             }
             Event::ToolDenied { call, reason } => {
@@ -3106,7 +3157,8 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
                     &self.session,
                     &call.id,
                     "failed",
-                    Some(&reason),
+                    Vec::new(),
+                    &reason,
                 )));
             }
             Event::Finished { last_request, .. } => self.report_context(last_request),
@@ -3166,14 +3218,13 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
         arguments: &Value,
     ) -> (Outcome, String) {
         let _one = self.one_decision();
-        let workspace = rune_agent::acting::workspace(self.context.workspace());
-        let proposed = rune_tools::preview::proposed_changes(name, arguments, &workspace);
+        let proposed = (arguments.clone(), self.diffs(name, arguments));
         if let Ok(mut slot) = self.proposed.lock() {
             *slot = proposed;
         }
         let decision = self.settle(name, target, arguments);
         if let Ok(mut slot) = self.proposed.lock() {
-            slot.clear();
+            *slot = Default::default();
         }
         decision
     }
