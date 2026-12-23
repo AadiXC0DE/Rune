@@ -258,7 +258,7 @@ fn expand_one(
     if name.is_empty() || !is_variable_name(name) {
         return Err(RuneError::invalid_field(
             "template",
-            format!("`${{{inner}}}` is not a variable reference"),
+            "what stands between `${` and `}` is not the name of a variable",
         ));
     }
     let supplied = if name == WORKSPACE_VARIABLE {
@@ -289,7 +289,7 @@ fn is_variable_name(name: &str) -> bool {
 fn missing(name: &str) -> RuneError {
     RuneError::new(
         ErrorCode::MissingField,
-        format!("`{name}` is not set and the project configuration gives no default"),
+        format!("`{name}` is not set and the declaration gives no default"),
     )
     .with_hint(format!(
         "set `{name}` in the environment, or write ${{{name}:-default}}"

@@ -343,7 +343,7 @@ pub fn connect_interactive(
 
 /// Sends a stored login's token to an HTTP server.
 fn attach_login(client: &Client, name: &str, config: &ServerConfig, paths: &Paths) {
-    if config.transport.kind() != "http" {
+    if config.transport.kind() != "http" || config.transport.has_authorization() {
         return;
     }
     let directory = crate::mcp_oauth::directory(paths);
@@ -594,11 +594,12 @@ pub fn call(
         client.restrict_tools(name, tools);
     }
     attach_login(&client, name, &config, paths);
+    let own_token = config.transport.has_authorization();
     let report = client.connect_all(&[config]).map_err(|e| clean(&e))?;
     if let Some(failure) = report.failed.into_iter().next() {
         client.shutdown();
         let error = clean(&failure.error);
-        let hint = if failure.error.code() == ErrorCode::AuthenticationRequired {
+        let hint = if failure.error.code() == ErrorCode::AuthenticationRequired && !own_token {
             format!("run rune mcp login {name}")
         } else {
             error.hint().map_or_else(
@@ -1408,6 +1409,18 @@ fn inspect(name: &str, entry: &Value, source: &'static str, scope: Scope<'_>) ->
     server
 }
 
+/// Whether an `Authorization` header is written out rather than taken from the
+/// environment. It would be a token in a file that is copied and shared.
+#[must_use]
+pub fn is_literal_authorization(name: &str, value: &str) -> bool {
+    name.eq_ignore_ascii_case("authorization")
+        && mcp_trust::expand_template(value, Utf8Path::new(""), &|_| None).is_ok()
+}
+
+/// What is said about such a header.
+pub const LITERAL_AUTHORIZATION: &str = "an `Authorization` header takes its value from a variable \
+     without a default, as in `Bearer ${TOKEN}`; one that is written out is not accepted";
+
 fn resolve(
     name: &str,
     entry: &Value,
@@ -1415,26 +1428,40 @@ fn resolve(
     settings: &Settings,
     secrets: &RefCell<Vec<String>>,
 ) -> Result<ServerConfig> {
-    // Deserialization errors can quote the offending secret value. Report a
-    // fixed message for malformed configuration rather than copying that text.
-    let invalid = || {
+    // The reason names keys and never quotes a value, which may be a secret.
+    let invalid = |why: &str| {
         RuneError::new(
             ErrorCode::InvalidConfiguration,
-            "invalid MCP server declaration",
+            format!("invalid MCP server declaration: {why}"),
         )
     };
     if entry.get("type").is_some_and(|value| !value.is_string()) {
-        return Err(invalid());
+        return Err(invalid("`type` is not a string"));
     }
     for field in ["enabled", "required"] {
         if entry.get(field).is_some_and(|value| !value.is_boolean()) {
-            return Err(invalid());
+            return Err(invalid(&format!("`{field}` is not true or false")));
         }
     }
+    // A server of the user's comes before a project's of the same name.
+    let file = match &settings.user_config_path {
+        Some(file) if settings.mcp_servers.contains_key(name) => file.clone(),
+        _ => workspace.join(mcp_trust::PROJECT_FILE),
+    };
+    let file = rune_core::paths::display_path(file.as_str());
     let single = json!({"mcpServers": {name: entry}});
-    let declared = mcp_trust::parse_project_file(&single.to_string(), &workspace.join(".mcp.json"))
-        .map_err(|_| invalid())?;
-    let raw = declared.first().ok_or_else(invalid)?;
+    let declared = mcp_trust::parse_project_file(&single.to_string(), Utf8Path::new(&*file))
+        .map_err(|error| invalid(error.message()))?;
+    let raw = declared
+        .first()
+        .ok_or_else(|| invalid("it declares nothing"))?;
+    if raw
+        .headers
+        .iter()
+        .any(|(name, value)| is_literal_authorization(name, value))
+    {
+        return Err(invalid(LITERAL_AUTHORIZATION));
+    }
     secrets.borrow_mut().extend(raw.headers.values().cloned());
     secrets
         .borrow_mut()
@@ -1446,7 +1473,7 @@ fn resolve(
         }
         value
     };
-    let expanded = mcp_trust::expand_approved(raw, Decision::Approved, workspace, &env)?;
+    let mut expanded = mcp_trust::expand_approved(raw, Decision::Approved, workspace, &env)?;
     secrets
         .borrow_mut()
         .extend(expanded.headers.values().cloned());
@@ -1457,6 +1484,13 @@ fn resolve(
     if kind == "sse" {
         return Err(rune_context::mcp::client::legacy_sse(name));
     }
+    // Apart from the rest, which is parsed as a document.
+    let own = expanded
+        .headers
+        .keys()
+        .find(|name| name.eq_ignore_ascii_case("authorization"))
+        .cloned();
+    let authorization = own.and_then(|name| expanded.headers.remove(&name));
     let transport = match kind {
         "stdio" if entry.get("url").is_none() => json!({
             "transport": "stdio", "command": expanded.command, "environment": expanded.environment
@@ -1465,14 +1499,16 @@ fn resolve(
             let url = entry
                 .get("url")
                 .and_then(Value::as_str)
-                .ok_or_else(invalid)?;
+                .ok_or_else(|| invalid("a server of type http needs a `url`"))?;
             let url = mcp_trust::expand_template(url, workspace, &env)?;
             secrets.borrow_mut().push(url.clone());
             json!({"transport": "http", "url": url, "headers": expanded.headers})
         }
-        _ => return Err(invalid()),
+        "stdio" => return Err(invalid("a server of type stdio takes no `url`")),
+        "http" => return Err(invalid("a server of type http takes no `command`")),
+        _ => return Err(invalid("`type` is neither stdio nor http")),
     };
-    ServerConfig::parse(&json!({
+    let config = ServerConfig::parse(&json!({
         "name": name,
         "transport": transport,
         "required": entry.get("required").and_then(Value::as_bool).unwrap_or(false),
@@ -1480,7 +1516,11 @@ fn resolve(
         "operation_timeout_ms": settings.limits.get_bytes(LimitName::McpOperationTimeoutMs),
         "restart_limit": settings.limits.get_bytes(LimitName::McpRestartLimit),
     }))
-    .map_err(|_| invalid())
+    .and_then(|config| match authorization {
+        Some(value) => config.with_authorization(value),
+        None => Ok(config),
+    });
+    config.map_err(|error| invalid(error.message()))
 }
 
 fn redact(message: &str, secrets: &mut [String]) -> String {

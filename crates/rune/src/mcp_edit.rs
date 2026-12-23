@@ -88,6 +88,17 @@ fn declaration(launch: &Launch) -> Result<(String, UserMcpServer)> {
             "a server at an address takes --header, and one that is a command takes --env",
         ));
     }
+    if headers
+        .iter()
+        .any(|(name, value)| crate::mcp::is_literal_authorization(name, value))
+    {
+        return Err(
+            RuneError::invalid_field("--header", crate::mcp::LITERAL_AUTHORIZATION).with_hint(
+                "quote it so that your shell leaves the name of the variable alone: \
+                 --header 'Authorization: Bearer ${TOKEN}'",
+            ),
+        );
+    }
     let server = UserMcpServer {
         command: (!remote).then(|| target.clone()),
         args: args.to_vec(),

@@ -482,6 +482,11 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 #### MCP servers, web search and hooks
 
+- A server that wants a token can be configured: `rune mcp add NAME URL --header
+  'Authorization: Bearer ${TOKEN}'` said "added" and the server then never started. It works
+  in the user configuration and, once the project is approved, in `.mcp.json`. The value is
+  read when the server starts and shown nowhere. A token written out is refused at once.
+- A declaration of a server that is refused says what is wrong with it.
 - An MCP tool that reports an error is shown to the model as failed whatever the
   provider, and an image it returns is sent to a model that can see it, one for each
   result. Images, resources and structured results used to vanish without a word; what

@@ -1043,6 +1043,7 @@ impl ServerEntry {
             unavailable: self.gone.is_some(),
             starting: self.starting,
             needs_login: self.session.is_none()
+                && !self.config.transport.has_authorization()
                 && self.last_code == Some(ErrorCode::AuthenticationRequired),
         }
     }

@@ -518,7 +518,9 @@ rune mcp add docs https://mcp.example.com/v1 --header 'X-Team: ${TEAM}'
 
 Put `--` before a command that has flags of its own. `--env NAME` refers to your
 variable of that name, and `--env NAME=VALUE` stores the value in the file; a header
-value may use `${VAR}` too. [MCP server declarations](#mcp-server-declarations) lists what else the
+value may use `${VAR}` too, in single quotes so that your shell leaves it alone. A server
+that wants a token takes `--header 'Authorization: Bearer ${TOKEN}'`; the token itself
+written there is refused, since the file is copied and shared. [MCP server declarations](#mcp-server-declarations) lists what else the
 file can say about a server. A name that is taken is refused. Neither command writes a
 project's `.mcp.json`, and the servers it declares still start only after
 `rune projects approve`.
@@ -2328,7 +2330,8 @@ required = true
 | `oauth_client_id`, `oauth_scope` | for `rune mcp login`, when the server does not register clients by itself; user configuration only |
 
 A name has 1 to 32 letters, digits, `_` or `-`. `${VAR}` is read from your environment and
-`${VAR:-text}` has a default. A project declares its servers in `.mcp.json` at its root,
+`${VAR:-text}` has a default. An `Authorization` header needs a variable without one, as in
+`Bearer ${TOKEN}`; then `rune mcp login` is not used for that server. A project declares its servers in `.mcp.json` at its root,
 with the same keys under `mcpServers`:
 
 ```json
