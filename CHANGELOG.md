@@ -554,6 +554,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 #### Windows
 
+- `rune upgrade` and `auto_upgrade = "install"` failed with "Access is denied" on the
+  installed program, since Windows does not let a running one be replaced. It is now moved
+  aside, comes back if the new one cannot take its place, and is deleted when Rune next
+  starts. `rune uninstall` works the same way, and names the file that is left.
 - The Windows install script adds its directory to the user's `PATH` and to
   the PowerShell session that ran it, so `rune` works straight away; it used to
   print a command for you to run. `RUNE_NO_MODIFY_PATH=1` keeps the old

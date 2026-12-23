@@ -131,6 +131,11 @@ fn main() -> ExitCode {
     }
 
     install_crash_hook(launch.command.as_str());
+    if cfg!(windows)
+        && let Ok(program) = install::current_binary()
+    {
+        install::delete_replaced(&program);
+    }
     match run(&launch) {
         Ok(code) => code,
         Err(err) => {
@@ -2780,13 +2785,18 @@ fn run_uninstall(paths: &Paths, launch: &Launch, output: &OutputFlags) -> Result
     if remove_state {
         install::check_removable_state(paths, rune_core::paths::home_directory().as_deref())?;
     }
-    let removed_binary = install::remove_binary(&target)?;
+    let removal = install::remove_binary(&target)?;
+    let removed_binary = removal != install::Removal::Absent;
     let removed_state = remove_state && install::remove_state(&paths.state_root)?;
 
     if output.json {
         let value = serde_json::json!({
             "binary": target,
             "removed_binary": removed_binary,
+            "left": match &removal {
+                install::Removal::Left(path) => Some(path),
+                _ => None,
+            },
             "removed_state": removed_state,
             "kept_state": !removed_state,
         });
@@ -2796,6 +2806,10 @@ fn run_uninstall(paths: &Paths, launch: &Launch, output: &OutputFlags) -> Result
             println!("removed {target}");
         } else {
             println!("no binary was installed at {target}");
+        }
+        if let install::Removal::Left(path) = &removal {
+            println!("Windows keeps the file of a program while it runs, so it is now {path}");
+            println!("delete that file yourself once this command has ended");
         }
         if removed_state {
             println!("removed state at {}", paths.state_root);

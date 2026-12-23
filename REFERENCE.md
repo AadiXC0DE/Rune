@@ -196,8 +196,8 @@ Expand-Archive -LiteralPath $archive -DestinationPath $extracted
 & "$extracted\rune.exe" --version
 ```
 
-To upgrade an existing Windows installation, close its running processes and
-run the extracted executable with an explicit target:
+To upgrade an existing Windows installation from that archive, run the extracted
+executable with an explicit target:
 
 ```powershell
 $target = Join-Path $env:LOCALAPPDATA 'Programs\rune\rune.exe'
@@ -207,8 +207,12 @@ New-Item -ItemType Directory -Force (Split-Path $target) | Out-Null
 Remove-Item -Recurse -Force $extracted
 ```
 
-Windows locks running executables, so use the separate extracted copy to replace
-the stopped target. `rune upgrade` verifies the archive checksum, decodes its one
+Windows does not let the file of a running program be replaced or deleted, only renamed.
+So when Rune runs, its old program is moved aside as `rune.exe.replaced-1`, the new one takes
+its place, and the next start of Rune deletes the old one, or a later one while it still
+runs. If the new one cannot be put in place the old one comes back. `rune uninstall` moves the
+program aside the same way when it removes the one it was started from, and names the file
+that is left for you to delete. `rune upgrade` verifies the archive checksum, decodes its one
 regular executable member, and stages it beside the target before replacement.
 Rune's ZIP decoder accepts the single-member Deflate format emitted by release
 staging, without ZIP64, extra fields, comments, encryption, or data descriptors.
