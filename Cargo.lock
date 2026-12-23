@@ -964,6 +964,7 @@ dependencies = [
  "camino",
  "flate2",
  "jiff",
+ "regex",
  "rune-acp",
  "rune-agent",
  "rune-context",

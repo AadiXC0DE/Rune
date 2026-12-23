@@ -132,6 +132,14 @@ impl Provider for Gemini {
         if let Some(top_k) = plan.sampling.top_k {
             generation.insert("topK".to_owned(), json!(top_k));
         }
+        // Models before Gemini 3 refuse one beside tools.
+        if let Some(schema) = &plan.output_schema
+            && (!plan.has_tools()
+                || gemini_version(&plan.model).is_none_or(|version| version >= (3, 0)))
+        {
+            generation.insert("responseMimeType".to_owned(), json!("application/json"));
+            generation.insert("responseJsonSchema".to_owned(), json!(schema.as_ref()));
+        }
         if !generation.is_empty() {
             body["generationConfig"] = Value::Object(generation);
         }

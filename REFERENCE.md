@@ -1147,12 +1147,32 @@ the command line or in the configuration, builds the instructions anew. A sessio
 that another process has open is refused with `locked`, and `--no-save` cannot be
 combined with it. Limits such as `--max-cost` count this run alone.
 
+`rune ask --output-schema <file> "prompt"` makes the final answer one JSON value
+that matches the JSON Schema in the file, and nothing else. The model is told the
+schema, and a provider that can enforce one is asked to: Anthropic's Claude models,
+OpenAI, Gemini 3 and later, OpenRouter, Vercel AI Gateway and xAI. Other servers
+refuse a schema beside tools, or stop calling tools; for one that takes it, set
+`output_schema = true` under `[providers.<name>.compat]`. Providers enforce different
+parts of a schema and leave the rest out, so Rune checks the answer itself every time.
+One that does not match is sent back once with what is wrong. If the next does not
+match either, the run exits 4 with `error_code` `output_mismatch`: `schema_errors`
+lists what is wrong, `final_output` is empty, and `output` keeps what the model wrote.
+When it matches, `final_output` is the JSON as text and `structured_output` the same
+as a value, so `jq .structured_output.findings` needs no second parse. A schema with
+a keyword Rune cannot check, such as `unevaluatedProperties` or a `$ref` to another
+file, is refused before the run; `format` restricts nothing, as the standard has it.
+
+`--output-file <path>` also writes the final answer to a file, with or without a
+schema. Its directory has to exist, and a run without a usable answer leaves the file
+as it was.
+
 Every `--json` result has a `stop_reason`, and the exit code says how the run
 ended: 0 the model finished (`end_turn`); 1 it failed (`provider_error`,
 `refused`, `content_filter`, `stalled`, or an error before the first request); 3
 a limit ended it and the output is usable (`max_model_turns`,
-`max_output_tokens`, `time_limit`, `spend_limit`, `objective_token_budget`); 130
-SIGINT; 143 SIGTERM or SIGHUP. `rune help ask` lists the same table.
+`max_output_tokens`, `time_limit`, `spend_limit`, `objective_token_budget`); 4 the
+answer does not match `--output-schema`; 130 SIGINT; 143 SIGTERM or SIGHUP. `rune
+help ask` lists the same table.
 
 SIGINT, SIGTERM or SIGHUP stops a run the way its limits do: the turn is
 cancelled, every command it started is asked to exit and killed after two

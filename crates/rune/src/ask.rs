@@ -33,6 +33,7 @@ use rune_tools::{ExecutionContext, Registry, ToolOutput, inventory};
 use serde::Serialize;
 
 use crate::auto_review::{AutoReview, OpenCall, Verdict, held_reason};
+use crate::output_schema::OutputSchema;
 
 /// Exit code for a successful run.
 pub const EXIT_OK: u8 = 0;
@@ -45,6 +46,9 @@ pub const EXIT_BLOCKED: u8 = 2;
 
 /// Exit status when a limit ended the run and its output is usable.
 pub const EXIT_LIMIT: u8 = 3;
+
+/// Exit status when the answer does not match the schema asked for.
+pub const EXIT_MISMATCH: u8 = 4;
 
 /// Exit status when SIGINT stopped the run.
 pub const EXIT_SIGINT: u8 = 130;
@@ -126,6 +130,10 @@ pub struct Options {
     pub continue_turn: Option<SessionId>,
     /// A saved session the prompt is sent to as its next message.
     pub resume: Option<SessionId>,
+    /// The schema the final answer has to match.
+    pub output_schema: Option<OutputSchema>,
+    /// Where the final answer is written, besides standard output.
+    pub output_file: Option<camino::Utf8PathBuf>,
 }
 
 /// A saved session this run goes on with, held open so no other process writes
@@ -240,6 +248,27 @@ fn run_note(tool_loop: bool, read_only: bool) -> Option<&'static str> {
     } else {
         RUN_CONTEXT
     })
+}
+
+/// Tells the model what its answer has to be, whether or not the provider
+/// enforces it.
+fn schema_note(schema: &OutputSchema) -> String {
+    format!(
+        "<output_schema>A program reads your last message. Make it one JSON value that matches this JSON Schema, with no text around it and no code fence:\n{}</output_schema>",
+        schema.value()
+    )
+}
+
+/// Refuses an answer file that could not be written once the run has been paid for.
+fn check_output_file(path: &camino::Utf8Path) -> Result<()> {
+    let folder = path.parent().filter(|folder| !folder.as_str().is_empty());
+    if path.is_dir() || folder.is_some_and(|folder| !folder.is_dir()) {
+        return Err(RuneError::invalid_field(
+            "--output-file",
+            format!("`{path}` is not a file in a directory that exists"),
+        ));
+    }
+    Ok(())
 }
 
 fn warn_on_stderr(message: &str) {
@@ -697,6 +726,13 @@ pub struct JsonResult {
     pub output: String,
     /// The completed final response, or an empty string.
     pub final_output: String,
+    /// The answer as a value, when it matches the schema it was asked for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub structured_output: Option<serde_json::Value>,
+    /// What keeps the answer from matching the schema. Absent when it matches
+    /// or none was asked for.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub schema_errors: Vec<String>,
     /// Process exit code this run will use.
     pub exit_code: i32,
     /// Why the run stopped, by its wire name; null when no model step started.
@@ -952,6 +988,8 @@ impl JsonResult {
         Self {
             output: String::new(),
             final_output: String::new(),
+            structured_output: None,
+            schema_errors: Vec::new(),
             exit_code,
             stop_reason: None,
             model: model.to_owned(),
@@ -980,6 +1018,42 @@ impl JsonResult {
             error_code: Some(error.code()),
             error_detail: (!error.detail().is_empty()).then(|| error.detail().clone()),
         }
+    }
+
+    /// Holds a usable answer to the schema it was asked for. `text` is what the
+    /// model wrote last; one that does not match is no answer.
+    fn settle_schema(&mut self, schema: &OutputSchema, text: &str) {
+        match schema.check(text) {
+            Ok((json, value)) => {
+                json.clone_into(&mut self.final_output);
+                self.structured_output = Some(value);
+            }
+            Err(problems) => {
+                self.final_output.clear();
+                if [EXIT_OK, EXIT_LIMIT]
+                    .map(i32::from)
+                    .contains(&self.exit_code)
+                {
+                    self.fail(
+                        EXIT_MISMATCH,
+                        ErrorCode::OutputMismatch,
+                        format!(
+                            "the answer does not match the output schema: {}",
+                            problems.join("; ")
+                        ),
+                    );
+                }
+                self.schema_errors = problems;
+            }
+        }
+    }
+
+    /// Turns a finished run into a failed one.
+    fn fail(&mut self, exit_code: u8, code: ErrorCode, message: String) {
+        self.exit_code = i32::from(exit_code);
+        self.error = Some(message);
+        self.error_code = Some(code);
+        self.error_detail = None;
     }
 
     /// Renders the object as one line of JSON.
@@ -1216,6 +1290,11 @@ struct AskHost<'a> {
     objective: Option<String>,
     /// The objective the result is checked against.
     judged: Option<String>,
+    /// The schema the answer has to match, and the part a provider can enforce.
+    output_schema: Option<OutputSchema>,
+    enforced_schema: Option<std::sync::Arc<serde_json::Value>>,
+    /// Whether an answer that did not match was already sent back.
+    answer_returned: std::sync::atomic::AtomicBool,
 }
 
 impl crate::auto_review::Keeper for AskHost<'_> {
@@ -1669,6 +1748,7 @@ impl Host for AskHost<'_> {
         client: &dyn rune_net::fetch::Fetch,
     ) -> Result<()> {
         self.tool_images.hydrate(plan);
+        plan.output_schema.clone_from(&self.enforced_schema);
         self.absorb_helper_usage();
         // Checked before compacting, whose summary request costs money too.
         crate::spend::check(self.spend().known, self.spend_limit, "run").map_err(|err| {
@@ -2054,6 +2134,19 @@ impl Host for AskHost<'_> {
         self.with_event_hooks(|hooks| hooks.turn_end(text, continues))
     }
 
+    fn answer_note(&self, text: &str) -> Option<String> {
+        let problems = self.output_schema.as_ref()?.check(text).err()?;
+        let returned = self
+            .answer_returned
+            .swap(true, std::sync::atomic::Ordering::Relaxed);
+        (!returned).then(|| {
+            format!(
+                "<harness_check>Your last message does not match the output schema: {}. Write the whole answer again as one JSON value that matches it, with no text around it.</harness_check>",
+                problems.join("; ")
+            )
+        })
+    }
+
     fn pre_compact(&self, automatic: bool) {
         self.with_event_hooks(|hooks| {
             hooks.observe(
@@ -2209,6 +2302,9 @@ pub fn run(
     paths: &Paths,
     options: &Options,
 ) -> std::result::Result<JsonResult, RuneError> {
+    if let Some(path) = &options.output_file {
+        check_output_file(path)?;
+    }
     // A session with nothing to continue is a usage error, whatever the
     // provider setup.
     let mut resumed = options
@@ -2571,6 +2667,7 @@ pub fn run(
             )
             .map(str::to_owned),
         );
+        notes.extend(options.output_schema.as_ref().map(schema_note));
     }
     let mut history = resumed
         .as_mut()
@@ -2616,6 +2713,13 @@ pub fn run(
         Some(std::sync::Arc::new(log))
     };
     let host = AskHost {
+        enforced_schema: options
+            .output_schema
+            .as_ref()
+            .and_then(|schema| rune_net::schema::enforceable(schema.value()))
+            .map(std::sync::Arc::new),
+        output_schema: options.output_schema.clone(),
+        answer_returned: std::sync::atomic::AtomicBool::new(false),
         objective,
         judged,
         effort,
@@ -2746,6 +2850,9 @@ pub fn run(
     // calls that finished before are in the history and are not run again.
     if let Some(unfinished) = &unfinished {
         crate::continue_turn::begin(&mut history, &host, unfinished.stop);
+        if let Some(schema) = &options.output_schema {
+            turn::push_user_note(&mut history, &host, "output_schema", &schema_note(schema));
+        }
     }
     let outcome = turn::run_turn(&mut history, &host);
     // Whatever ended the run, nothing it started keeps running.
@@ -2903,7 +3010,9 @@ pub fn run(
     };
 
     session_end.reason = "exit";
-    Ok(JsonResult {
+    let mut result = JsonResult {
+        structured_output: None,
+        schema_errors: Vec::new(),
         // A run stopped by one of its bounds has a usable partial answer.
         // The answer is usable when the run finished, a limit ended it, or a
         // signal stopped it; after a failure it is only the raw `output`.
@@ -2971,7 +3080,23 @@ pub fn run(
             .as_ref()
             .filter(|error| !error.detail().is_empty())
             .map(|error| error.detail().clone()),
-    })
+    };
+    if let Some(schema) = &options.output_schema
+        && exit_code != EXIT_FAILURE
+    {
+        result.settle_schema(schema, &outcome.text);
+    }
+    if let Some(path) = &options.output_file
+        && !result.final_output.is_empty()
+        && let Err(err) = std::fs::write(path, format!("{}\n", result.final_output.trim_end()))
+    {
+        result.fail(
+            EXIT_FAILURE,
+            ErrorCode::IoFailure,
+            format!("the answer could not be written to `{path}`: {err}"),
+        );
+    }
+    Ok(result)
 }
 
 /// Returns a path an edit tool named, relative to the workspace.
@@ -3852,6 +3977,8 @@ mod tests {
         let result = JsonResult {
             output: "hi".to_owned(),
             final_output: "hi".to_owned(),
+            structured_output: None,
+            schema_errors: Vec::new(),
             exit_code: 0,
             stop_reason: Some("end_turn"),
             model: "m".to_owned(),

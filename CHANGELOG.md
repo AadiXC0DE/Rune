@@ -46,6 +46,11 @@ Notable changes, newest first. Each entry describes what a user can observe.
   too. The run goes on with the instructions, tools and prompt cache of the session,
   whichever of `rune ask`, the terminal or an editor it came from, and is added to its
   log. A session that is open elsewhere is refused.
+- `rune ask --output-schema <file>` makes the final answer JSON that matches a JSON
+  Schema. Providers that can enforce a schema are asked to, and Rune checks the answer
+  either way, with one retry that says what is wrong. `--json` holds the answer as
+  `structured_output`; one that still does not match exits 4, with `schema_errors`.
+- `rune ask --output-file <path>` writes the final answer to a file as well.
 - `rune session delete <id>` removes one saved session. `--dry-run` only names it.
 - `verification` can be `unknown`: a command may have changed files that were not
   seen, because the workspace is not a git repository or is too large to compare.

@@ -234,6 +234,152 @@ fn last_is_of_this_directory_and_a_session_open_elsewhere_is_refused() {
     }));
 }
 
+const FINDINGS: &str = r#"{
+  "type": "object",
+  "properties": {"findings": {"type": "array", "items": {
+    "type": "object",
+    "properties": {"file": {"type": "string"}, "line": {"type": "integer", "minimum": 1}},
+    "required": ["file", "line"]
+  }}},
+  "required": ["findings"]
+}"#;
+
+#[test]
+fn an_answer_matches_its_schema_after_one_retry_that_says_what_is_wrong() {
+    let fixture = Fixture::new(vec![
+        Turn::text(r#"{"findings":[{"file":"a.py","line":0}]}"#),
+        Turn::text("```json\n{\"findings\":[{\"file\":\"a.py\",\"line\":3}]}\n```"),
+    ]);
+    fixture.write("schema.json", FINDINGS);
+    let output = fixture.run(&[
+        "ask",
+        "--output-schema",
+        "schema.json",
+        "--output-file",
+        "answer.json",
+        "list the findings",
+    ]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let answer = r#"{"findings":[{"file":"a.py","line":3}]}"#;
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!("{answer}\n")
+    );
+    let written = std::fs::read_to_string(fixture.workspace().join("answer.json")).expect("file");
+    assert_eq!(written, format!("{answer}\n"));
+
+    let sent = fixture.sent();
+    assert_eq!(sent.len(), 2);
+    assert!(sent[0].to_string().contains("matches this JSON Schema"));
+    // This server is not known to enforce one beside tools.
+    assert!(sent[0].get("response_format").is_none());
+    let asked = messages(&sent[1]).last().expect("message").to_string();
+    assert!(
+        asked.contains("/findings/0/line must be at least 1"),
+        "{asked}"
+    );
+    assert_goes_on(&sent[0], &sent[1]);
+}
+
+#[test]
+fn an_answer_that_never_matches_says_so_and_exits_4() {
+    let fixture = Fixture::new(vec![
+        Turn::text("I found nothing."),
+        Turn::text(r#"{"findings":"none"}"#),
+        Turn::text(r#"{"findings":[]}"#),
+    ]);
+    fixture.write("schema.json", FINDINGS);
+    let arguments = [
+        "ask",
+        "--json",
+        "--output-schema",
+        "schema.json",
+        "--output-file",
+        "answer.json",
+        "list the findings",
+    ];
+    let failed = fixture.json(&arguments);
+    assert_eq!(failed["exit_code"], 4, "{failed}");
+    assert_eq!(failed["error_code"], "output_mismatch");
+    assert_eq!(failed["stop_reason"], "end_turn");
+    assert_eq!(failed["final_output"], "");
+    assert_eq!(failed["output"], r#"{"findings":"none"}"#);
+    assert_eq!(
+        failed["schema_errors"],
+        serde_json::json!(["/findings must be array"])
+    );
+    assert!(failed.get("structured_output").is_none());
+    assert!(!fixture.workspace().join("answer.json").exists());
+    assert_eq!(fixture.provider.request_count(), 2, "asked again once");
+
+    let matched = fixture.json(&arguments);
+    assert_eq!(matched["exit_code"], 0, "{matched}");
+    assert_eq!(
+        matched["structured_output"],
+        serde_json::json!({"findings": []})
+    );
+    assert!(matched.get("schema_errors").is_none());
+}
+
+#[test]
+fn a_server_said_to_enforce_a_schema_is_asked_to_for_the_answer_alone() {
+    let fixture = Fixture::new(vec![
+        Turn::text(r#"{"findings":[]}"#),
+        Turn::text(r#"{"status":"done","reason":"nothing to find"}"#),
+    ]);
+    fixture.write("schema.json", FINDINGS);
+    let config = fixture.root().join("config").join("rune");
+    rune_core::paths::create_dir_private(camino::Utf8Path::from_path(&config).expect("utf8"))
+        .expect("config directory");
+    std::fs::write(
+        config.join("config.toml"),
+        "[providers.chat_completions.compat]\noutput_schema = true\n",
+    )
+    .expect("config");
+    let result = fixture.json(&[
+        "ask",
+        "--json",
+        "--output-schema",
+        "schema.json",
+        "--goal",
+        "find everything",
+        "--judge",
+        "list the findings",
+    ]);
+    assert_eq!(result["exit_code"], 0, "{result}");
+    assert_eq!(result["judge"]["status"], "done", "{result}");
+    let sent = fixture.sent();
+    let format = &sent[0]["response_format"];
+    assert_eq!(format["type"], "json_schema", "{format}");
+    assert_eq!(format["json_schema"]["strict"], true);
+    assert_eq!(format["json_schema"]["name"], "answer");
+    // The judge has an answer of its own to give.
+    assert!(sent[1].get("response_format").is_none());
+}
+
+#[test]
+fn a_schema_or_a_file_that_cannot_be_used_is_refused_before_the_run() {
+    let fixture = Fixture::new(Vec::new());
+    fixture.write("open.json", r#"{"unevaluatedProperties": false}"#);
+    fixture.write("broken.json", "{");
+    for (flag, value, says) in [
+        ("--output-schema", "none.json", "could not be read"),
+        ("--output-schema", "broken.json", "is not JSON"),
+        ("--output-schema", "open.json", "#/unevaluatedProperties"),
+        (
+            "--output-file",
+            "missing/answer.txt",
+            "is not a file in a directory",
+        ),
+        ("--output-file", ".", "is not a file in a directory"),
+    ] {
+        let output = fixture.run(&["ask", flag, value, "hi"]);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(stderr(&output).contains(says), "{output:?}");
+    }
+    assert_eq!(fixture.provider.request_count(), 0);
+}
+
 #[test]
 fn what_a_resumed_run_cannot_do_is_a_usage_error() {
     let fixture = Fixture::new(Vec::new());

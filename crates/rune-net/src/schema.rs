@@ -25,6 +25,201 @@ pub fn sanitize(schema: &Value, rules: SchemaRules, strict: bool) -> Cow<'_, Val
     }
 }
 
+/// String formats every provider that enforces a schema accepts.
+const ENFORCED_FORMATS: &[&str] = &["date-time", "date", "time"];
+
+/// Most parts of a schema looked at, so one that names the same definition over
+/// and over cannot grow without end.
+const MAX_ENFORCED_PARTS: usize = 2_000;
+
+/// Reduces an answer's schema to what the providers that enforce one accept.
+///
+/// Each provider refuses a request over a keyword it does not enforce, and
+/// each leaves out different ones. A keyword only narrows what matches, so one
+/// left out here lets a few answers through that the full schema refuses, and
+/// the caller checks for those. Objects are closed, which providers require and
+/// which still matches the full schema.
+///
+/// `None` when the shape itself cannot be put this way, such as a map with keys
+/// of its own or a type that contains itself.
+#[must_use]
+pub fn enforceable(schema: &Value) -> Option<Value> {
+    Enforced {
+        root: schema,
+        parts: 0,
+    }
+    .node(schema, &mut Vec::new())
+    .and_then(|mut reduced| {
+        for key in ["$defs", "definitions"] {
+            let Some(definitions) = schema.get(key).and_then(Value::as_object) else {
+                continue;
+            };
+            let mut kept = Map::new();
+            for (name, definition) in definitions {
+                // One nothing refers to may be of a shape that has to go.
+                if let Some(definition) = (Enforced {
+                    root: schema,
+                    parts: 0,
+                })
+                .node(definition, &mut vec![format!("#/{key}/{name}")])
+                {
+                    kept.insert(name.clone(), definition);
+                }
+            }
+            reduced
+                .as_object_mut()?
+                .insert(key.to_owned(), Value::Object(kept));
+        }
+        Some(reduced)
+    })
+}
+
+/// Whether every object of a reduced schema requires all it lists, which is
+/// what the OpenAI dialects ask of a schema they enforce to the letter.
+#[must_use]
+pub fn requires_everything(schema: &Value) -> bool {
+    match schema {
+        Value::Object(object) => {
+            let listed = object.get("properties").and_then(Value::as_object);
+            let required = object.get("required").and_then(Value::as_array);
+            listed.is_none_or(|listed| {
+                required.is_some_and(|required| required.len() == listed.len())
+                    && listed.values().all(requires_everything)
+            }) && object
+                .iter()
+                .filter(|(key, _)| matches!(key.as_str(), "items" | "anyOf"))
+                .all(|(_, part)| requires_everything(part))
+                && ["$defs", "definitions"].iter().all(|key| {
+                    object
+                        .get(*key)
+                        .and_then(Value::as_object)
+                        .is_none_or(|all| all.values().all(requires_everything))
+                })
+        }
+        Value::Array(parts) => parts.iter().all(requires_everything),
+        _ => true,
+    }
+}
+
+struct Enforced<'a> {
+    root: &'a Value,
+    parts: usize,
+}
+
+impl Enforced<'_> {
+    /// Reduces one part; `trail` holds the definitions it is inside of.
+    fn node(&mut self, schema: &Value, trail: &mut Vec<String>) -> Option<Value> {
+        self.parts = self.parts.saturating_add(1);
+        if self.parts > MAX_ENFORCED_PARTS || trail.len() > MAX_DEPTH {
+            return None;
+        }
+        let schema = schema.as_object()?;
+        let mut out = Map::new();
+        for key in ["title", "description"] {
+            if let Some(text) = schema.get(key).filter(|text| text.is_string()) {
+                out.insert(key.to_owned(), text.clone());
+            }
+        }
+        if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
+            let named = reference
+                .strip_prefix("#/$defs/")
+                .or_else(|| reference.strip_prefix("#/definitions/"))?;
+            if named.contains('/') || trail.iter().any(|inside| inside == reference) {
+                return None;
+            }
+            let target = self.root.pointer(reference.strip_prefix('#')?)?;
+            trail.push(reference.to_owned());
+            let sound = self.node(target, trail).is_some();
+            trail.pop();
+            out.insert("$ref".to_owned(), Value::String(reference.to_owned()));
+            return sound.then_some(Value::Object(out));
+        }
+        let values = schema.get("enum").cloned().or_else(|| {
+            schema
+                .get("const")
+                .map(|only| Value::Array(vec![only.clone()]))
+        });
+        if let Some(values) = values {
+            let plain = |value: &Value| !value.is_object() && !value.is_array();
+            if !values.as_array()?.iter().all(plain) {
+                return None;
+            }
+            if let Some(kind) = schema.get("type") {
+                out.insert("type".to_owned(), kind.clone());
+            }
+            out.insert("enum".to_owned(), values);
+            return Some(Value::Object(out));
+        }
+        let kind = match schema.get("type") {
+            Some(kind) => kind.clone(),
+            None if schema.contains_key("properties") => Value::String("object".to_owned()),
+            None if schema.contains_key("items") => Value::String("array".to_owned()),
+            None => {
+                let choices = schema.get("anyOf").or_else(|| schema.get("oneOf"))?;
+                let choices: Option<Vec<Value>> = choices
+                    .as_array()?
+                    .iter()
+                    .map(|choice| self.node(choice, trail))
+                    .collect();
+                out.insert("anyOf".to_owned(), Value::Array(choices?));
+                return Some(Value::Object(out));
+            }
+        };
+        let is = |name: &str| {
+            kind == name
+                || kind
+                    .as_array()
+                    .is_some_and(|kinds| kinds.iter().any(|kind| kind == name))
+        };
+        let (object, array) = (is("object"), is("array"));
+        out.insert("type".to_owned(), kind.clone());
+        if object {
+            let listed = schema
+                .get("properties")
+                .and_then(Value::as_object)
+                .filter(|listed| !listed.is_empty())?;
+            if schema.contains_key("patternProperties")
+                || schema
+                    .get("additionalProperties")
+                    .is_some_and(Value::is_object)
+            {
+                return None;
+            }
+            let mut properties = Map::new();
+            for (name, property) in listed {
+                properties.insert(name.clone(), self.node(property, trail)?);
+            }
+            let required = schema
+                .get("required")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if !required
+                .iter()
+                .all(|name| name.as_str().is_some_and(|name| listed.contains_key(name)))
+            {
+                return None;
+            }
+            out.insert("properties".to_owned(), Value::Object(properties));
+            out.insert("required".to_owned(), Value::Array(required));
+            out.insert("additionalProperties".to_owned(), Value::Bool(false));
+        }
+        if array {
+            out.insert("items".to_owned(), self.node(schema.get("items")?, trail)?);
+            if schema.get("minItems").and_then(Value::as_u64) == Some(1) {
+                out.insert("minItems".to_owned(), Value::from(1));
+            }
+        }
+        if let Some(format) = schema
+            .get("format")
+            .filter(|format| ENFORCED_FORMATS.iter().any(|known| *format == known))
+        {
+            out.insert("format".to_owned(), format.clone());
+        }
+        Some(Value::Object(out))
+    }
+}
+
 fn walk(node: &mut Value, rules: SchemaRules, strict: bool, depth: usize) {
     if depth > MAX_DEPTH {
         return;
@@ -191,6 +386,72 @@ fn strict_node(node: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_answer_schema_keeps_its_shape_and_loses_what_some_refuse() {
+        let full = serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+                "items": {"type": "array", "minItems": 1, "maxItems": 9, "items": {"$ref": "#/$defs/item"}},
+                "level": {"const": "high", "x-order": 1},
+                "either": {"oneOf": [{"type": "null"}, {"type": "string", "pattern": "^a", "format": "date"}]},
+            },
+            "required": ["items", "level", "either"],
+            "$defs": {
+                "item": {"properties": {"line": {"type": ["integer", "null"], "minimum": 1}}, "required": ["line"]},
+                "unused": {"type": "object"},
+            },
+        });
+        let reduced = enforceable(&full).expect("a shape providers take");
+        assert_eq!(
+            reduced,
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "items": {"type": "array", "items": {"$ref": "#/$defs/item"}, "minItems": 1},
+                    "level": {"enum": ["high"]},
+                    "either": {"anyOf": [{"type": "null"}, {"type": "string", "format": "date"}]},
+                },
+                "required": ["items", "level", "either"],
+                "additionalProperties": false,
+                "$defs": {"item": {
+                    "type": "object",
+                    "properties": {"line": {"type": ["integer", "null"]}},
+                    "required": ["line"],
+                    "additionalProperties": false,
+                }},
+            })
+        );
+        assert!(requires_everything(&reduced));
+        let mut optional = full;
+        optional["$defs"]["item"]["required"] = serde_json::json!([]);
+        assert!(!requires_everything(
+            &enforceable(&optional).expect("reduced")
+        ));
+    }
+
+    #[test]
+    fn a_shape_no_provider_enforces_is_left_to_the_check() {
+        let object = |more: Value| {
+            let mut schema = serde_json::json!({"type": "object", "properties": {"a": more}});
+            schema["$defs"] = serde_json::json!({
+                "tree": {"type": "object", "properties": {"next": {"$ref": "#/$defs/tree"}}},
+            });
+            schema
+        };
+        for schema in [
+            serde_json::json!({"type": "object"}),
+            serde_json::json!({"type": "object", "additionalProperties": {"type": "string"}}),
+            object(serde_json::json!({})),
+            object(serde_json::json!({"type": "array"})),
+            object(serde_json::json!({"$ref": "#"})),
+            object(serde_json::json!({"$ref": "#/$defs/tree"})),
+            object(serde_json::json!({"enum": [{"a": 1}]})),
+        ] {
+            assert_eq!(enforceable(&schema), None, "{schema}");
+        }
+    }
     use serde_json::json;
 
     fn gemini_of(schema: &Value) -> Value {

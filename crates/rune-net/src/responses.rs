@@ -148,6 +148,18 @@ impl Provider for Responses {
         // The output token ceiling is deliberately not sent: the endpoint
         // chooses, and sending one has been rejected by subscription routes.
 
+        if let Some((schema, strict)) = plan.openai_output_schema() {
+            body.insert(
+                "text".to_owned(),
+                serde_json::json!({ "format": {
+                    "type": "json_schema",
+                    "name": crate::provider::OUTPUT_SCHEMA_NAME,
+                    "strict": strict,
+                    "schema": schema,
+                }}),
+            );
+        }
+
         if plan.fast_mode {
             body.insert("service_tier".to_owned(), serde_json::json!("priority"));
         }

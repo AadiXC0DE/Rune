@@ -199,6 +199,19 @@ impl Provider for ChatCompletions {
             );
         }
 
+        if compat.output_schema
+            && let Some((schema, strict)) = plan.openai_output_schema()
+        {
+            body.insert(
+                "response_format".to_owned(),
+                serde_json::json!({ "type": "json_schema", "json_schema": {
+                    "name": crate::provider::OUTPUT_SCHEMA_NAME,
+                    "strict": strict,
+                    "schema": schema,
+                }}),
+            );
+        }
+
         let routing = crate::provider::provider_options(plan);
         if compat.gateway_caching == GatewayCaching::Vercel {
             let mut gateway = match routing {

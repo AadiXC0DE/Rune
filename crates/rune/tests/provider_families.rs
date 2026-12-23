@@ -307,7 +307,7 @@ fn vendor(family: Family, reads: usize) -> RouteServer {
 }
 
 /// Runs `ask` with a picture attached, and returns its result.
-fn ask(family: Family, server: &RouteServer) -> Value {
+fn ask(family: Family, server: &RouteServer, schema: Option<&Value>) -> Value {
     let dir = tempfile::tempdir().expect("profile");
     let work = dir.path().join("work");
     std::fs::create_dir(&work).expect("workspace");
@@ -317,6 +317,11 @@ fn ask(family: Family, server: &RouteServer) -> Value {
             .map(|line| format!("line {line} of file {number}, lorem ipsum"))
             .collect();
         std::fs::write(work.join(format!("f{number}.txt")), lines.join("\n")).expect("file");
+    }
+    let mut extra = Vec::new();
+    if let Some(schema) = schema {
+        std::fs::write(work.join("schema.json"), schema.to_string()).expect("schema");
+        extra = vec!["--output-schema", "schema.json"];
     }
     let output = Command::new(env!("CARGO_BIN_EXE_rune"))
         .isolated_env()
@@ -335,6 +340,7 @@ fn ask(family: Family, server: &RouteServer) -> Value {
         .current_dir(&work)
         .args(["--permission-mode", "full-access"])
         .args(["ask", "--json", "--image", "pixel.png"])
+        .args(extra)
         .arg("read the six files")
         .output()
         .expect("rune runs");
@@ -354,7 +360,7 @@ fn posts(server: &RouteServer) -> Vec<Asked> {
 fn a_conversation_with_an_image_outlives_the_window_in_every_family() {
     for family in FAMILIES {
         let server = vendor(*family, FILES);
-        let result = ask(*family, &server);
+        let result = ask(*family, &server, None);
         let sent = posts(&server);
         let sizes: Vec<usize> = sent.iter().map(|asked| asked.body.len()).collect();
         assert_eq!(
@@ -383,11 +389,68 @@ fn a_conversation_with_an_image_outlives_the_window_in_every_family() {
     }
 }
 
+/// The schema a request asks its answer to match, where its dialect has it.
+fn enforced(wire: Wire, body: &Value) -> Option<Value> {
+    let found = match wire {
+        Wire::Chat => &body["response_format"]["json_schema"]["schema"],
+        Wire::Messages => &body["output_config"]["format"]["schema"],
+        Wire::Responses => &body["text"]["format"]["schema"],
+        Wire::Gemini => &body["generationConfig"]["responseJsonSchema"],
+    };
+    (!found.is_null()).then(|| found.clone())
+}
+
+#[test]
+fn an_answer_schema_reaches_the_providers_that_enforce_one() {
+    let schema = json!({
+        "type": "object",
+        "properties": {"count": {"type": "integer", "minimum": 1}, "why": {"type": "string"}},
+        "required": ["count"],
+    });
+    for family in FAMILIES {
+        let server = {
+            let wire = family.wire;
+            RouteServer::start(move |asked| {
+                if asked.method == "GET" {
+                    Reply::missing()
+                } else {
+                    wire.text(r#"{"count":2}"#)
+                }
+            })
+        };
+        let result = ask(*family, &server, Some(&schema));
+        assert_eq!(result["exit_code"], 0, "{}: {result}", family.model);
+        assert_eq!(result["structured_output"]["count"], 2, "{result}");
+        let body = posts(&server)[0].json();
+        // The bound is not something every provider takes, so Rune alone
+        // checks it, and an object has to be closed.
+        let sent = enforced(family.wire, &body);
+        let expected = json!({
+            "type": "object",
+            "properties": {"count": {"type": "integer"}, "why": {"type": "string"}},
+            "required": ["count"],
+            "additionalProperties": false,
+        });
+        let enforces = family.wire != Wire::Chat || family.preset == "openrouter";
+        assert_eq!(sent, enforces.then_some(expected), "{}", family.model);
+        // Either way the model is told the whole of it.
+        let told = body.to_string();
+        assert!(told.contains(r#"\"minimum\":1"#), "{}", family.model);
+        // An optional field is refused by the strict form of these two.
+        for strict in [
+            &body["text"]["format"]["strict"],
+            &body["response_format"]["json_schema"]["strict"],
+        ] {
+            assert_ne!(*strict, json!(true), "{}", family.model);
+        }
+    }
+}
+
 #[test]
 fn an_image_reaches_every_family_that_sees_in_its_own_form() {
     for family in FAMILIES {
         let server = vendor(*family, 0);
-        let result = ask(*family, &server);
+        let result = ask(*family, &server, None);
         assert_eq!(
             result["final_output"], "All read.",
             "{}: {result}",

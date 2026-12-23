@@ -514,6 +514,12 @@ pub trait Host {
         None
     }
 
+    /// Called last when a turn is about to end by itself. A note asks the
+    /// model to write its final text again. The default takes any text.
+    fn answer_note(&self, _text: &str) -> Option<String> {
+        None
+    }
+
     /// Called after earlier turns were replaced, before the request is rebuilt.
     ///
     /// The report carries the summary request's usage, which no other path
@@ -1715,6 +1721,10 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                     );
                     continue;
                 }
+                if let Some(note) = host.answer_note(&text) {
+                    push_user_note(history, host, "output_schema", &note);
+                    continue;
+                }
             }
             let reason = if host.objective_tokens_remaining() == Some(0) {
                 StopReason::ObjectiveBudget
@@ -2322,6 +2332,8 @@ fn stream_with_retry(
         if let Some(text) = extra_user {
             plan.messages.push(Message::user(text));
             plan.tool_choice = ToolChoice::None;
+            // The schema is of the turn's answer, not of what is asked here.
+            plan.output_schema = None;
         }
         if let Some(effort) = effort_override {
             plan.effort = effort;

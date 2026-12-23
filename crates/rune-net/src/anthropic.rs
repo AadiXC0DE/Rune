@@ -164,6 +164,15 @@ impl Provider for Anthropic {
             );
         }
 
+        // Other models behind this dialect are not known to take one.
+        if let Some(schema) = &plan.output_schema
+            && plan.traits.family == crate::compat::Family::Claude
+        {
+            body.entry("output_config")
+                .or_insert_with(|| serde_json::json!({}))["format"] =
+                serde_json::json!({ "type": "json_schema", "schema": schema.as_ref() });
+        }
+
         if !plan.instructions.is_empty() {
             let blocks = plan
                 .system_blocks()

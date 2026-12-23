@@ -282,6 +282,9 @@ pub struct EndpointCompat {
     pub gateway_caching: GatewayCaching,
     /// Whether the usage report states what the gateway charged.
     pub billed_cost: bool,
+    /// Whether an answer's schema is sent as `response_format`. Many servers
+    /// cannot enforce one beside tools: they refuse it, or never call a tool.
+    pub output_schema: bool,
 }
 
 impl Default for EndpointCompat {
@@ -308,12 +311,13 @@ impl Default for EndpointCompat {
             thinking_tags: true,
             gateway_caching: GatewayCaching::None,
             billed_cost: false,
+            output_schema: false,
         }
     }
 }
 
 /// The names of the endpoint settings, in declaration order.
-const ENDPOINT_FIELDS: [&str; 21] = [
+const ENDPOINT_FIELDS: [&str; 22] = [
     "max_tokens_field",
     "system_role",
     "stream_usage",
@@ -335,12 +339,13 @@ const ENDPOINT_FIELDS: [&str; 21] = [
     "thinking_tags",
     "gateway_caching",
     "billed_cost",
+    "output_schema",
 ];
 
 impl EndpointCompat {
     /// Returns each setting's name and value, in declaration order.
     #[must_use]
-    pub fn fields(&self) -> [(&'static str, String); 21] {
+    pub fn fields(&self) -> [(&'static str, String); 22] {
         let values = [
             self.max_tokens_field.as_str().to_owned(),
             self.system_role.as_str().to_owned(),
@@ -363,6 +368,7 @@ impl EndpointCompat {
             self.thinking_tags.to_string(),
             self.gateway_caching.as_str().to_owned(),
             self.billed_cost.to_string(),
+            self.output_schema.to_string(),
         ];
         let mut values = values.into_iter();
         ENDPOINT_FIELDS.map(|name| (name, values.next().unwrap_or_default()))
@@ -401,6 +407,7 @@ impl EndpointCompat {
             "thinking_tags" => set_flag(&mut self.thinking_tags, value),
             "gateway_caching" => set_named(&mut self.gateway_caching, value),
             "billed_cost" => set_flag(&mut self.billed_cost, value),
+            "output_schema" => set_flag(&mut self.output_schema, value),
             _ => return None,
         })
     }
@@ -585,6 +592,7 @@ fn openai(compat: &mut EndpointCompat) {
     compat.tool_call_id = CallIdShape::Max40;
     compat.prompt_cache_key = true;
     compat.thinking_tags = false;
+    compat.output_schema = true;
 }
 
 fn deepseek(compat: &mut EndpointCompat) {
@@ -598,6 +606,7 @@ fn openrouter(compat: &mut EndpointCompat) {
     compat.reasoning_replay = ReasoningReplay::ReasoningDetails;
     compat.prompt_cache_key = true;
     compat.billed_cost = true;
+    compat.output_schema = true;
 }
 
 fn opencode(compat: &mut EndpointCompat) {
@@ -608,6 +617,7 @@ fn opencode(compat: &mut EndpointCompat) {
 /// when it is asked to, and one switch covers them all.
 fn vercel(compat: &mut EndpointCompat) {
     compat.gateway_caching = GatewayCaching::Vercel;
+    compat.output_schema = true;
 }
 
 fn anthropic_markers(compat: &mut EndpointCompat) {
@@ -634,8 +644,9 @@ fn minimax(compat: &mut EndpointCompat) {
     compat.reasoning_replay = ReasoningReplay::AsObserved;
 }
 
-fn cache_key(compat: &mut EndpointCompat) {
+fn xai(compat: &mut EndpointCompat) {
     compat.prompt_cache_key = true;
+    compat.output_schema = true;
 }
 
 fn qwen(compat: &mut EndpointCompat) {
@@ -729,8 +740,8 @@ const ENDPOINT_RULES: &[EndpointRule] = &[
     on(Key::Host("api.moonshot.cn"), moonshot),
     on(Key::Preset("minimax"), minimax),
     on(Key::Host("api.minimax.io"), minimax),
-    on(Key::Preset("xai"), cache_key),
-    on(Key::Host("api.x.ai"), cache_key),
+    on(Key::Preset("xai"), xai),
+    on(Key::Host("api.x.ai"), xai),
     on(
         Key::Host("generativelanguage.googleapis.com"),
         gemini_schemas,
@@ -1708,6 +1719,13 @@ mod tests {
         ("openrouter", ROUTER, "qwen/qwen3-max", "gateway_caching", "none"),
         ("chat_completions", Some("https://ai-gateway.vercel.sh/v1"), "zai/glm-5.3", "gateway_caching", "vercel"),
         ("vercel", None, "zai/glm-5.3", "billed_cost", "false"),
+        ("vercel", None, "zai/glm-5.3", "output_schema", "true"),
+        ("openrouter", None, "zai/glm-5.3", "output_schema", "true"),
+        ("xai", None, "grok-5", "output_schema", "true"),
+        ("chat_completions", OPENAI, "gpt-5", "output_schema", "true"),
+        // It would keep the model from calling a tool, or is refused beside one.
+        ("ollama", None, "qwen3-coder", "output_schema", "false"),
+        ("deepseek", None, "deepseek-flash", "output_schema", "false"),
         ("opencode-go", None, "kimi-k3", "billed_cost", "true"),
         ("chat_completions", ROUTER, "deepseek/deepseek-flash", "cache_control", "none"),
         ("zai", None, "glm-5", "thinking_format", "zai"),
@@ -2014,7 +2032,7 @@ mod tests {
             .collect();
         let named: Vec<&str> = resolution.applied.iter().map(|entry| entry.field).collect();
         assert_eq!(named, expected);
-        assert_eq!(resolution.compat_rows().len(), 21);
+        assert_eq!(resolution.compat_rows().len(), 22);
         assert_eq!(resolution.trait_rows().len(), 9);
         assert!(
             resolution

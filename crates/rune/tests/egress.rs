@@ -86,6 +86,7 @@ fn send(endpoint: &Endpoint, dialect: &dyn Dialect) -> Result<(), rune_core::err
         origin: String::new(),
         cache_markers: rune_net::provider::MarkerPolicy::Full,
         stable_instructions_len: 0,
+        output_schema: None,
     };
     rune_net::transport::stream_completion(
         &rune_net::transport::agent(),

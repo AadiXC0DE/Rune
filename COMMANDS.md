@@ -46,6 +46,8 @@ Run one bounded turn without an interactive session
 |---|---|
 | `--json` | Print one JSON object instead of Markdown. |
 | `--jsonl` | Stream bounded JSONL events (takes precedence over --json); the records are listed in REFERENCE.md under Headless runs. |
+| `--output-schema <file>` | Make the final answer JSON that matches this JSON Schema. The provider enforces it where it can and Rune checks it either way, asking once more if it does not match. An answer that still does not match exits 4. |
+| `--output-file <path>` | Also write the final answer to this file. |
 | `--no-save` | Do not create a session. |
 | `--resume <id>` | Send the prompt to this saved session as its next message. `last` is the latest session in this workspace; a session open elsewhere is refused. |
 | `--continue` | Same as `--resume last`. Also -c. |
@@ -64,6 +66,7 @@ Exit status:
   0    the model finished (stop_reason end_turn)
   1    the run failed: provider_error, refused, content_filter, stalled, or an error before the first request
   3    a limit ended the run and its output is usable: max_model_turns, max_output_tokens, time_limit, spend_limit, objective_token_budget
+  4    the answer does not match --output-schema
   130  interrupted by SIGINT
   143  stopped by SIGTERM or SIGHUP
 ```

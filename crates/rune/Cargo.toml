@@ -34,6 +34,8 @@ toml.workspace = true
 jiff.workspace = true
 sha2.workspace = true
 flate2.workspace = true
+# Checks the `pattern` of an answer's schema; the search tool links it already.
+regex.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 signal-hook.workspace = true

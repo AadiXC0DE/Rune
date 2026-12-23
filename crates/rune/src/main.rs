@@ -45,6 +45,7 @@ mod mcp;
 mod mcp_edit;
 mod mcp_oauth;
 mod model_limits;
+mod output_schema;
 mod path_completion;
 mod permissions;
 mod project_trust;
@@ -811,6 +812,11 @@ fn run_ask(
         judge,
         context_report,
         checkpoints,
+        output_schema: launch
+            .flag("--output-schema")
+            .map(|path| output_schema::OutputSchema::read(Utf8Path::new(path)))
+            .transpose()?,
+        output_file: launch.flag("--output-file").map(Utf8PathBuf::from),
         images: launch
             .flags
             .iter()
@@ -940,6 +946,8 @@ fn run_review(
         images: Vec::new(),
         continue_turn: None,
         resume: None,
+        output_schema: None,
+        output_file: None,
     };
 
     match ask::run(settings, paths, &options) {

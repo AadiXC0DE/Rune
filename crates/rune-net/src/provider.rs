@@ -90,7 +90,13 @@ pub struct RequestPlan {
     /// Leading bytes of `instructions` that are the same in every workspace;
     /// zero when the instructions are not split.
     pub stable_instructions_len: usize,
+    /// The schema the text of the answer has to match, reduced by
+    /// [`crate::schema::enforceable`], sent where the dialect can enforce one.
+    pub output_schema: Option<std::sync::Arc<serde_json::Value>>,
 }
+
+/// The name an answer's schema is sent under, where a dialect wants one.
+pub const OUTPUT_SCHEMA_NAME: &str = "answer";
 
 /// Which cache markers a dialect that places them may add.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -132,7 +138,18 @@ impl RequestPlan {
             origin: String::new(),
             cache_markers: MarkerPolicy::Full,
             stable_instructions_len: 0,
+            output_schema: None,
         }
+    }
+
+    /// The answer's schema for the OpenAI dialects, which take an object only,
+    /// and whether they can enforce it to the letter.
+    #[must_use]
+    pub fn openai_output_schema(&self) -> Option<(&serde_json::Value, bool)> {
+        self.output_schema
+            .as_deref()
+            .filter(|schema| schema.get("type").is_some_and(|kind| kind == "object"))
+            .map(|schema| (schema, crate::schema::requires_everything(schema)))
     }
 
     /// Returns the instructions as one block, or as a workspace-independent
@@ -772,6 +789,7 @@ mod routing_tests {
             origin: String::new(),
             cache_markers: MarkerPolicy::Full,
             stable_instructions_len: 0,
+            output_schema: None,
         }
     }
 
