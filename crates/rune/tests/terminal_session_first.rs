@@ -130,6 +130,21 @@ fn a_refused_key_is_asked_for_again_and_never_saved() {
 }
 
 #[test]
+fn a_refused_key_never_becomes_the_model() {
+    scenario("refused-command");
+}
+
+#[test]
+fn a_refused_variable_is_replaced_by_another_key_for_good() {
+    scenario("variable");
+}
+
+#[test]
+fn a_typed_address_gets_the_openai_key_only_after_a_yes() {
+    scenario("stranger");
+}
+
+#[test]
 fn the_numbered_questions_start_by_themselves_and_keep_a_message() {
     scenario("accessible");
 }

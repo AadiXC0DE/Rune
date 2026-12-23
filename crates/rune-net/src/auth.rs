@@ -108,6 +108,10 @@ impl fmt::Debug for Credential {
 struct StoredEntry {
     /// The credential value.
     value: String,
+    /// The variables this key is used in place of, where the user gave it
+    /// because what they hold is not what the provider takes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    instead_of: Vec<String>,
 }
 
 /// The profile credential file.
@@ -180,6 +184,17 @@ fn write_file(paths: &Paths, file: &StoredFile) -> Result<()> {
 /// entire read/modify/write operation so concurrent updates are preserved.
 /// Serialized files above the reader's size cap are rejected before writing.
 pub fn store(paths: &Paths, provider: &str, value: &str) -> Result<()> {
+    store_instead_of(paths, provider, value, &[])
+}
+
+/// [`store`] for a key that is used even while one of `variables` is exported,
+/// until it is removed or stored again.
+pub fn store_instead_of(
+    paths: &Paths,
+    provider: &str,
+    value: &str,
+    variables: &[&str],
+) -> Result<()> {
     if value.is_empty() {
         return Err(RuneError::invalid_field("credential", "must not be empty"));
     }
@@ -199,6 +214,7 @@ pub fn store(paths: &Paths, provider: &str, value: &str) -> Result<()> {
         provider.to_owned(),
         StoredEntry {
             value: value.to_owned(),
+            instead_of: variables.iter().map(|name| (*name).to_owned()).collect(),
         },
     );
 
@@ -244,13 +260,56 @@ fn from_file(paths: &Paths, provider: &str) -> Result<Option<Credential>> {
         .map(|entry| Credential::new(entry.value.clone(), CredentialSource::ProfileFile)))
 }
 
+/// The variables a provider's stored key is used in place of. A file that
+/// cannot be read overrules nothing, so an exported key works without it.
+#[must_use]
+pub fn overruled(paths: &Paths, provider: &str) -> Vec<String> {
+    read_file(paths)
+        .ok()
+        .flatten()
+        .and_then(|mut file| file.entries.remove(provider))
+        .map(|entry| entry.instead_of)
+        .unwrap_or_default()
+}
+
 /// Reads a credential from an environment variable.
-fn from_env(name: &str) -> Option<Credential> {
+#[must_use]
+pub fn from_env(name: &str) -> Option<Credential> {
     let value = std::env::var(name).ok()?;
     if value.trim().is_empty() {
         return None;
     }
     Some(Credential::new(value, CredentialSource::Environment))
+}
+
+/// The variable a provider's key is read from now, and the key in it: the one
+/// the configuration names, or else one of the provider's own.
+#[must_use]
+pub fn exported(
+    paths: &Paths,
+    provider: &str,
+    configured_variable: Option<&str>,
+) -> Option<(String, Credential)> {
+    exported_unless(&overruled(paths, provider), provider, configured_variable)
+}
+
+fn exported_unless(
+    overruled: &[String],
+    provider: &str,
+    configured_variable: Option<&str>,
+) -> Option<(String, Credential)> {
+    let own = default_variables(provider)
+        .iter()
+        .map(|name| (*name, CredentialSource::Environment));
+    configured_variable
+        .map(|name| (name, CredentialSource::ConfiguredVariable))
+        .into_iter()
+        .chain(own)
+        .filter(|(name, _)| !overruled.iter().any(|other| other == name))
+        .find_map(|(name, source)| {
+            let found = from_env(name)?;
+            Some((name.to_owned(), Credential::new(found.expose(), source)))
+        })
 }
 
 /// Well-known environment variables for a provider.
@@ -438,25 +497,19 @@ pub fn remove_from_system_store(_provider: &str) -> bool {
 ///
 /// The order is fixed and documented: a variable named by the configuration,
 /// then a well-known variable for the provider, then the platform store, then
-/// the profile file.
+/// the profile file. A key stored with [`store_instead_of`] comes before the
+/// variables it names and before the platform store.
 pub fn resolve(
     paths: &Paths,
     provider: &str,
     configured_variable: Option<&str>,
 ) -> Result<Option<Credential>> {
-    if let Some(name) = configured_variable
-        && let Some(credential) = from_env(name)
-    {
-        return Ok(Some(Credential::new(
-            credential.expose(),
-            CredentialSource::ConfiguredVariable,
-        )));
+    let overruled = overruled(paths, provider);
+    if let Some((_, credential)) = exported_unless(&overruled, provider, configured_variable) {
+        return Ok(Some(credential));
     }
-
-    for name in default_variables(provider) {
-        if let Some(credential) = from_env(name) {
-            return Ok(Some(credential));
-        }
+    if !overruled.is_empty() {
+        return from_file(paths, provider);
     }
 
     // A credential an earlier build stored under the generic name it gave

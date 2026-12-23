@@ -314,12 +314,36 @@ list, for example because the key may not read it, the connection starts on the
 preset's default and says so. A server with no preset default, such as
 `chat_completions` or a local one, starts on its only model or asks which one.
 
+A key the provider refuses is not a connection. In a terminal Rune asks for another
+one; elsewhere `rune connect` says what to do and exits 1. Nothing is saved until a key
+was accepted. A key that is known and may not list the models is not a refusal.
+
 If nothing answers at the address, `rune connect` says so, saves nothing and
 exits 1. `rune --offline connect NAME` saves the connection without checking it. A
 name that is not a preset is refused with the closest ones suggested; use
 `chat_completions` for any other OpenAI-compatible service. With `--json` the
 report also carries `checked` (whether the endpoint answered) and, when there is
 something to say about the choice, `note`.
+
+An exported key is used before a stored one, until it is refused and you give another
+in its place, in `rune connect` or with `/connect NAME`. The stored key is then used for
+that provider while the variable is still set, in every session and run, and
+`rune auth` says so. `rune auth logout NAME` removes it and goes back to the variable.
+`--key-env VARIABLE` names the variable to read the key from, and keeps it as
+`api_key_env`.
+
+`OPENAI_API_KEY` is exported for many programs, so Rune asks before it sends that key to
+an address you type that is not OpenAI's:
+
+```sh
+rune connect chat_completions --url https://gateway.example/v1
+rune connect chat_completions --url https://gateway.example/v1 --key-env OPENAI_API_KEY
+```
+
+The first asks, and remembers a yes for that host. After a no it asks for the service's
+own key and never uses the variable there. The second is the answer for a script, which
+is refused otherwise. An address in the configuration, in `RUNE_BASE_URL`, or one you
+connected before is used with the exported key as it is, without a question.
 
 ### Continue with ChatGPT
 
@@ -895,7 +919,8 @@ Any other OpenAI-compatible service or self-hosted gateway is reached with
 `base_url` in the user config, then run `rune connect` with that name. A
 credential is read from the provider's own variable when it is already exported
 (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENCODE_API_KEY`), and pasted
-otherwise.
+otherwise. For a server on this machine `localhost:11434` is enough of an address: it
+stands for `http://localhost:11434/v1`.
 
 `gemini` (alias `google`) uses the native
 [Generate Content API](https://ai.google.dev/api/generate-content) at

@@ -3565,10 +3565,10 @@ fn doctor_reports_a_refused_key() {
             .is_some_and(|detail| detail.contains("refused the key from $RUNE_DOCTOR_TEST_KEY")),
         "{report}"
     );
-    // The key is exported, and an exported key wins over a stored one.
+    // A key given in its place is used from then on, so nothing has to be unset.
     assert_eq!(
         provider["hint"],
-        "correct $RUNE_DOCTOR_TEST_KEY, or unset it and run rune connect"
+        "correct $RUNE_DOCTOR_TEST_KEY, or run rune connect and give another key"
     );
     let _ = std::net::TcpStream::connect(("127.0.0.1", port))
         .and_then(|mut stream| stream.write_all(b"GET / HTTP/1.1\r\nx-stop: 1\r\n\r\n"));

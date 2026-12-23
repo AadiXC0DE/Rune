@@ -255,7 +255,7 @@ pub fn configured(paths: &Paths) -> Option<(Service, Credential)> {
         })
         .or_else(|| {
             Service::ALL.into_iter().find_map(|service| {
-                let key = exported(service)?;
+                let key = exported(paths, service)?;
                 Some((service, Credential::new(key, CredentialSource::Environment)))
             })
         })?;
@@ -263,9 +263,8 @@ pub fn configured(paths: &Paths) -> Option<(Service, Credential)> {
     Some(found)
 }
 
-fn exported(service: Service) -> Option<String> {
-    crate::provider_setup::environment_credential(service.name(), None)
-        .map(|key| key.trim().to_owned())
+fn exported(paths: &Paths, service: Service) -> Option<String> {
+    auth::exported(paths, service.name(), None).map(|(_, key)| key.expose().trim().to_owned())
 }
 
 /// The stored key `rune auth logout [name]` removes: that of the provider in
@@ -328,7 +327,7 @@ pub fn connect(
     json: bool,
 ) -> Result<()> {
     let (name, label) = (service.name(), service.label());
-    let key = match exported(service) {
+    let key = match exported(paths, service) {
         Some(key) => key,
         None if json => auth::resolve(paths, name, None)?
             .ok_or_else(|| auth::missing_credential_error(name, None))?

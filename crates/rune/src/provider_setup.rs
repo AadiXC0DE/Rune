@@ -202,15 +202,21 @@ pub struct Ready {
 }
 
 /// Finds the providers whose key is exported, then the local model servers
-/// that are running, each in table order.
+/// that are running, each in table order. A variable the user gave another key
+/// in place of does not count.
 ///
 /// Nothing is sent to anyone: a key is only looked for, and a local server is
 /// recognised by accepting a connection at its usual address.
-pub fn ready_connections() -> Vec<Ready> {
-    let set = |name: &str| std::env::var(name).is_ok_and(|value| !value.trim().is_empty());
-    ready_among(&set, &|url| {
+pub fn ready_connections(paths: &Paths) -> Vec<Ready> {
+    let set = |name: &str| auth::from_env(name).is_some();
+    let mut ready = ready_among(&set, &|url| {
         rune_net::transport::is_listening(url, LOCAL_SERVER_WAIT)
-    })
+    });
+    ready.retain(|found| {
+        found.entry.key_variable.is_none()
+            || auth::exported(paths, found.entry.name, None).is_some()
+    });
+    ready
 }
 
 /// [`ready_connections`] over the given ways to look.
@@ -250,7 +256,10 @@ fn ready_among(set: &dyn Fn(&str) -> bool, running: &(dyn Fn(&str) -> bool + Syn
             if answer.join().unwrap_or(false) {
                 ready.push(Ready {
                     entry,
-                    because: format!("a server is running at {}", authority(url)),
+                    because: format!(
+                        "a server is running at {}",
+                        rune_net::transport::authority(url)
+                    ),
                 });
             }
         }
@@ -258,10 +267,23 @@ fn ready_among(set: &dyn Fn(&str) -> bool, running: &(dyn Fn(&str) -> bool + Syn
     ready
 }
 
-/// Returns the host and port of a URL.
-fn authority(url: &str) -> &str {
-    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
-    rest.split('/').next().unwrap_or(rest)
+/// The address a user typed, with what may be left out for a server on this
+/// machine: `localhost:11434` is `http://localhost:11434/v1`.
+#[must_use]
+pub fn typed_address(typed: &str) -> String {
+    let typed = typed.trim().trim_end_matches('/');
+    if typed.contains("://") {
+        return typed.to_owned();
+    }
+    let local = format!("http://{typed}");
+    if !rune_net::transport::is_loopback_url(&local) {
+        return typed.to_owned();
+    }
+    if typed.contains('/') {
+        local
+    } else {
+        format!("{local}/v1")
+    }
 }
 
 /// What the user is told before, and whenever they look at, a connection over
@@ -271,24 +293,6 @@ pub fn plain_http_warning(host: &str) -> String {
     format!(
         "requests to {host} are not encrypted: your key, your code and the answers can be read and changed by anyone on that network"
     )
-}
-
-/// Reads a credential from the environment for a provider.
-///
-/// Only the variables a provider actually uses are consulted, so a stray
-/// variable for a different provider is not picked up as this one's credential.
-fn credential_from_environment(provider: &str, configured: Option<&str>) -> Option<String> {
-    let names = configured
-        .into_iter()
-        .chain(auth::default_variables(provider).iter().copied());
-    for name in names {
-        if let Ok(value) = std::env::var(name)
-            && !value.trim().is_empty()
-        {
-            return Some(value);
-        }
-    }
-    None
 }
 
 /// Writes one key into the user configuration.
@@ -378,13 +382,23 @@ pub struct Selection {
 /// value is refused rather than stored, because a stored empty credential reads
 /// back as configured and then fails at the endpoint.
 pub fn connect(paths: &Paths, provider: &str, value: &str) -> Result<()> {
+    connect_instead_of(paths, provider, value, &[])
+}
+
+/// [`connect`] with a key that is used even while one of `variables` is set.
+pub fn connect_instead_of(
+    paths: &Paths,
+    provider: &str,
+    value: &str,
+    variables: &[&str],
+) -> Result<()> {
     if value.trim().is_empty() {
         return Err(
             RuneError::invalid_field("credential", "a credential cannot be empty")
                 .with_hint("pass the value the provider issued, or leave it unset"),
         );
     }
-    auth::store(paths, provider, value.trim())
+    auth::store_instead_of(paths, provider, value.trim(), variables)
 }
 
 /// Removes a stored credential.
@@ -437,8 +451,11 @@ fn credential_text(settings: &Settings, paths: &Paths) -> String {
         .map_or_else(
             || "not set".to_owned(),
             |credential| {
+                let instead = crate::connect_flow::set_and_overruled(paths, &provider)
+                    .map(|variable| format!(", instead of {variable}"))
+                    .unwrap_or_default();
                 format!(
-                    "set ({} characters, from {})",
+                    "set ({} characters, from {}{instead})",
                     credential.len(),
                     source_name(credential.source())
                 )
@@ -726,7 +743,10 @@ fn list_endpoint(
 pub enum Answer {
     /// It listed them.
     Listed(Catalog),
-    /// It answered, but not with a list: it refused the request, or has none.
+    /// It refused the key, or asked for one where none was sent.
+    Refused(RuneError),
+    /// It answered, but not with a list: this key may not have it, or there is
+    /// none.
     Unlisted(RuneError),
     /// Nothing answered at its address.
     Silent(RuneError),
@@ -770,6 +790,7 @@ pub fn ask_for_models(
         {
             Answer::Silent(err.to_rune_error())
         }
+        Err(err) if err.refuses_key() => Answer::Refused(err.to_rune_error()),
         Err(err) => Answer::Unlisted(err.to_rune_error()),
     })
 }
@@ -1279,15 +1300,6 @@ pub fn resolve_endpoint(provider: &Provider, configured: Option<&str>) -> Result
     Ok(url)
 }
 
-/// Returns a credential from the environment, when one is present.
-///
-/// Present so a test can exercise the resolution without mutating the real
-/// environment of the test runner.
-#[must_use]
-pub fn environment_credential(provider: &str, configured: Option<&str>) -> Option<String> {
-    credential_from_environment(provider, configured)
-}
-
 /// The connected provider's own `head_timeout_ms`, from its `[providers.<name>]`
 /// table.
 #[must_use]
@@ -1310,6 +1322,23 @@ mod tests {
             provider: rune_core::config::parse_provider(provider),
             offline: true,
             ..Settings::default()
+        }
+    }
+
+    #[test]
+    fn an_address_on_this_machine_may_leave_out_what_is_always_the_same() {
+        for (typed, address) in [
+            ("localhost:11434", "http://localhost:11434/v1"),
+            (" 127.0.0.1:8080/ ", "http://127.0.0.1:8080/v1"),
+            ("[::1]:8000", "http://[::1]:8000/v1"),
+            ("localhost:4000/api", "http://localhost:4000/api"),
+            ("http://localhost:4000", "http://localhost:4000"),
+            ("https://host.example/v1/", "https://host.example/v1"),
+            // Anywhere else plain HTTP is never assumed.
+            ("host.example/v1", "host.example/v1"),
+            ("192.168.1.20:11434", "192.168.1.20:11434"),
+        ] {
+            assert_eq!(typed_address(typed), address, "{typed}");
         }
     }
 

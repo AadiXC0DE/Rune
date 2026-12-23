@@ -35,7 +35,7 @@ pub(super) fn ask(
         })?;
         let refused = match answer {
             None => return Ok(Err(None)),
-            Some(Ok(Answer::Unlisted(err)) | Err(err)) => err,
+            Some(Ok(Answer::Refused(err) | Answer::Unlisted(err)) | Err(err)) => err,
             Some(Ok(answer)) => return Ok(Ok((None, Some(answer)))),
         };
         if signed_in || !crate::chatgpt::needs_sign_in(&refused) {

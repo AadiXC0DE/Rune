@@ -123,7 +123,7 @@ pub fn models(paths: &Paths, settings: &Settings, mut ask: bool) -> Result<Optio
             provider_setup::ask_for_models(settings, Some(&token), connect_flow::LISTING_WAIT)
         });
         let refused = match answer {
-            Ok(Answer::Unlisted(err)) | Err(err) => err,
+            Ok(Answer::Refused(err) | Answer::Unlisted(err)) | Err(err) => err,
             Ok(answer) => return Ok(Some(answer)),
         };
         if !ask || !needs_sign_in(&refused) {

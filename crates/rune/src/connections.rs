@@ -34,6 +34,9 @@ pub struct Connections {
     /// Newest first.
     #[serde(default)]
     used: Vec<Used>,
+    /// Hosts besides OpenAI's that the user said may have its exported key.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    key_hosts: Vec<String>,
 }
 
 impl Default for Connections {
@@ -42,6 +45,7 @@ impl Default for Connections {
             version: VERSION,
             providers: BTreeMap::new(),
             used: Vec::new(),
+            key_hosts: Vec::new(),
         }
     }
 }
@@ -114,6 +118,19 @@ impl Connections {
     #[must_use]
     pub fn used(&self) -> &[Used] {
         &self.used
+    }
+
+    /// Whether the user said that a host may have the exported key of OpenAI.
+    #[must_use]
+    pub fn may_have_key(&self, host: &str) -> bool {
+        self.key_hosts.iter().any(|known| known == host)
+    }
+
+    /// The address the user connected a provider at last.
+    #[must_use]
+    pub fn address(&self, provider: &str) -> Option<&str> {
+        let known = self.providers.get(provider)?;
+        known.base_url.as_deref().filter(|_| !known.for_one_run)
     }
 
     /// Whether a provider was connected before.
@@ -344,6 +361,15 @@ pub fn remember(paths: &Paths, settings: &Settings) {
             connections.used.retain(|earlier| *earlier != used);
             connections.used.insert(0, used);
             connections.used.truncate(MAX_USED);
+        }
+    });
+}
+
+/// Remembers that a host may have the exported key of OpenAI.
+pub fn allow_key(paths: &Paths, host: &str) {
+    change(paths, |connections| {
+        if !connections.may_have_key(host) {
+            connections.key_hosts.push(host.to_owned());
         }
     });
 }

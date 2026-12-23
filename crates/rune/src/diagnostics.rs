@@ -216,7 +216,7 @@ fn run_with(
                 .collect()
         })
     });
-    checks.push(listing_check(settings, listed.as_ref()));
+    checks.push(listing_check(settings, paths, listed.as_ref()));
     checks.push(check_limits(settings));
     checks.extend(reviewer_check(settings, ids.as_deref()));
     let sandbox = check_sandbox(settings);
@@ -386,6 +386,7 @@ fn check_terminal() -> Check {
 /// model. `listed` is the model list request, when one was made.
 fn listing_check(
     settings: &Settings,
+    paths: &Paths,
     listed: Option<&rune_core::error::Result<rune_net::catalog::Catalog>>,
 ) -> Check {
     if !settings.provider.is_configured() {
@@ -414,7 +415,7 @@ fn listing_check(
                 .with_hint(err.hint().unwrap_or("run rune connect"))
         }
         Err(err) if err.detail().observed.as_deref() == Some("http 401") => {
-            let (source, hint) = key_source(settings);
+            let (source, hint) = key_source(settings, paths);
             Check::fail(
                 "provider",
                 err.code(),
@@ -470,29 +471,23 @@ fn answered(err: &rune_core::error::RuneError) -> bool {
 
 /// Where the key in use comes from, and what to do when it is refused.
 ///
-/// An exported key wins over a stored one, so storing another would change
-/// nothing while the variable is set.
-fn key_source(settings: &Settings) -> (String, String) {
+/// An exported key wins over a stored one until another is given in its place.
+fn key_source(settings: &Settings, paths: &Paths) -> (String, String) {
     if crate::chatgpt::signs_in(settings.provider.as_str()) {
         return (
             "your ChatGPT sign-in".to_owned(),
             "run rune connect chatgpt to sign in again".to_owned(),
         );
     }
-    let exported = settings
-        .api_key_env
-        .as_deref()
-        .into_iter()
-        .chain(
-            rune_net::auth::default_variables(settings.provider.as_str())
-                .iter()
-                .copied(),
-        )
-        .find(|name| std::env::var(name).is_ok_and(|value| !value.trim().is_empty()));
+    let exported = rune_net::auth::exported(
+        paths,
+        settings.provider.as_str(),
+        settings.api_key_env.as_deref(),
+    );
     match exported {
-        Some(name) => (
+        Some((name, _)) => (
             format!("the key from ${name}"),
-            format!("correct ${name}, or unset it and run rune connect"),
+            format!("correct ${name}, or run rune connect and give another key"),
         ),
         None => (
             "the key from the stored credential".to_owned(),
@@ -1495,7 +1490,7 @@ mod tests {
     #[test]
     fn an_unconfigured_provider_is_a_problem() {
         let settings = config::load(None, None, &EnvironmentOverrides::default());
-        let check = listing_check(&settings, None);
+        let check = listing_check(&settings, &Paths::from_process(), None);
         assert_eq!(check.outcome, Outcome::Fail);
         assert_eq!(check.code, Some(ErrorCode::AuthenticationRequired));
         assert!(
@@ -1513,7 +1508,7 @@ mod tests {
             provider: config::Provider::Anthropic,
             ..Settings::default()
         };
-        let check = listing_check(&settings, None);
+        let check = listing_check(&settings, &Paths::from_process(), None);
         assert_eq!(check.outcome, Outcome::Warn);
         assert!(check.hint.is_some());
     }

@@ -248,6 +248,13 @@ impl NetError {
         }
     }
 
+    /// Whether the endpoint refused the key itself. A key it knows and does not
+    /// allow what was asked, such as listing models, may do for everything else.
+    #[must_use]
+    pub fn refuses_key(&self) -> bool {
+        self.kind == FailureKind::Unauthorized && self.hint() != Some(FORBIDDEN_HINT)
+    }
+
     /// Attaches the HTTP status.
     #[must_use]
     pub const fn with_status(mut self, status: u16) -> Self {
@@ -1717,6 +1724,9 @@ mod tests {
             assert_eq!(error.kind(), kind, "{name}: {error}");
             assert_eq!(error.hint(), Some(hint), "{name}");
             assert!(!error.is_retryable(), "{name}");
+            // Another key helps only where this one was refused or missing.
+            let another = matches!(next, Next::StoreKey | Next::FixKey);
+            assert_eq!(error.refuses_key(), another, "{name}");
         }
     }
 

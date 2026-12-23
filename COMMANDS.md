@@ -142,7 +142,7 @@ Measure the configured model and harness on coding tasks
 | `--jobs <n>` | Run this many tasks at once, 1 to 16. |
 | `--logs <dir>` | Keep each run's stderr and JSON report in this directory. |
 | `--json` | Print one JSON object with every run and the summary. |
-### `rune connect [<name> | brave | tavily] [--url <url>] [--plain-http] [--new-account] [--json]`
+### `rune connect [<name> | brave | tavily] [--url <url>] [--key-env <name>] [--plain-http] [--new-account] [--json]`
 
 Connect a model provider, choosing from a list
 
@@ -155,6 +155,7 @@ Aliases:
 | Flag | Description |
 |---|---|
 | `--url <url>` | Address of the server, with its version path, as in http://127.0.0.1:8000/v1. |
+| `--key-env <name>` | Variable the key is read from, now and later. Says that the key in it is for this address. |
 | `--plain-http` | Accept an http:// address on your own network. Your key and your code are then sent unencrypted. |
 | `--new-account` | With chatgpt: sign in to another account in place of the one used before. |
 | `--json` | Emit JSON. |

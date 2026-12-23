@@ -415,12 +415,17 @@ pub const RUN: &[CommandSpec] = &[
             ),
         ],
         summary: "Connect a model provider, choosing from a list",
-        usage: "rune connect [<name> | brave | tavily] [--url <url>] [--plain-http] [--new-account] [--json]",
+        usage: "rune connect [<name> | brave | tavily] [--url <url>] [--key-env <name>] [--plain-http] [--new-account] [--json]",
         flags: &[
             option(
                 "--url",
                 "url",
                 "Address of the server, with its version path, as in http://127.0.0.1:8000/v1.",
+            ),
+            option(
+                "--key-env",
+                "name",
+                "Variable the key is read from, now and later. Says that the key in it is for this address.",
             ),
             flag(
                 "--plain-http",

@@ -1148,7 +1148,7 @@ fn run_interactive(
         // Keys can be read and nothing can be drawn, so the numbered questions
         // come before the session.
         let answers = &mut connect_flow::StandardInput;
-        let entry = connect_flow::choose_first_provider(answers)?;
+        let entry = connect_flow::choose_first_provider(paths, answers)?;
         let connected = connect_flow::run(paths, &settings, entry, answers)?;
         // Read back rather than patched in by hand: the session then runs on
         // exactly what a later run would load.
@@ -1439,7 +1439,7 @@ fn run_connect(
         let entry = if settings.provider.is_configured() {
             connect_flow::choose_provider(answers)?
         } else {
-            connect_flow::choose_first_provider(answers)?
+            connect_flow::choose_first_provider(paths, answers)?
         };
         connect_flow::run(paths, settings, entry, answers)?;
         return Ok(ExitCode::from(EXIT_OK));
@@ -1483,6 +1483,12 @@ fn run_connect(
             "a ChatGPT plan works at OpenAI's own address only",
         ));
     }
+    if signs_in && launch.flag("--key-env").is_some() {
+        return Err(RuneError::invalid_field(
+            "--key-env",
+            "a ChatGPT plan is used without a key",
+        ));
+    }
     if launch.has_flag("--new-account") {
         if !signs_in || output.json {
             return Err(RuneError::invalid_field(
@@ -1498,7 +1504,8 @@ fn run_connect(
     // it is only reused when this connection is for that same provider.
     // Reusing it otherwise would point a second provider at the first one's
     // endpoint, which succeeds and then sends every request to the wrong host.
-    let configured = launch.flag("--url").map(str::to_owned).or_else(|| {
+    let given = launch.flag("--url").map(provider_setup::typed_address);
+    let configured = given.clone().or_else(|| {
         provider_setup::inherited_endpoint(&settings.provider, settings.base_url.as_deref(), &name)
     });
     let configured = if signs_in {
@@ -1506,6 +1513,7 @@ fn run_connect(
     } else {
         configured
     };
+    let mut typed = given.is_some_and(|url| !connect_flow::is_known(paths, settings, &name, &url));
     let base_url = match provider_setup::resolve_endpoint(&parsed, configured.as_deref()) {
         Ok(url) => url,
         // A name nobody knows is a mistake rather than a service to be asked
@@ -1518,7 +1526,11 @@ fn run_connect(
         // someone to ask, which is the difference between connecting a
         // self-hosted endpoint and being told to go and edit a file.
         Err(err) if output.json => return Err(err),
-        Err(_) => connect_flow::ask_endpoint(&name, answers)?,
+        Err(_) => {
+            let url = connect_flow::ask_endpoint(&name, answers)?;
+            typed = !connect_flow::is_known(paths, settings, &name, &url);
+            url
+        }
     };
 
     // A machine caller is asked nothing.
@@ -1539,7 +1551,11 @@ fn run_connect(
         paths,
         settings,
         &name,
-        base_url,
+        connect_flow::Place {
+            base_url,
+            typed,
+            key_env: launch.flag("--key-env"),
+        },
         launch.model.as_deref(),
         asked,
     )?;

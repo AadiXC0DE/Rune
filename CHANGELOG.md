@@ -56,6 +56,8 @@ background, and secrets Rune recognizes are masked before a model sees them.
   and keeps every request inside it. Ollama cuts a longer prompt without a word: such
   a request is now compacted or stopped with a message saying how to get a longer
   window, never sent. A short window is mentioned once.
+- `rune connect NAME --key-env VARIABLE` reads the key from a variable of any name, now and
+  in later runs.
 - `rune connect NAME --url URL` sets the address of a server without editing the
   configuration. A model server on another machine of your own network can be used over
   plain HTTP: `rune connect ollama --url http://192.168.1.20:11434/v1`. Rune warns that
@@ -581,6 +583,16 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Connecting
 
+- A key the provider refused was saved, and `rune connect` said "connected". For a service
+  without a default model it asked for a model next, so the right key, typed then, became
+  the name of the model and was written to `config.toml`. Rune now asks for the key again in
+  a terminal, exits 1 elsewhere, and saves nothing.
+- A wrong key in a variable could not be replaced: every hint named a command that used the
+  variable again. `/connect NAME` and `rune connect NAME` now ask for another key at once,
+  and that one is used for the provider from then on, though the variable is still set.
+- `OPENAI_API_KEY` was sent to any address you typed. Rune asks first, once per host, and a
+  script says yes with `--key-env OPENAI_API_KEY`. A gateway that is configured already keeps
+  working without a question.
 - Without a network the session said `provider error` for a while and then `io: No such host
   is known. (os error 11001)`. From the first retry on it now says `cannot reach
   api.example.com`, in `rune ask` and editors too. A host name that is not found counts as a
