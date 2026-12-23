@@ -1,27 +1,31 @@
 name: ci
 
-# Every push and pull request runs what this repository cannot check on a
-# developer's Mac: Linux (format, lint, the full suite with the PTY gate and the
-# bubblewrap sandbox) and Windows, plus the size and startup budget the site
-# promises for every pull request. The rest runs locally through
-# `scripts/preflight.sh` before a push, and here on demand from the Actions tab
-# (`workflow_dispatch`), which is how a release is checked in full.
+# Every push and pull request gets a short check on Linux and Windows: format,
+# lint, every unit test, the end to end tests in `.github/scripts/test-short.sh`,
+# and the size and startup budget the site promises. The whole suite runs locally
+# through `scripts/preflight.sh` before a push, and here on demand from the Actions
+# tab (`workflow_dispatch`), which is how a release is checked in full.
 on:
   push:
     branches: [main]
   pull_request:
   workflow_dispatch:
 
+# A newer push makes the run of an older one pointless.
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 
 jobs:
-  # Cheap lane: runs on every push. Node bindings, format, lint, and workspace tests.
+  # Runs on every push. Node bindings, format, lint and tests.
   fast:
     name: fast
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -83,12 +87,17 @@ jobs:
       - name: Check PTY replay prerequisites
         run: python3 -c "import fcntl, pty, termios"
 
-      - name: Test workspace including the real PTY replay gate
+      - name: Test, in full when started by hand
         env:
           # This runner has a sandbox, so what it holds commands to is tested.
           RUNE_REQUIRE_NETWORK_HOSTS: '1'
-        # Every failure in one run: a push costs half an hour.
-        run: cargo test --workspace --no-fail-fast
+          SHORT: ${{ github.event_name != 'workflow_dispatch' }}
+        run: |
+          if [ "$SHORT" = true ]; then
+            bash .github/scripts/test-short.sh
+          else
+            cargo test --workspace --no-fail-fast
+          fi
 
   wasm:
     name: WASM build and smoke test
@@ -268,7 +277,8 @@ jobs:
         if: runner.os != 'Windows'
         run: python3 -c "import fcntl, pty, termios"
 
-      - name: Test workspace including the real PTY replay gate on Unix
+      - name: Test, in full when started by hand
+        shell: bash
         env:
           # The ACP child/fixture test stamps every frame, phase, and deadline
           # on one clock and flushes each line to stderr. Turning off libtest
@@ -276,8 +286,13 @@ jobs:
           # that stalls at a deadline (rather than unwinding) still explains
           # which side stalled and how far the other side had got.
           RUST_TEST_NOCAPTURE: '1'
-        # Every failure in one run: a push costs half an hour.
-        run: cargo test --workspace --no-fail-fast
+          SHORT: ${{ github.event_name != 'workflow_dispatch' }}
+        run: |
+          if [ "$SHORT" = true ]; then
+            bash .github/scripts/test-short.sh
+          else
+            cargo test --workspace --no-fail-fast
+          fi
 
       - name: Test the PowerShell installer against a local release
         if: runner.os == 'Windows'

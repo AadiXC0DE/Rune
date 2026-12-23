@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The checks CI no longer runs on every push, run here before one.
+# The full set of checks, run before a push; CI repeats only a part of them.
 #
 #   scripts/preflight.sh          format, lint, budget, demo module, tests
 #   scripts/preflight.sh --quick  everything but the workspace test suite
