@@ -402,6 +402,11 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - A conversation opened again, or taken back with `/rewind`, sent the hidden reasoning of
   one provider to the next one you chose, which refused every message. Reasoning now goes
   back to the provider that wrote it and to no other, also from sessions of earlier versions.
+- A conversation started with `/new` opened with the instructions of the one before: an
+  older `AGENTS.md`, a goal that was no longer set, and without the agent profile in use.
+  It now opens with everything as it is, and with the same bytes when nothing changed, so
+  the provider's cache still applies. A failed message is no longer sent into it by Enter,
+  and a session opened with `/resume` keeps its own goal and instructions.
 - After a crash while a command ran, `/fork` and `/rewind` failed for the rest of that
   session, and `/rewind` with files had already put the files back. Both work, and files
   only go back when the conversation can.

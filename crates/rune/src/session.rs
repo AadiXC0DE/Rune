@@ -459,7 +459,7 @@ struct SessionHost {
     goal_judge: std::sync::atomic::AtomicBool,
     /// The cache routing key of every request of this session, taken from
     /// the first request's prefix.
-    cache_key: std::sync::OnceLock<String>,
+    cache_key: Mutex<Option<String>>,
     usage_paths: Option<Paths>,
     /// Every configured hook, in the order they run.
     hooks: Vec<rune_core::config::Hook>,
@@ -1059,8 +1059,8 @@ impl Host for SessionHost {
 
     fn cache_key(&self) -> Option<String> {
         Some(
-            self.cache_key
-                .get_or_init(|| {
+            lock_value(&self.cache_key)
+                .get_or_insert_with(|| {
                     rune_net::provider::prefix_cache_key(&self.instructions(), &self.tools())
                 })
                 .clone(),
@@ -2296,8 +2296,45 @@ impl SessionHost {
             &paths.config_root,
             self.permission_settings.context,
         );
-        lock_value(&self.pending_updates).retain(|update| update.kind == UpdateKind::Other);
+        lock_value(&self.pending_updates)
+            .retain(|update| matches!(update.kind, UpdateKind::Other | UpdateKind::Files));
         self.save_prefix();
+    }
+
+    /// Leaves what the conversation that ends was still to be told, and its plan.
+    /// A `branch` of it still hears of files that were put back.
+    fn leave_conversation(&self, branch: bool) {
+        lock_value(&self.pending_updates)
+            .retain(|update| branch && update.kind == UpdateKind::Files);
+        *lock_value(&self.plan) = None;
+    }
+
+    /// Opens with the bytes the saved session `id` opened with, so that the
+    /// provider's cached prefix still applies and what changed on disk since is
+    /// told in the next message; with new ones when those no longer fit.
+    fn reopen_prefix(&self, paths: &Paths, id: &SessionId) {
+        let saved = crate::session_prefix::load(paths, id).filter(|saved| {
+            saved.fits(self.provider_name(), &self.model(), |_| true) && saved.tools == self.tools
+        });
+        let Some(saved) = saved else {
+            self.rebuild_prefix();
+            return;
+        };
+        *lock_value(&self.cache_key) = None;
+        *lock_value(&self.frozen_objective) = FrozenObjective::Unread;
+        *lock_value(&self.frozen_agent) = lock_value(&self.agent)
+            .as_ref()
+            .and_then(crate::agent_profiles::instructions_block);
+        self.mapped
+            .go_back(format!("{}{}", saved.instructions, saved.map));
+        *lock_value(&self.watched) = context_watch::Watched::seeded(
+            &saved.instruction_files,
+            saved.skills,
+            saved.test_command,
+        );
+        self.stable_instructions_len
+            .store(saved.stable_len, std::sync::atomic::Ordering::Relaxed);
+        *lock_value(&self.instructions) = saved.instructions;
     }
 
     /// Saves the prefix this session's requests open with, so a resume with
@@ -2985,7 +3022,7 @@ impl SessionHost {
         let checkpoints = self.checkpoints.as_ref()?;
         let (lines, update) = crate::checkpoint::undo_or_redo(checkpoints, ask, dry_run);
         if let Some(update) = update {
-            self.queue_update(update);
+            queue(&self.pending_updates, PendingUpdate::files(update));
         }
         Some(lines)
     }
@@ -3058,9 +3095,8 @@ impl SessionHost {
             return Err(no_checkpoint(turn));
         };
         if !dry_run && matches!(report, RestoreReport::Done(_)) {
-            self.queue_update(format!(
-                "Files were restored to their state before turn {turn}."
-            ));
+            let line = format!("Files were restored to their state before turn {turn}.");
+            queue(&self.pending_updates, PendingUpdate::files(line));
         }
         Ok(report)
     }
@@ -5314,7 +5350,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         Channel::None
     };
     let mut host = SessionHost {
-        cache_key: std::sync::OnceLock::new(),
+        cache_key: Mutex::default(),
         usage_paths: Some(config.paths.clone()),
         hooks: config
             .settings
@@ -6029,6 +6065,11 @@ fn converse(live: Live) -> Result<Ended> {
                         *lock_value(&host.results) = None;
                         host.follow_session(&config.paths, &id, true);
                         lock_value(&host.continue_offer).take();
+                        lock_value(&host.last_failed).take();
+                        // It opens with the project and the goal as they are
+                        // now; the same bytes when nothing changed.
+                        host.leave_conversation(false);
+                        host.rebuild_prefix();
                         // Approvals were given for the conversation that ended.
                         if let Ok(mut grants) = host.grants.lock() {
                             grants.clear();
@@ -14723,6 +14764,8 @@ enum UpdateKind {
     Instructions,
     /// The skill catalog.
     Skills,
+    /// Files that an undo or a rewind put back.
+    Files,
     /// Anything else.
     Other,
 }
@@ -14740,6 +14783,14 @@ impl PendingUpdate {
     fn other(line: String) -> Self {
         Self {
             kind: UpdateKind::Other,
+            path: None,
+            line,
+        }
+    }
+
+    fn files(line: String) -> Self {
+        Self {
+            kind: UpdateKind::Files,
             path: None,
             line,
         }
@@ -15257,6 +15308,8 @@ fn adopt_session(
     lock_value(&host.transcript).clone_from(&entries);
     *lock_value(&host.totals) = Totals::from_saved(state);
     host.follow_session(paths, key, same_files);
+    host.leave_conversation(same_files);
+    host.reopen_prefix(paths, key);
     if let Ok(mut grants) = host.grants.lock() {
         grants.clear();
     }
@@ -29099,7 +29152,7 @@ mod tests {
             .expect("registered");
         let questions = Arc::new(TerminalQuestions::default());
         SessionHost {
-            cache_key: std::sync::OnceLock::new(),
+            cache_key: Mutex::default(),
             usage_paths: None,
             hooks: Vec::new(),
             accessible: false,

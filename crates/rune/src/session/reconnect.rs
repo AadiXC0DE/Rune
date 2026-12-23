@@ -199,7 +199,7 @@ pub(super) fn arrive(live: &mut Live, to: Destination) -> Result<()> {
         data: Arc::clone(&host.images),
     });
     host.compat = crate::provider_setup::CompatSource::from_settings(&settings);
-    host.cache_key = std::sync::OnceLock::new();
+    host.cache_key = Mutex::default();
     host.review = review;
     host.helper_usage = next.helper_usage;
     host.rules = Mutex::new(next.rules);

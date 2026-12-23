@@ -639,6 +639,14 @@ impl MappedInstructions {
             .clone()
     }
 
+    /// Goes back to instructions that were sent before, map included.
+    pub fn go_back(&self, text: String) {
+        *self
+            .built
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(text);
+    }
+
     /// Discards the built map, so the next request maps the workspace again.
     pub fn refresh(&self) {
         *self

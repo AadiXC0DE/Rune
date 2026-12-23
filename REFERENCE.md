@@ -1769,7 +1769,8 @@ Sessions are written as they run, so an interrupted session resumes. Use
 active objective. `/goal` shows it without changing the log. The exact objective is
 restored on resume and included in subsequent model instructions, independently
 of conversation compaction. Ordinary prompts create no objective; `/new` starts
-a session without one. Use `/goal --budget <positive tokens> <objective>` to
+a session without one, with the instruction files, skills and agent profile as they
+are then. Use `/goal --budget <positive tokens> <objective>` to
 set an explicit input plus output token budget. `/goal` also shows accounted
 usage and remaining tokens. Each conversation request, retry, delegated child
 request, and compaction summary charges the budget before another request can

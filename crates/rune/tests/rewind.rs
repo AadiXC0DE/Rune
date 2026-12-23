@@ -154,6 +154,11 @@ fn both_go_back_and_the_message_is_shown_again() {
         last.contains(r#""make x""#) && !last.contains(r#""make y""#),
         "{last}"
     );
+    // The branch hears of the files that went back.
+    assert!(
+        last.contains("Files were restored to their state before turn 2."),
+        "{last}"
+    );
 }
 
 #[test]

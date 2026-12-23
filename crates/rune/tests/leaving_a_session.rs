@@ -144,6 +144,14 @@ fn replaces(name: &str, text: &str) -> Vec<Turn> {
     [vec![first], writes(name, text)].concat()
 }
 
+/// The instructions a request opens with.
+fn instructions(body: &str) -> String {
+    let body: serde_json::Value = serde_json::from_str(body).expect("request");
+    let first = &body["messages"][0];
+    assert_eq!(first["role"], "system", "{body}");
+    first["content"].to_string()
+}
+
 #[test]
 fn undo_leaves_the_files_of_the_conversation_before() {
     for leave in ["/new", "/fork", "/rewind 1 conversation"] {
@@ -198,6 +206,137 @@ fn undo_in_a_session_opened_again_takes_back_its_own_files() {
     let (shown, _) = fixture.run(&["resume", &first], Vec::new(), &["/undo"]);
     assert_eq!(fixture.read("z.txt"), None, "{shown}");
     assert_eq!(fixture.read("y.txt").as_deref(), Some("y\n"), "{shown}");
+}
+
+#[test]
+fn an_unchanged_project_opens_the_next_conversation_with_the_same_bytes() {
+    let fixture = Fixture::new();
+    fixture.write("AGENTS.md", "- always use tabs\n");
+    fixture.write("src/main.py", "def main():\n    pass\n");
+    fixture.write(
+        ".rune/skills/tidy/SKILL.md",
+        "---\nname: tidy\ndescription: Tidies up.\n---\nTidy.\n",
+    );
+    let turns = vec![Turn::text("One."), Turn::text("Two."), Turn::text("Three.")];
+    let (shown, bodies) = fixture.run(&[], turns, &["hello", "go on", "/new", "hello"]);
+    assert_eq!(bodies.len(), 3, "{shown}");
+    assert!(instructions(&bodies[0]).contains("always use tabs"));
+    assert!(instructions(&bodies[0]).contains("Tidies up."));
+    assert_eq!(bodies[0], bodies[2]);
+}
+
+#[test]
+fn a_new_conversation_opens_with_the_project_as_it_is_now() {
+    let fixture = Fixture::new();
+    fixture.write("AGENTS.md", "- always use tabs\n");
+    let turns = vec![Turn::text("One."), Turn::text("Two."), Turn::text("Three.")];
+    let lines = [
+        "hello",
+        "# always use pnpm",
+        "y",
+        "go on",
+        "/new",
+        "hello again",
+    ];
+    let (shown, bodies) = fixture.run(&[], turns, &lines);
+    assert_eq!(bodies.len(), 3, "{shown}");
+    assert!(!instructions(&bodies[1]).contains("always use pnpm"));
+    assert!(bodies[1].contains("added a note to AGENTS.md"));
+    assert!(
+        instructions(&bodies[2]).contains("always use pnpm"),
+        "{}",
+        bodies[2]
+    );
+    assert!(!bodies[2].contains("context-update"), "{}", bodies[2]);
+}
+
+#[test]
+fn a_goal_stays_with_the_conversation_it_was_set_in() {
+    let fixture = Fixture::new();
+    let one = || vec![Turn::text("One."), Turn::text("Two.")];
+    fixture.run(&[], one(), &["/goal fix the parser", "hello"]);
+    let first = fixture.sessions()[0].clone();
+    // Told in the instructions of a resumed session, and not in the next one's.
+    let (shown, bodies) = fixture.run(&["resume", &first], one(), &["go on", "/new", "hello"]);
+    assert!(
+        instructions(&bodies[0]).contains("fix the parser"),
+        "{shown}"
+    );
+    assert!(!bodies[1].contains("fix the parser"), "{}", bodies[1]);
+    // One that no message has carried yet is not carried over either.
+    let lines = [
+        "/goal write the docs",
+        "/pin keep it short",
+        "/new",
+        "hello",
+    ];
+    let (shown, bodies) = fixture.run(&[], one(), &lines);
+    assert_eq!(bodies.len(), 1, "{shown}");
+    assert!(!bodies[0].contains("write the docs"), "{}", bodies[0]);
+    assert!(!bodies[0].contains("keep it short"), "{}", bodies[0]);
+    // And the one of a session opened again is its own.
+    let lines = [
+        "/goal write the docs",
+        "hello",
+        &format!("/resume {first}"),
+        "go on",
+    ];
+    let (shown, bodies) = fixture.run(&[], one(), &lines);
+    assert_eq!(bodies.len(), 2, "{shown}");
+    assert!(
+        instructions(&bodies[1]).contains("fix the parser"),
+        "{}",
+        bodies[1]
+    );
+    assert!(!bodies[1].contains("write the docs"), "{}", bodies[1]);
+}
+
+#[test]
+fn a_session_opened_again_opens_with_the_bytes_it_was_started_with() {
+    let fixture = Fixture::new();
+    fixture.write("AGENTS.md", "- always use tabs\n");
+    let (_, before) = fixture.run(&[], vec![Turn::text("One.")], &["hello"]);
+    let first = fixture.sessions()[0].clone();
+    fixture.write("AGENTS.md", "- always use spaces\n");
+    let turns = vec![Turn::text("Two."), Turn::text("Three.")];
+    let (shown, bodies) = fixture.run(
+        &[],
+        turns,
+        &["another", &format!("/resume {first}"), "go on"],
+    );
+    assert_eq!(bodies.len(), 2, "{shown}");
+    assert!(instructions(&bodies[0]).contains("always use spaces"));
+    // The provider's cache still holds, and what changed is told in the message.
+    assert_eq!(instructions(&bodies[1]), instructions(&before[0]));
+    assert!(bodies[1].contains("always use spaces"), "{}", bodies[1]);
+}
+
+#[test]
+fn the_profile_in_use_opens_the_next_conversation_too() {
+    let fixture = Fixture::new();
+    fixture.write(
+        ".rune/agents/critic.md",
+        "---\ndescription: criticizes\n---\nOnly criticize.\n",
+    );
+    let turns = vec![Turn::text("One."), Turn::text("Two.")];
+    let (shown, bodies) = fixture.run(&[], turns, &["/agent critic", "hello", "/new", "hello"]);
+    assert_eq!(bodies.len(), 2, "{shown}");
+    assert!(
+        instructions(&bodies[1]).contains("Only criticize."),
+        "{}",
+        bodies[1]
+    );
+}
+
+#[test]
+fn a_failed_message_is_not_sent_again_in_the_next_conversation() {
+    let fixture = Fixture::new();
+    let turns = vec![
+        Turn::http_error(400, r#"{"error":{"message":"broken request"}}"#),
+        Turn::text("One."),
+    ];
+    let (shown, bodies) = fixture.run(&[], turns, &["the old message", "/new", "", "/retry"]);
+    assert_eq!(bodies.len(), 1, "{shown}");
 }
 
 fn user(text: &str) -> SessionEvent {
