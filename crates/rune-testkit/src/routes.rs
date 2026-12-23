@@ -181,6 +181,19 @@ impl Drop for RouteServer {
     }
 }
 
+/// Ends an answer so that all of it arrives.
+///
+/// A connection closed right behind its last bytes can lose them on a busy
+/// machine. So the end is said first, and the client's own is waited for.
+pub(crate) fn finish(mut stream: &TcpStream) -> std::io::Result<()> {
+    stream.flush()?;
+    stream.shutdown(std::net::Shutdown::Write)?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut rest = [0; 512];
+    while stream.read(&mut rest)? > 0 {}
+    Ok(())
+}
+
 fn serve(
     stream: &TcpStream,
     answer: &(dyn Fn(&Asked) -> Reply + Send + Sync),
@@ -234,5 +247,5 @@ fn serve(
         reply.body.len(),
         reply.body
     )?;
-    crate::finish(stream)
+    finish(stream)
 }

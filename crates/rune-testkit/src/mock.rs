@@ -260,7 +260,7 @@ fn serve(stream: &TcpStream, handler: &Arc<Mutex<Handler>>) -> std::io::Result<(
         }
     }
 
-    crate::finish(stream)
+    crate::routes::finish(stream)
 }
 
 #[cfg(test)]

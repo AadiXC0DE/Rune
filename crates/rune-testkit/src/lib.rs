@@ -15,19 +15,5 @@ pub mod routes;
 pub mod scenario;
 pub mod scripted;
 
-/// Ends an answer so that all of it arrives.
-///
-/// A connection closed right behind its last bytes can lose them on a busy
-/// machine. So the end is said first, and the client's own is waited for.
-pub(crate) fn finish(mut stream: &std::net::TcpStream) -> std::io::Result<()> {
-    use std::io::{Read as _, Write as _};
-    stream.flush()?;
-    stream.shutdown(std::net::Shutdown::Write)?;
-    stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
-    let mut rest = [0; 512];
-    while stream.read(&mut rest)? > 0 {}
-    Ok(())
-}
-
 pub use mock::{MockEndpoint, Script};
 pub use scripted::{RecordedRequest, ScriptedProvider, Turn};

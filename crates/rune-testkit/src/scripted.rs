@@ -492,7 +492,7 @@ fn serve(stream: &TcpStream, state: &Arc<Mutex<State>>) -> std::io::Result<()> {
             )
             .as_bytes(),
         )?;
-        return crate::finish(stream);
+        return crate::routes::finish(stream);
     }
 
     let mut raw = vec![0_u8; content_length];
@@ -604,7 +604,7 @@ fn serve(stream: &TcpStream, state: &Arc<Mutex<State>>) -> std::io::Result<()> {
         b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\nconnection: close\r\n\r\n",
     )?;
     out.write_all(&payload)?;
-    crate::finish(stream)
+    crate::routes::finish(stream)
 }
 
 fn write_error(
@@ -623,7 +623,7 @@ fn write_error(
     head.push_str("connection: close\r\n\r\n");
     head.push_str(body);
     stream.write_all(head.as_bytes())?;
-    crate::finish(stream)
+    crate::routes::finish(stream)
 }
 
 /// Builds the server-sent event body for a turn.
