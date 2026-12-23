@@ -278,6 +278,10 @@ fn a_command_that_may_read_a_private_file_unnamed_is_reviewed() {
         "cat ~/.AWS/inside",
         "cat ../home/.netrc",
         "cd ~ && cat .*/inside",
+        "cat < ~/.netrc",
+        "sort 0<~/.AWS/inside",
+        "wc -l < ../home/plain",
+        "head -3 <deploy/secrets/inside",
         "git diff",
         "git show",
         "git log -p",
@@ -297,6 +301,7 @@ fn a_command_that_may_read_a_private_file_unnamed_is_reviewed() {
     }
     for line in [
         "grep -rn needle plain.txt",
+        "head -3 < plain.txt",
         "cat plain.txt",
         "git status",
         "git log --pretty=oneline",

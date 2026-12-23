@@ -431,7 +431,9 @@ impl Place<'_> {
         if cfg!(windows) && has_a_second_spelling(raw) {
             return because(format!("`{raw}` has more than one meaning on Windows"));
         }
-        let given = Utf8Path::new(raw);
+        // `/c/work` is how Git Bash writes `C:/work`, and models take it over.
+        let drive = (self.dialect == Dialect::Posix).then(|| rune_policy::reach::from_bash(raw));
+        let given = Utf8Path::new(drive.as_deref().unwrap_or(raw));
         let mut parts: Vec<&str> = directory
             .split('/')
             .filter(|part| !part.is_empty())
@@ -759,6 +761,22 @@ mod tests {
         }
         let absolute = format!("rm '{}'", work.join("a.txt"));
         assert_eq!(standing(&absolute, &work, &rules), "needs a.txt");
+        // As many models begin every command.
+        let mut spellings = vec![work.as_str().replace('\\', "/")];
+        if let Some((drive, rest)) = spellings[0].split_once(":/") {
+            spellings.push(format!("/{}/{rest}", drive.to_ascii_lowercase()));
+        }
+        for project in &spellings {
+            for (line, expected) in [
+                ("rm -f a.txt && git status", "allowed"),
+                ("rm -f a.txt", "needs a.txt"),
+                ("cat > new.py <<'EOF'\nexcept A as e: rm /\nEOF", "creates"),
+                ("cat > a.txt <<'EOF'\nx\nEOF", "needs a.txt"),
+            ] {
+                let line = format!("cd \"{project}\" && {line}");
+                assert_eq!(standing(&line, &work, &rules), expected, "{line}");
+            }
+        }
     }
 
     #[test]
