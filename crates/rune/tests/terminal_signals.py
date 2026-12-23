@@ -138,11 +138,13 @@ with tempfile.TemporaryDirectory(prefix="rune-signals-") as directory:
                 os.write(master, b"\x04")
                 result["status"] = until_exit()
             else:
-                pid_file = root / "command.pid"
+                # Grows for as long as the command runs. Its process id would not do: in a
+                # sandbox it is one of the sandbox's own.
+                beat = root / "beat"
                 if scenario == "command":
-                    os.write(master, b"!echo $$ > command.pid; exec sleep 300\r")
+                    os.write(master, b"!while :; do echo >> beat; sleep 0.05; done\r")
                     deadline = time.monotonic() + 15
-                    while not pid_file.exists() or not pid_file.read_text().strip():
+                    while not beat.exists():
                         assert time.monotonic() < deadline, transcript.decode(errors="replace")
                         select.select([master], [], [], 0.05)
                 number = {
@@ -154,17 +156,13 @@ with tempfile.TemporaryDirectory(prefix="rune-signals-") as directory:
                 assert restored(after), after
                 result["signal"] = int(number)
                 if scenario == "command":
-                    command = int(pid_file.read_text())
-                    deadline = time.monotonic() + 10
-                    while True:
-                        try:
-                            os.kill(command, 0)
-                        except ProcessLookupError:
-                            break
-                        if time.monotonic() > deadline:
-                            os.kill(command, signal.SIGKILL)
-                            raise AssertionError("the command outlived the session")
-                        time.sleep(0.05)
+                    size = beat.stat().st_size
+                    time.sleep(1)
+                    outlived = beat.stat().st_size != size
+                    # A command that did ends here, when its folder goes.
+                    beat.unlink()
+                    beat.mkdir()
+                    assert not outlived, "the command outlived the session"
         print(json.dumps(result))
     finally:
         if child.poll() is None:

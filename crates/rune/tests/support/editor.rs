@@ -237,6 +237,11 @@ impl Editor {
         self.child.id()
     }
 
+    /// Waits for the server to end by itself.
+    pub fn wait(&mut self) -> std::process::ExitStatus {
+        self.child.wait().expect("the server ends")
+    }
+
     pub fn kill(mut self) {
         self.child.kill().expect("the server is killed");
         self.child.wait().expect("the server ended");

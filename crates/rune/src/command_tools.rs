@@ -244,7 +244,7 @@ mod tests {
         let workspace = root.join("work");
         std::fs::create_dir_all(workspace.join(PROJECT_DIR)).expect("project tools");
         std::fs::create_dir_all(paths.config_root.join(USER_DIR)).expect("user tools");
-        std::fs::create_dir_all(&paths.state_root).expect("state");
+        rune_core::paths::create_dir_private(&paths.state_root).expect("state");
         Fixture {
             _dir: dir,
             paths,
@@ -269,8 +269,6 @@ mod tests {
     }
 
     fn approve(fixture: &Fixture) {
-        // As every command that writes there does first.
-        rune_core::paths::create_dir_private(&fixture.paths.state_root).expect("state");
         let workspace = trust::canonical_workspace(&fixture.workspace);
         let mut store = TrustStore::load(&fixture.paths.trust_file()).expect("store");
         store.approve(&workspace);

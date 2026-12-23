@@ -509,7 +509,7 @@ fn a_command_ends_with_a_server_that_a_signal_ends() {
     std::fs::create_dir(&workspace).expect("workspace");
     let provider = ScriptedProvider::start(vec![shell(
         "serve",
-        "echo $$ > command.pid; exec sleep 300",
+        "while echo >> beat; do sleep 0.05; done",
     )]);
     let mut editor = Editor::start_args(
         root.path(),
@@ -529,29 +529,24 @@ fn a_command_ends_with_a_server_that_a_signal_ends() {
         "params": {"sessionId": session, "prompt": [{"type": "text", "text": "serve"}]},
     }));
     let started = std::time::Instant::now();
-    let pid = loop {
-        let written = std::fs::read_to_string(workspace.join("command.pid")).unwrap_or_default();
-        if written.ends_with('\n') {
-            break written.trim().to_owned();
-        }
+    // It grows for as long as the command runs.
+    let beat = workspace.join("beat");
+    while !beat.exists() {
         assert!(started.elapsed() < TIMEOUT, "the command did not start");
         std::thread::sleep(std::time::Duration::from_millis(20));
-    };
-    let kill = |arguments: &[&str]| {
-        Command::new("kill")
-            .args(arguments)
-            .stderr(std::process::Stdio::null())
-            .status()
-            .expect("kill")
-            .success()
-    };
-    assert!(kill(&["-TERM", &editor.id().to_string()]));
-    let ended = std::time::Instant::now();
-    while kill(&["-0", &pid]) {
-        if ended.elapsed() > TIMEOUT {
-            kill(&["-KILL", &pid]);
-            panic!("the command outlived the server");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
     }
+    let ended = Command::new("kill")
+        .args(["-TERM", &editor.id().to_string()])
+        .status()
+        .expect("kill");
+    assert!(ended.success());
+    assert_eq!(editor.wait().code(), Some(143));
+    let size = || std::fs::metadata(&beat).expect("beat").len();
+    let last = size();
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let outlived = size() != last;
+    // A command that did ends here, when it cannot write any more.
+    std::fs::remove_file(&beat).expect("removed");
+    std::fs::create_dir(&beat).expect("in its place");
+    assert!(!outlived, "the command outlived the server");
 }
