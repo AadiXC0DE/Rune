@@ -2418,6 +2418,9 @@ fn run_projects(
         "reject" => {
             store.reject(&canonical);
             store.save(&paths.trust_file())?;
+            let mut approvals = project_trust::load(paths)?;
+            approvals.reset(&canonical);
+            approvals.save(paths)?;
             if !output.json {
                 println!("refused {shown}");
             }

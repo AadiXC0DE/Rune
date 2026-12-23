@@ -10,7 +10,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use rune_core::config::{Diagnostic, Hook};
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::Paths;
-use rune_policy::trust::canonical_workspace;
+use rune_policy::trust::{TrustStore, WorkspaceTrust, canonical_workspace};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -41,9 +41,22 @@ fn approvals_file(paths: &Paths) -> Utf8PathBuf {
     paths.state_root.join(APPROVALS_FILE)
 }
 
-/// Reads the approvals. A missing file approves nothing; a damaged one is an
-/// error rather than a silent loss of what the user approved.
+/// Reads the approvals that hold. A missing file approves nothing; a damaged one
+/// is an error rather than a silent loss of what the user approved.
+///
+/// Refusing a project takes back what it was given before, so nothing recorded
+/// for a refused one is returned, whichever version left it there.
 pub fn load(paths: &Paths) -> Result<Approvals> {
+    let mut approvals = read(paths)?;
+    for (workspace, decision) in TrustStore::load(&paths.trust_file())?.entries() {
+        if decision == WorkspaceTrust::Rejected {
+            approvals.workspaces.remove(workspace);
+        }
+    }
+    Ok(approvals)
+}
+
+fn read(paths: &Paths) -> Result<Approvals> {
     let path = approvals_file(paths);
     let Some(text) = rune_core::paths::read_private(&path, MAX_APPROVALS_BYTES)? else {
         return Ok(Approvals::default());
