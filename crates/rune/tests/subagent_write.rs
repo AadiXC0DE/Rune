@@ -366,6 +366,48 @@ fn a_child_changes_files_in_its_copy_and_they_come_back_as_one_undoable_change()
 }
 
 #[test]
+fn a_parent_is_told_that_what_a_child_committed_is_gone() {
+    let commit = "git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qam SECOND";
+    for (first, told) in [
+        (
+            edits("two.txt", "two", "two, fixed"),
+            "Its changes are in the project now. 1 file: two.txt. Its commits were made in its \
+             copy and are gone with it",
+        ),
+        // The edit the user had not committed is all there was to commit.
+        (
+            shell("true"),
+            "It changed no file. Its commits were made in its copy and are gone with it",
+        ),
+    ] {
+        let project = Project::new();
+        let mut turns = vec![
+            start(&[("start", json!({"task": "ALPHA commit", "write": true}))]),
+            child("ALPHA", first),
+            child("ALPHA", shell(commit)),
+            child("ALPHA", Turn::text("committed as SECOND")),
+            child("ALPHA", Turn::text("committed, nothing checks it")),
+        ];
+        turns.extend(finish());
+        let run = project.ask(turns);
+        assert_eq!(run.output.status.code(), Some(0), "{}", run.stderr());
+        let result = run.result("start");
+        let asked = serde_json::to_string(&run.requests).expect("JSON");
+        // The Linux and macOS sandboxes keep a command from committing at all.
+        let committed = !asked.contains("[exited with status 128]");
+        assert!(committed || !cfg!(windows), "{asked}");
+        assert_eq!(
+            result.contains(told),
+            committed,
+            "{result}
+{asked}"
+        );
+        assert_eq!(result.contains("Its commits"), committed, "{result}");
+        assert!(asked.contains("Commits stay in the copy"), "{asked}");
+    }
+}
+
+#[test]
 fn a_child_reads_only_unless_the_call_says_otherwise() {
     let project = Project::new();
     let run = project.ask(vec![

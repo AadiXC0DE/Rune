@@ -2446,7 +2446,8 @@ the edit tools and `shell`, and works in a private copy of the project:
   installed packages and build output are not there, and so are private files, the
   built-in ones and those in `private_files`: they stay as private at their place in
   the copy, and a file a child puts there never comes back. Its history is the project's,
-  but its commits, stashes and branches stay in the copy. Making it changes nothing
+  but its commits, stashes and branches stay in the copy and go with it; the parent is told
+  when it committed. Making it changes nothing
   in the project or its repository. It needs a repository with at least one commit,
   and at most 200,000 files and 2 GiB that git does not ignore.
 - Every call is decided by the session's mode, rules, reviewer and prompts, as the

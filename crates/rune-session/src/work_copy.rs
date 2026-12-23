@@ -146,6 +146,8 @@ pub struct WorkCopy {
     files: Utf8PathBuf,
     root: Utf8PathBuf,
     prefix: String,
+    /// The commit its history began at.
+    head: String,
     base: BTreeMap<String, Stamp>,
     objects: Vec<Utf8PathBuf>,
     left_out: Vec<String>,
@@ -230,6 +232,7 @@ impl Copies {
             files,
             root: source.root.clone(),
             prefix: source.prefix.clone(),
+            head: head.clone(),
             base: BTreeMap::new(),
             objects: Vec::new(),
             left_out: Vec::new(),
@@ -662,6 +665,16 @@ impl WorkCopy {
     /// ignores.
     pub fn changes(&self) -> Result<Vec<Change>> {
         self.copies.compare(&self.files, &self.base)
+    }
+
+    /// Whether something was committed in the copy, on any branch. Commits do
+    /// not come back.
+    #[must_use]
+    pub fn has_commits(&self) -> bool {
+        let count = ["rev-list", "--count", "HEAD", "--branches", "--not"];
+        self.copies
+            .git(&self.files, &[&count[..], &[self.head.as_str()]].concat())
+            .is_ok_and(|output| trimmed(&output) != "0")
     }
 
     /// A changed file as the workspace names it, or as the repository does when
@@ -1538,6 +1551,23 @@ mod tests {
         copy.discard().expect("discard");
         assert_eq!(fixture.folders(), 0);
         assert_eq!(snapshot(&fixture.project), before);
+    }
+
+    #[test]
+    fn a_commit_in_a_copy_is_noticed_on_any_branch() {
+        let fixture = busy();
+        let copy = fixture.make();
+        assert!(!copy.has_commits());
+        let git = |args: &[&str]| {
+            let who = ["-c", "user.name=t", "-c", "user.email=t@t"];
+            fixture.git_in(&copy.workspace(), &[&who, args].concat())
+        };
+        let branch = git(&["branch", "--show-current"]);
+        git(&["checkout", "-q", "-b", "other"]);
+        assert!(!copy.has_commits());
+        git(&["commit", "-q", "--allow-empty", "-m", "one"]);
+        git(&["checkout", "-q", branch.trim()]);
+        assert!(copy.has_commits());
     }
 
     #[test]

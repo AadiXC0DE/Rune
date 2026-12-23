@@ -39,6 +39,10 @@ const NAMED: usize = 20;
 /// Largest file whose change is shown.
 const SHOWN_BYTES: u64 = 256 * 1024;
 
+/// What the parent is told of a child that committed, and may name a commit.
+const COMMITS_LOST: &str = "Its commits were made in its copy and are gone with it: nothing is \
+     committed in the project.";
+
 /// Undo as it stands for a command in a copy: what the command destroys is
 /// still in the project, and is secured there before the changes come back.
 pub struct InCopy;
@@ -128,7 +132,8 @@ impl ChildCopy {
             "You work in your own copy of the project at {}. It is the project as it was when \
              you started, uncommitted work included. Change files only there and name them by \
              relative paths. When you finish, the files you changed are brought back to {} \
-             together, so do not copy anything there yourself. Files git ignores, such as \
+             together, so do not copy anything there yourself. Commits stay in the copy and are \
+             lost with it; only the files come back, so do not commit. Files git ignores, such as \
              installed packages and build output, and private files of the user are not in the \
              copy and do not come back.",
             self.place.workspace, self.place.project
@@ -244,8 +249,12 @@ impl ChildCopy {
         self.tools.shutdown();
         let changes = match self.copy.changes() {
             Ok(changes) if changes.is_empty() => {
+                let mut settled = Settled::default();
+                if self.copy.has_commits() {
+                    settled.note = format!("It changed no file. {COMMITS_LOST}");
+                }
                 let _ = self.copy.discard();
-                return (Settled::default(), None);
+                return (settled, None);
             }
             Ok(changes) => changes,
             Err(error) => {
@@ -283,7 +292,11 @@ impl ChildCopy {
         );
         let why = match returned {
             Ok(Return::Done(done)) => {
-                let settled = brought(&done);
+                let mut settled = brought(&done);
+                if self.copy.has_commits() {
+                    settled.note.push(' ');
+                    settled.note.push_str(COMMITS_LOST);
+                }
                 let _ = self.copy.discard();
                 return (settled, None);
             }

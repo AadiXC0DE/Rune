@@ -759,6 +759,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - A patch that names one file in two ways, such as `src/a.rs` and `./src/a.rs`, keeps both
   changes. Only the last one was in the file.
 - A file that a patch moves stays executable and keeps its encoding.
+- When a subagent commits in its copy of the project, the agent that started it is told that
+  the commit is gone and only the changed files came back.
 
 ## 0.1.18
 
