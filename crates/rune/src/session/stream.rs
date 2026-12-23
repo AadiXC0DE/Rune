@@ -8,9 +8,10 @@ use std::sync::{Arc, Mutex};
 use rune_term::theme::Slot;
 use rune_term::transcript::{self, Entry};
 
+use super::calls::fit_live_row;
 use super::screen::RowKind;
 use super::text::shorten;
-use super::{SessionHost, fit_live_row, lock_value};
+use super::{SessionHost, lock_value};
 
 /// The text of the step under way, and how its reasoning is shown.
 pub(super) struct Stream {

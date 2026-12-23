@@ -23,6 +23,7 @@ use rune_tools::ask_user::Question;
 use rune_tools::contract::ExecutionContext;
 use rune_tools::registry::Registry;
 
+use super::calls::Calls;
 use super::screen::{LiveSink, Screen};
 use super::stream::{ReasoningMode, Stream};
 use super::{
@@ -315,7 +316,7 @@ pub(super) fn test_host() -> SessionHost {
         session_id: Mutex::new("sessiontest1".to_owned()),
         workspace: "/tmp".to_owned(),
         caps: rune_term::probe::TerminalCaps::default(),
-        reduced_motion: false,
+        calls: Calls::new(true, Arc::default(), false),
         screen: Screen::pinned(80, 24),
         depth: ColorDepth::Ansi256,
         transcript: Mutex::new(Vec::new()),
@@ -336,13 +337,8 @@ pub(super) fn test_host() -> SessionHost {
         provider_order: Vec::new(),
         provider_strict: false,
         stream: Stream::new("\u{1b}[2m".to_owned(), ReasoningMode::Full),
-        running: Mutex::new(Vec::new()),
-        held: Mutex::new(Vec::new()),
-        collapse: true,
-        live_tail: Arc::new(Mutex::new(Vec::new())),
         hyperlinks: false,
         notify_channel: Channel::None,
-        last_tick: Mutex::new(None),
         turn_started: Mutex::new(None),
         review: AutoReview::new(None, &BudgetSet::new()),
         helper_usage: crate::helper_usage::HelperUsage::default(),
