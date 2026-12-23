@@ -189,7 +189,7 @@ fn run_with(
         check_workspace(workspace),
         check_state_root(paths),
         check_legacy_layout(),
-        update_check(settings.offline, latest),
+        update_check(settings, latest),
         check_terminal(),
         windows_configuration(
             check_config_layers(settings),
@@ -530,9 +530,18 @@ const UPDATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// Whether a newer release exists, from the same lookup `rune upgrade` uses.
 ///
 /// A lookup that fails says why and is not a problem with this install.
-fn update_check(offline: bool, latest: &dyn Fn() -> rune_core::error::Result<String>) -> Check {
-    if offline {
+fn update_check(
+    settings: &Settings,
+    latest: &dyn Fn() -> rune_core::error::Result<String>,
+) -> Check {
+    if settings.offline {
         return Check::skipped("update", "not checked: offline mode");
+    }
+    if settings.auto_upgrade == config::AutoUpgrade::Off {
+        return Check::skipped(
+            "update",
+            "not checked: auto_upgrade is off; rune upgrade --check looks once",
+        );
     }
     let current = crate::version::VERSION;
     match latest() {
@@ -1214,11 +1223,28 @@ mod tests {
     #[test]
     fn the_update_row_reads_the_release_lookup() {
         let current = crate::version::VERSION;
-        let offline = update_check(true, &|| panic!("offline contacts nothing"));
-        assert_eq!(offline.outcome, Outcome::Unknown);
-        assert_eq!(offline.detail, "not checked: offline mode");
-
-        let newer = update_check(false, &|| Ok("999.0.0".to_owned()));
+        let on = Settings::default();
+        for (settings, why) in [
+            (
+                Settings {
+                    offline: true,
+                    ..Settings::default()
+                },
+                "offline mode",
+            ),
+            (
+                Settings {
+                    auto_upgrade: config::AutoUpgrade::Off,
+                    ..Settings::default()
+                },
+                "auto_upgrade is off",
+            ),
+        ] {
+            let quiet = update_check(&settings, &|| panic!("{why} contacts nothing"));
+            assert_eq!(quiet.outcome, Outcome::Unknown);
+            assert!(quiet.detail.contains(why), "{}", quiet.detail);
+        }
+        let newer = update_check(&on, &|| Ok("999.0.0".to_owned()));
         assert_eq!(newer.outcome, Outcome::Warn);
         assert_eq!(
             newer.detail,
@@ -1226,14 +1252,14 @@ mod tests {
         );
         assert_eq!(newer.hint.as_deref(), Some("run rune upgrade"));
 
-        let same = update_check(false, &|| Ok(current.to_owned()));
+        let same = update_check(&on, &|| Ok(current.to_owned()));
         assert_eq!(same.outcome, Outcome::Ok);
         assert_eq!(
             same.detail,
             format!("up to date (latest release {current})")
         );
 
-        let failed = update_check(false, &|| {
+        let failed = update_check(&on, &|| {
             Err(rune_core::error::RuneError::new(
                 ErrorCode::RateLimited,
                 "GitHub rate limit",

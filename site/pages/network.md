@@ -12,7 +12,7 @@ service. Everything below happens because you configured it or because a model t
 | `lite.duckduckgo.com` | The model calls `web_search` and there is no search key | The search query | `web_tools = false`, `RUNE_WEB_TOOLS=false`, or offline |
 | `api.search.brave.com` or `api.tavily.com` | The model calls `web_search` and you gave a key for that service; `rune connect brave` or `rune connect tavily` | The search query, the domains to keep or leave out, your key | `rune auth logout brave` or `tavily`, unset its variable, or as above |
 | The URL the model names | The model calls `web_fetch`, after you approve its domain | A GET request for that URL | `web_tools = false`, `RUNE_WEB_TOOLS=false`, or offline |
-| `api.github.com`, `github.com` | Interactive sessions, at most once a day; `rune upgrade`; `rune doctor` | A GET request with Rune's version in the user agent | `auto_upgrade = "off"` or `RUNE_AUTO_UPGRADE=off` for the daily check; offline for all of them |
+| `api.github.com`, `github.com` | Interactive sessions, at most once a day; `rune upgrade`; `rune doctor` | A GET request with Rune's version in the user agent | `auto_upgrade = "off"` or `RUNE_AUTO_UPGRADE=off` for the daily check and `rune doctor`; offline for all of them |
 | `models.dev` | No cached catalog, or the cache is a day old | A GET request for the public catalog | `model_catalog = false`, offline, or a provider the catalog does not describe |
 | MCP servers you configured | Starting, checking or calling an approved server | Tool calls and their arguments, and the server's credentials | Disable or remove the server; offline skips remote servers |
 | GitHub, through its own `gh` tool | You run `rune review --pr <number>` | What `gh pr view` and `gh pr diff` ask for, with the account `gh` is signed in to | Review a branch with `--branch`; refused offline |
@@ -141,11 +141,12 @@ release is named once. With `auto_upgrade = "install"`, the session downloads it
 when it ends (GitHub serves the files from its download hosts under `githubusercontent.com`),
 checks it against the release's `SHA256SUMS`, and replaces the binary.
 
-`rune upgrade`, `rune upgrade --check` and `rune doctor` ask for the latest release when you run
-them, whatever `auto_upgrade` says; `rune --offline doctor` does not. `rune ask`,
+`rune upgrade` and `rune upgrade --check` ask for the latest release when you run them,
+whatever `auto_upgrade` says. `rune doctor` asks too, unless `auto_upgrade` is off or it runs
+offline. `rune ask`,
 `rune rpc`, `rune acp` and the libraries never check.
 
-Turn the daily check off with `auto_upgrade = "off"` (or `false`) in the user configuration,
+Turn the daily check and that of `rune doctor` off with `auto_upgrade = "off"` (or `false`) in the user configuration,
 `RUNE_AUTO_UPGRADE=off`, or offline mode. Offline, `rune upgrade` refuses to download a
 release.
 

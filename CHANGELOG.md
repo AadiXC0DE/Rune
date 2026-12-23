@@ -451,6 +451,7 @@ Notable changes, newest first. Each entry describes what a user can observe.
   `rune config set theme` with a theme that does not exist.
 - A user setting in a project's `.rune.toml`, such as `allow_unsandboxed` or `web_tools`, is
   reported as one. Some were called unknown keys.
+- `auto_upgrade = "off"` keeps `rune doctor` from asking for the latest release.
 - `rune permissions --explain skill:NAME` and `subagent:run` say that `auto` mode runs them,
   as it does.
 - `context = false` had no effect: `AGENTS.md` and the other instruction files were
