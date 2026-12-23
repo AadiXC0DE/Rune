@@ -18,7 +18,8 @@ pub const TIMEOUT: Duration = Duration::from_secs(30);
 /// A running `rune acp` that allows every permission request once.
 pub struct Editor {
     child: Child,
-    input: ChildStdin,
+    /// Taken when the client leaves.
+    input: Option<ChildStdin>,
     pub frames: Receiver<Value>,
     /// Every update the client was sent, oldest first.
     pub updates: Vec<Value>,
@@ -79,7 +80,7 @@ impl Editor {
             .stderr(Stdio::inherit())
             .spawn()
             .expect("editor server");
-        let input = child.stdin.take().expect("stdin");
+        let input = Some(child.stdin.take().expect("stdin"));
         let output = child.stdout.take().expect("stdout");
         let (sender, frames) = channel();
         std::thread::spawn(move || {
@@ -109,8 +110,9 @@ impl Editor {
     }
 
     pub fn send(&mut self, frame: &Value) {
-        writeln!(self.input, "{frame}").expect("write frame");
-        self.input.flush().expect("flush frame");
+        let input = self.input.as_mut().expect("the client is there");
+        writeln!(input, "{frame}").expect("write frame");
+        input.flush().expect("flush frame");
     }
 
     pub fn call(&mut self, id: u64, method: &str, params: &Value) -> Value {
@@ -228,10 +230,27 @@ impl Editor {
             .filter_map(|update| update["content"]["text"].as_str())
             .collect()
     }
+
+    /// Ends the server at once, whatever it is doing.
+    pub fn kill(mut self) {
+        self.child.kill().expect("the server is killed");
+        self.child.wait().expect("the server ended");
+    }
 }
 
 impl Drop for Editor {
+    /// Leaves as an editor does, by closing the connection. A server that is
+    /// killed while it starts a program on Windows can leave that program behind,
+    /// suspended for ever and holding on to the output of the test run.
     fn drop(&mut self) {
+        drop(self.input.take());
+        let started = std::time::Instant::now();
+        while started.elapsed() < Duration::from_secs(10) {
+            if !matches!(self.child.try_wait(), Ok(None)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }

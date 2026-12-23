@@ -196,7 +196,7 @@ fn a_session_killed_during_a_command_can_be_continued() {
     let mut editor = Editor::start(root.path(), &provider, config);
     let session = editor.open(&workspace);
     editor.prompt_until(3, &session, "Running sleep 20");
-    drop(editor);
+    editor.kill();
 
     let mut editor = Editor::start(root.path(), &provider, config);
     editor.load(&session, &workspace);
