@@ -449,6 +449,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - Words a command does not take are refused: `rune limits set` and `rune sessions frob` ran
   without them. So are `rune sessions --limit` outside 1 to 100, which was cut, and
   `rune config set theme` with a theme that does not exist.
+- A user setting in a project's `.rune.toml`, such as `allow_unsandboxed` or `web_tools`, is
+  reported as one. Some were called unknown keys.
 - `rune permissions --explain skill:NAME` and `subagent:run` say that `auto` mode runs them,
   as it does.
 - `context = false` had no effect: `AGENTS.md` and the other instruction files were

@@ -1952,49 +1952,6 @@ pub const STATUSLINE_FIELDS: [&str; 14] = [
     "session",
 ];
 
-/// Profile-owned keys. Present in a project file, they are ignored and reported.
-const PROFILE_ONLY_KEYS: &[&str] = &[
-    "post_tool_hook",
-    "pre_tool_hook",
-    "hooks",
-    "provider",
-    "models",
-    "model",
-    "base_url",
-    "api_key_env",
-    "anonymous",
-    "permission_mode",
-    "effort",
-    "temperature",
-    "edit_tool",
-    "mcp_tools",
-    "mcp_servers",
-    "tools",
-    "fast_mode",
-    "theme",
-    "color",
-    "motion",
-    "reasoning",
-    "hyperlinks",
-    "notify",
-    "terminal_title",
-    "statusline",
-    "ascii",
-    "auto_upgrade",
-    "offline",
-    "collapse_tool_calls",
-    "banner",
-    "ambiguous_width",
-    "session_titles",
-    "checkpoints",
-    "additional_directories",
-    "review_model",
-    "compaction_model",
-    "cache_warming",
-    "model_catalog",
-    "vision_model",
-];
-
 /// Every `UserConfig` field name, in declaration order.
 pub const USER_KEYS: &[&str] = &[
     "pre_tool_hook",
@@ -2828,7 +2785,7 @@ fn read_project(
     let mut diagnostics = Vec::new();
     if let Some(table) = value.as_table_mut() {
         for key in table.keys().cloned().collect::<Vec<_>>() {
-            if PROFILE_ONLY_KEYS.contains(&key.as_str()) {
+            if is_user_only(&key) {
                 table.remove(&key);
                 diagnostics.push(
                     Diagnostic::new(
@@ -3990,10 +3947,12 @@ pub const fn project_safe_keys() -> &'static [&'static str] {
     PROJECT_KEYS
 }
 
-/// Renders the profile-owned keys, for documentation consistency tests.
+/// Whether a key belongs to the user file alone. In a project file it is ignored
+/// and reported.
 #[must_use]
-pub const fn profile_only_keys() -> &'static [&'static str] {
-    PROFILE_ONLY_KEYS
+pub fn is_user_only(key: &str) -> bool {
+    // `model` is what the entry in `models` is called in other files.
+    key == "model" || (USER_KEYS.contains(&key) && !PROJECT_KEYS.contains(&key))
 }
 
 /// Serializes settings to the JSON shape used by `status --json`.
@@ -5381,7 +5340,20 @@ max_agent_steps = 50
         assert_eq!(diagnostics[0].code, ErrorCode::KeyNotAllowedInScope);
         assert_eq!(diagnostics[0].key.as_deref(), Some("model"));
 
+        // So is every other setting the user file has and a project may not.
+        for key in USER_KEYS.iter().filter(|key| !PROJECT_KEYS.contains(key)) {
+            let project = write(&dir, ".rune.toml", &format!("{key} = true\n"));
+            let (_, diagnostics) = read_project(&project).expect("parse").expect("present");
+            assert_eq!(diagnostics.len(), 1, "{key}: {diagnostics:?}");
+            assert_eq!(
+                diagnostics[0].code,
+                ErrorCode::KeyNotAllowedInScope,
+                "{key}"
+            );
+        }
+
         // And the ignored key never reaches the settings.
+        let project = write(&dir, ".rune.toml", "model = \"sneaky\"\n");
         let settings = load(Some(&project), None, &empty_env());
         assert!(settings.model.is_empty());
         assert!(settings.has_diagnostics());
@@ -6380,10 +6352,7 @@ max_agent_steps = 50
     #[test]
     fn project_and_profile_key_sets_do_not_overlap() {
         for key in project_safe_keys() {
-            assert!(
-                !profile_only_keys().contains(key),
-                "`{key}` is in both sets"
-            );
+            assert!(!is_user_only(key), "`{key}` is in both sets");
         }
     }
 
