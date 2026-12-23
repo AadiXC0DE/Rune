@@ -565,6 +565,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - `rune review` finds what is staged in a repository without a commit, and new files outside
   the folder it is started in. A diff program or colours you set for git no longer get into
   the diff the model reads.
+- A test command run again in another folder, such as another package of the same
+  repository, is no longer compared with the run in the first one.
 
 #### Local model servers
 

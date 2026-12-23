@@ -164,8 +164,8 @@ pub struct Shell {
     limits: FileLimits,
     max_sessions: usize,
     state: Mutex<State>,
-    /// The last log of each test command that finished in its call, so a
-    /// repeat can be shown as what changed.
+    /// The last log of each test command that finished in its call, by the
+    /// folder it ran in and its text, so a repeat can be shown as what changed.
     runs: Mutex<BTreeMap<String, String>>,
 }
 
@@ -556,13 +556,14 @@ impl Shell {
                 }
                 _ => (exit.describe(), exit),
             };
+            let folder = cwd.as_deref().unwrap_or(context.workspace());
             let (mut text, full_text, check) = observe(
                 &process,
                 &command,
                 &state,
                 &mut Position::default(),
                 cap,
-                Some(&self.runs),
+                Some((&self.runs, folder)),
             );
             tell_refused(&mut text, exit.is_success(), &process, context);
             if process.ended_leftovers() && !process.timed_out() {
@@ -1445,8 +1446,8 @@ fn produced(process: &Process) -> u64 {
 /// string the shell received rather than a rendering of it. Bytes the caller
 /// has already seen are not repeated.
 ///
-/// With `runs`, a finished test run that repeats an earlier one is shown as
-/// what changed, and the complete rendering is returned beside it. An ended
+/// With `runs` and the folder it ran in, a finished test run that repeats an
+/// earlier one there is shown as what changed, and the complete rendering is returned beside it. An ended
 /// command also yields what it reported, with the exit status the process
 /// gave; a caller that judges the exit differently replaces it.
 fn observe(
@@ -1455,7 +1456,7 @@ fn observe(
     state: &str,
     seen: &mut Position,
     cap: usize,
-    runs: Option<&Mutex<BTreeMap<String, String>>>,
+    runs: Option<(&Mutex<BTreeMap<String, String>>, &Utf8Path)>,
 ) -> (String, Option<String>, Option<CheckRun>) {
     // Standard error shares the standard output pipe, so this one stream holds
     // everything in the order the command wrote it.
@@ -1473,15 +1474,16 @@ fn observe(
         // A finished test run leads with its verdict, which the cut below
         // always keeps, because the start of the output survives it.
         if let Some(counts) = crate::test_report::parse(&body) {
-            let shown = runs.and_then(|runs| {
+            let shown = runs.and_then(|(runs, folder)| {
                 let mut runs = lock(runs);
+                let key = format!("{folder}\0{command}");
                 let shown = runs
-                    .get(command)
+                    .get(&key)
                     .and_then(|previous| crate::test_report::delta(previous, &body));
-                if runs.len() >= MAX_REMEMBERED_RUNS && !runs.contains_key(command) {
+                if runs.len() >= MAX_REMEMBERED_RUNS && !runs.contains_key(&key) {
                     runs.pop_first();
                 }
-                runs.insert(command.to_owned(), body.clone());
+                runs.insert(key, body.clone());
                 shown
             });
             let header = format!("[tests: {counts}]\n");
@@ -4174,6 +4176,34 @@ mod tests {
             let output = run(quiet);
             assert!(!output.contains(ENDED_NOTICE), "{output}");
         }
+    }
+
+    #[test]
+    fn a_test_run_is_not_compared_with_one_in_another_folder() {
+        let tool = shell(4, TEST_CAP);
+        let (dir, context) = workspace();
+        let numbered = |count: usize| {
+            let lines: Vec<String> = (0..count).map(|n| format!("  at frame {n}\n")).collect();
+            lines.concat()
+        };
+        let run = |folder: &str, outcome: &str| {
+            let inside = dir.path().join(folder);
+            std::fs::create_dir_all(&inside).expect("folder");
+            let log = format!(
+                "{}test {folder} ... {outcome}\ntest result: FAILED. 0 passed; 1 failed\n",
+                numbered(10)
+            );
+            std::fs::write(inside.join("log.txt"), log).expect("log");
+            let command = "cat log.txt";
+            let arguments = serde_json::json!({"action": "run", "command": command, "cwd": folder});
+            call(&tool, &context, &arguments).text
+        };
+        assert!(run("a", "FAILED").contains("[tests: "));
+        let other = run("b", "FAILED");
+        assert!(!other.contains("since the last run"), "{other}");
+        // The run in the folder itself is still what a repeat is compared with.
+        let again = run("a", "ok");
+        assert!(again.contains("now passing: a"), "{again}");
     }
 
     #[test]
