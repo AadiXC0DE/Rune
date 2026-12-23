@@ -314,6 +314,17 @@ Notable changes, newest first. Each entry describes what a user can observe.
   settings that the next project's commands obey.
 - A `user_prompt` hook and the `prompt` record of `rune ask --jsonl` got a key in your
   message as you typed it. They get it masked.
+- A `deny` rule you or a project wrote holds in `full-access` too, for every tool, in
+  `rune ask`, subagents, editor sessions and `!` commands. That mode ran the call anyway.
+  Built-in rules and `ask` rules still do not interrupt it. The model is told these refusals
+  there as well, and `rune permissions --explain` says what happens.
+- `rune projects reject` takes back everything an approval gave: hooks and `allow` rules
+  stayed in force. A project rejected with an earlier version has lost them too.
+- A command tool or an agent profile a repository adds or changes after you approved the
+  project needs a new approval, as its hooks, rules and MCP servers did. A session, `rune
+  ask` and `rune doctor` name what is left out, and `rune projects status` and `approve` show
+  what each would run. A project approved before this version needs `rune projects approve`
+  once more for its tools, which is said at the start.
 - No built-in rule lets a command read around in your home directory any more where no
   sandbox hides your keys: `grep -r key ~`, `cat ~/.*/credentials` or `cat ../other/.env`
   asks, or is reviewed in `auto` mode. The same goes for `git diff`, `git show` and
