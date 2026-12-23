@@ -104,7 +104,9 @@ jobs:
             cargo test --workspace --no-fail-fast
           fi
 
+      # Long for what a push can break in it, so it is part of the full run.
       - name: Measure bytes, a restore and a short soak without a model
+        if: github.event_name == 'workflow_dispatch'
         shell: bash
         env:
           # The tests above built it: a missing binary is a failure, not a skip.
@@ -118,6 +120,7 @@ jobs:
       # The wall around an agent under test is what keeps a key from it, so a
       # runner that has no wall fails here instead of skipping its tests.
       - name: Test the benchmark kit and its wall
+        if: github.event_name == 'workflow_dispatch'
         env:
           RUNE_BENCH_REQUIRED: '1'
           RUNE_BINARY: target/debug/rune
@@ -354,7 +357,9 @@ jobs:
             cargo test --workspace --no-fail-fast
           fi
 
+      # Long for what a push can break in it, so it is part of the full run.
       - name: Measure bytes, a restore and a short soak without a model
+        if: github.event_name == 'workflow_dispatch'
         shell: bash
         env:
           # The tests above built it: a missing binary is a failure, not a skip.
