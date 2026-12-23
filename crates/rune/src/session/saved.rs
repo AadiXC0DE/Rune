@@ -91,9 +91,8 @@ impl Conversation<'_> {
     /// `/new`: starts another conversation in a session of its own.
     pub(super) fn start_new(&mut self, note: &mut dyn FnMut(String)) -> Result<()> {
         let (host, config, recorder) = (self.host, self.config, self.recorder);
-        // Handled here because the recorder and the conversation
-        // both live in this closure, and starting a fresh
-        // conversation means replacing both together.
+        // Starting a fresh conversation means replacing the recorder and
+        // the history together.
         let id = SessionId::generate();
         let fresh = Recorder::create(&config.paths, &id)?;
         fresh.set_workspace(&config.workspace)?;

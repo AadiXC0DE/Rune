@@ -74,6 +74,7 @@ mod host;
 mod hosts;
 mod line;
 mod mentions;
+mod message;
 mod model_picker;
 mod models;
 mod opening;
@@ -439,12 +440,8 @@ fn converse(live: Live) -> Result<Ended> {
         host.setup.open(None);
     }
 
-    // Held rather than read off the config at the point of use, because the
-    // input closure borrows the config and a model chosen mid-session has to be
-    // able to build a catalog from the same settings the session started with.
-    let settings = config.settings.clone();
     let mut completion_context = ExecutionContext::new(config.workspace.clone());
-    for root in &settings.additional_directories {
+    for root in &config.settings.additional_directories {
         completion_context = completion_context.with_root(root.clone());
     }
     let completion_limits = rune_tools::workspace::FileLimits::from_budget(&limits);

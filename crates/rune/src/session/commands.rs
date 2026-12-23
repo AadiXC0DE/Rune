@@ -198,9 +198,6 @@ impl Conversation<'_> {
                 }
             }
             Handled::Compact => {
-                // Handled here because this closure already mutably
-                // borrows the conversation, and a second borrower would
-                // not compile for the right reason.
                 return compact_history(
                     host,
                     self.history,
