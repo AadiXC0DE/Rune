@@ -398,6 +398,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
   right to write away. A file comes back with the permissions it had.
 - After `/new`, `/resume` or a rewind, `/undo` could take back what the conversation
   before it had changed as well. Each conversation now undoes its own turns only.
+- A conversation opened again, or taken back with `/rewind`, sent the hidden reasoning of
+  one provider to the next one you chose, which refused every message. Reasoning now goes
+  back to the provider that wrote it and to no other, also from sessions of earlier versions.
 - A first checkpoint that took over 30 seconds failed and left a lock behind that made
   every later one fail, so nothing could be undone in that project.
 - `/undo`, `/redo` and `/rewind` put many files back at once. On Windows it took over 10 s

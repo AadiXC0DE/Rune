@@ -478,6 +478,8 @@ pub struct StreamOutcome {
     pub usage: crate::stream::Usage,
     /// Provider state to store with the assistant message.
     pub replay: Option<String>,
+    /// The `dialect:model` that answered, once whoever asked has noted it.
+    pub origin: Option<String>,
     /// Normalized stop reason.
     pub finish: Option<crate::stream::FinishReason>,
     /// What the provider named as the reason, when it declined on policy grounds.
@@ -1790,6 +1792,7 @@ impl<'a> StreamState<'a> {
             events,
             usage: self.reducer.usage(),
             replay: self.reducer.replay(),
+            origin: None,
             finish: None,
             refusal: None,
             interrupted: false,

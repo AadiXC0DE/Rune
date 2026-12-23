@@ -579,6 +579,20 @@ impl History {
         seq
     }
 
+    /// Notes that `origin` wrote the answers whose reasoning does not say whose
+    /// it is, as in sessions saved before that was recorded. One of a shape that
+    /// `origin` does not produce is left alone.
+    pub fn name_answers(&mut self, origin: &str) {
+        for turn in &mut self.turns {
+            if turn.role == Role::Assistant
+                && turn.origin.is_none()
+                && rune_net::normalize::may_be_of(turn.replay.as_deref(), origin)
+            {
+                turn.origin = Some(origin.to_owned());
+            }
+        }
+    }
+
     /// Replaces the name and arguments of a recorded tool call, so a call that
     /// ran in a repaired form is shown that way next to its result.
     ///

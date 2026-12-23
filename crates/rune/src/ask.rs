@@ -174,6 +174,7 @@ impl Resumed {
         let store = SessionStore::open(&paths.session_dir(id))?;
         let state = store.read()?;
         let mut history = crate::session_log::history_from(&state);
+        history.name_answers(&rune_session::origin::of_unnamed(store.dir()));
         history.freeze_pins();
         let unfinished = unfinished
             .then(|| crate::continue_turn::classify(&state, &history))
@@ -3356,9 +3357,7 @@ impl LiveLog {
 
     /// Records a completed response and its usage.
     fn response(&self, outcome: &StreamOutcome) -> Result<()> {
-        let (parts, _) = turn::assistant_parts(outcome);
-        let mut message = rune_agent::history::Turn::assistant(0, parts);
-        message.replay.clone_from(&outcome.replay);
+        let (message, _) = turn::answer_turn(outcome);
         if !message.parts.is_empty() {
             self.message(&message)?;
         }

@@ -51,12 +51,45 @@ pub fn for_request<'a>(plan: &'a RequestPlan, dialect: &str) -> Cow<'a, RequestP
 /// One repair: `None` when the messages need no change.
 type Step = fn(&[Message], &RequestPlan, bool) -> Option<Vec<Message>>;
 
+/// The dialect that writes stored reasoning of this shape.
+fn dialect_of(replay: Option<&str>) -> &'static str {
+    use serde_json::Value;
+    match replay.and_then(|replay| serde_json::from_str(replay).ok()) {
+        Some(Value::Array(items)) if items.iter().any(|item| item["type"] == "reasoning") => {
+            "responses"
+        }
+        Some(Value::Array(_)) => ANTHROPIC,
+        Some(Value::Object(fields)) if fields.contains_key("gemini_parts") => "gemini",
+        // It keeps reasoning as plain text too.
+        _ => "chat_completions",
+    }
+}
+
+/// Whether `origin`, a `dialect:model`, can have written reasoning of this shape.
+#[must_use]
+pub fn may_be_of(replay: Option<&str>, origin: &str) -> bool {
+    match origin.split_once(':') {
+        Some((crate::chatgpt::NAME, _)) => dialect_of(replay) == "responses",
+        Some((source, _)) => dialect_of(replay) == source,
+        None => false,
+    }
+}
+
 /// Whether reasoning stored on `message` was written by another model.
 fn is_foreign(message: &Message, plan: &RequestPlan, anthropic: bool) -> bool {
-    let Some(origin) = message.origin.as_deref() else {
+    if message.role != Role::Assistant || plan.origin.is_empty() {
         return false;
+    }
+    let Some(origin) = message.origin.as_deref() else {
+        // Saved before the origin was. Two dialects have one vendor each, which
+        // the shape then names. The others are spoken by many, and all of them
+        // accept an answer without its reasoning.
+        let one_vendor = ["anthropic:", "gemini:"]
+            .iter()
+            .any(|source| plan.origin.starts_with(source));
+        return !(one_vendor && may_be_of(message.replay.as_deref(), &plan.origin));
     };
-    if message.role != Role::Assistant || plan.origin.is_empty() || origin == plan.origin {
+    if origin == plan.origin {
         return false;
     }
     // Thinking is kept across Claude models; the endpoint drops what the new
@@ -435,6 +468,44 @@ mod tests {
         let sent = for_request(&plan, "chat_completions");
         assert!(sent.messages[1].replay.is_none());
         assert_eq!(sent.messages[1].parts, vec![text("answer")]);
+    }
+
+    #[test]
+    fn reasoning_without_an_origin_goes_only_where_its_shape_tells_the_vendor() {
+        let encrypted = r#"[{"type":"reasoning","id":"rs","encrypted_content":"x"}]"#;
+        let gemini = r#"{"gemini_parts":[{"text":"t","thoughtSignature":"s"}]}"#;
+        let chat = r#"{"_tool_call_ids":[],"reasoning":{"field":"reasoning","text":"t"}}"#;
+        for (origin, kept) in [
+            ("anthropic:m", Some(THINKING)),
+            ("gemini:m", Some(gemini)),
+            // Several providers speak these, so it could be anyone's.
+            ("responses:m", None),
+            ("chatgpt:m", None),
+            ("chat_completions:m", None),
+        ] {
+            for replay in [THINKING, encrypted, gemini, chat] {
+                let mut old = reasoned("", replay);
+                old.origin = None;
+                let plan = plan(
+                    origin,
+                    vec![Message::user("hi"), old, Message::user("next")],
+                );
+                let sent = for_request(&plan, origin.split(':').next().expect("dialect"));
+                let expected = (kept == Some(replay)).then_some(replay);
+                assert_eq!(sent.messages[1].replay.as_deref(), expected, "{origin}");
+                assert!(sent.messages[1].text().contains("answer"), "{origin}");
+            }
+        }
+        for (origin, replay, may) in [
+            ("chatgpt:m", encrypted, true),
+            ("responses:m", encrypted, true),
+            ("responses:m", THINKING, false),
+            ("anthropic:m", encrypted, false),
+            ("chat_completions:a:b", chat, true),
+            ("", chat, false),
+        ] {
+            assert_eq!(may_be_of(Some(replay), origin), may, "{origin} {replay}");
+        }
     }
 
     #[test]

@@ -1627,17 +1627,13 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
 
         // Record the assistant turn, including any replay state the provider
         // requires on the next request.
-        let (parts, pending_calls) = assistant_parts(&outcome);
-        let recorded = !parts.is_empty() || !pending_calls.is_empty();
+        let (answer, pending_calls) = answer_turn(&outcome);
+        let recorded = !answer.parts.is_empty() || !pending_calls.is_empty();
         if recorded {
             // The replay value travels with the turn that produced it, because
             // a later request must send it back unchanged and must not inherit
             // it from an earlier turn.
-            history.push_assistant_with_replay(
-                parts,
-                outcome.replay.clone(),
-                Some(request_origin(host)),
-            );
+            history.push_assistant_with_replay(answer.parts, answer.replay, answer.origin);
         }
 
         if pending_calls.is_empty() {
@@ -2338,6 +2334,7 @@ fn kept_from_cut(err: &rune_net::error::NetError) -> Option<StreamOutcome> {
         events,
         usage: partial.usage,
         replay: partial.replay.clone(),
+        origin: None,
         refusal: None,
         finish: Some(finish),
         interrupted: true,
@@ -2525,6 +2522,7 @@ fn stream_with_retry(
         match response {
             Ok(mut outcome) => {
                 outcome.usage.priced_micros = host.step_cost(None, &plan.model, &outcome.usage);
+                outcome.origin = Some(plan.origin);
                 if attempt > 1 {
                     host.emit(Event::ProviderRetryFinished { step });
                 }
@@ -4616,7 +4614,7 @@ fn bound_result(content: String, remaining: usize) -> String {
 /// Reasoning is kept, so a provider that requires its own reasoning replayed
 /// is never sent a conversation with the thinking removed.
 #[must_use]
-pub fn assistant_parts(outcome: &StreamOutcome) -> (Vec<ContentPart>, Vec<PreparedCall>) {
+fn assistant_parts(outcome: &StreamOutcome) -> (Vec<ContentPart>, Vec<PreparedCall>) {
     let tool_calls = outcome.tool_calls();
     let mut parts: Vec<ContentPart> = Vec::new();
     let mut pending_calls = Vec::new();
@@ -4653,6 +4651,20 @@ pub fn assistant_parts(outcome: &StreamOutcome) -> (Vec<ContentPart>, Vec<Prepar
         }
     }
     (coalesce_text(parts), pending_calls)
+}
+
+/// Builds the assistant turn of a response, as the conversation and every saved
+/// session hold it, and the calls it asked for.
+///
+/// What the provider wants back travels with who wrote it: without that a
+/// conversation read from its log would send it to any other provider.
+#[must_use]
+pub fn answer_turn(outcome: &StreamOutcome) -> (crate::history::Turn, Vec<PreparedCall>) {
+    let (parts, calls) = assistant_parts(outcome);
+    let mut answer = crate::history::Turn::assistant(0, parts);
+    answer.replay.clone_from(&outcome.replay);
+    answer.origin.clone_from(&outcome.origin);
+    (answer, calls)
 }
 
 /// The placeholder assistant turn for a reply cut off before any answer.

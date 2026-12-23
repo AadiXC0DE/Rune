@@ -2908,12 +2908,10 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
         if let Some(models) = &self.setup.models {
             models.charge(&mut self.spent(), None, &self.config.model, &outcome.usage);
         }
-        let (parts, _) = turn::assistant_parts(outcome);
-        if parts.is_empty() {
+        let (message, _) = turn::answer_turn(outcome);
+        if message.parts.is_empty() {
             return;
         }
-        let mut message = rune_agent::history::Turn::assistant(0, parts);
-        message.replay.clone_from(&outcome.replay);
         let events = match rune_session::conversation::message_events(
             &message,
             self.saved_turn(),

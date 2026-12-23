@@ -541,7 +541,8 @@ impl Sessions {
                 config.model.clone_from(model);
             }
         }
-        let history = history_from_events(&state.events);
+        let mut history = history_from_events(&state.events);
+        history.name_answers(&rune_session::origin::of_unnamed(store.dir()));
         history.validate().map_err(|err| {
             RuneError::invariant(
                 "session_history",

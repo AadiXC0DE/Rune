@@ -7,15 +7,13 @@ use rune_core::error::Result;
 use rune_core::id::SessionId;
 use rune_core::paths::Paths;
 use rune_core::tool::ToolSpec;
+use rune_session::origin::{MAX_PREFIX_BYTES, PREFIX_FILE};
 use serde::{Deserialize, Serialize};
 
 use crate::context_watch::FileRecord;
 
 /// The format written by this build.
 const VERSION: u32 = 1;
-
-/// Largest prefix file read back.
-const MAX_PREFIX_BYTES: u64 = 8 * 1024 * 1024;
 
 /// What a session's requests open with, and what it was built from.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +38,10 @@ pub struct SavedPrefix {
     pub skills: Vec<String>,
     /// The detected test command.
     pub test_command: Option<String>,
+    /// Who wrote the answers of the log that do not say it. Kept from the file
+    /// this one replaces, which was the last to know.
+    #[serde(default)]
+    unnamed_by: Option<String>,
 }
 
 impl SavedPrefix {
@@ -68,6 +70,7 @@ impl SavedPrefix {
             instruction_files,
             skills,
             test_command,
+            unnamed_by: None,
         }
     }
 
@@ -84,12 +87,16 @@ impl SavedPrefix {
 
 /// Where a session keeps its prefix.
 fn path(paths: &Paths, id: &SessionId) -> Utf8PathBuf {
-    paths.session_dir(id).join("prefix.json")
+    paths.session_dir(id).join(PREFIX_FILE)
 }
 
 /// Saves a session's prefix, replacing the earlier one.
 pub fn save(paths: &Paths, id: &SessionId, prefix: &SavedPrefix) -> Result<()> {
-    let text = serde_json::to_string(prefix).map_err(|err| {
+    let prefix = SavedPrefix {
+        unnamed_by: Some(rune_session::origin::of_unnamed(&paths.session_dir(id))),
+        ..prefix.clone()
+    };
+    let text = serde_json::to_string(&prefix).map_err(|err| {
         rune_core::error::RuneError::new(rune_core::error::ErrorCode::Internal, err.to_string())
     })?;
     rune_core::paths::write_private_atomic(&path(paths, id), &text)
@@ -145,7 +152,11 @@ mod tests {
         rune_core::paths::create_dir_private(&paths.session_dir(&id)).expect("session dir");
         assert!(load(&paths, &id).is_none());
         save(&paths, &id, &prefix()).expect("save");
-        assert_eq!(load(&paths, &id), Some(prefix()));
+        let saved = SavedPrefix {
+            unnamed_by: Some(String::new()),
+            ..prefix()
+        };
+        assert_eq!(load(&paths, &id), Some(saved));
         // Another format version is rebuilt rather than trusted.
         let mut other = prefix();
         other.version = VERSION.saturating_add(1);

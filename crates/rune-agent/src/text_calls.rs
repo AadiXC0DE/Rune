@@ -252,6 +252,7 @@ mod tests {
             ],
             usage: rune_net::stream::Usage::default(),
             replay: None,
+            origin: None,
             finish: Some(FinishReason::Stop),
             refusal: None,
             interrupted: false,

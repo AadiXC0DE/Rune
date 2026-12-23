@@ -343,7 +343,8 @@ that on your own computer, leave it running and open the address there.
   providers, as with any limit. It does not say when the limit resets, because it is not
   told.
 - `openai` with an API key is another provider, and both can be connected. `/model`
-  lists the models of both. The hidden reasoning of one is not sent to the other.
+  lists the models of both. The hidden reasoning of one is not sent to the other,
+  also after the session was closed and opened again.
 - Requests go to OpenAI's own address, whatever `base_url` says. Fast mode is refused.
 - You stay signed in for as long as you use Rune at least once in 30 days. `rune auth`
   shows the account. `rune auth logout chatgpt` ends the sign-in at OpenAI and removes it

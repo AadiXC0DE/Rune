@@ -513,9 +513,7 @@ impl Recorder {
     /// independent of model history, which can compact between steps.
     pub fn response(&mut self, outcome: &rune_net::transport::StreamOutcome) -> Result<()> {
         self.begin_turn()?;
-        let (parts, _) = rune_agent::turn::assistant_parts(outcome);
-        let mut message = rune_agent::history::Turn::assistant(0, parts);
-        message.replay.clone_from(&outcome.replay);
+        let (message, _) = rune_agent::turn::answer_turn(outcome);
         if message.parts.is_empty() {
             return Ok(());
         }
@@ -1160,7 +1158,8 @@ pub fn load(paths: &Paths, id: &SessionId) -> Result<(Recorder, History)> {
         )
         .with_hint("resume the session that created it"));
     }
-    let history = history_from(&state);
+    let mut history = history_from(&state);
+    history.name_answers(&rune_session::origin::of_unnamed(&dir));
     let mut recorder = Recorder::open(paths, id)?;
     // Usage is per turn and can include several requests. It is an estimate,
     // not an exact current request count. Never sum repeated conversation input.
@@ -3063,8 +3062,8 @@ mod tests {
         let at = |history: &History| u64::try_from(history.len()).expect("length");
         let respond = |recorder: &mut Recorder, live: &mut History, outcome| {
             recorder.response(&outcome).expect("response");
-            let (parts, _) = rune_agent::turn::assistant_parts(&outcome);
-            live.push_assistant(parts);
+            let (answer, _) = rune_agent::turn::answer_turn(&outcome);
+            live.push_assistant(answer.parts);
         };
 
         // A prompt with a note before it.
