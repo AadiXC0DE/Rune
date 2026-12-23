@@ -71,7 +71,11 @@
 <tbody>
 <tr><td><code>--json</code></td><td>Print one JSON object instead of Markdown.</td></tr>
 <tr><td><code>--jsonl</code></td><td>Stream bounded JSONL events (takes precedence over --json); the records are listed in REFERENCE.md under Headless runs.</td></tr>
+<tr><td><code>--output-schema &lt;file&gt;</code></td><td>Make the final answer JSON that matches this JSON Schema. The provider enforces it where it can and Rune checks it either way, asking once more if it does not match. An answer that still does not match exits 4.</td></tr>
+<tr><td><code>--output-file &lt;path&gt;</code></td><td>Also write the final answer to this file.</td></tr>
 <tr><td><code>--no-save</code></td><td>Do not create a session.</td></tr>
+<tr><td><code>--resume &lt;id&gt;</code></td><td>Send the prompt to this saved session as its next message. <code>last</code> is the latest session in this workspace; a session open elsewhere is refused.</td></tr>
+<tr><td><code>--continue</code></td><td>Same as <code>--resume last</code>. Also -c.</td></tr>
 <tr><td><code>--continue-turn &lt;id&gt;</code></td><td>Continue the last turn of this saved session, which stopped before it finished, instead of sending a prompt. Calls that finished are not run again. <code>last</code> is the latest session in this workspace.</td></tr>
 <tr><td><code>--checkpoints</code></td><td>Snapshot the workspace before and after the turn so it can be restored with rune session restore.</td></tr>
 <tr><td><code>--image &lt;path&gt;</code></td><td>Attach a PNG, JPEG, GIF, or WebP file. Repeatable; 8 MiB total, at most 16 images.</td></tr>
@@ -87,8 +91,32 @@
   0    the model finished (stop_reason end_turn)
   1    the run failed: provider_error, refused, content_filter, stalled, or an error before the first request
   3    a limit ended the run and its output is usable: max_model_turns, max_output_tokens, time_limit, spend_limit, objective_token_budget
+  4    the answer does not match --output-schema
   130  interrupted by SIGINT
   143  stopped by SIGTERM or SIGHUP</pre>
+<h3><code>rune run [flags] &lt;name&gt; [arguments]</code></h3>
+<p>Run a custom command without an interactive session</p>
+<div class="table"><table>
+<thead><tr><th>Flag</th><th>Description</th></tr></thead>
+<tbody>
+<tr><td><code>--json</code></td><td>Print one JSON object instead of Markdown.</td></tr>
+<tr><td><code>--jsonl</code></td><td>Stream bounded JSONL events (takes precedence over --json); the records are listed in REFERENCE.md under Headless runs.</td></tr>
+<tr><td><code>--output-schema &lt;file&gt;</code></td><td>Make the final answer JSON that matches this JSON Schema. The provider enforces it where it can and Rune checks it either way, asking once more if it does not match. An answer that still does not match exits 4.</td></tr>
+<tr><td><code>--output-file &lt;path&gt;</code></td><td>Also write the final answer to this file.</td></tr>
+<tr><td><code>--no-save</code></td><td>Do not create a session.</td></tr>
+<tr><td><code>--resume &lt;id&gt;</code></td><td>Send the prompt to this saved session as its next message. <code>last</code> is the latest session in this workspace; a session open elsewhere is refused.</td></tr>
+<tr><td><code>--continue</code></td><td>Same as <code>--resume last</code>. Also -c.</td></tr>
+<tr><td><code>--continue-turn &lt;id&gt;</code></td><td>Continue the last turn of this saved session, which stopped before it finished, instead of sending a prompt. Calls that finished are not run again. <code>last</code> is the latest session in this workspace.</td></tr>
+<tr><td><code>--checkpoints</code></td><td>Snapshot the workspace before and after the turn so it can be restored with rune session restore.</td></tr>
+<tr><td><code>--image &lt;path&gt;</code></td><td>Attach a PNG, JPEG, GIF, or WebP file. Repeatable; 8 MiB total, at most 16 images.</td></tr>
+<tr><td><code>--max-steps &lt;n&gt;</code></td><td>Stop after this many model steps; the last one answers without tools. 0 means no limit.</td></tr>
+<tr><td><code>--timeout &lt;seconds&gt;</code></td><td>Stop the run after this many seconds and report what it did.</td></tr>
+<tr><td><code>--max-cost &lt;usd&gt;</code></td><td>Stop the run once its estimated cost reaches this many dollars.</td></tr>
+<tr><td><code>--goal &lt;objective&gt;</code></td><td>Work toward this objective; it is added to the instructions.</td></tr>
+<tr><td><code>--judge</code></td><td>With --goal, check the result against the objective before finishing.</td></tr>
+<tr><td><code>--context-report</code></td><td>Add a context object to the JSON result: the last request&#39;s estimated tokens by part.</td></tr>
+</tbody>
+</table></div>
 <h3><code>rune acp [--log-file &lt;path&gt;] [--login]</code></h3>
 <p>Serve the Agent Client Protocol over standard input and output</p>
 <ul>
@@ -101,12 +129,28 @@
 <tr><td><code>--login</code></td><td>Choose a model provider and save its key, then exit; the login an editor runs in a terminal.</td></tr>
 </tbody>
 </table></div>
-<h3><code>rune review [context]</code></h3>
-<p>Review the pending changes in the workspace</p>
+<h3><code>rune review [flags] [context]</code></h3>
+<p>Review pending changes, a branch, a commit or a pull request, changing nothing</p>
 <ul>
   <li><code>pr</code>: Same as <code>rune review</code>; reviews pending workspace changes with optional context.</li>
   <li><code>issue</code>: Same as <code>rune review</code>; reviews pending workspace changes with optional context.</li>
 </ul>
+<div class="table"><table>
+<thead><tr><th>Flag</th><th>Description</th></tr></thead>
+<tbody>
+<tr><td><code>--base &lt;ref&gt;</code></td><td>Review what this branch added since it left this branch or commit.</td></tr>
+<tr><td><code>--branch &lt;name&gt;</code></td><td>Review what this branch added since it left --base, or the default branch without one. HEAD is the current branch.</td></tr>
+<tr><td><code>--commit &lt;rev&gt;</code></td><td>Review one commit.</td></tr>
+<tr><td><code>--staged</code></td><td>Review what is staged.</td></tr>
+<tr><td><code>--pr &lt;number&gt;</code></td><td>Review a pull request on GitHub, read with the gh command.</td></tr>
+<tr><td><code>--json</code></td><td>Print one JSON object instead of Markdown.</td></tr>
+<tr><td><code>--output-schema &lt;file&gt;</code></td><td>Make the final answer JSON that matches this JSON Schema. The provider enforces it where it can and Rune checks it either way, asking once more if it does not match. An answer that still does not match exits 4.</td></tr>
+<tr><td><code>--output-file &lt;path&gt;</code></td><td>Also write the final answer to this file.</td></tr>
+<tr><td><code>--max-steps &lt;n&gt;</code></td><td>Stop after this many model steps; the last one answers without tools. 0 means no limit.</td></tr>
+<tr><td><code>--timeout &lt;seconds&gt;</code></td><td>Stop the run after this many seconds and report what it did.</td></tr>
+<tr><td><code>--max-cost &lt;usd&gt;</code></td><td>Stop the run once its estimated cost reaches this many dollars.</td></tr>
+</tbody>
+</table></div>
 <h3><code>rune bench &lt;tasks-dir&gt; [--only &lt;ids&gt;] [--trials &lt;n&gt;] [--split &lt;name&gt;] [--jobs &lt;n&gt;] [--logs &lt;dir&gt;] [--json]</code></h3>
 <p>Measure the configured model and harness on coding tasks</p>
 <div class="table"><table>
