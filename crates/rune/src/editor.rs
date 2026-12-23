@@ -9,11 +9,11 @@ use std::time::Duration;
 use camino::{Utf8Path, Utf8PathBuf};
 use rune_acp::ServerConfig;
 use rune_acp::extras::{
-    AskedCall, Extras, ModelChoice, OwnCommand, Record, Settled, Submitted, TurnScope,
+    AskedCall, Extras, ModelChoice, OwnCommand, Proof, Record, Settled, Submitted, TurnScope,
 };
 use rune_agent::History;
 use rune_agent::turn::{
-    Appendix, CallResult, Event, Host, PostToolEffect, PreToolOutcome, PreparedCall,
+    Appendix, CallResult, Event, Host, PostToolEffect, PreToolOutcome, PreparedCall, TurnOutcome,
 };
 use rune_context::mcp::Client;
 use rune_core::budget::LimitName;
@@ -612,6 +612,17 @@ impl Extras for EditorSession {
 
     fn steered(&self, text: &str) {
         self.review.add_message(text);
+    }
+
+    fn proof(&self, outcome: &TurnOutcome) -> Option<Proof> {
+        let facts = crate::proof::VerificationFacts::of(&outcome.checks, &self.workspace);
+        Some(Proof {
+            line: crate::proof::line(outcome.verification, &facts)?,
+            facts: serde_json::json!({
+                "verification": outcome.verification.as_str(),
+                "verification_facts": facts,
+            }),
+        })
     }
 
     fn turn_ended(&self, turn: &TurnScope<'_>, failure: Option<&str>) {

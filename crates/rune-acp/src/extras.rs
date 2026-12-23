@@ -2,7 +2,9 @@
 
 use camino::Utf8Path;
 use rune_agent::History;
-use rune_agent::turn::{Appendix, CallResult, Host, PostToolEffect, PreToolOutcome, PreparedCall};
+use rune_agent::turn::{
+    Appendix, CallResult, Host, PostToolEffect, PreToolOutcome, PreparedCall, TurnOutcome,
+};
 use rune_core::config::PermissionMode;
 use rune_core::error::Result;
 use rune_net::message::ToolSpec;
@@ -104,6 +106,16 @@ pub enum Submitted {
     Blocked(String),
 }
 
+/// What the result of a turn rests on: the check that passed after the last
+/// change, or what nothing has checked.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Proof {
+    /// One line for the user.
+    pub line: String,
+    /// The same for a program, sent with the turn's answer.
+    pub facts: Value,
+}
+
 /// The parts of a session this crate knows nothing about.
 ///
 /// They come from the program that embeds the server, which has them for its
@@ -160,6 +172,9 @@ pub trait Extras: Send + Sync {
 
     /// Called when the turn is over, with why it failed when it did.
     fn turn_ended(&self, turn: &TurnScope<'_>, failure: Option<&str>);
+
+    /// What the result of a finished turn rests on, when it changed something.
+    fn proof(&self, outcome: &TurnOutcome) -> Option<Proof>;
 
     /// Settles a call by the rules and, where they leave it open, in whatever
     /// other way the program has.

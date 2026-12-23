@@ -1865,6 +1865,25 @@ impl SessionHost {
         }
     }
 
+    /// The row under a turn's summary that says what its result rests on.
+    fn proof_row(&self, proof: &str, verdict: turn::Verification) -> String {
+        const INDENT: usize = 2;
+        let theme = self.theme();
+        let slot = match verdict {
+            turn::Verification::Failed => Slot::Error,
+            turn::Verification::Partial | turn::Verification::Unverified => Slot::Warning,
+            _ => Slot::Dim,
+        };
+        let text = transcript::sanitize(proof);
+        let width = usize::from(self.width()).saturating_sub(INDENT);
+        let (shown, _) = rune_term::width::truncate_to_width(&text, width);
+        format!(
+            "{}  {shown}{}",
+            theme.sgr(slot, self.depth),
+            rune_term::engine::Style::RESET
+        )
+    }
+
     /// Puts one notice in scrollback, after what the model has said so far.
     fn commit_notice(&self, text: &str) {
         let mut lines = self.narration_rows();
@@ -6645,6 +6664,7 @@ fn converse(live: Live) -> Result<Ended> {
                 host.set_title_state("idle");
                 host.notify_turn_end(reader.focus(), elapsed.unwrap_or_default(), "finished");
                 let mut lines = report_turn(&outcome, &host, &reasoning)?;
+                let proof = crate::proof::of_turn(&outcome, host.context.workspace());
                 if host.accessible
                     && let Some(segments) = summary_segments(
                         &outcome,
@@ -6662,6 +6682,9 @@ fn converse(live: Live) -> Result<Ended> {
                         .collect::<Vec<_>>()
                         .join(", ");
                     lines.push(format!("Summary: {}", transcript::sanitize(&text)));
+                    if let Some(proof) = &proof {
+                        lines.push(transcript::sanitize(proof));
+                    }
                 }
                 if !host.accessible
                     && let Some(segments) = summary_segments(
@@ -6686,9 +6709,11 @@ fn converse(live: Live) -> Result<Ended> {
                         })
                         .collect::<Vec<_>>()
                         .join(summary_separator(host.ascii));
-                    lines.extend(
-                        host.spaced(RowKind::Summary, &[format!("{dim}  {summary}{reset}")]),
-                    );
+                    let mut rows = vec![format!("{dim}  {summary}{reset}")];
+                    if let Some(proof) = &proof {
+                        rows.push(host.proof_row(proof, outcome.verification));
+                    }
+                    lines.extend(host.spaced(RowKind::Summary, &rows));
                 }
                 let activity = if host.accessible {
                     None
@@ -16326,15 +16351,6 @@ fn summary_segments(
             ),
             None,
         );
-    }
-    match outcome.verification {
-        turn::Verification::NotApplicable => {}
-        turn::Verification::Unknown => push!(3, "changes unknown".to_owned(), None),
-        turn::Verification::Verified => push!(3, "verified".to_owned(), None),
-        turn::Verification::Partial => push!(3, "partial check".to_owned(), Some(Slot::Warning)),
-        turn::Verification::Checked => push!(3, "checked".to_owned(), None),
-        turn::Verification::Failed => push!(3, "check failed".to_owned(), Some(Slot::Error)),
-        turn::Verification::Unverified => push!(3, "unverified".to_owned(), Some(Slot::Warning)),
     }
     if let Some(judge) = &outcome.judge {
         push!(4, format!("judge {}", judge.rounds), None);
@@ -27058,35 +27074,25 @@ mod tests {
     }
 
     #[test]
-    fn the_summary_names_the_verdict() {
-        for (verification, expected, slot) in [
-            (turn::Verification::Verified, Some("verified"), None),
-            (turn::Verification::Checked, Some("checked"), None),
-            (
-                turn::Verification::Unverified,
-                Some("unverified"),
-                Some(Slot::Warning),
-            ),
-            (
-                turn::Verification::Failed,
-                Some("check failed"),
-                Some(Slot::Error),
-            ),
-            (turn::Verification::NotApplicable, None, None),
+    fn a_turns_proof_stands_in_its_colour_and_fits_the_width() {
+        let host = test_host();
+        let width = usize::from(host.width());
+        let long = format!("not verified: `{}` failed", "x".repeat(300));
+        for (verdict, slot) in [
+            (turn::Verification::Verified, Slot::Dim),
+            (turn::Verification::Partial, Slot::Warning),
+            (turn::Verification::Unverified, Slot::Warning),
+            (turn::Verification::Failed, Slot::Error),
         ] {
-            let outcome = turn::TurnOutcome {
-                verification,
-                ..summary_outcome(vec![test_run("1 passed")])
-            };
-            let segments =
-                summary_segments(&outcome, None, None, None, 120, false).expect("segments");
-            let verdict = segments.iter().find(|segment| segment.priority == 3);
-            assert_eq!(
-                verdict.map(|segment| segment.text.as_str()),
-                expected,
-                "{verification:?}"
+            let row = host.proof_row(&long, verdict);
+            assert!(
+                row.starts_with(&format!(
+                    "{}  not verified",
+                    host.theme().sgr(slot, host.depth)
+                )),
+                "{row:?}"
             );
-            assert_eq!(verdict.and_then(|segment| segment.slot), slot);
+            assert_eq!(rune_term::width::str_width(&row), width);
         }
     }
 
@@ -27148,12 +27154,12 @@ mod tests {
         assert_eq!(
             row(120).as_deref(),
             Some(
-                "1 file +3 -1 \u{b7} tests 12/12 passed \u{b7} verified \u{b7} 18.2k in (84% cached) \u{b7} 1.1k out \u{b7} $0.004000 \u{b7} 42.0s \u{b7} plan 3/5"
+                "1 file +3 -1 \u{b7} tests 12/12 passed \u{b7} 18.2k in (84% cached) \u{b7} 1.1k out \u{b7} $0.004000 \u{b7} 42.0s \u{b7} plan 3/5"
             )
         );
         assert_eq!(
             row(60).as_deref(),
-            Some("1 file +3 -1 \u{b7} tests 12/12 passed \u{b7} verified \u{b7} 42.0s")
+            Some("1 file +3 -1 \u{b7} tests 12/12 passed \u{b7} $0.004000 \u{b7} 42.0s")
         );
         assert_eq!(
             row(40).as_deref(),
@@ -27290,23 +27296,6 @@ mod tests {
             summary,
             "1 file, 12.0k in (75% cached), 640 out, $0.001523, 9.4s"
         );
-        for (verification, word) in [
-            (turn::Verification::Verified, "verified"),
-            (turn::Verification::Checked, "checked"),
-            (turn::Verification::Failed, "check failed"),
-            (turn::Verification::Unverified, "unverified"),
-            (turn::Verification::Unknown, "changes unknown"),
-        ] {
-            let judged = turn::TurnOutcome {
-                verification,
-                ..outcome.clone()
-            };
-            let summary = turn_summary(&judged, None, None, None, 120, true).expect("summary");
-            assert!(
-                summary.starts_with(&format!("1 file, {word}, ")),
-                "{summary}"
-            );
-        }
     }
 
     #[test]

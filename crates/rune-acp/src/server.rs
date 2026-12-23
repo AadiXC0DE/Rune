@@ -1732,10 +1732,14 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
                 ));
             }
             server.retire_tools(&session);
-            Message::Response(Response::ok(
-                queued.id,
-                json!({ "stopReason": stop_reason(outcome.stop_reason) }),
-            ))
+            let mut answer = json!({ "stopReason": stop_reason(outcome.stop_reason) });
+            let proof = host.setup.extras.as_ref();
+            if let Some(proof) = proof.and_then(|extras| extras.proof(&outcome)) {
+                // Not part of the answer, which a program reads as it stands.
+                host.tell(&proof.line);
+                answer["_meta"] = json!({ "rune": proof.facts });
+            }
+            Message::Response(Response::ok(queued.id, answer))
         }
         Err(err)
             if permission_timeout.is_none()

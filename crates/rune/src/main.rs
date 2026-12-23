@@ -54,6 +54,7 @@ mod permissions;
 mod program_resume;
 mod project_trust;
 mod prompt_history;
+mod proof;
 mod provider_setup;
 mod reference;
 mod resume_picker;

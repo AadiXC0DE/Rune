@@ -697,6 +697,39 @@ fn an_answer_that_goes_on_after_a_check_starts_a_new_paragraph() {
     );
 }
 
+/// The user reads what the result rests on, and a program gets it apart from the
+/// answer, which stays the model's own words.
+#[test]
+fn an_editor_is_told_what_a_changed_result_rests_on() {
+    let fixture = Fixture::new();
+    let provider = ScriptedProvider::start(vec![
+        Turn::call(
+            "write",
+            "write_file",
+            r#"{"path":"new.txt","content":"new\n"}"#,
+        ),
+        Turn::text("It is written."),
+        Turn::text("Nothing checks it."),
+        Turn::text("Hello."),
+    ]);
+    let mut editor = Editor::start(fixture.root(), &provider, "");
+    let session = editor.open(&fixture.project());
+    let answer = editor.say(3, &session, "write it");
+    assert_eq!(
+        answer["_meta"]["rune"],
+        json!({
+            "verification": "unverified",
+            "verification_facts": {"unchecked_files": ["new.txt"]},
+        }),
+        "{answer}"
+    );
+    let proof = "not verified: nothing checked new.txt after it changed";
+    assert!(editor.text("agent_thought_chunk").contains(proof));
+    assert!(!editor.text("agent_message_chunk").contains(proof));
+    let answer = editor.say(4, &session, "hello");
+    assert!(answer.get("_meta").is_none(), "nothing changed: {answer}");
+}
+
 /// Only the user lets a command out of the sandbox, and only that one: full
 /// access is no answer, and a client that answers for the whole session, which
 /// it was not offered, has not allowed it.
