@@ -243,6 +243,9 @@ pub fn connect_interactive(
     let mut configs = Vec::new();
     let mut servers = Vec::new();
     let client = Arc::new(Client::new(&settings.limits));
+    // The first listing may be the first thing ever saved, and a folder made on the
+    // way to another is not private, so the session would refuse it.
+    rune_core::paths::create_dir_private(&paths.state_root)?;
     client.cache_tools_in(paths.mcp_tools_dir());
     for (name, entry, source) in entries {
         let transport = transport_kind(&entry);
