@@ -41,6 +41,12 @@ impl CallHosts {
         }
     }
 
+    /// What the session's commands may reach, without what one call was given.
+    #[must_use]
+    pub fn of_the_session(&self) -> Arc<Hosts> {
+        Arc::clone(&self.session)
+    }
+
     /// Opens the way for one command.
     pub(crate) fn gate(&self) -> Result<Gate> {
         Ok(Gate::open(&self.session, self.once.clone())?)

@@ -2451,7 +2451,7 @@ fn unapproved_project_hooks_are_skipped_with_a_warning() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains(
-            "warning: project hooks in .rune/hooks.toml are not approved and were skipped"
+            "warning: project hooks in .rune/hooks.toml are not approved and will not run"
         ),
         "{stderr}"
     );

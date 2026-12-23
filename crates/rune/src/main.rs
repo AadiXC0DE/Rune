@@ -42,6 +42,7 @@ mod help;
 mod helper_usage;
 mod hints;
 mod hooks;
+mod hosts;
 mod html_export;
 mod install;
 mod keys_file;
@@ -53,6 +54,7 @@ mod mcp_oauth;
 mod model_limits;
 mod output_schema;
 mod overview;
+mod parts;
 mod path_completion;
 mod permissions;
 mod program_resume;
@@ -856,8 +858,6 @@ fn run_ask(
         jsonl,
         session_id,
         no_save: launch.has_flag("--no-save"),
-        tool_loop: true,
-        read_only: false,
         continue_turn,
         resume,
         goal,
@@ -1019,7 +1019,6 @@ fn run_review(
     let options = ask::Options {
         prompt: target.prompt(&launch.args.join(" ")),
         json: output.json,
-        tool_loop: true,
         read_only: true,
         ..bounds
     };

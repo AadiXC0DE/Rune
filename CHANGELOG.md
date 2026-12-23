@@ -526,6 +526,11 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - `provider_order` had no effect on Vercel AI Gateway, which reads it elsewhere.
 - Skills in a project's `.rune/skills` folder are found. Its commands and agents
   already were.
+- The list of skills the model is given follows the `context_window` you declare in
+  `rune ask`, `rune review` and editor sessions too, not only in the terminal: longer for a
+  large window, shorter for a small one.
+- `rune ask`, `rune review` and `rune bench` say when `allow` rules of the project wait for
+  your approval, and where to review them.
 
 #### Scripts and checks
 
@@ -632,6 +637,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - An editor session opened again under another name of its folder, such as a link or the
   short form of a long name on Windows, sent a changed opening, which cost the provider's
   cache of the whole conversation.
+- An editor session keeps the published prices and context windows fresh, as the other
+  ways of running Rune do. Used only from an editor, Rune never fetched them.
+- A setting that the model's provider cannot take is refused when a session opens in the
+  folder that has it, instead of failing at the first request.
 
 #### Windows
 

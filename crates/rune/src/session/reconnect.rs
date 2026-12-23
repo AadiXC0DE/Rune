@@ -8,7 +8,7 @@
 use rune_net::catalog::ModelMetadata;
 
 use super::*;
-use crate::provider_setup::Selection;
+use crate::provider_setup::{self, Selection};
 
 /// Where a request to connect led.
 pub(super) enum After {
@@ -23,10 +23,6 @@ pub(super) enum After {
 /// A connection a session can move to.
 pub(super) struct Destination {
     config: SessionConfig,
-    /// The client whose tools are advertised one by one, when they are.
-    mcp: Option<Arc<McpClient>>,
-    tools: Vec<ToolSpec>,
-    review: AutoReview,
     /// The model as the provider listed it.
     listed: Option<ModelMetadata>,
     /// What to say on arrival.
@@ -36,7 +32,7 @@ pub(super) struct Destination {
 impl Destination {
     /// The model the session goes on with, and where.
     pub(super) fn name(&self) -> String {
-        let settings = &self.config.settings;
+        let settings = &self.config.parts.settings;
         format!(
             "{} on {}",
             settings.model,
@@ -80,11 +76,6 @@ pub(super) fn destination(
         None => reload_from_files(&config.paths, &config.workspace, chosen),
     };
     let mut lines = lines;
-    lines.extend(crate::connections::keep_served_helpers(
-        &mut settings,
-        &config.paths,
-        true,
-    ));
     settings.permission_mode = host.mode();
     settings.shell_network = host.network.load(std::sync::atomic::Ordering::Relaxed);
     settings
@@ -102,33 +93,23 @@ pub(super) fn destination(
             .sources
             .record("effort", rune_core::config::Layer::CommandLine);
     }
-    let mut next = prepare(&settings, &config.paths, &config.workspace, None)?;
     // The servers stay as they are; only the registry they are offered through
     // is new.
-    let client = lock_value(&host.mcp_panel).client();
-    let mcp = match client {
-        Some(client) => crate::mcp::attach(
-            client,
-            &next.settings,
-            &mut next.registry,
-            Arc::clone(&next.catalog),
-            next.questions.cancellation.clone(),
-        )?,
-        None => None,
+    let moved = parts::Start::Moved {
+        hooks: host.hooks.clone(),
+        client: lock_value(&host.mcp_panel).client(),
     };
-    let mut tools = inventory::advertisement(&next.registry);
-    if let Some(client) = &mcp {
-        crate::mcp::append_tools(&mut tools, client)?;
-    }
-    let review = AutoReview::new(
-        crate::auto_review::build(&next.settings, &config.paths, next.helper_usage.clone())?,
-        &host.limits,
-    );
+    let endpoint = connection(&settings, &config.paths)?;
+    let mut next = assemble(
+        &settings,
+        &config.paths,
+        &config.workspace,
+        endpoint,
+        Some(moved),
+    )?;
+    lines.append(&mut next.parts.notices);
     Ok(Destination {
         config: next,
-        mcp,
-        tools,
-        review,
         listed,
         lines,
     })
@@ -165,53 +146,68 @@ pub(super) fn arrive(live: &mut Live, to: Destination) -> Result<()> {
 
     let Destination {
         config: next,
-        mcp,
-        tools,
-        review,
         listed,
         lines,
     } = to;
     let host = &mut live.host;
     host.leave_model();
-    let settings = next.settings;
-    let mut registry = next.registry;
+    let Parts {
+        settings,
+        endpoint,
+        compat,
+        prices,
+        helper_usage,
+        rules,
+        mut registry,
+        tools,
+        subagent,
+        // The servers the session has, with what is known of each.
+        servers: _,
+        direct,
+        review,
+        context,
+        // Said on arrival.
+        notices: _,
+    } = next.parts;
     // The shell holds the commands still running.
     if let Some(shell) = host.registry.take("shell") {
         registry.replace(shell);
     }
     host.registry = registry;
-    host.mcp = mcp;
+    host.mcp = direct;
     host.tools = tools;
-    if let (Some(before), Some(after)) = (&host.subagent, &next.subagent) {
+    if let (Some(before), Some(after)) = (&host.subagent, &subagent) {
         after.go_on_from(before);
     }
-    host.subagent = next.subagent;
+    host.subagent = subagent;
     if let Some(board) = host.agent_board() {
         board.set_announce(host.accessible);
     }
     host.cancellation = next.questions.cancellation.clone();
     host.questions = next.questions;
     // The key left behind is as secret as before, and commands may still print it.
-    let left = std::mem::replace(&mut *lock_value(&host.endpoint), next.endpoint);
+    let left = std::mem::replace(&mut *lock_value(&host.endpoint), endpoint);
     rune_net::redact::remember_secret(&left.credential);
     host.dialect = Box::new(crate::attachments::SharedImages {
-        dialect: next.dialect,
+        dialect: provider_setup::dialect_for(&settings.provider),
         data: Arc::clone(&host.images),
     });
-    host.compat = crate::provider_setup::CompatSource::from_settings(&settings);
+    host.compat = compat;
+    host.prices = prices;
     host.cache_key = Mutex::default();
     host.review = review;
-    host.helper_usage = next.helper_usage;
-    host.rules = Mutex::new(next.rules);
+    host.helper_usage = helper_usage;
+    host.rules = Mutex::new(rules);
     host.fast_mode = settings.fast_mode;
     host.provider_order.clone_from(&settings.provider_order);
     host.provider_strict = settings.provider_strict;
-    // A command never sees the key of the provider in use.
-    let context = std::mem::replace(
+    // A command never sees the key of the provider in use. The rest of what
+    // commands may do is as it was, hosts the user allowed meanwhile included.
+    let before = std::mem::replace(
         &mut host.context,
         ExecutionContext::new(live.config.workspace.clone()),
     );
-    host.context = context.with_environment(crate::provider_setup::command_environment(&settings));
+    host.context = before.with_environment(context.environment);
     host.turn_context = Mutex::new(host.context.fork());
 
     let model = settings.model.clone();
@@ -255,8 +251,6 @@ pub(super) fn arrive(live: &mut Live, to: Destination) -> Result<()> {
     host.forget_context();
     host.estimate_context(&live.history)?;
 
-    crate::connections::remember(paths, &settings);
-    crate::provider_setup::refresh_catalog_in_background(&settings, paths);
     live.config.settings = settings;
     live.config.connected = true;
     live.looks_for_upgrades = false;

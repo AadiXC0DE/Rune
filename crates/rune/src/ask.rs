@@ -29,11 +29,12 @@ use rune_net::stream::{FinishReason, Usage};
 use rune_net::transport::{Endpoint, StreamOutcome};
 use rune_policy::{Outcome, RuleSet};
 use rune_session::{SessionEvent, SessionStore};
-use rune_tools::{ExecutionContext, Registry, ToolOutput, inventory};
+use rune_tools::{ExecutionContext, Registry, ToolOutput};
 use serde::Serialize;
 
 use crate::auto_review::{AutoReview, OpenCall, Verdict, held_reason};
 use crate::output_schema::OutputSchema;
+use crate::parts::{self, Parts, Place};
 use crate::proof::{VerificationFacts, workspace_relative};
 
 /// Exit code for a successful run.
@@ -108,8 +109,6 @@ pub struct Options {
     pub jsonl: bool,
     /// Do not create or update a session.
     pub no_save: bool,
-    /// Execute host tools in a bounded loop.
-    pub tool_loop: bool,
     /// Refuse tools that do not declare themselves read-only, before policy grants.
     pub read_only: bool,
     /// Step cap from the command line: `Some(0)` removes any cap.
@@ -245,17 +244,16 @@ pub const RUN_CONTEXT: &str = "<run_context>This is a non-interactive run. Nobod
 /// The same note for a read-only review, which changes nothing.
 pub const REVIEW_RUN_CONTEXT: &str = "<run_context>This is a non-interactive run. Nobody can answer questions or approve actions. When a choice is yours to make, choose and continue. When it is truly the user's, pick the most reasonable option, say which and why, and continue. End with what you found, how it was checked, and what remains.</run_context>";
 
-/// The note a run's user message ends with, when the run uses tools: nobody can
-/// answer it.
+/// The note a run's user message ends with: nobody can answer it.
 ///
 /// The note is in the user turn rather than the system prompt so the system
 /// prompt stays the same as an interactive session's, cache prefix included.
-fn run_note(tool_loop: bool, read_only: bool) -> Option<&'static str> {
-    tool_loop.then_some(if read_only {
+const fn run_note(read_only: bool) -> &'static str {
+    if read_only {
         REVIEW_RUN_CONTEXT
     } else {
         RUN_CONTEXT
-    })
+    }
 }
 
 /// Tells the model what its answer has to be, whether or not the provider
@@ -1168,7 +1166,6 @@ struct AskHost<'a> {
     read_only: bool,
     rules: RuleSet,
     context: ExecutionContext,
-    limits: BudgetSet,
     steering: SteeringQueue,
     cancellation: Cancellation,
     /// Set when the run's time limit is what cancelled it.
@@ -1257,7 +1254,7 @@ impl crate::auto_review::Keeper for AskHost<'_> {
         }
         let checkpoints = self
             .checkpoints
-            .get_or_init(|| start_checkpoints(self.paths, log))
+            .get_or_init(|| start_checkpoints(self.paths, self.context.workspace(), log))
             .as_ref()
             .ok_or("no checkpoint can be made here, which takes git and a repository")?;
         let untouched = !self.changed.load(std::sync::atomic::Ordering::SeqCst);
@@ -1479,8 +1476,12 @@ impl AskHost<'_> {
             check: &check,
             warn: &warn,
             credential: &self.endpoint.credential,
-            max_result_bytes: usize::try_from(self.limits.get_bytes(LimitName::MaxToolResultBytes))
-                .unwrap_or(usize::MAX),
+            max_result_bytes: usize::try_from(
+                self.settings
+                    .limits
+                    .get_bytes(LimitName::MaxToolResultBytes),
+            )
+            .unwrap_or(usize::MAX),
         })
     }
 
@@ -2293,7 +2294,7 @@ impl Host for AskHost<'_> {
     }
 
     fn limits(&self) -> BudgetSet {
-        self.limits.clone()
+        self.settings.limits.clone()
     }
 
     fn cancellation(&self) -> Cancellation {
@@ -2340,37 +2341,21 @@ pub fn run(
     // who has not set an endpoint is told that rather than being told about a
     // credential for an endpoint that does not exist.
     let endpoint = crate::provider_setup::configured_endpoint(settings, paths)?;
-    let mut with_served_helpers = settings.clone();
-    for line in crate::connections::keep_served_helpers(&mut with_served_helpers, paths, false) {
-        warn_on_stderr(&line);
-    }
-    let settings = &with_served_helpers;
-    let compat = crate::provider_setup::CompatSource::from_settings(settings);
-    let effort = rune_net::compat::effective_effort(
-        settings.effort,
-        settings.source_of("effort") != Layer::Default,
-        &compat.resolve(&settings.model).1,
-    );
-    if settings.effort != rune_core::config::Effort::Auto && effort != settings.effort {
-        eprintln!(
-            "rune: effort {} is not accepted by {}; using {effort}",
-            settings.effort, settings.model
-        );
-    }
-
+    let max_cost = options.max_cost_cents;
     // A spending limit cannot be kept without prices, so only then does the run
     // wait for the published list, and only when nothing here states them.
     // A gateway that says what it charged needs no price list to be stopped.
-    if options.max_cost_cents.is_some() && rune_net::chatgpt::is_plan(settings.provider.as_str()) {
+    if max_cost.is_some() && rune_net::chatgpt::is_plan(settings.provider.as_str()) {
         return Err(RuneError::invalid_field(
             "--max-cost",
             "`--max-cost` does not apply to a ChatGPT plan: the plan covers the requests and they have no price",
         )
         .with_hint("leave it out and bound the run with --max-steps or --timeout, or use a provider with an API key"));
     }
-    let billed = compat.resolve(&settings.model).0.billed_cost;
-    if options.max_cost_cents.is_some()
-        && !billed
+    if max_cost.is_some()
+        && !crate::provider_setup::compat_for(settings, &settings.model)?
+            .endpoint
+            .billed_cost
         && crate::provider_setup::find_prices(settings, paths).is_none()
     {
         return Err(RuneError::invalid_field(
@@ -2382,140 +2367,81 @@ pub fn run(
         )
         .with_hint("declare prices for the model under [models.<provider>] in config.toml; the published list was not reached or does not have it"));
     }
-    crate::provider_setup::refresh_catalog_in_background(settings, paths);
-    // Read from configuration and what is on this machine only, so a run never
-    // waits on the network for its limits.
-    let model_limits = crate::model_limits::resolve(settings, paths, &settings.model, None);
-
     let attachments = crate::attachments::Attachments::read(&options.images)?;
     let dialect = attachments.provider(crate::provider_setup::dialect_for(&settings.provider));
 
-    let mut limits = settings.limits.clone();
-    if let Some(cents) = options.max_cost_cents {
-        limits.set(
-            LimitName::SessionSpendCents,
-            Budget::Bounded(cents),
-            Layer::CommandLine,
-        )?;
+    let mut bounded = settings.clone();
+    let steps = options.max_steps.map(|steps| match steps {
+        0 => Budget::Unbounded,
+        steps => Budget::Bounded(steps),
+    });
+    for (name, budget) in [
+        (LimitName::SessionSpendCents, max_cost.map(Budget::Bounded)),
+        (LimitName::MaxAgentSteps, steps),
+    ] {
+        if let Some(budget) = budget {
+            bounded.limits.set(name, budget, Layer::CommandLine)?;
+        }
     }
-    let spend_limit = limits
+    let workspace = crate::current_workspace()?;
+    let cancellation = Cancellation::new();
+    let place = Place {
+        host: if options.read_only {
+            &crate::hosts::REVIEW
+        } else {
+            &crate::hosts::ASK
+        },
+        paths,
+        workspace: &workspace,
+        questions: None,
+        cancellation: cancellation.clone(),
+    };
+    let late = Box::new(|warning: String| warn_on_stderr(&warning));
+    let Parts {
+        settings,
+        endpoint,
+        compat,
+        prices,
+        helper_usage,
+        rules,
+        registry,
+        mut tools,
+        subagent,
+        // They end with the run.
+        servers: _,
+        direct,
+        review,
+        context,
+        notices,
+    } = parts::ready(&place, &bounded, endpoint, parts::Start::Fresh(late))?;
+    for notice in &notices {
+        warn_on_stderr(notice);
+    }
+    let settings = &settings;
+    let effort = rune_net::compat::effective_effort(
+        settings.effort,
+        settings.source_of("effort") != Layer::Default,
+        &compat.resolve(&settings.model).1,
+    );
+    if settings.effort != rune_core::config::Effort::Auto && effort != settings.effort {
+        eprintln!(
+            "rune: effort {} is not accepted by {}; using {effort}",
+            settings.effort, settings.model
+        );
+    }
+    // Read from configuration and what is on this machine only, so a run never
+    // waits on the network for its limits.
+    let model_limits = crate::model_limits::resolve(settings, paths, &settings.model, None);
+    let spend_limit = settings
+        .limits
         .get(LimitName::SessionSpendCents)
         .value()
         .map(|cents| cents.saturating_mul(10_000));
-    if !options.tool_loop {
-        limits.set(
-            LimitName::MaxAgentSteps,
-            Budget::Bounded(1),
-            Layer::CommandLine,
-        )?;
-    } else if let Some(requested) = options.max_steps {
-        let budget = if requested > 0 {
-            Budget::Bounded(requested)
-        } else {
-            Budget::Unbounded
-        };
-        limits.set(LimitName::MaxAgentSteps, budget, Layer::CommandLine)?;
-    }
-    let step_cap: Option<u64> = limits
+    let step_cap: Option<u64> = settings
+        .limits
         .get(LimitName::MaxAgentSteps)
         .value()
         .filter(|cap| *cap > 0);
-    // Loaded before the rules, so a read-only command tool is allowed like
-    // the built-in readers.
-    let mut command_tools = if options.tool_loop {
-        crate::command_tools::load(settings, paths, &crate::current_workspace()?)
-    } else {
-        crate::command_tools::Loaded::default()
-    };
-    let mut with_command_tools = settings.clone();
-    with_command_tools.read_only_tools = command_tools.read_only_names();
-    let settings = &with_command_tools;
-    let rules = crate::permissions::validated(settings)?;
-    let helper_usage = crate::helper_usage::HelperUsage::default();
-    let cancellation = Cancellation::new();
-    let (registry, subagent, mcp) = if options.tool_loop {
-        let catalog: std::sync::Arc<dyn rune_tools::skill::Catalog> = std::sync::Arc::new(
-            rune_tools::skill::Fixed::new(rune_context::skills::discover(
-                &crate::current_workspace()?,
-                rune_core::paths::home_directory().as_deref(),
-                &paths.config_root,
-            )?),
-        );
-        let mut registry = inventory::builtin_with_vision(
-            &rune_tools::FileLimits::from_budget(&limits),
-            &limits,
-            &paths.managed_skills_dir(),
-            crate::web_client::backends(settings, paths),
-            std::sync::Arc::new(rune_tools::ask_user::Unavailable),
-            std::sync::Arc::clone(&catalog),
-            crate::vision_client::backend(settings, paths, Some(helper_usage.clone()))?,
-        )?;
-        let workspace = crate::current_workspace()?;
-        inventory::tailor(
-            &mut registry,
-            &inventory::Tailoring {
-                workspace: &workspace,
-                interactive: false,
-                edit_tool: rune_net::compat::edit_tool(settings.edit_tool, &settings.model),
-            },
-        );
-        command_tools.register(&mut registry, &rune_tools::FileLimits::from_budget(&limits));
-        // A review stays read-only and asks no children.
-        let subagent = if options.read_only {
-            None
-        } else {
-            Some(crate::subagent::register(
-                &mut registry,
-                settings,
-                paths,
-                &workspace,
-                &rules,
-            )?)
-        };
-        if let Some(text) = rune_tools::tool_text::from_env()? {
-            registry.set_tool_text(text)?;
-        }
-        // A review stays read-only, so it starts no server whose every call
-        // would be refused.
-        let connection = if options.read_only {
-            None
-        } else {
-            let late = Box::new(|warning: String| warn_on_stderr(&warning));
-            crate::mcp::connect_interactive(settings, paths, &workspace, late)?
-        };
-        let mcp = match connection {
-            Some(connection) => {
-                for warning in &connection.warnings {
-                    let _ = writeln!(std::io::stderr(), "warning: {warning}");
-                }
-                crate::mcp::attach(
-                    connection.client,
-                    settings,
-                    &mut registry,
-                    catalog,
-                    cancellation.clone(),
-                )?
-            }
-            None => None,
-        };
-        (registry, subagent, mcp)
-    } else {
-        (Registry::new(), None, None)
-    };
-    for notice in command_tools.notices() {
-        warn_on_stderr(&notice);
-    }
-    // Approved project hooks run after the user's hooks of the same event.
-    let project_hooks = crate::project_trust::session_hooks(paths, &crate::current_workspace()?)?;
-    if let Some(problem) = &project_hooks.problem {
-        warn_on_stderr(problem);
-    }
-    if project_hooks.unapproved {
-        warn_on_stderr("project hooks in .rune/hooks.toml are not approved and were skipped");
-    }
-    let mut with_project_hooks = settings.clone();
-    with_project_hooks.hooks.extend(project_hooks.hooks);
-    let settings = &with_project_hooks;
     let session_id = match &resumed {
         Some(resumed) => resumed.id,
         None => options.session_id.unwrap_or_else(SessionId::generate),
@@ -2528,7 +2454,7 @@ pub fn run(
         } else {
             session_id.to_string()
         },
-        cwd: crate::current_workspace()?,
+        cwd: workspace.clone(),
         turn: resumed.as_ref().map_or(1, |resumed| resumed.turn),
         credential: endpoint.credential.clone(),
     };
@@ -2543,7 +2469,6 @@ pub fn run(
         reason: "error",
     };
     // Masked before a hook, the record or anything else is given it.
-    let workspace = crate::current_workspace()?;
     let mut prompt_text = rune_core::secrets::mask_message(&workspace, &options.prompt);
     let mut typed = options.typed.as_ref().map_or_else(
         || prompt_text.clone(),
@@ -2588,18 +2513,6 @@ pub fn run(
         &workspace,
         &with_piped(&prompt_text, options.piped.as_deref()),
     );
-    let mut context = ExecutionContext::new(crate::current_workspace()?)
-        .with_offline(settings.offline)
-        .with_allow_unsandboxed(settings.allow_unsandboxed)
-        .with_environment(crate::provider_setup::command_environment(settings))
-        .with_network(settings.shell_network)
-        .with_hosts(crate::sandbox::hosts(settings)?)
-        .with_edit_checks()
-        .with_cache_roots(crate::sandbox::cache_paths(settings));
-    context
-        .additional_roots
-        .clone_from(&settings.additional_directories);
-    let mut tools = inventory::advertisement(&registry);
     // A review is told only about the tools it may use.
     let offered: Vec<&str> = tools
         .iter()
@@ -2615,14 +2528,10 @@ pub fn run(
     let mut opening = crate::live_prompt::LivePrompt::new(
         settings,
         paths,
-        context.workspace(),
-        &settings.limits,
+        &workspace,
         prompt_tools,
         compat.resolve(&settings.model).1.prompt_overlay,
     );
-    if let Some(client) = &mcp {
-        crate::mcp::append_tools(&mut tools, client)?;
-    }
     // The same provider and model go on with the bytes the session was started
     // with; what changed on disk since is told in the new message instead.
     let saved_prefix = resumed
@@ -2645,7 +2554,7 @@ pub fn run(
     if let Some(resumed) = resumed.as_ref().filter(|_| unfinished.is_some()) {
         typed.clone_from(&resumed.typed);
     }
-    let implicit_goal = settings.experiments.goal_judge && options.tool_loop && !options.read_only;
+    let implicit_goal = settings.experiments.goal_judge && !options.read_only;
     let judged = match &options.goal {
         Some(goal) => options.judge.then(|| goal.clone()),
         None => implicit_goal.then(|| asked.clone()),
@@ -2682,11 +2591,10 @@ pub fn run(
     }
     if unfinished.is_none() {
         notes.extend(
-            run_note(
-                options.tool_loop && settings.experiments.run_note,
-                options.read_only,
-            )
-            .map(str::to_owned),
+            settings
+                .experiments
+                .run_note
+                .then(|| run_note(options.read_only).to_owned()),
         );
         notes.extend(options.output_schema.as_ref().map(schema_note));
     }
@@ -2703,9 +2611,8 @@ pub fn run(
         let mut parts = vec![ContentPart::Text { text }];
         parts.extend(attachments.parts());
         if resumed.is_none()
-            && options.tool_loop
             && settings.experiments.snapshot
-            && let Some(block) = crate::workspace_snapshot::render(&crate::current_workspace()?)
+            && let Some(block) = crate::workspace_snapshot::render(&workspace)
         {
             parts.push(ContentPart::Text {
                 text: format!("\n\n{block}"),
@@ -2759,12 +2666,12 @@ pub fn run(
         endpoint,
         compat,
         registry,
-        mcp,
+        mcp: direct,
         subagent,
         read_only: options.read_only,
         rules,
         context,
-        steering: SteeringQueue::from_limits(&limits),
+        steering: SteeringQueue::from_limits(&settings.limits),
         cancellation,
         out_of_time: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         incomplete_tool_call: std::sync::atomic::AtomicBool::new(false),
@@ -2773,29 +2680,25 @@ pub fn run(
         emit_error: std::sync::Mutex::new(None),
         window: std::sync::atomic::AtomicU64::new(model_limits.context_window.unwrap_or_default()),
         max_output: model_limits.max_output,
-        review: if settings.permission_mode == rune_core::config::PermissionMode::Auto
-            && !options.read_only
-            && options.tool_loop
-        {
-            let reviewer = crate::auto_review::build(settings, paths, helper_usage.clone())?;
-            let review = AutoReview::new(reviewer, &limits);
-            // The prompt alone: what a hook or the harness added to the first
-            // message is not something the user asked for.
-            review.begin_turn(&typed);
-            if let Some(goal) = &options.goal {
-                review.add_message(goal);
-            }
-            Some(review)
-        } else {
-            None
-        },
+        // The mode stays what it is, so only `auto` ever asks for one.
+        review: (place.host.reviewer.is_there()
+            && settings.permission_mode == rune_core::config::PermissionMode::Auto)
+            .then(|| {
+                // The prompt alone: what a hook or the harness added to the first
+                // message is not something the user asked for.
+                review.begin_turn(&typed);
+                if let Some(goal) = &options.goal {
+                    review.add_message(goal);
+                }
+                review
+            }),
         helper_usage,
         main_usage: crate::helper_usage::MainUsage::default(),
         helper_spend: std::sync::Mutex::new(HelperSpend::default()),
         beside: std::sync::Mutex::new(Usage::default()),
         step_cap,
         encoded_request: std::sync::Mutex::new(None),
-        prices: crate::spend::PriceBook::new(settings, paths),
+        prices,
         notes: std::sync::Mutex::new(std::collections::BTreeMap::new()),
         counters: std::sync::Mutex::new(RunCounters::default()),
         vision: crate::provider_setup::cached_vision(settings, paths).unwrap_or(false),
@@ -2804,7 +2707,7 @@ pub fn run(
         spend_limit,
         announced: std::sync::Mutex::new(std::collections::BTreeSet::new()),
         checkpoints: match log.as_ref().filter(|_| options.checkpoints) {
-            Some(log) => std::sync::OnceLock::from(start_checkpoints(paths, log)),
+            Some(log) => std::sync::OnceLock::from(start_checkpoints(paths, &workspace, log)),
             None => std::sync::OnceLock::new(),
         },
         changed: std::sync::atomic::AtomicBool::new(false),
@@ -2814,7 +2717,6 @@ pub fn run(
         deadline: options
             .timeout
             .and_then(|limit| std::time::Instant::now().checked_add(limit)),
-        limits,
     };
     if let Some(log) = &host.log
         && let Some(notice) = crate::session::attach_results(&mut history, paths, &log.id)
@@ -2985,17 +2887,6 @@ pub fn run(
             ErrorCode::UnsupportedToolCall,
             "the provider requested tools without a completed tool call",
         ))
-    } else if !options.tool_loop && !outcome.calls.is_empty() {
-        let names = outcome
-            .calls
-            .iter()
-            .map(|call| call.call.name.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        Some(RuneError::new(
-            ErrorCode::UnsupportedToolCall,
-            format!("tool calls are unsupported when the tool loop is disabled: {names}"),
-        ))
     } else if outcome.stop_reason == StopReason::StepLimit {
         Some(RuneError::new(
             ErrorCode::LimitExceeded,
@@ -3079,7 +2970,7 @@ pub fn run(
                 history.anchor(),
                 rune_agent::tokens::ceiling(
                     host.context_window().unwrap_or_default(),
-                    &host.limits,
+                    &settings.limits,
                 ),
             )
             .ok()
@@ -3263,16 +3154,16 @@ const HOLD_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 /// Starts the snapshot worker for a saved run in a git workspace.
 fn start_checkpoints(
     paths: &Paths,
+    workspace: &camino::Utf8Path,
     log: &std::sync::Arc<LiveLog>,
 ) -> Option<crate::checkpoint::Checkpoints> {
     let notify: crate::checkpoint::Notify = std::sync::Arc::new(|line| {
         let _ = writeln!(std::io::stderr(), "warning: {line}");
     });
-    let workspace = crate::current_workspace().ok()?;
     let sink = std::sync::Arc::clone(log);
     let record: crate::checkpoint::Record =
         std::sync::Arc::new(move |event| sink.append(vec![event]));
-    crate::checkpoint::open(paths, &workspace, log.id.as_str(), record, notify).0
+    crate::checkpoint::open(paths, workspace, log.id.as_str(), record, notify).0
 }
 
 /// The session of a run, written while it happens.
@@ -3503,13 +3394,6 @@ mod tests {
                 EXIT_SIGTERM
             );
         }
-    }
-
-    #[test]
-    fn review_uses_the_read_only_note() {
-        assert_eq!(run_note(true, true), Some(REVIEW_RUN_CONTEXT));
-        assert_eq!(run_note(true, false), Some(RUN_CONTEXT));
-        assert_eq!(run_note(false, false), None);
     }
 
     #[test]

@@ -25,13 +25,19 @@ pub struct ConfiguredModels {
 impl ConfiguredModels {
     /// Captures the provider and its settings.
     #[must_use]
-    pub fn new(settings: &Settings, paths: &Paths, helpers: HelperUsage) -> Self {
+    pub fn new(
+        settings: &Settings,
+        paths: &Paths,
+        compat: CompatSource,
+        prices: PriceBook,
+        helpers: HelperUsage,
+    ) -> Self {
         Self {
             settings: settings.clone(),
             paths: paths.clone(),
-            compat: CompatSource::from_settings(settings),
+            compat,
             helpers,
-            prices: PriceBook::new(settings, paths),
+            prices,
         }
     }
 }

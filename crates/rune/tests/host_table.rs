@@ -10,23 +10,20 @@
 
 #[path = "support/editor.rs"]
 mod editor;
+/// What the program itself says its hosts go without, and builds them by.
+#[path = "../src/hosts.rs"]
+#[allow(dead_code)]
+mod hosts;
 mod support;
 use editor::{Editor, rune};
+use hosts::Part::{self, Has, Without};
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
-use Cell::{Has, Without};
 use rune_testkit::routes::{Asked, Reply, RouteServer};
 use serde_json::{Value, json};
-
-/// Whether a host has a behaviour, and why not when it does not.
-#[derive(Clone, Copy)]
-enum Cell {
-    Has,
-    Without(&'static str),
-}
 
 /// Runs one conversation and returns what the user was told.
 type Run = fn(&Fixture, &RouteServer) -> String;
@@ -41,17 +38,28 @@ const HOSTS: [(&str, Run); 5] = [
 ];
 
 /// One behaviour: how it shows, and which hosts have it.
-type Row = (&'static str, fn(&Seen) -> bool, [Cell; HOSTS.len()]);
+type Row = (&'static str, fn(&Seen) -> bool, [Part; HOSTS.len()]);
 
-const ALL: [Cell; HOSTS.len()] = [Has; HOSTS.len()];
+const ALL: [Part; HOSTS.len()] = [Has; HOSTS.len()];
 
-const READS_ONLY: Cell =
-    Without("a review reads and changes nothing, so it is given nothing that acts");
-const NOT_SAVED: Cell = Without("a benchmark runs in a copy that is deleted, so nothing is kept");
-const NOBODY_THERE: Cell = Without("nobody is there to be asked");
+const NOT_SAVED: Part = Without("a benchmark runs in a copy that is deleted, so nothing is kept");
 
-/// Every host but the review.
-const NOT_IN_A_REVIEW: [Cell; HOSTS.len()] = [Has, Has, READS_ONLY, Has, Has];
+/// The column of a part the hosts themselves are built by. A benchmark runs
+/// `rune ask`.
+macro_rules! said {
+    ($part:ident) => {
+        [
+            hosts::TERMINAL.$part,
+            hosts::ASK.$part,
+            hosts::REVIEW.$part,
+            hosts::ASK.$part,
+            hosts::EDITOR.$part,
+        ]
+    };
+}
+
+/// Every host but the review, which acts on nothing.
+const NOT_IN_A_REVIEW: [Part; HOSTS.len()] = said!(servers);
 
 /// What the first conversation shows.
 const SETTINGS: &[Row] = &[
@@ -78,13 +86,7 @@ const SETTINGS: &[Row] = &[
     (
         "a list of skills as long as the declared window allows",
         |seen| seen.instructions().contains("The last of many skills"),
-        [
-            Has,
-            Without("missing so far"),
-            Without("missing so far"),
-            Without("missing so far"),
-            Without("missing so far"),
-        ],
+        ALL,
     ),
     (
         "a skill can be loaded",
@@ -112,7 +114,7 @@ const SETTINGS: &[Row] = &[
     (
         "the configured MCP servers",
         |seen| seen.offers("mcp_mine_echo"),
-        NOT_IN_A_REVIEW,
+        said!(servers),
     ),
     (
         "what a server says is marked as not the user's",
@@ -125,23 +127,17 @@ const SETTINGS: &[Row] = &[
     (
         "subagents",
         |seen| seen.result(CHILD).contains("CHILD SAYS HELLO"),
-        NOT_IN_A_REVIEW,
+        said!(subagents),
     ),
     (
         "the model can ask the user a question",
         |seen| seen.offers("ask_user_question"),
-        [
-            Has,
-            NOBODY_THERE,
-            NOBODY_THERE,
-            NOBODY_THERE,
-            Without("the protocol has no way to put a question of the model to the user"),
-        ],
+        said!(questions),
     ),
     (
         "the model can install a skill",
         |seen| seen.offers("install_skill"),
-        [Has, NOBODY_THERE, NOBODY_THERE, NOBODY_THERE, Has],
+        said!(new_skills),
     ),
     (
         "the built-in rules: a change in the project needs no approval",
@@ -157,11 +153,11 @@ const SETTINGS: &[Row] = &[
         "the safety reviewer in auto mode",
         |seen| seen.usage["by_helper"]["permission_review"]["requests"] == 1,
         [
-            Has,
-            Has,
-            READS_ONLY,
+            hosts::TERMINAL.reviewer,
+            hosts::ASK.reviewer,
+            hosts::REVIEW.reviewer,
             Without("a benchmark runs in full access, in a copy of the project"),
-            Has,
+            hosts::EDITOR.reviewer,
         ],
     ),
     ("commands run", |seen| seen.ran(COMMAND), NOT_IN_A_REVIEW),
@@ -211,13 +207,7 @@ const SETTINGS: &[Row] = &[
             seen.said
                 .contains("allow rule(s) in .rune.toml are not approved")
         },
-        [
-            Has,
-            Without("missing so far"),
-            Without("missing so far"),
-            Without("missing so far"),
-            Has,
-        ],
+        ALL,
     ),
     (
         "the session is saved with every result",
@@ -234,18 +224,12 @@ const SETTINGS: &[Row] = &[
     (
         "the published prices and windows are kept fresh",
         |seen| seen.asked.iter().any(|line| line.contains("/catalog.json")),
-        [Has, Has, Has, Has, Without("missing so far")],
+        ALL,
     ),
     (
         "the connection is offered again by /model",
         |seen| seen.connections.contains("deepseek"),
-        [
-            Has,
-            Without("a script's choice of model is not what the user worked with last"),
-            Without("a script's choice of model is not what the user worked with last"),
-            Without("a script's choice of model is not what the user worked with last"),
-            Has,
-        ],
+        said!(remembered),
     ),
 ];
 
@@ -259,7 +243,7 @@ const WINDOW: &[Row] = &[
             Without(
                 "a run in a repository is undone there; --checkpoints asks for snapshots, and a command that destroys files gets one",
             ),
-            READS_ONLY,
+            Without("a review changes nothing"),
             NOT_SAVED,
             Has,
         ],

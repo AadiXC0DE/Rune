@@ -149,6 +149,23 @@ fn a_session_has_the_settings_of_its_own_folder() {
 }
 
 #[test]
+fn a_folder_whose_settings_cannot_work_opens_no_session() {
+    let fixture = Fixture::new();
+    // The server starts beside the project, so its own start saw nothing wrong.
+    fixture.write(
+        "project/.rune.toml",
+        "provider_strict = true
+",
+    );
+    let provider = ScriptedProvider::start(Vec::new());
+    let mut editor = Editor::start(fixture.root(), &provider, "");
+    let params = json!({"cwd": fixture.project(), "mcpServers": []});
+    let answer = editor.answer_to(2, "session/new", &params);
+    let said = answer["error"]["message"].as_str().expect("a refusal");
+    assert!(said.contains("provider_order"), "{answer}");
+}
+
+#[test]
 fn every_host_lists_the_sessions_of_the_others() {
     let fixture = Fixture::new();
     let provider = ScriptedProvider::start(vec![Turn::text("one"), Turn::text("two")]);

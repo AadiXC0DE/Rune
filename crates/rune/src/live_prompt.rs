@@ -53,14 +53,13 @@ impl LivePrompt {
         settings: &Settings,
         paths: &Paths,
         workspace: &Utf8Path,
-        limits: &BudgetSet,
         tools: Vec<String>,
         overlay: &'static str,
     ) -> Self {
         let mut prompt = Self {
             workspace: workspace.to_owned(),
             config_root: paths.config_root.clone(),
-            limits: limits.clone(),
+            limits: settings.limits.clone(),
             experiments: settings.experiments,
             reads_files: settings.context,
             refusals: crate::permissions::refusals(settings),
