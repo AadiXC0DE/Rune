@@ -1,7 +1,6 @@
 //! What the tests of several parts of a session share: a host with nothing around
 //! it, a stream that can be read back, and a few fixtures.
 
-use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use camino::{Utf8Path, Utf8PathBuf};
@@ -30,6 +29,7 @@ use super::prefix::Prefix;
 use super::screen::{LiveSink, Screen};
 use super::status::SessionInfo;
 use super::stream::{ReasoningMode, Stream};
+use super::undo::Undo;
 use super::warming::Warming;
 use super::{SessionHost, TerminalQuestions, request_estimate, setup};
 use crate::auto_review::AutoReview;
@@ -334,13 +334,7 @@ pub(super) fn test_host() -> SessionHost {
         turn_started: Mutex::new(None),
         review: AutoReview::new(None, &BudgetSet::new()),
         helper_usage: crate::helper_usage::HelperUsage::default(),
-        undo: Mutex::new(BTreeMap::new()),
-        checkpoints: None,
-        checkpoint_waited: std::sync::atomic::AtomicU64::new(0),
-        checkpoint_notices: Arc::default(),
-        preimage_dir: Mutex::new(None),
-        preimage_count: std::sync::atomic::AtomicUsize::new(0),
-        command_notice_shown: std::sync::atomic::AtomicBool::new(false),
+        undo: Undo::default(),
         hook_notices: Arc::default(),
         approval_requests: Mutex::new(None),
         approval_preview: Mutex::new(Vec::new()),
