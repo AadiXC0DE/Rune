@@ -18,6 +18,8 @@ const PACKAGE = resolve(SITE, '..', 'packaging', 'wasm');
 
 /** The package's modules the page loads. */
 export const PACKAGE_MODULES = ['harness.js', 'wasi.js'];
+/** What else it reads: the version it shows. */
+const PACKAGE_FILES = [...PACKAGE_MODULES, 'package.json'];
 
 export async function assemble(out = join(SITE, 'build')) {
   out = resolve(out);
@@ -29,7 +31,7 @@ export async function assemble(out = join(SITE, 'build')) {
   }
   const modules = join(out, 'packaging', 'wasm');
   await mkdir(modules, { recursive: true });
-  for (const name of PACKAGE_MODULES) await cp(join(PACKAGE, name), join(modules, name));
+  for (const name of PACKAGE_FILES) await cp(join(PACKAGE, name), join(modules, name));
   return out;
 }
 

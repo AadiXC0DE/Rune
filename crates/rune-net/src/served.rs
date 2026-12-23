@@ -209,7 +209,21 @@ impl Question<'_> {
         }) {
             return self.lm_studio();
         }
-        Ok(self.llama_cpp().unwrap_or_default())
+        if let Ok(Some(served)) = self.llama_cpp() {
+            return Ok(Some(served));
+        }
+        // Text Generation Inference names its limits here and not in its list.
+        Ok(self.get("/info").ok().and_then(|info| {
+            let limit = |name| info.get(name).and_then(Value::as_u64);
+            let (field, tokens) = ["max_input_tokens", "max_total_tokens"]
+                .into_iter()
+                .find_map(|field| Some((field, limit(field).filter(|tokens| *tokens > 0)?)))?;
+            Some(Served {
+                server: Server::Strict,
+                tokens,
+                source: format!("/info:{field}"),
+            })
+        }))
     }
 
     /// Ollama keeps a model loaded with the window of whoever asked last, and
@@ -606,6 +620,20 @@ mod tests {
         ]);
         let served = asked(&ollama, "chat_completions", "m").expect("ollama");
         assert_eq!((served.server, served.tokens), (Server::Ollama, 4096));
+
+        // Text Generation Inference says it beside its list.
+        for (info, tokens) in [
+            (r#"{"max_input_tokens":3000,"max_total_tokens":4096}"#, 3000),
+            (r#"{"max_total_tokens":4096}"#, 4096),
+        ] {
+            let served = asked(
+                &Fake::new(&[LIST, ("/info", info)]),
+                "chat_completions",
+                "m",
+            )
+            .expect("inference server");
+            assert_eq!((served.server, served.tokens), (Server::Strict, tokens));
+        }
 
         let silent = Fake::new(&[LIST]);
         assert_eq!(asked(&silent, "chat_completions", "m"), None);

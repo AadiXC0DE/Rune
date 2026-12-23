@@ -42,6 +42,7 @@ mod help;
 mod helper_usage;
 mod hints;
 mod hooks;
+mod hosts;
 mod html_export;
 mod install;
 mod keys_file;
@@ -53,6 +54,7 @@ mod mcp_oauth;
 mod model_limits;
 mod output_schema;
 mod overview;
+mod parts;
 mod path_completion;
 mod permissions;
 mod program_resume;
@@ -856,8 +858,6 @@ fn run_ask(
         jsonl,
         session_id,
         no_save: launch.has_flag("--no-save"),
-        tool_loop: true,
-        read_only: false,
         continue_turn,
         resume,
         goal,
@@ -1019,7 +1019,6 @@ fn run_review(
     let options = ask::Options {
         prompt: target.prompt(&launch.args.join(" ")),
         json: output.json,
-        tool_loop: true,
         read_only: true,
         ..bounds
     };
@@ -1049,7 +1048,15 @@ fn run_review(
 /// The user's private files are left out, and counted in `left_out`.
 fn pending_changes(workspace: &Utf8Path, left_out: &mut usize) -> Result<String> {
     let run = |arguments: &[&str]| run_git(workspace, arguments);
-    let tracked = review_target::without_private(workspace, &["diff", "HEAD"], left_out, run)?;
+    // Without a commit yet all of it is new, which is a diff from nothing.
+    let base = match run(&["rev-parse", "--verify", "--quiet", "HEAD"]) {
+        // Not a repository.
+        Ok(head) if head.trim().is_empty() => return Ok(String::new()),
+        Ok(_) => "HEAD".to_owned(),
+        Err(_) => run(&["hash-object", "-t", "tree", "--stdin"])?,
+    };
+    let compare = ["diff", base.trim()];
+    let tracked = review_target::without_private(workspace, &compare, left_out, run)?;
     let listing = ["ls-files", "--others", "--exclude-standard"];
     let untracked = review_target::without_private(workspace, &listing, left_out, run)?;
 
@@ -1068,8 +1075,8 @@ fn pending_changes(workspace: &Utf8Path, left_out: &mut usize) -> Result<String>
 
 /// Runs a git subcommand in the workspace.
 ///
-/// A repository that is absent or has no commits yet yields no changes rather
-/// than a failure, because there is nothing to review in either case.
+/// A repository that is absent yields no changes rather than a failure, because
+/// there is nothing to review.
 fn run_git(workspace: &Utf8Path, arguments: &[&str]) -> Result<String> {
     let output = std::process::Command::new("git")
         .args(arguments)
@@ -3123,6 +3130,7 @@ fn run_prune(paths: &Paths, launch: &Launch, output: &OutputFlags) -> Result<Exi
     let mut removed = Vec::new();
     let mut bytes = 0_u64;
     let mut lines = Vec::new();
+    let mut failed = Vec::new();
     for summary in &sessions {
         if summary.updated_at_ms() >= cutoff
             || kept.contains(&summary.id)
@@ -3138,14 +3146,37 @@ fn run_prune(paths: &Paths, launch: &Launch, output: &OutputFlags) -> Result<Exi
             Ok(store) => drop(store),
             Err(_) => continue,
         }
-        bytes = bytes.saturating_add(remove_session(paths, summary, dry_run)?);
-        lines.push(removal_line(summary, dry_run));
-        removed.push(summary.id.clone());
+        match remove_session(paths, summary, dry_run) {
+            Ok(size) => {
+                bytes = bytes.saturating_add(size);
+                lines.push(removal_line(summary, dry_run));
+                removed.push(summary.id.clone());
+            }
+            // One that will not go does not keep the others.
+            Err(err) => {
+                lines.push(format!(
+                    "could not remove {}: {}",
+                    summary.id,
+                    err.message()
+                ));
+                failed.push(serde_json::json!({ "id": summary.id, "error": err.message() }));
+            }
+        }
     }
+    let status = if failed.is_empty() {
+        EXIT_OK
+    } else {
+        EXIT_FAILURE
+    };
     if output.json {
         println!(
             "{}",
-            serde_json::json!({ "removed": removed, "bytes": bytes, "dry_run": dry_run })
+            serde_json::json!({
+                "removed": removed,
+                "failed": failed,
+                "bytes": bytes,
+                "dry_run": dry_run,
+            })
         );
     } else {
         for line in &lines {
@@ -3153,7 +3184,7 @@ fn run_prune(paths: &Paths, launch: &Launch, output: &OutputFlags) -> Result<Exi
         }
         println!("{} sessions, {}", removed.len(), readable_size(bytes));
     }
-    Ok(ExitCode::from(EXIT_OK))
+    Ok(ExitCode::from(status))
 }
 
 /// The bytes the files under `dir` take.
@@ -3445,6 +3476,14 @@ fn run_config_action(
         },
         "set" | "unset" => {
             let key = argument(1, "key")?;
+            if let Some(provider) = config_edit::window_of(key) {
+                let value = (action == "set")
+                    .then(|| argument(2, "value"))
+                    .transpose()?;
+                let line = config_edit::set_window(&user, &provider, value)?;
+                println!("{action} {line} in {user}");
+                return Ok(ExitCode::from(EXIT_OK));
+            }
             if !config::USER_KEYS.contains(&key) {
                 return unknown(&config_edit::unknown_setting(
                     key,
@@ -3536,18 +3575,7 @@ fn run_bench(launch: &Launch, output: &OutputFlags) -> Result<ExitCode> {
         .and_then(|path| Utf8PathBuf::from_path_buf(path).ok())
         .ok_or_else(|| RuneError::new(ErrorCode::Internal, "cannot read the working directory"))?;
     // The global flags chosen for this process apply to every run.
-    let overrides = bench::overrides(
-        &bench::Forwarded {
-            model: launch.model.as_deref(),
-            provider: launch.provider.as_deref(),
-            effort: launch.effort.as_deref(),
-            limits: &launch.limit_overrides,
-            add_dirs: &launch.add_dirs,
-            allow_unsandboxed: launch.allow_unsandboxed,
-            offline: launch.offline,
-        },
-        &cwd,
-    );
+    let overrides = bench::overrides(&launch.globals, &cwd);
 
     let json = output.json;
     let runs = bench::run_all(
@@ -3585,32 +3613,24 @@ fn run_prompt(settings: &Settings, launch: &Launch, output: &OutputFlags) -> Res
         .ok()
         .filter(|text| !text.trim().is_empty());
 
+    let workspace = current_workspace()?;
+    let (settings, tools) = session::advertised(settings, &paths, &workspace)?;
+    let settings = &settings;
+
     // `--show` prints the assembled instructions, which is what the model is
     // actually given: the system text plus the skill catalog and the project
     // files, with a marker wherever something was cut. Printing only the system
     // text would hide every omission, which is the thing a reader needs to see.
     if launch.has_flag("--show") {
-        let workspace = current_workspace()?;
-        let tools = session::advertised_tools(settings, &paths, &workspace)?;
-        let refusals = permissions::refusals(settings);
-        let text = rune_context::prompt::instructions_with(
+        let compat = provider_setup::CompatSource::from_settings(settings);
+        let text = live_prompt::LivePrompt::new(
+            settings,
+            &paths,
             &workspace,
-            &paths.config_root,
-            &settings.limits,
-            &rune_context::prompt::PromptOptions {
-                variant: settings.experiments.prompt,
-                tools: &session::tool_names(&tools),
-                overlay: Some(
-                    provider_setup::CompatSource::from_settings(settings)
-                        .resolve(&settings.model)
-                        .1
-                        .prompt_overlay,
-                ),
-                overlay_switch: settings.experiments.overlay,
-                without_instruction_files: !settings.context,
-                refusals: refusals.as_deref(),
-            },
-        );
+            tools.iter().map(|tool| tool.name.clone()).collect(),
+            compat.resolve(&settings.model).1.prompt_overlay,
+        )
+        .instructions();
         print!("{text}");
         if !text.ends_with('\n') {
             println!();
@@ -3618,8 +3638,6 @@ fn run_prompt(settings: &Settings, launch: &Launch, output: &OutputFlags) -> Res
         return Ok(ExitCode::from(EXIT_OK));
     }
 
-    let workspace = current_workspace()?;
-    let tools = session::advertised_tools(settings, &paths, &workspace)?;
     let tool_bytes = advertised_tool_bytes(&tools);
     let builtin_prompt = rune_context::prompt::system_prompt(settings.experiments.prompt);
 

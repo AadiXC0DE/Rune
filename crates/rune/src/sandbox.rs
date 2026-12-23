@@ -71,6 +71,22 @@ pub fn cache_paths(settings: &Settings) -> Vec<camino::Utf8PathBuf> {
         .collect()
 }
 
+/// Where the commands of one new session run and what they may reach.
+pub fn context(settings: &Settings, workspace: &Utf8Path) -> Result<ExecutionContext> {
+    let mut context = ExecutionContext::new(workspace.to_owned())
+        .with_offline(settings.offline)
+        .with_allow_unsandboxed(settings.allow_unsandboxed)
+        .with_environment(crate::provider_setup::command_environment(settings))
+        .with_network(settings.shell_network)
+        .with_hosts(hosts(settings)?)
+        .with_edit_checks()
+        .with_cache_roots(cache_paths(settings));
+    context
+        .additional_roots
+        .clone_from(&settings.additional_directories);
+    Ok(context)
+}
+
 /// What the commands of one new session may reach without the whole network,
 /// when the user named hosts. Each session gets its own.
 pub fn hosts(settings: &Settings) -> Result<Option<std::sync::Arc<rune_exec::network::Hosts>>> {

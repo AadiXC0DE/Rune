@@ -10,6 +10,10 @@ use crate::event::SessionEvent;
 use crate::origin::{MAX_PREFIX_BYTES, PREFIX_FILE};
 use crate::store::{SessionStore, load_read_only, write_log_atomic};
 
+/// The folder of a session that holds the tool results its conversation shows
+/// only a part of.
+pub const RESULTS_DIR: &str = "results";
+
 /// Copies the source journal through `at` into a new, independently writable
 /// session and records its origin. Frames keep their positions and timestamps.
 /// The source is opened only for reading, including when it has a live writer.
@@ -19,7 +23,8 @@ use crate::store::{SessionStore, load_read_only, write_log_atomic};
 /// refused because their authority belongs to their parent.
 ///
 /// Only journal history is inherited, with what its requests open with: the same
-/// conversation can then go on from the provider's cache. Workspace files, mutation journals,
+/// conversation can then go on from the provider's cache, and with the outputs it was only
+/// shown a part of. Workspace files, mutation journals,
 /// manual compaction archives, and the global usage ledger are not copied.
 pub fn fork(
     paths: &Paths,
@@ -177,6 +182,11 @@ fn copy(
         if let Ok(Some(opening)) = paths::read_private(&opening, MAX_PREFIX_BYTES) {
             paths::write_private_atomic(&dir.join(PREFIX_FILE), &opening)?;
         }
+        // The copy can go on without them, by running a command again.
+        let _ = rune_agent::history::History::share_result_directory(
+            &paths.session_dir(source).join(RESULTS_DIR),
+            &dir.join(RESULTS_DIR),
+        );
         let store = SessionStore::open(&dir)?;
         let report = store.append(SessionEvent::ForkedFrom {
             session: source.to_string(),

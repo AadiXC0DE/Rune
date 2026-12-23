@@ -188,6 +188,48 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(outcome[0], "end_turn")
         self.assertIn("also mention the release", str(fixture.provider.requests[-1]["messages"]))
 
+    def leave_a_turn(self, leave) -> None:
+        """Runs a turn whose tool never ends, has `leave` go, and prompts again."""
+        fixture = self.fixture([
+            {"tool_calls": [{"id": "c1", "name": "slow", "arguments": {}}]},
+            {"text": "an answer"},
+        ])
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        @tool(read_only=True)
+        def slow() -> str:
+            """Wait for the test to release it."""
+            release.wait(20)
+            return "released"
+
+        session = fixture.rune.session(str(fixture.workspace), tools=[slow])
+        kept = leave(session.stream("a long task"))
+        result = session.prompt("what is 2+2?")
+        self.assertEqual((result.stop_reason, result.text), ("end_turn", "an answer"))
+        self.assertFalse(release.is_set())
+        # The first turn asked for nothing more, and this was the second's request.
+        self.assertEqual(len(fixture.provider.requests), 2)
+        last = fixture.provider.requests[-1]["messages"][-1]
+        self.assertIn("2+2", str(last["content"]))
+        del kept
+
+    def test_leaving_a_stream_stops_its_turn_and_the_next_prompt_gets_its_own_answer(self) -> None:
+        def leave(events) -> None:
+            for event in events:
+                if event.kind == "tool_call":
+                    break
+
+        self.leave_a_turn(leave)
+
+    def test_a_stream_that_was_left_open_does_not_hold_up_the_next_prompt(self) -> None:
+        def leave(events):
+            while next(events).kind != "tool_call":
+                pass
+            return events
+
+        self.leave_a_turn(leave)
+
     def test_fork_starts_a_new_session_from_the_conversation(self) -> None:
         fixture = self.fixture([{"text": "one"}])
         session = fixture.rune.session(str(fixture.workspace))

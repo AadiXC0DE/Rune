@@ -283,7 +283,8 @@ class Session {
 
   /**
    * Sends a prompt and yields each event as it happens, then the result
-   * (`{stopReason, text, events, toolCalls}`). One turn runs at a time.
+   * (`{stopReason, text, events, toolCalls}`). One turn runs at a time. Leaving
+   * the loop before the result stops the turn.
    */
   async *stream(text) {
     const previous = this.turn;
@@ -300,9 +301,14 @@ class Session {
     };
     this.listener = (event) => push({ event });
     this.onEnded = (error) => push({ error });
+    let answered = false;
+    const settle = (item) => {
+      answered = true;
+      push(item);
+    };
     const reply = this.rune
       .request("session/prompt", { sessionId: this.id, prompt: [{ type: "text", text }] }, 0)
-      .then((outcome) => push({ outcome }), (error) => push({ error }));
+      .then((outcome) => settle({ outcome }), (error) => settle({ error }));
     const events = [];
     try {
       while (true) {
@@ -333,7 +339,8 @@ class Session {
     } finally {
       this.listener = null;
       this.onEnded = null;
-      await reply.catch(() => {});
+      if (!answered) this.cancel();
+      await reply;
       release();
     }
   }

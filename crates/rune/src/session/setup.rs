@@ -1012,7 +1012,8 @@ pub fn prepare_unconnected(
     open.context_window = None;
     open.vision_model = None;
     let endpoint = Endpoint::new(String::new(), String::new()).offline(true);
-    let mut config = assemble(&open, paths, workspace, resume, endpoint)?;
+    let mut config = assemble(&open, paths, workspace, endpoint, None)?;
+    config.resume = resume;
     config.connected = false;
     config.problem = settings
         .provider

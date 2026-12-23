@@ -200,7 +200,7 @@ pub fn resolve(context: &ExecutionContext, raw: &str) -> Result<ResolvedPath> {
 /// A platform that cannot resolve links has none to follow, so the path is
 /// already where it leads. That is the case on WASI, whose file system reports
 /// resolution as unsupported rather than answering it.
-fn real_path(path: &Utf8Path) -> Result<Utf8PathBuf> {
+pub(crate) fn real_path(path: &Utf8Path) -> Result<Utf8PathBuf> {
     if cfg!(target_os = "wasi") {
         return Ok(path.to_owned());
     }

@@ -9,8 +9,18 @@ import { WORKSPACE } from './workspace.js';
 import { SCRIPTED_TASK, scriptedTransport, remoteTransport, ENDPOINTS } from './models.js';
 
 const WASM_URL = new URL('./rune.wasm', import.meta.url);
+// Its version is that of the workspace the module is built from.
+const PACKAGE_URL = new URL('../../packaging/wasm/package.json', import.meta.url);
 const LOCAL_BASE = 'http://127.0.0.1:7777/v1';
 const PERMISSION_MODE = 'ask';
+
+async function packageVersion() {
+  try {
+    return (await (await fetch(PACKAGE_URL)).json()).version || '';
+  } catch {
+    return '';
+  }
+}
 
 export async function mount(root) {
   const screen = root.querySelector('[data-screen]');
@@ -220,15 +230,17 @@ export async function mount(root) {
     }
     row('faint', 'loading the harness, compiled to WebAssembly...');
     const started = performance.now();
+    const version = packageVersion();
     try {
       state.harness = await createHarness({ wasm: WASM_URL, files: WORKSPACE, transport: route, onEvent, onAsk });
     } catch (err) {
       row('warn', 'the harness could not load: ' + (err && err.message ? err.message : err));
       return false;
     }
-    screen.replaceChildren();
     const ms = Math.round(performance.now() - started);
-    row('', ['rune', 'accent'], ' ', ['0.1.16', 'dim'], '  ', ['/help for commands', 'faint']);
+    const shown = await version;
+    screen.replaceChildren();
+    row('', ['rune', 'accent'], ' ', [shown, 'dim'], '  ', ['/help for commands', 'faint']);
     row('faint', `loaded in ${ms} ms. workspace: ~/tally, a word counter with one failing test.`);
     gap();
     configure();

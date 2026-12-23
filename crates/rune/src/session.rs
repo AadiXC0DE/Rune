@@ -12,13 +12,14 @@ use std::sync::{Arc, Mutex, mpsc};
 use crate::auto_review::{AutoReview, Left, OpenCall};
 use crate::checkpoint::{OUTSIDE_CHANGES, RestoreAsk, error_lines, outside_change_lines};
 use crate::context_watch;
+use crate::parts::{self, Parts, Place};
 use crate::session_log::{self, Recorder};
 use camino::{Utf8Path, Utf8PathBuf};
 use rune_agent::history::History;
 use rune_agent::steering::{Cancellation, SteeringQueue};
 use rune_agent::turn::{self, Event, Host, PLAN_MODE_NOTE, StopReason};
 use rune_context::mcp::Client as McpClient;
-use rune_context::prompt::{self, Prompt};
+use rune_context::prompt;
 use rune_core::budget::BudgetSet;
 use rune_core::config::{AutoUpgrade, Effort, PermissionMode, Settings};
 use rune_core::error::{ErrorCode, Result, RuneError};
@@ -43,7 +44,6 @@ use rune_term::transcript::{self, Display, Entry};
 use rune_tools::ask_user::{Answer, Answerer, Question, Unavailable};
 pub(crate) use rune_tools::contract::base64_encode;
 use rune_tools::contract::{ExecutionContext, ToolOutput};
-use rune_tools::inventory;
 use rune_tools::registry::Registry;
 
 mod aside;
@@ -60,14 +60,15 @@ pub use setup::{can_open_unconnected, prepare_unconnected};
 /// Loads the settings a session continues with on the connection it is given.
 pub type Reload = Box<dyn Fn(&crate::provider_setup::Selection) -> Result<Settings>>;
 
+/// Lines to show between two turns.
+type Notices = Arc<Mutex<Vec<String>>>;
+
 /// Everything a session needs to run.
 pub struct SessionConfig {
-    /// Where the reviewer and the image client leave what they used.
-    pub helper_usage: crate::helper_usage::HelperUsage,
+    /// What every host is given.
+    parts: Parts,
     /// Use canonical line input and append-only labelled output.
     pub accessible: bool,
-    /// Resolved settings.
-    pub settings: Settings,
     /// State paths, used for the session log.
     pub paths: Paths,
     /// Session to resume, when the launch asked to resume one.
@@ -76,22 +77,11 @@ pub struct SessionConfig {
     pub first_prompt: Option<String>,
     /// Primary workspace.
     pub workspace: Utf8PathBuf,
-    /// Endpoint for model requests.
-    pub endpoint: Endpoint,
-    /// Dialect the endpoint speaks.
-    pub dialect: Box<dyn Provider>,
-    /// Tool registry.
-    pub registry: Registry,
-    subagent: Option<Arc<crate::subagent::Bridge>>,
-    /// The skill catalog the registry's search reads, for the MCP-aware one.
-    catalog: Arc<dyn rune_tools::skill::Catalog>,
-    /// Rules in force.
-    pub rules: RuleSet,
     /// Question bridge, enabled only while terminal input is being polled.
     questions: Arc<TerminalQuestions>,
-    /// What loading the command tools left to say at the start.
-    command_tool_notices: Vec<String>,
-    /// Whether `endpoint` is a provider's. A session without one opens all the
+    /// What went wrong meanwhile and was not said yet.
+    late: Notices,
+    /// Whether the endpoint is a provider's. A session without one opens all the
     /// same, sends nothing, and offers to connect one.
     connected: bool,
     /// Why there is no connection, when there was meant to be one.
@@ -5115,16 +5105,6 @@ impl SessionHost {
     }
 }
 
-/// The notice for project `allow` rules that do not apply until approved.
-pub(crate) fn unapproved_project_rules(settings: &Settings) -> Option<String> {
-    let count = crate::permissions::project_allow_rules(settings).len();
-    (count > 0 && !settings.project_allow_approved).then(|| {
-        format!(
-            "{count} allow rule(s) in .rune.toml are not approved and do not apply; review them with rune projects status"
-        )
-    })
-}
-
 /// Runs an interactive session.
 ///
 /// Returns the exit code the process should use.
@@ -5135,7 +5115,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
 ) -> Result<u8> {
     // Every width measured from here on, the first frame included, has to agree
     // with how the terminal draws ambiguous characters.
-    rune_term::width::set_ambiguous_width(config.settings.ambiguous_width);
+    rune_term::width::set_ambiguous_width(config.parts.settings.ambiguous_width);
     // A console that does not take terminal sequences would print them as
     // text, so it gets the line interface.
     #[cfg(windows)]
@@ -5150,62 +5130,37 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     };
     #[cfg(not(windows))]
     let console_notice: Option<&str> = None;
-    let mut limits = config.settings.limits.clone();
-    let model_limits = crate::model_limits::resolve(
-        &config.settings,
-        &config.paths,
-        &config.settings.model,
-        None,
-    );
-    // Only a window someone declared sizes the catalog. The compiled default
-    // is a guess, and deriving from it would shrink the catalog for every model
-    // that states no window rather than keeping the documented fallback.
-    adopt_skill_catalog_budget(&mut limits, config.settings.context_window);
-    let project_hooks = crate::project_trust::session_hooks(&config.paths, &config.workspace)?;
-    let project_hook_warnings: Vec<String> = project_hooks
-        .warnings()
-        .into_iter()
-        .chain(unapproved_project_rules(&config.settings))
-        .chain(config.command_tool_notices.iter().cloned())
-        .collect();
-    let checkpoint_notices = Arc::new(Mutex::new(Vec::new()));
-    // A server that fails once the session runs is told of between turns.
-    let late: crate::mcp::LateWarning = {
-        let notices = Arc::clone(&checkpoint_notices);
-        Box::new(move |warning| lock_value(&notices).push(warning))
-    };
-    let connection =
-        crate::mcp::connect_interactive(&config.settings, &config.paths, &config.workspace, late)?;
-    let (mcp, mcp_warnings, mcp_panel) = match connection {
-        Some(connection) => (
-            crate::mcp::attach(
-                Arc::clone(&connection.client),
-                &config.settings,
-                &mut config.registry,
-                Arc::clone(&config.catalog),
-                config.questions.cancellation.clone(),
-            )?,
-            connection.warnings,
-            crate::mcp::Panel::new(Some(connection.client), connection.servers),
-        ),
-        None => (None, Vec::new(), crate::mcp::Panel::new(None, Vec::new())),
-    };
-    let mut tools = inventory::advertisement(&config.registry);
-    if let Some(client) = &mcp {
-        crate::mcp::append_tools(&mut tools, client)?;
-    }
-    let compat = crate::provider_setup::CompatSource::from_settings(&config.settings);
-    let refusals = crate::permissions::refusals(&config.settings);
-    let prompt = build_prompt(
+    let Parts {
+        settings,
+        endpoint,
+        compat,
+        prices,
+        helper_usage,
+        rules,
+        registry,
+        tools,
+        subagent,
+        servers,
+        direct,
+        review,
+        context,
+        notices,
+    } = config.parts;
+    let limits = settings.limits.clone();
+    let model_limits =
+        crate::model_limits::resolve(&settings, &config.paths, &settings.model, None);
+    let checkpoint_notices = config.late;
+    let refusals = crate::permissions::refusals(&settings);
+    let prompt = prompt::base_prompt_with(
         &config.workspace,
         &config.paths.config_root,
         &limits,
         &prompt::PromptOptions {
-            variant: config.settings.experiments.prompt,
+            variant: settings.experiments.prompt,
             tools: &tool_names(&tools),
-            overlay: Some(compat.resolve(&config.settings.model).1.prompt_overlay),
-            overlay_switch: config.settings.experiments.overlay,
-            without_instruction_files: !config.settings.context,
+            overlay: Some(compat.resolve(&settings.model).1.prompt_overlay),
+            overlay_switch: settings.experiments.overlay,
+            without_instruction_files: !settings.context,
             refusals: refusals.as_deref(),
         },
     );
@@ -5268,13 +5223,14 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     // Resolved before the host literal because the registry is moved into it,
     // and because the reasoning lane's colour has to be read off the theme
     // before the theme itself moves into the host.
-    let (theme, theme_warning) =
-        resolve_theme(&config, rune_term::theme::terminal_is_light(&probe.caps));
-    let depth = detect_depth(
-        &config.settings.color,
-        std::io::stdout().is_terminal(),
-        |key| std::env::var(key).ok(),
+    let (theme, theme_warning) = resolve_theme(
+        &settings,
+        &config.paths,
+        rune_term::theme::terminal_is_light(&probe.caps),
     );
+    let depth = detect_depth(&settings.color, std::io::stdout().is_terminal(), |key| {
+        std::env::var(key).ok()
+    });
     let reasoning_escape = theme.sgr(Slot::Dim, depth);
 
     let session_images = crate::attachments::SessionImages::default();
@@ -5296,7 +5252,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     let (checkpoints, no_repository) = start_checkpoints(
         &config.paths,
         &config.workspace,
-        config.settings.checkpoints,
+        settings.checkpoints,
         session_id.as_str(),
         &recorder,
         &checkpoint_notices,
@@ -5322,30 +5278,15 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         (None, 0, BTreeMap::new())
     };
     let live_tail = Arc::new(Mutex::new(Vec::new()));
-    let mut context = ExecutionContext::new(config.workspace.clone())
-        .with_live_tail(Arc::clone(&live_tail))
-        .with_offline(config.settings.offline)
-        .with_allow_unsandboxed(config.settings.allow_unsandboxed)
-        .with_environment(crate::provider_setup::command_environment(&config.settings))
-        .with_edit_checks()
-        .with_hosts(crate::sandbox::hosts(&config.settings)?)
-        .with_cache_roots(crate::sandbox::cache_paths(&config.settings));
-    context
-        .additional_roots
-        .clone_from(&config.settings.additional_directories);
+    let context = context.with_live_tail(Arc::clone(&live_tail));
     // A resumed session with the same provider and model opens with the
     // instructions and tools it was started with, so the provider's cached
     // prefix still applies; changes on disk since reach it as updates.
     let saved_prefix = config.resume.as_ref().and_then(|id| {
         crate::session_prefix::load(&config.paths, id).filter(|saved| {
-            saved.fits(
-                config.settings.provider.as_str(),
-                &config.settings.model,
-                |name| {
-                    tools.iter().any(|tool| tool.name == name)
-                        || config.registry.get(name).is_some()
-                },
-            )
+            saved.fits(settings.provider.as_str(), &settings.model, |name| {
+                tools.iter().any(|tool| tool.name == name) || registry.get(name).is_some()
+            })
         })
     });
     let reuse_prefix = saved_prefix.is_some();
@@ -5372,12 +5313,12 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
             watched: context_watch::Watched::of(
                 &config.workspace,
                 &config.paths.config_root,
-                config.settings.context,
+                settings.context,
             ),
         },
     };
     let hyperlinks = hyperlinks_enabled(
-        &config.settings.hyperlinks,
+        &settings.hyperlinks,
         &probe.caps,
         depth,
         config.accessible,
@@ -5385,7 +5326,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     );
     let notify_channel = if keyed && !config.accessible && std::io::stdout().is_terminal() {
         rune_term::notify::channel(
-            rune_term::notify::Notify::from_setting(&config.settings.notify),
+            rune_term::notify::Notify::from_setting(&settings.notify),
             &probe.caps,
         )
     } else {
@@ -5394,23 +5335,17 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     let mut host = SessionHost {
         cache_key: Mutex::default(),
         usage_paths: Some(config.paths.clone()),
-        hooks: config
-            .settings
-            .hooks
-            .iter()
-            .cloned()
-            .chain(project_hooks.hooks)
-            .collect(),
+        hooks: settings.hooks.clone(),
         accessible: config.accessible,
-        ascii: config.settings.ascii,
+        ascii: settings.ascii,
         recorder: Some(Arc::clone(&recorder)),
-        endpoint: Mutex::new(config.endpoint),
+        endpoint: Mutex::new(endpoint),
         compat,
         dialect: Box::new(crate::attachments::SharedImages {
-            dialect: config.dialect,
+            dialect: crate::provider_setup::dialect_for(&settings.provider),
             data: Arc::clone(&session_images),
         }),
-        model: Mutex::new(config.settings.model.clone()),
+        model: Mutex::new(settings.model.clone()),
         instructions: Mutex::new(opening.instructions),
         stable_instructions_len: std::sync::atomic::AtomicUsize::new(opening.stable_len),
         frozen_objective: Mutex::new(FrozenObjective::Unread),
@@ -5420,28 +5355,28 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         instruction_sizes: Mutex::new(instruction_sizes),
         mapped: opening.mapped,
         tools: opening.tools,
-        rules: Mutex::new(config.rules),
-        mode: Mutex::new(config.settings.permission_mode),
-        permission_settings: config.settings.clone(),
-        user_rules: Mutex::new(config.settings.user_rules.clone()),
-        effort: Mutex::new(config.settings.effort),
+        rules: Mutex::new(rules),
+        mode: Mutex::new(settings.permission_mode),
+        permission_settings: settings.clone(),
+        user_rules: Mutex::new(settings.user_rules.clone()),
+        effort: Mutex::new(settings.effort),
         effort_set: std::sync::atomic::AtomicBool::new(
-            config.settings.source_of("effort") != rune_core::config::Layer::Default,
+            settings.source_of("effort") != rune_core::config::Layer::Default,
         ),
         effort_noticed: Mutex::new(std::collections::BTreeSet::new()),
-        fast_mode: config.settings.fast_mode,
+        fast_mode: settings.fast_mode,
         limits: limits.clone(),
         turn_context: Mutex::new(context.fork()),
         context,
-        registry: config.registry,
-        mcp,
-        mcp_panel: Mutex::new(mcp_panel),
-        subagent: config.subagent,
+        registry,
+        mcp: direct,
+        mcp_panel: Mutex::new(servers),
+        subagent,
         cancellation: config.questions.cancellation.clone(),
         steering: SteeringQueue::from_limits(&limits),
         queued: Mutex::new(std::collections::VecDeque::new()),
         model_ids: Mutex::new(Vec::new()),
-        recent_models: Mutex::new(vec![config.settings.model.clone()]),
+        recent_models: Mutex::new(vec![settings.model.clone()]),
         last_failed: Mutex::new(interrupted.map(|text| (text, Recovery::None))),
         continue_offer: Mutex::new(unfinished),
         refusal: Mutex::new(None),
@@ -5457,14 +5392,13 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         goal_judge: std::sync::atomic::AtomicBool::new(false),
         provider_retry: Mutex::new(None),
         context_used: std::sync::atomic::AtomicU64::new(initial_context),
-        prices: crate::spend::PriceBook::new(&config.settings, &config.paths),
+        prices,
         vision: std::sync::atomic::AtomicBool::new(false),
         tool_images: crate::attachments::ToolImages::default(),
-        network: std::sync::atomic::AtomicBool::new(config.settings.shell_network),
+        network: std::sync::atomic::AtomicBool::new(settings.shell_network),
         network_asked: std::sync::atomic::AtomicBool::new(false),
         spend_limit: Mutex::new(
-            config
-                .settings
+            settings
                 .limits
                 .get(rune_core::budget::LimitName::SessionSpendCents)
                 .value()
@@ -5478,13 +5412,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
             model_limits.context_window.unwrap_or_default(),
         ),
         theme: Mutex::new(theme),
-        theme_name: Mutex::new(
-            config
-                .settings
-                .theme
-                .clone()
-                .unwrap_or_else(|| "auto".to_owned()),
-        ),
+        theme_name: Mutex::new(settings.theme.clone().unwrap_or_else(|| "auto".to_owned())),
         session_id: Mutex::new(
             recorder
                 .lock()
@@ -5493,13 +5421,13 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                 .to_string(),
         ),
         workspace: config.workspace.to_string(),
-        reduced_motion: config.settings.motion == "reduced",
+        reduced_motion: settings.motion == "reduced",
         progress_supported: keyed
             && !config.accessible
             && supports_progress(|key| std::env::var(key).ok()),
         title_enabled: keyed
             && !config.accessible
-            && config.settings.terminal_title
+            && settings.terminal_title
             && probe.caps.env.term.as_deref() != Some("dumb"),
         window_title: Mutex::new(String::new()),
         pending_escapes: Mutex::new(Vec::new()),
@@ -5529,12 +5457,12 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         model_vision: Mutex::new(None),
         pending_images: Mutex::new(Vec::new()),
         typed: Mutex::new((String::new(), 0)),
-        provider_order: config.settings.provider_order.clone(),
-        provider_strict: config.settings.provider_strict,
+        provider_order: settings.provider_order.clone(),
+        provider_strict: settings.provider_strict,
         streaming: Arc::new(Mutex::new(StreamingText::default())),
         running: Mutex::new(Vec::new()),
         held: Mutex::new(Vec::new()),
-        collapse: config.settings.collapse_tool_calls,
+        collapse: settings.collapse_tool_calls,
         live_tail,
         hyperlinks,
         notify_channel,
@@ -5544,18 +5472,11 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         turn_started: Mutex::new(None),
         live_out: Arc::new(Mutex::new(None)),
         reasoning: Mutex::new(reasoning_escape),
-        reasoning_mode: Mutex::new(ReasoningMode::from_setting(&config.settings.reasoning)),
+        reasoning_mode: Mutex::new(ReasoningMode::from_setting(&settings.reasoning)),
         reasoning_started: Mutex::new(None),
         last_kind: Mutex::new(RowKind::Start),
-        review: AutoReview::new(
-            crate::auto_review::build(
-                &config.settings,
-                &config.paths,
-                config.helper_usage.clone(),
-            )?,
-            &limits,
-        ),
-        helper_usage: config.helper_usage.clone(),
+        review,
+        helper_usage,
         main_usage: crate::helper_usage::MainUsage::default(),
         totals: Mutex::new(initial_totals),
         spending: Mutex::default(),
@@ -5579,10 +5500,9 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         pending_model: Mutex::new(None),
         earlier: Mutex::new(None),
         ignored_reported: Mutex::new(std::collections::BTreeSet::new()),
-        agent: Mutex::new(config.settings.agent.clone()),
+        agent: Mutex::new(settings.agent.clone()),
         frozen_agent: Mutex::new(
-            config
-                .settings
+            settings
                 .agent
                 .as_ref()
                 .and_then(crate::agent_profiles::instructions_block),
@@ -5590,11 +5510,10 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         setup: setup::Setup::new(config.connected),
         planning: std::sync::atomic::AtomicBool::new(false),
         typed_command: std::sync::atomic::AtomicBool::new(false),
-        unsandboxed: config.settings.allow_unsandboxed && !rune_exec::detect().support().is_full(),
+        unsandboxed: settings.allow_unsandboxed && !rune_exec::detect().support().is_full(),
         branch: Mutex::new(git_branch(&config.workspace)),
         statusline: Mutex::new(
-            config
-                .settings
+            settings
                 .statusline
                 .iter()
                 .filter_map(|name| StatusField::from_name(name))
@@ -5629,10 +5548,9 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     // lookup took and then changed under the reader. A wrong number that
     // corrects itself is worse than a number that arrives late: it is
     // indistinguishable from a right one while it is on screen.
-    if config.connected && !config.settings.offline {
-        resolve_context_window(&host, &config.settings, &config.paths);
+    if config.connected && !settings.offline {
+        resolve_context_window(&host, &settings, &config.paths);
     }
-    crate::provider_setup::refresh_catalog_in_background(&config.settings, &config.paths);
 
     // A draft a session in this workspace could not send comes back.
     let restored_notice = if keyed && !config.accessible {
@@ -5660,7 +5578,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .id()
         );
-        let about = config.settings.banner.then(|| {
+        let about = settings.banner.then(|| {
             version_row(
                 crate::version::VERSION,
                 &host.shown_model(),
@@ -5687,8 +5605,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         };
         let notices: Vec<Entry> = theme_warning
             .iter()
-            .chain(mcp_warnings.iter())
-            .chain(project_hook_warnings.iter())
+            .chain(notices.iter())
             .map(Entry::warning)
             .chain(results_notice.iter().map(Entry::notice))
             .chain(takeover_notice.iter().map(Entry::notice))
@@ -5744,12 +5661,9 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
             &crate::hooks::payload("resumed", config.resume.is_some()),
         );
     });
-    if config.connected {
-        crate::connections::remember(&config.paths, &config.settings);
-    }
 
     // A resumed session keeps the title it was given.
-    let is_first_prompt = config.settings.session_titles
+    let is_first_prompt = settings.session_titles
         && config.resume.is_none()
         && recorder
             .lock()
@@ -5784,7 +5698,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         config: Standing {
             accessible: config.accessible,
             connected: config.connected,
-            settings: config.settings,
+            settings,
             paths: config.paths,
             workspace: config.workspace,
             reload: config.reload,
@@ -5998,11 +5912,12 @@ fn converse(live: Live) -> Result<Ended> {
                             &arguments,
                             last_reply(&history),
                             || {
-                                export_markdown(
+                                let written = lock_value(&recorder).conversation()?;
+                                Ok(export_markdown(
                                     title.as_deref(),
                                     &host.session_id_name(),
-                                    history.turns(),
-                                )
+                                    written.turns(),
+                                ))
                             },
                         ));
                     }
@@ -6025,15 +5940,21 @@ fn converse(live: Live) -> Result<Ended> {
                             &arguments,
                             &config.workspace,
                             &host.session_id_name(),
-                            recorder.title().as_deref(),
-                            history.turns(),
-                            |format| {
-                                if format == ExportFormat::Html {
-                                    return recorder.export_html().map(String::into_bytes);
+                            |format| match format {
+                                ExportFormat::Markdown => Ok(export_markdown(
+                                    recorder.title().as_deref(),
+                                    &host.session_id_name(),
+                                    recorder.conversation()?.turns(),
+                                )
+                                .into_bytes()),
+                                ExportFormat::Html => {
+                                    recorder.export_html().map(String::into_bytes)
                                 }
-                                let mut bytes = Vec::new();
-                                recorder.export_jsonl(&mut bytes)?;
-                                Ok(bytes)
+                                ExportFormat::Jsonl => {
+                                    let mut bytes = Vec::new();
+                                    recorder.export_jsonl(&mut bytes)?;
+                                    Ok(bytes)
+                                }
                             },
                         ));
                     }
@@ -6157,6 +6078,12 @@ fn converse(live: Live) -> Result<Ended> {
                                     true,
                                 );
                                 host.follow_session(&config.paths, &id, true);
+                                if let Some(notice) =
+                                    attach_results(&mut history, &config.paths, &id)
+                                {
+                                    note(format!("{notice}\n"));
+                                }
+                                *lock_value(&host.results) = Some(history.result_store().clone());
                                 note(format!(
                                     "forked into session {id}; session {source} is unchanged"
                                 ));
@@ -6666,6 +6593,8 @@ fn converse(live: Live) -> Result<Ended> {
                         .take()
                         .unwrap_or_else(|| text.clone());
                     let echo = host.echo_rows(&shown);
+                    // `/init` is typed, and the prompt it sends is Rune's.
+                    let command = (shown != text).then_some(shown);
                     // The typed line is committed and an empty input row is drawn
                     // under it, so the caret has its own row from the moment the
                     // line is submitted rather than only once streaming starts.
@@ -6735,8 +6664,8 @@ fn converse(live: Live) -> Result<Ended> {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .user_message(&text)?;
-                    if typed != text {
-                        lock_value(&recorder).typed(&typed)?;
+                    if command.is_some() || typed != text {
+                        lock_value(&recorder).typed(command.as_deref().unwrap_or(&typed))?;
                     }
                     // The notes are journaled apart from the user's words, so a
                     // resumed session rebuilds this exact message.
@@ -7905,7 +7834,7 @@ fn turn_command(
                 host,
                 &arguments,
                 turn_reply(host),
-                String::new,
+                no_conversation,
             )),
             Handled::Diff(path) => match diff_entries(host, path.as_deref()) {
                 Ok(entries) => {
@@ -10105,7 +10034,7 @@ pub(crate) fn attach_results(
     id: &SessionId,
 ) -> Option<String> {
     history
-        .attach_result_directory(paths.session_dir(id).join("results"))
+        .attach_result_directory(paths.session_dir(id).join(rune_session::fork::RESULTS_DIR))
         .err()
         .map(|err| format!("stored tool results will not survive a restart: {err}"))
 }
@@ -11952,18 +11881,26 @@ fn code_blocks(text: &str) -> Vec<String> {
     blocks
 }
 
+/// The conversation for a `/copy` that does not take it.
+fn no_conversation() -> Result<String> {
+    Ok(String::new())
+}
+
 /// Runs `/copy`: picks the text, copies it and says how, or why not.
 fn copy_command(
     host: &SessionHost,
     arguments: &str,
     reply: Option<String>,
-    conversation: impl FnOnce() -> String,
+    conversation: impl FnOnce() -> Result<String>,
 ) -> String {
     let Some(request) = parse_copy(arguments) else {
         return COPY_USAGE.to_owned();
     };
     let text = match request {
-        CopyRequest::All => conversation(),
+        CopyRequest::All => match conversation() {
+            Ok(text) => text,
+            Err(err) => return error_note(&err),
+        },
         CopyRequest::Reply | CopyRequest::Code(_) => {
             let Some(reply) = reply else {
                 return "there is no reply to copy yet".to_owned();
@@ -12101,8 +12038,6 @@ fn export_command(
     arguments: &str,
     workspace: &Utf8Path,
     session_id: &str,
-    title: Option<&str>,
-    turns: &[rune_agent::history::Turn],
     saved: impl FnOnce(ExportFormat) -> Result<Vec<u8>>,
 ) -> String {
     const USAGE: &str = "usage: /export [html] [path] [--json | --html]";
@@ -12157,12 +12092,9 @@ fn export_command(
     if path.exists() {
         return format!("{shown} exists; name another file");
     }
-    let bytes = match format {
-        ExportFormat::Markdown => export_markdown(title, session_id, turns).into_bytes(),
-        ExportFormat::Jsonl | ExportFormat::Html => match saved(format) {
-            Ok(bytes) => bytes,
-            Err(err) => return error_note(&err),
-        },
+    let bytes = match saved(format) {
+        Ok(bytes) => bytes,
+        Err(err) => return error_note(&err),
     };
     let written = std::fs::OpenOptions::new()
         .write(true)
@@ -13938,8 +13870,13 @@ const MODEL_PICKER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// A terminal that accepts no color gets the colorless theme whatever the
 /// configuration names, because the setting expresses a preference and the
 /// terminal states a capability.
-fn resolve_theme(config: &SessionConfig, light: bool) -> (Theme, Option<String>) {
-    resolve_theme_for(config, std::env::var_os("NO_COLOR").is_some(), light)
+fn resolve_theme(settings: &Settings, paths: &Paths, light: bool) -> (Theme, Option<String>) {
+    resolve_theme_for(
+        settings,
+        paths,
+        std::env::var_os("NO_COLOR").is_some(),
+        light,
+    )
 }
 
 /// Resolves the theme for a stated terminal capability.
@@ -13948,15 +13885,16 @@ fn resolve_theme(config: &SessionConfig, light: bool) -> (Theme, Option<String>)
 /// test that asserts the colorless path pass or fail depending on the shell it
 /// happens to run in.
 fn resolve_theme_for(
-    config: &SessionConfig,
+    settings: &Settings,
+    paths: &Paths,
     accepts_no_color: bool,
     light: bool,
 ) -> (Theme, Option<String>) {
     if accepts_no_color {
         return (Theme::no_color(), None);
     }
-    let name = config.settings.theme.as_deref();
-    match theme_named(name, light, &config.paths) {
+    let name = settings.theme.as_deref();
+    match theme_named(name, light, paths) {
         Ok(theme) => (theme, None),
         Err(err) => {
             let (fallback, polarity) = if light {
@@ -14775,34 +14713,6 @@ fn terminal_width() -> u16 {
 /// zero, which would compose a frame with no room for anything.
 fn terminal_height() -> u16 {
     rune_term::shell::terminal_size().map_or(24, |size| size.1)
-}
-
-/// Returns the context window for the configured model.
-///
-/// Sizes the skill catalog budget from the model's context window.
-///
-/// A fixed budget is wrong at both ends: too small for a model with a large
-/// window, wasting budget it has, and too large for a small one, crowding out
-/// the conversation. A caller that named its own value keeps it, because a
-/// limit someone set deliberately is not this program's to overwrite.
-fn adopt_skill_catalog_budget(limits: &mut BudgetSet, context_window: Option<u64>) {
-    use rune_core::budget::LimitName;
-    use rune_core::config::Layer;
-
-    if limits.source(LimitName::SkillCatalogBytes).is_some() {
-        return;
-    }
-    let derived = rune_core::budget::skill_catalog_bytes(context_window);
-    // A failure here would mean the derived value is outside the limit's own
-    // range, which the derivation already clamps for, so the compiled default
-    // stands rather than the session refusing to start. The value is reported
-    // as a default, because nobody set it: naming the user file would send a
-    // reader to look for a line that is not there.
-    let _ = limits.set(
-        LimitName::SkillCatalogBytes,
-        rune_core::budget::Budget::Bounded(derived),
-        Layer::Default,
-    );
 }
 
 /// Adds a finished turn to the usage ledger.
@@ -17372,17 +17282,7 @@ fn render_entries(entries: &[Entry], host: &SessionHost) -> Vec<String> {
     rows
 }
 
-/// Builds the prompt for a session with the chosen options.
-fn build_prompt(
-    workspace: &Utf8Path,
-    config_root: &Utf8Path,
-    limits: &BudgetSet,
-    options: &prompt::PromptOptions<'_>,
-) -> Prompt {
-    prompt::base_prompt_with(workspace, config_root, limits, options)
-}
-
-/// Builds the runtime configuration for an interactive session.
+/// Builds an interactive session.
 ///
 /// Split from the loop so the command surface can report a configuration problem
 /// before a terminal is taken over.
@@ -17392,69 +17292,57 @@ pub fn prepare(
     workspace: &Utf8Path,
     resume: Option<SessionId>,
 ) -> Result<SessionConfig> {
-    // A model is not required here. A session that has a terminal can ask for
-    // one before its first turn, which is what makes `rune` alone work on a
-    // connection that was made without naming a model. The refusal still
-    // happens for a caller that cannot be asked, because a turn sent with an
-    // empty identifier fails at the endpoint with nothing to act on.
-    settings.require_provider()?;
-    crate::provider_setup::validate_controls(settings)?;
-
-    let endpoint = crate::provider_setup::configured_endpoint(settings, paths)?;
-    let mut settings = settings.clone();
-    let left_behind = crate::connections::keep_served_helpers(&mut settings, paths, false);
-    let mut config = assemble(&settings, paths, workspace, resume, endpoint)?;
-    config.command_tool_notices.extend(left_behind);
+    let endpoint = connection(settings, paths)?;
+    let mut config = assemble(settings, paths, workspace, endpoint, None)?;
+    config.resume = resume;
     Ok(config)
 }
 
-/// Builds the tools, rules and catalog a session runs with around an endpoint.
+/// Finds the endpoint of the settings, which a session with a terminal can do
+/// without a model.
+///
+/// It can ask for one before its first turn, which is what makes `rune` alone
+/// work on a connection that was made without naming a model. The refusal still
+/// happens for a caller that cannot be asked, because a turn sent with an
+/// empty identifier fails at the endpoint with nothing to act on.
+fn connection(settings: &Settings, paths: &Paths) -> Result<Endpoint> {
+    settings.require_provider()?;
+    crate::provider_setup::validate_controls(settings)?;
+    crate::provider_setup::configured_endpoint(settings, paths)
+}
+
+/// Builds a session around an endpoint: a new one, or one that `moved` there.
 fn assemble(
     settings: &Settings,
     paths: &Paths,
     workspace: &Utf8Path,
-    resume: Option<SessionId>,
     endpoint: Endpoint,
+    moved: Option<parts::Start>,
 ) -> Result<SessionConfig> {
-    let dialect = crate::provider_setup::dialect_for(&settings.provider);
-
+    // A server that fails once the session runs is told of between turns.
+    let late = Notices::default();
+    let start = moved.unwrap_or_else(|| {
+        let late = Arc::clone(&late);
+        parts::Start::Fresh(Box::new(move |warning| lock_value(&late).push(warning)))
+    });
     let questions = Arc::new(TerminalQuestions::default());
-    let mut command_tools = crate::command_tools::load(settings, paths, workspace);
-    let mut settings = settings.clone();
-    settings.read_only_tools = command_tools.read_only_names();
-    let settings = &settings;
-    let rules = crate::permissions::validated(settings)?;
-    let helper_usage = crate::helper_usage::HelperUsage::default();
-    let (registry, subagent, catalog) = session_registry(
-        settings,
+    let answers: Arc<dyn Answerer> = questions.clone();
+    let place = Place {
+        host: &crate::hosts::TERMINAL,
         paths,
         workspace,
-        &rules,
-        questions.clone(),
-        &helper_usage,
-        &mut command_tools,
-    )?;
-
+        questions: Some(answers),
+        cancellation: questions.cancellation.clone(),
+    };
     Ok(SessionConfig {
-        command_tool_notices: command_tools.notices(),
-        helper_usage,
+        parts: parts::ready(&place, settings, endpoint, start)?,
         accessible: false,
         first_prompt: None,
-        settings: settings.clone(),
         paths: paths.clone(),
-        resume,
+        resume: None,
         workspace: workspace.to_owned(),
-        endpoint,
-        dialect,
-        registry,
-        subagent: Some(subagent),
-        catalog,
-        // The rules that ship with the harness, so a fresh install has a usable
-        // starting point: reads and in-workspace edits proceed, outbound traffic
-        // is refused, and an unknown command resolves to the mode's default
-        // rather than to nothing.
-        rules,
         questions,
+        late,
         connected: true,
         problem: None,
         reload: None,
@@ -17462,82 +17350,25 @@ fn assemble(
 }
 
 /// Returns the names of advertised tools, in order.
-pub fn tool_names(tools: &[ToolSpec]) -> Vec<&str> {
+fn tool_names(tools: &[ToolSpec]) -> Vec<&str> {
     tools.iter().map(|tool| tool.name.as_str()).collect()
 }
 
-/// Returns the tool schemas an interactive session in `workspace` advertises.
-///
-/// Built by the same function a session uses, so `rune prompt --tools` measures
-/// what is sent rather than a reconstruction of it.
-pub fn advertised_tools(
+/// Returns the settings an interactive session in `workspace` runs with, and the
+/// tools it offers before any server is started.
+pub fn advertised(
     settings: &Settings,
     paths: &Paths,
     workspace: &Utf8Path,
-) -> Result<Vec<ToolSpec>> {
-    let rules = crate::permissions::validated(settings)?;
-    let questions = Arc::new(TerminalQuestions::default());
-    let helper_usage = crate::helper_usage::HelperUsage::default();
-    let (registry, _, _) = session_registry(
-        settings,
+) -> Result<(Settings, Vec<ToolSpec>)> {
+    let place = Place {
+        host: &crate::hosts::TERMINAL,
         paths,
         workspace,
-        &rules,
-        questions.clone(),
-        &helper_usage,
-        &mut crate::command_tools::load(settings, paths, workspace),
-    )?;
-    Ok(inventory::advertisement(&registry))
-}
-
-/// Builds the tool registry an interactive session advertises.
-pub(crate) fn session_registry(
-    settings: &Settings,
-    paths: &Paths,
-    workspace: &Utf8Path,
-    rules: &RuleSet,
-    questions: Arc<dyn Answerer>,
-    helper_usage: &crate::helper_usage::HelperUsage,
-    command_tools: &mut crate::command_tools::Loaded,
-) -> Result<(
-    Registry,
-    Arc<crate::subagent::Bridge>,
-    Arc<dyn rune_tools::skill::Catalog>,
-)> {
-    let catalog: Arc<dyn rune_tools::skill::Catalog> = Arc::new(rune_tools::skill::Fixed::new(
-        rune_context::skills::discover(
-            workspace,
-            rune_core::paths::home_directory().as_deref(),
-            &paths.config_root,
-        )?,
-    ));
-    let mut registry = inventory::builtin_with_vision(
-        &rune_tools::workspace::FileLimits::from_budget(&settings.limits),
-        &settings.limits,
-        &paths.managed_skills_dir(),
-        crate::web_client::backends(settings, paths),
-        questions,
-        Arc::clone(&catalog),
-        crate::vision_client::backend(settings, paths, Some(helper_usage.clone()))?,
-    )?;
-    // Chosen once for the session, so the request prefix stays stable after `/model`.
-    inventory::tailor(
-        &mut registry,
-        &inventory::Tailoring {
-            workspace,
-            interactive: true,
-            edit_tool: rune_net::compat::edit_tool(settings.edit_tool, &settings.model),
-        },
-    );
-    command_tools.register(
-        &mut registry,
-        &rune_tools::workspace::FileLimits::from_budget(&settings.limits),
-    );
-    let subagent = crate::subagent::register(&mut registry, settings, paths, workspace, rules)?;
-    if let Some(text) = rune_tools::tool_text::from_env()? {
-        registry.set_tool_text(text)?;
-    }
-    Ok((registry, subagent, catalog))
+        questions: Some(Arc::new(TerminalQuestions::default())),
+        cancellation: Cancellation::new(),
+    };
+    parts::advertised(&place, settings)
 }
 
 #[cfg(test)]
@@ -17545,33 +17376,7 @@ mod tests {
     use super::*;
     use crate::agent_board::AgentState;
     use rune_term::shell::{ScriptedSource, Shell};
-
-    #[test]
-    fn unapproved_project_allow_rules_are_noticed() {
-        let rule = |decision| rune_core::config::ConfiguredRule {
-            tool: "shell".to_owned(),
-            pattern: "curl*".to_owned(),
-            decision,
-            workspace: None,
-            saved: None,
-        };
-        let mut settings = Settings::default();
-        assert_eq!(unapproved_project_rules(&settings), None);
-        settings.project_rules = vec![rule(rune_core::config::RuleDecision::Deny)];
-        assert_eq!(unapproved_project_rules(&settings), None);
-        settings.project_rules = vec![
-            rule(rune_core::config::RuleDecision::Allow),
-            rule(rune_core::config::RuleDecision::Allow),
-        ];
-        assert_eq!(
-            unapproved_project_rules(&settings).as_deref(),
-            Some(
-                "2 allow rule(s) in .rune.toml are not approved and do not apply; review them with rune projects status"
-            )
-        );
-        settings.project_allow_approved = true;
-        assert_eq!(unapproved_project_rules(&settings), None);
-    }
+    use rune_tools::inventory;
 
     #[test]
     fn a_rebuilt_prefix_keeps_the_tool_guidance_of_the_variant() {
@@ -17698,7 +17503,7 @@ mod tests {
         std::fs::create_dir_all(workspace.join(".git")).expect("workspace");
         std::fs::create_dir_all(base.join("config")).expect("config");
         std::fs::write(workspace.join("AGENTS.md"), "A project rule.\n").expect("rules");
-        let built = build_prompt(
+        let built = prompt::base_prompt_with(
             &workspace,
             &base.join("config"),
             &BudgetSet::new(),
@@ -18851,13 +18656,16 @@ mod tests {
             assert_eq!(parse_copy(bad), None, "{bad}");
         }
         let host = test_host();
-        assert_eq!(copy_command(&host, "code 0", None, String::new), COPY_USAGE);
         assert_eq!(
-            copy_command(&host, "", None, String::new),
+            copy_command(&host, "code 0", None, no_conversation),
+            COPY_USAGE
+        );
+        assert_eq!(
+            copy_command(&host, "", None, no_conversation),
             "there is no reply to copy yet"
         );
         assert_eq!(
-            copy_command(&host, "code", Some("plain".to_owned()), String::new),
+            copy_command(&host, "code", Some("plain".to_owned()), no_conversation),
             "the last reply has no code block"
         );
         assert_eq!(
@@ -18865,7 +18673,7 @@ mod tests {
                 &host,
                 "code 3",
                 Some("```\na\n```\n```\nb\n```".to_owned()),
-                String::new
+                no_conversation
             ),
             "the last reply has 2 code block(s)"
         );
@@ -18913,7 +18721,7 @@ mod tests {
         let root = Utf8PathBuf::from_path_buf(dir.path().to_owned()).expect("utf8");
         let run = |arguments: &str| {
             let mut asked = None;
-            let note = export_command(arguments, &root, "abc", None, &[], |format| {
+            let note = export_command(arguments, &root, "abc", |format| {
                 asked = Some(format);
                 Ok(b"<!doctype html>".to_vec())
             });
@@ -18933,7 +18741,7 @@ mod tests {
         assert_eq!(run("third.txt --html").1, Some(ExportFormat::Html));
         assert_eq!(run("log.jsonl --json").1, Some(ExportFormat::Jsonl));
         let (note, asked) = run("notes.md");
-        assert_eq!(asked, None, "{note}");
+        assert_eq!(asked, Some(ExportFormat::Markdown), "{note}");
         assert!(note.starts_with("wrote notes.md"), "{note}");
         for wrong in ["--json --html", "a.html b.html", "html --json"] {
             let (note, asked) = run(wrong);
@@ -20945,7 +20753,7 @@ mod tests {
         )
         .expect("write");
 
-        let prompt = build_prompt(
+        let prompt = prompt::base_prompt_with(
             root,
             root,
             &BudgetSet::new(),
@@ -20969,7 +20777,7 @@ mod tests {
     fn no_override_leaves_the_built_in_text_alone() {
         let dir = tempfile::tempdir().expect("temp");
         let root = Utf8Path::from_path(dir.path()).expect("utf8");
-        let prompt = build_prompt(
+        let prompt = prompt::base_prompt_with(
             root,
             root,
             &BudgetSet::new(),
@@ -20990,7 +20798,7 @@ mod tests {
         )
         .expect("write");
 
-        let prompt = build_prompt(
+        let prompt = prompt::base_prompt_with(
             root,
             root,
             &BudgetSet::new(),
@@ -22660,97 +22468,47 @@ mod tests {
     }
 
     #[test]
-    fn the_catalog_budget_follows_the_window_it_is_given() {
-        // A fixed budget is wrong at both ends, so the session sizes it from
-        // the window the model reports.
-        use rune_core::budget::LimitName;
-
-        let mut small = BudgetSet::new();
-        adopt_skill_catalog_budget(&mut small, Some(8_000));
-        let mut large = BudgetSet::new();
-        adopt_skill_catalog_budget(&mut large, Some(2_000_000));
-
-        assert!(
-            small.get_bytes(LimitName::SkillCatalogBytes)
-                < large.get_bytes(LimitName::SkillCatalogBytes),
-            "a larger window did not earn a larger catalog budget"
-        );
-    }
-
-    #[test]
-    fn an_undeclared_window_keeps_the_catalog_fallback() {
-        // The compiled window is a guess, so a model that states none keeps the
-        // documented fallback rather than a budget derived from the guess.
-        use rune_core::budget::LimitName;
-
-        let mut limits = BudgetSet::new();
-        adopt_skill_catalog_budget(&mut limits, None);
-        assert_eq!(
-            limits.get_bytes(LimitName::SkillCatalogBytes),
-            rune_core::budget::SKILL_CATALOG_FALLBACK_BYTES
-        );
-    }
-
-    #[test]
-    fn a_named_catalog_budget_survives_the_derivation() {
-        // A limit someone set on purpose is not this program's to overwrite.
-        use rune_core::budget::{Budget, LimitName};
-        use rune_core::config::Layer;
-
-        let mut limits = BudgetSet::new();
-        limits
-            .set(
-                LimitName::SkillCatalogBytes,
-                Budget::Bounded(1234),
-                Layer::User,
-            )
-            .expect("set");
-        adopt_skill_catalog_budget(&mut limits, Some(2_000_000));
-
-        assert_eq!(limits.get_bytes(LimitName::SkillCatalogBytes), 1234);
-    }
-
-    #[test]
     fn a_colorless_terminal_cannot_be_forced_into_color() {
         // Capability beats preference: the setting expresses a wish, the
         // terminal states what it accepts, and the terminal wins.
-        let config = colorless_config();
-        let (theme, _) = resolve_theme_for(&config, true, false);
+        let settings = Settings::default();
+        let paths = test_paths();
+        let (theme, _) = resolve_theme_for(&settings, &paths, true, false);
         assert_eq!(theme.base(), Theme::no_color().base());
 
         // The same configuration with a terminal that accepts color does take
         // the configured theme, which is what shows the capability is the input
         // rather than the configuration.
-        let (with_color, _) = resolve_theme_for(&config, false, false);
+        let (with_color, _) = resolve_theme_for(&settings, &paths, false, false);
         assert_ne!(with_color.base(), Theme::no_color().base());
     }
 
     #[test]
     fn a_light_terminal_gets_the_light_theme_and_a_broken_one_warns() {
-        let mut config = colorless_config();
-        let (theme, warning) = resolve_theme_for(&config, false, true);
+        let mut settings = Settings::default();
+        let (theme, warning) = resolve_theme_for(&settings, &test_paths(), false, true);
         assert_eq!(theme, Theme::light());
         assert!(warning.is_none());
         // A theme directory of its own: the shared fixture root is used by
         // other tests running at the same time.
         let dir = tempfile::tempdir().expect("temp");
         let root = Utf8Path::from_path(dir.path()).expect("utf8");
-        config.paths = Paths::resolve(
+        let paths = Paths::resolve(
             Some(root.as_str()),
             None,
             None,
             None,
             Some(root.join("s").as_str()),
         );
-        let themes = config.paths.config_root.join("themes");
+        let themes = paths.config_root.join("themes");
         std::fs::create_dir_all(&themes).expect("themes");
         std::fs::write(
             themes.join("mine.toml"),
             "base = \"dark\"\ncolour = \"#fff\"\n",
         )
         .expect("theme");
-        config.settings.theme = Some("mine".to_owned());
-        let (theme, warning) = resolve_theme_for(&config, false, false);
+        settings.theme = Some("mine".to_owned());
+        let (theme, warning) = resolve_theme_for(&settings, &paths, false, false);
         assert_eq!(theme, Theme::dark());
         let warning = warning.expect("a warning");
         assert!(
@@ -22801,13 +22559,16 @@ mod tests {
 
     #[test]
     fn no_color_overrides_the_named_high_contrast_theme() {
-        let mut config = colorless_config();
-        config.settings.theme = Some("high-contrast".to_owned());
+        let settings = Settings {
+            theme: Some("high-contrast".to_owned()),
+            ..Settings::default()
+        };
+        let paths = test_paths();
         assert_eq!(
-            resolve_theme_for(&config, false, false).0,
+            resolve_theme_for(&settings, &paths, false, false).0,
             Theme::high_contrast()
         );
-        let (theme, _) = resolve_theme_for(&config, true, false);
+        let (theme, _) = resolve_theme_for(&settings, &paths, true, false);
         assert_eq!(theme, Theme::no_color());
         for slot in rune_term::theme::SLOTS {
             for depth in ColorDepth::ALL {
@@ -26141,17 +25902,19 @@ mod tests {
         )
         .expect("command file");
 
-        let mut config = colorless_config();
-        config.accessible = true;
-        config.paths = Paths {
+        let paths = Paths {
             config_root: root.join("config"),
             state_root: root.join("state"),
             data_root: root.join("data"),
         };
-        config.workspace = workspace;
-        config.settings.model = "session-model".to_owned();
-        config.settings.offline = true;
-        config.endpoint = Endpoint::new(format!("http://{address}/v1"), "k").offline(true);
+        let settings = Settings {
+            model: "session-model".to_owned(),
+            offline: true,
+            ..Settings::default()
+        };
+        let endpoint = Endpoint::new(format!("http://{address}/v1"), "k").offline(true);
+        let mut config = assemble(&settings, &paths, &workspace, endpoint, None).expect("session");
+        config.accessible = true;
 
         let output: Arc<Mutex<Vec<u8>>> = Arc::default();
         let input = "/quick \"two words\"\nfirst\n/quick again\n/status\nsecond\n/quit\n";
@@ -27968,12 +27731,14 @@ mod tests {
             provider: rune_core::config::Provider::Anthropic,
             base_url: Some("https://example.invalid".to_owned()),
             model: "claude-test".to_owned(),
+            // The published list is not this test's to fetch.
+            model_catalog: false,
             ..Settings::default()
         };
         let config =
             prepare(&settings, &paths, Utf8Path::new("/tmp"), None).expect("a session prepares");
         assert_eq!(
-            config.endpoint.auth,
+            config.parts.endpoint.auth,
             rune_net::transport::AuthStyle::ApiKeyHeader
         );
     }
@@ -28003,11 +27768,12 @@ mod tests {
             prepare(&settings, &paths, Utf8Path::new("/tmp"), None).expect("a session prepares");
 
         assert!(
-            !config.rules.rules().is_empty(),
+            !config.parts.rules.rules().is_empty(),
             "the session runs without any rules, so every action falls to the mode default"
         );
         assert_eq!(
             config
+                .parts
                 .rules
                 .evaluate("glob_files", "*.md", Outcome::Ask)
                 .outcome,
@@ -28017,6 +27783,7 @@ mod tests {
         // A fresh session searches freely and asks before a fetch.
         assert_eq!(
             config
+                .parts
                 .rules
                 .evaluate("web_fetch", "https://example.com", Outcome::Allow)
                 .outcome,
@@ -28025,6 +27792,7 @@ mod tests {
         );
         assert_eq!(
             config
+                .parts
                 .rules
                 .evaluate("web_search", "release notes", Outcome::Deny)
                 .outcome,
@@ -28041,6 +27809,7 @@ mod tests {
         for tool in ["web_fetch", "web_search"] {
             assert_eq!(
                 off_config
+                    .parts
                     .rules
                     .evaluate(tool, "https://example.com", Outcome::Allow)
                     .outcome,
@@ -28055,28 +27824,9 @@ mod tests {
         rune_context::commands::Discovery::default()
     }
 
-    /// Builds a session config whose terminal accepts no color.
-    fn colorless_config() -> SessionConfig {
-        SessionConfig {
-            helper_usage: crate::helper_usage::HelperUsage::default(),
-            accessible: false,
-            first_prompt: None,
-            settings: Settings::default(),
-            paths: Paths::resolve(Some("/tmp"), None, None, None, Some("/tmp/s")),
-            resume: None,
-            workspace: Utf8Path::new("/tmp").to_owned(),
-            endpoint: Endpoint::new("https://example.invalid", "k"),
-            dialect: Box::new(rune_net::chat_completions::ChatCompletions),
-            registry: Registry::new(),
-            subagent: None,
-            catalog: Arc::new(rune_tools::skill::Empty),
-            rules: RuleSet::new(),
-            questions: Arc::new(TerminalQuestions::default()),
-            command_tool_notices: Vec::new(),
-            connected: true,
-            problem: None,
-            reload: None,
-        }
+    /// Paths of a profile that holds nothing.
+    fn test_paths() -> Paths {
+        Paths::resolve(Some("/tmp"), None, None, None, Some("/tmp/s"))
     }
 
     /// Builds a host with no network, for rendering tests.

@@ -108,7 +108,12 @@ fn declaration(server: &Value, limits: &BudgetSet) -> Result<Value, RpcError> {
 
 /// Validates the complete declaration before starting any child. Requested
 /// servers are required: a startup failure must not look like a ready session.
-pub(crate) fn connect(params: &Value, limits: &BudgetSet) -> Result<Option<Arc<Client>>, RpcError> {
+/// They run in `workspace`, the folder of the session.
+pub(crate) fn connect(
+    params: &Value,
+    limits: &BudgetSet,
+    workspace: &Utf8Path,
+) -> Result<Option<Arc<Client>>, RpcError> {
     let Some(value) = params.get("mcpServers") else {
         return Ok(None);
     };
@@ -122,8 +127,11 @@ pub(crate) fn connect(params: &Value, limits: &BudgetSet) -> Result<Option<Arc<C
         .iter()
         .map(|server| declaration(server, limits))
         .collect::<Result<Vec<_>, _>>()?;
-    let configs = ServerConfig::parse_list(&Value::Array(declarations))
-        .map_err(|err| RpcError::from_rune(&err))?;
+    let configs: Vec<ServerConfig> = ServerConfig::parse_list(&Value::Array(declarations))
+        .map_err(|err| RpcError::from_rune(&err))?
+        .into_iter()
+        .map(|config| config.in_directory(workspace))
+        .collect();
     let client = Arc::new(Client::new(limits));
     client
         .connect_all(&configs)

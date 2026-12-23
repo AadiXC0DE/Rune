@@ -614,6 +614,58 @@ fn a_review_looks_at_the_target_named_and_nothing_else() {
 }
 
 #[test]
+fn a_review_before_the_first_commit_sees_what_is_staged() {
+    let fixture = Fixture::new(vec![Turn::text("Fine.")]);
+    fixture.git(&["init", "-q", "."]);
+    fixture.write("staged.txt", "text of staged.txt\n");
+    fixture.git(&["add", "."]);
+    fixture.write("new.txt", "not added\n");
+    let output = fixture.run(&["review"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let prompt = fixture.prompt();
+    assert!(prompt.contains("+text of staged.txt"), "{prompt}");
+    assert!(prompt.contains(r"Untracked files:\nnew.txt"), "{prompt}");
+}
+
+#[test]
+fn a_review_from_a_folder_names_new_files_everywhere() {
+    let fixture = Fixture::repository(1);
+    fixture.write("beside.txt", "x\n");
+    fixture.write("sub/inside.txt", "x\n");
+    let output = fixture
+        .command(&["review"])
+        .current_dir(fixture.workspace().join("sub"))
+        .output()
+        .expect("run");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let prompt = fixture.prompt();
+    assert!(
+        prompt.contains(r"Untracked files:\nbeside.txt\nsub/inside.txt"),
+        "{prompt}"
+    );
+}
+
+#[test]
+fn a_review_is_given_a_plain_diff_whatever_git_shows_the_user() {
+    let fixture = Fixture::repository(4);
+    fixture.git(&["config", "diff.external", "echo not-a-diff"]);
+    fixture.git(&["config", "color.ui", "always"]);
+    for flags in [
+        &[][..],
+        &["--staged"],
+        &["--commit", "HEAD"],
+        &["--base", "topic"],
+    ] {
+        let output = fixture.run(&[&["review"], flags].concat());
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let prompt = fixture.prompt();
+        assert!(prompt.contains(r"\n+text of "), "{flags:?}: {prompt}");
+        assert!(!prompt.contains(r"\u001b["), "{flags:?}: {prompt}");
+        assert!(!prompt.contains("not-a-diff"), "{flags:?}: {prompt}");
+    }
+}
+
+#[test]
 fn a_review_of_a_commit_changes_nothing_and_keeps_its_schema() {
     let fixture = Fixture::repository(0);
     let provider = ScriptedProvider::start(vec![

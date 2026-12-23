@@ -35,7 +35,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use camino::Utf8PathBuf;
+use camino::{Utf8Path, Utf8PathBuf};
 use serde_json::{Value, json};
 
 use rune_core::budget::{BudgetSet, LimitName};
@@ -52,6 +52,10 @@ const INITIALIZE: &str = "initialize";
 const INITIALIZED: &str = "notifications/initialized";
 const TOOLS_LIST: &str = "tools/list";
 const TOOLS_CALL: &str = "tools/call";
+
+/// Notification that a request is given up.
+#[cfg(not(target_family = "wasm"))]
+const CANCELLED: &str = "notifications/cancelled";
 
 /// Client name reported at initialization.
 const CLIENT_NAME: &str = "rune";
@@ -76,6 +80,10 @@ const STARTING_GRACE: Duration = Duration::from_secs(3);
 
 /// Time between cancellation checks during a stdio tool call.
 const CANCELLATION_POLL: Duration = Duration::from_millis(25);
+
+/// Longest a remote server is given to take note of a call that is given up.
+#[cfg(not(target_family = "wasm"))]
+const CANCEL_NOTICE: Duration = Duration::from_secs(5);
 
 /// What a stdio server's startup error observes when its program is missing.
 const COMMAND_NOT_FOUND: &str = "command not found";
@@ -632,10 +640,10 @@ impl Client {
         self.call_inner(name, arguments, None)
     }
 
-    /// Calls a tool, checking cancellation while waiting on a stdio server.
+    /// Calls a tool, checking cancellation while waiting for the server.
     ///
-    /// Cancellation terminates the stdio process group. Remote transports keep
-    /// their configured operation timeout once a request has started.
+    /// Cancellation terminates the stdio process group, which the next call
+    /// starts again. A remote server is told and no longer waited for.
     pub fn call_cancellable(
         &self,
         name: &str,
@@ -1164,7 +1172,7 @@ impl ServerEntry {
                 session.request_cancellable(TOOLS_CALL, Some(params), timeout, cancelled)
             }
             #[cfg(not(target_family = "wasm"))]
-            session => session.request(TOOLS_CALL, Some(params), timeout),
+            session => session.request_apart(TOOLS_CALL, params, timeout, cancelled),
         };
         if let Err(error) = &result {
             self.unsent = session.unsent();
@@ -1174,9 +1182,17 @@ impl ServerEntry {
                     ErrorCode::Cancelled | ErrorCode::Timeout | ErrorCode::TransportFailure
                 )
             {
-                // Keep discovery for dispatch of the next call, but discard the dead transport.
-                self.session.take();
-                self.record_failure(error);
+                let stopped = error.code() == ErrorCode::Cancelled;
+                // A call nobody waits for any more leaves a remote session as it
+                // was. Otherwise keep discovery for dispatch of the next call, but
+                // discard the dead transport.
+                if !stopped || matches!(session, Session::Stdio(_)) {
+                    self.session.take();
+                }
+                // Whoever stopped the call did, and not the server.
+                if !stopped {
+                    self.record_failure(error);
+                }
             }
         }
         let result = result?;
@@ -1445,7 +1461,13 @@ impl Session {
             Transport::Stdio {
                 command,
                 environment,
-            } => StdioSession::open(&config.name, command, environment).map(Self::Stdio),
+            } => StdioSession::open(
+                &config.name,
+                command,
+                environment,
+                config.directory.as_deref(),
+            )
+            .map(Self::Stdio),
             #[cfg(not(target_family = "wasm"))]
             Transport::Http {
                 url,
@@ -1487,6 +1509,83 @@ impl Session {
             #[cfg(not(target_family = "wasm"))]
             Self::Sse(session) => session.request(method, params, timeout),
         }
+    }
+
+    /// Sends a request to a remote server for a caller that may give up.
+    ///
+    /// The request cannot be ended from another thread, so it has one of its own
+    /// that is not waited for once `cancelled`. It ends with its answer or its
+    /// timeout, and its connection with it. The server is told, as the protocol
+    /// asks, because a closed connection means nothing to it.
+    #[cfg(not(target_family = "wasm"))]
+    fn request_apart(
+        &mut self,
+        method: &str,
+        params: &Value,
+        timeout: Duration,
+        cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Result<Value> {
+        check_cancelled(cancelled)?;
+        let Some(mut remote) = self.another() else {
+            return self.request(method, Some(params), timeout);
+        };
+        let (sender, answer) = std::sync::mpsc::sync_channel(1);
+        let (method, params) = (method.to_owned(), params.clone());
+        std::thread::Builder::new()
+            .name("rune-mcp-call".to_owned())
+            .spawn(move || {
+                let result = remote.request(&method, Some(&params), timeout);
+                let _ = sender.send((remote, result));
+            })?;
+        loop {
+            match answer.recv_timeout(CANCELLATION_POLL) {
+                Ok((remote, result)) => {
+                    *self = remote;
+                    return result;
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(RuneError::new(
+                        ErrorCode::Internal,
+                        "the mcp call ended without an answer",
+                    ));
+                }
+            }
+            if let Err(error) = check_cancelled(cancelled) {
+                self.give_up_request();
+                return Err(error);
+            }
+        }
+    }
+
+    /// The same remote session, for another thread. A child process has one owner.
+    #[cfg(not(target_family = "wasm"))]
+    fn another(&self) -> Option<Self> {
+        match self {
+            Self::Stdio(_) => None,
+            Self::Http(session) => Some(Self::Http(session.clone())),
+            Self::Sse(session) => Some(Self::Sse(session.clone())),
+        }
+    }
+
+    /// Passes over the id of the request another thread sent, since an id is used
+    /// once, and tells the server, without waiting for it, that nobody wants the
+    /// answer any more.
+    #[cfg(not(target_family = "wasm"))]
+    fn give_up_request(&mut self) {
+        let next = match self {
+            Self::Stdio(_) => return,
+            Self::Http(session) => &mut session.next_id,
+            Self::Sse(session) => &mut session.next_id,
+        };
+        let params = json!({ "requestId": *next, "reason": "the user stopped the call" });
+        *next = next.saturating_add(1);
+        let Some(mut remote) = self.another() else {
+            return;
+        };
+        let _ = std::thread::Builder::new()
+            .name("rune-mcp-cancel".to_owned())
+            .spawn(move || remote.notify(CANCELLED, Some(&params), CANCEL_NOTICE));
     }
 
     /// Sends a notification, which has no result.
@@ -1567,6 +1666,8 @@ struct StdioSession {
     stray: StrayLines,
     /// Ends a request made while the server starts, when set.
     stop: Option<Arc<AtomicBool>>,
+    /// Where it runs, when that is not where this process does.
+    directory: Option<std::path::PathBuf>,
 }
 
 /// Lines a server printed on the stream the protocol uses, which were skipped.
@@ -1612,6 +1713,7 @@ impl StdioSession {
         server: &str,
         command: &[String],
         environment: &BTreeMap<String, String>,
+        directory: Option<&Utf8Path>,
     ) -> Result<Self> {
         let program = command
             .first()
@@ -1634,6 +1736,10 @@ impl StdioSession {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        let directory = directory.map(|directory| directory.as_std_path().to_owned());
+        if let Some(directory) = &directory {
+            builder.current_dir(directory);
+        }
         // The child leads its own process group, so a server that starts helpers
         // is ended as a tree rather than one process at a time.
         rune_exec::own_group(&mut builder);
@@ -1674,6 +1780,7 @@ impl StdioSession {
             stderr_tail,
             stray: StrayLines::default(),
             stop: None,
+            directory,
         })
     }
 
@@ -1775,7 +1882,10 @@ impl StdioSession {
                             id: asked,
                             method: asked_for,
                         }) => {
-                            let reply = protocol::reply(&asked, protocol::answer(&asked_for));
+                            let reply = protocol::reply(
+                                &asked,
+                                protocol::answer(&asked_for, self.directory.as_deref()),
+                            );
                             self.write(reply, &asked_for, timeout, deadline, cancelled)?;
                         }
                         Ok(_) => {}
@@ -2072,7 +2182,7 @@ fn drain(stderr: std::process::ChildStderr, tail: StderrTail) {
 /// Absent on a target with no socket, where the transport is refused at
 /// connect time rather than compiled.
 #[cfg(not(target_family = "wasm"))]
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct HttpSession {
     /// Name of the server, for error messages.
     server: String,
@@ -2294,7 +2404,7 @@ impl HttpSession {
 /// Absent on a target with no socket, where the transport is refused at
 /// connect time rather than compiled.
 #[cfg(not(target_family = "wasm"))]
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct SseSession {
     /// Name of the server, for error messages.
     server: String,
@@ -2899,6 +3009,7 @@ mod tests {
                 "blocked",
                 &["/bin/sh".to_owned(), "-c".to_owned(), "sleep 3".to_owned()],
                 &BTreeMap::new(),
+                None,
             )
             .expect("server");
             let params = json!({"padding": "x".repeat(1024 * 1024)});

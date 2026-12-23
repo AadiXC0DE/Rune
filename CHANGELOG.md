@@ -62,6 +62,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
   Qwen models OpenRouter caches only on request. What OpenRouter and OpenCode say they
   charged is the cost Rune shows, records and holds `--max-cost` to, instead of an estimate,
   also before a price list has been fetched.
+- `rune config set models.<provider>.context_window 128000` gives the model of that provider
+  its window, and `get` and `unset` take the key too. `128k`, `0` and `128` are refused with
+  how to write it. `rune config set context_window` says which key to use.
 
 #### What commands may do
 
@@ -208,6 +211,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - In the Rust SDK `Agent::with_effort`, `with_max_output_tokens` and `with_temperature`
   choose how the model answers, and requests are shaped for the model: a thinking model
   gets its thinking back, and one that takes an effort is not sent a budget it refuses.
+- The C library takes `allowUnsandboxed` and `limits` when it is opened, so a program can
+  bound the steps of a turn or refuse commands that no sandbox holds.
 
 ### Changed
 
@@ -483,6 +488,14 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - Two sessions open at once overwrote each other's prompt history.
 - Streamed text could be drawn twice within one 16 ms frame when two threads
   asked for the frame at once.
+- `/export` and `/copy all` hold the whole conversation after a compaction. Everything before
+  it was missing, and the summary and notes of Rune stood under `You`, as if you had written
+  them.
+- After `/rewind` or `/fork`, and in a session made with `rune session fork`, the model can
+  still read the rest of a long output. It was told that there is none and ran the command
+  again.
+- `rune sessions prune` goes on when one session cannot be removed, for example because
+  another program has a file of it open. It names that one and ends with status 1.
 
 #### Connecting
 
@@ -524,8 +537,18 @@ Notable changes, newest first. Each entry describes what a user can observe.
   `config.toml` that does not exist is said at the start of a session.
 - `session_titles = false` still named sessions.
 - `provider_order` had no effect on Vercel AI Gateway, which reads it elsewhere.
+- `rune prompt --show` prints the list of skills at the length a session sends it when you
+  declared the model's `context_window`.
+- `rune review` told the model about your skills and refused each time it loaded one.
+- `rune bench` dropped `--agent`, `--network`, `--fast`, `--trace` and other global options
+  without a word. Its runs get all of them; the permission mode stays full access.
 - Skills in a project's `.rune/skills` folder are found. Its commands and agents
   already were.
+- The list of skills the model is given follows the `context_window` you declare in
+  `rune ask`, `rune review` and editor sessions too, not only in the terminal: longer for a
+  large window, shorter for a small one.
+- `rune ask`, `rune review` and `rune bench` say when `allow` rules of the project wait for
+  your approval, and where to review them.
 
 #### Scripts and checks
 
@@ -541,6 +564,11 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - `python -m unittest discover` with a file pattern that matches every test, such as
   `-p "*.py"`, counts as running the whole suite.
 - `rune ask` prints what helps after a run that failed part way, not only what failed.
+- `rune review` finds what is staged in a repository without a commit, and new files outside
+  the folder it is started in. A diff program or colours you set for git no longer get into
+  the diff the model reads.
+- A test command run again in another folder, such as another package of the same
+  repository, is no longer compared with the run in the first one.
 
 #### Local model servers
 
@@ -548,6 +576,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
   open the answer, in `final_output` too.
 - The context window a vLLM or llama.cpp server states in its model list is used
   by sessions that read the list. It was ignored.
+- A model list that states both the window a model was loaded with and the longer one it was
+  trained for, as a llama.cpp router did, is read for the one it was loaded with. A Text
+  Generation Inference server on this machine or network is asked for its limit.
 - A failed tool result carried a field, `is_error`, that is not part of the Chat
   Completions protocol and that strict servers refuse. The text now says the call
   failed. A server that reads the field gets it with `tool_result_is_error = true`
@@ -572,9 +603,15 @@ Notable changes, newest first. Each entry describes what a user can observe.
   It reported "no results", for any query. After a refusal the tool is not offered to
   the model in sessions started within a day, unless there is a key.
 - Hooks saw `max_tokens`, `input_tokens` and other counts as `[redacted]`.
+- Stopping two calls to an MCP server in a row no longer removes its tools from the session.
+- Escape and Ctrl-C stop a call to an MCP server over HTTP. The turn waited for the answer,
+  up to a minute.
 
 #### Editor sessions
 
+- MCP servers of an editor session run in the project it has open, and are told of it.
+  They ran where the editor had started Rune, so `./tools/server.js` was not found or a
+  file server showed another folder.
 - Editor sessions (`rune acp`, `rune rpc` and the libraries that start them)
   could not run any shell command on Windows: an approved command was still
   refused because Windows has no command sandbox. They now follow
@@ -632,6 +669,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - An editor session opened again under another name of its folder, such as a link or the
   short form of a long name on Windows, sent a changed opening, which cost the provider's
   cache of the whole conversation.
+- An editor session keeps the published prices and context windows fresh, as the other
+  ways of running Rune do. Used only from an editor, Rune never fetched them.
+- A setting that the model's provider cannot take is refused when a session opens in the
+  folder that has it, instead of failing at the first request.
 
 #### Windows
 
@@ -668,6 +709,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
   `nul`, `com1.txt`, `a:b` or one that ends in a dot, and say why.
 - On Windows, closing an MCP server took about two seconds.
 - `rune workspace add` writes and shows a Windows path without its `\\?\` prefix.
+- When a command leaves processes running, such as `npm run dev &`, its result says that they
+  were ended with it and how to keep one. The model was told only that the command went well.
 
 #### Linux and macOS
 
@@ -694,6 +737,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - In the Rust SDK `usage()` counts the summary requests of a compaction that failed.
 - In a program that embeds Rune, a tool that panics is a failed result and the
   turn goes on.
+- Python: leaving `session.stream()` before the end stops the turn. The next prompt returned
+  the rest of the old answer, and the old turn was paid for to its end.
+- Node: leaving `session.stream()` before the end stops the turn, where it waited until the
+  turn had ended by itself.
 
 #### Everything else
 
@@ -714,6 +761,12 @@ Notable changes, newest first. Each entry describes what a user can observe.
   to REFERENCE.md. `/help` left out the keys of an approval and said that Escape stops the
   turn there, where it denies; `rune --help` did not name `-c` and `-r`; and hints named a
   setting, a variable and an address form that do not work.
+- A patch that names one file in two ways, such as `src/a.rs` and `./src/a.rs`, keeps both
+  changes. Only the last one was in the file.
+- A file that a patch moves stays executable and keeps its encoding.
+- When a subagent commits in its copy of the project, the agent that started it is told that
+  the commit is gone and only the changed files came back.
+- The terminal on the website shows the version it runs. It said 0.1.16.
 
 ## 0.1.18
 

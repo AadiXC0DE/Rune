@@ -93,6 +93,7 @@ impl Fixture {
             startup_timeout_ms: 10_000,
             operation_timeout_ms: 10_000,
             restart_limit: 1,
+            directory: None,
         }
     }
 }
@@ -135,6 +136,7 @@ fn missing_config(name: &str) -> ServerConfig {
         startup_timeout_ms: 5_000,
         operation_timeout_ms: 5_000,
         restart_limit: 1,
+        directory: None,
     }
 }
 
@@ -159,8 +161,9 @@ fn failed_reconnect_keeps_discovery_until_the_restart_budget_is_spent() {
         ErrorCode::Cancelled
     );
     std::fs::write(&marker, "fail").expect("fail next startup");
+    // Being stopped was not the server's failure; not starting is.
     assert!(client.call("mcp_fixture_greet", &json!({})).is_err());
-    assert_eq!(client.server("fixture").expect("status").restarts, 1);
+    assert_eq!(client.server("fixture").expect("status").restarts, 0);
     assert!(
         client
             .tools()
@@ -175,7 +178,7 @@ fn failed_reconnect_keeps_discovery_until_the_restart_budget_is_spent() {
             .text,
         "hello from the fixture"
     );
-    assert_eq!(client.server("fixture").expect("status").restarts, 2);
+    assert_eq!(client.server("fixture").expect("status").restarts, 1);
 }
 
 #[test]
@@ -199,7 +202,76 @@ fn cancelled_stdio_transport_reconnects_on_the_next_call() {
         .call("mcp_fixture_greet", &json!({"who":"world"}))
         .expect("reconnected");
     assert_eq!(outcome.text, "hello from the fixture");
-    assert_eq!(client.server("fixture").expect("status").restarts, 1);
+    assert_eq!(client.server("fixture").expect("status").restarts, 0);
+}
+
+#[test]
+fn calls_that_are_stopped_do_not_use_up_the_reconnects() {
+    let fixture = Fixture::new("standard");
+    let client = Client::new(&budget());
+    // It allows one reconnect.
+    client
+        .connect_all(&[fixture.config("fixture")])
+        .expect("connect");
+    for _ in 0..3 {
+        let checks = std::cell::Cell::new(0);
+        let error = client
+            .call_cancellable("mcp_fixture_greet", &json!({"who":"world"}), &|| {
+                checks.set(checks.get() + 1);
+                checks.get() >= 4
+            })
+            .expect_err("cancelled");
+        assert_eq!(error.code(), ErrorCode::Cancelled, "{error}");
+    }
+    let outcome = client
+        .call("mcp_fixture_greet", &json!({"who":"world"}))
+        .expect("the server is still there");
+    assert_eq!(outcome.text, "hello from the fixture");
+}
+
+#[test]
+fn a_stopped_call_to_a_remote_server_is_not_waited_for() {
+    let answer = json!({ "content": [{ "type": "text", "text": "answered" }] });
+    let mut slow = healthy_steps("2025-06-18");
+    slow.retain(|step| step.method != "tools/call");
+    slow.push(once("tools/call", Scripted::Hang));
+    slow.push(step("tools/call", Scripted::Call(answer)));
+    let slow = ScriptedHttp::start(slow);
+    let other = ScriptedHttp::start(healthy_steps("2025-06-18"));
+    let mut configured = slow.config("slow");
+    configured.operation_timeout_ms = 600_000;
+    let client = Client::new(&budget());
+    client
+        .connect_all(&[configured, other.config("other")])
+        .expect("connect");
+    let tool = |server: &str| {
+        let tools = client.tools();
+        let tool = tools.iter().find(|tool| tool.server == server);
+        tool.expect("a tool").name.clone()
+    };
+    // Stopped once the server has the request, which it never answers.
+    let error = client
+        .call_cancellable(&tool("slow"), &json!({"who":"world"}), &|| {
+            slow.count("tools/call") > 0
+        })
+        .expect_err("cancelled");
+    assert_eq!(error.code(), ErrorCode::Cancelled, "{error}");
+    let arguments = json!({"who":"world"});
+    client.call(&tool("other"), &arguments).expect("the other");
+    let outcome = client.call(&tool("slow"), &arguments).expect("again");
+    assert_eq!(outcome.text, "answered");
+    let status = client.server("slow").expect("status");
+    assert!(status.connected && status.restarts == 0, "{status:?}");
+    assert_eq!(slow.count("initialize"), 1);
+    let started = Instant::now();
+    while !slow
+        .session_headers()
+        .iter()
+        .any(|(method, session, _)| method == "notifications/cancelled" && session.is_some())
+    {
+        assert!(started.elapsed() < Duration::from_secs(30), "never told");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[test]
@@ -1212,6 +1284,7 @@ fn a_server_whose_command_disappears_fails_at_once_after_one_notice() {
         startup_timeout_ms: 10_000,
         operation_timeout_ms: 10_000,
         restart_limit: 1,
+        directory: None,
     };
     // A program copied a moment ago can fail to start with "text file busy"
     // while a process another test forked still holds the copy open for
@@ -1527,6 +1600,7 @@ fn remote_config(name: &str, url: &str) -> ServerConfig {
         startup_timeout_ms: 10_000,
         operation_timeout_ms: 5_000,
         restart_limit: 1,
+        directory: None,
     }
 }
 
@@ -1943,6 +2017,7 @@ impl SseFixture {
             startup_timeout_ms: 10_000,
             operation_timeout_ms: 5_000,
             restart_limit: 1,
+            directory: None,
         }
     }
 }

@@ -447,7 +447,8 @@ what it loaded and keep every request inside that:
 | Ollama | `/api/ps`, after loading the model with an empty `/api/chat` | cut silently |
 | LM Studio | `/api/v1/models`, after a one-token request if the model is not loaded | may be cut silently |
 | llama.cpp | `/props`, the size of one slot | refused |
-| vLLM and any other endpoint without a published catalog | `/v1/models` | refused |
+| vLLM, SGLang and any other endpoint without a published catalog | `/v1/models` | refused |
+| Text Generation Inference | `/info` | refused |
 
 A server on this machine connected as `chat_completions` is recognised by its
 answers. The questions are answered from memory in milliseconds and given up after
@@ -611,9 +612,11 @@ Full-access mode does not grant project startup trust. Optional startup failures
 appear as notices (warnings on standard error in `rune ask`), between turns when the
 server fails later; a required server
 failure prevents the session or run from starting.
-Startup and calls use the configured MCP timeouts. Ctrl-C cancels a pending
-stdio call, and exiting the session terminates its server process groups with a
-bounded termination grace. HTTP servers are skipped with `--offline`, including
+Startup and calls use the configured MCP timeouts. Escape or Ctrl-C stops a pending
+call: a stdio server is ended and starts again with the next call, and a remote one is
+told that the answer is no longer wanted. Exiting the session terminates its server
+process groups with a bounded termination grace. HTTP servers are skipped with
+`--offline`, including
 loopback endpoints, before resolving credentials or connecting. SSE servers are
 not connected by interactive sessions.
 
@@ -786,6 +789,10 @@ context_window = 2000000
 ```
 
 A bare identifier still works for a model whose window the endpoint reports.
+`rune config set models.opencode-go.context_window 2000000` writes that line for the model
+the entry names, `rune config unset` takes it out and `rune config get` prints it. It takes
+a whole number of tokens from 1,000 to 100,000,000.
+
 `context_window` must be greater than zero. A zero value is ignored with an
 `invalid_field` diagnostic naming `models.<provider>.context_window`; the session
 uses the endpoint's reported capacity or the default 128000-token window.
@@ -1144,8 +1151,9 @@ tokens per run, cache share, and cost where the model's prices are known.
 `--only a,b` picks tasks, `--trials N` repeats each, `--jobs N` runs several at once,
 `--logs <dir>` keeps the output of every run, and `--json` prints every
 run and the summary as one object. A task may name its `split`, `dev` or `heldout`, and
-`--split` runs one of them. Runs use your configuration, so a model or
-provider given to `rune bench` applies to each of them. The exit status is 0
+`--split` runs one of them. Runs use your configuration, and every
+global option given to `rune bench`, such as `--model` or `--agent`, applies to each of them,
+except `--permission-mode`. The exit status is 0
 only when every run passed. `bench/tasks/` holds six tasks in JavaScript, Python, Go
 and Rust, each with a `solution/` that `python3 bench/kit/run.py validate` uses to prove the task
 fails as shipped and passes once solved; see `bench/README.md`.
@@ -1693,8 +1701,9 @@ continuing with a cursor.
 
 `rune tree [last|id]` shows the branch structure of a session. `rune session delete <id>`
 removes one session, and `rune sessions prune --older-than <days>` the old ones, where
-`--keep <n>` spares the newest; `--dry-run` only lists them. Nothing is removed by
-itself. `rune session migrate <id>` brings a log of an earlier version up to date, and
+`--keep <n>` spares the newest; `--dry-run` only lists them. One that cannot be removed is
+named, in `failed` with `--json`, the others still go, and the exit status is 1. Nothing is
+removed by itself. `rune session migrate <id>` brings a log of an earlier version up to date, and
 `rune session recover <id>` saves what can be read of a damaged one as a new session.
 
 `rune session <last|id> --search "symbol"` searches the saved conversation,
@@ -1734,6 +1743,11 @@ recorded text, and passes it through the credential redactor first. Without a
 path it goes to stdout; an existing file is never overwritten. In a session,
 `/export html [path]` does the same.
 
+`/export` without `html` writes Markdown, and `/copy all` copies the same: the whole
+conversation as it happened, also what a compaction took out of the model's context, with
+one line for each tool call. Under `You` stands only what you wrote, not what a command of
+the project, an attached file, a hook or Rune itself added to it.
+
 `rune usage export` writes the global usage ledger to stdout as versioned JSONL,
 one retained record per line in ledger order. `--period <24h|7d|30d>` selects
 the same inclusive time window as the usage report; without it all retained
@@ -1762,9 +1776,10 @@ never rewritten. Boundaries that leave any tool call unanswered are refused,
 including partial result groups; choose the final result of the group or a later
 event. Calls that a killed run left without a result count as interrupted and can be
 passed. Child sessions cannot be forked. An unfinished assistant answer retains
-the usual interrupted replay behavior. Forking copies journal history
-and the instructions its requests open with, without changing workspace files or
-copying undo journals, manual compaction archives, or global usage ledger entries.
+the usual interrupted replay behavior. Forking copies journal history,
+the instructions its requests open with and the outputs `read_tool_result` reads, without
+changing workspace files or copying undo journals, manual compaction archives, or global
+usage ledger entries.
 
 ### Objectives, plans and approvals
 
@@ -2013,7 +2028,9 @@ files changed outside the session are only replaced with `confirm` at the end. I
 session that reads whole lines, `/rewind` prints the numbered list.
 
 A call you interrupt tells the model that you stopped it and what it had printed
-by then. A command left running as a session keeps running.
+by then. A command left running as a session keeps running. What a command starts with `&`
+keeps running after it on Linux and macOS; on Windows it ends with the command. The result
+says so either way.
 
 Run `rune help` for everything, or see [COMMANDS.md](COMMANDS.md) for the full
 reference.
@@ -2067,8 +2084,10 @@ tool cap, and the turn's remaining result budget, including JSON escaping and
 metadata. An insufficient budget returns a bounded tool error; start a new turn
 to replenish the turn budget. Offsets must be UTF-8 character boundaries.
 Embedding callers can also use `History::result_store()` and `Store::read`.
-Retention lasts across live turns and compaction, but is not saved or restored
-with transcripts.
+Retention lasts across live turns and compaction. A saved session finds its results again
+when it is resumed, and so does one made from it with `/fork`, `/rewind` or `rune session
+fork`: both use the same files where the file system allows it, and removing one session
+leaves the other its own.
 A saved session's store keeps up to 64 MiB on disk and about 8 MiB of it in
 memory, reading older results back from their files; a run that saves nothing
 keeps up to 16 MiB, all in memory. Past that the oldest results are dropped,
@@ -2428,7 +2447,8 @@ the edit tools and `shell`, and works in a private copy of the project:
   installed packages and build output are not there, and so are private files, the
   built-in ones and those in `private_files`: they stay as private at their place in
   the copy, and a file a child puts there never comes back. Its history is the project's,
-  but its commits, stashes and branches stay in the copy. Making it changes nothing
+  but its commits, stashes and branches stay in the copy and go with it; the parent is told
+  when it committed. Making it changes nothing
   in the project or its repository. It needs a repository with at least one commit,
   and at most 200,000 files and 2 GiB that git does not ignore.
 - Every call is decided by the session's mode, rules, reviewer and prompts, as the
@@ -3054,7 +3074,7 @@ can pick Rune as its coding agent; see its README.
 `crates/rune-capi` builds a shared and a static library (`rune_capi`) that run
 the same server in process, for hosts in C, C#, Swift, Go, Zig, or Python
 through `ctypes`. The interface is JSON in and JSON out: `rune_open` takes the
-endpoint, key, model, workspace and mode as one JSON object, `rune_send` hands
+endpoint, key, model, workspace, mode and limits as one JSON object, `rune_send` hands
 the server one JSON-RPC message, and a callback set with `rune_set_callback`
 receives every message the server writes, on a Rune thread. The protocol is the
 one below, so a host answers `_rune/tool/call` and `session/request_permission`

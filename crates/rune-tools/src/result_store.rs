@@ -295,7 +295,7 @@ impl Store {
             };
             let budget = u64::try_from(self.budget).unwrap_or(u64::MAX);
             let Ok(Some(content)) =
-                rune_core::paths::read_private(&content_path(&directory, &handle), budget)
+                rune_core::paths::read_private_shared(&content_path(&directory, &handle), budget)
             else {
                 continue;
             };
@@ -331,7 +331,7 @@ impl Store {
             for entry in self.entries.values_mut() {
                 if entry.content.is_none()
                     && !on_disk.contains(&entry.handle)
-                    && let Ok(Some(text)) = rune_core::paths::read_private(
+                    && let Ok(Some(text)) = rune_core::paths::read_private_shared(
                         &content_path(&earlier, &entry.handle),
                         budget,
                     )
@@ -438,7 +438,8 @@ impl Store {
         let limit = u64::try_from(entry.len)
             .unwrap_or(u64::MAX)
             .saturating_add(1);
-        match rune_core::paths::read_private(&content_path(directory, &entry.handle), limit)? {
+        match rune_core::paths::read_private_shared(&content_path(directory, &entry.handle), limit)?
+        {
             Some(text) => Ok(text.into()),
             None => Err(RuneError::new(
                 ErrorCode::NotFound,
@@ -490,8 +491,10 @@ impl Store {
         let Some(content) = &entry.content else {
             return false;
         };
-        if rune_core::paths::write_private(&content_path(directory, &entry.handle), content).is_ok()
-        {
+        let path = content_path(directory, &entry.handle);
+        // A file another session shares is given up, never written over.
+        let _ = std::fs::remove_file(&path);
+        if rune_core::paths::write_private(&path, content).is_ok() {
             append_index(
                 directory,
                 &IndexLine {
@@ -765,7 +768,42 @@ impl Store {
     }
 }
 
-/// Path of one result's content in a store directory.
+/// Gives a copied session the results its original has on disk in `from`.
+///
+/// The files are the same ones under a second name, so a copy takes no space
+/// and lasts as long as either session does; where the file system has no such
+/// names they are copied, at most [`SESSION_STORE_BYTES`] as in any session.
+/// The index is each session's own, because each drops results by itself. A
+/// result that cannot be brought over is missing from the copy, no more.
+///
+/// # Errors
+///
+/// Fails when the index cannot be read or written.
+pub fn share_directory(from: &Utf8Path, to: &Utf8Path) -> Result<()> {
+    // Read before the files, so everything it names is written to its end.
+    let Some(index) = rune_core::paths::read_private(&from.join(INDEX_FILE), u64::MAX)? else {
+        return Ok(());
+    };
+    rune_core::paths::create_dir_private(to)?;
+    rune_core::paths::write_private(&to.join(INDEX_FILE), &index)?;
+    let handles: BTreeSet<Handle> = index
+        .lines()
+        .filter_map(|line| serde_json::from_str::<IndexLine>(line).ok())
+        .filter_map(|line| Handle::parse(&line.handle).ok())
+        .collect();
+    for handle in handles {
+        let (kept, shared) = (content_path(from, &handle), content_path(to, &handle));
+        // A link is not followed to a file that was never the session's.
+        if std::fs::symlink_metadata(&kept).is_ok_and(|meta| meta.is_file())
+            && std::fs::hard_link(&kept, &shared).is_err()
+            && std::fs::copy(&kept, &shared).is_err()
+        {
+            let _ = std::fs::remove_file(&shared);
+        }
+    }
+    Ok(())
+}
+
 /// A byte count as whole mebibytes when it is at least one, else in bytes.
 fn size_label(bytes: usize) -> String {
     const MIB: usize = 1024 * 1024;
@@ -776,6 +814,7 @@ fn size_label(bytes: usize) -> String {
     }
 }
 
+/// Path of one result's content in a store directory.
 fn content_path(directory: &Utf8Path, handle: &Handle) -> Utf8PathBuf {
     directory.join(format!("{handle}.txt"))
 }
@@ -1270,6 +1309,45 @@ mod tests {
         let read = store.read(&handles[0], 0, 2).expect("read back");
         assert_eq!(read.text, "00");
         assert!(store.resident <= RESIDENT_BYTES, "{}", store.resident);
+    }
+
+    #[test]
+    fn a_shared_store_loses_nothing_when_the_other_drops_or_rewrites() {
+        let (one, two) = (
+            tempfile::tempdir().expect("tempdir"),
+            tempfile::tempdir().expect("tempdir"),
+        );
+        let mut first = Store::with_budget("", 3_000);
+        first.attach_directory(directory(&one)).expect("attached");
+        let spill = |store: &mut Store, call: &str, letter: &str| {
+            let text = letter.repeat(1_000);
+            let preview = store.spill("shell", call, text, false, 8);
+            preview.expect("spilled").handle
+        };
+        let old = spill(&mut first, "old", "o");
+        let again = spill(&mut first, "again", "a");
+        share_directory(&directory(&one), &directory(&two)).expect("shared");
+        let mut second = Store::with_budget("", 3_000);
+        second.attach_directory(directory(&two)).expect("attached");
+        assert_eq!(second.len(), 2);
+
+        // The first writes one once more, to a file of its own, and drops the other.
+        spill(&mut first, "again", "a");
+        for call in ["b", "c"] {
+            spill(&mut first, call, call);
+        }
+        assert!(!first.is_available(&old));
+        std::fs::write(content_path(&directory(&one), &again), "cut short").expect("its own");
+        let mut fresh = Store::with_budget("", 3_000);
+        fresh.attach_directory(directory(&two)).expect("attached");
+        for (handle, letter) in [(&old, "o"), (&again, "a")] {
+            for store in [&second, &fresh] {
+                assert_eq!(
+                    store.read(handle, 0, 2_000).expect("kept").text,
+                    letter.repeat(1_000)
+                );
+            }
+        }
     }
 
     #[test]

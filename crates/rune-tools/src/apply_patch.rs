@@ -1,5 +1,6 @@
 //! The file patch format: `*** Begin Patch`, file sections, `*** End Patch`.
 
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 use camino::{Utf8Path, Utf8PathBuf};
@@ -9,7 +10,7 @@ use serde_json::json;
 use crate::contract::{Activity, ExecutionContext, Tool, ToolOutput, validate_closed_arguments};
 use crate::matching::{closest_lines, fold};
 use crate::mutation;
-use crate::workspace::{display_path, resolve};
+use crate::workspace::{display_path, real_path, resolve};
 
 const BEGIN: &str = "*** Begin Patch";
 const END: &str = "*** End Patch";
@@ -949,12 +950,41 @@ struct Staged {
 
 /// Computes a patch and prepares every write; writes nothing.
 fn stage(input: &str, context: &ExecutionContext) -> Result<Staged> {
-    let patch = parse(input)?;
+    let mut patch = parse(input)?;
     let mut resolved: Vec<(String, Utf8PathBuf)> = Vec::new();
+    // The first spelling of each file, by where it really is.
+    let mut files: Vec<(Utf8PathBuf, String)> = Vec::new();
+    let mut spelled: HashMap<String, String> = HashMap::new();
     for raw in paths(input) {
         if !resolved.iter().any(|(known, _)| *known == raw) {
             let path = resolve(context, &raw)?.path;
+            let file = real_path(&path).unwrap_or_else(|_| path.clone());
+            let known = files.iter().find(|(known, _)| *known == file);
+            let first = known.map_or(&raw, |(_, first)| first).clone();
+            if known.is_none() {
+                files.push((file, raw.clone()));
+            }
+            spelled.insert(raw.clone(), first);
             resolved.push((raw, path));
+        }
+    }
+    // Every section names a file as the first one did, so a later one starts
+    // from what an earlier one left.
+    for section in &mut patch.sections {
+        let (path, dest) = match section {
+            Section::Add { path, .. } | Section::Delete { path } => (path, None),
+            Section::Update { path, move_to, .. } => (path, move_to.as_mut()),
+        };
+        if let Some(first) = spelled.get(path) {
+            path.clone_from(first);
+        }
+        // A file moved onto itself is refused by its own spelling.
+        if let Some(dest) = dest
+            && let Some(first) = spelled
+                .get(dest)
+                .filter(|first| first.as_str() != path.as_str())
+        {
+            dest.clone_from(first);
         }
     }
     let path_of = |raw: &str| -> Result<Utf8PathBuf> {
@@ -987,6 +1017,8 @@ fn stage(input: &str, context: &ExecutionContext) -> Result<Staged> {
             .and_then(|(_, state)| state.as_ref())
     };
 
+    // Where the file at a path came from, when the patch moved it there.
+    let mut moved: HashMap<Utf8PathBuf, Utf8PathBuf> = HashMap::new();
     // The final state of every touched path, in the order first touched.
     let mut finals: Vec<(Utf8PathBuf, Option<String>)> = Vec::new();
     let mut set = |path: Utf8PathBuf, state: Option<String>| match finals
@@ -998,7 +1030,11 @@ fn stage(input: &str, context: &ExecutionContext) -> Result<Staged> {
     };
     for change in &changes {
         match change {
-            Change::Add { path, contents } => set(path_of(path)?, Some(contents.clone())),
+            Change::Add { path, contents } => {
+                let path = path_of(path)?;
+                moved.remove(&path);
+                set(path, Some(contents.clone()));
+            }
             Change::Delete { path } => set(path_of(path)?, None),
             Change::Update {
                 path,
@@ -1010,6 +1046,8 @@ fn stage(input: &str, context: &ExecutionContext) -> Result<Staged> {
                     let source = path_of(path)?;
                     let dest = path_of(dest)?;
                     if source != dest {
+                        let origin = moved.remove(&source).unwrap_or_else(|| source.clone());
+                        moved.insert(dest.clone(), origin);
                         set(source, None);
                     }
                     set(dest, Some(contents.clone()));
@@ -1029,7 +1067,10 @@ fn stage(input: &str, context: &ExecutionContext) -> Result<Staged> {
                 if before.is_some_and(|(text, _)| text == contents) {
                     continue;
                 }
-                let prepared = mutation::prepare(path, contents)?;
+                let mut prepared = mutation::prepare(path, contents)?;
+                if let Some(origin) = moved.get(path) {
+                    prepared.keep_form_of(origin, contents)?;
+                }
                 mutation::check_preimage(&prepared, before.map(|(_, hash)| hash))?;
                 previews.extend(mutation::shown_diff(prepared.preview()));
                 writes.push(prepared);
@@ -1438,7 +1479,7 @@ mod tests {
     }
 
     fn run(files: &[(&str, &str)], patch: &str, quote: bool) -> Result<Vec<Change>> {
-        let files: std::collections::HashMap<String, String> = files
+        let files: HashMap<String, String> = files
             .iter()
             .map(|(path, text)| ((*path).to_owned(), (*text).to_owned()))
             .collect();
@@ -1740,6 +1781,82 @@ mod tests {
 
     fn call(context: &ExecutionContext, patch: &str) -> Result<ToolOutput> {
         ApplyPatch::new(false).call(&json!({ "input": patch }), context)
+    }
+
+    #[test]
+    fn two_spellings_of_one_file_keep_both_changes() {
+        let (dir, context) = workspace();
+        let whole = context.workspace().join("src/a.rs").to_string();
+        let mut others = vec!["./src/a.rs", "src/../src/a.rs", whole.as_str()];
+        if cfg!(windows) {
+            others.push(r"src\a.rs");
+        }
+        for other in others {
+            seed(&dir, "src/a.rs", "one\ntwo\nthree\n");
+            let patch = format!(
+                "*** Begin Patch\n*** Update File: src/a.rs\n-one\n+1\n*** Update File: {other}\n-three\n+3\n*** End Patch"
+            );
+            call(&context, &patch).expect("applied");
+            assert_eq!(
+                contents(&dir, "src/a.rs").as_deref(),
+                Some("1\ntwo\n3\n"),
+                "{other}"
+            );
+        }
+    }
+
+    /// Two names of one file where case is ignored. Saying it was renamed would
+    /// be wrong, since a write keeps the name the folder has.
+    #[cfg(windows)]
+    #[test]
+    fn a_move_in_case_alone_is_refused_and_changes_nothing() {
+        let (dir, context) = workspace();
+        seed(&dir, "a.rs", "one\n");
+        let patch =
+            "*** Begin Patch\n*** Update File: a.rs\n*** Move to: A.rs\n-one\n+1\n*** End Patch";
+        let error = call(&context, patch).expect_err("refused");
+        assert_eq!(error.code(), ErrorCode::AlreadyExists, "{error}");
+        assert_eq!(contents(&dir, "a.rs").as_deref(), Some("one\n"));
+    }
+
+    #[test]
+    fn a_moved_file_keeps_its_encoding() {
+        let (dir, context) = workspace();
+        let utf16 =
+            |text: &str| -> Vec<u8> { text.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+        std::fs::write(dir.path().join("a.txt"), utf16("\u{feff}one\r\ntwo\r\n")).expect("seed");
+        std::fs::write(dir.path().join("b.txt"), b"caf\xe9\nend\n").expect("seed");
+        call(
+            &context,
+            "*** Begin Patch\n*** Update File: a.txt\n*** Move to: c.txt\n-two\n+2\n\
+             *** Update File: b.txt\n*** Move to: d.txt\n*** End Patch",
+        )
+        .expect("applied");
+        assert_eq!(
+            std::fs::read(dir.path().join("c.txt")).expect("moved"),
+            utf16("\u{feff}one\r\n2\r\n")
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("d.txt")).expect("moved"),
+            b"caf\xe9\nend\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_moved_script_can_still_be_run() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (dir, context) = workspace();
+        seed(&dir, "deploy.sh", "#!/bin/sh\necho one\n");
+        let mode = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(dir.path().join("deploy.sh"), mode).expect("mode");
+        call(
+            &context,
+            "*** Begin Patch\n*** Update File: deploy.sh\n*** Move to: bin/deploy.sh\n-echo one\n+echo two\n*** End Patch",
+        )
+        .expect("applied");
+        let moved = std::fs::metadata(dir.path().join("bin/deploy.sh")).expect("moved");
+        assert_eq!(moved.permissions().mode() & 0o777, 0o755);
     }
 
     #[test]

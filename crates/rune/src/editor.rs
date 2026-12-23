@@ -18,7 +18,7 @@ use rune_agent::turn::{
 };
 use rune_context::mcp::Client;
 use rune_core::budget::LimitName;
-use rune_core::config::{Hook, HookEvent, PermissionMode, Settings, provider_key};
+use rune_core::config::{HookEvent, PermissionMode, Settings, provider_key};
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::Paths;
 use rune_net::message::ToolSpec;
@@ -32,6 +32,7 @@ use crate::connect_flow::selection;
 use crate::connections::Connections;
 use crate::hooks::{self, Detached, Envelope, EventHooks, PromptOutcome, ToolHooks};
 use crate::live_prompt::LivePrompt;
+use crate::parts::{self, Parts, Place};
 use crate::provider_setup::{CompatSource, Selection};
 
 /// Loads the settings of a folder: as they are written, or on the connection
@@ -93,6 +94,8 @@ pub fn configure(
     workspace: &Utf8Path,
     start: &Start<'_>,
 ) -> Result<ServerConfig> {
+    // Those of a session's own folder, which the start of the server did not see.
+    crate::provider_setup::validate_controls(settings)?;
     let endpoint = crate::provider_setup::configured_endpoint(settings, paths)?;
     let dialect = match settings.provider.dialect() {
         "anthropic" => rune_acp::Dialect::Anthropic,
@@ -103,88 +106,63 @@ pub fn configure(
         "gemini" => rune_acp::Dialect::Gemini,
         _ => rune_acp::Dialect::ChatCompletions,
     };
-    let helper_usage = crate::helper_usage::HelperUsage::default();
-    let mut command_tools = crate::command_tools::load(settings, paths, workspace);
-    let mut settings = settings.clone();
-    let moved = matches!(start, Start::Moved(_));
-    let left_behind = crate::connections::keep_served_helpers(&mut settings, paths, moved);
-    settings.read_only_tools = command_tools.read_only_names();
-    // Checked here, so a bad rule stops the session from opening, not a turn.
-    let rules = crate::permissions::validated(&settings)?;
-    let (mut registry, subagent, catalog) = crate::session::session_registry(
-        &settings,
-        paths,
-        workspace,
-        &rules,
-        Arc::new(rune_tools::ask_user::Unavailable),
-        &helper_usage,
-        &mut command_tools,
-    )?;
-    let mut notices = left_behind;
-    let hooks = if let Start::Moved(from) = start {
-        from.hooks.clone()
-    } else {
-        notices.extend(command_tools.notices());
-        notices.extend(crate::session::unapproved_project_rules(&settings));
-        // Approved project hooks run after the user's hooks of the same event.
-        let project_hooks = crate::project_trust::session_hooks(paths, workspace)?;
-        notices.extend(project_hooks.warnings());
-        let mut hooks = settings.hooks.clone();
-        hooks.extend(project_hooks.hooks);
-        hooks
-    };
-    let mode_settings = settings.clone();
-    let compat = CompatSource::from_settings(&settings);
     // A server that fails once the session runs is told of at the next turn.
-    let mut late: Arc<Mutex<Vec<String>>> = Arc::default();
-    let mut servers = None;
-    let load = match start {
-        Start::Connection => None,
+    let late: Arc<Mutex<Vec<String>>> = match start {
+        Start::Moved(from) => Arc::clone(&from.late),
+        _ => Arc::default(),
+    };
+    let (load, begins) = match start {
+        Start::Connection => (None, parts::Start::Idle),
         Start::Session(load) => {
             let late = Arc::clone(&late);
-            let connection = crate::mcp::connect_interactive(
-                &settings,
-                paths,
-                workspace,
-                Box::new(move |warning| lock(&late).push(warning)),
-            )?;
-            if let Some(connection) = connection {
-                notices.extend(connection.warnings);
-                servers = Some(connection.client);
-            }
-            Some(Arc::clone(load))
+            let tell = Box::new(move |warning| lock(&late).push(warning));
+            (Some(Arc::clone(load)), parts::Start::Fresh(tell))
         }
-        Start::Moved(from) => {
-            late = Arc::clone(&from.late);
-            servers.clone_from(&from.servers);
-            from.load.clone()
-        }
+        Start::Moved(from) => (
+            from.load.clone(),
+            parts::Start::Moved {
+                hooks: from.settings.hooks.clone(),
+                client: from.servers.clone(),
+            },
+        ),
     };
-    let mut direct = None;
-    if let Some(client) = &servers {
-        direct = crate::mcp::attach(
-            Arc::clone(client),
-            &settings,
-            &mut registry,
-            catalog,
-            rune_agent::Cancellation::new(),
-        )?;
-    }
-    let mut tools = rune_tools::inventory::advertisement(&registry);
-    if let Some(client) = &direct {
-        crate::mcp::append_tools(&mut tools, client)?;
-    }
+    let place = Place {
+        host: &crate::hosts::EDITOR,
+        paths,
+        workspace,
+        questions: None,
+        cancellation: rune_agent::Cancellation::new(),
+    };
+    let Parts {
+        settings,
+        endpoint,
+        compat,
+        prices,
+        helper_usage,
+        // Read again for each mode, which the client can change.
+        rules: _,
+        registry,
+        mut tools,
+        subagent,
+        servers,
+        direct,
+        review,
+        context,
+        notices,
+    } = parts::ready(&place, settings, endpoint, begins)?;
+    let subagent = subagent.ok_or_else(|| {
+        RuneError::new(
+            ErrorCode::Internal,
+            "an editor session came without subagents",
+        )
+    })?;
+    let mode_settings = settings.clone();
     let prompt = LivePrompt::new(
         &settings,
         paths,
         workspace,
-        &settings.limits,
         tools.iter().map(|tool| tool.name.clone()).collect(),
         compat.resolve(&settings.model).1.prompt_overlay,
-    );
-    let review = AutoReview::new(
-        crate::auto_review::build(&settings, paths, helper_usage.clone())?,
-        &settings.limits,
     );
     let profile = settings.agent.as_ref();
     crate::agent_profiles::filter_tools(
@@ -195,9 +173,6 @@ pub fn configure(
         Start::Moved(from) => (from.checkpoints(), std::mem::take(&mut *lock(&from.news))),
         _ => (None, Vec::new()),
     };
-    if !matches!(start, Start::Connection) {
-        crate::connections::remember(paths, &settings);
-    }
     // Last, since nothing below fails and leaves the session where it was.
     if let Start::Moved(from) = start {
         subagent.go_on_from(&from.subagent);
@@ -206,19 +181,18 @@ pub fn configure(
         load,
         prompt,
         tools,
-        compat,
+        compat: compat.clone(),
         review,
         checkpoints: Mutex::new(checkpoints),
         waited: AtomicU64::default(),
         news: Mutex::new(news),
         paths: paths.clone(),
         settings: settings.clone(),
-        hooks,
         credential: endpoint.credential.clone(),
         workspace: workspace.to_owned(),
         max_result_bytes: settings.limits.get_usize(LimitName::MaxToolResultBytes),
         subagent,
-        servers,
+        servers: servers.client(),
         direct,
         late,
         notices: Mutex::new(notices),
@@ -248,6 +222,8 @@ pub fn configure(
         models: Some(Arc::new(crate::acp_models::ConfiguredModels::new(
             &settings,
             paths,
+            compat.clone(),
+            prices,
             helper_usage,
         ))),
         requests: rune_acp::models::RequestSettings {
@@ -258,12 +234,12 @@ pub fn configure(
             head_timeout_ms: crate::provider_setup::provider_head_timeout_ms(&settings),
             compaction_model: settings.compaction_model.clone(),
         },
-        additional_roots: settings.additional_directories.clone(),
-        environment: crate::provider_setup::command_environment(&settings),
-        network: settings.shell_network,
-        hosts: crate::sandbox::hosts(&settings)?,
-        allow_unsandboxed: settings.allow_unsandboxed,
-        cache_roots: crate::sandbox::cache_paths(&settings),
+        additional_roots: context.additional_roots,
+        environment: context.environment,
+        network: context.network,
+        hosts: context.hosts.map(|hosts| hosts.of_the_session()),
+        allow_unsandboxed: context.allow_unsandboxed,
+        cache_roots: context.cache_roots,
         session_setup: None,
         extras: Some(Arc::new(session)),
     })
@@ -301,8 +277,6 @@ pub struct EditorSession {
     news: Mutex<Vec<String>>,
     paths: Paths,
     settings: Settings,
-    /// Every hook that applies here, in the order they run.
-    hooks: Vec<Hook>,
     /// The provider's key, which no hook is shown.
     credential: String,
     workspace: Utf8PathBuf,
@@ -427,7 +401,7 @@ impl EditorSession {
         body: impl FnOnce(&EventHooks<'_>) -> T,
     ) -> T {
         body(&EventHooks {
-            hooks: &self.hooks,
+            hooks: &self.settings.hooks,
             envelope: self.envelope(turn),
             cancellation: &turn.host.cancellation(),
             warn: &|message| warn(turn, message),
@@ -444,7 +418,7 @@ impl EditorSession {
         let context = turn.host.context();
         let workspace = rune_agent::acting::workspace(&self.workspace);
         body(&ToolHooks {
-            hooks: &self.hooks,
+            hooks: &self.settings.hooks,
             envelope: Envelope {
                 cwd: &workspace,
                 ..self.envelope(turn)
@@ -468,7 +442,7 @@ impl EditorSession {
     /// The hooks, for an event outside a turn or one nobody waits for.
     fn detached(&self, session: &str, turn: u64) -> Detached {
         Detached {
-            hooks: self.hooks.clone(),
+            hooks: self.settings.hooks.clone(),
             session_id: session.to_owned(),
             cwd: self.workspace.clone(),
             turn,

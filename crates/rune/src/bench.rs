@@ -301,52 +301,22 @@ pub fn run_task(
     Ok(run)
 }
 
-/// Global flags of the parent run that every child run receives.
-pub struct Forwarded<'a> {
-    /// Model override.
-    pub model: Option<&'a str>,
-    /// Provider override.
-    pub provider: Option<&'a str>,
-    /// Reasoning effort override.
-    pub effort: Option<&'a str>,
-    /// Limit overrides as `name`, `value` pairs.
-    pub limits: &'a [(String, String)],
-    /// Additional directories.
-    pub add_dirs: &'a [String],
-    /// Whether commands may run where the host has no sandbox.
-    pub allow_unsandboxed: bool,
-    /// Whether every outbound request is refused.
-    pub offline: bool,
-}
-
-/// Builds the child's leading arguments. Relative `--add-dir` paths are made
-/// absolute against `cwd`, because children run in their own workspace.
+/// The global options of this run for the runs it starts, as they were given.
+/// Relative paths are made absolute against `cwd`, because each run works in a
+/// folder of its own.
 #[must_use]
-pub fn overrides(forwarded: &Forwarded<'_>, cwd: &Utf8Path) -> Vec<String> {
-    let mut args = Vec::new();
-    for (flag, value) in [
-        ("--model", forwarded.model),
-        ("--provider", forwarded.provider),
-        ("--effort", forwarded.effort),
-    ] {
-        if let Some(value) = value {
-            args.push(flag.to_owned());
-            args.push(value.to_owned());
-        }
-    }
-    for (name, value) in forwarded.limits {
-        args.push("--limit".to_owned());
-        args.push(format!("{name}={value}"));
-    }
-    for dir in forwarded.add_dirs {
-        args.push("--add-dir".to_owned());
-        args.push(absolute(cwd, dir).into_string());
-    }
-    if forwarded.allow_unsandboxed {
-        args.push("--allow-unsandboxed".to_owned());
-    }
-    if forwarded.offline {
-        args.push("--offline".to_owned());
+pub fn overrides(globals: &[String], cwd: &Utf8Path) -> Vec<String> {
+    let names_a_path = |flag: &str| matches!(flag, "--add-dir" | "--trace");
+    let mut args: Vec<String> = Vec::new();
+    for given in globals {
+        let after = args.last().is_some_and(|flag| names_a_path(flag));
+        args.push(match given.split_once('=') {
+            _ if after => absolute(cwd, given).into_string(),
+            Some((flag, path)) if names_a_path(flag) => {
+                format!("{flag}={}", absolute(cwd, path))
+            }
+            _ => given.clone(),
+        });
     }
     args
 }
@@ -1032,60 +1002,30 @@ mod tests {
     }
 
     #[test]
-    fn overrides_forward_the_global_flags_in_order() {
-        let limits = [("steps".to_owned(), "9".to_owned())];
-        let dirs = ["../shared".to_owned(), "/abs/dir".to_owned()];
-        // A rooted path is rebuilt from its components, so it comes back with
-        // the platform's separator.
-        let rooted = if cfg!(windows) {
-            "\\abs\\dir"
-        } else {
-            "/abs/dir"
+    fn every_global_option_reaches_the_runs_with_its_paths_made_absolute() {
+        let args = |given: &[&str]| {
+            let given: Vec<String> = given.iter().map(|arg| (*arg).to_owned()).collect();
+            overrides(&given, Utf8Path::new("/work"))
         };
-        let args = overrides(
-            &Forwarded {
-                model: Some("m"),
-                provider: Some("p"),
-                effort: Some("high"),
-                limits: &limits,
-                add_dirs: &dirs,
-                allow_unsandboxed: true,
-                offline: true,
-            },
-            Utf8Path::new("/work"),
-        );
+        let given = [
+            "--model",
+            "m",
+            "--limit",
+            "steps=9",
+            "--network",
+            "--agent",
+            "reader",
+        ];
+        assert_eq!(args(&given), given);
         assert_eq!(
-            args,
-            [
-                "--model",
-                "m",
-                "--provider",
-                "p",
-                "--effort",
-                "high",
-                "--limit",
-                "steps=9",
-                "--add-dir",
-                "/shared",
-                "--add-dir",
-                rooted,
-                "--allow-unsandboxed",
-                "--offline",
-            ]
+            args(&["--add-dir", "../shared", "--trace=/abs/dir", "--offline"])
+                .iter()
+                // A rebuilt path has the platform's separator.
+                .map(|arg| arg.replace(std::path::MAIN_SEPARATOR, "/"))
+                .collect::<Vec<_>>(),
+            ["--add-dir", "/shared", "--trace=/abs/dir", "--offline"]
         );
-        let none = overrides(
-            &Forwarded {
-                model: None,
-                provider: None,
-                effort: None,
-                limits: &[],
-                add_dirs: &[],
-                allow_unsandboxed: false,
-                offline: false,
-            },
-            Utf8Path::new("/work"),
-        );
-        assert!(none.is_empty());
+        assert!(args(&[]).is_empty());
     }
 
     #[cfg(unix)]

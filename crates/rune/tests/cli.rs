@@ -2847,6 +2847,108 @@ fn config_set_edits_one_line_and_keeps_the_rest() {
 }
 
 #[test]
+fn config_set_gives_a_model_its_window() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let root = camino::Utf8Path::from_path(dir.path()).expect("utf8");
+    let path = root.join("custom/config.toml");
+    let key = "models.ollama.context_window";
+    // The model is named alone, in a table, and with a window already.
+    for (before, after) in [
+        (
+            "# mine
+[models]
+ollama = \"qwen3:8b\"
+groq = \"m\"
+",
+            "# mine
+[models]
+ollama = { context_window = 64000, id = \"qwen3:8b\" }
+groq = \"m\"
+",
+        ),
+        (
+            "[models.ollama]
+id = \"qwen3:8b\" # small
+
+[limits]
+list_entries = 5
+",
+            "[models.ollama]
+id = \"qwen3:8b\" # small
+context_window = 64000
+
+[limits]
+list_entries = 5
+",
+        ),
+        (
+            "[models.ollama]
+id = \"qwen3:8b\"
+context_window = 9000
+",
+            "[models.ollama]
+id = \"qwen3:8b\"
+context_window = 64000
+",
+        ),
+    ] {
+        private_file(&path, before);
+        let out = config_command(root, &path, &["set", key, "64_000"]);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!(
+                "set {key} = 64000 in {path}
+"
+            )
+        );
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), after);
+        let got = config_command(root, &path, &["get", key]);
+        assert_eq!(
+            String::from_utf8_lossy(&got.stdout),
+            "64000
+",
+            "{got:?}"
+        );
+    }
+
+    let kept = std::fs::read_to_string(&path).expect("read");
+    for (arguments, says) in [
+        (&["set", key, "128k"][..], "write it out: 128000, not 128k"),
+        (&["set", key, "0"], "from 1000 to 100000000"),
+        (&["set", key, "1.5"], "from 1000 to 100000000"),
+        (&["set", key, "128"], "from 1000 to 100000000"),
+        (&["set", key, "99999999999999999999"], "from 1000 to"),
+        (
+            &["set", "models.groq.context_window", "64000"],
+            "names no model for groq",
+        ),
+        (
+            &["set", "context_window", "64000"],
+            "rune config set models.<provider>.context_window",
+        ),
+        (&["get", "models.groq.context_window"], "is not set"),
+    ] {
+        let refused = config_command(root, &path, arguments);
+        assert!(!refused.status.success(), "{arguments:?}: {refused:?}");
+        let said = String::from_utf8_lossy(&refused.stderr);
+        assert!(said.contains(says), "{arguments:?}: {said}");
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), kept);
+    }
+
+    let out = config_command(root, &path, &["unset", key]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("read"),
+        "[models.ollama]
+id = \"qwen3:8b\"
+"
+    );
+    let again = config_command(root, &path, &["unset", key]);
+    assert!(!again.status.success(), "{again:?}");
+}
+
+#[test]
 fn config_set_inserts_before_the_first_table() {
     let dir = tempfile::TempDir::new().expect("tempdir");
     let root = camino::Utf8Path::from_path(dir.path()).expect("utf8");
@@ -3256,28 +3358,14 @@ fn sessions_prune_requires_older_than() {
     );
 }
 
-#[test]
-fn sessions_prune_dry_run_lists_old_sessions() {
-    use camino::Utf8PathBuf;
-    use rune_core::{id::SessionId, paths::Paths};
+/// Saves a session under each name, last used at the time beside it, or now.
+fn save_sessions(paths: &rune_core::paths::Paths, sessions: &[(&str, Option<u64>)]) {
+    use rune_core::id::SessionId;
     use rune_session::{SessionEvent, SessionStore};
 
-    let dir = tempfile::TempDir::new().expect("tempdir");
-    let root = Utf8PathBuf::from_path_buf(dir.path().canonicalize().expect("canonical tempdir"))
-        .expect("utf-8 path");
-    let paths = Paths {
-        state_root: root.join("state"),
-        config_root: root.join("config/rune"),
-        data_root: root.join("data/rune"),
-    };
-    // One recent session and two from long ago, the older one older still.
-    for (raw, age) in [
-        ("prunenew0001", None),
-        ("pruneold0001", Some(2_000)),
-        ("pruneold0002", Some(1_000)),
-    ] {
+    for (raw, age) in sessions {
         let id: SessionId = raw.parse().expect("session id");
-        let store = SessionStore::create(&paths, &id).expect("create session");
+        let store = SessionStore::create(paths, &id).expect("create session");
         store
             .append(SessionEvent::UserMessage {
                 text: format!("prompt {raw}"),
@@ -3297,6 +3385,78 @@ fn sessions_prune_dry_run_lists_old_sessions() {
             std::fs::write(&log, rewritten).expect("rewrite");
         }
     }
+}
+
+/// A file another program has open cannot be removed there.
+#[cfg(windows)]
+#[test]
+fn a_session_that_cannot_be_removed_does_not_keep_the_others() {
+    use camino::Utf8PathBuf;
+    use rune_core::paths::Paths;
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let root = Utf8PathBuf::from_path_buf(dir.path().to_owned()).expect("utf-8 path");
+    let paths = Paths {
+        state_root: root.join("state"),
+        config_root: root.join("config/rune"),
+        data_root: root.join("data/rune"),
+    };
+    save_sessions(
+        &paths,
+        &[
+            ("pruneold0001", Some(3_000)),
+            ("pruneheld001", Some(2_000)),
+            ("pruneold0002", Some(1_000)),
+        ],
+    );
+    let held = paths.session_dir(&"pruneheld001".parse().expect("id"));
+    let notes = held.join("notes.txt");
+    std::fs::write(&notes, "open elsewhere").expect("file");
+    let _open = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&notes)
+        .expect("held open");
+    let out = Command::new(binary())
+        .args(["sessions", "prune", "--older-than", "30"])
+        .env("RUNE_HOME", &paths.state_root)
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("XDG_DATA_HOME", root.join("data"))
+        .output()
+        .expect("run binary");
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    for line in [
+        "removed pruneold0001",
+        "could not remove pruneheld001: ",
+        "removed pruneold0002",
+        "2 sessions, ",
+    ] {
+        assert!(said.contains(line), "{line}: {out:?}");
+    }
+}
+
+#[test]
+fn sessions_prune_dry_run_lists_old_sessions() {
+    use camino::Utf8PathBuf;
+    use rune_core::{id::SessionId, paths::Paths};
+
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let root = Utf8PathBuf::from_path_buf(dir.path().canonicalize().expect("canonical tempdir"))
+        .expect("utf-8 path");
+    let paths = Paths {
+        state_root: root.join("state"),
+        config_root: root.join("config/rune"),
+        data_root: root.join("data/rune"),
+    };
+    // One recent session and two from long ago, the older one older still.
+    let sessions = [
+        ("prunenew0001", None),
+        ("pruneold0001", Some(2_000)),
+        ("pruneold0002", Some(1_000)),
+    ];
+    save_sessions(&paths, &sessions);
     let prune = |args: &[&str]| {
         let out = Command::new(binary())
             .args(["sessions", "prune"])

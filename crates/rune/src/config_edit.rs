@@ -7,7 +7,7 @@
 use std::process::ExitCode;
 
 use camino::{Utf8Path, Utf8PathBuf};
-use rune_core::config::{self, Diagnostic, Settings, USER_KEYS};
+use rune_core::config::{self, Diagnostic, ModelEntry, Settings, USER_KEYS};
 use rune_core::error::{ErrorCode, Result, RuneError};
 
 use crate::config_lines::{self, Edit};
@@ -22,6 +22,11 @@ pub const NEW_FILE_HEADER: &str =
 /// The error for a key that names no setting, with the nearest one as a hint.
 pub fn unknown_setting<'a>(key: &str, known: impl IntoIterator<Item = &'a str>) -> RuneError {
     let err = RuneError::new(ErrorCode::InvalidField, format!("unknown setting {key}"));
+    if key == "context_window" {
+        return err.with_hint(
+            "a window belongs to a model: rune config set models.<provider>.context_window <tokens>",
+        );
+    }
     match config::suggest(key, known) {
         Some(suggestion) => err.with_hint(format!("did you mean {suggestion}?")),
         None => err.with_hint("run rune config --explain to list every setting"),
@@ -30,6 +35,21 @@ pub fn unknown_setting<'a>(key: &str, known: impl IntoIterator<Item = &'a str>) 
 
 /// Prints the effective value of one setting.
 pub fn get(settings: &Settings, key: &str, json: bool) -> std::result::Result<(), RuneError> {
+    if let Some(provider) = window_of(key) {
+        let declared = settings
+            .configured_models
+            .get(&provider)
+            .and_then(ModelEntry::context_window)
+            .ok_or_else(|| RuneError::new(ErrorCode::NotFound, format!("{key} is not set")))?;
+        if json {
+            let value =
+                serde_json::json!({"key": key, "value": declared.to_string(), "source": "user"});
+            println!("{value}");
+        } else {
+            println!("{declared}");
+        }
+        return Ok(());
+    }
     let rows = settings.explain();
     let Some(row) = rows.iter().find(|row| row.key == key) else {
         return Err(unknown_setting(
@@ -92,6 +112,87 @@ pub fn unset(path: &Utf8Path, key: &str) -> Result<()> {
         Ok(edited)
     })?;
     Ok(())
+}
+
+/// The provider of a key such as `models.ollama.context_window`, as the table of
+/// models names it. The other settings are one word.
+pub fn window_of(key: &str) -> Option<String> {
+    let provider = key
+        .strip_prefix("models.")?
+        .strip_suffix(".context_window")?;
+    (!provider.trim().is_empty()).then(|| config::provider_key(&config::parse_provider(provider)))
+}
+
+/// Smallest and largest context window taken. A model with less has no room for
+/// the instructions, and none has more; both are a slip, such as `128` for 128k.
+const WINDOWS: std::ops::RangeInclusive<u64> = 1_000..=100_000_000;
+
+/// Declares the window of the model configured for `provider`, or takes the
+/// declaration back without one, and returns the line to show.
+pub fn set_window(path: &Utf8Path, provider: &str, raw: Option<&str>) -> Result<String> {
+    let key = format!("models.{provider}.context_window");
+    let tokens = match raw {
+        Some(raw) => Some(
+            raw.trim()
+                .replace('_', "")
+                .parse::<u64>()
+                .ok()
+                .filter(|tokens| WINDOWS.contains(tokens))
+                .and_then(|tokens| i64::try_from(tokens).ok())
+                .ok_or_else(|| {
+                    RuneError::new(
+                        ErrorCode::InvalidField,
+                        format!(
+                            "{key} takes a number of tokens from {} to {}, not `{raw}`",
+                            WINDOWS.start(),
+                            WINDOWS.end()
+                        ),
+                    )
+                    .with_hint("write it out: 128000, not 128k")
+                })?,
+        ),
+        None => None,
+    };
+    let text = rune_core::paths::read_private(path, config::MAX_CONFIG_BYTES)?.unwrap_or_default();
+    let document = config_lines::parse(&text)?;
+    let entry = document
+        .get("models")
+        .and_then(|models| models.get(provider));
+    let table = ["models", provider, "context_window"];
+    let edit = match (tokens, entry) {
+        // The window is a property of one model, so there has to be one.
+        (Some(_), None) => {
+            return Err(RuneError::new(
+                ErrorCode::NotFound,
+                format!("{path} names no model for {provider}, and a window belongs to a model"),
+            )
+            .with_hint(
+                "choose one with /model in a session, or name it under [models] in the file",
+            ));
+        }
+        (Some(tokens), Some(toml::Value::String(id))) => {
+            let mut entry = toml::Table::new();
+            entry.insert("id".to_owned(), toml::Value::String(id.clone()));
+            entry.insert("context_window".to_owned(), toml::Value::Integer(tokens));
+            Edit::set(&table[..2], toml::Value::Table(entry))
+        }
+        (Some(tokens), Some(_)) => Edit::set(&table, toml::Value::Integer(tokens)),
+        (None, entry)
+            if entry
+                .and_then(|entry| entry.get("context_window"))
+                .is_some() =>
+        {
+            Edit::remove(&table)
+        }
+        (None, _) => {
+            return Err(RuneError::new(
+                ErrorCode::NotFound,
+                format!("{key} is not set in {path}"),
+            ));
+        }
+    };
+    change(path, |_| vec![edit.clone()])?;
+    Ok(tokens.map_or(key.clone(), |tokens| format!("{key} = {tokens}")))
 }
 
 /// Changes the keys that `edits` names in the user file, and nothing else.

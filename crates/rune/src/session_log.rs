@@ -734,6 +734,17 @@ impl Recorder {
         )?))
     }
 
+    /// The conversation as it happened, for a reader. See
+    /// [`rune_session::conversation::history_as_written`].
+    ///
+    /// # Errors
+    ///
+    /// Fails when the log cannot be read.
+    pub fn conversation(&self) -> Result<History> {
+        let events = load_read_only(self.store.dir())?.events;
+        Ok(rune_session::conversation::history_as_written(events))
+    }
+
     /// Returns true when the session has no title yet.
     #[must_use]
     pub fn title_is_unset(&self) -> bool {
