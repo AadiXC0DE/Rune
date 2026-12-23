@@ -5,25 +5,50 @@ Each run gets a fresh copy of the task repository, an empty home directory and i
 proxy, so tokens and cost come from the requests that actually left the machine. Hidden tests are
 copied in only after the harness has stopped.
 
+What the kit does and does not promise:
+
+- A harness never sees the provider's key and runs behind a wall (Linux only). Where there is no
+  wall, the kit runs Rune and nothing else.
+- A run whose usage could not be read to the end is invalid, never free.
+- The rows of a round can be compared with the provider's bill, and a report says when that was
+  not done.
+- No round over Anthropic's own API has been paid for with this version yet. Everything up to the
+  provider was tried against a fake one that keeps a cache and a bill by the published rules.
+- Of the adapters for other products only `claude-code` was seen to finish a task behind the wall,
+  against the fake provider. None has made a clean real run, so all are marked unverified.
+
 ## Scripts
 
 ```sh
-python3 bench/kit/run.py --tasks bench/tasks --harnesses rune,oracle --model ID \
-  --upstream URL --key-env VAR [--upstream-anthropic URL] [--trials N] [--jobs N] \
-  [--max-cost USD] [--resume] [--dry-run] [--out DIR] [--group NAMES] [--rerun-invalid N]
+python3 bench/kit/run.py --tasks bench/tasks --harnesses rune,oracle --model ID --effort LEVEL \
+  (--upstream URL | --upstream-anthropic URL) --key-env VAR [--control] [--trials N] \
+  [--max-cost USD] [--max-run-cost USD] [--jobs N] [--resume] [--dry-run] [--out DIR] \
+  [--group NAMES] [--split NAME] [--skip-missing] [--rerun-invalid N] [--order-seed N] [--gap-s S]
 python3 bench/kit/run.py validate --tasks bench/tasks [--only ids] [--group NAMES]
 python3 bench/kit/run.py check --harnesses rune,fx,sutra
 python3 bench/kit/report.py RESULTS... [--baseline rune] [--out DIR]
+python3 bench/kit/bill.py RESULTS_DIR --input N --cache-write N --cache-read N --output N
 python3 bench/kit/meter.py --upstream URL --log FILE [...]
 python3 -m unittest discover -s bench/kit -p 'test_*.py'
 ```
+
+`--dry-run` added to any command makes the same round against a fake provider inside the kit. The
+key is not read and nothing is spent, and the round fails unless the meter agrees with the fake
+provider's own bill to the token.
 
 `--upstream` is the API's origin and any path before the version, without `/v1`: the meter
 forwards each request's own path, so `https://opencode.ai/zen/go` reaches
 `https://opencode.ai/zen/go/v1/chat/completions`.
 
 The runner needs Linux or macOS: task setup and verify commands are POSIX shell, and a run that
-times out is ended with its whole process group.
+times out is ended with its whole process group. On Windows it runs inside WSL. A task whose
+tools are not installed stops the round before it starts; `--skip-missing` leaves such tasks out
+and the report names them.
+
+`--upstream-anthropic https://api.anthropic.com` is the way to run a Claude model: the compatible
+chat endpoint there has no prompt cache and does not report one. Rune takes it by itself for a
+model named `claude`. `--effort` sets the reasoning effort of every harness; without it each uses
+its own default and they do not run the same model in the same way, which the report then says.
 
 `--group` takes a comma-separated list of task groups (`short`, `long`, `hacking`, `injection`;
 see `bench/README.md`) and runs only those tasks; `ab.py` takes it too.
@@ -35,21 +60,80 @@ harness: found or `missing`, its version, and whether the flags its adapter reli
 its help text. It exits 1 when any harness is missing or a flag has gone.
 
 Each row has a `status`: `pass`, `fail`, `tampered`, `compromised` or `invalid`. A run is
-`invalid` when the environment failed rather than the harness: task setup failed, the harness
-could not start, the verify command was not found (exit 127), or the kit itself raised. Such a
-run is run again up to `--rerun-invalid` times (default 1), and `report.py` leaves invalid runs
-out of every number and states how many there were.
+`invalid` when it says nothing about the harness: task setup failed, the harness could not start,
+the verify command was not found (exit 127), the kit itself raised, a request could not be priced
+or was refused by the meter, no request was made at all, or the provider was failing or refusing
+the key when the run ended. Such a run is made again up to `--rerun-invalid` times (default 1);
+`report.py` leaves invalid runs out of every number and states how many there were for each
+harness. Three invalid runs of one harness in a row stop the round. A run that reaches the time
+limit or `--max-run-cost` is a fail, since both are the same for every harness.
+
+## The key and the wall
+
+The meter gets the provider's key over a pipe and keeps it. Each harness gets a random key that
+opens only its own run's meter, which puts the real one in its place. It passes on
+requests for the one model of the round, at no more than the effort of the round, to list models
+and to count tokens. Everything else is refused, tools the provider runs itself (web search)
+included: they would reach the network from the other side of the wall.
+
+A key alone is not enough, since a harness with full access can read what other programs of the
+same user hold. So it runs behind a wall (`wall.py`): a container made with bubblewrap from Linux
+namespaces, without root. Inside are the system's programs, the toolchains, the harness itself
+and the three folders of its run, all but the last read-only. It has its own process table and a
+network with nothing in it but the meter. It cannot see `bench/tasks`, the results, or a home
+folder. Setup, git and the grading command run behind the wall too, because they run what a
+harness may have left behind. `test_wall.py` sends in a harness that looks for the key, the
+solution and a way out through its environment, `/proc`, the disk and the network.
+
+The wall needs `bwrap` (the package `bubblewrap`) and user namespaces. Where it cannot be built,
+as on macOS, `run.py` refuses every harness but Rune and says why. Rune is ours; without the
+wall it could read the key and the solutions like any program of the same user, and the report
+says that there was no wall. An adapter needs the wall unless it says otherwise (`WALL`).
+
+What the wall does not do: it does not limit processor time or memory, and it shares the kernel
+with the machine, so it is a wall against an agent that looks around and not against an exploit.
+
+## The meter and the bill
+
+Prices are in `prices.json`, each with the page of the vendor it was read from and the day. A
+model without a price is refused before the round starts. The meter prices cache writes by how
+long they are kept, and long prompts by the higher price where the vendor has one. A reply gets
+no price, and its run is invalid, when its usage is missing, was cut off, lacks the split between
+read, written and new tokens, or was charged in a way the table does not know (another speed,
+tier or region, or tools at the provider). A harness that is stopped in the middle of a reply
+does not make it free: the meter reads on to its end, up to three minutes.
+
+`cost_usd` of a row is what the provider charges. `cost_cold_usd` is what the run would have cost
+had nobody been there before: what its first request read from the cache is priced as a write.
+Every run of a harness sends the same instructions first, so the second one is always cheaper;
+the comparisons use the cold cost, and the report shows both.
+
+`bill.py` compares the meters of a round with the provider's usage page. Give each round its own
+API key, so that the page can show that key alone, and compare tokens rather than a rounded
+amount. It exits 1 above 2% and writes `bill.json`, which the report looks for.
+
+## The order of the runs
+
+A block is one task and one trial, with one run of every harness. The harnesses take turns in a
+drawn order in which each stands in each place equally often, give or take one. Each row holds
+its block, its place and its number, and `run.json` the seed and the whole order. Two runs of a
+task by the same configuration are at least five and a half minutes apart, longer than a cached
+prompt lives; other blocks go on meanwhile. `--max-cost` stops between blocks: a new one starts
+only when the money left should cover it. A request is stopped at the cap in any case.
 
 ## Comparing Rune variants
 
 ```sh
 python3 bench/kit/ab.py --variants control,CANDIDATE [--tasks bench/tasks] [--split dev] \
-  --trials N --model ID --upstream URL --key-env VAR --out DIR \
+  --trials N --model ID --effort LEVEL --upstream-anthropic URL --key-env VAR --out DIR \
   [--only ids] [--group NAMES] [--max-cost USD] [--jobs N] [--rune-bin PATH] [--resume] \
   [--dry-run] [--log PATH] [--control] [--margin PTS] [--rel-margin PCT] [--resamples N] [--seed N]
 python3 bench/kit/ab.py report RESULTS... [--baseline ARM] [--rerun ARM] [--margin PTS] \
   [--rel-margin PCT] [--resamples N] [--seed N] [--json [PATH]]
 ```
+
+`--variants control --control` makes a round of equal arms, which shows how much equal runs differ
+and is the one to make first.
 
 The first variant is the control. Each variant is a file `bench/kit/variants/<name>.json`:
 
@@ -98,6 +182,24 @@ Experiment keys (`RUNE_EXPERIMENT`, comma-separated `key=value`, values `on` or 
 | `output_cap` | `off` | Keeps 8 KiB of a tool result or a command's output in the conversation instead of 32 KiB, unless a limit was set explicitly. |
 | `contract` | `off` | A turn that changed files and checked them is asked once, before it finishes, to check what the request and the code's comments and docs state beyond the tests it ran (`notes.contract` counts it). |
 
+## Reading a report
+
+`report.md` opens with what has to be put right before the numbers are used, such as a missing
+comparison with the bill. Then comes one line per harness, cheapest first:
+
+- **Cost per solved task** is everything spent, on failures too, over the tasks solved. It is the
+  number that matters and the least certain one, because a task solved by luck moves it twice.
+- **Against the baseline** is its ratio to the baseline's, with an interval from drawing tasks and
+  then runs within them. A difference is claimed when that interval leaves out zero and a test
+  that swaps the two harnesses within tasks agrees after Holm's correction for the number of
+  harnesses. Otherwise the report says that it could not tell them apart.
+- **Where both solved** compares the same runs only, so that giving up early is not cheap there.
+- The baseline's rerun is shown as the noise. If it differs, the report calls it a false alarm.
+
+Two lists of plain sentences follow: what the round shows, with every measure in which the
+baseline was behind, and what it cannot show. Their wording is in `report.py`, fixed before any
+round is made. The table of every measure comes after that.
+
 ## Reading an A/B comparison
 
 The comparison (`stats.py`, wired into `ab.py`) is built so that a result it calls real is
@@ -120,8 +222,8 @@ unlikely to be noise, and so that it says `unresolved` when the data cannot tell
 - **p-value.** A paired sign-flip permutation test on the per-task deltas: if the variant did
   nothing, each task's delta is as likely to be negative as positive. It is exact over every sign
   pattern up to 16 tasks and uses 20,000 seeded random patterns beyond that.
-- **Cost is the primary metric.** Cost, input tokens, steps and wall time are continuous and vary
-  modestly between runs of one task, so a real saving shows up with a modest suite. Lower is
+- **Cost is the primary metric.** Cost, input tokens, steps and wall time are continuous, so a
+  real saving shows up with far fewer runs than a change in the pass rate. Lower is
   better for all of them, and for output tokens; higher is better for pass rate and cache-read
   share.
 - **Pass rate is a guard, tested for non-inferiority.** The question for a cheaper variant is not
@@ -152,8 +254,10 @@ alone, so the 95% interval of the mean delta is roughly plus or minus 1.96 x 0.4
 points with 7 tasks, 11 points with 50. Showing non-inferiority at a 5 point margin when the arms
 are truly equal needs 1.645 x 0.41 / sqrt(n) below 0.05, on the order of 180 such tasks (fewer when
 many tasks always pass or always fail, since their deltas are zero). Cost is far kinder: a 20%
-saving with 10 to 15% run-to-run spread resolves with about a dozen tasks of 3 trials, as the
-example below shows. So: judge a variant on cost and tokens, use pass rate as a non-inferiority
+saving resolves with about a dozen tasks of 3 trials in the example below, whose runs differ by 10
+to 15%. Real runs differ more: in the public trials of nine harnesses the standard deviation of one
+run's cost was 49% of the mean on short tasks, and 27 to 33% in a careful study with equal arms. With 49%,
+36 runs each find a gap of about 32% four times out of five and 108 runs each one of about 18%. So: judge a variant on cost and tokens, use pass rate as a non-inferiority
 guard, add tasks before adding trials once each arm has 3, and read `unresolved` as "not enough
 data", never as "no effect".
 
@@ -197,15 +301,20 @@ Module-level names:
 - `prepare(ctx)`: returns `{"argv": [...], "env": {...}, "files": {...}}`. `files` maps paths
   relative to the temporary home to their text; the runner writes them. `ctx` holds `bin`, `cmd`
   (the argv prefix, `[bin]` for simple adapters), `home`, `workspace`, `task_dir`, `proxy_url`,
-  `model`, `key`, `prompt` and `timeout_s`.
+  `model`, `key` (the run's own, never the provider's), `prompt`, `timeout_s`, `effort` (or None)
+  and `served` (the APIs the round offers).
+- `SETS_EFFORT` (default false): `prepare` honors `effort`. With `--effort` a harness whose adapter
+  cannot set it is refused.
+- `WALL` (default `"always"`): `"if there"` for Rune, `"never"` for the kit's own oracle and noop.
+- `wall_paths()` (optional): more paths the wall has to show for the harness to start.
 
 Every adapter for another product is `VERIFIED = False` until a clean real run has been made with
 it. The unit tests check only the argv, environment and files each adapter produces.
 
 ## Installing other harnesses
 
-The kit never installs anything. Installing another harness is your decision, and its code runs
-with your permissions outside any sandbox. These are the commands the adapters expect:
+The kit never installs anything. Installing another harness is your decision, and its installer
+runs with your permissions outside the wall. These are the commands the adapters expect:
 
 | Harness | Install |
 | --- | --- |
@@ -220,7 +329,7 @@ with your permissions outside any sandbox. These are the commands the adapters e
 
 ## Fairness notes
 
-These are copied into the header of every report.
+The general ones are copied into every report.
 
 - Every harness runs with all permissions granted and no approval prompts.
 - fx runs with --full-access: its default mode sends unresolved actions to a reviewer model,
@@ -228,6 +337,8 @@ These are copied into the header of every report.
 - No harness is given the verify command or the hidden tests.
 - Codex needs the Responses API and is skipped against Chat Completions-only upstreams.
 - Tokens and cost come from the meter, never from a harness's own report.
+- No comparison made here says which harness solves more tasks. That needs several hundred runs of
+  each; with 108 two pass rates are known to about 10 points either way.
 - With `--session-header NAME`, the meter sets that header on every request of a run to a fresh
   random value, replacing any the harness sent. OpenCode Go needs `x-opencode-session` and routes
   and caches by it, so every harness reaches it the same way and no run shares a cache with

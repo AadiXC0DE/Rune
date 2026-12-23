@@ -31,7 +31,7 @@ import run  # noqa: E402
 import stats  # noqa: E402
 
 VARIANTS = HERE / "variants"
-RERUN = ".rerun"
+RERUN = run.RERUN
 AB_SCHEMA = "rune-kit-ab/1"
 VARIANT_KEYS = {"description", "env", "flags", "files"}
 LOG_HEADER = (
@@ -227,7 +227,9 @@ def _cache_share(row):
 # percentage points; an amount's margin is a fraction of the control mean.
 METRICS = [
     ("pass_rate", "pass rate", stats.HIGHER, "share", lambda r: 1.0 if r["passed"] else 0.0),
-    ("cost", "cost", stats.LOWER, "usd", lambda r: r.get("cost_usd")),
+    # From a cold start, so that it does not matter which arm came first. Older results have
+    # only the cost as it was charged.
+    ("cost", "cost", stats.LOWER, "usd", lambda r: report.cold_cost(r)),
     ("input_tokens", "input tokens", stats.LOWER, "count", lambda r: r.get("input_tokens")),
     ("output_tokens", "output tokens", stats.LOWER, "count", lambda r: r.get("output_tokens")),
     ("steps", "steps", stats.LOWER, "steps", lambda r: r.get("requests")),

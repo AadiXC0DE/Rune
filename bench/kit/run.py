@@ -4,8 +4,8 @@
 Runs harnesses over a task suite, each run in a fresh workspace and empty home behind its own
 metering proxy, judges it with hidden tests and appends one result row per run.
 
-The meter alone holds the provider's key; a harness gets a random one that names its run and
-opens nothing but that meter. Every harness runs behind a wall (`wall.py`). Where no wall can be
+The meter alone holds the provider's key; a harness gets a random one that opens
+nothing but its run's meter. Every harness runs behind a wall (`wall.py`). Where no wall can be
 built, only Rune runs.
 
   run.py [run] --tasks DIR --harnesses a,b --model ID --key-env VAR
@@ -27,6 +27,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -44,6 +45,8 @@ import wall  # noqa: E402
 ROOT = HERE.parent.parent
 # Seed of the drawn order, unless one is given. Fixed before any result was seen.
 ORDER_SEED = 20261224
+# The name of an arm that repeats another one, to see how much equal runs differ.
+RERUN = ".rerun"
 # Longer than the five minutes a provider keeps a cached prompt.
 GAP_S = 330.0
 # Runs of one arm that could not be measured, one after the other, before a round stops.
@@ -558,7 +561,7 @@ def resolve_command(module, rune_bin):
 
 def resolve_binary(module, rune_bin):
     """Absolute path of the harness executable, or None when it cannot be found."""
-    if getattr(module, "NAME", "") == "rune" and rune_bin:
+    if getattr(module, "NAME", "").replace(RERUN, "") == "rune" and rune_bin:
         path = os.path.abspath(rune_bin)
         return path if os.path.isfile(path) else None
     return shutil.which(module.BIN)
@@ -628,6 +631,9 @@ def build_parser():
     p = argparse.ArgumentParser(prog="run.py", description="Cross-harness benchmark runner.")
     p.add_argument("--tasks", required=True)
     p.add_argument("--harnesses", default="")
+    p.add_argument("--control", action="store_true",
+                   help="run the first harness a second time as <name>%s, to see how much equal runs "
+                        "differ" % RERUN)
     p.add_argument("--trials", type=int, default=1)
     p.add_argument("--model")
     p.add_argument("--effort", choices=meter.EFFORTS,
@@ -688,6 +694,9 @@ def cmd_run(argv):
         parser.error("--harnesses is required")
     adapters = Adapters(args.adapter_path)
     modules = [adapters.load(n) for n in split_names(args.harnesses)]
+    if args.control:
+        first = modules[0]
+        modules.append(types.SimpleNamespace(**dict(vars(first), NAME=first.NAME + RERUN, SAME_AS=first.NAME)))
     code, _out = run_suite(args, modules, adapters, parser.error)
     return code
 
@@ -748,7 +757,7 @@ def run_suite(args, modules, adapters, fail):
             if args.effort and getattr(module, "WALL", None) != "never" and not getattr(module, "SETS_EFFORT", False):
                 fail("the adapter for %s cannot set the effort, so its runs would not be comparable" % module.NAME)
         for module in modules:
-            if module.NAME.split("@")[0] == "rune" and resolve_command(module, args.rune_bin) is None:
+            if module.NAME.split("@")[0].replace(RERUN, "") == "rune" and resolve_command(module, args.rune_bin) is None:
                 print(
                     "run.py: rune binary not found at %s; build it with cargo build --release"
                     % os.path.abspath(args.rune_bin),

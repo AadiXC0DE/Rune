@@ -473,6 +473,14 @@ class RunnerCase(KitCase):
         self.assertIn("spend cap reached:", proc.stdout)
         self.assertIn("no new runs start", proc.stdout)
 
+    def test_control_runs_the_first_harness_twice(self):
+        proc, rows, out = self.do_run("oracle,noop", extra=["--control", "--trials", "2"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual({r["harness"] for r in rows}, {"oracle", "noop", "oracle.rerun"})
+        self.assertEqual(len(rows), 12)
+        leads = [names[0] for _t, _n, names in json.loads((out / "run.json").read_text())["blocks"]]
+        self.assertEqual(sorted(leads.count(n) for n in ("oracle", "noop", "oracle.rerun")), [1, 1, 2])
+
     def test_a_limit_for_each_run_fails_it_like_a_limit_on_time(self):
         proc, rows, _ = self.do_run("ping", extra=["--only", "value-file", "--max-run-cost", "0"])
         self.assertEqual((rows[0]["status"], rows[0]["error"]), ("fail", "reached the limit of $0.00 a run"))
