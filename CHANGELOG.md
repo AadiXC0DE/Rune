@@ -722,6 +722,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - In the Rust SDK `usage()` counts the summary requests of a compaction that failed.
 - In a program that embeds Rune, a tool that panics is a failed result and the
   turn goes on.
+- Python: leaving `session.stream()` before the end stops the turn. The next prompt returned
+  the rest of the old answer, and the old turn was paid for to its end.
 
 #### Everything else
 

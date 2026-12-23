@@ -326,6 +326,50 @@ class Rune:
             self._stderr.append(line)
 
 
+class _Turn:
+    """One prompt of a session, with a queue of its own. The session is held until it ends."""
+
+    def __init__(self, session: "Session"):
+        self.events: "queue.Queue[Any]" = queue.Queue()
+        self.thread = threading.get_ident()
+        self._session = session
+        self._sent = False
+        self._ended = False
+        self._answered = threading.Event()
+        session._events = self.events
+        session._running = self
+
+    def send(self, text: str) -> None:
+        replies = self._session._rune._send_request(
+            "session/prompt",
+            {"sessionId": self._session.id, "prompt": [{"type": "text", "text": text}]},
+        )
+        self._sent = True
+
+        def forward() -> None:
+            reply = replies.get()
+            self._answered.set()
+            self.events.put(("done", reply))
+
+        threading.Thread(target=forward, name="rune-prompt", daemon=True).start()
+
+    def end(self) -> None:
+        """Lets the session go, after stopping a turn that has not been answered."""
+        if self._ended:
+            return
+        self._ended = True
+        try:
+            if self._sent and not self._answered.is_set():
+                try:
+                    self._session.cancel()
+                except RuneError:
+                    pass  # The process ended, which answers the prompt too.
+                self._answered.wait()
+        finally:
+            self._session._running = None
+            self._session._turn.release()
+
+
 class Session:
     """A conversation in one workspace. Made by ``Rune.session``."""
 
@@ -342,6 +386,7 @@ class Session:
         self._approve = approve
         self._events: "queue.Queue[Any]" = queue.Queue()
         self._turn = threading.Lock()
+        self._running: Optional[_Turn] = None
 
     def prompt(self, text: str, on_event: Optional[Callable[[Event], None]] = None) -> TurnResult:
         """Sends a prompt and waits for the turn to end, returning its result."""
@@ -358,26 +403,22 @@ class Session:
         return result
 
     def stream(self, text: str) -> Iterator[Union[Event, TurnResult]]:
-        """Sends a prompt and yields each ``Event`` as it happens, then the ``TurnResult``."""
-        with self._turn:
-            # Updates from an earlier turn that arrived after it ended are dropped.
-            while not self._events.empty():
-                self._events.get_nowait()
-            replies = self._rune._send_request(
-                "session/prompt",
-                {"sessionId": self.id, "prompt": [{"type": "text", "text": text}]},
-            )
-            done = threading.Event()
+        """Sends a prompt and yields each ``Event`` as it happens, then the ``TurnResult``.
 
-            def forward() -> None:
-                reply = replies.get()
-                self._events.put(("done", reply))
-                done.set()
-
-            threading.Thread(target=forward, name="rune-prompt", daemon=True).start()
+        Leaving the loop before the result stops the turn, and so does another prompt
+        from the thread that left it.
+        """
+        left = self._running
+        if left is not None and left.thread == threading.get_ident():
+            # Kept in a variable, so nothing closed it, and waiting for it would never end.
+            left.end()
+        self._turn.acquire()
+        turn = _Turn(self)
+        try:
+            turn.send(text)
             collected: List[Event] = []
             while True:
-                kind, payload = self._events.get()
+                kind, payload = turn.events.get()
                 if kind == "event":
                     collected.append(payload)
                     yield payload
@@ -391,6 +432,8 @@ class Session:
                 text="".join(text_parts),
                 events=collected,
             )
+        finally:
+            turn.end()
 
     def steer(self, text: str) -> None:
         """Hands text to the running turn at its next step; raises if none is running."""
