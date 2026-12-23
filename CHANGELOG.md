@@ -739,6 +739,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
   to REFERENCE.md. `/help` left out the keys of an approval and said that Escape stops the
   turn there, where it denies; `rune --help` did not name `-c` and `-r`; and hints named a
   setting, a variable and an address form that do not work.
+- A patch that names one file in two ways, such as `src/a.rs` and `./src/a.rs`, keeps both
+  changes. Only the last one was in the file.
 
 ## 0.1.18
 

@@ -1,5 +1,6 @@
 //! The file patch format: `*** Begin Patch`, file sections, `*** End Patch`.
 
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 use camino::{Utf8Path, Utf8PathBuf};
@@ -9,7 +10,7 @@ use serde_json::json;
 use crate::contract::{Activity, ExecutionContext, Tool, ToolOutput, validate_closed_arguments};
 use crate::matching::{closest_lines, fold};
 use crate::mutation;
-use crate::workspace::{display_path, resolve};
+use crate::workspace::{display_path, real_path, resolve};
 
 const BEGIN: &str = "*** Begin Patch";
 const END: &str = "*** End Patch";
@@ -949,12 +950,41 @@ struct Staged {
 
 /// Computes a patch and prepares every write; writes nothing.
 fn stage(input: &str, context: &ExecutionContext) -> Result<Staged> {
-    let patch = parse(input)?;
+    let mut patch = parse(input)?;
     let mut resolved: Vec<(String, Utf8PathBuf)> = Vec::new();
+    // The first spelling of each file, by where it really is.
+    let mut files: Vec<(Utf8PathBuf, String)> = Vec::new();
+    let mut spelled: HashMap<String, String> = HashMap::new();
     for raw in paths(input) {
         if !resolved.iter().any(|(known, _)| *known == raw) {
             let path = resolve(context, &raw)?.path;
+            let file = real_path(&path).unwrap_or_else(|_| path.clone());
+            let known = files.iter().find(|(known, _)| *known == file);
+            let first = known.map_or(&raw, |(_, first)| first).clone();
+            if known.is_none() {
+                files.push((file, raw.clone()));
+            }
+            spelled.insert(raw.clone(), first);
             resolved.push((raw, path));
+        }
+    }
+    // Every section names a file as the first one did, so a later one starts
+    // from what an earlier one left.
+    for section in &mut patch.sections {
+        let (path, dest) = match section {
+            Section::Add { path, .. } | Section::Delete { path } => (path, None),
+            Section::Update { path, move_to, .. } => (path, move_to.as_mut()),
+        };
+        if let Some(first) = spelled.get(path) {
+            path.clone_from(first);
+        }
+        // A file moved onto itself is refused by its own spelling.
+        if let Some(dest) = dest
+            && let Some(first) = spelled
+                .get(dest)
+                .filter(|first| first.as_str() != path.as_str())
+        {
+            dest.clone_from(first);
         }
     }
     let path_of = |raw: &str| -> Result<Utf8PathBuf> {
@@ -1438,7 +1468,7 @@ mod tests {
     }
 
     fn run(files: &[(&str, &str)], patch: &str, quote: bool) -> Result<Vec<Change>> {
-        let files: std::collections::HashMap<String, String> = files
+        let files: HashMap<String, String> = files
             .iter()
             .map(|(path, text)| ((*path).to_owned(), (*text).to_owned()))
             .collect();
@@ -1740,6 +1770,42 @@ mod tests {
 
     fn call(context: &ExecutionContext, patch: &str) -> Result<ToolOutput> {
         ApplyPatch::new(false).call(&json!({ "input": patch }), context)
+    }
+
+    #[test]
+    fn two_spellings_of_one_file_keep_both_changes() {
+        let (dir, context) = workspace();
+        let whole = context.workspace().join("src/a.rs").to_string();
+        let mut others = vec!["./src/a.rs", "src/../src/a.rs", whole.as_str()];
+        if cfg!(windows) {
+            others.push(r"src\a.rs");
+        }
+        for other in others {
+            seed(&dir, "src/a.rs", "one\ntwo\nthree\n");
+            let patch = format!(
+                "*** Begin Patch\n*** Update File: src/a.rs\n-one\n+1\n*** Update File: {other}\n-three\n+3\n*** End Patch"
+            );
+            call(&context, &patch).expect("applied");
+            assert_eq!(
+                contents(&dir, "src/a.rs").as_deref(),
+                Some("1\ntwo\n3\n"),
+                "{other}"
+            );
+        }
+    }
+
+    /// Two names of one file where case is ignored. Saying it was renamed would
+    /// be wrong, since a write keeps the name the folder has.
+    #[cfg(windows)]
+    #[test]
+    fn a_move_in_case_alone_is_refused_and_changes_nothing() {
+        let (dir, context) = workspace();
+        seed(&dir, "a.rs", "one\n");
+        let patch =
+            "*** Begin Patch\n*** Update File: a.rs\n*** Move to: A.rs\n-one\n+1\n*** End Patch";
+        let error = call(&context, patch).expect_err("refused");
+        assert_eq!(error.code(), ErrorCode::AlreadyExists, "{error}");
+        assert_eq!(contents(&dir, "a.rs").as_deref(), Some("one\n"));
     }
 
     #[test]
