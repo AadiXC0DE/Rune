@@ -1142,7 +1142,14 @@ pub fn read_piped_input() -> Result<Option<String>> {
         let mut input = std::io::stdin().lock();
         let mut buffer = vec![0; 1];
         let read = input.read(&mut buffer);
-        let _ = started.send(());
+        let late = started.send(()).is_err();
+        if late && matches!(read, Ok(1)) {
+            let _ = writeln!(
+                std::io::stderr(),
+                "rune: what arrived on standard input came after the prompt had gone and was not read; to wait for a slow program, let it write to a file first"
+            );
+            return Ok(Vec::new());
+        }
         // A process started without a usable standard input has none to read.
         if !matches!(read, Ok(1)) {
             return Ok(Vec::new());
@@ -1152,10 +1159,9 @@ pub fn read_piped_input() -> Result<Option<String>> {
             .read_to_end(&mut buffer)?;
         Ok(buffer)
     });
+    // Most programs that leave it open never write to it, so nothing is said
+    // unless something does come.
     if first.recv_timeout(PIPED_START).is_err() {
-        eprintln!(
-            "rune: nothing arrived on standard input, so the prompt goes without it; to wait for a slow program, let it write to a file first"
-        );
         return Ok(None);
     }
     let buffer = reader.join().map_err(|_| {

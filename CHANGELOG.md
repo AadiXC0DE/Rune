@@ -560,6 +560,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 #### Scripts and checks
 
+- `rune ask` run by a program that leaves standard input open no longer says that nothing
+  arrived on it. It speaks up only when input comes too late to go with the prompt.
 - `rune ask --goal ... --judge` exits 5 when the run ends without reaching the goal, with
   the reason on standard error and `goal` in the JSON result: `not_met`, `blocked` or
   `unknown`. It exited 0 whatever the judge said, and a judge that answered in prose counted

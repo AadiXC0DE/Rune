@@ -1369,7 +1369,7 @@ remain in force when the output limit is raised or set to `off`.
 What is piped in beside a prompt is sent with it, so
 `cargo test 2>&1 | rune ask "why does this fail?"` works; without a prompt, standard
 input is the prompt. If nothing arrives within a second the prompt goes without
-it, and standard error says so. In a shell loop that reads a list, give each run
+it, and standard error says so when something comes after all. In a shell loop that reads a list, give each run
 `< /dev/null`, or the first one reads the rest of the list.
 
 `rune ask --image screenshot.png "Describe this screenshot"` attaches a local
