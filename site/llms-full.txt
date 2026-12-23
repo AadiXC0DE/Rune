@@ -77,7 +77,7 @@ Run one bounded turn without an interactive session
 | `--timeout <seconds>` | Stop the run after this many seconds and report what it did. |
 | `--max-cost <usd>` | Stop the run once its estimated cost reaches this many dollars. |
 | `--goal <objective>` | Work toward this objective; it is added to the instructions. |
-| `--judge` | With --goal, check the result against the objective before finishing. |
+| `--judge` | With --goal, check the result against the objective before finishing, and keep working until it is met, at most 20 times. |
 | `--context-report` | Add a context object to the JSON result: the last request's estimated tokens by part. |
 
 ```text
@@ -112,7 +112,7 @@ Run a custom command without an interactive session
 | `--timeout <seconds>` | Stop the run after this many seconds and report what it did. |
 | `--max-cost <usd>` | Stop the run once its estimated cost reaches this many dollars. |
 | `--goal <objective>` | Work toward this objective; it is added to the instructions. |
-| `--judge` | With --goal, check the result against the objective before finishing. |
+| `--judge` | With --goal, check the result against the objective before finishing, and keep working until it is met, at most 20 times. |
 | `--context-report` | Add a context object to the JSON result: the last request's estimated tokens by part. |
 
 ### `rune acp [--log-file <path>] [--login]`

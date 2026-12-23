@@ -270,7 +270,7 @@ const ANSWER_FLAGS: &[FlagSpec] = &[
     ),
     flag(
         "--judge",
-        "With --goal, check the result against the objective before finishing.",
+        "With --goal, check the result against the objective before finishing, and keep working until it is met, at most 20 times.",
     ),
     flag(
         "--context-report",

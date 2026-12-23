@@ -94,6 +94,9 @@ machine.
 - **Runs headless.** `rune ask --json` returns a structured result with exit
   codes and cost and time limits, for scripts and CI. A GitHub action reviews
   pull requests and works on issues.
+- **Works until it is done, if you say so.** `/goal --judge make the tests pass` checks
+  each result against the goal and goes on while something is missing, at most 20 times;
+  `rune ask --goal "..." --judge` does it in a script.
 - **Keeps long sessions going.** Sessions are saved and resumable, compact
   themselves near the context limit, and in a git repository every turn can be undone.
 - **Extends.** MCP servers, skills, hooks, custom commands and subagents.

@@ -179,8 +179,8 @@ pub const BUILTINS: &[Builtin] = &[
     },
     Builtin {
         name: "goal",
-        arguments: "[--budget <tokens>] [objective]",
-        summary: "set or show the active objective and optional token budget",
+        arguments: "[--judge] [--budget <tokens>] [objective]",
+        summary: "set or show the objective; --judge keeps working until it is met",
     },
     Builtin {
         name: "history",

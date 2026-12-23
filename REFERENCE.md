@@ -1307,7 +1307,7 @@ with the keys.
 | `/agent [name]` | list agent profiles, or switch to one |
 | `/tasks` | list the commands still running, show their output or stop them |
 | `/btw <question>` | ask on the side, leaving nothing in the conversation |
-| `/goal [--budget <tokens>] [objective]` | set or show the objective |
+| `/goal [--judge] [--budget <tokens>] [objective]` | set or show the objective; `--judge` keeps working until it is met |
 | `/pin [constraint]` | keep a constraint word for word, or list what is pinned |
 | `/retry` | send the last failed or interrupted message again |
 | `/undo [preview\|confirm]`, `/redo [confirm]` | take back the files of the last turn that changed some, or put them back; `confirm` goes ahead although files changed outside the session |
@@ -1836,7 +1836,19 @@ active objective. `/goal` shows it without changing the log. The exact objective
 restored on resume and included in subsequent model instructions, independently
 of conversation compaction. Ordinary prompts create no objective; `/new` starts
 a session without one, with the instruction files, skills and agent profile as they
-are then. Use `/goal --budget <positive tokens> <objective>` to
+are then. Setting an objective starts nothing by itself: the next message does.
+
+`/goal --judge <objective>` makes Rune keep working until the objective is met. When a
+turn is about to end, a separate request compares what was done with the objective, and
+the model is sent on with what is missing. That happens at most 20 times in one turn, and
+ends earlier when the same thing is missing three times in a row or the work is blocked.
+`/goal --judge` alone does it for the objective already set, and `/goal` shows
+`judge: on`. It is off again once the session was closed or an objective is set without
+`--judge`. With a token budget, write `--judge`
+first: `/goal --judge --budget 200000 make the tests pass`. `rune ask --goal <objective>
+--judge` does the same for one run.
+
+Use `/goal --budget <positive tokens> <objective>` to
 set an explicit input plus output token budget. `/goal` also shows accounted
 usage and remaining tokens. Each conversation request, retry, delegated child
 request, and compaction summary charges the budget before another request can

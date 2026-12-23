@@ -815,6 +815,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
   there is one. DeepSeek's `deepseek-flash`, which takes pictures as well, had them taken
   out of its requests.
 - `rename_file` can change a name in case alone.
+- `/goal --judge`, which keeps working until the goal is met, was missing in `/help`, the
+  command table and the README. They name it now, and REFERENCE.md says what ends it.
 - Help and hints name what exists. Some pointed at sections of the README that had moved
   to REFERENCE.md. `/help` left out the keys of an approval and said that Escape stops the
   turn there, where it denies; `rune --help` did not name `-c` and `-r`; and hints named a
