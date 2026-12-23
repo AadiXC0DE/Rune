@@ -21,6 +21,9 @@ import time
 scenario = sys.argv[2]
 QUESTION = "what does this do?"
 GOOD_KEY = "fixture-key"
+# Of the shape of a real key, built here so that none stands in this file.
+ANTHROPIC_SHAPED = "sk-ant-api03-" + "k3Vx9Qm2Tz7Lp4Wb8Rn5" * 3
+UNKNOWN_SHAPED = "sk-" + "k3Vx9Qm2Tz7Lp4Wb8Rn5" * 2
 errors = []
 captures = []
 
@@ -463,6 +466,45 @@ with tempfile.TemporaryDirectory(prefix="rune-session-first-") as directory:
             terminal.quit()
             assert json.loads((root / "state" / "connections.json").read_text())["key_hosts"] == [
                 alpha.url.split("/")[2]]
+        elif scenario == "early-key":
+            start()
+            terminal.expect("esc not now")
+            # Offered to the one provider that issues such keys, and to no other.
+            terminal.send(f"\x1b[200~{ANTHROPIC_SHAPED}\x1b[201~")
+            terminal.expect("so it was not kept or sent", "> anthropic   with the key you gave")
+            connect_with_card(alpha.url)
+            terminal.enter()
+            terminal.expect("> alpha-1")
+            terminal.enter()
+            terminal.expect("connected chat_completions")
+            terminal.until("an idle prompt", lambda: idle_wait(terminal.master, 1, terminal.seen))
+            # Nor does undoing bring it back.
+            terminal.send(b"\x1f")
+            terminal.quit()
+            assert ANTHROPIC_SHAPED[:30] not in terminal.text(), "the key was drawn"
+            assert holding(ANTHROPIC_SHAPED[:30]) == []
+            assert alpha.requests == [], alpha.requests
+        elif scenario == "early-key-lines":
+            start("--accessible")
+            terminal.expect("provider: ")
+            terminal.send(UNKNOWN_SHAPED + "\n")
+            terminal.expect("That looks like an API key", "provider: ")
+            terminal.send("\n")
+            terminal.expect("Input: enter a prompt")
+            terminal.send(UNKNOWN_SHAPED + "\n")
+            terminal.expect("That looks like an API key", "provider: ")
+            terminal.send("chat_completions\n")
+            terminal.expect("endpoint: ")
+            terminal.send(alpha.url + "\n")
+            terminal.expect("API key: ")
+            terminal.send(GOOD_KEY + "\r")
+            terminal.expect("model: ")
+            terminal.send("1\n")
+            terminal.expect("connected chat_completions", "Input: enter a prompt")
+            terminal.quit()
+            assert "message is kept" not in terminal.text(), terminal.text()
+            assert holding(UNKNOWN_SHAPED) == []
+            assert alpha.requests == [], alpha.requests
         elif scenario == "accessible":
             start("--accessible")
             terminal.expect("session ", "Which provider would you like to connect?", "provider: ")

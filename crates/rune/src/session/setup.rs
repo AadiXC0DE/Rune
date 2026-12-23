@@ -12,6 +12,7 @@ use rune_core::config::Settings;
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::id::SessionId;
 use rune_core::paths::Paths;
+use rune_core::secrets::{begins_like_token, token_kind};
 use rune_net::catalog::ModelMetadata;
 use rune_net::providers::{self, KnownProvider};
 use rune_net::transport::Endpoint;
@@ -45,6 +46,9 @@ pub(super) const NO_MODEL: &str = "no model";
 /// How often work done meanwhile is looked at.
 const POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
+/// How long after its last character a key pasted into the prompt is whole.
+const SETTLED: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// How long a new connection waits for the published price list.
 const CATALOG_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -59,6 +63,9 @@ pub(super) struct Setup {
     looking: Mutex<Option<mpsc::Receiver<Vec<Ready>>>>,
     /// What the next card says went wrong.
     problem: Mutex<Option<String>>,
+    /// A key given before its provider was chosen, and the one provider that
+    /// issues such keys. It goes to no other, and is gone with the card.
+    key: Mutex<Option<(&'static KnownProvider, String)>>,
 }
 
 /// A message waiting for somewhere to go.
@@ -79,6 +86,7 @@ impl Setup {
             ready: Mutex::new(None),
             looking: Mutex::new(None),
             problem: Mutex::new(None),
+            key: Mutex::new(None),
         }
     }
 
@@ -154,8 +162,18 @@ impl Setup {
         self.show(ready);
     }
 
-    fn show(&self, ready: Vec<Ready>) {
+    fn show(&self, mut ready: Vec<Ready>) {
         *lock_value(&self.ready) = Some(ready.clone());
+        if let Some((entry, _)) = &*lock_value(&self.key) {
+            ready.retain(|found| found.entry.name != entry.name);
+            ready.insert(
+                0,
+                Ready {
+                    entry,
+                    because: "with the key you gave".to_owned(),
+                },
+            );
+        }
         let problem = lock_value(&self.problem).take();
         *lock_value(&self.card) = Some(Card::new(ready, problem));
     }
@@ -169,7 +187,29 @@ impl Setup {
     fn close(&self) {
         *lock_value(&self.card) = None;
         *lock_value(&self.looking) = None;
+        *lock_value(&self.key) = None;
         self.release();
+    }
+
+    /// Opens the card for a key that was given as a message: on the provider
+    /// that issues such keys when only one does.
+    fn offer_key(&self, kind: &str, key: String) {
+        const NOT_SENT: &str = "that is an API key, not a message, so it was not kept or sent";
+        let issuer = providers::issuer(kind);
+        let next = match issuer {
+            Some(entry) => format!("enter connects {} with it", entry.name),
+            None => "choose its provider, then paste it there".to_owned(),
+        };
+        *lock_value(&self.key) = issuer.map(|entry| (entry, key));
+        self.open(Some(format!("{NOT_SENT}; {next}")));
+    }
+
+    /// Takes the key given before a provider was chosen, for the one chosen.
+    fn take_key(&self, entry: &KnownProvider) -> Option<Key> {
+        lock_value(&self.key)
+            .take()
+            .filter(|(issuer, _)| issuer.name == entry.name)
+            .map(|(_, key)| Key::given(key))
     }
 
     /// Stops waiting to send what is in the draft.
@@ -177,11 +217,18 @@ impl Setup {
         *lock_value(&self.held) = None;
     }
 
-    pub(super) fn hold(&self, draft: &str, literal: bool) {
+    /// Keeps a message to send later. A key is not one: it is not kept, and
+    /// what is shown next says why.
+    pub(super) fn hold(&self, draft: &str, literal: bool) -> bool {
+        if token_kind(draft.trim()).is_some() {
+            self.explain(Some(connect_flow::KEY_TOO_EARLY.to_owned()));
+            return false;
+        }
         *lock_value(&self.held) = Some(Held {
             draft: draft.to_owned(),
             literal,
         });
+        true
     }
 
     /// Whether this draft is a message waiting to be sent.
@@ -363,10 +410,21 @@ pub(super) enum CardKey {
 /// `menu` says that another menu is open over the card and has the keys.
 pub(super) fn card_key(
     host: &SessionHost,
-    reader: &rune_term::input::KeyReader,
+    reader: &mut rune_term::input::KeyReader,
     key: KeyAction,
     menu: bool,
 ) -> CardKey {
+    let mut key = key;
+    if !host.setup.is_connected() {
+        key = whole_key(reader, key);
+        let text = reader.expanded_line();
+        if let Some(kind) = token_kind(text.trim()) {
+            reader.forget();
+            host.clear_draft();
+            host.setup.offer_key(kind, text.trim().to_owned());
+            return CardKey::Used;
+        }
+    }
     if menu {
         return CardKey::Unused;
     }
@@ -382,6 +440,11 @@ pub(super) fn card_key(
                 return CardKey::Used;
             }
             (KeyAction::Escape, Some(_)) => None,
+            // This empties the draft, and the message in it is no longer kept.
+            (KeyAction::Cancel, Some(_)) => {
+                host.setup.release();
+                return CardKey::Unused;
+            }
             // With a message typed and not sent yet, Enter is about that.
             (KeyAction::Submit, Some(card))
                 if reader.line().trim().is_empty() || host.setup.holds(reader.line()) =>
@@ -406,6 +469,31 @@ pub(super) fn card_key(
             arguments: entry.name.to_owned(),
         }),
     }
+}
+
+/// Reads on while the draft may be the beginning of an API key, and returns the
+/// last key read. A console gives a paste as single keys, and nothing of a key
+/// is drawn or saved before the whole of it is known.
+fn whole_key(reader: &mut rune_term::input::KeyReader, key: KeyAction) -> KeyAction {
+    let mut last = key;
+    let mut line = reader.expanded_line();
+    let mut changed = std::time::Instant::now();
+    // Typing is reported as `Ignored`; any other key acts on what is there.
+    while last == KeyAction::Ignored && begins_like_token(line.trim()) {
+        let left = SETTLED.saturating_sub(changed.elapsed());
+        if left.is_zero() {
+            break;
+        }
+        // Nothing read is no sign of the end: the reader looks up sooner while
+        // characters come fast.
+        last = reader.poll_key(left).unwrap_or(last);
+        let now = reader.expanded_line();
+        if now != line {
+            line = now;
+            changed = std::time::Instant::now();
+        }
+    }
+    last
 }
 
 /// Keeps the draft as a message to send later and offers what it waits for: a
@@ -467,7 +555,9 @@ pub(super) fn hold_input(
         host.save_cleared(&reader.expanded_line());
     }
     reader.replace(&text);
-    host.setup.hold(reader.line(), literal);
+    if !host.setup.hold(reader.line(), literal) {
+        reader.forget();
+    }
     if !host.setup.is_connected() {
         host.setup.open(None);
     }
@@ -642,8 +732,10 @@ pub(super) fn meanwhile<T: Send + 'static>(
             Some(KeyAction::Escape | KeyAction::Cancel | KeyAction::Interrupt) => return Ok(None),
             Some(KeyAction::Suspend) => suspend_session(host, out)?,
             // A message finished while this runs is sent after it.
-            Some(KeyAction::Submit) if !reader.line().trim().is_empty() => {
-                host.setup.hold(reader.line(), false);
+            Some(KeyAction::Submit)
+                if !reader.line().trim().is_empty() && !host.setup.hold(reader.line(), false) =>
+            {
+                reader.forget();
             }
             _ => {}
         }
@@ -703,6 +795,9 @@ pub(super) fn connect(
     config: &Standing,
     named: &str,
 ) -> Result<After> {
+    if token_kind(named).is_some() {
+        return Ok(After::Card(Some(connect_flow::KEY_TOO_EARLY.to_owned())));
+    }
     let Some(entry) = connect_flow::resolve_choice(named) else {
         return Ok(After::Stay(vec![
             error_note(&connect_flow::unknown_provider(named)),
@@ -711,10 +806,14 @@ pub(super) fn connect(
     };
     *lock_value(&host.setup.card) = None;
     let name = entry.name;
+    let given = host.setup.take_key(entry);
     let Some((target, typed)) = target_for(host, reader, out, config, entry)? else {
         return Ok(After::Card(None));
     };
-    let first = first_key(reader, host, out, config, &target, typed)?;
+    let first = match given {
+        Some(key) => Some(key),
+        None => first_key(reader, host, out, config, &target, typed)?,
+    };
     let asked = ask_until_answered(reader, host, out, config, entry, &target, first)?;
     let (key, answer) = match asked {
         Ok(found) => found,
@@ -736,6 +835,8 @@ pub(super) fn connect(
                 check: &|value| {
                     if value.is_empty() {
                         Err("type a model id".to_owned())
+                    } else if token_kind(value).is_some() {
+                        Err(connect_flow::KEY_AS_MODEL.to_owned())
                     } else {
                         Ok(value.to_owned())
                     }
@@ -1011,6 +1112,10 @@ fn number_flow(
     let entry = if let Some(named) = named {
         connect_flow::resolve_choice(named).ok_or_else(|| connect_flow::unknown_provider(named))?
     } else {
+        if let Some(problem) = lock_value(&host.setup.problem).take() {
+            println!();
+            println!("{problem}");
+        }
         let ready = provider_setup::ready_connections(&config.paths);
         loop {
             match connect_flow::pick(&ready, answers) {

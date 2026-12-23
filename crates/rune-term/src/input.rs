@@ -731,6 +731,11 @@ impl KeyReader {
         self.composer.clear();
     }
 
+    /// Clears a line that must not be seen again, not by undoing either.
+    pub fn forget(&mut self) {
+        self.composer.forget();
+    }
+
     /// Replaces the line with the previous entry of a prompt history.
     ///
     /// The entries are supplied by the caller rather than held here, because

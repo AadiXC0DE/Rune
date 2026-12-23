@@ -221,6 +221,11 @@ fn take_row(console: &mut ConPty, target: &str) {
     panic!("never reached {target}");
 }
 
+/// A text of the shape of a real key, built here so that none stands in the file.
+fn key_like(prefix: &str) -> String {
+    format!("{prefix}{}", "k3Vx9Qm2Tz7Lp4Wb8Rn5".repeat(3))
+}
+
 #[test]
 fn a_refused_key_is_asked_for_again_and_never_becomes_the_model() {
     let service = Service::start();
@@ -333,6 +338,77 @@ fn a_typed_address_gets_the_openai_key_only_after_a_yes() {
             service.keys()
         );
     }
+}
+
+#[test]
+fn a_key_given_as_a_message_is_offered_to_its_provider_and_nowhere_else() {
+    // Offline, so the made-up key goes nowhere.
+    let home = Home::new("offline = true\n");
+    let key = key_like("sk-ant-api03-");
+    let mut console = home.spawn(&[], &[]);
+    expect(&mut console, "connect a model provider to start");
+    console.write(key.as_bytes()).expect("paste");
+    let screen = expect(&mut console, "enter connects anthropic with it");
+    assert!(
+        screen.contains("> anthropic   with the key you gave"),
+        "{screen}"
+    );
+    assert!(screen.contains("not connected"), "{screen}");
+    // Escape forgets it: the same row asks for a key again.
+    console.write(b"\x1b").expect("escape");
+    console
+        .wait_until("the card to be gone", WAIT, |screen| {
+            !screen.contains("esc not now")
+        })
+        .unwrap_or_else(|message| panic!("{message}"));
+    submit(&mut console, "/connect anthropic");
+    expect(&mut console, "paste your API key for anthropic");
+    console.write(b"\x1b").expect("escape");
+    expect(&mut console, "esc not now");
+    assert_eq!(home.holding(&key), Vec::<String>::new());
+
+    console.write(key.as_bytes()).expect("paste");
+    expect(&mut console, "enter connects anthropic with it");
+    enter(&mut console);
+    expect(&mut console, "this session uses claude-sonnet-5-6");
+    submit(&mut console, "/quit");
+    assert_eq!(console.wait_exit(WAIT), Some(0));
+    assert_eq!(home.holding(&key), ["credentials.json"]);
+    assert!(!console.transcript().contains(&key[..30]), "it was drawn");
+}
+
+#[test]
+fn a_key_nobody_can_be_named_for_is_not_the_first_message() {
+    let service = Service::start();
+    let home = Home::new("");
+    let key = key_like("sk-");
+    let mut console = home.spawn(&[], &[]);
+    expect(&mut console, "connect a model provider to start");
+    console.write(key.as_bytes()).expect("paste");
+    let screen = expect(&mut console, "choose its provider, then paste it there");
+    assert!(!screen.contains("your message is kept"), "{screen}");
+    submit(&mut console, "what is this?");
+    expect(&mut console, "your message is kept");
+    take_row(&mut console, "more");
+    console
+        .wait_until("the rest of the list", WAIT, |screen| {
+            !screen.contains("every other provider")
+        })
+        .unwrap_or_else(|message| panic!("{message}"));
+    take_row(&mut console, "chat_completions");
+    expect(&mut console, "address of the service");
+    submit(&mut console, &service.url());
+    expect(&mut console, "paste your API key");
+    give_key(&mut console, GOOD_KEY);
+    expect(&mut console, "HOUSE-ANSWER");
+    let seen = service.seen.lock().expect("seen").clone();
+    assert!(
+        seen.iter()
+            .all(|(sent, body)| *sent == GOOD_KEY && !body.contains(&key)),
+        "{seen:?}"
+    );
+    assert_eq!(home.holding(&key), Vec::<String>::new());
+    assert!(!console.transcript().contains(&key[..30]), "it was drawn");
 }
 
 #[test]

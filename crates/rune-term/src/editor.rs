@@ -586,6 +586,13 @@ impl Composer {
         }
     }
 
+    /// Clears the line for good: undoing does not bring it back.
+    pub fn forget(&mut self) {
+        self.clear();
+        self.undo.clear();
+        self.redo.clear();
+    }
+
     /// Removes the cluster before the cursor, or the whole chip marker it
     /// ends.
     pub fn delete_back(&mut self) -> bool {

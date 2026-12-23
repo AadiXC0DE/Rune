@@ -643,8 +643,9 @@ fn converse(live: Live) -> Result<Ended> {
                 Input::parse(&line)
             };
             if !host.can_send() && setup::needs_connection(&input) {
-                if let Input::Prompt(text) = &input {
-                    host.setup.hold(text, true);
+                if let Input::Prompt(text) = &input
+                    && host.setup.hold(text, true)
+                {
                     host.show(&transcript::append_lines(&transcript::accessible_lines(&[
                         Entry::notice("your message is kept until a provider is connected"),
                     ])));

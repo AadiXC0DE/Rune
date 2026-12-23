@@ -112,7 +112,7 @@ impl SessionHost {
     }
 
     /// Forgets the saved draft: it was sent, or the session is ending.
-    fn clear_draft(&self) {
+    pub(super) fn clear_draft(&self) {
         if let Some(autosave) = lock_value(&self.drafts.autosave).as_mut() {
             autosave.clear();
         }

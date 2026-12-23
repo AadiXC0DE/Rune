@@ -145,6 +145,16 @@ fn a_typed_address_gets_the_openai_key_only_after_a_yes() {
 }
 
 #[test]
+fn a_key_given_as_a_message_is_not_kept_shown_or_sent() {
+    scenario("early-key");
+}
+
+#[test]
+fn a_key_given_as_a_line_is_not_kept_or_sent() {
+    scenario("early-key-lines");
+}
+
+#[test]
 fn the_numbered_questions_start_by_themselves_and_keep_a_message() {
     scenario("accessible");
 }

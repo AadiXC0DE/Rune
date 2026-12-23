@@ -971,3 +971,19 @@ fn an_address_on_this_machine_needs_no_scheme() {
         home.config()
     );
 }
+
+#[test]
+fn a_key_given_where_a_provider_is_asked_for_is_not_repeated() {
+    let home = Home::new();
+    // Built here, so that nothing of a key's shape stands in this file.
+    let key = format!("sk-{}", "k3Vx9Qm2Tz7Lp4Wb8Rn5".repeat(2));
+    let output = connect_with(&home, &[], &[], &format!("{key}\n"));
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let shown = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        stderr(&output)
+    );
+    assert!(shown.contains("That looks like an API key"), "{shown}");
+    assert!(!shown.contains(&key), "{shown}");
+}

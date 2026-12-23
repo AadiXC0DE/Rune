@@ -17,6 +17,7 @@ use std::time::Duration;
 use rune_core::config::{Layer, Settings};
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::Paths;
+use rune_core::secrets::token_kind;
 use rune_net::chatgpt::USAGE_PAGE;
 use rune_net::providers::{self, CredentialKind, KnownProvider};
 
@@ -134,6 +135,9 @@ pub enum Picked {
     Nothing,
 }
 
+/// Said to a key given where a provider is asked for.
+pub const KEY_TOO_EARLY: &str = "That looks like an API key, so it was not kept or sent. Choose its provider first; the key is asked for after that.";
+
 /// The answer that shows every provider.
 const MORE: &str = "more";
 
@@ -197,6 +201,12 @@ pub fn pick(ready: &[Ready], answers: &mut dyn Answers) -> Result<Picked> {
             (Some(answer), _) if answer.eq_ignore_ascii_case(MORE) => {
                 println!();
                 println!("{}", providers::render_choices());
+                println!();
+                continue;
+            }
+            (Some(answer), _) if token_kind(answer).is_some() => {
+                println!();
+                println!("{KEY_TOO_EARLY}");
                 println!();
                 continue;
             }
@@ -848,6 +858,9 @@ pub fn establish(
             if id.is_empty() {
                 return Err(no_model(name, &why));
             }
+            if token_kind(&id).is_some() {
+                return Err(no_model(name, KEY_AS_MODEL));
+            }
             (Some(id), None)
         }
         (Choice::Unknown(why), _) => return Err(no_model(name, &why)),
@@ -870,6 +883,9 @@ pub fn establish(
         checked,
     })
 }
+
+/// Said to a key given where a model is asked for.
+pub const KEY_AS_MODEL: &str = "that looks like an API key, not the id of a model";
 
 /// The variables a key is stored in place of.
 ///

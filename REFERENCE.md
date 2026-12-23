@@ -271,6 +271,9 @@ without one and shows a list of providers under the prompt:
 - What you type meanwhile goes into the draft. A message you send before there is a
   provider is kept there and is sent once you are connected. Commands such as `/help`
   and `/theme` work without a provider.
+- An API key typed or pasted there is not a message: it is taken out of the draft, and
+  is not shown, saved or sent. If only one provider issues keys of that kind, the list
+  offers it with the key, and Enter connects it. Escape forgets the key.
 - Escape puts the list away and leaves the prompt. `/connect`, or sending a message,
   brings it back.
 

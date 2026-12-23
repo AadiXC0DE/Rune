@@ -448,6 +448,21 @@ pub fn lookup(name: &str) -> Option<&'static KnownProvider> {
         .find(|entry| entry.name == wanted || aliases(entry.name).contains(&wanted.as_str()))
 }
 
+/// Returns the provider that issues keys of a kind
+/// [`rune_core::secrets::token_kind`] names, where only one does.
+#[must_use]
+pub fn issuer(kind: &str) -> Option<&'static KnownProvider> {
+    lookup(match kind {
+        "Anthropic key" => "anthropic",
+        "OpenAI key" => "openai",
+        "OpenRouter key" => "openrouter",
+        "Google API key" => "gemini",
+        "Groq key" => "groq",
+        "xAI key" => "xai",
+        _ => return None,
+    })
+}
+
 /// Returns the other names a provider answers to.
 ///
 /// Present because the provider identity accepts several spellings, and a user

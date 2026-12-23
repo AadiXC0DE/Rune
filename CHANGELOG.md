@@ -593,6 +593,9 @@ background, and secrets Rune recognizes are masked before a model sees them.
 - `OPENAI_API_KEY` was sent to any address you typed. Rune asks first, once per host, and a
   script says yes with `--key-env OPENAI_API_KEY`. A gateway that is configured already keeps
   working without a question.
+- An API key pasted into the prompt before a provider was connected was shown, saved as a
+  draft and sent as the first message. It is taken out, and Enter connects the provider it
+  belongs to when there is only one.
 - Without a network the session said `provider error` for a while and then `io: No such host
   is known. (os error 11001)`. From the first retry on it now says `cannot reach
   api.example.com`, in `rune ask` and editors too. A host name that is not found counts as a
