@@ -1833,7 +1833,9 @@ them. What a ChatGPT plan covers is said to be covered, and `plan_requests` coun
 spend limit for the session, and `session_spend_cents` in `[limits]` sets one
 for every session: once the turns run so far reach it, the next request is
 refused with `limit_exceeded` until the limit is raised, removed with
-`/budget off`, or a new session starts. The turn that crosses the limit finishes,
+`/budget off`, or `/new` starts a session. `/rewind`, `/fork` and `/resume` take what
+was spent along: the limit counts the sessions reached that way together, while
+`/cost` shows the one on screen. The turn that crosses the limit finishes,
 but a subagent in it stops. An editor session is held to `session_spend_cents` as
 well, checked before each request; the prompt that reaches it ends with that error.
 

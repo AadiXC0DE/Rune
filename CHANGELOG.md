@@ -387,6 +387,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
   each of its requests; one could go three times over it. A subagent on a model of its
   own is priced as that model. Requests of subagents were missing from a session's cost, and
   switching models with the model key or an agent profile lost the new model's prices.
+- After a rewind or `/resume`, `session_spend_cents` and `/budget` forgot what had been
+  spent, so a limit could be passed again and again. It now counts the sessions you reach
+  that way together. After `/new` it starts again, as its message says; it went on refusing.
+  `/cost` shows the session on screen, with the price of what is left after a rewind.
 - An answer to `/btw` that arrives after the session moved to another provider is
   counted and priced at the provider that gave it, not at the new one.
 

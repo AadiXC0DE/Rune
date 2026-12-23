@@ -530,7 +530,9 @@ impl Sessions {
     ) -> Result<()> {
         let key: SessionId = id.parse()?;
         let additional_roots = effective_roots(defaults, additional_roots);
-        self.entries.remove(key.as_str());
+        // What it has cost here still counts against the limit.
+        let held = self.entries.remove(key.as_str());
+        let spent = held.map(|held| held.spent).unwrap_or_default();
         let store = SessionStore::open(&self.paths.session_dir(&key))?;
         let state = store.read()?;
         let mut config = defaults.config.clone();
@@ -567,7 +569,7 @@ impl Sessions {
                 host_tools: Arc::default(),
                 images: Arc::default(),
                 turn: latest_turn(&state.events),
-                spent: Arc::default(),
+                spent,
                 reopened: latest_turn(&state.events) > 0,
                 cache_key: Arc::default(),
                 earlier: Arc::default(),

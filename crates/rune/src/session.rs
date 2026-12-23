@@ -53,6 +53,7 @@ mod model_picker;
 mod plan_sign_in;
 mod reconnect;
 mod setup;
+mod spending;
 
 pub use setup::{can_open_unconnected, prepare_unconnected};
 
@@ -731,6 +732,8 @@ struct SessionHost {
     main_usage: crate::helper_usage::MainUsage,
     /// What this session has spent, for `/cost`.
     totals: Mutex<Totals>,
+    /// The same money as a limit counts it.
+    spending: Mutex<spending::Spending>,
     /// The bytes each file held before this session first wrote to it, for
     /// `/undo`.
     ///
@@ -2809,6 +2812,7 @@ impl SessionHost {
     /// Borrowed from live state rather than collected at the start, so a status
     /// line read after `/model` names the model now in effect.
     fn info<'a>(&'a self, provider: &'a str, endpoint: &'a str) -> SessionInfo<'a> {
+        let counted = self.counted();
         SessionInfo {
             model: self.model_name(),
             provider,
@@ -2833,6 +2837,7 @@ impl SessionHost {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone(),
             spend_limit: self.spend_limit.lock().ok().and_then(|limit| *limit),
+            counted,
         }
     }
 
@@ -2909,6 +2914,9 @@ impl SessionHost {
             usage,
             cost,
         );
+        lock_value(&self.spending)
+            .tally(&self.session_id_name())
+            .add(provider.as_str(), model, usage, cost);
         if let Some(paths) = &self.usage_paths
             && let Err(error) = crate::helper_usage::append_to_ledger(
                 paths, provider, kind, model, usage, requests, cost,
@@ -2926,6 +2934,7 @@ impl SessionHost {
             self.charge(kind, &model, &usage, 1);
         }
         lock_value(&self.totals).settle(&self.prices);
+        lock_value(&self.spending).settle(&self.prices);
     }
 
     /// The provider requests go to now.
@@ -2936,6 +2945,17 @@ impl SessionHost {
     /// Returns what the session has cost, as far as it is known.
     fn spend(&self) -> Cost {
         lock_value(&self.totals).cost()
+    }
+
+    /// Returns what counts against the spending limit: what this process spent
+    /// since it started or since `/new`, whichever sessions it was in. What a
+    /// session on screen cost before that is not known.
+    fn counted(&self) -> Cost {
+        let earlier = lock_value(&self.totals).earlier;
+        lock_value(&self.spending).counted().plus(Cost {
+            unpriced: earlier,
+            ..Cost::default()
+        })
     }
 
     /// Records a path for `@` ranking, when it lies in the workspace.
@@ -4823,7 +4843,7 @@ impl SessionHost {
     fn check_spend_with(&self, unsettled: u64) -> Result<()> {
         self.absorb_helper_usage();
         let limit = self.spend_limit.lock().ok().and_then(|limit| *limit);
-        let spent = match self.spend().known {
+        let spent = match self.counted().known {
             None if unsettled == 0 => None,
             spent => Some(spent.unwrap_or_default().saturating_add(unsettled)),
         };
@@ -5516,6 +5536,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         helper_usage: config.helper_usage.clone(),
         main_usage: crate::helper_usage::MainUsage::default(),
         totals: Mutex::new(initial_totals),
+        spending: Mutex::default(),
         undo: Mutex::new(resumed_undo),
         checkpoints,
         checkpoint_waited: std::sync::atomic::AtomicU64::new(0),
@@ -6049,6 +6070,12 @@ fn converse(live: Live) -> Result<Ended> {
                         let fresh = Recorder::create(&config.paths, &id)?;
                         fresh.set_workspace(&config.workspace)?;
                         host.settle_checkpoints();
+                        host.absorb_helper_usage();
+                        lock_value(&host.spending).begin(
+                            &host.session_id_name(),
+                            lock_value(&recorder).turn_number(),
+                            &std::mem::take(&mut *lock_value(&host.totals)),
+                        );
                         *recorder
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner) = fresh;
@@ -6097,8 +6124,15 @@ fn converse(live: Live) -> Result<Ended> {
                         });
                         match forked {
                             Ok((id, opened)) => {
+                                let turns = opened.turn_number();
                                 *current = opened;
                                 drop(current);
+                                lock_value(&host.spending).open(
+                                    (source.as_str(), turns),
+                                    &lock_value(&host.totals),
+                                    (id.as_str(), turns),
+                                    true,
+                                );
                                 host.follow_session(&config.paths, &id, true);
                                 note(format!(
                                     "forked into session {id}; session {source} is unchanged"
@@ -6746,6 +6780,8 @@ fn converse(live: Live) -> Result<Ended> {
                     recorder.begin_turn()?;
                     recorder.current_turn()
                 };
+                let totals = lock_value(&host.totals).clone();
+                lock_value(&host.spending).turn_begins(turn_number, totals);
                 if let Some(checkpoints) = &host.checkpoints {
                     checkpoints.turn_started(turn_number);
                 }
@@ -12706,6 +12742,7 @@ fn render_cost(info: &SessionInfo<'_>) -> String {
         }
     }
     if let Some(limit) = info.spend_limit {
+        let cost = info.counted;
         let left = limit.saturating_sub(cost.known.unwrap_or(0));
         let _ = writeln!(
             out,
@@ -13161,7 +13198,7 @@ fn spent_words(cost: Cost) -> String {
 const BUDGET_AND_PLAN: &str = "the budget does not apply to requests that your ChatGPT plan covers";
 
 fn set_budget(host: &SessionHost, requested: Option<&str>) -> String {
-    let mut spent = spent_words(host.spend());
+    let mut spent = spent_words(host.counted());
     if rune_net::chatgpt::is_plan(host.provider_name()) {
         spent = format!("{spent}; {BUDGET_AND_PLAN}");
     }
@@ -15238,6 +15275,8 @@ struct SessionInfo<'a> {
     totals: Totals,
     /// The spend at which requests stop, in millionths of a dollar, when set.
     spend_limit: Option<u64>,
+    /// What counts against that limit.
+    counted: Cost,
 }
 
 /// Shown when `/resume` has no terminal to draw a picker on.
@@ -15295,7 +15334,15 @@ fn adopt_session(
     same_files: bool,
 ) -> Result<(Vec<Entry>, Option<String>)> {
     host.settle_checkpoints();
-    *lock_value(recorder) = loaded;
+    host.absorb_helper_usage();
+    let next = (key.as_str(), loaded.turn_number());
+    let left = std::mem::replace(&mut *lock_value(recorder), loaded).turn_number();
+    let known = lock_value(&host.spending).open(
+        (&host.session_id_name(), left),
+        &lock_value(&host.totals),
+        next,
+        same_files,
+    );
     resumed.freeze_pins();
     let results = attach_results(&mut resumed, paths, key);
     *history = resumed;
@@ -15306,7 +15353,7 @@ fn adopt_session(
     host.transcript_history_len
         .store(history.len(), std::sync::atomic::Ordering::Relaxed);
     lock_value(&host.transcript).clone_from(&entries);
-    *lock_value(&host.totals) = Totals::from_saved(state);
+    *lock_value(&host.totals) = known.unwrap_or_else(|| Totals::from_saved(state));
     host.follow_session(paths, key, same_files);
     host.leave_conversation(same_files);
     host.reopen_prefix(paths, key);
@@ -26758,13 +26805,11 @@ mod tests {
             "spend limit set to $0.050000; nothing spent yet"
         );
         assert!(host.check_spend().is_ok());
-        host.totals.lock().expect("totals").record(
-            None,
-            "p",
-            "m",
-            &rune_net::stream::Usage::default(),
-            Some(60_000),
-        );
+        let usage = rune_net::stream::Usage {
+            billed_micros: Some(60_000),
+            ..rune_net::stream::Usage::default()
+        };
+        host.charge(HelperKind::Main, "m", &usage, 1);
         let err = host.check_spend().expect_err("over the limit");
         assert_eq!(err.code(), ErrorCode::LimitExceeded);
         assert!(err.message().contains("$0.060000"), "{}", err.message());
@@ -27824,6 +27869,7 @@ mod tests {
             context_used: 0,
             context_source: None,
             context_limit: rune_net::catalog::DEFAULT_CONTEXT_WINDOW,
+            counted: totals.cost(),
             totals,
             spend_limit: None,
         }
@@ -29277,6 +29323,7 @@ mod tests {
             helper_usage: crate::helper_usage::HelperUsage::default(),
             main_usage: crate::helper_usage::MainUsage::default(),
             totals: Mutex::new(Totals::default()),
+            spending: Mutex::default(),
             undo: Mutex::new(BTreeMap::new()),
             checkpoints: None,
             checkpoint_waited: std::sync::atomic::AtomicU64::new(0),
