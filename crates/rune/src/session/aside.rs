@@ -22,6 +22,7 @@ use rune_session::usage::HelperKind;
 use rune_term::transcript::{self, Entry};
 
 use super::compaction::request_estimate;
+use super::line::{Conversation, Keys};
 use super::screen::RowKind;
 use super::text::error_note;
 use super::{SessionHost, lock_value};
@@ -81,6 +82,26 @@ pub(super) struct Aside {
     endpoint: Endpoint,
     dialect: Box<dyn Provider>,
     timeouts: rune_net::transport::RequestTimeouts,
+}
+
+impl Conversation<'_> {
+    /// Asks `question` on the side; without keys to serve, its answer is waited
+    /// for.
+    pub(super) fn aside(&self, question: &str, keys: &mut Keys<'_>, note: &mut dyn FnMut(String)) {
+        let host = self.host;
+        match prepare(host, Some(self.history), question) {
+            Err(err) => note(error_note(&err)),
+            Ok(asked) if keys.reader.is_active() => {
+                asked.send(&host.asides);
+                note(ASKING.to_owned());
+            }
+            Ok(asked) => {
+                for entry in host.aside_entries(asked.ask()) {
+                    note(format!("{}\n", entry.text));
+                }
+            }
+        }
+    }
 }
 
 /// Prepares a question on `history`, or on the running turn's last request.

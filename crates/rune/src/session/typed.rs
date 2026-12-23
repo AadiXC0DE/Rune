@@ -2,13 +2,21 @@
 //! note.
 
 use std::fmt::Write as _;
+use std::io::Write as _;
 
 use camino::{Utf8Path, Utf8PathBuf};
+use rune_agent::history::History;
 use rune_agent::turn::{self, Event, Host};
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_policy::decision::Outcome;
+use rune_term::transcript::{self, Entry};
 use rune_tools::contract::{ExecutionContext, ToolOutput};
 
+use super::commands::Step;
+use super::line::{Conversation, Keys};
+use super::pickers::confirm_choice;
+use super::screen::{LockedSink, flush_lines};
+use super::turns::{close_turn, run_accessible, run_steerable};
 use super::{SessionHost, lock_value};
 
 impl SessionHost {
@@ -80,6 +88,103 @@ impl SessionHost {
 
 /// Output bytes of a command the user ran that the next prompt carries.
 const USER_SHELL_TAIL_BYTES: usize = 4_096;
+
+impl Conversation<'_> {
+    /// Runs a command the user typed; with `carry` the model reads what it said.
+    pub(super) fn shell_line(
+        &mut self,
+        command: &str,
+        carry: bool,
+        sink: &mut LockedSink,
+        keys: &mut Keys<'_>,
+    ) -> Result<Step> {
+        let host = self.host;
+        if command.is_empty() {
+            let usage = if carry {
+                "usage: !<command>"
+            } else {
+                "usage: !!<command>"
+            };
+            flush_lines(host, sink, &[String::from(usage)])?;
+            return Ok(Step::Continue);
+        }
+        let shown = format!("{} {command}", if carry { "!" } else { "!!" });
+        let echo = host.echo_rows(&shown);
+        let (prompt_row, caret) = host.idle_prompt();
+        let painted = host.paint(&echo, None, &prompt_row, &[], caret)?;
+        sink.write_all(&painted)?;
+        sink.flush()?;
+        host.transcript
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(Entry::user(shown));
+        let job = |_: &mut History| {
+            host.run_user_shell(command, carry);
+            Ok(())
+        };
+        let steered = if let Some(input) = keys.lines.as_deref_mut() {
+            run_accessible(self.history, host, input, job)
+        } else {
+            run_steerable(self.history, host, keys.reader, keys.gesture, None, job)
+        };
+        host.clear_events();
+        let mut lines: Vec<String> = steered.diagnostic.into_iter().collect();
+        if let Err(err) = &steered.outcome {
+            lines.push(err.message().to_owned());
+        }
+        close_turn(
+            host,
+            sink,
+            keys.reader,
+            &lines,
+            None,
+            &steered.unsent,
+            steered.interrupted || steered.failed,
+        )?;
+        Ok(Step::Continue)
+    }
+
+    /// Adds a note to the project's instruction file, once the user agrees.
+    pub(super) fn note_line(
+        &mut self,
+        note: &str,
+        sink: &mut LockedSink,
+        keys: &mut Keys<'_>,
+    ) -> Result<Step> {
+        let (host, config) = (self.host, self.config);
+        if note.is_empty() {
+            flush_lines(host, sink, &[String::from("usage: # <note>")])?;
+            return Ok(Step::Continue);
+        }
+        flush_lines(host, sink, &[format!("add to AGENTS.md: - {note}")])?;
+        let question = "add to AGENTS.md? y/n";
+        let confirmed = if let Some(input) = keys.lines.as_deref_mut() {
+            host.show(&transcript::append_lines(&transcript::accessible_lines(&[
+                Entry::notice(question),
+            ])));
+            input.next_line()?.is_some_and(|line| {
+                let line = line.trim();
+                line.eq_ignore_ascii_case("y") || line.eq_ignore_ascii_case("yes")
+            })
+        } else {
+            confirm_choice(keys.reader, host, &sink.stream, question)?
+        };
+        let reply = if confirmed {
+            match append_memory_note(&config.workspace, note) {
+                Ok(path) => {
+                    host.queue_update(format!("The user added a note to AGENTS.md: {note}"));
+                    lock_value(&host.prefix.watched).refresh(&path);
+                    String::from("added to AGENTS.md")
+                }
+                Err(err) => err.message().to_owned(),
+            }
+        } else {
+            String::from("AGENTS.md unchanged")
+        };
+        flush_lines(host, sink, &[reply])?;
+        Ok(Step::Continue)
+    }
+}
 
 /// Describes a command the user ran for the model: the command, the end of
 /// what it printed, and how it exited.

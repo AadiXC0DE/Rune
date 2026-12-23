@@ -3,11 +3,13 @@
 
 use rune_core::error::Result;
 
-use super::SessionHost;
+use super::line::{Conversation, Keys};
 use super::pickers::{confirm_choice, pick_index};
-use super::screen::LiveSink;
-use super::text::first_line_cut;
+use super::saved::{adopt_session, open_saved};
+use super::screen::{LiveSink, LockedSink};
+use super::text::{error_note, first_line_cut};
 use super::undo::no_checkpoint;
+use super::{SessionHost, lock_value};
 use crate::checkpoint::{OUTSIDE_CHANGES, error_lines, outside_change_lines};
 use crate::session_log;
 
@@ -77,6 +79,130 @@ pub(super) struct RewindAsk {
     conversation: bool,
     files: bool,
     confirmed: bool,
+}
+
+impl Conversation<'_> {
+    /// `/rewind`: goes back to before a message, in a copy of this session.
+    pub(super) fn rewind(
+        &mut self,
+        asked: &str,
+        sink: &mut LockedSink,
+        keys: &mut Keys<'_>,
+        note: &mut dyn FnMut(String),
+    ) -> Result<()> {
+        let (host, config, recorder) = (self.host, self.config, self.recorder);
+        // What the last turn did to the files is about to be told.
+        host.settle_checkpoints();
+        let listed = session_log::user_messages(&lock_value(recorder));
+        let chosen = match listed {
+            Err(err) => {
+                note(format!("could not rewind: {}", error_note(&err)));
+                None
+            }
+            Ok(messages) if messages.is_empty() => {
+                note(NOTHING_TO_REWIND.to_owned());
+                None
+            }
+            Ok(messages) => match parse_rewind(asked) {
+                Err(usage) => {
+                    note(usage);
+                    None
+                }
+                Ok(Some(asked)) => named_rewind(host, &messages, asked),
+                Ok(None) if !keys.reader.is_active() => {
+                    note(rewind_list(host, &messages).join("\n"));
+                    None
+                }
+                Ok(None) => choose_rewind(keys.reader, host, &sink.stream, &messages)?,
+            },
+        };
+        let fork = |index: usize| {
+            lock_value(recorder)
+                .fork_before(&config.paths, index)
+                .map_err(|err| error_note(&err))
+        };
+        // Made before any file goes back, so that the files stay
+        // when the conversation cannot follow them.
+        let mut forked = None;
+        if let Some(choice) = &chosen
+            && let Some(turn) = choice.files_turn
+            && !restore_for_rewind(
+                keys.reader,
+                host,
+                &sink.stream,
+                turn,
+                choice.asked,
+                &mut || {
+                    forked = choice.conversation.map(|_| fork(choice.index));
+                    !matches!(forked, Some(Err(_)))
+                },
+            )?
+        {
+            match forked {
+                Some(Err(err)) => {
+                    host.commit_lines(&[format!("could not rewind: {err}")]);
+                }
+                Some(Ok(id)) => {
+                    let _ = std::fs::remove_dir_all(config.paths.session_dir(&id));
+                }
+                None => {}
+            }
+            return Ok(());
+        }
+        if chosen.is_some() {
+            host.hint_used(crate::hints::Hint::Rewind);
+        }
+        if let Some(RewindChoice {
+            index,
+            text,
+            conversation: Some(action),
+            files_turn,
+            ..
+        }) = chosen
+        {
+            let original = host.session_id_name();
+            let forked = forked
+                .unwrap_or_else(|| fork(index))
+                .and_then(|id| open_saved(&config.paths, id.as_str()));
+            match forked {
+                Err(err) => note(format!("could not rewind: {err}")),
+                Ok((key, loaded, resumed, state)) => {
+                    loaded.set_workspace(&config.workspace)?;
+                    let (_, results) = adopt_session(
+                        host,
+                        recorder,
+                        self.history,
+                        &config.paths,
+                        &key,
+                        loaded,
+                        resumed,
+                        &state,
+                        true,
+                    )?;
+                    *self.is_first_prompt = false;
+                    if let Some(notice) = results {
+                        note(format!("{notice}\n"));
+                    }
+                    match action {
+                        RewindAction::Edit => keys.reader.replace(&text),
+                        RewindAction::Fork => keys.reader.clear(),
+                    }
+                    let files = if files_turn.is_some() {
+                        ", and /redo there brings the files back"
+                    } else {
+                        ""
+                    };
+                    note(format!(
+                        "forked into session {key} before that message; /resume {original} returns{files}"
+                    ));
+                    if !keys.reader.is_active() {
+                        note(format!("\nthat message was:\n{text}"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Reads the arguments of `/rewind`; `None` when there are none.

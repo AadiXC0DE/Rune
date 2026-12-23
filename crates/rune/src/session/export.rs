@@ -6,8 +6,59 @@ use camino::Utf8Path;
 use rune_agent::history::History;
 use rune_core::error::Result;
 
-use super::SessionHost;
+use super::line::Conversation;
 use super::text::error_note;
+use super::{SessionHost, lock_value};
+
+impl Conversation<'_> {
+    /// `/copy`: puts a reply, a block of code or the whole conversation on the
+    /// clipboard, and says what happened.
+    pub(super) fn copy(&self, arguments: &str) -> String {
+        let (host, recorder) = (self.host, self.recorder);
+        // The reply is read from the conversation rather than
+        // from the screen, because what is on screen has been
+        // wrapped and styled and is no longer the text.
+        let title = recorder
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .title();
+        copy_command(host, arguments, last_reply(self.history), || {
+            let written = lock_value(recorder).conversation()?;
+            Ok(export_markdown(
+                title.as_deref(),
+                &host.session_id_name(),
+                written.turns(),
+            ))
+        })
+    }
+
+    /// `/export`: writes the conversation to a file, and says where.
+    pub(super) fn export(&self, arguments: &str) -> String {
+        let (host, config, recorder) = (self.host, self.config, self.recorder);
+        let recorder = recorder
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        export_command(
+            arguments,
+            &config.workspace,
+            &host.session_id_name(),
+            |format| match format {
+                ExportFormat::Markdown => Ok(export_markdown(
+                    recorder.title().as_deref(),
+                    &host.session_id_name(),
+                    recorder.conversation()?.turns(),
+                )
+                .into_bytes()),
+                ExportFormat::Html => recorder.export_html().map(String::into_bytes),
+                ExportFormat::Jsonl => {
+                    let mut bytes = Vec::new();
+                    recorder.export_jsonl(&mut bytes)?;
+                    Ok(bytes)
+                }
+            },
+        )
+    }
+}
 
 /// Returns the model's most recent reply, as plain text.
 ///

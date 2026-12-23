@@ -8,6 +8,7 @@ use rune_core::config::{PermissionMode, Settings};
 use rune_core::error::{ErrorCode, RuneError};
 use rune_policy::rules::RuleSet;
 
+use super::line::{Conversation, Keys};
 use super::{SessionHost, lock_value};
 
 impl SessionHost {
@@ -69,6 +70,32 @@ impl SessionHost {
             .mode
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl Conversation<'_> {
+    /// `/plan`: turns plan mode on, with a first task in the draft, or off.
+    pub(super) fn plan_mode(
+        &self,
+        argument: Option<String>,
+        keys: &mut Keys<'_>,
+        note: &mut dyn FnMut(String),
+    ) {
+        let host = self.host;
+        let leave = argument.as_deref() == Some("off");
+        host.planning
+            .store(!leave, std::sync::atomic::Ordering::Relaxed);
+        if leave {
+            note("plan mode is off; changes and commands may run again".to_owned());
+        } else {
+            note(
+                "plan mode is on: only reads and plan updates run; /plan off to act on the plan"
+                    .to_owned(),
+            );
+            if let Some(task) = argument {
+                keys.reader.replace(&task);
+            }
+        }
     }
 }
 

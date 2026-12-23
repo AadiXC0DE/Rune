@@ -1,21 +1,33 @@
 //! Slash commands: what each one asks for, and which may run during a turn.
 
+use std::io::Write as _;
+
 use camino::Utf8Path;
 use rune_core::error::Result;
 use rune_core::paths::Paths;
-use rune_term::transcript;
+use rune_term::transcript::{self, Entry};
 
 use super::background::task_list;
-use super::costs::render_cost;
+use super::compaction::{compact_history, preview_compaction};
+use super::completing::expand_into_draft;
+use super::composer::attach_image_command;
+use super::context_meter::context_view;
+use super::costs::{render_cost, set_budget};
 use super::export::{copy_command, no_conversation};
+use super::line::{Conversation, Keys};
 use super::models::set_effort;
 use super::permissions::{set_network, set_permissions};
+use super::pickers::confirm_choice;
+use super::profile::set_agent;
 use super::screen::{LockedSink, flush_lines};
+use super::servers::{mcp_command, mcp_login};
 use super::status::{SessionInfo, render_settings, render_status, set_statusline};
 use super::text::{error_note, output_lines};
 use super::theme::{set_theme_named, theme_names};
 use super::undo::diff_entries;
-use super::{SessionHost, aside, lock_value};
+use super::viewer::view_text;
+use super::warming::ends_warming;
+use super::{SessionHost, aside, lock_value, model_picker};
 use crate::checkpoint::RestoreAsk;
 use crate::session_log;
 
@@ -46,6 +58,387 @@ pub(super) enum TurnCommandKind {
     Later,
     /// Not a command name, so the text is steering.
     Steer,
+}
+
+impl Conversation<'_> {
+    /// Runs a slash command.
+    pub(super) fn command(
+        &mut self,
+        name: &str,
+        arguments: &str,
+        sink: &mut LockedSink,
+        keys: &mut Keys<'_>,
+    ) -> Result<Step> {
+        let (host, config, recorder) = (self.host, self.config, self.recorder);
+        // Built here rather than captured, so the status a command
+        // reports is the state at the moment it runs.
+        host.absorb_helper_usage();
+        let info = host.info(&self.provider_name, &self.endpoint_url);
+        // Command output is buffered rather than written straight out,
+        // because it has to be committed through the renderer: text
+        // written directly lands at the caret, inside the region the
+        // session repaints, and the screen then shows a mix of the two.
+        let mut captured: Vec<u8> = Vec::new();
+        let handled = handle_command(
+            name,
+            arguments,
+            self.commands,
+            self.history_file.as_ref(),
+            &config.workspace,
+            &info,
+            &mut captured,
+        )?;
+        if name == "help" {
+            let _ = writeln!(
+                captured,
+                "\n{}",
+                rune_term::input::render_bindings_help(
+                    keys.reader.is_active(),
+                    keys.reader.keymap()
+                )
+            );
+            // A terminal reads it in the viewer instead of scrollback.
+            if keys.reader.is_active() && !host.accessible {
+                let text = String::from_utf8_lossy(&captured).trim_end().to_owned();
+                view_text(
+                    keys.reader,
+                    host,
+                    vec![Entry::notice("commands and keys"), Entry::notice(&text)],
+                )?;
+                return Ok(Step::Continue);
+            }
+        }
+        let mut note = |text: String| captured.extend_from_slice(text.as_bytes());
+        // A model chosen by a command belongs to the prompt right after
+        // it, so any other command in between drops it.
+        lock_value(&host.pending_model).take();
+        if ends_warming(&handled) {
+            host.stop_warming();
+        }
+        match handled {
+            Handled::Exit => return Ok(Step::Exit),
+            Handled::PickModel => return Ok(Step::PickModel),
+            Handled::Theme(None) => return Ok(Step::PickTheme),
+            Handled::Tasks => return Ok(Step::Tasks),
+            Handled::Theme(Some(name)) => {
+                note(set_theme_named(host, &config.paths, &name));
+            }
+            Handled::Copy(_) if host.accessible => {
+                note("accessible mode: copy the reply from terminal scrollback".to_owned());
+            }
+            Handled::Copy(arguments) => note(self.copy(&arguments)),
+            Handled::Diff(path) => match diff_entries(host, path.as_deref()) {
+                Ok(entries) if keys.reader.is_active() && !host.accessible => {
+                    view_text(keys.reader, host, entries)?;
+                }
+                Ok(entries) => {
+                    for entry in entries {
+                        note(format!("{}\n", entry.text));
+                    }
+                }
+                Err(line) => note(line),
+            },
+            Handled::Export(arguments) => note(self.export(&arguments)),
+            Handled::Retry => match host.failed_message() {
+                Some(text) => return Ok(Step::Retry(text)),
+                None => note("nothing to retry".to_owned()),
+            },
+            Handled::Connect(provider) => return Ok(Step::Connect(provider)),
+            Handled::Image(path) => note(attach_image_command(
+                host,
+                keys.reader,
+                &config.workspace,
+                &path,
+            )),
+            Handled::Init => {
+                let exists = config.workspace.join("AGENTS.md").exists();
+                let go = !exists
+                    || confirm_choice(
+                        keys.reader,
+                        host,
+                        &sink.stream,
+                        "AGENTS.md exists; ask the model to update it?",
+                    )?;
+                if go {
+                    *lock_value(&host.drafts.echo_as) = Some("/init".to_owned());
+                    return Ok(Step::Retry(INIT_PROMPT.to_owned()));
+                }
+                note("AGENTS.md left as it is".to_owned());
+            }
+            Handled::TerminalSetup if host.accessible => {
+                note("terminal setup needs the interactive terminal".to_owned());
+            }
+            Handled::TerminalSetup => self.terminal_setup(sink, keys, &mut note)?,
+            Handled::NewSession => self.start_new(&mut note)?,
+            Handled::Fork => self.fork(&mut note),
+            Handled::Rewind(asked) => self.rewind(&asked, sink, keys, &mut note)?,
+            Handled::Undo => return Ok(Step::Restore(RestoreAsk::Undo)),
+            Handled::UndoConfirm => return Ok(Step::Restore(RestoreAsk::UndoConfirm)),
+            Handled::Redo => return Ok(Step::Restore(RestoreAsk::Redo)),
+            Handled::RedoConfirm => return Ok(Step::Restore(RestoreAsk::RedoConfirm)),
+            Handled::UndoPreview => {
+                let lines = host
+                    .checkpoint_restore(RestoreAsk::Undo, true)
+                    .unwrap_or_else(|| host.preview_undo());
+                flush_lines(host, sink, &lines)?;
+                return Ok(Step::Continue);
+            }
+            Handled::Reload => {
+                host.rebuild_prefix();
+                self.history.freeze_pins();
+                host.forget_context();
+                note(
+                    "instructions reloaded; the next request rebuilds the cached prefix".to_owned(),
+                );
+            }
+            Handled::Context => {
+                for row in context_view(host, self.history)? {
+                    note(row);
+                    note("\n".to_owned());
+                }
+            }
+            Handled::Compact => {
+                // Handled here because this closure already mutably
+                // borrows the conversation, and a second borrower would
+                // not compile for the right reason.
+                return compact_history(
+                    host,
+                    self.history,
+                    sink,
+                    keys.reader,
+                    keys.gesture,
+                    match &mut keys.lines {
+                        Some(lines) => Some(&mut **lines),
+                        None => None,
+                    },
+                );
+            }
+            Handled::CompactPreview => {
+                return preview_compaction(host, self.history, sink);
+            }
+            Handled::Aside(None) => note(aside::USAGE.to_owned()),
+            Handled::Aside(Some(question)) => self.aside(&question, keys, &mut note),
+            Handled::Pin(constraint) => self.pin(constraint, &mut note)?,
+            Handled::Resume(requested) => self.resume(requested, sink, keys, &mut note)?,
+            Handled::Rename(title) => {
+                // The input loop and stream observer share one recorder;
+                // its lock serializes every write to the session log.
+                recorder
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .set_title(&session_log::derive_title(&title))?;
+                host.set_title_state("idle");
+                note(format!("renamed this session to {title}"));
+            }
+            Handled::Goal(request) => self.goal(request, &mut note)?,
+            // Without a connection there is nothing to set it on, and
+            // another provider's model needs the loop to move there.
+            Handled::SetModel(model)
+                if !host.setup.is_connected()
+                    || model_picker::is_elsewhere(host, config, &model) =>
+            {
+                return Ok(Step::UseModel(model));
+            }
+            Handled::SetModel(model) => {
+                // Named inline, so no listing describes it; a window no
+                // other source states leaves the one in force.
+                let resolved =
+                    crate::model_limits::resolve(&config.settings, &config.paths, &model, None);
+                host.set_model(&model, resolved.context_window, resolved.max_output);
+                lock_value(&host.model_vision).take();
+                note(format!("model set to {}", host.model_name()));
+            }
+            Handled::Effort(requested) => note(set_effort(host, requested.as_deref())),
+            Handled::Agent(requested) => note(set_agent(
+                host,
+                &config.settings,
+                &config.paths,
+                requested.as_deref(),
+            )),
+            Handled::Permissions(requested) => {
+                note(set_permissions(host, requested.as_deref()));
+            }
+            Handled::Budget(requested) => note(set_budget(host, requested.as_deref())),
+            Handled::Network(requested) => note(set_network(host, requested.as_deref())),
+            Handled::Mcp(Some(requested)) if requested.starts_with("login ") => {
+                let name = requested.trim_start_matches("login ").trim();
+                note(mcp_login(
+                    host,
+                    &config.settings,
+                    &config.paths,
+                    &config.workspace,
+                    name,
+                ));
+            }
+            Handled::Mcp(requested) => {
+                note(mcp_command(&host.mcp_panel, requested.as_deref()));
+            }
+            Handled::StatusLine(requested) => {
+                note(set_statusline(host, requested.as_deref()));
+            }
+            Handled::Plan(argument) => self.plan_mode(argument, keys, &mut note),
+            Handled::ClearHistory => {
+                // Forgetting is reported, because a silent success would
+                // leave the user unsure whether anything was removed.
+                match self.history_file.as_mut() {
+                    Some(history) => {
+                        let _ = history.clear();
+                        note("forgot every recorded prompt".to_owned());
+                    }
+                    None => note("no prompt history is available".to_owned()),
+                }
+            }
+            // Expanded text goes to the composer for review, never
+            // straight to the model: a template with a wrong argument
+            // should be visible before it is sent.
+            Handled::Expand { text, model } => {
+                self.expand(name, &text, model, keys, &mut note);
+            }
+            Handled::Continue => {}
+        }
+        let lines = output_lines(&captured);
+        flush_lines(host, sink, &lines)?;
+        Ok(Step::Continue)
+    }
+
+    /// `/terminal-setup`: shows what a terminal needs for its newline key, and
+    /// writes it once the user agrees.
+    fn terminal_setup(
+        &self,
+        sink: &mut LockedSink,
+        keys: &mut Keys<'_>,
+        note: &mut dyn FnMut(String),
+    ) -> Result<()> {
+        let host = self.host;
+        let setup = crate::terminal_setup::plan(
+            &host.caps,
+            rune_core::paths::home_directory().as_deref(),
+            crate::terminal_setup::Os::current(),
+        );
+        flush_lines(host, sink, &setup.lines())?;
+        if let crate::terminal_setup::Setup::Write { path, .. } = &setup {
+            let question = format!("write this to {path}?");
+            let reply = if confirm_choice(keys.reader, host, &sink.stream, &question)? {
+                crate::terminal_setup::apply(&setup).unwrap_or_else(|err| err.message().to_owned())
+            } else {
+                format!("left {path} unchanged")
+            };
+            note(reply);
+        }
+        Ok(())
+    }
+
+    /// `/pin`: adds a constraint that every shortened conversation keeps, or
+    /// lists them.
+    fn pin(&mut self, constraint: Option<String>, note: &mut dyn FnMut(String)) -> Result<()> {
+        let (host, recorder) = (self.host, self.recorder);
+        if let Some(constraint) = constraint {
+            let mut candidate = self.history.clone();
+            if candidate.pin_constraint(&constraint)? {
+                recorder
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .pin_constraint(&constraint)?;
+                *self.history = candidate;
+                host.queue_update(format!("Pinned constraint: {constraint}"));
+                host.forget_context();
+                host.estimate_context(self.history)?;
+            }
+        }
+        if self.history.pinned_constraints().is_empty() {
+            note("no pinned constraints; usage: /pin <constraint>".to_owned());
+        } else {
+            note(format!(
+                "pinned constraints:\n{}",
+                self.history.pinned_constraints().join("\n")
+            ));
+        }
+        Ok(())
+    }
+
+    /// `/goal`: sets the objective, or shows it.
+    fn goal(&self, request: Option<GoalRequest>, note: &mut dyn FnMut(String)) -> Result<()> {
+        let (host, recorder) = (self.host, self.recorder);
+        let mut recorder = recorder
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut refused = false;
+        if let Some(request) = request {
+            if let Some(objective) = &request.objective {
+                if let Some(budget) = request.budget {
+                    recorder.set_budgeted_objective(objective, budget)?;
+                } else {
+                    recorder.set_objective(objective)?;
+                }
+                host.queue_update(crate::ask::objective_update(objective));
+            }
+            refused = request.judge && recorder.objective().is_none();
+            host.goal_judge.store(
+                request.judge && !refused,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        if refused {
+            note(GOAL_JUDGE_USAGE.to_owned());
+        } else {
+            note(recorder.objective().map_or_else(
+                || "no active objective".to_owned(),
+                |objective| format!("active objective: {objective}"),
+            ));
+            if let Some((budget, tokens)) = recorder.objective_budget() {
+                note(format!(
+                    "\nobjective tokens: {tokens}/{budget}; {} remaining",
+                    budget.saturating_sub(tokens)
+                ));
+            }
+            if recorder.objective().is_some()
+                && host.goal_judge.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                note("\njudge: on".to_owned());
+            }
+        }
+        Ok(())
+    }
+
+    /// Puts what a command of the user's own expands to in the draft.
+    fn expand(
+        &self,
+        name: &str,
+        text: &str,
+        model: Option<String>,
+        keys: &mut Keys<'_>,
+        note: &mut dyn FnMut(String),
+    ) {
+        let host = self.host;
+        // Reported once per session, so a command used often
+        // does not repeat what it already said.
+        let ignored = self
+            .commands
+            .commands
+            .iter()
+            .find(|command| command.name == name)
+            .and_then(rune_context::commands::Command::ignored_notice);
+        if let Some(line) = ignored
+            && lock_value(&host.ignored_reported).insert(name.to_owned())
+        {
+            host.transcript
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(Entry::notice(&line));
+            note(format!("{line}\n"));
+        }
+        let active = keys.reader.is_active();
+        note(expand_into_draft(
+            keys.reader,
+            active,
+            name,
+            text,
+            model.as_deref(),
+        ));
+        if let Some(model) = model {
+            *lock_value(&host.pending_model) = Some(model);
+        }
+    }
 }
 
 /// Classifies a command name typed during a turn. `custom` says whether a
