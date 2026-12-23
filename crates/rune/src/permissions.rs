@@ -217,11 +217,11 @@ const fn outcome_of(decision: RuleDecision) -> Outcome {
     }
 }
 
-/// The project file of the settings' workspace.
+/// The project file of the settings' workspace, as a person writes its path.
 fn project_file(settings: &Settings) -> Utf8PathBuf {
     settings.workspace.as_ref().map_or_else(
         || Utf8PathBuf::from(".rune.toml"),
-        |workspace| workspace.join(".rune.toml"),
+        |workspace| rune_core::paths::display_path(workspace.join(".rune.toml").as_str()).into(),
     )
 }
 

@@ -1187,7 +1187,7 @@ pub fn run(
     };
     let workspace = trust::canonical_workspace(workspace);
     let mut report = Report {
-        workspace: workspace.to_string(),
+        workspace: rune_core::paths::display_path(workspace.as_str()),
         servers: Vec::new(),
         warnings: Vec::new(),
     };

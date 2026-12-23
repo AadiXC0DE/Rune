@@ -570,6 +570,11 @@ Notable changes, newest first. Each entry describes what a user can observe.
   installed program, since Windows does not let a running one be replaced. It is now moved
   aside, comes back if the new one cannot take its place, and is deleted when Rune next
   starts. `rune uninstall` works the same way, and names the file that is left.
+- `rune sandbox explain` said that Windows has no supported sandbox, a line above the one
+  that says how to choose it.
+- `rune permissions --explain` and `rune mcp check --json` show Windows paths without the
+  `\\?\` prefix, and the hint for a session of another folder names no `&&`, which Windows
+  PowerShell does not have.
 - The Windows install script adds its directory to the user's `PATH` and to
   the PowerShell session that ran it, so `rune` works straight away; it used to
   print a command for you to run. `RUNE_NO_MODIFY_PATH=1` keeps the old

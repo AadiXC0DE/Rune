@@ -1063,7 +1063,11 @@ impl Sandbox for NullSandbox {
 
     fn support(&self) -> Support {
         Support::Unsupported {
-            reason: format!("{} has no supported sandbox backend", std::env::consts::OS),
+            reason: if cfg!(windows) {
+                "windows commands have no sandbox until `sandbox` chooses one".to_owned()
+            } else {
+                format!("{} has no supported sandbox backend", std::env::consts::OS)
+            },
         }
     }
 

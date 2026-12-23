@@ -298,7 +298,7 @@ fn refuse_elsewhere(summary: &Summary, workspace: &Utf8Path) -> Result<()> {
                 ErrorCode::InvalidConfiguration,
                 format!("session {} ran in {there}", summary.id),
             )
-            .with_hint(format!("run `cd {there} && rune --resume {}`", summary.id)))
+            .with_hint(format!("run `rune --resume {}` in that folder", summary.id)))
         }
         _ => Ok(()),
     }

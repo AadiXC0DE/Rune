@@ -3943,3 +3943,15 @@ fn a_provider_named_for_one_run_comes_with_its_own_model() {
     assert!(preset.is_some());
     assert_eq!(shown["model"].as_str(), preset, "{shown}");
 }
+
+#[cfg(windows)]
+#[test]
+fn the_sandbox_is_not_said_to_be_missing_from_windows() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let shown = alone(dir.path(), &["sandbox", "explain"]);
+    assert!(
+        !shown.stdout.contains("no supported sandbox"),
+        "{}",
+        shown.stdout
+    );
+}
