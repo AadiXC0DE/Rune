@@ -9,6 +9,7 @@
 //! and are read here as a snapshot of today would hold the same files.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use camino::{Utf8Path, Utf8PathBuf};
@@ -28,6 +29,13 @@ const CONVERTED_FILE: &str = "rune-converted";
 
 /// Lists the files that could not be read for a snapshot, each after its tree.
 const UNREAD_FILE: &str = "rune-unread";
+
+/// Lists the snapshots that left files out for their size, each tree with the
+/// name of a list in the folder below.
+const LARGE_FILE: &str = "rune-large";
+
+/// Holds each such list once: they are the same for one snapshot after another.
+const LARGE_LISTS: &str = "rune-large-lists";
 
 /// One path of two trees, as each of them has it.
 struct Pair {
@@ -89,6 +97,37 @@ impl Shadow {
         paths::write_private(&self.git_dir.join(UNREAD_FILE), &noted)
     }
 
+    /// Notes which files a new snapshot leaves out for their size. One that is
+    /// small later was not made by the turn that made it small.
+    pub(super) fn note_large(&self, tree: &str, large: &[String]) -> Result<()> {
+        if large.is_empty() {
+            return Ok(());
+        }
+        let list = large.join("\0");
+        let name = blob_id(list.as_bytes());
+        let line = format!("{tree} {name}");
+        let mut noted = self.lines_of(LARGE_FILE);
+        if noted.lines().any(|noted| noted == line) {
+            return Ok(());
+        }
+        let folder = self.git_dir.join(LARGE_LISTS);
+        paths::create_dir_private(&folder)?;
+        paths::write_private(&folder.join(name), &list)?;
+        let _ = writeln!(noted, "{line}");
+        paths::write_private(&self.git_dir.join(LARGE_FILE), &noted)
+    }
+
+    /// The files left out of `tree` for their size.
+    fn large_in(&self, tree: &str) -> HashSet<String> {
+        self.lines_of(LARGE_FILE)
+            .lines()
+            .filter_map(|line| line.split_once(' '))
+            .filter(|(of, _)| *of == tree)
+            .map(|(_, list)| self.lines_of(&format!("{LARGE_LISTS}/{list}")))
+            .flat_map(|list| list.split('\0').map(str::to_owned).collect::<Vec<_>>())
+            .collect()
+    }
+
     fn lines_of(&self, file: &str) -> String {
         std::fs::read_to_string(self.git_dir.join(file)).unwrap_or_default()
     }
@@ -98,7 +137,17 @@ impl Shadow {
     ///
     /// A file one of the two could not read is as `now` has it, so it is neither
     /// shown as changed nor written over with what an earlier look found.
-    pub(super) fn read_as_now<'a>(&self, tree: &'a str, now: &str) -> Result<Cow<'a, str>> {
+    ///
+    /// So is a file that `tree` left out for its size, when `tree` is the `earlier`
+    /// one: the later one did not get it from the turn between them. The other way
+    /// round it counts as gone, since one that a snapshot holds stays in the next
+    /// ones however large it grows.
+    pub(super) fn read_as_now<'a>(
+        &self,
+        tree: &'a str,
+        now: &str,
+        earlier: bool,
+    ) -> Result<Cow<'a, str>> {
         let converted = self.lines_of(CONVERTED_FILE);
         let is_converted = |tree: &str| converted.lines().any(|line| line == tree);
         let converted = is_converted(tree) && !is_converted(now);
@@ -109,16 +158,22 @@ impl Shadow {
             .filter(|(of, _)| *of == tree || *of == now)
             .map(|(_, path)| path)
             .collect();
-        if !converted && unread.is_empty() {
+        let large = if earlier {
+            self.large_in(tree)
+        } else {
+            HashSet::new()
+        };
+        if !converted && unread.is_empty() && large.is_empty() {
             return Ok(Cow::Borrowed(tree));
         }
         let (left, pairs): (Vec<Pair>, Vec<Pair>) =
             self.pairs(tree, now)?.into_iter().partition(|pair| {
-                unread.iter().any(|unread| {
-                    // Another repository is a folder, listed with a slash.
-                    pair.path == unread.trim_end_matches('/')
-                        || (unread.ends_with('/') && pair.path.starts_with(unread))
-                })
+                large.contains(&pair.path)
+                    || unread.iter().any(|unread| {
+                        // Another repository is a folder, listed with a slash.
+                        pair.path == unread.trim_end_matches('/')
+                            || (unread.ends_with('/') && pair.path.starts_with(unread))
+                    })
             });
         let mut entries: Vec<Change> = left.into_iter().map(|pair| (pair.path, pair.now)).collect();
         let scratch = Scratch::new(self)?;

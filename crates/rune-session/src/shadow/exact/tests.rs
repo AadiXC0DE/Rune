@@ -278,3 +278,41 @@ fn what_git_cannot_add_is_left_out_and_left_alone() {
     assert_eq!(read("other.db"), "other\n");
     assert_eq!(read("demo/inside.txt"), "inside\n");
 }
+
+/// Its content from before is in no snapshot, so an undo must not take the one
+/// thing that is left of it for a file the turn made.
+#[test]
+fn a_large_file_that_became_small_is_left_alone() {
+    let fixture = Fixture::new(&[]);
+    let work = fixture.work();
+    let shadow = fixture.open(&work);
+    let large = vec![b'x'; usize::try_from(super::super::LARGE_FILE_BYTES).expect("size") + 1];
+    let short = b"short\n".as_slice();
+    let read = |path: &str| std::fs::read(work.join(path)).expect("file");
+    std::fs::create_dir(work.join("data")).expect("folder");
+    write(&fixture, "data/log.txt", &large);
+    write(&fixture, "data/other.bin", &large);
+    let start = shadow.snapshot("s1", "start").expect("snapshot");
+    assert_eq!(start.skipped, ["data/log.txt", "data/other.bin"]);
+    write(&fixture, "data/log.txt", short);
+    write(&fixture, "data/new.txt", b"made by the turn\n");
+    let end = shadow.snapshot("s1", "end").expect("snapshot");
+    assert_eq!(end.skipped, ["data/other.bin"]);
+    assert_eq!(paths(&shadow, &start.tree, &end.tree), ["data/new.txt"]);
+    shadow.restore(&end.tree, &start.tree).expect("restore");
+    assert!(!work.join("data/new.txt").exists());
+    assert_eq!(read("data/log.txt"), short);
+    assert_eq!(read("data/other.bin"), large);
+
+    // From here on it is a file like any other, although without it the tree is
+    // the one from the start.
+    let next = shadow.snapshot("s1", "next").expect("snapshot");
+    std::fs::remove_file(work.join("data/log.txt")).expect("removed");
+    let gone = shadow.snapshot("s1", "gone").expect("snapshot");
+    assert_eq!(gone.tree, start.tree);
+    shadow.restore(&gone.tree, &next.tree).expect("restore");
+    assert_eq!(read("data/log.txt"), short);
+    let again = shadow.snapshot("s1", "again").expect("snapshot");
+    shadow.restore(&again.tree, &start.tree).expect("restore");
+    assert_eq!(read("data/log.txt"), short);
+}

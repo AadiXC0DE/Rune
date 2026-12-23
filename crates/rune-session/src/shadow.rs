@@ -345,6 +345,7 @@ impl Shadow {
         self.record_modes();
         let tree = trimmed(&self.snapshot_git(&["write-tree"], WRITE_DEADLINE)?);
         self.note_tree(&tree, &unread)?;
+        self.note_large(&tree, &skipped)?;
         skipped.extend(unread);
         Ok((tree, skipped))
     }
@@ -412,8 +413,14 @@ impl Shadow {
 
     /// Files that differ from `from` to `to`; binary files have no line counts.
     pub fn diff(&self, from: &str, to: &str) -> Result<Vec<FileChange>> {
-        let from = &*self.read_as_now(from, to)?;
-        let to = &*self.read_as_now(to, from)?;
+        let from = &*self.read_as_now(from, to, true)?;
+        self.compare(from, to)
+    }
+
+    /// [`Self::diff`] of two trees of which neither is known to be the earlier one.
+    fn compare(&self, from: &str, to: &str) -> Result<Vec<FileChange>> {
+        let from = &*self.read_as_now(from, to, false)?;
+        let to = &*self.read_as_now(to, from, false)?;
         let base = ["diff-tree", "-r", "-z", "--no-renames"];
         let mut status_args = base.to_vec();
         status_args.extend(["--name-status", from, to]);
@@ -469,8 +476,8 @@ impl Shadow {
     /// deleted, and one that is there although `current` lacks it is not written
     /// over: both are [`ChangeKind::Kept`].
     pub fn restoring(&self, current: &str, target: &str) -> Result<Vec<FileChange>> {
-        let target = &*self.read_as_now(target, current)?;
-        let mut changes = self.diff(current, target)?;
+        let target = &*self.read_as_now(target, current, true)?;
+        let mut changes = self.compare(current, target)?;
         let gone = |changes: &[FileChange]| -> Vec<String> {
             changes
                 .iter()
@@ -565,7 +572,7 @@ impl Shadow {
     /// Every path is checked before anything is written, so an unsafe entry
     /// leaves the workspace as it was.
     pub fn restore(&self, current: &str, target: &str) -> Result<Vec<FileChange>> {
-        let target = &*self.read_as_now(target, current)?;
+        let target = &*self.read_as_now(target, current, true)?;
         let changes = self.restoring(current, target)?;
         for change in &changes {
             self.check_safe(&change.path)?;

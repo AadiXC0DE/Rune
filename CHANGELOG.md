@@ -400,6 +400,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 #### Sessions and undo
 
+- `/undo` deleted a file over 2 MiB that git does not track when the turn had made it
+  smaller than that. No checkpoint held it, so nothing brought it back. It stays now.
 - A conversation started with `/new` had no title. It takes one from its first message.
 - `/undo` deleted ignored files, such as a local database or `.env`, after a turn that
   had changed `.gitignore`. They stay, and the list says so.
