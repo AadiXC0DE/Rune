@@ -1359,6 +1359,16 @@ impl LinuxSandbox {
             String::from("/tmp"),
         ]);
         let paths = policy.resolved_paths()?;
+        // Everything outside the temporary directory can be read already.
+        for root in &policy.read_roots {
+            if let Ok(resolved) = resolve(root, "a readable directory")
+                && resolved.starts_with("/tmp")
+            {
+                argv.push(String::from("--ro-bind"));
+                argv.push(resolved.as_str().to_owned());
+                argv.push(resolved.into_string());
+            }
+        }
         let writable = &paths.writable_roots;
         for resolved in writable {
             argv.push(String::from("--bind"));

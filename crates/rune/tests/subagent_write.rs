@@ -99,7 +99,7 @@ impl Project {
             write(&work.join(name), text);
         }
         git(&work, &["add", "-A"]);
-        git(&work, &["commit", "-qm", "init"]);
+        git(&work, &["commit", "-qm", "FIRST-COMMIT"]);
         write(&work.join("one.txt"), "one, edited by the user\n");
         write(&work.join("notes.txt"), "untracked\n");
         let state = dir.path().join("state");
@@ -178,10 +178,48 @@ impl Project {
         Run { requests, output }
     }
 
+    /// [`Self::run`] with a child that says it has begun, at which the user does
+    /// something and lets it go on.
+    fn run_while(
+        &self,
+        turns: Vec<Turn>,
+        args: &[&str],
+        input: &str,
+        user: impl FnOnce() + Send,
+    ) -> Run {
+        std::thread::scope(|scope| {
+            let run = scope.spawn(|| self.run(turns, args, input));
+            let copy = loop {
+                let begun = |copy: &PathBuf| copy.join("target/begun").exists();
+                if let Some(copy) = self.copies().into_iter().find(begun) {
+                    break copy;
+                }
+                assert!(!run.is_finished(), "no child has begun");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            };
+            user();
+            // A child that does not wait for it may be gone.
+            let _ = std::fs::write(copy.join("target/go"), "");
+            run.join().expect("run")
+        })
+    }
+
+    /// Lets a parent go on that waits with [`WAIT`].
+    fn begun(&self) {
+        write(&self.path("target/begun"), "");
+    }
+
     /// A headless run that may do anything without a question.
     fn ask(&self, turns: Vec<Turn>) -> Run {
         self.run(turns, &[&FREE[..], &["ask", "--json", "go"]].concat(), "")
     }
+}
+
+/// A command of a child that waits in the middle of its work until the user has
+/// done what [`Project::run_while`] was given. The files it talks by are ones git
+/// ignores. A sandbox holds the child to its copy, so it could not do it itself.
+fn pause() -> Turn {
+    shell("mkdir -p target && touch target/begun && until [ -f target/go ]; do sleep 0.1; done")
 }
 
 const FREE: [&str; 3] = ["--permission-mode", "full-access", "--allow-unsandboxed"];
@@ -365,7 +403,7 @@ fn two_children_write_at_once_and_the_second_to_change_a_file_is_told() {
         ]),
         child("ALPHA", writes("alpha.txt", "alpha\n")),
         child("BETA", writes("beta.txt", "beta\n")),
-        child("ALPHA", shell("ls")),
+        child("ALPHA", shell("git log --oneline")),
         child("BETA", shell("ls")),
         child("ALPHA", Turn::text("alpha done")),
         child("ALPHA", Turn::text("alpha done")),
@@ -382,6 +420,9 @@ fn two_children_write_at_once_and_the_second_to_change_a_file_is_told() {
     );
     assert_eq!(project.read("beta.txt").as_deref(), Some("beta\n"));
     assert_eq!(run.json()["changed_files"], 2);
+    // The project's history is there, in the sandbox as well.
+    let all: String = run.requests.iter().map(ToString::to_string).collect();
+    assert!(all.contains(" FIRST-COMMIT"), "{all}");
     for body in &run.requests {
         let text = body.to_string();
         if text.contains(":\"ALPHA change") {
@@ -428,11 +469,6 @@ fn two_children_write_at_once_and_the_second_to_change_a_file_is_told() {
 #[test]
 fn a_project_that_changed_meanwhile_gets_nothing_and_no_half_written_file() {
     let project = Project::new();
-    let outside = project
-        .path("one.txt")
-        .display()
-        .to_string()
-        .replace('\\', "/");
     let mut turns = vec![
         start(&[("start", json!({"task": "ALPHA change", "write": true}))]),
         child(
@@ -440,13 +476,17 @@ fn a_project_that_changed_meanwhile_gets_nothing_and_no_half_written_file() {
             edits("one.txt", "one, edited by the user", "by the child"),
         ),
         child("ALPHA", edits("two.txt", "two", "by the child")),
-        // Stands for the user, who saves the file while the child works.
-        child("ALPHA", shell(&format!("echo by the user > '{outside}'"))),
+        child("ALPHA", pause()),
         child("ALPHA", Turn::text("changed")),
         child("ALPHA", Turn::text("changed")),
     ];
     turns.extend(finish());
-    let run = project.ask(turns);
+    let run = project.run_while(
+        turns,
+        &[&FREE[..], &["ask", "--json", "go"]].concat(),
+        "",
+        || write(&project.path("one.txt"), "by the user\n"),
+    );
     let result = run.result("start");
     assert!(
         result.contains("the project changed these files meanwhile: one.txt."),
@@ -786,17 +826,10 @@ fn hooks_of_a_childs_calls_run_in_its_copy() {
 #[test]
 fn a_continued_child_remembers_and_can_settle_a_conflict() {
     let project = Project::new();
-    let outside = project
-        .path("two.txt")
-        .display()
-        .to_string()
-        .replace('\\', "/");
     let mut turns = vec![
         start(&[("first", json!({"task": "ALPHA change", "write": true}))]),
         child("ALPHA", edits("two.txt", "two", "by the child")),
-        // Stands for the user, who saves the file while the child works.
-        child("ALPHA", shell(&format!("echo by the user > '{outside}'"))),
-        child("ALPHA", Turn::text("FIRST-ANSWER")),
+        child("ALPHA", pause()),
         child("ALPHA", Turn::text("FIRST-ANSWER")),
         start(&[(
             "second",
@@ -813,7 +846,12 @@ fn a_continued_child_remembers_and_can_settle_a_conflict() {
         child("THIRD", Turn::text("looked")),
     ];
     turns.extend(finish());
-    let run = project.ask(turns);
+    let run = project.run_while(
+        turns,
+        &[&FREE[..], &["ask", "--json", "go"]].concat(),
+        "",
+        || write(&project.path("two.txt"), "by the user\n"),
+    );
     let first = run.result("first");
     assert!(first.contains("Nothing was brought back"), "{first}");
     assert!(first.contains("continue it to settle this"), "{first}");
@@ -983,28 +1021,18 @@ fn a_turn_waits_for_every_background_child_and_one_at_work_is_not_continued() {
     }
 }
 
-/// A command that says it has begun and then goes on for longer than any test,
-/// and one that waits until it has.
-fn endless(project: &Project) -> (Turn, Turn) {
-    let begun = project.dir.path().join("begun");
-    let begun = begun.display().to_string().replace('\\', "/");
-    let wait = format!("until [ -f '{begun}' ]; do sleep 0.1; done");
-    (
-        shell(&format!("touch '{begun}'; sleep 600")),
-        Turn::call(
-            "wait",
-            "shell",
-            &json!({"action": "run", "command": wait, "timeout_ms": 60_000}).to_string(),
-        ),
-    )
-}
+/// A command of a child that says it has begun and then goes on for longer than
+/// any test.
+const ENDLESS: &str = "mkdir -p target && touch target/begun && sleep 600";
+
+/// A command of its parent that goes on once the test has seen that.
+const WAIT: &str = "until [ -f target/begun ]; do sleep 0.1; done";
 
 #[test]
 fn a_run_that_ends_stops_its_background_children_and_keeps_their_changes() {
     let project = Project::new();
     project.configure("[limits]\nmax_agent_steps = 3\n");
-    let (endless, wait) = endless(&project);
-    let run = project.ask(vec![
+    let turns = vec![
         start(&[(
             "start",
             json!({"task": "ALPHA change", "write": true, "background": true}),
@@ -1013,7 +1041,7 @@ fn a_run_that_ends_stops_its_background_children_and_keeps_their_changes() {
         child(
             "ALPHA",
             Turn {
-                tool_calls: [edits("two.txt", "two", "half done"), endless]
+                tool_calls: [edits("two.txt", "two", "half done"), shell(ENDLESS)]
                     .into_iter()
                     .flat_map(|turn| turn.tool_calls)
                     .enumerate()
@@ -1025,9 +1053,11 @@ fn a_run_that_ends_stops_its_background_children_and_keeps_their_changes() {
                 ..Turn::default()
             },
         ),
-        wait,
+        shell(WAIT),
         Turn::text("out of steps"),
-    ]);
+    ];
+    let args = [&FREE[..], &["ask", "--json", "go"]].concat();
+    let run = project.run_while(turns, &args, "", || project.begun());
     assert_eq!(
         run.json()["stop_reason"],
         "max_model_turns",
@@ -1056,16 +1086,15 @@ fn a_run_that_ends_stops_its_background_children_and_keeps_their_changes() {
 fn the_next_turn_of_a_session_hears_of_the_child_the_last_one_left_and_goes_on_with_it() {
     let project = Project::new();
     project.configure("[limits]\nmax_agent_steps = 3\n");
-    let (endless, wait) = endless(&project);
-    let run = project.run(
+    let run = project.run_while(
         vec![
             start(&[(
                 "start",
                 json!({"task": "ALPHA change", "write": true, "background": true}),
             )]),
             child("ALPHA", edits("two.txt", "two", "by the child")),
-            child("ALPHA", endless),
-            wait,
+            child("ALPHA", shell(ENDLESS)),
+            shell(WAIT),
             Turn::text("out of steps"),
             start(&[("more", json!({"task": "MORE of it", "continue": "child-1"}))]),
             child("MORE", Turn::text("finished")),
@@ -1075,6 +1104,7 @@ fn the_next_turn_of_a_session_hears_of_the_child_the_last_one_left_and_goes_on_w
         ],
         &FREE,
         "go\ngo on\n/quit\n",
+        || project.begun(),
     );
     let told = run
         .requests
