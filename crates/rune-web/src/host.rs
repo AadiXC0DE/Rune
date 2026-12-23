@@ -327,6 +327,7 @@ impl Host for Session {
         journal,
         step_results,
         record_child_usage,
+        late_work,
         check_spending,
         step_cost,
         other_providers,

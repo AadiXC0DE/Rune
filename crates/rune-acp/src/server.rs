@@ -1723,7 +1723,15 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
     if let Some(extras) = &host.setup.extras {
         extras.turn_begins(&host.scope(), &prompt_text);
     }
-    let outcome = run_turn(&mut history, &host).and_then(turn::TurnOutcome::into_strict);
+    let mut outcome = None;
+    let mut run = || outcome = Some(run_turn(&mut history, &host));
+    match &host.setup.extras {
+        Some(extras) => extras.around_turn(&host.scope(), &host.setup, &mut run),
+        None => run(),
+    }
+    let outcome = outcome
+        .unwrap_or_else(|| Err(RuneError::new(ErrorCode::Internal, "the turn did not run")))
+        .and_then(turn::TurnOutcome::into_strict);
     host.count_used();
     // The host cancels work when an approval expires. Preserve the deadline
     // error so the prompt reports a timeout rather than a user cancellation.
@@ -2583,8 +2591,34 @@ impl<W: Write + Send + 'static> TurnHost<W> {
     }
 }
 
+impl<W: Write + Send + 'static> turn::LateWork for TurnHost<W> {
+    fn ready(&self) -> bool {
+        self.setup
+            .extras
+            .as_ref()
+            .is_some_and(|extras| extras.late_ready())
+    }
+
+    fn take(&self) -> Vec<turn::Arrival> {
+        self.setup.extras.as_ref().map_or_else(Vec::new, |extras| {
+            extras.late_take(&self.scope(), &self.setup)
+        })
+    }
+
+    fn wait(&self) -> bool {
+        self.setup
+            .extras
+            .as_ref()
+            .is_some_and(|extras| extras.late_wait(&self.scope()))
+    }
+}
+
 impl<W: Write + Send + 'static> Host for TurnHost<W> {
     rune_agent::host_without!(answer_note);
+
+    fn late_work(&self) -> Option<&dyn turn::LateWork> {
+        Some(self)
+    }
 
     /// The stop reason says that the provider declined, and not for what.
     fn refused(&self, category: Option<&str>) {

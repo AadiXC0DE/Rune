@@ -13,7 +13,8 @@ use rune_acp::extras::{
 };
 use rune_agent::History;
 use rune_agent::turn::{
-    Appendix, CallResult, Event, Host, PostToolEffect, PreToolOutcome, PreparedCall, TurnOutcome,
+    Appendix, Arrival, CallResult, Event, Host, PostToolEffect, PreToolOutcome, PreparedCall,
+    TurnOutcome,
 };
 use rune_context::mcp::Client;
 use rune_core::budget::LimitName;
@@ -698,6 +699,31 @@ impl Extras for EditorSession {
                 "verification_facts": facts,
             }),
         })
+    }
+
+    fn around_turn(&self, turn: &TurnScope<'_>, setup: &ServerConfig, run: &mut dyn FnMut()) {
+        let home = ChildHome {
+            session: self,
+            turn,
+        };
+        self.subagent
+            .with_background(turn.host, &home, &setup.registry, run);
+    }
+
+    fn late_ready(&self) -> bool {
+        self.subagent.has_arrivals()
+    }
+
+    fn late_take(&self, turn: &TurnScope<'_>, setup: &ServerConfig) -> Vec<Arrival> {
+        let home = ChildHome {
+            session: self,
+            turn,
+        };
+        self.subagent.arrivals(turn.host, &home, &setup.registry)
+    }
+
+    fn late_wait(&self, turn: &TurnScope<'_>) -> bool {
+        self.subagent.wait_for_arrival(turn.host)
     }
 
     fn turn_ended(&self, turn: &TurnScope<'_>, failure: Option<&str>) {

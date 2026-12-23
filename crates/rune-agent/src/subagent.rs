@@ -89,6 +89,7 @@ const FIELDS: &[&str] = &[
     "effort",
     "write",
     "continue",
+    "background",
 ];
 
 /// A decoded subagent invocation.
@@ -116,6 +117,8 @@ pub struct SubagentRequest {
     pub write: Option<bool>,
     /// The earlier child that gets the task, with its conversation kept.
     pub resume: Option<String>,
+    /// Whether the call returns at once and the result follows later.
+    pub background: bool,
 }
 
 impl SubagentRequest {
@@ -154,6 +157,7 @@ impl SubagentRequest {
         let effort = optional_effort(object)?;
         let write = flag(object, "write")?;
         let resume = text(object, "continue")?;
+        let background = flag(object, "background")?.unwrap_or(false);
 
         match action {
             SubagentAction::Run => {
@@ -184,6 +188,7 @@ impl SubagentRequest {
                     effort,
                     write,
                     resume,
+                    background,
                 })
             }
             SubagentAction::Message => {
@@ -196,6 +201,7 @@ impl SubagentRequest {
                         "effort",
                         "write",
                         "continue",
+                        "background",
                     ],
                 )?;
                 let agent = agent.ok_or_else(|| RuneError::missing_field("agent"))?;
@@ -212,6 +218,7 @@ impl SubagentRequest {
                     effort: None,
                     write: None,
                     resume: None,
+                    background: false,
                 })
             }
         }

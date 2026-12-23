@@ -37,6 +37,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - An earlier subagent can be given another task with `continue: "child-1"`. It goes on
   from its whole conversation, and one whose changes could not be brought back works on
   in its copy, with the project's version of each file beside its own.
+- Subagents can work in the background. With `background: true` the call returns at
+  once and the agent goes on; the result reaches it before its next request, and
+  changes come back at that moment. A turn waits for the children it left running, and
+  one that ends for another reason stops them, says so and keeps what they changed.
 - When a plan or usage limit is reached or credit is gone, the terminal says when the
   limit resets, if the provider did, opens the model list on your other connected
   providers and asks before it sends the same request there. `rune ask` names the command

@@ -1266,6 +1266,26 @@ impl crate::auto_review::Keeper for AskHost<'_> {
     }
 }
 
+impl turn::LateWork for AskHost<'_> {
+    fn ready(&self) -> bool {
+        self.subagent
+            .as_ref()
+            .is_some_and(|bridge| bridge.has_arrivals())
+    }
+
+    fn take(&self) -> Vec<turn::Arrival> {
+        self.subagent.as_ref().map_or_else(Vec::new, |bridge| {
+            bridge.arrivals(self, self, &self.registry)
+        })
+    }
+
+    fn wait(&self) -> bool {
+        self.subagent
+            .as_ref()
+            .is_some_and(|bridge| bridge.wait_for_arrival(self))
+    }
+}
+
 impl crate::subagent::Home for AskHost<'_> {
     fn run_in_copy(
         &self,
@@ -1910,6 +1930,10 @@ impl Host for AskHost<'_> {
             inner: std::sync::Arc::new(rune_net::transport::UreqFetch::new()),
             cancellation: self.cancellation.clone(),
         })
+    }
+
+    fn late_work(&self) -> Option<&dyn turn::LateWork> {
+        Some(self)
     }
 
     fn journal(&self, entry: &turn::JournalEntry) {
@@ -2832,7 +2856,13 @@ pub fn run(
             turn::push_user_note(&mut history, &host, "output_schema", &schema_note(schema));
         }
     }
-    let outcome = turn::run_turn(&mut history, &host);
+    let outcome = crate::subagent::run_turn(
+        &mut history,
+        &host,
+        &host,
+        &host.registry,
+        host.subagent.as_deref(),
+    );
     // Whatever ended the run, nothing it started keeps running.
     host.registry.shutdown();
     // A run has no terminal to keep responsive, and ends right after this, so
@@ -2954,6 +2984,7 @@ pub fn run(
     let tool_calls = outcome
         .calls
         .iter()
+        .filter(|call| !call.is_arrival())
         .map(|call| host.report_call(call))
         .collect();
     let narration = outcome

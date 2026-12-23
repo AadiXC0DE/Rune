@@ -163,6 +163,45 @@ pub struct CallResult {
     pub executed: bool,
 }
 
+/// Work that ended after the call that started it had been answered.
+#[derive(Clone, Debug)]
+pub struct Arrival {
+    /// The name the model knows it by.
+    pub name: String,
+    /// What came of it.
+    pub output: ToolOutput,
+}
+
+/// Work that goes on beside the turn that started it.
+pub trait LateWork {
+    /// Whether some of it has ended and waits for [`Self::take`].
+    fn ready(&self) -> bool;
+
+    /// Takes in what has ended since, one record for each, whose output is what
+    /// the model is told and says which files were changed. Called on the turn's
+    /// thread before a request is built, when no tool runs, so files may be
+    /// changed here.
+    fn take(&self) -> Vec<Arrival>;
+
+    /// Waits until some of it has ended, a message for this turn has come in or
+    /// the turn was cancelled. False at once when nothing is running and nothing
+    /// has ended.
+    fn wait(&self) -> bool;
+}
+
+/// The arguments of the call an [`Arrival`] is recorded as in a turn's calls,
+/// where it stands for the changes it made. The model never sent such a call.
+const ARRIVED: &str = r#"{"action":"result"}"#;
+
+impl CallResult {
+    /// Whether this records work that ended later rather than a call the model
+    /// made.
+    #[must_use]
+    pub fn is_arrival(&self) -> bool {
+        self.call.arguments == ARRIVED
+    }
+}
+
 /// Everything the loop reports as it runs.
 #[derive(Clone, Debug)]
 pub enum Event {
@@ -521,7 +560,7 @@ pub trait Host {
     fn compaction_abandoned(&self, usage: &Usage, by: Option<&crate::earlier::Earlier>);
 
     /// Called once for each note the harness adds to a turn, by kind:
-    /// `last_step`, `interrupted`, `output_limit`, `continue`,
+    /// `last_step`, `interrupted`, `output_limit`, `continue`, `child_result`,
     /// `question_nudge`, `check_failed`, `verification`, `hook_continue`,
     /// `judge_continue`, `tests_changed`, `stall` or `repeat`. Lets a run
     /// count what it was told.
@@ -570,6 +609,10 @@ pub trait Host {
     /// limit of the one in use lasts longer than a turn waits at once and there
     /// is another, the turn ends and says so instead of waiting it out.
     fn other_providers(&self) -> Vec<String>;
+
+    /// Work that calls leave running after they were answered, for a host whose
+    /// tools do so.
+    fn late_work(&self) -> Option<&dyn LateWork>;
 
     /// Records delegated provider usage without adding child conversation events.
     fn record_child_usage(&self, model: &str, usage: &Usage);
@@ -1439,6 +1482,11 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
         if apply_steering(history, steering, Boundary::Model, host) {
             explained.clear();
         }
+        // The same way, so what earlier messages said is never written again.
+        if let Some(late) = host.late_work().filter(|late| late.ready()) {
+            take_arrivals(late, history, host, &mut calls, &mut watcher);
+            explained.clear();
+        }
 
         let last_step = step_limit > 0
             && u64::from(steps).saturating_add(1) == step_limit
@@ -1578,6 +1626,14 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
             if !last_step && !steering.is_empty() && host.objective_tokens_remaining() != Some(0) {
                 apply_steering(history, steering, Boundary::Finalizing, host);
                 explained.clear();
+                continue;
+            }
+            // A turn does not end over work it left running: the next step
+            // begins with the result, or with what the user said meanwhile.
+            if !last_step
+                && host.objective_tokens_remaining() != Some(0)
+                && host.late_work().is_some_and(LateWork::wait)
+            {
                 continue;
             }
             // A reply cut off before any answer is asked for once more, shorter.
@@ -2037,6 +2093,43 @@ fn with_check(answer: &str, report: &str) -> String {
         return answer.to_owned();
     }
     format!("{}\n\n{}", answer.trim_end(), report.trim_start())
+}
+
+/// Tells the model of work that ended since the last request, each as a user
+/// turn of its own, and records the files it changed.
+fn take_arrivals(
+    late: &dyn LateWork,
+    history: &mut History,
+    host: &dyn Host,
+    calls: &mut Vec<CallResult>,
+    watcher: &mut Watcher,
+) {
+    // Its changes are not the last command's.
+    record_changes(watcher, calls, history);
+    let arrivals = late.take();
+    let cap = host.limits().get_usize(LimitName::MaxToolResultBytes);
+    for Arrival { name, output } in arrivals {
+        note_brought_back(watcher, host, &output);
+        let output = redact_output(output, host);
+        let text = bound_result(output.render(), cap);
+        push_user_note(
+            history,
+            host,
+            "child_result",
+            &format!("<child_result name=\"{name}\">\n{text}\n</child_result>"),
+        );
+        let result = CallResult {
+            call: PreparedCall {
+                id: name,
+                name: "subagent".to_owned(),
+                arguments: ARRIVED.to_owned(),
+            },
+            output,
+            executed: true,
+        };
+        history.ledger_mut().record(&result);
+        calls.push(result);
+    }
 }
 
 /// Adds the finished comparisons to the calls they were made for, waiting for

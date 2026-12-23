@@ -1232,6 +1232,10 @@ impl Host for SessionHost {
         self.charge_summary(usage, by);
     }
 
+    fn late_work(&self) -> Option<&dyn turn::LateWork> {
+        Some(self)
+    }
+
     fn record_child_usage(&self, model: &str, usage: &rune_net::stream::Usage) {
         self.charge(HelperKind::Main, model, usage, 1);
         if let Some(recorder) = &self.recorder {
@@ -1454,22 +1458,7 @@ impl Host for SessionHost {
                     // Drawn at once, as a committed row would be.
                     self.draw_stream();
                 } else {
-                    let row = self.finished_row(call, output, *elapsed);
-                    if self.accessible {
-                        // Words for glyphs, and the plain separators with them.
-                        let mut lines =
-                            transcript::accessible_lines(&[Entry::tool(row.plain(true))]);
-                        if !output.is_error {
-                            lines.extend(Self::accessible_changes(call, output));
-                        }
-                        self.commit_lines(&lines);
-                    } else {
-                        let mut lines = self.styled_tool_rows(&row, output.is_error);
-                        if !output.is_error {
-                            lines.extend(self.change_preview(call, output));
-                        }
-                        self.commit_as(RowKind::Tool, &lines);
-                    }
+                    self.commit_finished(call, output, *elapsed);
                 }
             }
             Event::ToolDenied { call, reason } => {
@@ -1803,6 +1792,26 @@ impl crate::auto_review::Keeper for SessionHost {
     }
 }
 
+impl turn::LateWork for SessionHost {
+    fn ready(&self) -> bool {
+        self.subagent
+            .as_ref()
+            .is_some_and(|bridge| bridge.has_arrivals())
+    }
+
+    fn take(&self) -> Vec<turn::Arrival> {
+        self.subagent.as_ref().map_or_else(Vec::new, |bridge| {
+            bridge.arrivals(self, self, &self.registry)
+        })
+    }
+
+    fn wait(&self) -> bool {
+        self.subagent
+            .as_ref()
+            .is_some_and(|bridge| bridge.wait_for_arrival(self))
+    }
+}
+
 impl crate::subagent::Home for SessionHost {
     fn run_in_copy(
         &self,
@@ -1825,6 +1834,20 @@ impl crate::subagent::Home for SessionHost {
         Ok(output)
     }
 
+    fn child_returned(&self, _host: &dyn Host, name: &str, output: &ToolOutput) {
+        // What the model said before it waited comes first.
+        let said = self.narration_rows();
+        if !said.is_empty() {
+            self.commit_lines(&said);
+        }
+        let call = turn::PreparedCall {
+            id: name.to_owned(),
+            name: "subagent".to_owned(),
+            arguments: "{}".to_owned(),
+        };
+        self.commit_finished(&call, output, std::time::Duration::ZERO);
+    }
+
     fn before_changes(&self, by: &str, existing: &[String], files: &[String]) {
         use crate::auto_review::Keeper as _;
         self.wait_for_checkpoint("subagent");
@@ -1842,6 +1865,41 @@ impl crate::subagent::Home for SessionHost {
 }
 
 impl SessionHost {
+    /// Runs one turn with the children it starts.
+    fn run_turn(&self, history: &mut History) -> Result<turn::TurnOutcome> {
+        crate::subagent::run_turn(
+            history,
+            self,
+            self,
+            &self.registry,
+            self.subagent.as_deref(),
+        )
+    }
+
+    /// Puts a finished call's row in scrollback, with what it changed under it.
+    fn commit_finished(
+        &self,
+        call: &turn::PreparedCall,
+        output: &ToolOutput,
+        elapsed: std::time::Duration,
+    ) {
+        let row = self.finished_row(call, output, elapsed);
+        if self.accessible {
+            // Words for glyphs, and the plain separators with them.
+            let mut lines = transcript::accessible_lines(&[Entry::tool(row.plain(true))]);
+            if !output.is_error {
+                lines.extend(Self::accessible_changes(call, output));
+            }
+            self.commit_lines(&lines);
+        } else {
+            let mut lines = self.styled_tool_rows(&row, output.is_error);
+            if !output.is_error {
+                lines.extend(self.change_preview(call, output));
+            }
+            self.commit_as(RowKind::Tool, &lines);
+        }
+    }
+
     /// Whether plan mode refuses a tool, whatever the rules say of it.
     fn refused_by_plan(&self, name: &str) -> bool {
         self.planning.load(std::sync::atomic::Ordering::Relaxed)
@@ -1974,6 +2032,11 @@ impl SessionHost {
 
     /// Puts one notice in scrollback, after what the model has said so far.
     fn commit_notice(&self, text: &str) {
+        // A child may speak while the model's own reply is still arriving,
+        // which must not be cut where it happens to be.
+        if rune_agent::acting::seq().is_some() {
+            return self.draw_notice(text);
+        }
         let mut lines = self.narration_rows();
         lines.extend(self.entry_rows(&[Entry::notice(text)]));
         self.commit_lines(&lines);
@@ -4043,6 +4106,9 @@ impl SessionHost {
     }
 
     fn checkpoint_notice(&self, line: String) {
+        if rune_agent::acting::seq().is_some() {
+            return self.draw_notice(&line);
+        }
         let mut lines = self.narration_rows();
         lines.extend(self.entry_rows(&[Entry::notice(line)]));
         self.commit_lines(&lines);
@@ -7326,7 +7392,8 @@ fn run_turn_accessible(
     input: &mut dyn InputSource,
 ) -> Steered<turn::TurnOutcome> {
     run_accessible(history, host, input, |taken| {
-        turn::run_turn(taken, host).and_then(turn::TurnOutcome::into_strict)
+        host.run_turn(taken)
+            .and_then(turn::TurnOutcome::into_strict)
     })
 }
 
@@ -7484,7 +7551,8 @@ fn run_turn_steerable(
     commands: &TurnCommands<'_>,
 ) -> Steered<turn::TurnOutcome> {
     run_steerable(history, host, reader, gesture, Some(commands), |taken| {
-        turn::run_turn(taken, host).and_then(turn::TurnOutcome::into_strict)
+        host.run_turn(taken)
+            .and_then(turn::TurnOutcome::into_strict)
     })
 }
 
@@ -28764,6 +28832,77 @@ mod tests {
         // A new turn starts with only the children still working.
         host.clear_finished_agents();
         assert!(board.is_empty());
+    }
+
+    #[test]
+    fn a_background_child_can_be_stopped_while_the_turn_and_the_others_go_on() {
+        use rune_testkit::scripted::{ScriptedCall, ScriptedProvider, Turn};
+        let background = |id: &str, task: &str| ScriptedCall {
+            id: id.to_owned(),
+            name: "subagent".to_owned(),
+            arguments: serde_json::json!({"action": "run", "task": task, "background": true}),
+        };
+        let answer = |key: &str, text: &str, delay_ms: u64| Turn {
+            text: Some(text.to_owned()),
+            delay_ms,
+            // Only the child's own request has its task unescaped.
+            match_text: Some(format!(":\"{key}")),
+            ..Turn::default()
+        };
+        let mut turns = vec![
+            Turn {
+                tool_calls: vec![
+                    background("call_a", "SLOW-KEY scan"),
+                    background("call_b", "QUICK-KEY scan"),
+                ],
+                ..Turn::default()
+            },
+            answer("QUICK-KEY", "quick findings", 0),
+            answer("SLOW-KEY", "slow findings", 60_000),
+        ];
+        turns.extend((0..3).map(|_| Turn::text("nothing else to do")));
+        let provider = ScriptedProvider::start(turns);
+        let host = subagent_host(&provider.base_url());
+        let board = Arc::clone(host.agent_board().expect("board"));
+        let mut history = History::new();
+        history.push_user("look around");
+        let outcome = std::thread::scope(|scope| {
+            let turn = scope.spawn(|| host.run_turn(&mut history));
+            let slow = || {
+                board
+                    .rows()
+                    .into_iter()
+                    .find(|row| row.task.starts_with("SLOW"))
+            };
+            wait_until("the quick child finished", || {
+                board.rows().iter().any(|row| row.state == AgentState::Done)
+            });
+            wait_until("the slow child is at work", || slow().is_some());
+            // The parent has answered and waits for it.
+            wait_until("the parent waits", || provider.request_count() >= 4);
+            assert!(board.stop(slow().expect("row").seq));
+            turn.join().expect("turn thread")
+        })
+        .expect("turn");
+        assert_eq!(outcome.stop_reason, StopReason::Completed);
+        assert_eq!(host.running_agents(), 0);
+        let told: Vec<String> = history
+            .turns()
+            .iter()
+            .map(rune_agent::history::Turn::text)
+            .filter(|text| text.contains("<child_result"))
+            .collect();
+        assert_eq!(told.len(), 2, "{told:?}");
+        assert!(told[0].contains("quick findings"), "{told:?}");
+        assert!(told[1].contains("the user stopped child-"), "{told:?}");
+        assert_eq!(
+            outcome
+                .calls
+                .iter()
+                .filter(|call| call.is_arrival())
+                .count(),
+            2
+        );
     }
 
     #[test]

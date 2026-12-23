@@ -137,6 +137,11 @@ macro_rules! host_without {
     (@ record_child_usage) => {
         fn record_child_usage(&self, _model: &str, _usage: &$crate::without::Usage) {}
     };
+    (@ late_work) => {
+        fn late_work(&self) -> Option<&dyn $crate::turn::LateWork> {
+            None
+        }
+    };
     (@ check_spending) => {
         fn check_spending(&self) -> $crate::without::Result<()> {
             Ok(())

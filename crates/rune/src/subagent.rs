@@ -1,6 +1,7 @@
 //! Delegation through the live host: a child reads the project, or changes
 //! files in a working copy of its own.
 
+mod background;
 mod copy;
 
 use std::fmt::Write as _;
@@ -27,6 +28,7 @@ use rune_tools::{Activity, ExecutionContext, Registry, Tool, ToolOutput};
 
 use crate::agent_board::{AgentState, Board};
 
+use background::Background;
 pub use copy::InCopy;
 use copy::{ChildCopy, Settled, WRITERS};
 
@@ -86,6 +88,36 @@ pub trait Home: Sync {
     /// the project, so undo can take them back. `files` are all of them,
     /// `existing` those that are there now and would be lost.
     fn before_changes(&self, _by: &str, _existing: &[String], _files: &[String]) {}
+
+    /// Shows what came of a child that worked in the background, as the model
+    /// is told of it.
+    fn child_returned(&self, host: &dyn Host, name: &str, output: &ToolOutput) {
+        let files = output.changes.as_ref().map_or(0, |done| done.files.len());
+        host.emit(Event::Notice {
+            text: match files {
+                0 => format!("agent {name} returned its result"),
+                1 => format!("agent {name} returned its result and changed 1 file"),
+                _ => format!("agent {name} returned its result and changed {files} files"),
+            },
+        });
+    }
+}
+
+/// Runs a turn whose children may work in the background. None of them is left
+/// when it returns.
+pub fn run_turn(
+    history: &mut History,
+    host: &(dyn Host + Sync),
+    home: &dyn Home,
+    registry: &Registry,
+    bridge: Option<&Bridge>,
+) -> Result<turn::TurnOutcome> {
+    match bridge {
+        Some(bridge) => {
+            bridge.with_background(host, home, registry, || turn::run_turn(history, host))
+        }
+        None => turn::run_turn(history, host),
+    }
 }
 
 /// Shared tool state. Execution borrows the live host rather than caching policy.
@@ -102,6 +134,7 @@ pub struct Bridge {
     /// The children that can be continued, the latest last, and the ordinals of
     /// those at work.
     known: Mutex<Known>,
+    background: Background,
 }
 
 /// The children of a session as [`Bridge`] remembers them.
@@ -160,6 +193,7 @@ impl Bridge {
             deciding: Mutex::new(()),
             returning: Mutex::new(()),
             known: Mutex::default(),
+            background: Background::default(),
         })
     }
 
@@ -167,6 +201,7 @@ impl Bridge {
     /// they left stays where they said it is.
     pub fn forget(&self) {
         self.known().kept.clear();
+        self.background.forget();
     }
 
     fn known(&self) -> MutexGuard<'_, Known> {
@@ -215,8 +250,7 @@ impl Tool for Registered {
         "subagent"
     }
     fn description(&self) -> &'static str {
-        "Run a child task and return its result. It only reads, unless write is true. agent \
-         names an agent profile or role."
+        "Run a child task and return its result. It only reads unless write is true."
     }
     fn input_schema(&self) -> serde_json::Value {
         let mut schema = self.0.tool.input_schema();
@@ -226,7 +260,8 @@ impl Tool for Registered {
         }
         if let Some(properties) = schema["properties"].as_object_mut() {
             properties.remove("message");
-            properties["agent"]["description"] = serde_json::json!("Role name.");
+            properties["agent"]["description"] = serde_json::json!("Agent profile or role.");
+            properties["task"]["description"] = serde_json::json!("What the child should do.");
         }
         schema
     }
@@ -653,11 +688,7 @@ impl Runner<'_> {
         let completed = !stopped && matches!(finished, Ok((_, None)));
         let settled = self.settle_copy(&mut child, completed);
         let (seq, name) = (child.seq, child.name.clone());
-        self.bridge
-            .known()
-            .working
-            .retain(|working| *working != seq);
-        self.keep(child);
+        self.release(child);
         // Stopping one child is the user's choice, not a failure of the work:
         // the parent hears that it was stopped, and its own turn goes on.
         if stopped {
@@ -696,6 +727,16 @@ impl Runner<'_> {
         })
     }
 
+    /// Notes that a child is no longer at work, and keeps it.
+    fn release(&self, child: Child) {
+        let seq = child.seq;
+        self.bridge
+            .known()
+            .working
+            .retain(|working| *working != seq);
+        self.keep(child);
+    }
+
     /// Keeps a child that can go on, forgetting the one kept longest when there
     /// are too many.
     fn keep(&self, child: Child) {
@@ -713,7 +754,26 @@ impl Runner<'_> {
 impl Delegate for Runner<'_> {
     fn delegate(&self, request: &SubagentRequest, admission: &Admission) -> Result<ChildOutcome> {
         let job = self.prepare(request, admission)?;
-        self.settle(self.run(job))
+        if !request.background {
+            return self.settle(self.run(job));
+        }
+        let seq = job.child.seq;
+        // The model hears the name that `continue` and the result go by.
+        self.bridge.background.start(job)?;
+        Ok(ChildOutcome {
+            id: rune_agent::ChildId {
+                session: SessionId::generate(),
+                seq,
+            },
+            label: format!("child-{seq}"),
+            name: None,
+            summary: "started in the background. Go on with other work; its result comes to you \
+                      by itself, so do not wait for it or ask."
+                .to_owned(),
+            changes: None,
+            diff: None,
+            failed: false,
+        })
     }
 }
 
@@ -929,6 +989,7 @@ impl Host for ChildHost<'_> {
         journal,
         step_results,
         record_child_usage,
+        late_work,
         check_spending
     );
 
@@ -1282,6 +1343,7 @@ mod tests {
             journal,
             step_results,
             record_child_usage,
+            late_work,
             check_spending,
             step_cost,
             other_providers,

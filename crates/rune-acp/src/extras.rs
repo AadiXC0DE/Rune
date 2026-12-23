@@ -3,7 +3,7 @@
 use camino::Utf8Path;
 use rune_agent::History;
 use rune_agent::turn::{
-    Appendix, CallResult, Host, PostToolEffect, PreToolOutcome, PreparedCall, TurnOutcome,
+    Appendix, Arrival, CallResult, Host, PostToolEffect, PreToolOutcome, PreparedCall, TurnOutcome,
 };
 use rune_core::config::PermissionMode;
 use rune_core::error::Result;
@@ -169,6 +169,19 @@ pub trait Extras: Send + Sync {
 
     /// Called when the user's correction reached the running turn.
     fn steered(&self, text: &str);
+
+    /// Runs `run`, which is the turn itself, with what has to be there around it,
+    /// such as the threads of work it leaves going. Calls it exactly once.
+    fn around_turn(&self, turn: &TurnScope<'_>, setup: &ServerConfig, run: &mut dyn FnMut());
+
+    /// See [`LateWork::ready`](rune_agent::turn::LateWork::ready).
+    fn late_ready(&self) -> bool;
+
+    /// See [`LateWork::take`](rune_agent::turn::LateWork::take).
+    fn late_take(&self, turn: &TurnScope<'_>, setup: &ServerConfig) -> Vec<Arrival>;
+
+    /// See [`LateWork::wait`](rune_agent::turn::LateWork::wait).
+    fn late_wait(&self, turn: &TurnScope<'_>) -> bool;
 
     /// Called when the turn is over, with why it failed when it did.
     fn turn_ended(&self, turn: &TurnScope<'_>, failure: Option<&str>);

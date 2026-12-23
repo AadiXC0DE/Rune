@@ -1405,7 +1405,7 @@ Reaching the cap exits 3 with `limit_exceeded`; the last step's answer is the
 `final_output`. JSON reports the steps, summed usage and a [record of each
 tool call](#headless-runs), whose `action` lets the polls of a running command
 be counted, and `notes` counts the notes the harness added by kind
-(`verification`, `question_nudge`, `check_failed`, `stall`, `repeat`,
+(`verification`, `child_result`, `question_nudge`, `check_failed`, `stall`, `repeat`,
 `continue`, `last_step` and others). `counters` reports what the harness did,
 for comparing two configurations: `first_input_tokens` (the fixed cost every
 step pays), `tool_result_bytes`, `edit_failures`, `refusals`, `polls` (reads of
@@ -2425,6 +2425,24 @@ project changed since is taken over, a file both sides changed stays as the chil
 it, and the project's version of that file is put under `.git/rune-project/` in the
 copy for the child to work in. Its changes then come back like any others. The last
 eight children are kept, for as long as the process runs and the session is open.
+
+#### Children in the background
+
+With `"background": true` the call returns at once and the agent goes on with other
+work. When the child is done, its result is given to the model as a new message
+before the next request; no earlier message is changed, so the prompt cache holds.
+Its changes, if it makes any, are brought back at that same moment, while no other
+tool runs. At most four children work in the background at once and more wait their
+turn. While they work the list of subagents shows them, and stopping or steering one
+leaves the others alone.
+
+A turn never ends over children that are still working. When the model has nothing
+left to do, the turn waits and goes on with each result as it comes; a message sent
+meanwhile is answered at once. A turn that ends for any other reason, because it was
+interrupted or reached its step, time or spending limit, stops them all. Nothing they
+did is brought back then: a line for each says that it was stopped and where its
+changes are, and in a session the next turn begins by telling the model the same, so
+it can go on with `continue`.
 
 Up to four children of one reply run at the same time. Two that change the same file
 conflict: the first to finish wins, and the other is kept. A plan-mode session cannot

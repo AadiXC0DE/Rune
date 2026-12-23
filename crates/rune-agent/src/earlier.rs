@@ -117,6 +117,7 @@ impl Host for Reader<'_> {
         step_appendix,
         step_results,
         record_child_usage,
+        late_work,
         check_spending,
         other_providers,
         pre_tool_outcome,

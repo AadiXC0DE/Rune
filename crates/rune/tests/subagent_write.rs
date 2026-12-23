@@ -481,7 +481,7 @@ fn a_child_stopped_at_its_step_limit_keeps_its_changes_out_and_says_where() {
         "{result}"
     );
     assert!(
-        result.contains("its changes were not brought back. 1 file: two.txt."),
+        result.contains("Its changes were not brought back. 1 file: two.txt."),
         "{result}"
     );
     assert_eq!(project.read("two.txt").as_deref(), Some("two\n"));
@@ -628,7 +628,7 @@ fn a_run_that_ends_midway_stops_the_child_and_says_where_its_changes_are() {
             child("ALPHA", edits("two.txt", "two", "half done")),
             child("ALPHA", shell("sleep 120")),
         ],
-        &[&FREE[..], &["ask", "--json", "--timeout", "8", "go"]].concat(),
+        &[&FREE[..], &["ask", "--json", "--timeout", "20", "go"]].concat(),
         "",
     );
     assert!(started.elapsed() < std::time::Duration::from_secs(90));
@@ -642,7 +642,7 @@ fn a_run_that_ends_midway_stops_the_child_and_says_where_its_changes_are() {
     );
     let stderr = run.stderr();
     assert!(
-        stderr.contains("its changes were not brought back"),
+        stderr.contains("Its changes were not brought back"),
         "{stderr}"
     );
     assert!(stderr.contains("two.txt"), "{stderr}");
@@ -880,4 +880,215 @@ fn only_a_child_of_this_run_can_be_continued_and_as_what_it_was() {
     assert!(again.contains("the ones that can are child-1"), "{again}");
     let other = run.result("other");
     assert!(other.contains("model"), "{other}");
+}
+
+/// The parent's requests, without the ones of its children.
+fn of_parent(run: &Run) -> Vec<&Vec<Value>> {
+    run.requests
+        .iter()
+        .filter_map(|body| body["messages"].as_array())
+        .filter(|messages| messages[1]["content"].to_string().contains("go"))
+        .collect()
+}
+
+fn later(turn: Turn, delay_ms: u64) -> Turn {
+    Turn { delay_ms, ..turn }
+}
+
+#[test]
+fn a_background_child_returns_at_a_step_and_no_earlier_message_changes() {
+    let project = Project::new();
+    let mut turns = vec![
+        start(&[(
+            "start",
+            json!({"task": "ALPHA change", "write": true, "background": true}),
+        )]),
+        child("ALPHA", edits("two.txt", "two", "by the child")),
+        child("ALPHA", later(Turn::text("ALPHA-ANSWER"), 1500)),
+        child("ALPHA", Turn::text("ALPHA-ANSWER")),
+        // The parent goes on, and has nothing left to do before the child has.
+        Turn::call("own", "write_file", r#"{"path":"own.txt","content":"own"}"#),
+        Turn::text("my part is done"),
+    ];
+    turns.extend(finish());
+    turns.push(Turn::text("done"));
+    let run = project.ask(turns);
+    assert_eq!(run.output.status.code(), Some(0), "{}", run.stderr());
+    let started = run.result("start");
+    assert!(started.contains("started in the background"), "{started}");
+    let requests = of_parent(&run);
+    let last = requests.last().expect("requests");
+    let arrived: Vec<String> = last
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .map(|message| message["content"].to_string())
+        .filter(|text| text.contains("child_result name="))
+        .collect();
+    assert_eq!(arrived.len(), 1, "{arrived:?}");
+    assert!(arrived[0].contains("ALPHA-ANSWER"), "{arrived:?}");
+    assert!(arrived[0].contains("1 file: two.txt."), "{arrived:?}");
+    // Every request begins with all that the one before it said.
+    for pair in requests.windows(2) {
+        assert!(pair[1].len() > pair[0].len());
+        assert_eq!(&pair[1][..pair[0].len()], &pair[0][..]);
+    }
+    assert_eq!(project.read("two.txt").as_deref(), Some("by the child\n"));
+    assert_eq!(project.read("own.txt").as_deref(), Some("own"));
+    let json = run.json();
+    assert_eq!(json["changed_files"], 2, "{json}");
+    assert_eq!(json["verification"], "unverified", "{json}");
+    assert_eq!(
+        json["tool_calls"].as_array().map(Vec::len),
+        Some(2),
+        "{json}"
+    );
+    assert_eq!(project.copies(), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn a_turn_waits_for_every_background_child_and_one_at_work_is_not_continued() {
+    let project = Project::new();
+    let keys = ["ALPHA", "BETA", "GAMMA", "DELTA", "OMEGA"];
+    let ids = ["one", "two", "three", "four", "five"];
+    let calls: Vec<(&str, Value)> = ids
+        .into_iter()
+        .zip(keys)
+        .map(|(id, key)| {
+            let task = format!("{key} look");
+            (id, json!({"task": task, "background": true}))
+        })
+        .collect();
+    let mut turns = vec![start(&calls)];
+    turns.extend(keys.map(|key| {
+        let answer = format!("{key}-ANSWER");
+        child(key, later(Turn::text(&answer), 1500))
+    }));
+    turns.push(start(&[(
+        "early",
+        json!({"task": "AGAIN look", "continue": "child-5"}),
+    )]));
+    // However the answers are spread over the steps.
+    turns.extend((0..6).map(|_| Turn::text("waiting")));
+    let run = project.ask(turns);
+    let early = run.result("early");
+    assert!(early.contains("child-5 is still at work"), "{early}");
+    let requests = of_parent(&run);
+    let last = Value::from((*requests.last().expect("requests")).clone()).to_string();
+    for key in keys {
+        assert_eq!(
+            last.matches(&format!("{key}-ANSWER")).count(),
+            1,
+            "{key}: {last}"
+        );
+    }
+}
+
+/// A command that says it has begun and then goes on for longer than any test,
+/// and one that waits until it has.
+fn endless(project: &Project) -> (Turn, Turn) {
+    let begun = project.dir.path().join("begun");
+    let begun = begun.display().to_string().replace('\\', "/");
+    let wait = format!("until [ -f '{begun}' ]; do sleep 0.1; done");
+    (
+        shell(&format!("touch '{begun}'; sleep 600")),
+        Turn::call(
+            "wait",
+            "shell",
+            &json!({"action": "run", "command": wait, "timeout_ms": 60_000}).to_string(),
+        ),
+    )
+}
+
+#[test]
+fn a_run_that_ends_stops_its_background_children_and_keeps_their_changes() {
+    let project = Project::new();
+    project.configure("[limits]\nmax_agent_steps = 3\n");
+    let (endless, wait) = endless(&project);
+    let run = project.ask(vec![
+        start(&[(
+            "start",
+            json!({"task": "ALPHA change", "write": true, "background": true}),
+        )]),
+        // In one reply, as the child has no more steps than the run has left.
+        child(
+            "ALPHA",
+            Turn {
+                tool_calls: [edits("two.txt", "two", "half done"), endless]
+                    .into_iter()
+                    .flat_map(|turn| turn.tool_calls)
+                    .enumerate()
+                    .map(|(index, call)| ScriptedCall {
+                        id: format!("c{index}"),
+                        ..call
+                    })
+                    .collect(),
+                ..Turn::default()
+            },
+        ),
+        wait,
+        Turn::text("out of steps"),
+    ]);
+    assert_eq!(
+        run.json()["stop_reason"],
+        "max_model_turns",
+        "{}",
+        run.stdout()
+    );
+    let stderr = run.stderr();
+    assert!(
+        stderr.contains("agent child-1 was stopped because the turn ended"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("Its changes were not brought back"),
+        "{stderr}"
+    );
+    assert_eq!(project.read("two.txt").as_deref(), Some("two\n"));
+    let kept = project.copies();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(kept[0].join("two.txt")).expect("kept"),
+        "half done\n"
+    );
+}
+
+#[test]
+fn the_next_turn_of_a_session_hears_of_the_child_the_last_one_left_and_goes_on_with_it() {
+    let project = Project::new();
+    project.configure("[limits]\nmax_agent_steps = 3\n");
+    let (endless, wait) = endless(&project);
+    let run = project.run(
+        vec![
+            start(&[(
+                "start",
+                json!({"task": "ALPHA change", "write": true, "background": true}),
+            )]),
+            child("ALPHA", edits("two.txt", "two", "by the child")),
+            child("ALPHA", endless),
+            wait,
+            Turn::text("out of steps"),
+            start(&[("more", json!({"task": "MORE of it", "continue": "child-1"}))]),
+            child("MORE", Turn::text("finished")),
+            child("MORE", Turn::text("finished")),
+            Turn::text("done"),
+            Turn::text("done"),
+        ],
+        &FREE,
+        "go\ngo on\n/quit\n",
+    );
+    let told = run
+        .requests
+        .iter()
+        .map(ToString::to_string)
+        .find(|body| body.contains("go on") && body.contains("child_result name="))
+        .unwrap_or_else(|| panic!("{}", run.stdout()));
+    assert!(
+        told.contains("child-1 was stopped because the turn ended."),
+        "{told}"
+    );
+    assert!(told.contains("continue it to finish them"), "{told}");
+    let more = run.result("more");
+    assert!(more.contains("1 file: two.txt."), "{more}");
+    assert_eq!(project.read("two.txt").as_deref(), Some("by the child\n"));
+    assert_eq!(project.copies(), Vec::<PathBuf>::new());
 }

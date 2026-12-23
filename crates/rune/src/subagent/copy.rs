@@ -264,8 +264,8 @@ impl ChildCopy {
         let files = listed(names.iter().map(String::as_str));
         if !completed {
             let note = format!(
-                "It did not finish, so its changes were not brought back. {}: {files}. They are \
-                 kept in {}; continue it to finish them.",
+                "Its changes were not brought back. {}: {files}. They are kept in {}; continue it \
+                 to finish them.",
                 counted(names.len()),
                 self.copy.keep()
             );
