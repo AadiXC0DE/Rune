@@ -119,6 +119,13 @@ pub fn resolve(context: &ExecutionContext, raw: &str) -> Result<ResolvedPath> {
         return Err(RuneError::invalid_field("path", "path contains a NUL byte")
             .with_observed(raw.escape_debug().to_string()));
     }
+    if cfg!(windows)
+        && let Some(problem) = rune_core::paths::windows_name_problem(raw)
+    {
+        return Err(RuneError::invalid_field("path", problem)
+            .with_observed(raw)
+            .with_hint("choose another name"));
+    }
     let candidate = if let Some(rest) = raw.strip_prefix("~/") {
         home()?.join(rest)
     } else if raw == "~" {
@@ -1523,5 +1530,48 @@ mod tests {
         let (start, end) = head_and_tail(&text, 9000);
         assert_eq!(start.len(), 3000);
         assert_eq!(end.len(), 6000);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_name_windows_takes_for_something_else_is_refused_by_every_file_tool() {
+        let repo = Repo::new();
+        let registry = crate::inventory::builtin_default().expect("registry");
+        for (path, part) in [
+            ("nul", "name of a device"),
+            ("src/CON", "name of a device"),
+            ("logs/com1.txt", "name of a device"),
+            ("notes.txt:hidden", "hidden stream"),
+            ("draft.", "ends in a dot or a space"),
+            ("folder /a.txt", "ends in a dot or a space"),
+        ] {
+            for (tool, arguments) in [
+                (
+                    "write_file",
+                    serde_json::json!({ "path": path, "content": "x" }),
+                ),
+                ("read_file", serde_json::json!({ "path": path })),
+                ("create_directory", serde_json::json!({ "path": path })),
+                (
+                    "rename_file",
+                    serde_json::json!({ "path": "README.md", "new_path": path }),
+                ),
+            ] {
+                let output = registry
+                    .call(tool, &arguments, &repo.context())
+                    .expect("call");
+                assert!(output.is_error, "{tool} {path}");
+                assert!(output.text.contains(part), "{tool} {path}: {}", output.text);
+            }
+        }
+        // Names that only look like one.
+        for path in ["null.txt", "console.log", "src/aux_.rs", "./a.txt", "../x"] {
+            assert_eq!(rune_core::paths::windows_name_problem(path), None, "{path}");
+        }
+        let absolute = repo.path().join("a.txt");
+        assert_eq!(
+            rune_core::paths::windows_name_problem(absolute.as_str()),
+            None
+        );
     }
 }

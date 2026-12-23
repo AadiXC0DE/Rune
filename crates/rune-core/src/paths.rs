@@ -395,6 +395,34 @@ pub fn plain_spelling(path: &str) -> Option<String> {
     Some(plain)
 }
 
+/// Why Windows would take a path for another file than it spells, or `None` when
+/// it would not: a device such as `nul` or `com1.txt`, a stream (`a:b`), or a
+/// name whose last dot or space it drops.
+#[must_use]
+pub fn windows_name_problem(path: &str) -> Option<String> {
+    let rest = path.strip_prefix("\\\\?\\").unwrap_or(path);
+    let drive = rest.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && rest.as_bytes().get(1) == Some(&b':');
+    let rest = if drive { &rest[2..] } else { rest };
+    rest.split(['/', '\\'])
+        .filter(|name| !matches!(*name, "" | "." | ".."))
+        .find_map(|name| {
+            if is_device_name(name) {
+                Some(format!("`{name}` is the name of a device on Windows"))
+            } else if name.contains(':') {
+                Some(format!(
+                    "`{name}` has a `:`, which on Windows names a hidden stream of a file"
+                ))
+            } else if name.ends_with(['.', ' ']) {
+                Some(format!(
+                    "`{name}` ends in a dot or a space, which Windows leaves out"
+                ))
+            } else {
+                None
+            }
+        })
+}
+
 /// True for the names Windows treats as devices in any folder, with or
 /// without an extension.
 fn is_device_name(name: &str) -> bool {

@@ -513,6 +513,10 @@ impl Extras for EditorSession {
             {
                 checkpoints.follow_log(&self.paths, &id, false);
             }
+            // Stored while the user reads and types, as a session does.
+            if let Some(checkpoints) = &checkpoints {
+                checkpoints.prepare();
+            }
             *lock(&self.checkpoints) = checkpoints.map(Arc::new);
         }
         self.detached(session, 0).observe(

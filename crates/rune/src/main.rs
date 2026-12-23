@@ -3525,7 +3525,10 @@ fn run_workspace_edit(
                 );
             };
             let resolved = resolve_directory(raw)?;
-            if directories.contains(&resolved) {
+            if directories
+                .iter()
+                .any(|entry| same_directory(entry, &resolved))
+            {
                 // Adding what is already there is not an error; reporting it as
                 // one would make a repeated command look broken.
                 if !output.json {
@@ -3552,7 +3555,7 @@ fn run_workspace_edit(
                 );
             };
             let before = directories.len();
-            directories.retain(|entry| entry != raw);
+            directories.retain(|entry| !same_directory(entry, raw));
             if directories.len() == before {
                 return Err(
                     RuneError::new(ErrorCode::NotFound, format!("`{raw}` is not listed"))
@@ -3607,7 +3610,14 @@ fn resolve_directory(raw: &str) -> Result<String> {
             format!("`{absolute}` could not be resolved: {err}"),
         )
     })?;
-    Ok(canonical.to_string())
+    Ok(rune_core::paths::display_path(canonical.as_str()))
+}
+
+/// Whether two entries name one directory. One an earlier version wrote may have
+/// the long form Windows gives a resolved path.
+fn same_directory(one: &str, other: &str) -> bool {
+    use rune_core::paths::display_path;
+    display_path(one) == display_path(other)
 }
 
 /// Expands a leading tilde to the home directory.
@@ -3925,9 +3935,11 @@ exit 1
         let raw = child.join("..");
         let resolved = resolve_directory(raw.to_str().expect("utf8")).expect("resolved");
         assert!(Utf8PathBuf::from(&resolved).is_absolute(), "{resolved}");
+        let canonical = dir.path().canonicalize().expect("canonical directory");
         assert_eq!(
-            std::path::Path::new(&resolved),
-            dir.path().canonicalize().expect("canonical directory")
+            resolved,
+            rune_core::paths::display_path(canonical.to_str().expect("utf8")),
+            "without the prefix Windows puts before it"
         );
     }
 

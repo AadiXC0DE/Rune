@@ -1645,13 +1645,20 @@ fn config_mutation_command(root: &camino::Utf8Path) -> Command {
     command
 }
 
+/// A folder as the configuration names it: resolved, without the prefix Windows
+/// puts before a resolved path.
+fn as_written(path: &camino::Utf8Path) -> String {
+    let resolved = path.canonicalize_utf8().expect("canonical directory");
+    rune_core::paths::display_path(resolved.as_str())
+}
+
 #[test]
 fn workspace_clear_reports_an_empty_list_and_persists_it() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = camino::Utf8Path::from_path(dir.path()).expect("utf8");
     let added = root.join("added");
     std::fs::create_dir(&added).expect("additional directory");
-    let added = added.canonicalize_utf8().expect("canonical directory");
+    let added = as_written(&added);
 
     for (args, expected) in [
         (vec!["add", added.as_str()], serde_json::json!([added])),
@@ -1699,14 +1706,13 @@ fn workspace_mutations_read_and_write_the_active_config() {
         let added = root.join("added");
         std::fs::create_dir(&existing).expect("existing directory");
         std::fs::create_dir(&added).expect("added directory");
-        let existing = existing.canonicalize_utf8().expect("canonical existing");
-        let added = added.canonicalize_utf8().expect("canonical added");
+        let (existing, added) = (as_written(&existing), as_written(&added));
         let mut original: toml::Table =
             toml::from_str("effort = 'high'\n[models]\nanthropic = 'saved-model'\n")
                 .expect("original config");
         original.insert(
             "additional_directories".to_owned(),
-            toml::Value::Array(vec![toml::Value::String(existing.to_string())]),
+            toml::Value::Array(vec![toml::Value::String(existing.clone())]),
         );
         rune_core::paths::create_dir_private(active_path.parent().expect("active parent"))
             .expect("private active parent");
@@ -1797,7 +1803,8 @@ fn a_workspace_directory_is_added_beside_the_comments() {
         assert!(out.status.success(), "{out:?}");
         std::fs::read_to_string(&path).expect("config")
     };
-    let literal = toml::Value::String(alpha.to_string());
+    // Written as a person would write it, without the prefix of a resolved path.
+    let literal = toml::Value::String(rune_core::paths::display_path(alpha.as_str()));
     assert_eq!(
         run(&["add", "alpha"]),
         before.replace(

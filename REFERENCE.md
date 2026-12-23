@@ -2015,7 +2015,8 @@ never passes. A repository's project configuration cannot set `shell_env`. Unles
 the environment already sets them, commands get `PAGER`, `GIT_PAGER`, `GH_PAGER`
 and `MANPAGER` set to `cat`, `GIT_TERMINAL_PROMPT=0`, `PIP_PROGRESS_BAR=off`,
 `TQDM_DISABLE=1` and `AI_AGENT=rune`; a command without a terminal also gets
-`TERM=dumb` and `NO_COLOR=1`.
+`TERM=dumb` and `NO_COLOR=1`. On Windows Python gets `PYTHONIOENCODING=utf-8`, unless you
+set that or `PYTHONUTF8`, so that it can print any text to a pipe as it can to a terminal.
 
 Sandboxed commands may also write the build tools' caches under the home
 directory: `~/.cache`, `~/Library/Caches`, `~/.cargo/registry`, `~/.cargo/git`,

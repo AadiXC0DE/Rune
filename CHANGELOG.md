@@ -30,6 +30,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - An editor's model list has the models of every connected provider, the ones used last
   first, and choosing one of another provider continues the same conversation there. A
   session opened again goes on with the provider it was on.
+- `read_file` shows UTF-16 files and files in an older code page as text, and `edit_file`,
+  `write_file` and `apply_patch` change them in their own encoding. They were refused.
 - Secrets are replaced by a mark that names them before they reach a model, the session
   log or an export: keys of known services, private keys, and the values your `.env` files
   and environment call secret. An edit puts the value back where the file has it.
@@ -299,6 +301,12 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - A subagent follows the instruction files of the folders it works in, sees images it
   reads, reads several files at once, and waits for a slow or failing provider as long
   as the run that started it.
+- On Windows, Python run by a command no longer stops when it prints text outside the
+  machine's code page.
+- On Windows the file tools refuse a name the system takes for something else, such as
+  `nul`, `com1.txt`, `a:b` or one that ends in a dot, and say why.
+- `rename_file` can change a name in case alone.
+- `rune workspace add` writes and shows a Windows path without its `\\?\` prefix.
 - A first checkpoint that took over 30 seconds failed and left a lock behind that made
   every later one fail, so nothing could be undone in that project.
 - On Windows, closing an MCP server took about two seconds.

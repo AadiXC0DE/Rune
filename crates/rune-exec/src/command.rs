@@ -807,6 +807,8 @@ pub const ALLOWED_ENVIRONMENT: &[&str] = &[
     "CI",
     "PYTHONPATH",
     "PYTHONHOME",
+    "PYTHONUTF8",
+    "PYTHONIOENCODING",
     "NODE_PATH",
     "NODE_OPTIONS",
     "CARGO_TARGET_DIR",
@@ -932,6 +934,15 @@ fn command_environment_from(
         environment
             .entry(name.to_owned())
             .or_insert_with(|| value.to_owned());
+    }
+    // Python writes to a pipe in the machine's code page on Windows, and stops at
+    // the first character that has no place in it. To a terminal it writes any.
+    // Only its standard streams are changed: how it opens files stays as it is
+    // for the user, so what works here works there.
+    if cfg!(windows) && !environment.contains_key("PYTHONUTF8") {
+        environment
+            .entry("PYTHONIOENCODING".to_owned())
+            .or_insert_with(|| "utf-8".to_owned());
     }
     if !terminal {
         environment.insert("TERM".to_owned(), "dumb".to_owned());
@@ -3097,5 +3108,35 @@ mod tests {
         assert_eq!(text, "01234567");
         assert!(!truncated);
         assert_eq!(retained, 8);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn python_prints_any_text_to_a_pipe() {
+        let found = Command::new("python")
+            .args(["-c", "print(1)"])
+            .output()
+            .is_ok_and(|output| output.status.success());
+        let environment = environment_of(&[], &[], &[], false);
+        assert_eq!(
+            environment.get("PYTHONIOENCODING").map(String::as_str),
+            Some("utf-8")
+        );
+        // What the user set stays, and either setting is theirs to make.
+        let own = environment_of(&[("PYTHONIOENCODING", "latin-1")], &[], &[], false);
+        assert_eq!(own["PYTHONIOENCODING"], "latin-1");
+        let own = environment_of(&[("PYTHONUTF8", "1")], &[], &[], false);
+        assert!(!own.contains_key("PYTHONIOENCODING"), "{own:?}");
+        if !found {
+            return;
+        }
+        let output = Command::new("python")
+            .args(["-c", "print(chr(0x65e5) + chr(0x2713))"])
+            .env_clear()
+            .envs(command_environment(&EnvironmentPolicy::default(), false))
+            .output()
+            .expect("python runs");
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim_end(), "日✓");
     }
 }
