@@ -227,6 +227,11 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - The C library takes `allowUnsandboxed` and `limits` when it is opened, so a program can
   bound the steps of a turn or refuse commands that no sandbox holds.
 
+#### Before and after installing
+
+- `examples/first-fix` is a small project with one failing test, with what to type and what
+  you see, for trying Rune before you let it into a project of your own.
+
 ### Changed
 
 #### The `auto` mode

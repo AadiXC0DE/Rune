@@ -3,6 +3,10 @@
 [![CI](https://github.com/AadiXC0DE/Rune/actions/workflows/ci.yml/badge.svg)](https://github.com/AadiXC0DE/Rune/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
+<!-- A recording of a real session goes here, made by scripts/record-first-fix.py:
+![A terminal session: Rune runs a failing test, changes one file, and the test passes.](assets/first-fix.gif)
+*One real session, waiting time cut. Model, time and cost are in the last frame.* -->
+
 Rune is an open-source coding agent. You tell it what you want in a terminal; it reads
 your project, changes files, runs commands and checks the result. It works with the
 model you choose, hosted or on your own machine.
@@ -10,6 +14,9 @@ model you choose, hosted or on your own machine.
 It is one native binary for macOS, Linux and Windows, written in Rust, with no account
 and no telemetry. It also runs in scripts and CI, in editors that speak the Agent Client
 Protocol, and inside other programs.
+
+<!-- five numbers -->
+<!-- /five numbers -->
 
 Try it without installing at [rune.heyaadi.com](https://rune.heyaadi.com): the
 page runs the harness as WebAssembly.
@@ -61,6 +68,9 @@ The first time, Rune shows a short list of model providers under the prompt. A k
 exported in your shell, or a model server running on your machine, comes first and Enter
 takes it. Otherwise choose what you have and paste its key, or choose ChatGPT and sign in
 in the browser. What you type before that is kept and sent once you are connected.
+
+To see it work before you let it into a project of your own, there is
+[a small one with a failing test](examples/first-fix/).
 
 In a session:
 

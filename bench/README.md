@@ -214,6 +214,9 @@ between two runs of the script means nothing. Before and after each group of tim
 script looks at how much of the processor is in use and how evenly equal work runs, and says
 in the table's heading when the machine was too busy for the times to be used.
 
+`scripts/readme-numbers.py` writes five of these numbers into the project's README, from files
+measured with `--archive` on a release and from nothing else.
+
 `--agent NAME[=PATH]` adds another agent to A1, A2, A3 and A6, started by its adapter in
 `bench/kit/adapters`, unmodified. The other four numbers need to know a program's own tools and
 commands, so they exist for Rune only. `--only A6,A7` measures some of them;
