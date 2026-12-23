@@ -35,7 +35,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use camino::Utf8PathBuf;
+use camino::{Utf8Path, Utf8PathBuf};
 use serde_json::{Value, json};
 
 use rune_core::budget::{BudgetSet, LimitName};
@@ -1461,7 +1461,13 @@ impl Session {
             Transport::Stdio {
                 command,
                 environment,
-            } => StdioSession::open(&config.name, command, environment).map(Self::Stdio),
+            } => StdioSession::open(
+                &config.name,
+                command,
+                environment,
+                config.directory.as_deref(),
+            )
+            .map(Self::Stdio),
             #[cfg(not(target_family = "wasm"))]
             Transport::Http {
                 url,
@@ -1660,6 +1666,8 @@ struct StdioSession {
     stray: StrayLines,
     /// Ends a request made while the server starts, when set.
     stop: Option<Arc<AtomicBool>>,
+    /// Where it runs, when that is not where this process does.
+    directory: Option<std::path::PathBuf>,
 }
 
 /// Lines a server printed on the stream the protocol uses, which were skipped.
@@ -1705,6 +1713,7 @@ impl StdioSession {
         server: &str,
         command: &[String],
         environment: &BTreeMap<String, String>,
+        directory: Option<&Utf8Path>,
     ) -> Result<Self> {
         let program = command
             .first()
@@ -1727,6 +1736,10 @@ impl StdioSession {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        let directory = directory.map(|directory| directory.as_std_path().to_owned());
+        if let Some(directory) = &directory {
+            builder.current_dir(directory);
+        }
         // The child leads its own process group, so a server that starts helpers
         // is ended as a tree rather than one process at a time.
         rune_exec::own_group(&mut builder);
@@ -1767,6 +1780,7 @@ impl StdioSession {
             stderr_tail,
             stray: StrayLines::default(),
             stop: None,
+            directory,
         })
     }
 
@@ -1868,7 +1882,10 @@ impl StdioSession {
                             id: asked,
                             method: asked_for,
                         }) => {
-                            let reply = protocol::reply(&asked, protocol::answer(&asked_for));
+                            let reply = protocol::reply(
+                                &asked,
+                                protocol::answer(&asked_for, self.directory.as_deref()),
+                            );
                             self.write(reply, &asked_for, timeout, deadline, cancelled)?;
                         }
                         Ok(_) => {}
@@ -2992,6 +3009,7 @@ mod tests {
                 "blocked",
                 &["/bin/sh".to_owned(), "-c".to_owned(), "sleep 3".to_owned()],
                 &BTreeMap::new(),
+                None,
             )
             .expect("server");
             let params = json!({"padding": "x".repeat(1024 * 1024)});

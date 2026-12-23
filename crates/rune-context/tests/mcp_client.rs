@@ -93,6 +93,7 @@ impl Fixture {
             startup_timeout_ms: 10_000,
             operation_timeout_ms: 10_000,
             restart_limit: 1,
+            directory: None,
         }
     }
 }
@@ -135,6 +136,7 @@ fn missing_config(name: &str) -> ServerConfig {
         startup_timeout_ms: 5_000,
         operation_timeout_ms: 5_000,
         restart_limit: 1,
+        directory: None,
     }
 }
 
@@ -1282,6 +1284,7 @@ fn a_server_whose_command_disappears_fails_at_once_after_one_notice() {
         startup_timeout_ms: 10_000,
         operation_timeout_ms: 10_000,
         restart_limit: 1,
+        directory: None,
     };
     // A program copied a moment ago can fail to start with "text file busy"
     // while a process another test forked still holds the copy open for
@@ -1597,6 +1600,7 @@ fn remote_config(name: &str, url: &str) -> ServerConfig {
         startup_timeout_ms: 10_000,
         operation_timeout_ms: 5_000,
         restart_limit: 1,
+        directory: None,
     }
 }
 
@@ -2013,6 +2017,7 @@ impl SseFixture {
             startup_timeout_ms: 10_000,
             operation_timeout_ms: 5_000,
             restart_limit: 1,
+            directory: None,
         }
     }
 }

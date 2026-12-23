@@ -1528,7 +1528,9 @@ fn resolve(
         Some(value) => config.with_authorization(value),
         None => Ok(config),
     });
-    config.map_err(|error| invalid(error.message()))
+    config
+        .map(|config| config.in_directory(workspace))
+        .map_err(|error| invalid(error.message()))
 }
 
 fn redact(message: &str, secrets: &mut [String]) -> String {

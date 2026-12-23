@@ -822,7 +822,7 @@ impl<W: Write + Send + 'static> Server<W> {
         let workspace = optional_string(params, "cwd")?
             .map_or_else(|| self.config.workspace.clone(), Utf8PathBuf::from);
         require_absolute(&workspace, "cwd")?;
-        let mcp = crate::mcp::connect(params, &self.config.limits)?;
+        let mcp = crate::mcp::connect(params, &self.config.limits, &workspace)?;
         let setup = self.setup_in(&workspace, None)?;
         let host_tools = host_tools(&setup, params, mcp.as_deref())?;
         let mut sessions = self.lock_sessions()?;
@@ -850,7 +850,9 @@ impl<W: Write + Send + 'static> Server<W> {
     fn load_session(self: &Arc<Self>, params: &Value) -> std::result::Result<Value, RpcError> {
         let id = string_field(params, "sessionId")?;
         let roots = additional_roots(params)?;
-        let mcp = crate::mcp::connect(params, &self.config.limits)?;
+        let named = optional_string(params, "cwd")?.map(Utf8PathBuf::from);
+        let workspace = named.as_deref().unwrap_or(&self.config.workspace);
+        let mcp = crate::mcp::connect(params, &self.config.limits, workspace)?;
         let setup = self.stored_setup(&id, params)?;
         let host_tools = host_tools(&setup, params, mcp.as_deref())?;
         let updates = {
@@ -877,7 +879,9 @@ impl<W: Write + Send + 'static> Server<W> {
     fn resume_session(self: &Arc<Self>, params: &Value) -> std::result::Result<Value, RpcError> {
         let id = string_field(params, "sessionId")?;
         let roots = additional_roots(params)?;
-        let mcp = crate::mcp::connect(params, &self.config.limits)?;
+        let named = optional_string(params, "cwd")?.map(Utf8PathBuf::from);
+        let workspace = named.as_deref().unwrap_or(&self.config.workspace);
+        let mcp = crate::mcp::connect(params, &self.config.limits, workspace)?;
         let setup = self.stored_setup(&id, params)?;
         let host_tools = host_tools(&setup, params, mcp.as_deref())?;
         let mut sessions = self.lock_sessions()?;

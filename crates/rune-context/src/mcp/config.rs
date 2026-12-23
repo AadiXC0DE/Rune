@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
 
+use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -75,6 +76,7 @@ pub fn import_claude_desktop(text: &str, max_servers: usize) -> Result<Value> {
             startup_timeout_ms: default_startup_timeout_ms(),
             operation_timeout_ms: default_operation_timeout_ms(),
             restart_limit: default_restart_limit(),
+            directory: None,
         };
         config.validate().map_err(|_| {
             RuneError::invalid_field(
@@ -303,9 +305,21 @@ pub struct ServerConfig {
     pub operation_timeout_ms: u64,
     /// Automatic restarts permitted before the server is left failed.
     pub restart_limit: u32,
+    /// The project a server started here runs in and is told of. None for the
+    /// directory of this process.
+    #[serde(skip)]
+    pub directory: Option<Utf8PathBuf>,
 }
 
 impl ServerConfig {
+    /// Runs the server in `directory`, the project of the session it is for,
+    /// which need not be where this process was started.
+    #[must_use]
+    pub fn in_directory(mut self, directory: &Utf8Path) -> Self {
+        self.directory = Some(directory.to_owned());
+        self
+    }
+
     /// Returns the startup timeout.
     #[must_use]
     pub fn startup_timeout(&self) -> Duration {
@@ -424,6 +438,7 @@ impl TryFrom<RawServerConfig> for ServerConfig {
             startup_timeout_ms: raw.startup_timeout_ms,
             operation_timeout_ms: raw.operation_timeout_ms,
             restart_limit: raw.restart_limit,
+            directory: None,
         };
         config.validate()?;
         Ok(config)

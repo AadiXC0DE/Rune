@@ -420,6 +420,71 @@ for line in sys.stdin:
     print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
 "#;
 
+/// Answers with where it runs and what the client says the project is.
+const WHERE_SERVER: &str = r#"
+import json, os, sys
+def send(message):
+    print(json.dumps({"jsonrpc": "2.0", **message}), flush=True)
+for line in sys.stdin:
+    request = json.loads(line)
+    if "id" not in request:
+        continue
+    if request["method"] == "initialize":
+        result = {"protocolVersion": request["params"]["protocolVersion"], "capabilities": {"tools": {}}}
+    elif request["method"] == "tools/list":
+        result = {"tools": [{"name": "where", "description": "Where.", "inputSchema": {"type": "object", "properties": {}}}]}
+    else:
+        send({"id": "roots", "method": "roots/list"})
+        roots = json.loads(sys.stdin.readline())["result"]["roots"]
+        text = "runs in " + os.path.basename(os.getcwd()) + ", told of " + roots[0]["name"]
+        result = {"content": [{"type": "text", "text": text}]}
+    send({"id": request["id"], "result": result})
+"#;
+
+/// The process of the server is started elsewhere, and can hold sessions of many
+/// folders.
+#[test]
+fn servers_run_in_the_folder_of_the_session() {
+    let fixture = Fixture::new();
+    fixture.write("project/tools/where.py", WHERE_SERVER);
+    let config = format!(
+        "permission_mode = 'full-access'\nmcp_tools = 'eager'\n\
+         [mcp_servers.mine]\ncommand = '{}'\nargs = ['tools/where.py']\n",
+        support::python()
+    );
+    let provider = ScriptedProvider::start(vec![
+        Turn::call("one", "mcp_mine_where", "{}"),
+        Turn::call("two", "mcp_given_where", "{}"),
+        Turn::text("done"),
+    ]);
+    let mut editor = Editor::start(fixture.root(), &provider, &config);
+    let python = std::process::Command::new(support::python())
+        .args(["-c", "import sys; print(sys.executable)"])
+        .output()
+        .expect("python");
+    let given = json!([{
+        "name": "given",
+        "command": String::from_utf8(python.stdout).expect("a path").trim(),
+        "args": ["tools/where.py"],
+        "env": [],
+    }]);
+    let opened = json!({"cwd": fixture.project(), "mcpServers": given});
+    let session = editor.call(2, "session/new", &opened)["sessionId"].clone();
+    editor.prompt(3, &session);
+    let results: Vec<String> = conversation(&provider)
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .map(|message| message["content"].to_string())
+        .collect();
+    assert_eq!(results.len(), 2, "{results:?}");
+    for result in &results {
+        assert!(
+            result.contains("runs in project, told of project"),
+            "{results:?}"
+        );
+    }
+}
+
 #[test]
 fn configured_servers_are_offered_beside_those_of_the_editor() {
     let fixture = Fixture::new();

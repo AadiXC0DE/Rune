@@ -25,12 +25,14 @@ pub fn file(directory: &Utf8Path, config: &ServerConfig) -> Utf8PathBuf {
 }
 
 /// The digest a server's cache file is named by: its name, transport kind,
-/// command and arguments, and URL, and nothing else.
+/// command and arguments, the folder it runs in, and URL, and nothing else.
 #[must_use]
 pub fn key(config: &ServerConfig) -> String {
     let identity = match &config.transport {
         Transport::Stdio { command, .. } => json!({
             "name": config.name, "transport": "stdio", "command": command,
+            // `node ./server.js` is another server in another project.
+            "directory": config.directory,
         }),
         Transport::Http { url, .. } => json!({
             "name": config.name, "transport": "http", "url": url,
@@ -110,6 +112,7 @@ mod tests {
             startup_timeout_ms: 1_000,
             operation_timeout_ms: 1_000,
             restart_limit: 1,
+            directory: None,
         }
     }
 
@@ -157,6 +160,10 @@ mod tests {
         assert_ne!(
             key(&base),
             key(&stdio("other", &["server", "--fast"], "one"))
+        );
+        assert_ne!(
+            key(&base),
+            key(&base.clone().in_directory("/work/app".into()))
         );
         let http = |url: &str, header: &str| ServerConfig {
             transport: Transport::Http {

@@ -609,6 +609,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 #### Editor sessions
 
+- MCP servers of an editor session run in the project it has open, and are told of it.
+  They ran where the editor had started Rune, so `./tools/server.js` was not found or a
+  file server showed another folder.
 - Editor sessions (`rune acp`, `rune rpc` and the libraries that start them)
   could not run any shell command on Windows: an approved command was still
   refused because Windows has no command sandbox. They now follow

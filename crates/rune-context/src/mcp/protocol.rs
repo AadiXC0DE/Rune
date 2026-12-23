@@ -125,16 +125,20 @@ pub const METHOD_NOT_FOUND: i64 = -32601;
 
 /// The answer to a server request: a result, or a code and a message.
 ///
-/// `ping` is answered with an empty result and `roots/list` with the
-/// directory the client runs in, which is the one the server was started
-/// in. Anything else was not advertised and is refused as an unknown method,
+/// `ping` is answered with an empty result and `roots/list` with
+/// `directory`, the one the server was started in: the client's own when it is
+/// `None`. Anything else was not advertised and is refused as an unknown method,
 /// so the server stops waiting instead of hanging the call it interrupted.
-pub fn answer(method: &str) -> std::result::Result<Value, (i64, String)> {
+pub fn answer(
+    method: &str,
+    directory: Option<&std::path::Path>,
+) -> std::result::Result<Value, (i64, String)> {
     match method {
         "ping" => Ok(serde_json::json!({})),
         "roots/list" => {
-            let roots = std::env::current_dir()
-                .ok()
+            let roots = directory
+                .map(std::path::Path::to_owned)
+                .or_else(|| std::env::current_dir().ok())
                 .map(|directory| {
                     let name = directory
                         .file_name()
@@ -416,15 +420,16 @@ mod tests {
 
     #[test]
     fn server_requests_get_a_result_or_method_not_found() {
-        assert_eq!(answer("ping"), Ok(serde_json::json!({})));
-        let roots = answer("roots/list").expect("roots");
+        assert_eq!(answer("ping", None), Ok(serde_json::json!({})));
+        let roots = answer("roots/list", None).expect("roots");
         let uri = roots["roots"][0]["uri"].as_str().expect("uri");
         assert!(uri.starts_with("file:///"), "{uri}");
         assert!(!uri.contains('\\') && !uri.contains(' '), "{uri}");
-        let (code, _) = answer("sampling/createMessage").expect_err("not offered");
+        let (code, _) = answer("sampling/createMessage", None).expect_err("not offered");
         assert_eq!(code, METHOD_NOT_FOUND);
         let encoded: Value =
-            serde_json::from_str(&reply(&serde_json::json!("x"), answer("nope"))).expect("json");
+            serde_json::from_str(&reply(&serde_json::json!("x"), answer("nope", None)))
+                .expect("json");
         assert_eq!(encoded["id"], "x");
         assert_eq!(encoded["error"]["code"], METHOD_NOT_FOUND);
     }
