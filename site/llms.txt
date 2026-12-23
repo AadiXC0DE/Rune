@@ -15,7 +15,9 @@ available. The landing page includes a WebAssembly demo of the harness.
 
 ## Repository documentation
 
-- [README](https://github.com/AadiXC0DE/Rune/blob/main/README.md): Installation, usage, configuration, and embedding.
+- [README](https://github.com/AadiXC0DE/Rune/blob/main/README.md): What Rune does, installation, and the first start.
+- [Reference](https://github.com/AadiXC0DE/Rune/blob/main/REFERENCE.md): Configuration, permissions, sandbox, sessions, hooks, skills, and embedding.
+- [Security](https://github.com/AadiXC0DE/Rune/blob/main/SECURITY.md): What the sandbox and the rules defend against, and what they do not.
 - [Command reference](https://github.com/AadiXC0DE/Rune/blob/main/COMMANDS.md): Generated command, flag, and limit documentation.
 - [Source](https://github.com/AadiXC0DE/Rune): Rust workspace and development instructions.
 - [Releases](https://github.com/AadiXC0DE/Rune/releases): Native release artifacts.
