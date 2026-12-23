@@ -2363,7 +2363,7 @@ fn an_alias_or_a_number_connects_under_the_preset_name() {
             "https://api.moonshot.ai/v1",
         ),
         (
-            "4",
+            "5",
             "deepseek",
             "DEEPSEEK_API_KEY",
             "https://api.deepseek.com",

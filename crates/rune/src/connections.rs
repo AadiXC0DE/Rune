@@ -132,6 +132,9 @@ impl Connections {
                 .map(|model| model.id().to_owned())
                 .unwrap_or_default();
                 target.context_window = None;
+                if crate::chatgpt::signs_in(&name) {
+                    return crate::chatgpt::account::is_signed_in(paths).then_some(target);
+                }
                 let usable = target.anonymous
                     || rune_net::auth::resolve(paths, &name, target.api_key_env.as_deref())
                         .is_ok_and(|credential| credential.is_some());
@@ -218,6 +221,8 @@ pub fn reach(settings: &mut Settings, paths: &Paths) {
 /// (`moved`) one goes unless the provider listed it. Otherwise it goes only when
 /// another provider listed it and this one, asked as well, did not: a model the
 /// user wrote for this provider may be missing from its list.
+///
+/// A spending limit that does nothing here has a line as well.
 pub fn keep_served_helpers(settings: &mut Settings, paths: &Paths, moved: bool) -> Vec<String> {
     let provider = provider_key(&settings.provider);
     let known = Connections::load(paths);
@@ -253,6 +258,7 @@ pub fn keep_served_helpers(settings: &mut Settings, paths: &Paths, moved: bool) 
             ));
         }
     }
+    lines.extend(crate::chatgpt::spend_limit_note(settings));
     lines
 }
 

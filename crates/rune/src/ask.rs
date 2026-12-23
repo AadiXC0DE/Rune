@@ -787,6 +787,9 @@ pub struct JsonResult {
     /// Requests whose cost is unknown.
     #[serde(skip_serializing_if = "is_zero_u64")]
     pub unpriced_requests: u64,
+    /// Requests that a plan covers, which have no cost.
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub plan_requests: u64,
     /// The last request's estimated tokens by part, with `--context-report`.
     /// Absent when no request was built.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -981,6 +984,7 @@ impl JsonResult {
             narration: Vec::new(),
             cost_usd: None,
             unpriced_requests: 0,
+            plan_requests: 0,
             context: None,
             experiment: None,
             verification: None,
@@ -2266,6 +2270,13 @@ pub fn run(
     // A spending limit cannot be kept without prices, so only then does the run
     // wait for the published list, and only when nothing here states them.
     // A gateway that says what it charged needs no price list to be stopped.
+    if options.max_cost_cents.is_some() && rune_net::chatgpt::is_plan(settings.provider.as_str()) {
+        return Err(RuneError::invalid_field(
+            "--max-cost",
+            "`--max-cost` does not apply to a ChatGPT plan: the plan covers the requests and they have no price",
+        )
+        .with_hint("leave it out and bound the run with --max-steps or --timeout, or use a provider with an API key"));
+    }
     let billed = compat.resolve(&settings.model).0.billed_cost;
     if options.max_cost_cents.is_some()
         && !billed
@@ -2952,6 +2963,7 @@ pub fn run(
         narration,
         cost_usd: cost.whole().map(rune_net::models_dev::dollars),
         unpriced_requests: cost.unpriced,
+        plan_requests: cost.covered,
         context: lock(&host.last_plan).take().and_then(|plan| {
             rune_agent::tokens::context_breakdown(
                 host.dialect(),
@@ -3765,6 +3777,7 @@ mod tests {
             narration: Vec::new(),
             cost_usd: None,
             unpriced_requests: 0,
+            plan_requests: 0,
             context: None,
             experiment: None,
             verification: Some("not_applicable"),

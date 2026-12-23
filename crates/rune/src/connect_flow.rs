@@ -17,6 +17,7 @@ use std::time::Duration;
 use rune_core::config::Settings;
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::Paths;
+use rune_net::chatgpt::USAGE_PAGE;
 use rune_net::providers::{self, CredentialKind, KnownProvider};
 
 use crate::config_lines::Edit;
@@ -409,6 +410,7 @@ pub fn run(
 ) -> Result<Connected> {
     let name = entry.name.to_owned();
     let endpoint = match entry.base_url {
+        Some(_) if crate::chatgpt::signs_in(&name) => crate::chatgpt::api_url(),
         // Connecting the provider in use again, to replace its key, keeps an
         // address the user set for it.
         Some(url) => provider_setup::inherited_endpoint(
@@ -440,6 +442,9 @@ pub fn report(connected: &Connected) {
     }
     if let Some(note) = &connected.note {
         println!("{note}");
+    }
+    if crate::chatgpt::signs_in(provider) {
+        println!("requests now use your ChatGPT plan; manage usage at {USAGE_PAGE}");
     }
     if connected.model.is_some() {
         println!(
@@ -480,8 +485,11 @@ pub fn establish(
 ) -> Result<Connected> {
     let target = target_settings(settings, name, &base_url);
     let agreed = provider_setup::agreed_plain_http(&target, &base_url);
+    let signs_in = crate::chatgpt::signs_in(name);
     let credential = if target.anonymous {
         rune_net::transport::Endpoint::anonymous_agreed(&base_url, agreed.as_deref())?;
+        None
+    } else if signs_in {
         None
     } else {
         let variable = target.api_key_env.as_deref();
@@ -505,7 +513,9 @@ pub fn establish(
         }
     };
 
-    let answer = if target.offline && !rune_net::transport::is_loopback_url(&base_url) {
+    let answer = if signs_in {
+        crate::chatgpt::models(paths, &target, answers.is_some())?
+    } else if target.offline && !rune_net::transport::is_loopback_url(&base_url) {
         None
     } else {
         Some(provider_setup::ask_for_models(
@@ -829,18 +839,18 @@ mod tests {
     #[test]
     fn a_number_selects_the_entry_printed_with_it() {
         let rendered = providers::render_choices();
-        assert!(rendered.contains("\n  4. deepseek "), "{rendered}");
+        assert!(rendered.contains("\n  5. deepseek "), "{rendered}");
         assert_eq!(
-            resolve_choice("4").map(|entry| entry.name),
+            resolve_choice("5").map(|entry| entry.name),
             Some("deepseek")
         );
         assert_eq!(
-            resolve_choice(" 18 ").map(|entry| entry.name),
+            resolve_choice(" 19 ").map(|entry| entry.name),
             Some("llamacpp")
         );
         assert!(resolve_choice("0").is_none());
-        assert!(resolve_choice("19").is_none());
-        assert_eq!(connection_name("4"), "deepseek");
+        assert!(resolve_choice("20").is_none());
+        assert_eq!(connection_name("5"), "deepseek");
     }
 
     #[test]

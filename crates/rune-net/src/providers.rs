@@ -18,6 +18,8 @@ pub enum CredentialKind {
     ApiKey,
     /// An explicitly selected local provider, without a credential.
     AnonymousLoopback,
+    /// A sign-in in the browser, renewed for as long as it is used.
+    SignIn,
 }
 
 /// One provider a user can connect.
@@ -138,6 +140,7 @@ impl KnownProvider {
         match self.credential {
             CredentialKind::ApiKey => "API key",
             CredentialKind::AnonymousLoopback => "no credential (loopback only)",
+            CredentialKind::SignIn => "sign-in in the browser",
         }
     }
 }
@@ -172,6 +175,20 @@ pub const KNOWN_PROVIDERS: &[KnownProvider] = &[
         required_headers: &[],
         review_model: Some("gpt-6-luna"),
         default_model: Some("gpt-6.1-sol"),
+        models_dev_key: Some("openai"),
+        group: ProviderGroup::Direct,
+    },
+    KnownProvider {
+        name: crate::chatgpt::NAME,
+        summary: "a ChatGPT Plus or Pro plan: Continue with ChatGPT",
+        base_url: Some("https://api.openai.com/v1"),
+        key_variable: None,
+        credential: CredentialKind::SignIn,
+        implemented: true,
+        required_headers: &[],
+        review_model: None,
+        default_model: Some("gpt-6.1-sol"),
+        // For context windows. Its prices are for requests with a key.
         models_dev_key: Some("openai"),
         group: ProviderGroup::Direct,
     },
@@ -397,9 +414,10 @@ pub const KNOWN_PROVIDERS: &[KnownProvider] = &[
 /// The providers a person who is new to this most likely has, in the order they
 /// are offered. The rest of the table is one step further, so a first choice is
 /// short enough to read.
-pub const COMMON_PROVIDERS: [&str; 6] = [
+pub const COMMON_PROVIDERS: [&str; 7] = [
     "anthropic",
     "openai",
+    crate::chatgpt::NAME,
     "gemini",
     "openrouter",
     "deepseek",
@@ -605,6 +623,8 @@ pub fn render_choices() -> String {
         );
         let second = if entry.group == ProviderGroup::Local {
             Some("no key needed (loopback only)".to_owned())
+        } else if entry.credential == CredentialKind::SignIn {
+            Some("no key needed, you sign in in the browser".to_owned())
         } else {
             let mut needs = Vec::new();
             if entry.base_url.is_none() {
@@ -936,7 +956,7 @@ mod tests {
     #[test]
     fn choices_are_grouped_and_numbered() {
         let rendered = render_choices();
-        assert_eq!(KNOWN_PROVIDERS.len(), 18);
+        assert_eq!(KNOWN_PROVIDERS.len(), 19);
         let lines: Vec<&str> = rendered.lines().collect();
         let headings = [
             "Direct from the model vendor",
@@ -963,17 +983,17 @@ mod tests {
             rendered.contains(&format!("\n{}needs ANTHROPIC_API_KEY\n", " ".repeat(18))),
             "{rendered}"
         );
-        assert!(rendered.contains("\n  4. deepseek "), "{rendered}");
-        assert!(rendered.contains("\n 11. openrouter   "), "{rendered}");
+        assert!(rendered.contains("\n  5. deepseek "), "{rendered}");
+        assert!(rendered.contains("\n 12. openrouter   "), "{rendered}");
         assert!(
-            rendered.contains("\n 15. chat_completions  the address"),
+            rendered.contains("\n 16. chat_completions  the address"),
             "{rendered}"
         );
         assert!(
-            rendered.contains("\n 16. ollama       Ollama running"),
+            rendered.contains("\n 17. ollama       Ollama running"),
             "{rendered}"
         );
-        assert!(rendered.contains("\n 18. llamacpp "), "{rendered}");
+        assert!(rendered.contains("\n 19. llamacpp "), "{rendered}");
 
         for (position, entry) in KNOWN_PROVIDERS.iter().enumerate() {
             let prefix = format!("{:>3}. {} ", position.saturating_add(1), entry.name);

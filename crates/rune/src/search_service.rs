@@ -282,6 +282,8 @@ pub fn credential_named(
     match named {
         None => Ok(provider),
         Some(name) if name.eq_ignore_ascii_case(&provider) => Ok(provider),
+        // One sign-in, whatever is in use now.
+        Some(name) if crate::chatgpt::signs_in(name) => Ok(rune_net::chatgpt::NAME.to_owned()),
         Some(name) => Service::named(name)
             .map(|service| service.name().to_owned())
             .ok_or_else(|| {
@@ -289,7 +291,7 @@ pub fn credential_named(
                     "name",
                     format!("`{name}` is neither the configured provider nor a search service"),
                 )
-                .with_hint("run `rune auth` to see the provider, or name brave or tavily")
+                .with_hint("run `rune auth` to see the provider, or name chatgpt, brave or tavily")
             }),
     }
 }

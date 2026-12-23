@@ -169,6 +169,14 @@ pub fn estimate_line(settings: &Settings, paths: &Paths) -> String {
             prices.cost_at(&usage, rune_net::transport::now_timestamp())
         })
         .map_or_else(|| "unknown".to_owned(), rune_net::cost::short_dollars);
+    if rune_net::chatgpt::is_plan(settings.provider.as_str()) {
+        return format!(
+            "sending 2 short requests to {} ({}), {}",
+            settings.provider,
+            settings.model,
+            rune_net::chatgpt::COVERED
+        );
+    }
     format!(
         "sending 2 short requests to {} ({}); estimated cost {estimate}",
         settings.provider, settings.model
@@ -255,10 +263,18 @@ pub fn provider_check(
     report.checks.push(limits_check(settings, paths));
     report.checks.push(RoundTripCheck::value(
         "cost",
-        report
-            .cost_usd
-            .as_ref()
-            .map_or_else(|| "unknown".to_owned(), |cost| format!("${cost}")),
+        report.cost_usd.as_ref().map_or_else(
+            || {
+                let plan = rune_net::chatgpt::is_plan(settings.provider.as_str());
+                if plan {
+                    rune_net::chatgpt::COVERED
+                } else {
+                    "unknown"
+                }
+                .to_owned()
+            },
+            |cost| format!("${cost}"),
+        ),
     ));
     Ok(report)
 }

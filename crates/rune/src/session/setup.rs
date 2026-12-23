@@ -291,7 +291,7 @@ pub(super) fn card_rows(host: &SessionHost) -> Vec<String> {
         .problem
         .iter()
         .flat_map(|problem| rune_term::width::wrap(problem, width))
-        .take(2)
+        .take(3)
         .map(|line| styled(&warning, &line))
         .collect();
     // A choice stays visible even where the words around it do not fit.
@@ -576,11 +576,11 @@ fn ask(
 
 /// Runs `work` beside a prompt that stays alive. `None` when the user did not
 /// wait for it: what it would have said is dropped.
-fn meanwhile<T: Send + 'static>(
+pub(super) fn meanwhile<T: Send + 'static>(
     host: &SessionHost,
     reader: &mut rune_term::input::KeyReader,
     out: &LiveSink,
-    doing: &str,
+    doing: &[String],
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<Option<T>> {
     let (send, done) = mpsc::channel();
@@ -602,10 +602,14 @@ fn meanwhile<T: Send + 'static>(
             }
         }
         if changed {
-            let menu = fitted(
-                vec![doing.to_owned(), "esc stops waiting".to_owned()],
-                usize::from(host.width()).saturating_sub(1),
-            );
+            let width = usize::from(host.width()).saturating_sub(1).max(1);
+            // Wrapped, not cut: one of the lines can be an address to copy.
+            let menu: Vec<String> = doing
+                .iter()
+                .map(String::as_str)
+                .chain(["esc stops waiting"])
+                .flat_map(|line| rune_term::width::wrap(line, width))
+                .collect();
             draw_prompt(reader, host, out, &menu, &prompt_marker(host), None)?;
         }
         reader.set_context(rune_term::keys::Context::Editor);
@@ -738,12 +742,15 @@ pub(super) fn connect(
         format!("saved {name} without checking it (offline); this session uses {model}")
     }];
     lines.extend(note);
+    if crate::chatgpt::signs_in(name) {
+        lines.extend(crate::chatgpt::in_use_lines(&config.paths));
+    }
     let chosen = connect_flow::selection(&target, Some(model));
     Ok(move_to(host, config, &chosen, listed, None, lines))
 }
 
 /// A key and what the provider said to it, or why to go back to the card.
-type Asked = std::result::Result<(Option<String>, Option<Answer>), Option<String>>;
+pub(super) type Asked = std::result::Result<(Option<String>, Option<Answer>), Option<String>>;
 
 /// Asks a provider for its models, with a key from the environment or one the
 /// user pastes, until it does not refuse the key.
@@ -760,6 +767,9 @@ fn ask_until_answered(
     target: &Settings,
 ) -> Result<Asked> {
     let name = entry.name;
+    if crate::chatgpt::signs_in(name) {
+        return plan_sign_in::ask(reader, host, out, config, target);
+    }
     let exported = if target.anonymous {
         None
     } else {
@@ -785,7 +795,7 @@ fn ask_until_answered(
             return Ok(Ok((credential, None)));
         }
         let (asked, paths, key) = (target.clone(), config.paths.clone(), credential.clone());
-        let doing = format!("asking {name} for its models...");
+        let doing = [format!("asking {name} for its models...")];
         let answer = meanwhile(host, reader, out, &doing, move || {
             ask_provider(&asked, &paths, key.as_deref())
         })?;
@@ -834,7 +844,11 @@ fn ask_key(
 
 /// Asks a provider for its models, then fetches the published sizes and prices
 /// when none are cached, so the first turn knows them.
-fn ask_provider(settings: &Settings, paths: &Paths, key: Option<&str>) -> Result<Answer> {
+pub(super) fn ask_provider(
+    settings: &Settings,
+    paths: &Paths,
+    key: Option<&str>,
+) -> Result<Answer> {
     let mut answer = provider_setup::ask_for_models(settings, key, connect_flow::LISTING_WAIT)?;
     if let Answer::Listed(catalog) = &mut answer {
         provider_setup::prime_catalog(settings, paths, CATALOG_WAIT);
@@ -1019,9 +1033,9 @@ mod tests {
     }
 
     #[test]
-    fn the_card_offers_six_providers_and_then_the_rest() {
+    fn the_card_offers_seven_providers_and_then_the_rest() {
         let mut card = Card::new(Vec::new(), None);
-        assert_eq!(card.rows.len(), 7);
+        assert_eq!(card.rows.len(), 8);
         let shown = card.picker.items().join("\n");
         assert!(shown.contains("a Claude API key"), "{shown}");
         for jargon in ["compatible", "Generate Content", "dialect", "loopback"] {

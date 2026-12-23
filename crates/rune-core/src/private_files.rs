@@ -93,6 +93,7 @@ impl PrivateFiles {
         let own = [
             (paths.credentials_file(), false),
             (paths.state_root.join("mcp-oauth"), true),
+            (paths.plan_sign_in_file(), false),
             (
                 paths.config_file(std::env::var("RUNE_CONFIG").ok().as_deref()),
                 false,

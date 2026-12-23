@@ -965,6 +965,7 @@ dependencies = [
  "flate2",
  "jiff",
  "regex",
+ "ring",
  "rune-acp",
  "rune-agent",
  "rune-context",

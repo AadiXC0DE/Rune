@@ -95,6 +95,9 @@ pub fn configure(
     let endpoint = crate::provider_setup::configured_endpoint(settings, paths)?;
     let dialect = match settings.provider.dialect() {
         "anthropic" => rune_acp::Dialect::Anthropic,
+        "responses" if rune_net::chatgpt::is_plan(settings.provider.as_str()) => {
+            rune_acp::Dialect::ChatGpt
+        }
         "responses" => rune_acp::Dialect::Responses,
         "gemini" => rune_acp::Dialect::Gemini,
         _ => rune_acp::Dialect::ChatCompletions,

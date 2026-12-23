@@ -415,7 +415,7 @@ pub const RUN: &[CommandSpec] = &[
             ),
         ],
         summary: "Connect a model provider, choosing from a list",
-        usage: "rune connect [<name> | brave | tavily] [--url <url>] [--plain-http] [--json]",
+        usage: "rune connect [<name> | brave | tavily] [--url <url>] [--plain-http] [--new-account] [--json]",
         flags: &[
             option(
                 "--url",
@@ -425,6 +425,10 @@ pub const RUN: &[CommandSpec] = &[
             flag(
                 "--plain-http",
                 "Accept an http:// address on your own network. Your key and your code are then sent unencrypted.",
+            ),
+            flag(
+                "--new-account",
+                "With chatgpt: sign in to another account in place of the one used before.",
             ),
             flag("--json", "Emit JSON."),
         ],

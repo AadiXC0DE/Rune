@@ -85,6 +85,8 @@ jiff = { version = "0.2", default-features = false }
 sha2 = "0.10"
 sha1 = "0.10"
 signal-hook = "0.3"
+# Checks who signed in. The TLS library links it already.
+ring = { version = "0.17", default-features = false, features = ["alloc"] }
 getrandom = "0.2"
 rustix = { version = "1", default-features = false, features = ["std"] }
 

@@ -273,6 +273,13 @@ impl Models {
                 dollars(prices.input),
                 dollars(prices.output)
             ),
+            None if self
+                .sources
+                .get(source)
+                .is_some_and(|source| rune_net::chatgpt::is_plan(&source.name)) =>
+            {
+                "your ChatGPT plan".to_owned()
+            }
             None if self.sources.get(source).is_some_and(Source::is_local) => "local".to_owned(),
             None => "unknown price".to_owned(),
         });

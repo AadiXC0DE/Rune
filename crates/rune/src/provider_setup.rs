@@ -43,6 +43,9 @@ pub fn default_base_url(provider: &Provider) -> Option<&'static str> {
 /// down is a convenience rather than a requirement.
 #[must_use]
 pub fn configured_base_url(settings: &Settings) -> Option<String> {
+    if crate::chatgpt::signs_in(settings.provider.as_str()) {
+        return Some(crate::chatgpt::api_url());
+    }
     settings
         .base_url
         .clone()
@@ -88,16 +91,35 @@ pub fn configured_endpoint(
         return traced(settings, anonymous.offline(settings.offline));
     }
     let provider = settings.provider.as_str();
-    let credential = auth::resolve(paths, provider, settings.api_key_env.as_deref())?
-        .ok_or_else(|| auth::missing_credential_error(provider, settings.api_key_env.as_deref()))?;
+    let signs_in = crate::chatgpt::signs_in(provider);
+    let credential = if signs_in {
+        // Read for each request instead: it lasts an hour, a session longer.
+        crate::chatgpt::account::check(paths)?;
+        String::new()
+    } else {
+        auth::resolve(paths, provider, settings.api_key_env.as_deref())?
+            .ok_or_else(|| {
+                auth::missing_credential_error(provider, settings.api_key_env.as_deref())
+            })?
+            .expose()
+            .to_owned()
+    };
     let mut endpoint = endpoint(
         &settings.provider,
         &base_url,
-        credential.expose(),
+        &credential,
         settings.offline,
         configured,
     );
     endpoint.plain_http = agreed;
+    if signs_in {
+        let paths = paths.clone();
+        endpoint.renewed = Some(std::sync::Arc::new(move || {
+            let token = crate::chatgpt::account::token(&paths)?;
+            keep_from_trace(&token);
+            Ok(token)
+        }));
+    }
     traced(settings, endpoint)
 }
 
@@ -154,6 +176,16 @@ fn traced(
     };
     endpoint.trace = Some(sink);
     Ok(endpoint)
+}
+
+/// Makes sure that a credential which came later is not in the trace either.
+fn keep_from_trace(secret: &str) {
+    let held = TRACE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(sink) = held.as_ref() {
+        sink.add_secrets(vec![secret.to_owned()]);
+    }
 }
 
 /// How long a local server has to accept a connection.
@@ -386,6 +418,22 @@ pub fn render_connection(settings: &Settings, paths: &Paths) -> String {
         let _ = writeln!(out, "credential anonymous (this machine or network only)");
         return out.trim_end().to_owned();
     }
+    if crate::chatgpt::signs_in(&provider) {
+        let account = crate::chatgpt::account::load(paths).ok().flatten();
+        let _ = match account.filter(|account| account.tokens.is_some()) {
+            Some(account) => writeln!(
+                out,
+                "credential signed in as {}\nusage     {}",
+                account.name(),
+                rune_net::chatgpt::USAGE_PAGE
+            ),
+            None => writeln!(
+                out,
+                "credential not signed in; run `rune connect {provider}`"
+            ),
+        };
+        return out.trim_end().to_owned();
+    }
     let resolved = auth::resolve(paths, &provider, settings.api_key_env.as_deref())
         .ok()
         .flatten();
@@ -577,6 +625,7 @@ pub fn enrich_from_cache(settings: &Settings, paths: &Paths, models: &mut [Model
     if let Some(key) = rune_net::models_dev::catalog_key(settings.provider.as_str()) {
         let cached = read_cached_limits(&paths.models_cache_file(), key);
         fill_in(cached.as_ref(), key, models);
+        without_plan_prices(settings, models);
     }
 }
 
@@ -729,6 +778,16 @@ pub fn enrich_with_capacity(settings: &Settings, paths: &Paths, catalog: &mut Ca
     };
     let published = fetch_provider_limits(settings, paths, key, MODELS_DEV_TIMEOUT);
     fill_in(published.as_ref(), key, &mut catalog.models);
+    without_plan_prices(settings, &mut catalog.models);
+}
+
+/// Takes out what a request with a key would cost where a plan covers it.
+fn without_plan_prices(settings: &Settings, models: &mut [ModelMetadata]) {
+    if rune_net::chatgpt::is_plan(settings.provider.as_str()) {
+        for model in models {
+            model.prices = None;
+        }
+    }
 }
 
 /// Copies what is published about each model into what its endpoint left
@@ -866,6 +925,9 @@ pub fn prices_of(
     paths: &Paths,
     model: &str,
 ) -> Option<rune_net::models_dev::Prices> {
+    if rune_net::chatgpt::is_plan(settings.provider.as_str()) {
+        return None;
+    }
     // Prices declared for the model come first: they exist for endpoints the
     // catalog does not price, or prices it has wrong.
     if let Some(declared) = settings.prices_declared_for(model) {

@@ -17,7 +17,10 @@ use rune_core::error::{Result, RuneError};
 use super::config::{ServerConfig, Transport};
 
 mod loopback;
-pub use loopback::{LoopbackAuthorization, OAuthTokenStore, OAuthTokens, register_client};
+pub use loopback::{
+    LoopbackAuthorization, OAuthTokenStore, OAuthTokens, challenge, encode, random_secret,
+    read_request, register_client,
+};
 
 /// Longest wait for one discovery request.
 const DISCOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);

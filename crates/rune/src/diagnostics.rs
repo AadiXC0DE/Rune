@@ -407,7 +407,7 @@ fn listing_check(
             Check::fail(
                 "provider",
                 err.code(),
-                format!("the endpoint refused the key from {source}"),
+                format!("the endpoint refused {source}"),
             )
             .with_hint(hint)
         }
@@ -435,8 +435,14 @@ fn listing_check(
         Ok(_) => Check::ok(
             "provider",
             format!(
-                "{} at {base_url}, key accepted, model {} listed",
-                settings.provider, settings.model
+                "{} at {base_url}, {} accepted, model {} listed",
+                settings.provider,
+                if crate::chatgpt::signs_in(settings.provider.as_str()) {
+                    "sign-in"
+                } else {
+                    "key"
+                },
+                settings.model
             ),
         ),
     }
@@ -456,6 +462,12 @@ fn answered(err: &rune_core::error::RuneError) -> bool {
 /// An exported key wins over a stored one, so storing another would change
 /// nothing while the variable is set.
 fn key_source(settings: &Settings) -> (String, String) {
+    if crate::chatgpt::signs_in(settings.provider.as_str()) {
+        return (
+            "your ChatGPT sign-in".to_owned(),
+            "run rune connect chatgpt to sign in again".to_owned(),
+        );
+    }
     let exported = settings
         .api_key_env
         .as_deref()
@@ -468,11 +480,11 @@ fn key_source(settings: &Settings) -> (String, String) {
         .find(|name| std::env::var(name).is_ok_and(|value| !value.trim().is_empty()));
     match exported {
         Some(name) => (
-            format!("${name}"),
+            format!("the key from ${name}"),
             format!("correct ${name}, or unset it and run rune connect"),
         ),
         None => (
-            "the stored credential".to_owned(),
+            "the key from the stored credential".to_owned(),
             "run rune connect".to_owned(),
         ),
     }

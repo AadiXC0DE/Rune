@@ -430,6 +430,7 @@ pub fn check_removable_state(
         paths.usage_file(),
         paths.history_file(),
         paths.credentials_file(),
+        paths.plan_sign_in_file(),
         paths.logs_dir(),
         paths.models_cache_file(),
         paths.mcp_tools_dir(),

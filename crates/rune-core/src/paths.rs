@@ -253,6 +253,12 @@ impl Paths {
         self.state_root.join(names::CREDENTIALS_FILE)
     }
 
+    /// Path of the file with the sign-in to a ChatGPT plan.
+    #[must_use]
+    pub fn plan_sign_in_file(&self) -> Utf8PathBuf {
+        self.state_root.join("chatgpt.json")
+    }
+
     /// Path of the credential lock file.
     #[must_use]
     pub fn credentials_lock(&self) -> Utf8PathBuf {

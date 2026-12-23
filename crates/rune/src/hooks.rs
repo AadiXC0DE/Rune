@@ -712,7 +712,9 @@ pub fn redact(text: &str, credential: &str) -> String {
     } else {
         text.replace(credential, "[redacted]")
     };
-    rune_net::redact::redact(&text)
+    // Among them the tokens of a sign-in, which are not the same all session.
+    let known = rune_net::redact::known_secrets("", &[]);
+    rune_net::redact::redact(&rune_net::redact::redact_credentials(&text, &known))
 }
 
 /// Whether a field of this lower-case name holds a secret.

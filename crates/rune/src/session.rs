@@ -49,6 +49,7 @@ use rune_tools::registry::Registry;
 mod aside;
 mod go_on;
 mod model_picker;
+mod plan_sign_in;
 mod reconnect;
 mod setup;
 
@@ -3306,13 +3307,15 @@ impl SessionHost {
                 .clone(),
             // A server nobody publishes prices for would say nothing but
             // "unknown" for as long as it is used; `/cost` says it once.
-            cost: self
-                .spend()
-                .words(rune_net::cost::short_dollars)
-                .filter(|cost| {
-                    cost != rune_net::cost::UNKNOWN
-                        || rune_net::models_dev::catalog_key(self.provider_name()).is_some()
-                }),
+            cost: crate::chatgpt::short_cost(
+                self.spend()
+                    .words(rune_net::cost::short_dollars)
+                    .filter(|cost| {
+                        cost != rune_net::cost::UNKNOWN
+                            || rune_net::models_dev::catalog_key(self.provider_name()).is_some()
+                    }),
+                self.provider_name(),
+            ),
             ui: ui.unwrap_or(if running {
                 UiState::Running
             } else {
@@ -12475,6 +12478,9 @@ fn render_cost(info: &SessionInfo<'_>) -> String {
             if cost.unpriced > 0 { "at most " } else { "" },
             dollars(left)
         );
+        if cost.covered > 0 {
+            out.push_str(BUDGET_AND_PLAN);
+        }
     }
     out.trim_end().to_owned()
 }
@@ -12903,14 +12909,22 @@ fn dollars(micro: u64) -> String {
 /// Says what a session spent: `spent $0.001234`, or `cost unknown`.
 fn spent_words(cost: Cost) -> String {
     match cost.words(dollars) {
-        Some(words) if words != rune_net::cost::UNKNOWN => format!("spent {words}"),
+        Some(words) if words != rune_net::cost::UNKNOWN && cost.known.is_some() => {
+            format!("spent {words}")
+        }
         Some(words) => words,
         None => "nothing spent yet".to_owned(),
     }
 }
 
+/// What a budget does not hold back.
+const BUDGET_AND_PLAN: &str = "the budget does not apply to requests that your ChatGPT plan covers";
+
 fn set_budget(host: &SessionHost, requested: Option<&str>) -> String {
-    let spent = spent_words(host.spend());
+    let mut spent = spent_words(host.spend());
+    if rune_net::chatgpt::is_plan(host.provider_name()) {
+        spent = format!("{spent}; {BUDGET_AND_PLAN}");
+    }
     let Some(requested) = requested else {
         let limit = host.spend_limit.lock().ok().and_then(|limit| *limit);
         return match limit {
@@ -16777,6 +16791,12 @@ fn recovery(err: &RuneError, provider: &str) -> Recovery {
 fn recovery_row(recovery: &Recovery, model: &str) -> Option<String> {
     match recovery {
         Recovery::Retry => Some("enter retries   esc dismisses".to_owned()),
+        Recovery::Connect(provider) if crate::chatgpt::signs_in(provider) => {
+            Some("/connect chatgpt signs in again; enter sends the message again".to_owned())
+        }
+        Recovery::Account(provider) if crate::chatgpt::signs_in(provider) => {
+            Some("/model picks a model of another provider; /connect adds one".to_owned())
+        }
         Recovery::Connect(provider) => Some(format!(
             "{provider} refused the credential; /connect stores a new key"
         )),

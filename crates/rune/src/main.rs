@@ -20,6 +20,7 @@ mod background;
 mod bench;
 mod cache_warming;
 mod capabilities;
+mod chatgpt;
 mod checkpoint;
 mod cli;
 mod clipboard;
@@ -1295,6 +1296,9 @@ fn run_auth(
         Some("remove" | "logout") => {
             let named = launch.args.get(1).map(String::as_str);
             let provider = search_service::credential_named(settings, named)?;
+            if chatgpt::signs_in(&provider) {
+                return sign_out(settings, paths, output);
+            }
             let removed = provider_setup::disconnect(paths, &provider)?;
             if output.json {
                 let value = serde_json::json!({ "provider": provider, "removed": removed });
@@ -1323,6 +1327,34 @@ fn run_auth(
                 format!("`{other}` is not an action for auth"),
             )
             .with_hint("run `rune auth` to inspect, or `rune auth logout` to clear"));
+        }
+    }
+    Ok(ExitCode::from(EXIT_OK))
+}
+
+/// Ends the sign-in to a ChatGPT plan.
+fn sign_out(settings: &Settings, paths: &Paths, output: &OutputFlags) -> Result<ExitCode> {
+    use chatgpt::account::SignedOut;
+
+    let done = chatgpt::account::sign_out(paths, settings.offline)?;
+    let unconfirmed = "OpenAI could not be told, so the sign-in may work until it expires; to end it now, disconnect Rune in ChatGPT's settings";
+    if output.json {
+        let mut value = serde_json::json!({
+            "provider": rune_net::chatgpt::NAME,
+            "removed": done != SignedOut::Already,
+        });
+        if done == SignedOut::HereOnly {
+            value["warning"] = unconfirmed.into();
+        }
+        println!("{}", serde_json::to_string_pretty(&value)?);
+        return Ok(ExitCode::from(EXIT_OK));
+    }
+    match done {
+        SignedOut::Already => println!("you were not signed in to ChatGPT"),
+        SignedOut::Everywhere => println!("signed out of ChatGPT"),
+        SignedOut::HereOnly => {
+            println!("signed out of ChatGPT on this machine");
+            println!("{unconfirmed}");
         }
     }
     Ok(ExitCode::from(EXIT_OK))
@@ -1401,6 +1433,23 @@ fn run_connect(
         );
     }
 
+    let signs_in = chatgpt::signs_in(&name);
+    if signs_in && launch.flag("--url").is_some() {
+        return Err(RuneError::invalid_field(
+            "--url",
+            "a ChatGPT plan works at OpenAI's own address only",
+        ));
+    }
+    if launch.has_flag("--new-account") {
+        if !signs_in || output.json {
+            return Err(RuneError::invalid_field(
+                "--new-account",
+                "signs in to another ChatGPT account in the browser",
+            )
+            .with_hint("run `rune connect chatgpt --new-account` at a terminal"));
+        }
+        chatgpt::at_the_terminal(paths, settings, true)?;
+    }
     let parsed = config::parse_provider(&name);
     // The configured endpoint belongs to the provider that was configured, so
     // it is only reused when this connection is for that same provider.
@@ -1409,6 +1458,11 @@ fn run_connect(
     let configured = launch.flag("--url").map(str::to_owned).or_else(|| {
         provider_setup::inherited_endpoint(&settings.provider, settings.base_url.as_deref(), &name)
     });
+    let configured = if signs_in {
+        Some(chatgpt::api_url())
+    } else {
+        configured
+    };
     let base_url = match provider_setup::resolve_endpoint(&parsed, configured.as_deref()) {
         Ok(url) => url,
         // A name nobody knows is a mistake rather than a service to be asked
