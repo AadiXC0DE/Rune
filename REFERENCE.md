@@ -2765,7 +2765,8 @@ only lines those shells split as Rune does, so one with `$`, a parenthesis or a 
 after a backslash asks. A file edit still asks, in every mode but
 `full-access`, where the file is one a program later runs on its own: anything
 under `.git/`, `.github/workflows/`, `.husky/`, `.vscode/` or `.idea/`,
-`.gitlab-ci.yml`, `.envrc`, `.mcp.json`, `.rune.toml`, and other coding agents'
+`.gitlab-ci.yml`, `.envrc`, `.mcp.json`, `.rune.toml`, what a shell or a login starts
+(`.zshrc`, `.bashrc`, `.gitconfig`, a PowerShell profile and so on), and other coding agents'
 settings folders, at the workspace root or below it. In `auto` mode the
 [safety reviewer](#safety-review) sees what would be written and may clear it; a rule such as `allow write_file
 ".github/workflows/*"` answers it for good. A user rule with

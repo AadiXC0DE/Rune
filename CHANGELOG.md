@@ -324,6 +324,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 #### Safety
 
+- Started in the home folder, Rune changed `.zshrc`, `.gitconfig`, a PowerShell profile and
+  the like without a question, as if they were files of a project. What a shell or a login
+  starts is now asked about or reviewed, as git hooks and CI workflows are.
 - `cat < ~/.netrc` and other commands that read a private file through a redirection ran in
   `auto` mode without a question. They are judged like `cat ~/.netrc`.
 - A tool call that a model only quoted in its answer was run, and the answer was lost. A
