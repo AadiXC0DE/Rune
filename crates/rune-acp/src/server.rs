@@ -1766,6 +1766,15 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
             server.absorb(&session, history, rules);
             server.retire_tools(&session);
             server.note(format_args!("the turn failed: {err}"));
+            if rune_net::error::is_refusal(&err) {
+                // Declined before an answer began, which ends a prompt the same
+                // way as declining in the answer.
+                host.say(err.hint().unwrap_or(err.message()));
+                return Message::Response(Response::ok(
+                    queued.id,
+                    json!({ "stopReason": "refusal" }),
+                ));
+            }
             if rune_net::error::is_limit(&err) {
                 host.say(&limit_words(&err, &host.other_providers()));
             }
@@ -2427,7 +2436,12 @@ impl<W: Write + Send + 'static> TurnHost<W> {
 }
 
 impl<W: Write + Send + 'static> Host for TurnHost<W> {
-    rune_agent::host_without!(answer_note, refused);
+    rune_agent::host_without!(answer_note);
+
+    /// The stop reason says that the provider declined, and not for what.
+    fn refused(&self, category: Option<&str>) {
+        self.say(&rune_net::error::refusal_words(category));
+    }
 
     /// Someone is there to watch the retries and to stop them.
     fn retry_policy(&self, max_attempts: usize) -> rune_agent::retry::RetryPolicy {

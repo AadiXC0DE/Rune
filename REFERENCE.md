@@ -2307,7 +2307,9 @@ what the reviewer held it for. Where the folder has a git repository and `checkp
 is on, a prompt of `/undo`, `/undo preview`, `/undo confirm` or `/redo` works between
 turns without asking the model. Hooks run as
 in the terminal; `notification` hooks run when a request waits for approval and when
-a turn ends, and a prompt that a hook blocks ends with the stop reason `refusal`.
+a turn ends, and a prompt that a hook blocks ends with the stop reason `refusal`. So
+does one the provider refuses on policy grounds, after a message that says so and names
+the category if the provider did.
 Notices during a turn arrive as `agent_thought_chunk`, apart from the answer. What the
 session has to say when it opens, such as project rules that are not approved,
 arrives as a first message. Sessions of one connection run their turns at the same

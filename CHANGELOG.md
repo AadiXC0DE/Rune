@@ -217,6 +217,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - In `auto` mode the safety reviewer sees what you wrote in the last few turns as well, as
   background and not as permission. It held ordinary steps such as running a test when the
   latest message was about something else, or only said to go on.
+- When a provider refuses a request on policy grounds, an editor session says so in the
+  conversation, with the category if one was sent, as the terminal does. A request
+  refused before an answer began ends the prompt with the stop reason `refusal` as well,
+  where it was an error before.
 - An answer to `/btw` that arrives after the session moved to another provider is
   counted and priced at the provider that gave it, not at the new one.
 - `--provider` with the name of a provider connected at an address of its own goes to

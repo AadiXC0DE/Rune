@@ -5,6 +5,9 @@
 
 mod support;
 use support::CommandExt as _;
+#[path = "support/editor.rs"]
+mod editor;
+use editor::Editor;
 
 use std::io::Write as _;
 use std::process::{Command, Stdio};
@@ -128,4 +131,44 @@ fn an_answer_that_ends_in_a_refusal_leaves_no_trace_in_the_next_request() {
     assert!(stdout.contains("(category: cyber)"), "{stdout}");
     assert_eq!(bodies.len(), 2, "never sent again unasked: {stdout}");
     assert_eq!(bodies[0], bodies[1]);
+}
+
+#[test]
+fn an_editor_is_told_that_the_provider_refused_and_for_what() {
+    // One declines before it answers, the other in its answer.
+    for early in [true, false] {
+        let server = RouteServer::start(move |_| {
+            let filters = json!({"violence": {"filtered": true}});
+            if early {
+                return Reply::error(
+                    400,
+                    &json!({"error": {
+                        "code": "content_filter",
+                        "message": "The response was filtered.",
+                        "innererror": {"content_filter_result": filters},
+                    }}),
+                );
+            }
+            Reply::events(&[
+                json!({"choices": [{"index": 0, "delta": {"content": "The first step"}}]}),
+                json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "content_filter",
+                       "content_filter_results": filters}]}),
+            ])
+        });
+        let root = tempfile::tempdir().expect("root");
+        let mut command = editor::rune(root.path(), &format!("{}/v1", server.address()));
+        command.arg("acp");
+        let mut editor = Editor::over(command);
+        let session = editor.open(root.path());
+        let result = editor.say(3, &session, "sharpen the knife module");
+        assert_eq!(result["stopReason"], "refusal", "{result}");
+        let said = editor.text("agent_message_chunk");
+        assert!(
+            said.ends_with(
+                "the provider refused this request on policy grounds (category: violence)"
+            ),
+            "{said}"
+        );
+        assert_eq!(said.starts_with("The first step\n\n"), !early, "{said}");
+    }
 }
