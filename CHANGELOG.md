@@ -603,6 +603,8 @@ background, and secrets Rune recognizes are masked before a model sees them.
   that is off is named the same way: `nothing is listening at 127.0.0.1:11434`.
 - An error inside a session no longer names `rune connect`, `rune models` or `--model`, only
   commands that work there.
+- An unknown command names the one that was meant: `/undoo` names `/undo`, and `/clear`,
+  `/config`, `/usage`, `/review` and others say what does it here.
 - The safety reviewer of `auto` mode and the image model were asked in the plain request
   format, whatever the endpoint takes and whatever `[providers.<name>.compat]` says. At an
   endpoint that refuses it no command could be reviewed, so all of them were held.

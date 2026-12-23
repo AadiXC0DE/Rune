@@ -219,6 +219,108 @@ pub const BUILTINS: &[Builtin] = &[
     },
 ];
 
+/// Names people look for that no command has here, and what does it instead.
+const KNOWN_ELSEWHERE: &[(&[&str], &str)] = &[
+    (&["clear", "reset"], "/new starts a fresh conversation"),
+    (
+        &["config", "preferences"],
+        "/settings shows the settings in use, and `rune config set` in a shell changes them",
+    ),
+    (
+        &["usage", "stats"],
+        "/cost shows what this session has spent",
+    ),
+    (&["review"], "`rune review` in a shell reviews your changes"),
+    (&["doctor"], "`rune doctor` in a shell checks this setup"),
+    (
+        &["upgrade", "update"],
+        "`rune upgrade` in a shell installs a newer version",
+    ),
+    (
+        &["logout", "signout"],
+        "`rune auth logout <provider>` in a shell removes a stored key",
+    ),
+    (
+        &["auth", "key", "keys", "provider", "providers"],
+        "/connect connects a provider or replaces its key",
+    ),
+    (&["memory", "remember"], "# <note> adds a note to AGENTS.md"),
+    (&["agents", "subagents"], "/agent lists the agent profiles"),
+    (
+        &["skills"],
+        "`rune skills list` in a shell lists the skills found here",
+    ),
+    (
+        &["mode", "approvals", "allowed-tools", "sandbox"],
+        "/permissions shows the mode and the saved rules",
+    ),
+    (
+        &["sessions", "continue"],
+        "/resume switches to a saved session",
+    ),
+    (
+        &["compress", "summarize"],
+        "/compact summarizes older turns",
+    ),
+    (&["checkpoint", "restore"], "/rewind goes back to a message"),
+    (&["branch"], "/fork branches this conversation"),
+    (&["title"], "/rename names this session"),
+    (
+        &["bashes", "jobs", "ps"],
+        "/tasks lists the running commands",
+    ),
+    (&["think", "thinking"], "/effort sets the reasoning effort"),
+    (
+        &["add", "attach", "file"],
+        "@ mentions a file, and /image attaches a picture",
+    ),
+    (&["commands"], "/help lists the commands"),
+    (&["q", "bye"], "/quit leaves the session"),
+];
+
+/// Says what to type instead of a command there is not: what does the same
+/// here, or the commands whose names are nearest. `custom` are the names of the
+/// commands the user added.
+#[must_use]
+pub fn unknown<'a>(name: &str, custom: impl Iterator<Item = &'a str>) -> String {
+    let wanted = name.to_ascii_lowercase();
+    if let Some((_, instead)) = KNOWN_ELSEWHERE
+        .iter()
+        .find(|(names, _)| names.contains(&wanted.as_str()))
+    {
+        return format!("there is no `/{name}` here; {instead}");
+    }
+    let mut near: Vec<(usize, &str)> = BUILTINS
+        .iter()
+        .map(|entry| entry.name)
+        // These work and are not listed.
+        .chain(["exit", "settings", "login"])
+        .chain(custom)
+        .filter_map(|known| {
+            // Two edits turn a short name into any other, so two thirds of it
+            // have to be left.
+            let distance = rune_core::config::typo_distance(&wanted, known)?;
+            (distance.saturating_mul(3) <= known.len()).then_some((distance, known))
+        })
+        .collect();
+    near.sort_by_key(|(distance, _)| *distance);
+    let nearest = near.first().map_or(0, |(distance, _)| *distance);
+    let names: Vec<String> = near
+        .iter()
+        .take_while(|(distance, _)| *distance == nearest)
+        .take(3)
+        .map(|(_, known)| format!("/{known}"))
+        .collect();
+    if names.is_empty() {
+        format!("unknown command `/{name}`; try /help")
+    } else {
+        format!(
+            "unknown command `/{name}`; did you mean {}?",
+            names.join(" or ")
+        )
+    }
+}
+
 /// Returns the command with this name, when there is one.
 #[must_use]
 pub fn find(name: &str) -> Option<&'static Builtin> {
@@ -318,6 +420,51 @@ mod tests {
                 "`{}` is not a command name",
                 entry.name
             );
+        }
+    }
+
+    #[test]
+    fn an_unknown_command_names_what_does_it_here() {
+        for (typed, said) in [
+            ("undoo", "unknown command `/undoo`; did you mean /undo?"),
+            ("modle", "unknown command `/modle`; did you mean /model?"),
+            ("exti", "unknown command `/exti`; did you mean /exit?"),
+            ("deplyo", "unknown command `/deplyo`; did you mean /deploy?"),
+            ("nope", "unknown command `/nope`; try /help"),
+            (
+                "clear",
+                "there is no `/clear` here; /new starts a fresh conversation",
+            ),
+            (
+                "usage",
+                "there is no `/usage` here; /cost shows what this session has spent",
+            ),
+            (
+                "review",
+                "there is no `/review` here; `rune review` in a shell reviews your changes",
+            ),
+        ] {
+            assert_eq!(unknown(typed, ["deploy"].into_iter()), said);
+        }
+    }
+
+    #[test]
+    fn what_is_named_instead_is_there_and_the_name_is_not() {
+        let mut seen = std::collections::BTreeSet::new();
+        for (names, instead) in KNOWN_ELSEWHERE {
+            for name in *names {
+                assert_eq!(find(name), None, "`/{name}` is a command");
+                assert!(seen.insert(name), "`/{name}` is named twice");
+            }
+            for word in instead.split([' ', ',', ';']) {
+                if let Some(command) = word.strip_prefix('/') {
+                    // Handled, and not listed because it is for looking only.
+                    assert!(
+                        command == "settings" || find(command).is_some(),
+                        "`/{command}` does not exist"
+                    );
+                }
+            }
         }
     }
 

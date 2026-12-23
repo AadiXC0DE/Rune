@@ -186,3 +186,21 @@ my-gateway = \"m\"
         "{said}"
     );
 }
+
+#[test]
+fn an_unknown_command_names_the_one_that_was_meant() {
+    let output = run(
+        FAR_AWAY,
+        &["--accessible"],
+        &[("GROQ_API_KEY", "fixture-key")],
+        "/undoo\n/clear\n/usage\n/quit\n",
+    );
+    let said = shown(&output);
+    for wanted in [
+        "unknown command `/undoo`; did you mean /undo?",
+        "there is no `/clear` here; /new starts a fresh conversation",
+        "there is no `/usage` here; /cost shows what this session has spent",
+    ] {
+        assert!(said.contains(wanted), "{wanted}: {said}");
+    }
+}

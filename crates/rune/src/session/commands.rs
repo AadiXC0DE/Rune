@@ -949,7 +949,8 @@ pub(super) fn handle_command<W: std::io::Write>(
         }
         other => {
             let Some(command) = commands.commands.iter().find(|c| c.name == other) else {
-                let _ = writeln!(output, "unknown command `/{other}`; try /help");
+                let custom = commands.commands.iter().map(|c| c.name.as_str());
+                let _ = writeln!(output, "{}", rune_term::commands::unknown(other, custom));
                 return Ok(Handled::Continue);
             };
             let expanded = rune_context::commands::split_arguments(arguments)
