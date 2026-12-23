@@ -301,6 +301,19 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 #### Safety
 
+- In an editor a custom command that came with the project spoke to the safety reviewer
+  in your name, and so did a file you attached and what a `user_prompt` hook added, there
+  and elsewhere. The reviewer is now told only what you wrote, also when the turn is
+  continued later.
+- The secrets of a `.env` file in a subfolder were sent after `cd api && cat .env`, with
+  `find`, in a `git diff` and from a command left running. They are masked now.
+- `rune review` sent changes to files on your `private_files` list. They are left out, in
+  a pull request too, and it says how many files that were.
+- A `.env` file attached in an editor is masked before it is sent and saved.
+- In the Windows sandbox a command of one project could change the npm, pnpm and cargo
+  settings that the next project's commands obey.
+- A `user_prompt` hook and the `prompt` record of `rune ask --jsonl` got a key in your
+  message as you typed it. They get it masked.
 - No built-in rule lets a command read around in your home directory any more where no
   sandbox hides your keys: `grep -r key ~`, `cat ~/.*/credentials` or `cat ../other/.env`
   asks, or is reviewed in `auto` mode. The same goes for `git diff`, `git show` and
@@ -345,48 +358,6 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 #### Costs and limits
 
-- In an editor a custom command that came with the project spoke to the safety reviewer
-  in your name, and so did a file you attached and what a `user_prompt` hook added, there
-  and elsewhere. The reviewer is now told only what you wrote, also when the turn is
-  continued later.
-- The secrets of a `.env` file in a subfolder were sent after `cd api && cat .env`, with
-  `find`, in a `git diff` and from a command left running. They are masked now.
-- `rune review` sent changes to files on your `private_files` list. They are left out, in
-  a pull request too, and it says how many files that were.
-- A `.env` file attached in an editor is masked before it is sent and saved.
-- `/undo` deleted ignored files, such as a local database or `.env`, after a turn that
-  had changed `.gitignore`. They stay, and the list says so.
-- In the Windows sandbox a command of one project could change the npm, pnpm and cargo
-  settings that the next project's commands obey.
-- Undo gave a file only you could read to everyone on the machine, and took a group's
-  right to write away. A file comes back with the permissions it had.
-- A `user_prompt` hook and the `prompt` record of `rune ask --jsonl` got a key in your
-  message as you typed it. They get it masked.
-- On Linux and macOS, two sessions started at the same moment in a new home could have one
-  of them refused, because it saw a folder of the other before that was private.
-- An editor that changed to a model of another provider right after an answer could be
-  told that a turn was still running.
-- On Linux and macOS, `rune ask --no-save` as the very first command left a state folder
-  others could read, and the next saved run was refused for it.
-- On Windows `rune mcp login` opened the browser on a login address that was cut off at
-  its first `&`, so the login page refused it.
-- `/undo`, `/redo` and `/rewind` put many files back at once. On Windows it took over 10 s
-  for 150 files, since git was started twice for each.
-- An editor session opened again under another name of its folder, such as a link or the
-  short form of a long name on Windows, sent a changed opening, which cost the provider's
-  cache of the whole conversation.
-- In `auto` mode the safety reviewer sees what you wrote in the last few turns as well, as
-  background and not as permission. It held ordinary steps such as running a test when the
-  latest message was about something else, or only said to go on.
-- When a provider refuses a request on policy grounds, an editor session says so in the
-  conversation, with the category if one was sent, as the terminal does. A request
-  refused before an answer began ends the prompt with the stop reason `refusal` as well,
-  where it was an error before.
-- An answer to `/btw` that arrives after the session moved to another provider is
-  counted and priced at the provider that gave it, not at the new one.
-- `--provider` with the name of a provider connected at an address of its own goes to
-  that address with its key. It used to know only the providers Rune ships with.
-- `rune ask` prints what helps after a run that failed part way, not only what failed.
 - Some models charge more once a prompt passes a size, five times as much over 100,000
   tokens for one of them. Rune showed the ordinary price, and `--max-cost` and
   `session_spend_cents` stopped late. Each request is now priced by its own size, in
@@ -410,6 +381,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 #### Sessions and undo
 
+- `/undo` deleted ignored files, such as a local database or `.env`, after a turn that
+  had changed `.gitignore`. They stay, and the list says so.
+- Undo gave a file only you could read to everyone on the machine, and took a group's
+  right to write away. A file comes back with the permissions it had.
 - After `/new`, `/resume` or a rewind, `/undo` could take back what the conversation
   before it had changed as well. Each conversation now undoes its own turns only.
 - A first checkpoint that took over 30 seconds failed and left a lock behind that made
