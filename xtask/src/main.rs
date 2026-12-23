@@ -1235,6 +1235,16 @@ fn check_scripted_session(
         "scripted session  {name}: first request {first} bytes (stored {}), {total} bytes over {count} requests (stored {}, {} requests), {breaks} prefix breaks (stored {})",
         session.first_bytes, session.total_bytes, session.requests, session.prefix_breaks,
     );
+    // The stored bytes were measured on Linux, where CI checks them. The prompt
+    // names the platform and its shell, so elsewhere a request has another size.
+    let (first, total) = if cfg!(target_os = "linux") {
+        (first, total)
+    } else {
+        println!(
+            "  bytes are checked on Linux only; requests and prefix breaks are checked here too"
+        );
+        (0, 0)
+    };
     Ok(scripted_session_failures(
         session, first, total, count, breaks,
     ))
