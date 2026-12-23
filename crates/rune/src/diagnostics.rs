@@ -829,6 +829,17 @@ fn check_certificates(roots: &rune_net::roots::Roots) -> Check {
 fn check_sandbox(settings: &Settings) -> Check {
     let backend = rune_exec::sandbox::detect();
     let support = backend.support();
+    if backend.holds_commands() && !support.is_full() {
+        let mut detail = format!(
+            "{} holds commands, in part; {}",
+            backend.name(),
+            support.reason().unwrap_or_default()
+        );
+        if let Some(note) = rune_exec::sandbox::windows_container_shell_note() {
+            detail = format!("{detail}. {note}");
+        }
+        return Check::ok("sandbox", detail);
+    }
     let guidance = rune_exec::sandbox::guidance(&support);
     sandbox_check(backend.name(), support, settings, guidance)
 }
@@ -1042,7 +1053,14 @@ pub fn status_json(settings: &Settings, paths: &Paths, workspace: &Utf8Path) -> 
         let sandbox = crate::sandbox::status(settings);
         object.insert(
             "sandbox".to_owned(),
-            serde_json::json!({"backend": sandbox.backend, "state": sandbox.state}),
+            if sandbox.state == "partial" {
+                serde_json::json!({
+                    "backend": sandbox.backend, "state": sandbox.state,
+                    "not_protected": rune_exec::sandbox::NOT_PROTECTED,
+                })
+            } else {
+                serde_json::json!({"backend": sandbox.backend, "state": sandbox.state})
+            },
         );
     }
     value

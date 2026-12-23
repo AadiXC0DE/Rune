@@ -75,8 +75,9 @@ machine.
 
 - **Runs commands in a sandbox.** Seatbelt on macOS and bubblewrap on Linux
   keep writes inside the workspace, hide credential files and turn the network
-  off for commands. Windows has no sandbox yet; there, commands run under the
-  approval rules only.
+  off for commands. On Windows 11, `sandbox = "windows"` keeps them from writing
+  or deleting anything outside the project and from reading credentials; without
+  it they run under the approval rules only.
 - **Asks before risky changes.** Reading and editing the project need no
   approval. Commands outside the safe defaults, and edits to files that run on
   their own (git hooks, CI workflows, editor and tool-server settings), ask

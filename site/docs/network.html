@@ -124,7 +124,7 @@
   <li>a provider at a loopback address;</li>
   <li>local MCP servers, which run as you outside the sandbox;</li>
   <li>hooks you configured, which run as you outside the sandbox;</li>
-  <li>commands run without a sandbox (<code>--allow-unsandboxed</code>, <code>allow_unsandboxed = true</code>, and Windows, which has no sandbox backend).</li>
+  <li>commands run without a sandbox (<code>--allow-unsandboxed</code>, <code>allow_unsandboxed = true</code>, and Windows unless <code>sandbox = &quot;windows&quot;</code> is set).</li>
 </ul>
 <p>Offline mode is enforced where Rune makes each request; it is not a filter on the whole process. To isolate local MCP servers or unsandboxed commands, use an operating system or container network restriction.</p>
 <h2>Commands the model runs</h2>

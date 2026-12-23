@@ -18,6 +18,14 @@ With the sandbox in use (Seatbelt on macOS, bubblewrap on Linux):
   `~/.gnupg`, `~/.docker/config.json`, `~/.kube/config`) and Rune's own
   configuration and state directories. A cache root may never be one of them.
 - Commands reaching the network, unless the network is allowed for the session.
+
+The Windows sandbox (`sandbox = "windows"`, off until you choose it) stops the same
+writes, deletes and reads and controls the network, but leaves more open than the
+other two. It is a guard against mistakes, not against hostile code; "Windows
+sandbox" in [REFERENCE.md](REFERENCE.md) lists what it does not protect.
+
+Everywhere:
+
 - A repository starting MCP servers, running hooks or adding allow rules
   without your approval. Project files are untrusted until you approve them,
   and a changed file needs approval again.
@@ -35,7 +43,7 @@ and a result returned by an MCP server begin with
 ## What it does not defend against
 
 - Anything a command does when the sandbox is off: `--allow-unsandboxed`,
-  `allow_unsandboxed = true`, and Windows, which has no sandbox backend.
+  `allow_unsandboxed = true`, and Windows unless `sandbox = "windows"` is set.
 - Reads outside the credential paths. A sandboxed command can read the rest of
   your home directory.
 - Hooks and local MCP servers. They run as you, outside the sandbox, once you

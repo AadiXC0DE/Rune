@@ -192,8 +192,8 @@ It does not block:
 - a provider at a loopback address;
 - local MCP servers, which run as you outside the sandbox;
 - hooks you configured, which run as you outside the sandbox;
-- commands run without a sandbox (`--allow-unsandboxed`, `allow_unsandboxed = true`, and Windows,
-  which has no sandbox backend).
+- commands run without a sandbox (`--allow-unsandboxed`, `allow_unsandboxed = true`, and Windows
+  unless `sandbox = "windows"` is set).
 
 Offline mode is enforced where Rune makes each request; it is not a filter on the whole process. To
 isolate local MCP servers or unsandboxed commands, use an operating system or container network

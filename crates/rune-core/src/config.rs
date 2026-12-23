@@ -750,6 +750,10 @@ pub struct UserConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell_network: Option<bool>,
 
+    /// Which sandbox holds commands: auto (the system's own on macOS and Linux, none on Windows) or windows (the process container of a recent Windows 11; a command it cannot hold is refused).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<String>,
+
     /// Directories commands may write besides the workspace, replacing the default cache list; an empty list allows none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_cache_roots: Option<Vec<String>>,
@@ -1109,6 +1113,8 @@ pub struct Settings {
     pub experiments: crate::experiment::Experiments,
     /// Whether sandboxed shell commands may use the network.
     pub shell_network: bool,
+    /// Which sandbox holds commands, as the `sandbox` setting names it.
+    pub sandbox: String,
     /// The configured cache directory list, replacing the defaults when set.
     pub sandbox_cache_roots: Option<Vec<String>>,
     /// Input capacity the configured model accepts, when one is declared.
@@ -1266,6 +1272,7 @@ impl Default for Settings {
             read_only_tools: Vec::new(),
             experiments: crate::experiment::Experiments::default(),
             shell_network: false,
+            sandbox: "auto".to_owned(),
             sandbox_cache_roots: None,
             context_window: None,
             context_window_override: None,
@@ -1486,6 +1493,7 @@ impl Settings {
                 .to_owned(),
             ),
             ("shell_network", self.shell_network.to_string()),
+            ("sandbox", self.sandbox.clone()),
             ("allow_unsandboxed", self.allow_unsandboxed.to_string()),
             (
                 "sandbox_cache_roots",
@@ -1658,6 +1666,8 @@ pub struct EnvironmentOverrides {
     pub web_tools: Option<bool>,
     /// `RUNE_NETWORK`: whether sandboxed shell commands may use the network.
     pub network: Option<bool>,
+    /// `RUNE_SANDBOX`: which sandbox holds commands.
+    pub sandbox: Option<String>,
     /// `RUNE_ALLOW_UNSANDBOXED`: the environment form of `--allow-unsandboxed`.
     pub allow_unsandboxed: Option<bool>,
     /// `RUNE_TRACE`: the environment form of `--trace`.
@@ -1741,6 +1751,7 @@ impl EnvironmentOverrides {
             offline: boolean(&mut lookup, "RUNE_OFFLINE"),
             web_tools: boolean(&mut lookup, "RUNE_WEB_TOOLS"),
             network: boolean(&mut lookup, "RUNE_NETWORK"),
+            sandbox: lookup("RUNE_SANDBOX"),
             allow_unsandboxed: boolean(&mut lookup, "RUNE_ALLOW_UNSANDBOXED"),
             trace: lookup("RUNE_TRACE"),
             edit_tool: lookup("RUNE_EDIT_TOOL"),
@@ -1948,6 +1959,7 @@ pub const USER_KEYS: &[&str] = &[
     "mcp_servers",
     "tools",
     "shell_network",
+    "sandbox",
     "sandbox_cache_roots",
     "allow_unsandboxed",
     "models",
@@ -1998,6 +2010,7 @@ pub const SCALAR_KEYS: &[&str] = &[
     "edit_tool",
     "mcp_tools",
     "shell_network",
+    "sandbox",
     "allow_unsandboxed",
     "base_url",
     "api_key_env",
@@ -2069,6 +2082,7 @@ pub fn scalar_kind(key: &str) -> Option<ScalarKind> {
         "temperature" | "ambiguous_width" => ScalarKind::Number,
         "edit_tool" => ScalarKind::Choice(&["auto", "replace", "patch"]),
         "mcp_tools" => ScalarKind::Choice(&["auto", "eager", "deferred"]),
+        "sandbox" => ScalarKind::Choice(&["auto", "windows"]),
         "permission_mode" => ScalarKind::Choice(&["ask", "auto", "full_access"]),
         "effort" => ScalarKind::Choice(&[
             "auto", "none", "minimal", "low", "medium", "high", "xhigh", "max",
@@ -2231,6 +2245,10 @@ pub const SETTING_HELP: &[(&str, &str)] = &[
     (
         "shell_network",
         "Let sandboxed shell commands use the network.",
+    ),
+    (
+        "sandbox",
+        "Which sandbox holds commands: auto, or windows for the Windows container.",
     ),
     (
         "allow_unsandboxed",
@@ -2954,6 +2972,12 @@ fn apply_user(settings: &mut Settings, user: &UserConfig, layer: Layer) {
         settings.sandbox_cache_roots = Some(roots.clone());
         settings.sources.record("sandbox_cache_roots", layer);
     }
+    if let Some(sandbox) = &user.sandbox {
+        // Also the user's own choice: a repository cannot take its commands
+        // out of the sandbox.
+        settings.sandbox.clone_from(sandbox);
+        settings.sources.record("sandbox", layer);
+    }
     if let Some(allow) = user.allow_unsandboxed {
         // A user choice for machines with no working backend; a project file
         // cannot make it.
@@ -3588,6 +3612,10 @@ fn apply_environment(settings: &mut Settings, env: &EnvironmentOverrides) {
     if let Some(network) = env.network {
         settings.shell_network = network;
         settings.sources.record("shell_network", layer);
+    }
+    if let Some(sandbox) = &env.sandbox {
+        settings.sandbox.clone_from(sandbox);
+        settings.sources.record("sandbox", layer);
     }
     if let Some(allow) = env.allow_unsandboxed {
         settings.allow_unsandboxed = allow;
@@ -4926,6 +4954,24 @@ command_output_bytes = 65536
         assert_eq!(settings.allow_unsandboxed, cfg!(windows));
         assert_eq!(settings.source_of("allow_unsandboxed"), Layer::Default);
         assert!(settings.sandbox_cache_roots.is_none());
+    }
+
+    #[test]
+    fn the_sandbox_is_the_users_choice_and_not_the_projects() {
+        let dir = TempDir::new().expect("tempdir");
+        let project = write(&dir, ".rune.toml", "sandbox = \"windows\"\n");
+        let user = write(&dir, "config.toml", "sandbox = \"windows\"\n");
+        let settings = load(Some(&project), None, &empty_env());
+        assert_eq!(settings.sandbox, "auto");
+        let settings = load(None, Some(&user), &empty_env());
+        assert_eq!(settings.sandbox, "windows");
+        assert_eq!(settings.source_of("sandbox"), Layer::User);
+        let env = EnvironmentOverrides::from_lookup(|name| {
+            (name == "RUNE_SANDBOX").then(|| "auto".to_owned())
+        });
+        let settings = load(None, Some(&user), &env);
+        assert_eq!(settings.sandbox, "auto");
+        assert_eq!(settings.source_of("sandbox"), Layer::Environment);
     }
 
     #[test]

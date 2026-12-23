@@ -102,6 +102,8 @@ const EXIT_USAGE: u8 = 2;
 const EXIT_INTERRUPTED: u8 = 130;
 
 fn main() -> ExitCode {
+    // One comparison, unless this process holds a command in the container.
+    rune_exec::run_container_step();
     let launch = match cli::parse_process() {
         Ok(launch) => launch,
         Err(err) => {
@@ -279,6 +281,7 @@ fn apply_flags(
         settings.offline = true;
         settings.sources.record("offline", Layer::CommandLine);
     }
+    sandbox::apply_choice(settings);
     Ok(())
 }
 
@@ -356,6 +359,7 @@ fn run(launch: &Launch) -> Result<ExitCode> {
 
     // Before anything asks which shell commands run in, so the prompt, the
     // checks and every command agree on it.
+    sandbox::choose(&settings, &paths)?;
     match rune_exec::command::ShellPreference::parse(&settings.shell) {
         Ok(preference) => {
             rune_exec::command::prefer_shell(preference);

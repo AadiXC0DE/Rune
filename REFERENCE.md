@@ -790,6 +790,72 @@ sudo systemctl reload apparmor
 `rune sandbox explain` and `rune doctor` show the backend in use and what to
 change when there is none.
 
+### Windows sandbox
+
+On Windows commands run as you, under the permission mode alone, until you choose
+the sandbox in the user configuration:
+
+```toml
+sandbox = "windows"
+```
+
+or with `RUNE_SANDBOX=windows` for one run. A project file cannot set it. Commands
+then run in the process container of Windows 11, without administrator rights and
+without changing anything on disk:
+
+- They can write in the project, in the directories you add, in the `.git` folder a
+  linked worktree shares with its repository, and in Rune's own `sandbox` folder
+  under the state root, which holds temporary files and downloaded packages. Writing,
+  deleting and moving files anywhere else is refused.
+- They can read those, Windows and the installed programs, the tool folders on
+  `PATH`, `~/.rustup` and your git configuration. The rest of your home directory is
+  closed, credentials included.
+- `.git/config` and `.git/hooks` stay read-only, the hooks folder also before it
+  exists.
+- They have no network unless you allow it, as in the other sandboxes. That then
+  includes the servers on this machine.
+
+**It does not protect:**
+
+- everything in the project, uncommitted work included, can be changed and deleted
+- so can every folder you add, package caches included
+- most of your registry settings can be read, with every variable saved in Windows
+  (an API key saved with setx too)
+- the clipboard can be read and changed
+- installed programs, the tool folders on PATH and your git configuration can be read
+- with the network on, every host can be reached, with the databases and servers on
+  this machine
+- what a command leaves in the project, such as a build script, has your full rights
+  once you run it
+- Rune's own file tools, hooks and MCP servers run outside it
+
+A command can also remove or replace a whole `.git` folder in the project. The
+sandbox is there to stop a mistaken command, not a hostile program. `auto` mode
+does not count it as containment, so commands are reviewed as they are without it.
+
+It needs a recent, updated Windows 11. Rune does not go by the version: before the
+first command of a run, one trial command shows that a write inside works, that a
+write, a read and a delete outside do not, and that git and the shell run. If that
+fails, or a command cannot be put in the container, the command is refused with the
+reason. `allow_unsandboxed` and `--allow-unsandboxed` do not apply then.
+
+- **Shell.** The bash of Git for Windows starts in the container from version 2.98.
+  With an older one commands run in PowerShell, and Rune says so. Git hooks need
+  that version too: with an older one a commit that has a hook fails.
+- **Packages.** npm, pip, uv, Go, NuGet and Cargo keep their downloads in Rune's
+  folder, so a mistaken command deletes none of yours. To let commands use a cache
+  of your own, list it in `sandbox_cache_roots`. Settings in `~/.npmrc` and
+  `~/.cargo/config.toml` are not read.
+- **Rust and C++.** The Visual Studio linker is looked up outside and passed in.
+- **Junctions and hard links** are refused, so npm workspaces and `file:` packages
+  cannot be installed inside.
+- Each command takes about a tenth of a second longer.
+
+When a command needs what the sandbox refuses, the model can ask to run that one
+command outside. The question is always put to you, in every permission mode, and
+the answer covers that command only. `rune ask` and editors have no such question,
+so there it is refused. `rune sandbox explain` lists what a command could reach.
+
 ### The shell
 
 On Linux and macOS commands run through bash when it is installed in a system
@@ -1721,6 +1787,11 @@ Each command runs in a [job object](crates/rune-exec/src/job.rs): creating it,
 setting its kill-on-close limit, assigning the child's live process handle,
 listing its processes and terminating it are FFI calls on the job handle, which
 is owned and closed exactly once.
+The [Windows sandbox](crates/rune-exec/src/container/system.rs) looks up the
+container functions of `processmodel.dll` when it is chosen, passes them a live
+policy buffer, and starts the command with a list of attributes whose values
+outlive it. It also asks for the current process's own token, to confirm that it is
+contained.
 
 ## Configuration
 
@@ -1919,12 +1990,14 @@ directory: `~/.cache`, `~/Library/Caches`, `~/.cargo/registry`, `~/.cargo/git`,
 that list (`sandbox_cache_roots = []` allows none). The home directory itself,
 `~/.ssh`, `~/.gnupg`, `~/.config`, `~/.aws`, `~/.cargo/bin`, `~/.local/bin` and
 the credential locations are refused, and credentials stay hidden inside every
-cache root. `rune sandbox explain` lists the roots and what added each.
+cache root. `rune sandbox explain` lists the roots and what added each. The Windows
+sandbox gives commands none of these unless `sandbox_cache_roots` names them.
 
 `allow_unsandboxed = true` in the user configuration has the effect of
 `--allow-unsandboxed` on every run: on a machine where no sandbox backend works,
 commands run without one, and the footer and `rune status` say so. It never
-turns off a backend that works, and a project file cannot set it.
+turns off a backend that works, does not apply once `sandbox = "windows"` is set,
+and a project file cannot set it.
 
 ### Permissions
 
@@ -2027,7 +2100,8 @@ rule that asks about the line, yours or a built-in one, comes first.
 - **What loses nothing.** `chmod +x` on a project file, `rmdir`, and `kill` of a process
   this session started.
 - **What the sandbox contains.** Where the platform sandbox is confirmed for that very
-  command, with writes confined, no network and every credential location hidden,
+  command, with writes confined, no network and every credential location hidden
+  (never the Windows sandbox, which leaves more open),
   commands that only add run without a review, and so do `git add`, `git commit`, `git
   stash`, a new branch or tag, and formatters such as `cargo fmt`, `black` and
   `prettier`. Such a command does not run if the sandbox fails after all. Scripts, build

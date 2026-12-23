@@ -6,6 +6,12 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Added
 
+- A sandbox for commands on Windows, for those who choose it: with
+  `sandbox = "windows"` a mistaken command cannot write or delete outside the
+  project, read credentials or, unless allowed, use the network. It needs a recent
+  Windows 11 and is tried out once per run; a command it cannot hold is refused, never
+  run without it. The model can ask you to let one command out, and only your yes
+  does. `rune sandbox explain` and `rune doctor` say what it does not protect.
 - `rune` opens a session at once, without a provider too. Setting one up is a list
   under the prompt instead of a screen before it. A message typed before that is kept
   and sent once connected, and Escape leaves a working prompt instead of quitting. The

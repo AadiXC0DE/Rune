@@ -46,8 +46,16 @@ pub fn cache_roots(
     settings: &Settings,
 ) -> (Vec<rune_exec::CacheRoot>, Vec<(String, &'static str)>) {
     let home = rune_core::paths::home_directory();
+    // In the Windows container tools keep their packages in Rune's own folder,
+    // so a mistaken command deletes nothing the user downloaded. Their own
+    // caches are given only when the user lists them.
+    let listed = settings.sandbox_cache_roots.as_deref();
     rune_exec::cache_roots(
-        settings.sandbox_cache_roots.as_deref(),
+        if windows_container(settings) {
+            Some(listed.unwrap_or_default())
+        } else {
+            listed
+        },
         home.as_deref(),
         &|name| std::env::var(name).ok(),
     )
@@ -63,9 +71,46 @@ pub fn cache_paths(settings: &Settings) -> Vec<camino::Utf8PathBuf> {
         .collect()
 }
 
+/// Whether these settings put commands in the Windows container.
+///
+/// A value that is no sandbox counts as the container: a slip in the setting
+/// must not take commands out of it.
+#[must_use]
+pub fn windows_container(settings: &Settings) -> bool {
+    cfg!(windows) && !settings.sandbox.eq_ignore_ascii_case("auto")
+}
+
+/// Lets the choice of the Windows container overrule `allow_unsandboxed`,
+/// which is for a machine without a sandbox.
+pub fn apply_choice(settings: &mut Settings) {
+    if windows_container(settings) {
+        settings.allow_unsandboxed = false;
+        let source = settings.source_of("sandbox");
+        settings.sources.record("allow_unsandboxed", source);
+    }
+}
+
+/// Puts the commands of this process in the Windows container, when the user
+/// chose it.
+pub fn choose(settings: &Settings, paths: &rune_core::paths::Paths) -> Result<()> {
+    let value = settings.sandbox.as_str();
+    if !["auto", "windows"]
+        .iter()
+        .any(|known| value.eq_ignore_ascii_case(known))
+    {
+        eprintln!("warning: setting `sandbox`: `{value}` is not auto or windows");
+    }
+    if windows_container(settings) {
+        let helper = camino::Utf8PathBuf::from_path_buf(std::env::current_exe()?)
+            .map_err(|_| RuneError::invalid_field("sandbox", "Rune's own path is not Unicode"))?;
+        rune_exec::sandbox::choose_windows_container(helper, paths.state_root.join("sandbox"));
+    }
+    Ok(())
+}
+
 /// Shown once per machine, the first time a Windows command runs without a
-/// sandbox because none exists there.
-pub const WINDOWS_NOTICE: &str = "note: Windows has no command sandbox in this version. Commands run as you and are limited only by the permission mode. Set allow_unsandboxed = false in the user configuration to refuse every command instead.";
+/// sandbox because the user chose none.
+pub const WINDOWS_NOTICE: &str = "note: commands on Windows run as you and are limited only by the permission mode. Set sandbox = \"windows\" in the user configuration to run them in a sandbox (a recent Windows 11 is needed), or allow_unsandboxed = false to refuse every command.";
 
 /// The file under the state root that records the Windows notice was shown.
 const WINDOWS_NOTICE_MARKER: &str = "windows-sandbox-notice";
@@ -75,11 +120,15 @@ static WINDOWS_NOTICE_CHECKED: AtomicBool = AtomicBool::new(false);
 
 /// The Windows notice, when this is the first command on this machine that
 /// runs unsandboxed by default rather than by the user's choice. Showing it
-/// creates the marker, so it is returned at most once per machine.
+/// creates the marker, so it is returned at most once per machine. In the
+/// Windows container it is, once per process, that another shell is used.
 #[must_use]
 pub fn windows_notice(settings: &Settings, state_root: &Utf8Path) -> Option<&'static str> {
     if !cfg!(windows) || WINDOWS_NOTICE_CHECKED.swap(true, Ordering::Relaxed) {
         return None;
+    }
+    if windows_container(settings) {
+        return rune_exec::sandbox::windows_container_shell_note();
     }
     windows_notice_with(settings, state_root)
 }
@@ -102,7 +151,8 @@ fn windows_notice_with(settings: &Settings, state_root: &Utf8Path) -> Option<&'s
 pub struct Status {
     /// The detected backend, such as `seatbelt` or `namespaces`.
     pub backend: String,
-    /// `enforced`, `off` (none works and the user allowed that) or `refused`.
+    /// `enforced`, `partial` (commands are held, with what it leaves open
+    /// stated), `off` (none works and the user allowed that) or `refused`.
     pub state: &'static str,
     /// Why commands are refused, when they are.
     pub reason: Option<String>,
@@ -115,6 +165,8 @@ pub fn status(settings: &Settings) -> Status {
     let support = backend.support();
     let (state, reason) = if support.is_full() {
         ("enforced", None)
+    } else if backend.holds_commands() {
+        ("partial", None)
     } else if settings.allow_unsandboxed {
         ("off", None)
     } else {
@@ -140,6 +192,10 @@ pub fn status(settings: &Settings) -> Status {
 pub fn status_line(settings: &Settings, status: &Status) -> String {
     match status.state {
         "enforced" => format!("{}, enforced", status.backend),
+        "partial" => format!(
+            "{}, protects in part: files outside the project, not the project itself (`rune sandbox explain` lists what is left open)",
+            status.backend
+        ),
         "off" => format!(
             "off, commands run without a sandbox (source: {})",
             settings.source_of("allow_unsandboxed")
@@ -160,6 +216,12 @@ pub struct Report {
     support: &'static str,
     enforcement: &'static str,
     reason: Option<String>,
+    /// What a partial sandbox leaves open.
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    not_protected: &'static [&'static str],
+    /// Why commands run in another shell than usual.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shell_note: Option<&'static str>,
     /// How to get a working backend on this machine, when there is a way.
     guidance: Option<String>,
     allow_unsandboxed: Sourced<bool>,
@@ -169,6 +231,9 @@ pub struct Report {
     network: Sourced<bool>,
     effective_network: &'static str,
     protected_paths: Vec<PathRule>,
+    /// The only other places a command can read, when reading is limited.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    readable_roots: Vec<PathRule>,
     protections_applied: bool,
     cache_roots: Vec<CacheRule>,
     cache_roots_refused: Vec<RefusedCache>,
@@ -246,14 +311,17 @@ fn report(
     launch: &Launch,
     (caches, refused_caches): (&[rune_exec::CacheRoot], &[(String, &'static str)]),
 ) -> Result<Report> {
-    let mut paths = policy.resolved_paths()?;
+    let mut paths = backend.paths(prepared, policy)?;
     // Cache roots are reported on their own lines, with their own sources.
+    let shown = |path: &Utf8Path| rune_core::paths::display_path(path.as_str());
     paths
         .writable_roots
-        .retain(|path| !caches.iter().any(|cache| &cache.path == path));
+        .retain(|path| !caches.iter().any(|cache| shown(&cache.path) == shown(path)));
     let support = backend.support();
+    let partial = backend.holds_commands() && !support.is_full();
     let (enforcement, reason) = match backend.wrap(prepared, policy, settings.allow_unsandboxed) {
         Ok(_) if support.is_full() => ("enforced", None),
+        Ok(_) if partial => ("partial", None),
         Ok(_) => ("unsandboxed", support.reason().map(str::to_owned)),
         Err(error) => ("refused", Some(error.to_string())),
     };
@@ -266,9 +334,9 @@ fn report(
         access: "hidden",
         source: "sandbox CREDENTIAL_PATHS and process-resolved Rune config/state/credentials locations (existing paths)".into(),
     })).collect();
-    let cli_start = paths
-        .writable_roots
-        .len()
+    let named = settings.additional_directories.len().saturating_add(1);
+    let cli_start = named
+        .min(paths.writable_roots.len())
         .saturating_sub(launch.add_dirs.len());
     let writable_roots = paths
         .writable_roots
@@ -279,6 +347,8 @@ fn report(
             access: "writable_except_protected_paths",
             source: if index == 0 {
                 "process working directory (workspace)".into()
+            } else if partial && index >= named {
+                "the .git folder this worktree shares with its repository".into()
             } else if index >= cli_start {
                 "command_line --add-dir".into()
             } else {
@@ -302,10 +372,10 @@ fn report(
         "shell context default external_access=false; permission mode does not grant network access"
             .into()
     };
-    let temporary_source = if backend.name() == "namespaces" {
-        "namespaces private tmpfs (host /tmp is replaced before writable binds)"
-    } else {
-        "seatbelt temporary_roots from TMPDIR, system temp directory and /tmp"
+    let temporary_source = match backend.name() {
+        "namespaces" => "namespaces private tmpfs (host /tmp is replaced before writable binds)",
+        "windows-container" => "Rune's own folder for temporary files and downloaded packages",
+        _ => "seatbelt temporary_roots from TMPDIR, system temp directory and /tmp",
     };
     let guidance = rune_exec::sandbox::guidance(&support);
     Ok(Report {
@@ -324,13 +394,26 @@ fn report(
         },
         enforcement,
         reason,
+        not_protected: if partial {
+            &rune_exec::sandbox::NOT_PROTECTED
+        } else {
+            &[]
+        },
+        shell_note: rune_exec::sandbox::windows_container_shell_note(),
         guidance,
         allow_unsandboxed: Sourced {
             value: settings.allow_unsandboxed,
-            source: format!(
-                "{} allow_unsandboxed",
-                settings.source_of("allow_unsandboxed")
-            ),
+            source: if windows_container(settings) {
+                format!(
+                    "{} sandbox, which overrules it",
+                    settings.source_of("sandbox")
+                )
+            } else {
+                format!(
+                    "{} allow_unsandboxed",
+                    settings.source_of("allow_unsandboxed")
+                )
+            },
         },
         writable_roots,
         temporary_roots: backend
@@ -362,7 +445,16 @@ fn report(
             _ => "denied",
         },
         protected_paths,
-        protections_applied: enforcement == "enforced",
+        readable_roots: paths
+            .readable_roots
+            .iter()
+            .map(|path| PathRule {
+                path: path.to_string(),
+                access: "read_only",
+                source: "PATH, a toolchain variable or git's own settings".into(),
+            })
+            .collect(),
+        protections_applied: matches!(enforcement, "enforced" | "partial"),
         cache_roots: caches
             .iter()
             .map(|cache| CacheRule {
@@ -397,6 +489,15 @@ pub fn render(report: &Report) -> String {
     );
     if let Some(reason) = &report.reason {
         let _ = writeln!(out, "reason: {reason}");
+    }
+    if !report.not_protected.is_empty() {
+        let _ = writeln!(out, "not protected:");
+    }
+    for open in report.not_protected {
+        let _ = writeln!(out, "  {open}");
+    }
+    if let Some(note) = report.shell_note {
+        let _ = writeln!(out, "shell: {note}");
     }
     if let Some(guidance) = &report.guidance {
         let _ = writeln!(out, "guidance: {guidance}");
@@ -451,6 +552,16 @@ pub fn render(report: &Report) -> String {
             );
         }
     }
+    if !report.readable_roots.is_empty() {
+        let _ = writeln!(out, "readable besides Windows itself:");
+    }
+    for path in &report.readable_roots {
+        let _ = writeln!(
+            out,
+            "  {}: {} (source: {})",
+            path.path, path.access, path.source
+        );
+    }
     let _ = writeln!(out, "protections applied: {}", report.protections_applied);
     out
 }
@@ -500,6 +611,43 @@ mod tests {
     }
 
     #[test]
+    fn the_reference_says_everything_the_windows_sandbox_leaves_open() {
+        let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let reference = words(include_str!("../../../REFERENCE.md"));
+        for open in rune_exec::sandbox::NOT_PROTECTED {
+            assert!(
+                reference.contains(&words(open)),
+                "REFERENCE.md leaves out: {open}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_windows_sandbox_overrules_allow_unsandboxed_and_the_users_caches() {
+        let mut settings = Settings {
+            sandbox: "windows".to_owned(),
+            allow_unsandboxed: true,
+            ..Settings::default()
+        };
+        settings.sources.record("sandbox", Layer::User);
+        apply_choice(&mut settings);
+        assert!(!settings.allow_unsandboxed);
+        assert_eq!(settings.source_of("allow_unsandboxed"), Layer::User);
+        // No cache of the user's own unless they name it.
+        assert!(cache_paths(&settings).is_empty());
+        let dir = tempfile::tempdir().expect("tempdir");
+        settings.sandbox_cache_roots = Some(vec![dir.path().display().to_string()]);
+        assert_eq!(cache_paths(&settings).len(), 1);
+        let mut other = Settings::default();
+        apply_choice(&mut other);
+        assert!(
+            other.allow_unsandboxed,
+            "nothing changes without the choice"
+        );
+    }
+
+    #[test]
     fn the_status_line_names_each_state() {
         let settings = Settings::default();
         let status = |state, reason: Option<&str>| Status {
@@ -510,6 +658,9 @@ mod tests {
         assert_eq!(
             status_line(&settings, &status("enforced", None)),
             "namespaces, enforced"
+        );
+        assert!(
+            status_line(&settings, &status("partial", None)).contains("not the project itself")
         );
         assert_eq!(
             status_line(&settings, &status("off", None)),

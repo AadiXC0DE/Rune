@@ -324,6 +324,42 @@ fn an_approval_can_be_answered() {
     );
 }
 
+/// Leaving the sandbox is a question of its own, also where nothing else is
+/// asked, and yes runs that one command outside.
+#[test]
+fn a_command_leaves_the_sandbox_only_with_a_yes() {
+    // Beside the workspace, where the sandbox lets nothing be written.
+    let beside = tempfile::tempdir().expect("tempdir");
+    let written = beside.path().join("written.txt");
+    let command = format!("echo x > '{}'", written.display());
+    let call = serde_json::json!({
+        "action": "run", "command": command, "outside_sandbox": true,
+    });
+    let fixture = Fixture::new(vec![
+        Turn::call("shell-1", "shell", &call.to_string()),
+        Turn::text("OUTSIDE_DONE"),
+        Turn::text("OUTSIDE_DONE"),
+    ]);
+    let mut environment = fixture.environment();
+    environment.push(("RUNE_SANDBOX", String::from("windows")));
+    let argv = [
+        env!("CARGO_BIN_EXE_rune"),
+        "--permission-mode",
+        "full-access",
+    ];
+    let mut console = fixture.spawn_in(&argv, &environment, 100, 30);
+    expect_screen(&mut console, "session ");
+    submit(&mut console, "run it");
+    expect_screen(&mut console, "run this command outside the sandbox?");
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(!written.exists(), "ran before the answer");
+    console.write(b"y").expect("yes");
+    std::thread::sleep(Duration::from_millis(400));
+    console.write(b"\r").expect("confirm");
+    expect_screen(&mut console, "OUTSIDE_DONE");
+    assert!(written.exists());
+}
+
 #[test]
 fn a_large_paste_becomes_a_chip() {
     let fixture = Fixture::new(Vec::new());
