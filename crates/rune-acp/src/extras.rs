@@ -43,9 +43,15 @@ impl Abilities {
 
 /// Builds what a session in this folder runs with: the settings, rules and
 /// tools of that folder rather than of the one the server was started in. The
-/// second argument is the provider a stored session was on, if it says.
-pub type SessionSetup =
-    std::sync::Arc<dyn Fn(&Utf8Path, Option<&str>) -> Result<ServerConfig> + Send + Sync + 'static>;
+/// second argument is the provider a stored session was on, if it says; the last is
+/// what the client can show. With `questions`, a tool named
+/// [`QUESTION_TOOL`] in the registry is put to the user by the server.
+pub type SessionSetup = std::sync::Arc<
+    dyn Fn(&Utf8Path, Option<&str>, Abilities) -> Result<ServerConfig> + Send + Sync + 'static,
+>;
+
+/// The tool by which the model asks the user something.
+pub const QUESTION_TOOL: &str = "ask_user_question";
 
 /// A model a session can be put on.
 #[derive(Clone, Debug, PartialEq, Eq)]

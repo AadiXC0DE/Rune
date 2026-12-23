@@ -207,6 +207,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 #### Editors and libraries
 
+- The model can ask the user a question in an editor or application that shows forms, such
+  as T3 Code and Zed, and waits for the answer. It could only do that in the terminal.
 - An editor or an application is told what each turn used: input, output, cached and
   reasoning tokens in the answer to the prompt, with those of subagents and helpers. A
   count the provider did not give stays absent. A turn that was stopped or failed reports

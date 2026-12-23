@@ -89,7 +89,8 @@ pub const REVIEW: Host = Host {
 
 /// A session of `rune acp`, and of the bindings that run it.
 pub const EDITOR: Host = Host {
-    questions: Without("the protocol has no way to put a question of the model to the user"),
+    // Asked of a client that says it can show a form.
+    questions: Without("this client did not say that it can show a question"),
     new_skills: Has,
     subagents: Has,
     servers: Has,

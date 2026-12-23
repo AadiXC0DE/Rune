@@ -45,14 +45,16 @@ use rune_policy::decision::Outcome;
 use rune_policy::rules::RuleSet;
 use rune_session::event::SessionEvent;
 use rune_session::usage::HelperKind;
-use rune_tools::Registry;
+use rune_tools::ask_user::AskUserQuestion;
 use rune_tools::contract::{ExecutionContext, ToolOutput};
 use rune_tools::hosts::{HostAnswer, Hosts};
 use rune_tools::workspace::FileLimits;
+use rune_tools::{Registry, Tool as _};
 use serde_json::{Value, json};
 
 use crate::extras::{
-    Abilities, AskedCall, Extras, ModelChoice, Record, SessionSetup, Settled, Submitted, TurnScope,
+    Abilities, AskedCall, Extras, ModelChoice, QUESTION_TOOL, Record, SessionSetup, Settled,
+    Submitted, TurnScope,
 };
 use crate::jsonrpc::{FrameError, Id, Message, Notification, Request, Response, RpcError, Writer};
 use crate::models::{ModelProfile, Models, RequestSettings};
@@ -94,7 +96,7 @@ enum ClientAnswer {
 }
 
 /// Why a question to the user has no answer.
-enum NoAnswer {
+pub(crate) enum NoAnswer {
     /// The deadline the user configured has passed.
     TimedOut(u64),
     /// The turn was cancelled, or the client has no answer to give.
@@ -641,7 +643,7 @@ impl<W: Write + Send + 'static> Server<W> {
     ///
     /// People answer after lunch, or from a phone, so this waits as long as the
     /// turn and the connection live, unless the user set a deadline.
-    fn ask(
+    pub(crate) fn ask(
         &self,
         method: &str,
         params: Value,
@@ -915,7 +917,7 @@ impl<W: Write + Send + 'static> Server<W> {
         provider: Option<&str>,
     ) -> std::result::Result<Arc<Setup>, RpcError> {
         match &self.config.session_setup {
-            Some(build) => build(workspace, provider)
+            Some(build) => build(workspace, provider, self.abilities())
                 .map(|config| Arc::new(Setup::new(config)))
                 .map_err(|err| RpcError::from_rune(&err)),
             None => Ok(Arc::clone(&self.config)),
@@ -2218,14 +2220,20 @@ impl<W: Write + Send + 'static> TurnHost<W> {
         }
         let rules = self.rules_in(mode);
         // The client defined the tool and runs it, so its definition is its
-        // approval unless it asked to approve each call. A refusal the user
-        // wrote still holds.
-        if host_tool.is_some_and(|tool| !tool.requires_approval) {
+        // approval unless it asked to approve each call. A question is one to the
+        // user already. A refusal the user wrote still holds.
+        let question = self.asks_the_user(name);
+        if question || host_tool.is_some_and(|tool| !tool.requires_approval) {
             let decision = rules.evaluate(name, target.unwrap_or(""), Outcome::Allow);
             return if decision.is_written_refusal() {
                 (Outcome::Deny, decision.explain())
             } else {
-                (Outcome::Allow, "a tool the client defined".to_owned())
+                let why = if question {
+                    "a question to the user"
+                } else {
+                    "a tool the client defined"
+                };
+                (Outcome::Allow, why.to_owned())
             };
         }
         if let Some(extras) = &self.setup.extras {
@@ -2505,6 +2513,33 @@ impl<W: Write + Send + 'static> TurnHost<W> {
         }
     }
 
+    /// Whether a call is a question the client can show.
+    fn asks_the_user(&self, name: &str) -> bool {
+        name == QUESTION_TOOL && self.server.abilities().questions
+    }
+
+    /// Shows the session as waiting for the user, until the guard is dropped.
+    fn waiting(&self, question: &str) -> Option<rune_session::live::Waiting> {
+        let sessions = self.server.sessions.lock().ok()?;
+        let activity = sessions.activity(&self.session)?;
+        drop(sessions);
+        Some(activity.waiting(question, &self.secrets()))
+    }
+
+    /// Puts the model's questions to the user.
+    fn ask_questions(&self, arguments: &Value, context: &ExecutionContext) -> Result<ToolOutput> {
+        let first = arguments
+            .pointer("/questions/0/question")
+            .and_then(Value::as_str);
+        let _waiting = self.waiting(first.unwrap_or_default());
+        AskUserQuestion::new(Arc::new(crate::questions::Form {
+            server: Arc::clone(&self.server),
+            session: self.session.clone(),
+            cancellation: self.cancellation.clone(),
+        }))
+        .call(arguments, context)
+    }
+
     /// Runs a call that was decided.
     fn run_call(
         &self,
@@ -2537,6 +2572,9 @@ impl<W: Write + Send + 'static> TurnHost<W> {
             };
             self.context.check_cancelled()?;
             return Ok(output);
+        }
+        if self.asks_the_user(name) {
+            return self.ask_questions(arguments, context);
         }
         if let Some(client) = &self.mcp
             && client.tools().iter().any(|tool| tool.name == name)
@@ -2661,16 +2699,8 @@ impl<W: Write + Send + 'static> TurnHost<W> {
                 &format!("approve {name}: {}", target.unwrap_or(name)),
             );
         }
-        let activity = self
-            .server
-            .sessions
-            .lock()
-            .ok()
-            .and_then(|sessions| sessions.activity(&self.session));
-        let _asking = activity.map(|activity| {
-            let question = rune_session::live::approval_question(name, target.unwrap_or_default());
-            activity.waiting(&question, &self.secrets())
-        });
+        let question = rune_session::live::approval_question(name, target.unwrap_or_default());
+        let _waiting = self.waiting(&question);
         let answer = match self
             .server
             .ask("session/request_permission", params, &self.cancellation)

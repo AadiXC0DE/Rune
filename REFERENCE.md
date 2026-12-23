@@ -3108,8 +3108,10 @@ settings of that folder and the flags `rune acp` was started with, the tools,
 skills, subagents and MCP servers beside those the editor brings (one the editor brings
 replaces a configured one of the same name), the permission rules, and the instruction files, those of a
 folder once a tool works in it. `session/list` takes a `cwd` and
-lists the sessions of every way of running Rune there. The one tool missing is
-`ask_user_question`, because the protocol has no question to the user. In `auto` mode
+lists the sessions of every way of running Rune there. A client that says
+it can show a form (`elicitation.form`) is asked what the model wants to know with
+`ask_user_question`, and waited for as for an approval; any other client's model is not
+offered that tool. In `auto` mode
 a call no rule decides is settled as in the terminal, and a permission request says
 what the reviewer held it for. Where the folder has a git repository and `checkpoints`
 is on, a prompt of `/undo` or `/redo`, with the same words after it, works between

@@ -9,7 +9,8 @@ use std::time::Duration;
 use camino::{Utf8Path, Utf8PathBuf};
 use rune_acp::ServerConfig;
 use rune_acp::extras::{
-    AskedCall, Extras, ModelChoice, OwnCommand, Proof, Record, Settled, Submitted, TurnScope,
+    Abilities, AskedCall, Extras, ModelChoice, OwnCommand, Proof, Record, Settled, Submitted,
+    TurnScope,
 };
 use rune_agent::History;
 use rune_agent::turn::{
@@ -23,6 +24,7 @@ use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::Paths;
 use rune_net::message::ToolSpec;
 use rune_policy::decision::Outcome;
+use rune_tools::ask_user::{Answer, Answerer, Question, Unavailable};
 use rune_tools::contract::{ExecutionContext, ToolOutput};
 use serde_json::Value;
 
@@ -43,8 +45,9 @@ pub type Load = Arc<dyn Fn(&Utf8Path, Option<&Selection>) -> Result<Settings> + 
 pub enum Start<'a> {
     /// The connection itself, which calls nothing and so starts no server.
     Connection,
-    /// A session, with what loads the settings of another connection.
-    Session(&'a Load),
+    /// A session, with what loads the settings of another connection and what the
+    /// client can show.
+    Session(&'a Load, Abilities),
     /// The same session on another connection, with what it has now.
     Moved(&'a EditorSession),
 }
@@ -56,6 +59,7 @@ pub fn open(
     paths: &Paths,
     workspace: &Utf8Path,
     provider: Option<&str>,
+    client: Abilities,
 ) -> Result<ServerConfig> {
     let mut settings = load(workspace, None)?;
     let mut missing = None;
@@ -68,7 +72,7 @@ pub fn open(
             None => missing = Some(provider),
         }
     }
-    let config = configure(&settings, paths, workspace, &Start::Session(load))?;
+    let config = configure(&settings, paths, workspace, &Start::Session(load, client))?;
     if let (Some(provider), Some(extras)) = (missing, &config.extras) {
         extras.add_notice(format!(
             "this session was on {provider}, which is not connected now; it goes on with {} on {}",
@@ -113,7 +117,7 @@ pub fn configure(
     };
     let (load, begins) = match start {
         Start::Connection => (None, parts::Start::Idle),
-        Start::Session(load) => {
+        Start::Session(load, _) => {
             let late = Arc::clone(&late);
             let tell = Box::new(move |warning| lock(&late).push(warning));
             (Some(Arc::clone(load)), parts::Start::Fresh(tell))
@@ -126,11 +130,17 @@ pub fn configure(
             },
         ),
     };
+    let questions = match start {
+        Start::Connection => false,
+        Start::Session(_, client) => client.questions,
+        Start::Moved(from) => from.questions,
+    };
+    let answerer = questions.then(|| -> Arc<dyn Answerer> { Arc::new(ByTheServer) });
     let place = Place {
         host: &crate::hosts::EDITOR,
         paths,
         workspace,
-        questions: None,
+        questions: answerer,
         cancellation: rune_agent::Cancellation::new(),
     };
     let Parts {
@@ -179,6 +189,7 @@ pub fn configure(
     }
     let session = EditorSession {
         load,
+        questions,
         prompt,
         tools,
         compat: compat.clone(),
@@ -245,8 +256,20 @@ pub fn configure(
     })
 }
 
+/// Says that a question can be asked. The server, which has the connection to the
+/// client, asks it before a call gets here.
+struct ByTheServer;
+
+impl Answerer for ByTheServer {
+    fn ask(&self, questions: &[Question], context: &ExecutionContext) -> Result<Answer> {
+        Unavailable.ask(questions, context)
+    }
+}
+
 /// The parts of one editor session that come from the terminal's own code.
 pub struct EditorSession {
+    /// Whether the client can show a question of the model.
+    questions: bool,
     /// Loads the settings of another connection; the connection's own
     /// configuration has none.
     load: Option<Load>,

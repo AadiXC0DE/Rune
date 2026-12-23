@@ -3356,8 +3356,8 @@ fn run_acp(
     };
     config.session_setup = Some({
         let paths = paths.clone();
-        std::sync::Arc::new(move |workspace, provider| {
-            editor::open(&load, &paths, workspace, provider)
+        std::sync::Arc::new(move |workspace, provider, client| {
+            editor::open(&load, &paths, workspace, provider, client)
         })
     });
 
