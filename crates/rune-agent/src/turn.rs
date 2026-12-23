@@ -4762,6 +4762,10 @@ pub fn decide_call_in_workspace(
     workspace: &Utf8Path,
 ) -> (Outcome, String) {
     let fallback = rune_policy::decision::mode_default(mode);
+    // A command of a child runs in the child's copy and names files there. The
+    // paths of its other calls are given as the project's.
+    let copy = (name == "shell").then(|| crate::acting::workspace(workspace));
+    let workspace = copy.as_deref().unwrap_or(workspace);
     let decision = rules.evaluate_in_workspace(name, target.unwrap_or(""), fallback, workspace);
     let outcome = effective_outcome(mode, decision.outcome);
     (outcome, decision.explain())

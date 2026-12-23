@@ -27,20 +27,6 @@ Notable changes, newest first. Each entry describes what a user can observe.
   the list: its earlier models are shown and it is named. Anthropic's models are listed, in
   `rune models` too, and listings that come in pages, from Anthropic and Gemini, are read to
   the end.
-- Subagents that change files. With `write: true` a child works in a private copy of
-  the project, uncommitted work included, so several can work at once without
-  disturbing each other or you. Its changes come back together when it is done, count
-  like any other edit and are taken back by undo. If the project changed the same
-  files meanwhile, nothing is brought back and the result names the files and where the
-  child's version is, and `rune doctor` lists what was left behind. Without `write` a
-  child still only reads. It needs a git repository with a commit.
-- An earlier subagent can be given another task with `continue: "child-1"`. It goes on
-  from its whole conversation, and one whose changes could not be brought back works on
-  in its copy, with the project's version of each file beside its own.
-- Subagents can work in the background. With `background: true` the call returns at
-  once and the agent goes on; the result reaches it before its next request, and
-  changes come back at that moment. A turn waits for the children it left running, and
-  one that ends for another reason stops them, says so and keeps what they changed.
 - When a plan or usage limit is reached or credit is gone, the terminal says when the
   limit resets, if the provider did, opens the model list on your other connected
   providers and asks before it sends the same request there. `rune ask` names the command
@@ -173,6 +159,23 @@ Notable changes, newest first. Each entry describes what a user can observe.
   unexpanded before.
 - Each entry of `tool_calls` in `rune ask --json` also has the call's `id`, its `target`
   with secrets masked, `duration_ms`, and the `exit_code` of a command.
+
+#### Subagents
+
+- Subagents that change files. With `write: true` a child works in a private copy of
+  the project, uncommitted work included, so several can work at once without
+  disturbing each other or you. Its changes come back together when it is done, count
+  like any other edit and are taken back by undo. If the project changed the same
+  files meanwhile, nothing is brought back and the result names the files and where the
+  child's version is, and `rune doctor` lists what was left behind. Without `write` a
+  child still only reads. It needs a git repository with a commit.
+- An earlier subagent can be given another task with `continue: "child-1"`. It goes on
+  from its whole conversation, and one whose changes could not be brought back works on
+  in its copy, with the project's version of each file beside its own.
+- Subagents can work in the background. With `background: true` the call returns at
+  once and the agent goes on; the result reaches it before its next request, and
+  changes come back at that moment. A turn waits for the children it left running, and
+  one that ends for another reason stops them, says so and keeps what they changed.
 
 #### Tools and servers
 

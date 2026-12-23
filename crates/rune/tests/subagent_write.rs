@@ -737,6 +737,8 @@ fn in_auto_mode_a_child_may_remove_files_in_its_copy_and_its_edits_are_reviewed(
     let mut turns = vec![
         start(&[("start", json!({"task": "ALPHA change", "write": true}))]),
         child("ALPHA", shell("rm two.txt notes.txt")),
+        // In its copy, which is in the home directory. It needs no review.
+        child("ALPHA", shell("cat ../files/one.txt")),
         child("ALPHA", shell("no-such-program --now")),
         child("ALPHA", Turn::text("removed")),
         child("ALPHA", Turn::text("removed")),
