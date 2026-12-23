@@ -347,6 +347,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 - `/undo` deleted ignored files, such as a local database or `.env`, after a turn that
   had changed `.gitignore`. They stay, and the list says so.
+- Undo gave a file only you could read to everyone on the machine, and took a group's
+  right to write away. A file comes back with the permissions it had.
 - On Linux and macOS, two sessions started at the same moment in a new home could have one
   of them refused, because it saw a folder of the other before that was private.
 - An editor that changed to a model of another provider right after an answer could be

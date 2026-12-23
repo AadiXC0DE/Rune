@@ -15,6 +15,8 @@ use rune_exec::session::{Input, POLL_INTERVAL, Process};
 use sha2::{Digest as _, Sha256};
 
 mod first;
+#[cfg(unix)]
+mod modes;
 
 /// Directory under the state root that holds one shadow per workspace.
 const CHECKPOINTS_DIR: &str = "checkpoints";
@@ -330,6 +332,8 @@ impl Shadow {
         }
         self.import(&unknown)?;
         self.snapshot_git(&["add", "-A", "--", "."], WRITE_DEADLINE)?;
+        #[cfg(unix)]
+        self.record_modes();
         let tree = trimmed(&self.snapshot_git(&["write-tree"], WRITE_DEADLINE)?);
         Ok((tree, skipped))
     }
@@ -685,8 +689,18 @@ impl Shadow {
                 wanted.push((*path, stored));
             }
         }
+        #[cfg(unix)]
+        let modes = self.modes();
         self.read_files(wanted, &mut |path, stored, content| {
-            self.write_path(path, stored.mode, content)
+            #[cfg(unix)]
+            self.make_folders(path, &modes)?;
+            self.write_path(
+                path,
+                stored.mode,
+                content,
+                #[cfg(unix)]
+                modes.get(path).copied(),
+            )
         })
     }
 
@@ -763,7 +777,16 @@ impl Shadow {
     }
 
     /// Writes one path through a temporary file and a rename.
-    fn write_path(&self, path: &str, mode: &str, bytes: &[u8]) -> Result<()> {
+    ///
+    /// A tree tells only whether a file can be run. Who else may read or change it
+    /// is as it was: from the file being replaced, or from `recorded`.
+    fn write_path(
+        &self,
+        path: &str,
+        mode: &str,
+        bytes: &[u8],
+        #[cfg(unix)] recorded: Option<u32>,
+    ) -> Result<()> {
         let destination = self.workspace.join(path);
         if let Some(parent) = destination.parent() {
             std::fs::create_dir_all(parent)?;
@@ -777,13 +800,10 @@ impl Shadow {
             #[cfg(not(unix))]
             std::fs::write(&temporary, bytes)?;
         } else {
-            std::fs::write(&temporary, bytes)?;
             #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                let bits = if mode == "100755" { 0o755 } else { 0o644 };
-                std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(bits))?;
-            }
+            modes::write(&temporary, &destination, recorded, mode == "100755", bytes)?;
+            #[cfg(not(unix))]
+            std::fs::write(&temporary, bytes)?;
         }
         std::fs::rename(&temporary, &destination)?;
         Ok(())

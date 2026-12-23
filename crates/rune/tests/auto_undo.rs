@@ -476,3 +476,47 @@ fn undo_and_redo_leave_an_ignored_file_that_changed_in_between() {
     assert_eq!(project.read("secret.env").as_deref(), Some(&b"KEY=2\n"[..]));
     assert!(shown.contains("kept secret.env as it is"), "{shown}");
 }
+
+#[cfg(unix)]
+#[test]
+fn a_restored_file_is_readable_by_whoever_could_read_it_before() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let project = Project::new();
+    let mode = |name: &str| {
+        let meta = std::fs::metadata(project.path(name)).expect("the file");
+        meta.permissions().mode() & 0o777
+    };
+    std::fs::create_dir(project.path("closed")).expect("folder");
+    let files = [
+        ("own.txt", 0o600),
+        ("shared.txt", 0o664),
+        ("tool.sh", 0o700),
+        ("plain.txt", 0o644),
+        ("closed/inside.txt", 0o644),
+    ];
+    let set = |name: &str, mode: u32| {
+        std::fs::set_permissions(project.path(name), std::fs::Permissions::from_mode(mode))
+            .expect("mode");
+    };
+    for (name, bits) in files {
+        std::fs::write(project.path(name), "one\n").expect("file");
+        set(name, bits);
+    }
+    set("closed", 0o700);
+    for command in [
+        // Changed where they are, and removed.
+        "for f in own.txt shared.txt tool.sh plain.txt; do echo two > $f; done",
+        "rm -r own.txt shared.txt tool.sh plain.txt closed",
+    ] {
+        let all = ["--checkpoints", "--permission-mode", "full-access"];
+        project.ask(&[command], &all);
+        assert_ne!(project.read("own.txt").as_deref(), Some(&b"one\n"[..]));
+        project.restore(&["--turn", "1"]);
+        for (name, bits) in files {
+            assert_eq!(project.read(name).as_deref(), Some(&b"one\n"[..]), "{name}");
+            // Of a file that is gone the mode comes from the checkpoint.
+            assert_eq!(mode(name), bits, "{name} after {command}");
+        }
+        assert_eq!(mode("closed"), 0o700, "after {command}");
+    }
+}
