@@ -22,6 +22,7 @@ use rune_tools::registry::Registry;
 
 use super::approval::Approvals;
 use super::calls::Calls;
+use super::compaction::request_estimate;
 use super::composer::Drafts;
 use super::context_meter::Meter;
 use super::costs::{Costs, Totals};
@@ -34,7 +35,7 @@ use super::stream::{ReasoningMode, Stream};
 use super::turns::Lanes;
 use super::undo::Undo;
 use super::warming::Warming;
-use super::{SessionHost, request_estimate, setup};
+use super::{SessionHost, setup};
 use crate::auto_review::AutoReview;
 
 pub(super) fn appendix_text(host: &SessionHost) -> Option<String> {

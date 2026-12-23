@@ -11,7 +11,8 @@ use rune_core::error::Result;
 use rune_term::footer;
 use rune_term::theme::{ColorDepth, Slot, Theme};
 
-use super::{SessionHost, request_estimate};
+use super::SessionHost;
+use super::compaction::request_estimate;
 
 /// The size of the conversation against the window it has to fit.
 pub(super) struct Meter {

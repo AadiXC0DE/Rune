@@ -21,9 +21,10 @@ use rune_net::transport::Endpoint;
 use rune_session::usage::HelperKind;
 use rune_term::transcript::{self, Entry};
 
+use super::compaction::request_estimate;
 use super::screen::RowKind;
 use super::text::error_note;
-use super::{SessionHost, lock_value, request_estimate};
+use super::{SessionHost, lock_value};
 
 /// Room for an answer of a few sentences, and for a model that thinks first.
 const ANSWER_TOKENS: u64 = 4_096;
