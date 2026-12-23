@@ -15,6 +15,7 @@ use rune_agent::turn::{self, Event, Host, StopReason};
 use rune_agent::{
     Admission, Authority, Cancellation, History, SteeringQueue, Subagent, SubagentRequest,
 };
+use rune_core::agent_profile::Approval;
 use rune_core::budget::{Budget, BudgetSet, LimitName};
 use rune_core::config::{Effort, Layer};
 use rune_core::error::{ErrorCode, Result, RuneError};
@@ -374,10 +375,14 @@ pub fn load_role(
     paths: Option<&rune_core::paths::Paths>,
     name: &str,
 ) -> Result<(Role, Option<String>)> {
-    let trusted =
-        paths.is_some_and(|paths| crate::agent_profiles::project_trusted(paths, workspace));
+    let approved = paths.map(|paths| crate::agent_profiles::approvals(paths, workspace));
+    let approvals = |name: &str, text: &str| {
+        approved
+            .as_ref()
+            .map_or(Approval::None, |approved| approved(name, text))
+    };
     let config_root = paths.map(|paths| paths.config_root.as_path());
-    let Some(profile) = rune_core::agent_profile::load(workspace, config_root, name, trusted)?
+    let Some(profile) = rune_core::agent_profile::load(workspace, config_root, name, &approvals)?
     else {
         return SubagentRole::load(workspace, name).map(|role| (role.into(), None));
     };

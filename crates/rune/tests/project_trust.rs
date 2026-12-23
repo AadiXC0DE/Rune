@@ -187,3 +187,114 @@ fn a_project_an_older_version_rejected_keeps_no_approval() {
     });
     nothing_holds(&project);
 }
+
+#[test]
+fn a_tool_added_or_changed_after_the_approval_waits_for_another() {
+    let project = Project::new();
+    project.tool("one", "first");
+    project.tool("same", "always");
+    project.works(&["projects", "approve"]);
+    let (shown, tools) = project.ask(&[]);
+    assert!(!shown.contains("approve"), "{shown}");
+    assert!(tools.contains(&"one".to_owned()), "{tools:?}");
+
+    project.tool("one", "second");
+    project.tool("two", "new");
+    let (shown, tools) = project.ask(&[]);
+    assert!(tools.contains(&"same".to_owned()), "{tools:?}");
+    for held in ["one", "two"] {
+        assert!(!tools.contains(&held.to_owned()), "{tools:?}");
+    }
+    let notice = "tool one (changed), tool two (new)";
+    assert_eq!(shown.matches(notice).count(), 1, "{shown}");
+    assert!(shown.contains("rune projects approve"), "{shown}");
+    let (_, doctor) = project.rune(&["--offline", "doctor"]);
+    assert!(doctor.contains(notice), "{doctor}");
+
+    // The status shows what would run, and the approval prints it too.
+    let commands = "  tool one: one second (changed)\n  tool two: two new (new)\n";
+    let status = project.works(&["projects", "status"]);
+    assert!(status.contains(commands), "{status}");
+    assert!(!status.contains("tool same"), "{status}");
+    let approved = project.works(&["projects", "approve"]);
+    assert!(approved.contains(commands), "{approved}");
+    let (shown, tools) = project.ask(&[]);
+    assert!(!shown.contains("approve"), "{shown}");
+    assert!(tools.contains(&"one".to_owned()), "{tools:?}");
+    assert!(tools.contains(&"two".to_owned()), "{tools:?}");
+}
+
+#[test]
+fn an_agent_profile_added_or_changed_after_the_approval_waits_for_another() {
+    let project = Project::new();
+    project.profile("quiet", "ask");
+    // It asks for nothing a project may not have, so it needs no approval.
+    project.ask(&["--agent", "quiet"]);
+    project.works(&["projects", "approve"]);
+    project.ask(&["--agent", "quiet"]);
+
+    project.profile("quiet", "full-access");
+    project.profile("late", "full-access");
+    for (name, why) in [("quiet", "changed after"), ("late", "was added after")] {
+        let (code, refused) = project.rune(&["--agent", name, "ask", "Go."]);
+        assert_ne!(code, Some(0), "{refused}");
+        assert!(
+            refused.contains(&format!("agent profile `{name}` {why}")),
+            "{refused}"
+        );
+        assert!(refused.contains("rune projects approve"), "{refused}");
+    }
+    let (shown, _) = project.ask(&[]);
+    assert!(
+        shown.contains("agent profile late (new), agent profile quiet (changed)"),
+        "{shown}"
+    );
+    let listed = project.works(&["agents"]);
+    assert!(listed.contains("changed after"), "{listed}");
+
+    let approved = project.works(&["projects", "approve"]);
+    assert!(
+        approved.contains("  agent profile late: permission mode full-access (new)\n"),
+        "{approved}"
+    );
+    project.ask(&["--agent", "late"]);
+    project.ask(&["--agent", "quiet"]);
+}
+
+#[test]
+fn a_project_approved_before_its_tools_were_recorded_says_so_once() {
+    let project = Project::new();
+    project.tool("one", "first");
+    project.profile("open", "full-access");
+    project.profile("quiet", "ask");
+    project.works(&["projects", "approve"]);
+    // What an older version recorded for this project.
+    project.edit_state("project-approvals.json", |approvals| {
+        for (_, record) in approvals.as_object_mut().expect("records") {
+            *record = json!({});
+        }
+    });
+
+    let (shown, tools) = project.ask(&[]);
+    assert!(!tools.contains(&"one".to_owned()), "{tools:?}");
+    assert_eq!(shown.matches("tool one").count(), 1, "{shown}");
+    let line = shown
+        .lines()
+        .find(|line| line.contains("tool one"))
+        .expect("a line");
+    for part in [
+        "approved before Rune recorded its tools and agent profiles",
+        "tool one, agent profile open;",
+        "rune projects status",
+        "rune projects approve",
+    ] {
+        assert!(line.contains(part), "{line}");
+    }
+    // A profile that never needed the approval is as it was.
+    project.ask(&["--agent", "quiet"]);
+
+    project.works(&["projects", "approve"]);
+    let (shown, tools) = project.ask(&["--agent", "open"]);
+    assert!(!shown.contains("approve"), "{shown}");
+    assert!(tools.contains(&"one".to_owned()), "{tools:?}");
+}

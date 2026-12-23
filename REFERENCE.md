@@ -2363,7 +2363,8 @@ permission mode change as their own commands would change them, the advertised
 tools narrow to the list, and the model is told of the switch in an update. The
 body goes after the instructions the session opened with, so choosing a profile
 leaves the cached front of the prompt as it was. A project profile cannot ask
-for `full-access` unless the project is trusted with `rune projects approve`.
+for `full-access` unless you approved it with `rune projects approve`, and in an approved
+project one that was added or changed since is refused until you approve it again.
 `rune agents` lists every profile and role with the file it came from.
 
 Interactive `subagent` calls can select a project role using
@@ -2677,10 +2678,15 @@ what is waiting, and `rune projects approve` approves:
 | agent profiles that ask for `full-access` | `.rune/agents/*.md` | refused |
 
 Hooks and `allow` rules are listed and asked about one after the other; without a
-terminal, or with `--json`, they are approved only with `--yes`. An MCP server, the hooks file and the
-`allow` rules have to be approved again when they change. `rune projects reset` takes
-every approval of the folder back. Approvals are kept in your state directory, so a clone
-carries none.
+terminal, or with `--json`, they are approved only with `--yes`. An approval covers what
+was there: an MCP server, a command tool, an agent profile, the hooks file and the `allow`
+rules have to be approved again when they change, and so does a new one. A session and
+`rune ask` name the tools and profiles they leave out for that reason. A project approved
+before Rune recorded its tools and profiles needs one more approval, which they say as well.
+
+`rune projects reject` refuses the project and takes back everything an approval gave it;
+`rune projects reset` does the same and forgets the decision. A session that is open keeps
+what it started with. Approvals are kept in your state directory, so a clone carries none.
 
 ### Private files
 
@@ -2942,7 +2948,8 @@ read-only tool of your own is allowed like the built-in readers; a project's
 tool asks even when it says it only reads, since that claim comes from the
 repository. Read-only tools run alongside other read-only calls, and any
 other tool asks in `ask` mode. Project tools load only
-after `rune projects approve`; until then the session start, `rune ask` and
+after `rune projects approve`, and one that is added or changed later only after
+another; until then the session start, `rune ask` and
 `rune doctor` say they were skipped. `rune doctor` lists every command tool
 with the file it is defined in.
 

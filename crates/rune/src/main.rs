@@ -2413,6 +2413,14 @@ fn run_projects(
                 &canonical,
                 mcp::project_server_digests(&canonical, &project)?,
             );
+            // So are the tools and the agent profiles, which are shown first.
+            let brought = project_trust::brought(&canonical);
+            if !output.json {
+                for line in project_trust::Files::load(paths, &canonical)?.held_lines(&brought) {
+                    println!("{line}");
+                }
+            }
+            approvals.approve_files(&canonical, &brought);
             approvals.save(paths)?;
         }
         "reject" => {
@@ -2460,6 +2468,7 @@ fn run_projects(
         }
         print_project_hooks(paths, &canonical, &project_hooks)?;
         print_project_rules(paths, &canonical, &project)?;
+        print_project_files(paths, &canonical)?;
         let known = store.entries();
         if known.is_empty() {
             println!("no workspaces have a recorded decision");
@@ -2517,6 +2526,25 @@ fn print_project_rules(paths: &Paths, workspace: &Utf8Path, project: &Settings) 
         println!("project allow rules: not approved");
         for rule in permissions::project_allow_rules(project) {
             println!("{}", project_rule_line(rule));
+        }
+    }
+    Ok(())
+}
+
+/// Prints whether the project's tools and agent profiles are approved, listing
+/// the ones that are not. Prints nothing when it brings none.
+fn print_project_files(paths: &Paths, workspace: &Utf8Path) -> Result<()> {
+    let brought = project_trust::brought(workspace);
+    if brought.is_empty() {
+        return Ok(());
+    }
+    let held = project_trust::Files::load(paths, workspace)?.held_lines(&brought);
+    if held.is_empty() {
+        println!("project tools and agent profiles: nothing waits for approval");
+    } else {
+        println!("project tools and agent profiles: not approved");
+        for line in held {
+            println!("{line}");
         }
     }
     Ok(())

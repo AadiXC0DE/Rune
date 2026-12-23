@@ -1,5 +1,5 @@
 //! Command tools from the user configuration and the project, the project's
-//! only once the user trusts the project.
+//! only as the user approved them.
 //!
 //! A definition is read from three places, in order: `[tools.<name>]` tables of
 //! the user configuration, `<config root>/tools/<name>.toml`, and
@@ -8,12 +8,14 @@
 //! with a line naming its file.
 
 use camino::{Utf8Path, Utf8PathBuf};
+use rune_core::agent_profile::Approval;
 use rune_core::config::Settings;
 use rune_core::paths::Paths;
-use rune_policy::trust::{self, TrustStore};
 use rune_tools::Registry;
 use rune_tools::command_tool::{self, CommandTool, Definition};
 use rune_tools::workspace::FileLimits;
+
+use crate::project_trust::{Files, Kind};
 
 /// The project's tool definitions, relative to the workspace.
 pub const PROJECT_DIR: &str = ".rune/tools";
@@ -50,6 +52,9 @@ pub struct Loaded {
     pub problems: Vec<String>,
     /// Project definition files left unread because the project is not trusted.
     pub skipped: Vec<Utf8PathBuf>,
+    /// The line about project tools and agent profiles that are not as the
+    /// user approved them.
+    pub held: Option<String>,
 }
 
 /// Reads every command tool definition the run may use.
@@ -66,14 +71,26 @@ pub fn load(settings: &Settings, paths: &Paths, workspace: &Utf8Path) -> Loaded 
             Err(problem) => loaded.problems.push(problem),
         }
     }
-    loaded.read(&paths.config_root.join(USER_DIR), Origin::User);
+    loaded.read(
+        &paths.config_root.join(USER_DIR),
+        Origin::User,
+        &mut |_, _| true,
+    );
 
     let project_dir = workspace.join(PROJECT_DIR);
     let project_files = definition_files(&project_dir);
-    if !project_files.is_empty() {
-        let canonical = trust::canonical_workspace(workspace);
-        match TrustStore::load(&paths.trust_file()) {
-            Ok(store) if store.is_trusted(&canonical) => loaded.read(&project_dir, Origin::Project),
+    if !project_files.is_empty()
+        || workspace
+            .join(rune_core::agent_profile::PROJECT_DIR)
+            .is_dir()
+    {
+        match Files::load(paths, workspace) {
+            Ok(files) if files.trusted() => {
+                loaded.read(&project_dir, Origin::Project, &mut |name, text| {
+                    files.approval(Kind::Tool, name, text) == Approval::Approved
+                });
+                loaded.held = files.notice(workspace);
+            }
             Ok(_) => loaded.skipped = project_files,
             Err(err) => {
                 loaded.problems.push(format!(
@@ -104,8 +121,13 @@ fn definition_files(directory: &Utf8Path) -> Vec<Utf8PathBuf> {
 
 impl Loaded {
     /// Reads one directory of definitions.
-    fn read(&mut self, directory: &Utf8Path, origin: Origin) {
-        let found = command_tool::read_directory(directory);
+    fn read(
+        &mut self,
+        directory: &Utf8Path,
+        origin: Origin,
+        accept: &mut dyn FnMut(&str, &str) -> bool,
+    ) {
+        let found = command_tool::read_directory(directory, accept);
         self.problems.extend(found.problems);
         for definition in found.definitions {
             self.accept(definition, origin);
@@ -173,14 +195,11 @@ impl Loaded {
     }
 
     /// What a run says at its start: each refused definition, and the project
-    /// tools left out until the project is trusted.
+    /// tools left out until the user approves them.
     #[must_use]
     pub fn notices(&self) -> Vec<String> {
-        let mut notices = self.problems.clone();
-        if let Some(notice) = self.skipped_notice() {
-            notices.push(notice);
-        }
-        notices
+        let waiting = self.skipped_notice().into_iter().chain(self.held.clone());
+        self.problems.iter().cloned().chain(waiting).collect()
     }
 
     /// The line for project tools left out, when any were.
@@ -206,6 +225,7 @@ impl Loaded {
 #[allow(clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+    use rune_policy::trust::{self, TrustStore};
 
     struct Fixture {
         _dir: tempfile::TempDir,
@@ -249,9 +269,13 @@ mod tests {
     }
 
     fn approve(fixture: &Fixture) {
+        let workspace = trust::canonical_workspace(&fixture.workspace);
         let mut store = TrustStore::load(&fixture.paths.trust_file()).expect("store");
-        store.approve(&trust::canonical_workspace(&fixture.workspace));
+        store.approve(&workspace);
         store.save(&fixture.paths.trust_file()).expect("saved");
+        let mut approvals = crate::project_trust::load(&fixture.paths).expect("approvals");
+        approvals.approve_files(&workspace, &crate::project_trust::brought(&workspace));
+        approvals.save(&fixture.paths).expect("saved");
     }
 
     #[test]
@@ -288,12 +312,12 @@ mod tests {
     #[test]
     fn a_project_tool_that_says_it_only_reads_still_asks() {
         let fixture = fixture();
-        approve(&fixture);
         define(
             &fixture.workspace.join(PROJECT_DIR),
             "lint",
             "read_only = true\n",
         );
+        approve(&fixture);
         define(
             &fixture.paths.config_root.join(USER_DIR),
             "count",
@@ -310,7 +334,6 @@ mod tests {
     #[test]
     fn colliding_and_invalid_definitions_are_refused_naming_their_file() {
         let fixture = fixture();
-        approve(&fixture);
         let user_dir = fixture.paths.config_root.join(USER_DIR);
         let project_dir = fixture.workspace.join(PROJECT_DIR);
         define(&user_dir, "count", "");
@@ -318,6 +341,7 @@ mod tests {
         define(&user_dir, "mcp_github_search", "");
         define(&user_dir, "broken", "timeout = 9000\n");
         define(&project_dir, "count", "");
+        approve(&fixture);
         let mut settings = Settings {
             user_config_path: Some(fixture.paths.config_root.join("config.toml")),
             ..Settings::default()

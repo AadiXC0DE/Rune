@@ -8,7 +8,7 @@
 use std::fmt::Write as _;
 
 use camino::{Utf8Path, Utf8PathBuf};
-use rune_core::agent_profile::{self, AgentProfile};
+use rune_core::agent_profile::{self, AgentProfile, Approval};
 use rune_core::config::{Layer, Settings};
 use rune_core::error::Result;
 use rune_core::paths::Paths;
@@ -16,14 +16,28 @@ use rune_net::message::ToolSpec;
 use serde::Serialize;
 
 use crate::cli::Launch;
+use crate::project_trust::{Files, Kind};
 
-/// Whether the user trusts the workspace's project files as a whole.
+/// What the user approved of the project's profiles, by name and text.
 ///
-/// A damaged trust file trusts nothing, because a profile refused by mistake
-/// is recoverable and one granted by mistake is not.
-pub fn project_trusted(paths: &Paths, workspace: &Utf8Path) -> bool {
-    rune_policy::trust::TrustStore::load(&paths.trust_file())
-        .is_ok_and(|store| store.is_trusted(&rune_policy::trust::canonical_workspace(workspace)))
+/// Damaged records approve nothing, because a profile refused by mistake is
+/// recoverable and one granted by mistake is not.
+pub fn approvals(paths: &Paths, workspace: &Utf8Path) -> impl Fn(&str, &str) -> Approval {
+    let files = Files::load(paths, workspace).ok();
+    move |name, text| {
+        files.as_ref().map_or(Approval::None, |files| {
+            files.approval(Kind::Profile, name, text)
+        })
+    }
+}
+
+/// The profiles this workspace can use, with what kept others out.
+pub fn discover(paths: &Paths, workspace: &Utf8Path) -> agent_profile::Discovery {
+    agent_profile::discover(
+        workspace,
+        Some(&paths.config_root),
+        &approvals(paths, workspace),
+    )
 }
 
 /// Loads a profile by name for this workspace, with the trust gate applied.
@@ -32,7 +46,7 @@ pub fn load(paths: &Paths, workspace: &Utf8Path, name: &str) -> Result<AgentProf
         workspace,
         Some(&paths.config_root),
         name,
-        project_trusted(paths, workspace),
+        &approvals(paths, workspace),
     )
 }
 
@@ -155,11 +169,7 @@ fn json_roles(workspace: &Utf8Path) -> Vec<(String, Utf8PathBuf)> {
 /// Lists the agent profiles and subagent roles this workspace can use, with
 /// where each was read from.
 pub fn run_list(paths: &Paths, workspace: &Utf8Path, json: bool) -> Result<String> {
-    let found = agent_profile::discover(
-        workspace,
-        Some(&paths.config_root),
-        project_trusted(paths, workspace),
-    );
+    let found = discover(paths, workspace);
     let mut rows: Vec<Row> = found
         .profiles
         .iter()

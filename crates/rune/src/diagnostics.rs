@@ -785,7 +785,11 @@ fn command_tool_checks(loaded: &crate::command_tools::Loaded) -> Vec<Check> {
                 .with_hint("fix the definition or remove the file"),
         );
     }
-    if let Some(notice) = loaded.skipped_notice() {
+    for notice in loaded
+        .skipped_notice()
+        .into_iter()
+        .chain(loaded.held.clone())
+    {
         checks.push(Check::warn("tools", notice).with_hint("run rune projects approve"));
     }
     checks

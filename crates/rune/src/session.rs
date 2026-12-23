@@ -12206,11 +12206,7 @@ fn command_values(host: &SessionHost, name: &str) -> Option<CommandValues> {
         "agent" => {
             let paths = Paths::from_process();
             let workspace = host.context.workspace();
-            let found = rune_core::agent_profile::discover(
-                workspace,
-                Some(&paths.config_root),
-                crate::agent_profiles::project_trusted(&paths, workspace),
-            );
+            let found = crate::agent_profiles::discover(&paths, workspace);
             Some((
                 found
                     .profiles
@@ -13464,11 +13460,7 @@ fn set_agent(
 
     let workspace = host.context.workspace().to_owned();
     let Some(name) = requested else {
-        let found = rune_core::agent_profile::discover(
-            &workspace,
-            Some(&paths.config_root),
-            crate::agent_profiles::project_trusted(paths, &workspace),
-        );
+        let found = crate::agent_profiles::discover(paths, &workspace);
         let active = lock_value(&host.agent)
             .as_ref()
             .map(|profile| profile.name.clone());

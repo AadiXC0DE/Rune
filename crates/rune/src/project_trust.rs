@@ -7,7 +7,8 @@
 use std::collections::BTreeMap;
 
 use camino::{Utf8Path, Utf8PathBuf};
-use rune_core::config::{Diagnostic, Hook};
+use rune_core::agent_profile::{self, Approval};
+use rune_core::config::{Diagnostic, Hook, PermissionMode};
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::Paths;
 use rune_policy::trust::{TrustStore, WorkspaceTrust, canonical_workspace};
@@ -28,6 +29,10 @@ struct Record {
     /// The digest of each approved MCP server definition, by server name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     servers: BTreeMap<String, String>,
+    /// The digest of each tool and agent profile file there was, as
+    /// [`file_key`] names it. `None` in an approval older than this record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    files: Option<BTreeMap<String, String>>,
 }
 
 /// Approved digests, keyed by canonical workspace.
@@ -159,6 +164,17 @@ impl Approvals {
         self.workspaces.entry(key(workspace)).or_default().servers = servers;
     }
 
+    /// Records the tools and agent profiles of the workspace as approved,
+    /// replacing any earlier set.
+    pub fn approve_files(&mut self, workspace: &Utf8Path, brought: &[Brought]) {
+        self.workspaces.entry(key(workspace)).or_default().files = Some(
+            brought
+                .iter()
+                .map(|file| (file_key(file.kind, &file.name), file.digest.clone()))
+                .collect(),
+        );
+    }
+
     /// Clears every approval of the workspace.
     pub fn reset(&mut self, workspace: &Utf8Path) {
         self.workspaces.remove(&key(workspace));
@@ -169,6 +185,189 @@ impl Approvals {
         let text = serde_json::to_string_pretty(self)?;
         rune_core::paths::create_dir_private(&paths.state_root)?;
         rune_core::paths::write_private(&approvals_file(paths), &text)
+    }
+}
+
+/// The kinds of project file that are approved one by one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    /// A command tool, `.rune/tools/<name>.toml`.
+    Tool,
+    /// An agent profile, `.rune/agents/<name>.md`.
+    Profile,
+}
+
+fn file_key(kind: Kind, name: &str) -> String {
+    let word = match kind {
+        Kind::Tool => "tool",
+        Kind::Profile => "agent profile",
+    };
+    format!("{word} {name}")
+}
+
+/// A tool or an agent profile the project brings.
+#[derive(Clone, Debug)]
+pub struct Brought {
+    kind: Kind,
+    name: String,
+    digest: String,
+    /// What it runs or asks for, as the user reviews it.
+    does: String,
+    /// Whether it needs the approval even where none was given yet.
+    guarded: bool,
+}
+
+/// The tools and agent profiles of a workspace, as they are now.
+pub fn brought(workspace: &Utf8Path) -> Vec<Brought> {
+    let files = std::cell::RefCell::new(Vec::new());
+    let add = |kind, name: &str, text: &str| {
+        files.borrow_mut().push(Brought {
+            kind,
+            name: name.to_owned(),
+            digest: digest(text.as_bytes()),
+            does: "cannot be used as it is".to_owned(),
+            guarded: true,
+        });
+    };
+    let tools = rune_tools::command_tool::read_directory(
+        &workspace.join(crate::command_tools::PROJECT_DIR),
+        &mut |name, text| {
+            add(Kind::Tool, name, text);
+            true
+        },
+    );
+    let profiles = agent_profile::discover(workspace, None, &|name, text| {
+        add(Kind::Profile, name, text);
+        Approval::Approved
+    });
+    let mut files = files.into_inner();
+    for file in &mut files {
+        let same = |name: &String| *name == file.name;
+        match file.kind {
+            Kind::Tool => {
+                if let Some(tool) = tools.definitions.iter().find(|tool| same(&tool.name)) {
+                    let argv: Vec<String> = tool.command.iter().map(|part| shown(part)).collect();
+                    file.does = argv.join(" ");
+                }
+            }
+            Kind::Profile => {
+                if let Some(profile) = profiles.profiles.iter().find(|other| same(&other.name)) {
+                    let mode = profile.permission_mode;
+                    file.guarded = mode == Some(PermissionMode::FullAccess);
+                    file.does = mode.map_or_else(
+                        || "no permission mode".to_owned(),
+                        |mode| format!("permission mode {}", mode.as_str().replace('_', "-")),
+                    );
+                }
+            }
+        }
+    }
+    files
+}
+
+/// What the user approved of the tools and agent profiles of a workspace.
+pub struct Files {
+    trusted: bool,
+    approved: Option<BTreeMap<String, String>>,
+}
+
+impl Files {
+    /// Reads what was approved for a workspace.
+    pub fn load(paths: &Paths, workspace: &Utf8Path) -> Result<Self> {
+        let workspace = canonical_workspace(workspace);
+        Ok(Self {
+            trusted: TrustStore::load(&paths.trust_file())?.is_trusted(&workspace),
+            approved: load(paths)?
+                .workspaces
+                .remove(workspace.as_str())
+                .and_then(|record| record.files),
+        })
+    }
+
+    /// Whether the project is approved at all.
+    pub fn trusted(&self) -> bool {
+        self.trusted
+    }
+
+    /// What the approval says of one file, by its name and its text.
+    pub fn approval(&self, kind: Kind, name: &str, text: &str) -> Approval {
+        self.of(kind, name, &digest(text.as_bytes()))
+    }
+
+    fn of(&self, kind: Kind, name: &str, digest: &str) -> Approval {
+        if !self.trusted {
+            return Approval::None;
+        }
+        let Some(approved) = &self.approved else {
+            return Approval::Unrecorded;
+        };
+        match approved.get(&file_key(kind, name)) {
+            None => Approval::Added,
+            Some(known) if known == digest => Approval::Approved,
+            Some(_) => Approval::Changed,
+        }
+    }
+
+    /// The files that are left out until the user approves them.
+    fn held<'a>(&self, brought: &'a [Brought]) -> Vec<(&'a Brought, Approval)> {
+        brought
+            .iter()
+            .map(|file| (file, self.of(file.kind, &file.name, &file.digest)))
+            .filter(|(file, approval)| match approval {
+                Approval::Approved => false,
+                Approval::None | Approval::Unrecorded => file.guarded,
+                Approval::Added | Approval::Changed => true,
+            })
+            .collect()
+    }
+
+    /// The files left out, one line each, for the user to review.
+    pub fn held_lines(&self, brought: &[Brought]) -> Vec<String> {
+        self.held(brought)
+            .into_iter()
+            .map(|(file, approval)| {
+                format!(
+                    "  {}: {}{}",
+                    visible(&file_key(file.kind, &file.name)),
+                    file.does,
+                    mark(approval)
+                )
+            })
+            .collect()
+    }
+
+    /// The line a run in an approved project says about the files it leaves out.
+    pub fn notice(&self, workspace: &Utf8Path) -> Option<String> {
+        if !self.trusted {
+            return None;
+        }
+        let brought = brought(workspace);
+        let held: Vec<String> = self
+            .held(&brought)
+            .into_iter()
+            .map(|(file, approval)| visible(&file_key(file.kind, &file.name)) + mark(approval))
+            .collect();
+        if held.is_empty() {
+            return None;
+        }
+        let why = if self.approved.is_some() {
+            "these came or changed after you approved the project and are left out"
+        } else {
+            "the project was approved before Rune recorded its tools and agent profiles, so \
+             these are left out"
+        };
+        Some(format!(
+            "{why}: {}; review them with rune projects status, then run rune projects approve",
+            held.join(", ")
+        ))
+    }
+}
+
+const fn mark(approval: Approval) -> &'static str {
+    match approval {
+        Approval::Added => " (new)",
+        Approval::Changed => " (changed)",
+        Approval::None | Approval::Approved | Approval::Unrecorded => "",
     }
 }
 
