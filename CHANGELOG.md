@@ -455,6 +455,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - A second session opened in the same folder took the unsent draft of the first one. Each
   keeps its own now, and a draft that comes back after a crash has the text that was
   pasted into it, where only its label came back.
+- A prompt that was the last one in another folder, such as "continue", is recalled in this
+  one too.
 - Two sessions open at once overwrote each other's prompt history.
 - Streamed text could be drawn twice within one 16 ms frame when two threads
   asked for the frame at once.

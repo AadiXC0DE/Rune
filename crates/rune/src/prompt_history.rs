@@ -139,8 +139,9 @@ impl History {
 
     /// Records one prompt.
     ///
-    /// A repeat of the most recent prompt is not recorded again, because holding
-    /// the arrow key would otherwise fill the history with one line.
+    /// A repeat of the most recent prompt in the same workspace is not recorded
+    /// again, because holding the arrow key would otherwise fill the history with
+    /// one line.
     pub fn record(&mut self, entry: Entry) -> Result<()> {
         let text = truncate(&entry.text, MAX_PROMPT_BYTES);
         if text.trim().is_empty() {
@@ -152,7 +153,11 @@ impl History {
         let _lock = self.lock()?;
         let (entries, stored) = read(&self.path)?;
         self.entries = entries;
-        if self.entries.back().map(|last| &last.text) == Some(&entry.text) {
+        if self
+            .entries
+            .back()
+            .is_some_and(|last| last.text == entry.text && last.workspace == entry.workspace)
+        {
             return Ok(());
         }
         let mut line = entry.encode()?;
@@ -310,6 +315,21 @@ mod tests {
         );
         resolved.ensure_roots().expect("roots");
         resolved
+    }
+
+    #[test]
+    fn a_prompt_repeated_in_another_workspace_is_recalled_there() {
+        let dir = tempfile::tempdir().expect("temp");
+        let root = Utf8Path::from_path(dir.path()).expect("utf8");
+        let mut history = History::open(&paths(root)).expect("open");
+        let (one, two) = (root.join("one"), root.join("two"));
+        for workspace in [&one, &one, &two] {
+            history
+                .record(Entry::new("continue").located(workspace, "s1"))
+                .expect("record");
+        }
+        assert_eq!(history.for_workspace(&one).len(), 1);
+        assert_eq!(history.for_workspace(&two).len(), 1);
     }
 
     #[test]
