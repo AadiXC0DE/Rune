@@ -207,6 +207,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 #### Editors and libraries
 
+- An editor or an application is told what each turn used: input, output, cached and
+  reasoning tokens in the answer to the prompt, with those of subagents and helpers. A
+  count the provider did not give stays absent. A turn that was stopped or failed reports
+  its tokens or its cost as well.
 - An editor's model list has the models of every connected provider, the ones used last
   first, and choosing one of another provider continues the same conversation there. A
   session opened again goes on with the provider it was on.

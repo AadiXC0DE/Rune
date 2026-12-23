@@ -3349,6 +3349,15 @@ Connections belong to that session; clients supply them again when loading or
 resuming. Startup failures fail the request, and startup and calls use the
 configured MCP timeouts.
 
+The answer to `session/prompt` has a `usage` with the tokens of that turn:
+`totalTokens`, `inputTokens`, `outputTokens`, and where the provider counts them
+`cachedReadTokens`, `cachedWriteTokens` and `thoughtTokens`, which are parts of the
+others. Subagents, summaries, the reviewer and image descriptions are in it, as in
+`rune usage`. A turn in which a provider did not say what a request used has none,
+because the rest would pass for the whole. A `usage_update` at the end of each turn, one
+that was stopped or failed too, has the filling of the context window and, while all of
+it is known, what the session has cost.
+
 A permission request waits for the person as long as the connection lives and the turn is
 not cancelled; `rune sessions` lists the session as waiting, with its question. When the
 connection closes, the call does not run and the turn counts as stopped. A client that

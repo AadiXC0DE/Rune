@@ -1734,7 +1734,20 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, mut queued: Queue
     let outcome = outcome
         .unwrap_or_else(|| Err(RuneError::new(ErrorCode::Internal, "the turn did not run")))
         .and_then(turn::TurnOutcome::into_strict);
-    host.count_used();
+    let last = host.count_used();
+    // A finished turn has said this. One that was stopped or failed cost money too.
+    if outcome.is_err()
+        && let Some(last) = last
+    {
+        host.report_context(last);
+    }
+    let used = host.spent().take_tokens();
+    let answered = |id: Id, mut answer: Value| {
+        if let Some(usage) = used.as_ref().and_then(turn_usage) {
+            answer["usage"] = usage;
+        }
+        Message::Response(Response::ok(id, answer))
+    };
     if let Some(extras) = &host.setup.extras {
         extras.turn_ended(
             &host.scope(),
@@ -1766,17 +1779,14 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, mut queued: Queue
                 host.tell(&proof.line);
                 answer["_meta"] = json!({ "rune": proof.facts });
             }
-            Message::Response(Response::ok(queued.id, answer))
+            answered(queued.id, answer)
         }
         Err(err) if cancellation.is_cancelled() || err.code() == ErrorCode::Cancelled => {
             let turn = host.saved_turn();
             server.record(&session, SessionEvent::TurnCancelled { turn });
             server.absorb(&session, history);
             server.retire_tools(&session);
-            Message::Response(Response::ok(
-                queued.id,
-                json!({ "stopReason": "cancelled" }),
-            ))
+            answered(queued.id, json!({ "stopReason": "cancelled" }))
         }
         Err(err) => {
             server.record(
@@ -1794,10 +1804,7 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, mut queued: Queue
                 // Declined before an answer began, which ends a prompt the same
                 // way as declining in the answer.
                 host.say(err.hint().unwrap_or(err.message()));
-                return Message::Response(Response::ok(
-                    queued.id,
-                    json!({ "stopReason": "refusal" }),
-                ));
+                return answered(queued.id, json!({ "stopReason": "refusal" }));
             }
             if rune_net::error::is_limit(&err) {
                 host.say(&limit_words(&err, &host.other_providers()));
@@ -2094,8 +2101,9 @@ struct TurnHost<W: Write + Send + 'static> {
     asking: Mutex<()>,
     /// What this turn has written to the session's log.
     saved: Mutex<SavedTurn>,
-    /// What the turn's requests used so far, and how many there were.
-    used: Mutex<(Usage, u64)>,
+    /// What the turn's requests used so far, how many there were, and what the
+    /// last one used.
+    used: Mutex<(Usage, u64, Usage)>,
     /// What the session has cost, this turn's requests included.
     spent: Arc<Mutex<Tally>>,
 }
@@ -2249,9 +2257,10 @@ impl<W: Write + Send + 'static> TurnHost<W> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Counts what the turn's requests used, however it ended.
-    fn count_used(&self) {
-        let (usage, requests) = self
+    /// Counts what the turn's requests used, however it ended, and returns what the
+    /// last one did, when there was one.
+    fn count_used(&self) -> Option<Usage> {
+        let (usage, requests, last) = self
             .used
             .lock()
             .map(|mut used| std::mem::take(&mut *used))
@@ -2260,6 +2269,7 @@ impl<W: Write + Send + 'static> TurnHost<W> {
             models.used(HelperKind::Main, None, &self.config.model, &usage, requests);
         }
         drop(self.spent());
+        (requests > 0).then_some(last)
     }
 
     /// Counts one request of the turn's own steps.
@@ -2267,10 +2277,35 @@ impl<W: Write + Send + 'static> TurnHost<W> {
         if let Ok(mut used) = self.used.lock() {
             used.0 = used.0.merge_sum(*usage);
             used.1 = used.1.saturating_add(1);
+            used.2 = *usage;
         }
-        if let Some(models) = &self.setup.models {
-            models.charge(&mut self.spent(), None, &self.config.model, usage);
+        self.charge(None, &self.config.model, usage);
+    }
+
+    /// Adds a request to what the session has cost and the turn has used.
+    fn charge(&self, provider: Option<&str>, model: &str, usage: &Usage) {
+        match &self.setup.models {
+            Some(models) => models.charge(&mut self.spent(), provider, model, usage),
+            None => self.spent().add("", model, usage, None),
         }
+    }
+
+    /// Reports how full the context window is, which is the size of the request
+    /// `last` and its answer, and what the session has cost.
+    fn report_context(&self, last: Usage) {
+        drop(self.spent());
+        let cost = self
+            .server
+            .sessions
+            .lock()
+            .ok()
+            .and_then(|sessions| sessions.get(&self.session).ok()?.cost());
+        self.server.send(&Message::Notification(usage_update(
+            &self.session,
+            reported_tokens(last),
+            self.window(),
+            cost,
+        )));
     }
 
     /// Writes what a request used as it ends, so that it counts however the turn
@@ -2283,8 +2318,8 @@ impl<W: Write + Send + 'static> TurnHost<W> {
 
     /// Counts a finished request that is none of the turn's own steps.
     fn count(&self, kind: HelperKind, provider: Option<&str>, model: &str, usage: &Usage) {
+        self.charge(provider, model, usage);
         if let Some(models) = &self.setup.models {
-            models.charge(&mut self.spent(), provider, model, usage);
             models.used(kind, provider, model, usage, 1);
         }
     }
@@ -3074,23 +3109,7 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
                     Some(&reason),
                 )));
             }
-            // The update reports how full the context window is, which is the
-            // last request's size rather than the turn's billed total.
-            Event::Finished { last_request, .. } => {
-                drop(self.spent());
-                let cost = self
-                    .server
-                    .sessions
-                    .lock()
-                    .ok()
-                    .and_then(|sessions| sessions.get(&self.session).ok()?.cost());
-                self.server.send(&Message::Notification(usage_update(
-                    &self.session,
-                    reported_tokens(last_request),
-                    self.window(),
-                    cost,
-                )));
-            }
+            Event::Finished { last_request, .. } => self.report_context(last_request),
             Event::PlanUpdated { update } => {
                 self.server
                     .send(&Message::Notification(plan_update(&self.session, &update)));
@@ -3309,6 +3328,28 @@ impl StreamedStep {
         self.retry = None;
         Some(fresh)
     }
+}
+
+/// Returns what a turn used, children and helpers included, in the protocol's
+/// words. A client may take the first three for given, so without both parts
+/// there is none.
+fn turn_usage(usage: &Usage) -> Option<Value> {
+    let (input, output) = (usage.input_tokens?, usage.output_tokens?);
+    let mut said = json!({
+        "totalTokens": input.saturating_add(output),
+        "inputTokens": input,
+        "outputTokens": output,
+    });
+    for (name, count) in [
+        ("cachedReadTokens", usage.cache_read_tokens),
+        ("cachedWriteTokens", usage.cache_write_tokens),
+        ("thoughtTokens", usage.reasoning_tokens),
+    ] {
+        if let Some(count) = count {
+            said[name] = count.into();
+        }
+    }
+    Some(said)
 }
 
 /// Returns the token count reported in a usage update.

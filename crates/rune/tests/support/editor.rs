@@ -35,6 +35,10 @@ pub struct Editor {
     /// Whether it leaves such requests open for now, and those it left.
     pub holds: bool,
     held: Vec<Value>,
+    /// What the server said of itself.
+    pub welcome: Value,
+    /// Everything else the server asked and has no answer to yet.
+    questions: Vec<Value>,
     /// Answers nobody has asked for yet.
     answers: Vec<Value>,
 }
@@ -73,7 +77,12 @@ impl Editor {
     }
 
     /// Starts the server with this command.
-    pub fn over(mut command: Command) -> Self {
+    pub fn over(command: Command) -> Self {
+        Self::introduced(command, &json!({"protocolVersion": 1}))
+    }
+
+    /// Starts the server as the client that says this of itself.
+    pub fn introduced(mut command: Command, handshake: &Value) -> Self {
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -103,9 +112,11 @@ impl Editor {
             answer: "allow_once",
             holds: false,
             held: Vec::new(),
+            welcome: Value::Null,
+            questions: Vec::new(),
             answers: Vec::new(),
         };
-        editor.call(1, "initialize", &json!({"protocolVersion": 1}));
+        editor.welcome = editor.call(1, "initialize", handshake);
         editor
     }
 
@@ -153,11 +164,28 @@ impl Editor {
     }
 
     fn answer_permission(&mut self, id: &Value) {
-        self.send(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {"outcome": {"outcome": "selected", "optionId": self.answer}},
-        }));
+        let outcome = if self.answer == "cancelled" {
+            json!({"outcome": "cancelled"})
+        } else {
+            json!({"outcome": "selected", "optionId": self.answer})
+        };
+        self.send(&json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": outcome}}));
+    }
+
+    /// Tells the server something that has no answer.
+    pub fn notify(&mut self, method: &str, params: &Value) {
+        self.send(&json!({"jsonrpc": "2.0", "method": method, "params": params}));
+    }
+
+    /// Waits until the server asks something else than a permission, and answers
+    /// that with `result`.
+    pub fn answer_question(&mut self, result: &Value) -> Value {
+        while self.questions.is_empty() {
+            self.take_frame();
+        }
+        let asked = self.questions.remove(0);
+        self.send(&json!({"jsonrpc": "2.0", "id": asked["id"], "result": result}));
+        asked
     }
 
     /// Reads one frame and keeps what it says.
@@ -183,6 +211,8 @@ impl Editor {
             }
         } else if frame.get("method").is_none() {
             self.answers.push(frame);
+        } else if frame.get("id").is_some() {
+            self.questions.push(frame);
         }
     }
 

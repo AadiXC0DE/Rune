@@ -26,6 +26,10 @@ pub struct Tally {
     spent: Option<u64>,
     unpriced: Vec<Request>,
     covered: u64,
+    /// What the requests since [`Tally::take_tokens`] used, and how many of them
+    /// did not say.
+    tokens: Usage,
+    uncounted: u64,
 }
 
 impl Tally {
@@ -34,6 +38,10 @@ impl Tally {
     /// another provider, so both are kept until it is.
     /// What a plan covers has no price to wait for, and is only counted.
     pub fn add(&mut self, provider: &str, model: &str, usage: &Usage, cost: Option<u64>) {
+        self.tokens = self.tokens.merge_sum(*usage);
+        if usage.input_tokens.is_none() || usage.output_tokens.is_none() {
+            self.uncounted = self.uncounted.saturating_add(1);
+        }
         match cost {
             _ if is_plan(provider) => self.covered = self.covered.saturating_add(1),
             Some(cost) => self.spent = Some(self.spent.unwrap_or(0).saturating_add(cost)),
@@ -62,6 +70,15 @@ impl Tally {
             }
             cost.is_none()
         });
+    }
+
+    /// Returns the tokens of the requests added since the last call. Absent when
+    /// there were none, or when one did not say what it read and wrote: the sum of
+    /// the others would pass for the whole.
+    pub fn take_tokens(&mut self) -> Option<Usage> {
+        let tokens = std::mem::take(&mut self.tokens);
+        let complete = std::mem::take(&mut self.uncounted) == 0;
+        Some(tokens).filter(|tokens| complete && tokens.input_tokens.is_some())
     }
 
     /// Returns what is known of the cost.
@@ -195,6 +212,29 @@ mod tests {
         // A second look must not charge it again.
         tally.settle(price);
         assert_eq!(tally.cost().whole(), Some(38_000));
+    }
+
+    #[test]
+    fn tokens_are_the_sum_of_every_request_or_absent() {
+        let counted = Usage {
+            output_tokens: Some(2),
+            cache_read_tokens: Some(1),
+            ..usage(3)
+        };
+        let mut tally = Tally::default();
+        assert_eq!(tally.take_tokens(), None);
+        tally.add("here", "one", &counted, None);
+        tally.add("there", "two", &counted, Some(1));
+        let sum = tally.take_tokens().expect("both said");
+        assert_eq!((sum.input_tokens, sum.output_tokens), (Some(6), Some(4)));
+        assert_eq!(sum.cache_read_tokens, Some(2));
+        assert_eq!(sum.cache_write_tokens, None);
+        assert_eq!(tally.take_tokens(), None, "each is given once");
+        tally.add("here", "one", &counted, None);
+        tally.add("here", "silent", &Usage::default(), None);
+        assert_eq!(tally.take_tokens(), None);
+        tally.add("here", "one", &counted, None);
+        assert!(tally.take_tokens().is_some(), "the next turn is its own");
     }
 
     #[test]
