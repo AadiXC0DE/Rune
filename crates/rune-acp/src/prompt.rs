@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
+use camino::Utf8Path;
 use rune_agent::history::History;
 use rune_core::error::{Result, RuneError};
 use rune_net::message::{ContentPart, ImageRef, Message};
@@ -21,6 +22,8 @@ pub(crate) const MAX_SESSION_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 #[derive(Default)]
 pub(crate) struct Prompt {
     pub text: String,
+    /// Which parts are files the person attached, and what the client calls each.
+    attached: Vec<(usize, String)>,
     parts: Vec<ContentPart>,
     data: BTreeMap<u64, Arc<str>>,
 }
@@ -47,11 +50,10 @@ impl Prompt {
                     prompt.push_text(text);
                 }
                 Some("resource") => {
-                    if let Some(text) = block
-                        .get("resource")
-                        .and_then(|resource| resource.get("text"))
-                        .and_then(Value::as_str)
-                    {
+                    let field = |name: &str| block.get("resource")?.get(name)?.as_str();
+                    if let Some(text) = field("text") {
+                        let name = field("uri").unwrap_or_default().to_owned();
+                        prompt.attached.push((prompt.parts.len(), name));
                         prompt.push_text(text);
                     }
                 }
@@ -139,15 +141,39 @@ impl Prompt {
         Ok(prompt)
     }
 
-    fn push_text(&mut self, text: &str) {
-        if !self.text.is_empty() {
-            self.text.push_str("\n\n");
+    /// Replaces the secrets of the attached files, before the prompt is sent,
+    /// recorded or shown. What the person typed is masked where it is recorded.
+    pub fn mask_attached(&mut self, workspace: &Utf8Path) {
+        for (index, name) in &self.attached {
+            if let Some(ContentPart::Text { text }) = self.parts.get_mut(*index) {
+                *text = rune_core::secrets::mask_attached(workspace, name, text);
+            }
         }
-        self.text.push_str(text);
+        let mut whole = String::new();
+        for part in &self.parts {
+            if let ContentPart::Text { text } = part {
+                append(&mut whole, text);
+            }
+        }
+        if !self.attached.is_empty() && !whole.trim().is_empty() {
+            self.text = whole;
+        }
+    }
+
+    fn push_text(&mut self, text: &str) {
+        append(&mut self.text, text);
         self.parts.push(ContentPart::Text {
             text: text.to_owned(),
         });
     }
+}
+
+/// Adds a block of a prompt to the text before it.
+fn append(whole: &mut String, text: &str) {
+    if !whole.is_empty() {
+        whole.push_str("\n\n");
+    }
+    whole.push_str(text);
 }
 
 /// The images a session's prompts attached, kept for the life of the session.

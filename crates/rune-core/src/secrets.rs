@@ -807,6 +807,18 @@ pub fn mask_message(workspace: &Utf8Path, text: &str) -> String {
     mask(&text).into_owned()
 }
 
+/// [`mask_message`] for a file that goes with a message, called `name`. What it
+/// holds is learned from what was sent: an editor may not have saved it yet.
+#[must_use]
+pub fn mask_attached(workspace: &Utf8Path, name: &str, text: &str) -> String {
+    let text = mask_typed(text);
+    let name = name.split(['#', '?']).next().unwrap_or(name);
+    if name.rsplit(['/', '\\']).next().is_some_and(is_env_file) {
+        learn_settings(&text);
+    }
+    mask_message(workspace, &text)
+}
+
 /// [`mask_typed`] in place, for a field of a message or a record.
 pub fn mask_typed_in(text: &mut String) {
     if let Cow::Owned(masked) = mask_typed(text) {

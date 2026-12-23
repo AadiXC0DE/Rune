@@ -790,3 +790,45 @@ fn an_editor_session_states_what_the_users_rules_refuse() {
     let sent = body(&provider, 0).to_string();
     assert!(sent.contains("- shell: `git push *`"), "{sent}");
 }
+
+#[test]
+fn a_file_attached_in_an_editor_is_masked_and_stays_the_same_when_reopened() {
+    // Values nobody typed: one saved, one only in the editor's own buffer.
+    let (saved, unsaved) = ("Zq7wKp2mXv9tRb4nLs", "Hd3kWm8xTf6vQz2pJr");
+    let fixture = Fixture::new();
+    fixture.write("project/api/.env", &format!("DB_PASSWORD={saved}\n"));
+    let provider = ScriptedProvider::start(vec![Turn::text("looked"), Turn::text("again")]);
+    let mut editor = Editor::start(fixture.root(), &provider, "");
+    let session = editor.open(&fixture.project());
+    editor.call(
+        3,
+        "session/prompt",
+        &json!({"sessionId": session, "prompt": [
+            {"type": "text", "text": "why does it not log in?"},
+            {"type": "resource", "resource": {
+                "uri": "file:///project/api/.env",
+                "text": format!("DB_PASSWORD={unsaved}\nPORT=3000\n"),
+            }},
+        ]}),
+    );
+    drop(editor);
+    let mut editor = Editor::start(fixture.root(), &provider, "");
+    editor.load(&session, &fixture.project());
+    editor.say(3, &session, "and now?");
+
+    let marked = "DB_PASSWORD=[hidden by rune: value of DB_PASSWORD]";
+    let first = body(&provider, 0)["messages"][1].clone();
+    assert!(first.to_string().contains(marked), "{first}");
+    assert!(first.to_string().contains("PORT=3000"), "{first}");
+    assert_eq!(body(&provider, 1)["messages"][1], first);
+    assert_eq!(provider.prefix_rewrites(), Vec::new());
+    let id = session.as_str().expect("an id");
+    let log = fixture.root().join("state/sessions").join(id);
+    let log = std::fs::read_to_string(log.join("events.jsonl")).expect("the log");
+    assert!(log.contains(marked), "{log}");
+    for request in provider.requests() {
+        assert!(!request.body.contains(unsaved), "{}", request.body);
+    }
+    assert!(!log.contains(unsaved), "{log}");
+    assert!(!editor.text("user_message_chunk").contains(unsaved));
+}

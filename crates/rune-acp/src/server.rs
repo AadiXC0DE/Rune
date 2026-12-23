@@ -1513,7 +1513,7 @@ fn run_queued<W: Write + Send + 'static>(server: &Arc<Server<W>>, first: Queued)
 
 /// Runs one accepted prompt as a turn and returns the answer to its request,
 /// for the caller to send once the turn's state is settled.
-fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -> Message {
+fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, mut queued: Queued) -> Message {
     let session = queued.session.clone();
     let setup = server.setup(&session);
     let snapshot = match server.sessions.lock() {
@@ -1530,6 +1530,7 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
         }
     };
 
+    queued.prompt.mask_attached(snapshot.context.workspace());
     let own = queued
         .prompt
         .text
