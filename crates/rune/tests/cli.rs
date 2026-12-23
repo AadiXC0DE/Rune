@@ -3908,6 +3908,13 @@ fn alone(dir: &std::path::Path, args: &[&str]) -> Output {
 #[test]
 fn words_and_values_a_command_cannot_use_are_refused() {
     let dir = tempfile::TempDir::new().expect("tempdir");
+    // The settings are written there, and only into a folder of the user's own.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("private");
+    }
     for (args, said) in [
         (&["limits", "set"][..], "`set`"),
         (&["sessions", "frob"], "`frob`"),

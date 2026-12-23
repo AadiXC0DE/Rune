@@ -269,6 +269,8 @@ mod tests {
     }
 
     fn approve(fixture: &Fixture) {
+        // As every command that writes there does first.
+        rune_core::paths::create_dir_private(&fixture.paths.state_root).expect("state");
         let workspace = trust::canonical_workspace(&fixture.workspace);
         let mut store = TrustStore::load(&fixture.paths.trust_file()).expect("store");
         store.approve(&workspace);
