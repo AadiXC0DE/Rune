@@ -570,7 +570,12 @@ pub fn create_dir_private(path: &Utf8Path) -> Result<()> {
             Ok(())
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir_all(path)?;
+            // Private from the start: another process of the same user may look at
+            // it between two steps, and would refuse a directory others can read.
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            set_dir_mode(&mut builder, DIR_MODE);
+            builder.create(path)?;
             set_mode(path, DIR_MODE)?;
             Ok(())
         }
@@ -851,6 +856,17 @@ fn set_mode(path: &Utf8Path, mode: u32) -> Result<()> {
 fn set_mode(_path: &Utf8Path, _mode: u32) -> Result<()> {
     Ok(())
 }
+
+/// Applies a creation mode to a directory builder.
+#[cfg(unix)]
+fn set_dir_mode(builder: &mut std::fs::DirBuilder, mode: u32) {
+    use std::os::unix::fs::DirBuilderExt;
+    builder.mode(mode);
+}
+
+/// Applies a creation mode to a directory builder.
+#[cfg(not(unix))]
+fn set_dir_mode(_builder: &mut std::fs::DirBuilder, _mode: u32) {}
 
 /// Applies a creation mode to an open options builder.
 #[cfg(unix)]
@@ -1203,6 +1219,34 @@ mod tests {
     fn mode_of(path: &Utf8Path) -> u32 {
         use std::os::unix::fs::PermissionsExt;
         std::fs::metadata(path).expect("meta").permissions().mode() & 0o777
+    }
+
+    /// Of two sessions started at once in a new home, one makes the folders and the
+    /// other looks at them meanwhile. It must never see one that others can read.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_is_private_from_the_moment_it_is_there() {
+        use std::os::unix::fs::MetadataExt as _;
+        let root = tempfile::tempdir().expect("tempdir");
+        let base = Utf8Path::from_path(root.path()).expect("UTF-8");
+        for round in 0..200 {
+            let path = base.join(format!("state-{round}"));
+            let ready = std::sync::Barrier::new(2);
+            let seen = std::thread::scope(|scope| {
+                let looking = scope.spawn(|| {
+                    ready.wait();
+                    loop {
+                        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                            return meta.mode() & 0o777;
+                        }
+                    }
+                });
+                ready.wait();
+                create_dir_private(&path).expect("created");
+                looking.join().expect("looked")
+            });
+            assert_eq!(seen, DIR_MODE, "round {round}: {seen:o}");
+        }
     }
 
     #[cfg(unix)]
