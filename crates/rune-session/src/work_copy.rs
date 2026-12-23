@@ -39,6 +39,9 @@ const LOCK: &str = "lock";
 const KEPT: &str = "kept";
 /// The project's files as they were before changes were brought back.
 const OLD: &str = "old";
+/// Where [`WorkCopy::catch_up`] puts the project's version of a file that both
+/// sides changed, relative to the workspace. Git lists nothing in there.
+pub const PROJECT_VERSIONS: &str = ".git/rune-project";
 /// Most files, and most bytes, one copy is made of.
 const MAX_FILES: usize = 200_000;
 const MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -167,15 +170,20 @@ impl Copies {
 
     /// Copies the project `workspace` is in. `note` says for whom, for a person
     /// who finds the folder; `check` is asked now and then whether to go on.
+    /// `place` is the [`WorkCopy::place`] of a discarded copy to use again.
     ///
     /// Copies an earlier process left without work in them are removed first.
     pub fn make(
         &self,
         workspace: &Utf8Path,
         note: &str,
+        place: Option<&str>,
         check: &(dyn Fn() -> Result<()> + Sync),
     ) -> Result<WorkCopy> {
         let _ = self.clean_up();
+        if let Some(place) = place {
+            return self.make_as(place, workspace, note, check);
+        }
         let id: String = rune_core::id::SessionId::generate()
             .as_str()
             .chars()
@@ -638,12 +646,53 @@ impl WorkCopy {
         path.strip_prefix(self.prefix.as_str())?.strip_prefix('/')
     }
 
-    /// Makes this copy again from the project as it is now, in the same place.
-    pub fn renew(self, note: &str, check: &(dyn Fn() -> Result<()> + Sync)) -> Result<Self> {
-        let workspace = self.root.join(&self.prefix);
-        let (copies, id) = (self.copies.clone(), self.id.clone());
-        self.discard()?;
-        copies.make_as(&id, &workspace, note, check)
+    /// Names where the copy is, to make a later one there.
+    #[must_use]
+    pub fn place(&self) -> &str {
+        &self.id
+    }
+
+    /// Takes over what changed in the project since the copy was made, so work
+    /// that could not be brought back can be finished in it.
+    ///
+    /// A file changed on both sides stays as it is in the copy. Its project
+    /// version is put into [`PROJECT_VERSIONS`] unless `hides` it, and it counts
+    /// as seen from then on. Returns those files.
+    pub fn catch_up(&mut self, hides: &dyn Fn(&str) -> bool) -> Result<Vec<String>> {
+        let theirs = self.copies.compare(&self.root, &self.base)?;
+        let versions = self.workspace().join(PROJECT_VERSIONS);
+        let _ = std::fs::remove_dir_all(&versions);
+        let mut both = Vec::new();
+        for change in theirs {
+            let (from, to) = (self.root.join(&change.path), self.files.join(&change.path));
+            let place = |to: &Utf8Path| -> std::io::Result<()> {
+                if let Some(folder) = to.parent() {
+                    std::fs::create_dir_all(folder)?;
+                }
+                copy_entry(&from, to)
+            };
+            let ours = stamp(&to)?;
+            if ours == change.before {
+                if change.before.is_some() {
+                    let _ = std::fs::remove_file(&to);
+                }
+                if change.after.is_some() {
+                    place(&to).map_err(|error| file_error(&change.path, &error))?;
+                }
+            } else if ours != change.after {
+                let name = self.name(&change);
+                if change.after.is_some() && !hides(&name) {
+                    place(&versions.join(&name)).map_err(|error| file_error(&name, &error))?;
+                }
+                both.push(name);
+            }
+            match change.after {
+                Some(stamp) => self.base.insert(change.path, stamp),
+                None => self.base.remove(&change.path),
+            };
+        }
+        paths::write_private_bytes(&self.folder.join(BASE), &encode(&self.base))?;
+        Ok(both)
     }
 
     /// Notes that the copy holds work which stays out of the project, so it is
@@ -1321,7 +1370,7 @@ mod tests {
 
         fn make(&self) -> WorkCopy {
             self.copies
-                .make(&self.project, "a test", &|| Ok(()))
+                .make(&self.project, "a test", None, &|| Ok(()))
                 .expect("copy")
         }
 
@@ -1449,7 +1498,7 @@ mod tests {
         let refused = |at: &Utf8Path| {
             let error = fixture
                 .copies
-                .make(at, "a test", &|| Ok(()))
+                .make(at, "a test", None, &|| Ok(()))
                 .expect_err("refused");
             format!("{} {}", error.message(), error.hint().unwrap_or_default())
         };
@@ -1473,7 +1522,7 @@ mod tests {
             environment: environment(&fixture.base),
         };
         let error = copies
-            .make(&fixture.project, "a test", &|| Ok(()))
+            .make(&fixture.project, "a test", None, &|| Ok(()))
             .expect_err("refused");
         assert!(error.message().contains("inside the repository"), "{error}");
         assert_eq!(snapshot(&fixture.project), before);
@@ -1485,7 +1534,7 @@ mod tests {
         let workspace = fixture.project.join("sub");
         let copy = fixture
             .copies
-            .make(&workspace, "a test", &|| Ok(()))
+            .make(&workspace, "a test", None, &|| Ok(()))
             .expect("copy");
         assert!(copy.workspace().ends_with("sub"));
         assert!(copy.workspace().join("../kept.txt").exists());
@@ -1529,7 +1578,7 @@ mod tests {
         let before = snapshot(&fixture.base.join("work"));
         let copy = fixture
             .copies
-            .make(&linked, "a test", &|| Ok(()))
+            .make(&linked, "a test", None, &|| Ok(()))
             .expect("copy");
         let inside = copy.workspace();
         assert_eq!(
@@ -1709,15 +1758,56 @@ mod tests {
     }
 
     #[test]
-    fn a_renewed_copy_has_the_same_place_and_the_project_of_now() {
+    fn a_copy_can_be_made_again_in_the_same_place() {
         let fixture = busy();
         let copy = fixture.make();
-        let place = copy.workspace();
+        let (place, folder) = (copy.place().to_owned(), copy.workspace());
+        copy.discard().expect("discard");
         fixture.write("later.txt", "later\n");
-        let copy = copy.renew("a test", &|| Ok(())).expect("renewed");
-        assert_eq!(copy.workspace(), place);
-        assert!(place.join("later.txt").exists());
+        let copy = fixture
+            .copies
+            .make(&fixture.project, "a test", Some(&place), &|| Ok(()))
+            .expect("copy");
+        assert_eq!(copy.workspace(), folder);
+        assert!(folder.join("later.txt").exists());
         assert!(names(&copy).is_empty());
+        copy.discard().expect("discard");
+    }
+
+    #[test]
+    fn a_copy_that_caught_up_brings_back_what_conflicted() {
+        let fixture = busy();
+        let mut copy = fixture.make();
+        let inside = copy.workspace();
+        for name in ["edited.txt", "kept.txt", "sub/deep.txt"] {
+            write(&inside, name, "child\n");
+        }
+        fixture.write("edited.txt", "user\n");
+        fixture.write("sub/deep.txt", "user\n");
+        fixture.write("staged.txt", "user\n");
+        fixture.write("later/new.txt", "user\n");
+        std::fs::remove_file(fixture.project.join("new/untracked.txt")).expect("remove");
+        assert!(matches!(bring(&copy), Return::Refused { .. }));
+        let both = copy
+            .catch_up(&|name| name == "sub/deep.txt")
+            .expect("caught up");
+        assert_eq!(both, ["edited.txt", "sub/deep.txt"]);
+        let read = |name: &str| std::fs::read_to_string(inside.join(name)).ok();
+        // What only the project changed is there, what both did is beside it.
+        assert_eq!(read("staged.txt").as_deref(), Some("user\n"));
+        assert_eq!(read("later/new.txt").as_deref(), Some("user\n"));
+        assert_eq!(read("new/untracked.txt"), None);
+        assert_eq!(read("edited.txt").as_deref(), Some("child\n"));
+        let version = |name: &str| read(&format!("{PROJECT_VERSIONS}/{name}"));
+        assert_eq!(version("edited.txt").as_deref(), Some("user\n"));
+        assert_eq!(version("sub/deep.txt"), None);
+        write(&inside, "edited.txt", "user and child\n");
+        assert!(matches!(bring(&copy), Return::Done(done) if done.len() == 3));
+        assert_eq!(
+            fixture.read("edited.txt").as_deref(),
+            Some("user and child\n")
+        );
+        assert_eq!(fixture.read("staged.txt").as_deref(), Some("user\n"));
         copy.discard().expect("discard");
     }
 
@@ -1726,7 +1816,7 @@ mod tests {
         let fixture = busy();
         let error = fixture
             .copies
-            .make(&fixture.project, "a test", &|| {
+            .make(&fixture.project, "a test", None, &|| {
                 Err(RuneError::new(ErrorCode::Cancelled, "stopped"))
             })
             .expect_err("cancelled");

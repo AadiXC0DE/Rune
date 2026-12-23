@@ -2413,6 +2413,19 @@ the edit tools and `shell`, and works in a private copy of the project:
   changes that were not brought back; delete such a folder yourself when you no longer
   need it.
 
+#### Continuing a child
+
+`"continue": "child-1"` with a new `task` gives it to an earlier child of the same
+session, by the name its result carries. It keeps its conversation, instructions,
+role, model and effort, so `agent`, `instructions`, `model` and `effort` are refused
+beside it; `write` can be given to change what it may do and otherwise stays as it
+was. A child that changes files gets a new copy of the project as it is now. When its
+last changes were not brought back it goes on in the copy that holds them: what the
+project changed since is taken over, a file both sides changed stays as the child has
+it, and the project's version of that file is put under `.git/rune-project/` in the
+copy for the child to work in. Its changes then come back like any others. The last
+eight children are kept, for as long as the process runs and the session is open.
+
 Up to four children of one reply run at the same time. Two that change the same file
 conflict: the first to finish wins, and the other is kept. A plan-mode session cannot
 start children.

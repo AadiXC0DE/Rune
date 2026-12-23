@@ -34,6 +34,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
   files meanwhile, nothing is brought back and the result names the files and where the
   child's version is. Without `write` a child still only reads. It needs a git
   repository with a commit.
+- An earlier subagent can be given another task with `continue: "child-1"`. It goes on
+  from its whole conversation, and one whose changes could not be brought back works on
+  in its copy, with the project's version of each file beside its own.
 - When a plan or usage limit is reached or credit is gone, the terminal says when the
   limit resets, if the provider did, opens the model list on your other connected
   providers and asks before it sends the same request there. `rune ask` names the command

@@ -33,6 +33,9 @@ use copy::{ChildCopy, Settled, WRITERS};
 /// Settings and paths a child resolves its limits from when it runs another model.
 pub type LimitInputs = (rune_core::config::Settings, rune_core::paths::Paths);
 
+/// Most finished children whose conversation is kept, to be continued.
+const KEPT_CHILDREN: usize = 8;
+
 /// Steps a child may take when its parent is not capped lower.
 pub const CHILD_STEPS: u64 = 64;
 
@@ -96,6 +99,53 @@ pub struct Bridge {
     deciding: Mutex<()>,
     /// Held while changes come back, so two children never do at once.
     returning: Mutex<()>,
+    /// The children that can be continued, the latest last, and the ordinals of
+    /// those at work.
+    known: Mutex<Known>,
+}
+
+/// The children of a session as [`Bridge`] remembers them.
+#[derive(Default)]
+struct Known {
+    kept: Vec<Child>,
+    working: Vec<u64>,
+}
+
+/// A child between two tasks: what it is, and what it has seen and done.
+struct Child {
+    seq: u64,
+    name: String,
+    role: Option<Role>,
+    model: String,
+    effort: Effort,
+    /// Its instructions, without what is said of its copy.
+    instructions: String,
+    writes: bool,
+    history: History,
+    /// The images its history refers to.
+    images: Arc<crate::attachments::ToolImages>,
+    /// The copy with work that is not in the project.
+    copy: Option<ChildCopy>,
+    /// Where its copies are.
+    place: Option<String>,
+}
+
+/// A child with a task to do, ready to run on any thread.
+struct Job {
+    child: Child,
+    tools: Vec<ToolSpec>,
+    limits: BudgetSet,
+    cancellation: Cancellation,
+    steering: Arc<SteeringQueue>,
+}
+
+/// A child whose work ended, before anything of it reached the project.
+struct Ran {
+    child: Child,
+    /// Its answer, and why it stopped short if it did.
+    finished: Result<(turn::TurnOutcome, Option<Stop>)>,
+    /// Whether the user stopped it.
+    stopped: bool,
 }
 
 impl Bridge {
@@ -109,7 +159,18 @@ impl Bridge {
             board: Arc::new(Board::default()),
             deciding: Mutex::new(()),
             returning: Mutex::new(()),
+            known: Mutex::default(),
         })
+    }
+
+    /// Forgets the children that ended, as another conversation starts. Work
+    /// they left stays where they said it is.
+    pub fn forget(&self) {
+        self.known().kept.clear();
+    }
+
+    fn known(&self) -> MutexGuard<'_, Known> {
+        self.known.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Waits for the call another child or the parent is deciding.
@@ -141,10 +202,7 @@ impl Bridge {
                 parent,
                 home,
                 registry,
-                children: &self.children,
-                limit_inputs: self.limit_inputs.as_ref(),
-                board: &self.board,
-                returning: &self.returning,
+                bridge: self,
             },
         )
     }
@@ -188,10 +246,7 @@ struct Runner<'a> {
     parent: &'a (dyn Host + Sync),
     home: &'a dyn Home,
     registry: &'a Registry,
-    children: &'a AtomicU64,
-    limit_inputs: Option<&'a LimitInputs>,
-    board: &'a Board,
-    returning: &'a Mutex<()>,
+    bridge: &'a Bridge,
 }
 
 /// Returns the context window and output ceiling a child runs `model` with.
@@ -300,8 +355,9 @@ impl Runner<'_> {
             .collect()
     }
 
-    /// Makes the working copy of a child that asked for one.
-    fn copy(&self, name: &str, tools: &[ToolSpec]) -> Result<ChildCopy> {
+    /// Gives a child that changes files its working copy, and returns what it
+    /// has to be told of it.
+    fn give_copy(&self, child: &mut Child, tools: &[ToolSpec]) -> Result<String> {
         if !tools
             .iter()
             .any(|spec| WRITERS.contains(&spec.name.as_str()))
@@ -311,47 +367,53 @@ impl Runner<'_> {
                 "no tool that changes files is offered here, so a child cannot have one",
             ));
         }
-        let (_, paths) = self.limit_inputs.ok_or_else(|| {
+        if let Some(copy) = &mut child.copy {
+            return copy.catch_up(self.parent);
+        }
+        let (_, paths) = self.bridge.limit_inputs.as_ref().ok_or_else(|| {
             RuneError::new(
                 ErrorCode::Unsupported,
                 "children cannot change files in this run",
             )
         })?;
         let cancellation = self.parent.cancellation();
-        ChildCopy::make(paths, self.parent, name, &|| cancellation.check())
+        let place = child.place.as_deref();
+        let copy = ChildCopy::make(paths, self.parent, &child.name, place, &|| {
+            cancellation.check()
+        })?;
+        child.place = Some(copy.place().to_owned());
+        child.copy = Some(copy);
+        Ok(String::new())
     }
 
     /// Puts what a child changed into the project, or says why not.
-    fn settle(&self, copy: Option<ChildCopy>, name: &str, completed: bool) -> Settled {
-        let Some(copy) = copy else {
+    fn settle_copy(&self, child: &mut Child, completed: bool) -> Settled {
+        let Some(copy) = child.copy.take() else {
             return Settled::default();
         };
         let _one = self
+            .bridge
             .returning
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let (settled, kept) = copy.settle(self.parent, self.home, name, completed);
-        if kept.is_some() {
+        let (settled, kept) = copy.settle(self.parent, self.home, &child.name, completed);
+        child.copy = kept;
+        if child.copy.is_some() {
             // Told to the person as well: the turn may end before the model
             // says a word about it.
             self.parent.emit(Event::Notice {
-                text: format!("agent {name}: {}", settled.note),
+                text: format!("agent {}: {}", child.name, settled.note),
             });
         }
         settled
     }
-}
 
-impl Delegate for Runner<'_> {
-    fn delegate(&self, request: &SubagentRequest, admission: &Admission) -> Result<ChildOutcome> {
-        self.parent.cancellation().check()?;
+    /// A child that has not worked yet.
+    fn new_child(&self, request: &SubagentRequest, admission: &Admission) -> Result<Child> {
         let role = match request.agent.as_deref() {
             Some(name) => {
-                let (role, notice) = load_role(
-                    &admission.workspace,
-                    self.limit_inputs.map(|(_, paths)| paths),
-                    name,
-                )?;
+                let paths = self.bridge.limit_inputs.as_ref().map(|(_, paths)| paths);
+                let (role, notice) = load_role(&admission.workspace, paths, name)?;
                 if let Some(text) = notice {
                     self.parent.emit(Event::Notice { text });
                 }
@@ -359,18 +421,144 @@ impl Delegate for Runner<'_> {
             }
             None => None,
         };
-        let mut limits = self.parent.limits();
-        let cap = limits
+        let cap = self
+            .parent
+            .limits()
             .get(LimitName::SubagentChildren)
             .value()
             .unwrap_or(u64::MAX);
         let seq = self
+            .bridge
             .children
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
                 count.checked_add(1).filter(|next| *next <= cap)
             })
             .map_err(|_| RuneError::new(ErrorCode::LimitExceeded, "subagent child limit reached"))?
             .saturating_add(1);
+        let writes = request.write == Some(true);
+        let brief = request.instructions.as_deref().unwrap_or(if writes {
+            "Complete the delegated task and report a concise result to the parent."
+        } else {
+            "Complete the delegated read task and report a concise result to the parent."
+        });
+        let mut instructions = self.parent.instructions();
+        if let Some(role) = role.as_ref().filter(|role| !role.instructions.is_empty()) {
+            instructions.push_str("\n\n");
+            instructions.push_str(&role.instructions);
+        }
+        instructions.push_str("\n\n");
+        instructions.push_str(brief);
+        Ok(Child {
+            seq,
+            name: request
+                .agent
+                .as_deref()
+                .map_or_else(|| format!("child-{seq}"), |role| format!("{role}-{seq}")),
+            model: request
+                .model
+                .clone()
+                .or_else(|| role.as_ref().and_then(|role| role.model.clone()))
+                .unwrap_or_else(|| self.parent.model()),
+            effort: request
+                .effort
+                .or_else(|| role.as_ref().and_then(|role| role.effort))
+                .unwrap_or_else(|| self.parent.effort()),
+            role,
+            instructions,
+            writes,
+            history: History::new(),
+            images: Arc::default(),
+            copy: None,
+            place: None,
+        })
+    }
+
+    /// Takes an earlier child out of the kept ones. It goes by the name it was
+    /// reported under, `child-3`, or the one of its role, `reviewer-3`.
+    fn earlier_child(&self, name: &str) -> Result<Child> {
+        let mut known = self.bridge.known();
+        let seq = name.rsplit('-').next().and_then(|seq| seq.parse().ok());
+        let is_it = |child: &Child| Some(child.seq) == seq;
+        if let Some(index) = known.kept.iter().position(is_it) {
+            return Ok(known.kept.remove(index));
+        }
+        if seq.is_some_and(|seq| known.working.contains(&seq)) {
+            return Err(RuneError::new(
+                ErrorCode::InvalidState,
+                format!("{name} is still at work; its result comes first"),
+            ));
+        }
+        let names: Vec<String> = known
+            .kept
+            .iter()
+            .map(|child| format!("child-{}", child.seq))
+            .collect();
+        Err(RuneError::new(
+            ErrorCode::NotFound,
+            format!("no child `{name}` can be continued in this run"),
+        )
+        .with_hint(if names.is_empty() {
+            "start a new one without `continue`".to_owned()
+        } else {
+            format!("the ones that can are {}", names.join(", "))
+        }))
+    }
+
+    /// Makes a child ready for the task of `request`.
+    fn prepare(&self, request: &SubagentRequest, admission: &Admission) -> Result<Job> {
+        self.parent.cancellation().check()?;
+        let task = request
+            .task
+            .clone()
+            .ok_or_else(|| RuneError::missing_field("task"))?;
+        let mut child = match request.resume.as_deref() {
+            Some(name) => self.earlier_child(name)?,
+            None => self.new_child(request, admission)?,
+        };
+        child.writes = request.write.unwrap_or(child.writes);
+        match self.make_ready(&mut child, &task, admission) {
+            Ok((tools, limits)) => {
+                let cancellation = self.parent.cancellation().child();
+                let steering = Arc::new(SteeringQueue::from_limits(&limits));
+                self.bridge.known().working.push(child.seq);
+                let board = &self.bridge.board;
+                board.start(
+                    child.seq,
+                    &child.name,
+                    &task,
+                    cancellation.clone(),
+                    Arc::clone(&steering),
+                );
+                if board.announces() {
+                    self.parent.emit(Event::Notice {
+                        text: crate::agent_board::started_notice(&child.name, &task),
+                    });
+                }
+                Ok(Job {
+                    child,
+                    tools,
+                    limits,
+                    cancellation,
+                    steering,
+                })
+            }
+            Err(error) => {
+                // An earlier child is as it was, for another try.
+                if request.resume.is_some() {
+                    self.keep(child);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn make_ready(
+        &self,
+        child: &mut Child,
+        task: &str,
+        admission: &Admission,
+    ) -> Result<(Vec<ToolSpec>, BudgetSet)> {
+        let mut limits = self.parent.limits();
         let parent_cap = limits
             .get(LimitName::MaxAgentSteps)
             .value()
@@ -385,95 +573,91 @@ impl Delegate for Runner<'_> {
             Budget::Bounded(steps),
             Layer::CommandLine,
         )?;
-        let name = request
-            .agent
-            .as_deref()
-            .map_or_else(|| format!("child-{seq}"), |role| format!("{role}-{seq}"));
-        let writes = request.write == Some(true);
-        let tools = self.tools(admission, role.as_ref(), writes);
-        let copy = writes.then(|| self.copy(&name, &tools)).transpose()?;
-        let brief = request.instructions.as_deref().unwrap_or(if writes {
-            "Complete the delegated task and report a concise result to the parent."
+        let tools = self.tools(admission, child.role.as_ref(), child.writes);
+        let news = if child.writes {
+            self.give_copy(child, &tools)?
         } else {
-            "Complete the delegated read task and report a concise result to the parent."
-        });
-        let mut instructions = self.parent.instructions();
-        if let Some(role) = role.as_ref().filter(|role| !role.instructions.is_empty()) {
-            instructions.push_str("\n\n");
-            instructions.push_str(&role.instructions);
-        }
-        instructions.push_str("\n\n");
-        instructions.push_str(brief);
-        if let Some(copy) = &copy {
-            instructions.push_str("\n\n");
-            instructions.push_str(&copy.brief());
-        }
-        let model = request
-            .model
-            .clone()
-            .or_else(|| role.as_ref().and_then(|role| role.model.clone()))
-            .unwrap_or_else(|| self.parent.model());
-        let (context_window, max_output) = child_limits(self.parent, &model, self.limit_inputs);
-        let task = request
-            .task
-            .clone()
-            .ok_or_else(|| RuneError::missing_field("task"))?;
-        let cancellation = self.parent.cancellation().child();
-        let steering = Arc::new(SteeringQueue::from_limits(&limits));
-        self.board.start(
-            seq,
-            &name,
-            &task,
-            cancellation.clone(),
-            Arc::clone(&steering),
-        );
-        if self.board.announces() {
-            self.parent.emit(Event::Notice {
-                text: crate::agent_board::started_notice(&name, &task),
-            });
-        }
-        let child = ChildHost {
+            String::new()
+        };
+        child.history.push_user(joined(task, "\n\n", &news));
+        Ok((tools, limits))
+    }
+
+    /// Runs a child until its work ends, and nothing more.
+    fn run(&self, job: Job) -> Ran {
+        let Job {
+            mut child,
+            tools,
+            limits,
+            cancellation,
+            steering,
+        } = job;
+        let bridge = self.bridge;
+        let limit_inputs = bridge.limit_inputs.as_ref();
+        let (context_window, max_output) = child_limits(self.parent, &child.model, limit_inputs);
+        let copy = child.copy.as_ref().filter(|_| child.writes);
+        let instructions = match copy {
+            Some(copy) => joined(&child.instructions, "\n\n", &copy.brief()),
+            None => child.instructions.clone(),
+        };
+        let host = ChildHost {
             parent: self.parent,
             home: self.home,
             registry: self.registry,
-            copy: copy.as_ref(),
+            copy,
             tools,
-            model,
+            model: child.model.clone(),
             context_window,
             max_output,
-            limit_inputs: self.limit_inputs,
-            effort: request
-                .effort
-                .or_else(|| role.as_ref().and_then(|role| role.effort))
-                .unwrap_or_else(|| self.parent.effort()),
+            limit_inputs,
+            effort: child.effort,
             instructions,
             context: self.parent.context().also_cancelled_by(cancellation.flag()),
             steering,
             cancellation: cancellation.clone(),
-            board: Some((self.board, seq)),
+            board: Some((&bridge.board, child.seq)),
             limits,
-            images: crate::attachments::ToolImages::default(),
+            images: Arc::clone(&child.images),
         };
-        let mut history = History::new();
-        history.push_user(task);
-        let finished = run_child_turn(&mut history, &child);
+        let finished = run_child_turn(&mut child.history, &host);
         let stopped =
             cancellation.is_cancelled_here() && !self.parent.cancellation().is_cancelled();
-        // A limit or a failure ends a child in the middle of its work.
-        let completed = !stopped && matches!(finished, Ok((_, None)));
-        let settled = self.settle(copy, &name, completed);
         let state = match &finished {
-            Ok((_, None | Some(Stop::Steps))) if !settled.failed => AgentState::Done,
+            Ok((_, None | Some(Stop::Steps))) => AgentState::Done,
             _ => AgentState::Failed,
         };
-        let row = self.board.finish(seq, state);
-        if self.board.announces()
+        let row = bridge.board.finish(child.seq, state);
+        if bridge.board.announces()
             && let Some(row) = &row
         {
             self.parent.emit(Event::Notice {
                 text: row.ended_notice(),
             });
         }
+        Ran {
+            child,
+            finished,
+            stopped,
+        }
+    }
+
+    /// Brings a child's changes to the project, keeps the child to be continued
+    /// and says what came of its task.
+    fn settle(&self, ran: Ran) -> Result<ChildOutcome> {
+        let Ran {
+            mut child,
+            finished,
+            stopped,
+        } = ran;
+        // A limit or a failure ends a child in the middle of its work.
+        let completed = !stopped && matches!(finished, Ok((_, None)));
+        let settled = self.settle_copy(&mut child, completed);
+        let (seq, name) = (child.seq, child.name.clone());
+        self.bridge
+            .known()
+            .working
+            .retain(|working| *working != seq);
+        self.keep(child);
         // Stopping one child is the user's choice, not a failure of the work:
         // the parent hears that it was stopped, and its own turn goes on.
         if stopped {
@@ -510,6 +694,26 @@ impl Delegate for Runner<'_> {
             diff: settled.diff,
             failed: settled.failed,
         })
+    }
+
+    /// Keeps a child that can go on, forgetting the one kept longest when there
+    /// are too many.
+    fn keep(&self, child: Child) {
+        if child.history.validate().is_err() {
+            return;
+        }
+        let mut known = self.bridge.known();
+        known.kept.push(child);
+        if known.kept.len() > KEPT_CHILDREN {
+            known.kept.remove(0);
+        }
+    }
+}
+
+impl Delegate for Runner<'_> {
+    fn delegate(&self, request: &SubagentRequest, admission: &Admission) -> Result<ChildOutcome> {
+        let job = self.prepare(request, admission)?;
+        self.settle(self.run(job))
     }
 }
 
@@ -631,7 +835,7 @@ struct ChildHost<'a> {
     /// Where the child's progress is shown, with its ordinal there.
     board: Option<(&'a Board, u64)>,
     /// Images its tools returned, carried into its own requests.
-    images: crate::attachments::ToolImages,
+    images: Arc<crate::attachments::ToolImages>,
 }
 
 impl ChildHost<'_> {
@@ -1180,6 +1384,39 @@ mod tests {
         }
     }
 
+    /// A bridge that starts no child by itself.
+    fn bridge() -> Arc<Bridge> {
+        Bridge::new(read_authority(&parent()), None)
+    }
+
+    #[test]
+    fn only_the_latest_children_are_kept_to_be_continued() {
+        let (parent, registry, bridge) = (parent(), Registry::new(), bridge());
+        let runner = Runner {
+            parent: &parent,
+            home: &parent,
+            registry: &registry,
+            bridge: &bridge,
+        };
+        let request = SubagentRequest::decode(&serde_json::json!({
+            "action": "run", "task": "look",
+        }))
+        .expect("request");
+        let admission = Admission::capture(&read_authority(&parent));
+        for _ in 0..=KEPT_CHILDREN {
+            let mut child = runner.new_child(&request, &admission).expect("child");
+            child.history.push_user("look");
+            runner.keep(child);
+        }
+        let gone = runner.earlier_child("child-1").err().expect("forgotten");
+        assert!(gone.hint().is_some_and(|hint| hint.contains("child-9")));
+        assert_eq!(runner.earlier_child("child-2").expect("kept").seq, 2);
+        // Taken out while it works, and forgotten with the conversation.
+        assert!(runner.earlier_child("child-2").is_err());
+        bridge.forget();
+        assert!(runner.earlier_child("child-9").is_err());
+    }
+
     #[test]
     fn a_child_at_its_step_limit_returns_its_findings() {
         // Every step but the last calls a tool; the last one, told it is the
@@ -1203,15 +1440,11 @@ mod tests {
         registry
             .insert(Box::new(rune_tools::ReadFile::new()))
             .expect("read");
-        let children = AtomicU64::new(0);
         let runner = Runner {
             parent: &parent,
             home: &parent,
             registry: &registry,
-            children: &children,
-            limit_inputs: None,
-            board: &Board::default(),
-            returning: &Mutex::new(()),
+            bridge: &bridge(),
         };
         let request = SubagentRequest::decode(&serde_json::json!({
             "action": "run",
@@ -1252,15 +1485,11 @@ mod tests {
         *parent.tools.lock().expect("tools") = registry.all_schemas();
         let mut authority = read_authority(&parent);
         authority.tools.push("write_file".to_owned());
-        let children = AtomicU64::new(0);
         let runner = Runner {
             parent: &parent,
             home: &parent,
             registry: &registry,
-            children: &children,
-            limit_inputs: None,
-            board: &Board::default(),
-            returning: &Mutex::new(()),
+            bridge: &bridge(),
         };
         let names: Vec<String> = runner
             .tools(&Admission::capture(&authority), None, false)
@@ -1317,7 +1546,7 @@ mod tests {
             steering: Arc::new(SteeringQueue::new(4)),
             cancellation: parent.cancellation.child(),
             board: None,
-            images: crate::attachments::ToolImages::default(),
+            images: Arc::default(),
         };
         assert_eq!(child.objective_tokens_remaining(), Some(15));
         let mut plan = rune_net::provider::RequestPlan::new(child.model());
@@ -1360,7 +1589,7 @@ mod tests {
             steering: Arc::new(SteeringQueue::new(4)),
             cancellation: parent.cancellation.child(),
             board: None,
-            images: crate::attachments::ToolImages::default(),
+            images: Arc::default(),
         };
         assert!(child.context().offline);
         assert_eq!(
@@ -1413,15 +1642,11 @@ mod tests {
             mcp_view: None,
             generation: 0,
         };
-        let children = AtomicU64::new(0);
         let runner = Runner {
             parent: &parent,
             home: &parent,
             registry: &registry,
-            children: &children,
-            limit_inputs: None,
-            board: &Board::default(),
-            returning: &Mutex::new(()),
+            bridge: &bridge(),
         };
         *parent.tools.lock().expect("tools") = registry.all_schemas();
         let offered = runner.tools(&Admission::capture(&authority), None, false);
@@ -1484,15 +1709,11 @@ mod tests {
             mcp_view: None,
             generation: 0,
         };
-        let children = AtomicU64::new(0);
         let runner = Runner {
             parent: &parent,
             home: &parent,
             registry: &registry,
-            children: &children,
-            limit_inputs: None,
-            board: &Board::default(),
-            returning: &Mutex::new(()),
+            bridge: &bridge(),
         };
         let admission = Admission::capture(&authority);
         let tools = runner.tools(&admission, Some(&role), false);
@@ -1520,7 +1741,7 @@ mod tests {
             steering: Arc::new(SteeringQueue::new(4)),
             cancellation: parent.cancellation.child(),
             board: None,
-            images: crate::attachments::ToolImages::default(),
+            images: Arc::default(),
         };
         assert_eq!(
             child.decide("read_file", Some("secret.txt")).0,

@@ -280,6 +280,10 @@ impl Tool for Subagent {
                 "write": {
                     "type": "boolean",
                     "description": "Edits files in its own copy; its changes return when done."
+                },
+                "continue": {
+                    "type": "string",
+                    "description": "Earlier child to give this task, such as child-1."
                 }
             },
             "required": ["action"],

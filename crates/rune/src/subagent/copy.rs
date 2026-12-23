@@ -12,7 +12,7 @@ use rune_core::error::Result;
 use rune_core::paths::{Paths, plain_spelling};
 use rune_policy::Outcome;
 use rune_session::shadow::ChangeKind;
-use rune_session::work_copy::{Copies, Return, Returned, WorkCopy};
+use rune_session::work_copy::{Copies, PROJECT_VERSIONS, Return, Returned, WorkCopy};
 use rune_tools::changes::Changes;
 use rune_tools::{ExecutionContext, Registry, ToolOutput};
 use serde_json::Value;
@@ -77,15 +77,17 @@ pub struct ChildCopy {
 }
 
 impl ChildCopy {
-    /// Copies the project for the child called `name`.
+    /// Copies the project for the child called `name`, to the place an earlier
+    /// copy of its had.
     pub fn make(
         paths: &Paths,
         parent: &dyn Host,
         name: &str,
+        place: Option<&str>,
         check: &(dyn Fn() -> Result<()> + Sync),
     ) -> Result<Self> {
         let project = parent.context().workspace().to_owned();
-        let copy = Copies::new(paths).make(&project, name, check)?;
+        let copy = Copies::new(paths).make(&project, name, place, check)?;
         let mut tools = Registry::new();
         tools.insert(Box::new(rune_tools::shell::Shell::new(&parent.limits())))?;
         Ok(Self {
@@ -96,6 +98,28 @@ impl ChildCopy {
             copy,
             tools,
         })
+    }
+
+    /// Where the copy is, for a later one of the same child.
+    pub fn place(&self) -> &str {
+        self.copy.place()
+    }
+
+    /// Brings a copy with unfinished work up to the project as it is now.
+    /// Returns what the child has to know of it.
+    pub fn catch_up(&mut self, parent: &dyn Host) -> Result<String> {
+        let both = self
+            .copy
+            .catch_up(&|file| parent.decide_quietly("read_file", Some(file)) == Outcome::Deny)?;
+        if both.is_empty() {
+            return Ok(String::new());
+        }
+        Ok(format!(
+            "The project changed files that you changed too: {}. The project's version of each is \
+             under {PROJECT_VERSIONS}/, or it was deleted. Make your files hold both changes; they \
+             will replace the project's.",
+            listed(both.iter().map(String::as_str))
+        ))
     }
 
     /// What the child is told of where it works.
@@ -241,7 +265,7 @@ impl ChildCopy {
         if !completed {
             let note = format!(
                 "It did not finish, so its changes were not brought back. {}: {files}. They are \
-                 kept in {}.",
+                 kept in {}; continue it to finish them.",
                 counted(names.len()),
                 self.copy.keep()
             );
@@ -269,7 +293,7 @@ impl ChildCopy {
         };
         let note = format!(
             "Nothing was brought back to the project: {why}. The child's version ({files}) is kept \
-             in {}.",
+             in {}; continue it to settle this.",
             self.copy.keep()
         );
         self.kept(note, true)

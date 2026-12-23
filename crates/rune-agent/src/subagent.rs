@@ -88,6 +88,7 @@ const FIELDS: &[&str] = &[
     "model",
     "effort",
     "write",
+    "continue",
 ];
 
 /// A decoded subagent invocation.
@@ -113,6 +114,8 @@ pub struct SubagentRequest {
     pub effort: Option<Effort>,
     /// Whether the child may change files, in a working copy of its own.
     pub write: Option<bool>,
+    /// The earlier child that gets the task, with its conversation kept.
+    pub resume: Option<String>,
 }
 
 impl SubagentRequest {
@@ -150,6 +153,7 @@ impl SubagentRequest {
         let model = text(object, "model")?;
         let effort = optional_effort(object)?;
         let write = flag(object, "write")?;
+        let resume = text(object, "continue")?;
 
         match action {
             SubagentAction::Run => {
@@ -165,6 +169,11 @@ impl SubagentRequest {
                     check_text("instructions", value, MAX_INSTRUCTIONS_BYTES)?;
                 }
                 reject(object, &["message"])?;
+                if let Some(name) = &resume {
+                    check_non_empty("continue", name)?;
+                    // What it is was decided when it started.
+                    reject(object, &["agent", "instructions", "model", "effort"])?;
+                }
                 Ok(Self {
                     action,
                     task: Some(task),
@@ -174,12 +183,20 @@ impl SubagentRequest {
                     model,
                     effort,
                     write,
+                    resume,
                 })
             }
             SubagentAction::Message => {
                 reject(
                     object,
-                    &["task", "instructions", "model", "effort", "write"],
+                    &[
+                        "task",
+                        "instructions",
+                        "model",
+                        "effort",
+                        "write",
+                        "continue",
+                    ],
                 )?;
                 let agent = agent.ok_or_else(|| RuneError::missing_field("agent"))?;
                 let message = message.ok_or_else(|| RuneError::missing_field("message"))?;
@@ -194,6 +211,7 @@ impl SubagentRequest {
                     model: None,
                     effort: None,
                     write: None,
+                    resume: None,
                 })
             }
         }

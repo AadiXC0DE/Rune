@@ -782,3 +782,102 @@ fn hooks_of_a_childs_calls_run_in_its_copy() {
     assert!(folders[0].contains("copies"), "{seen}");
     assert!(folders[1].ends_with("work"), "{seen}");
 }
+
+#[test]
+fn a_continued_child_remembers_and_can_settle_a_conflict() {
+    let project = Project::new();
+    let outside = project
+        .path("two.txt")
+        .display()
+        .to_string()
+        .replace('\\', "/");
+    let mut turns = vec![
+        start(&[("first", json!({"task": "ALPHA change", "write": true}))]),
+        child("ALPHA", edits("two.txt", "two", "by the child")),
+        // Stands for the user, who saves the file while the child works.
+        child("ALPHA", shell(&format!("echo by the user > '{outside}'"))),
+        child("ALPHA", Turn::text("FIRST-ANSWER")),
+        child("ALPHA", Turn::text("FIRST-ANSWER")),
+        start(&[(
+            "second",
+            json!({"task": "SETTLE it", "continue": "child-1"}),
+        )]),
+        child("SETTLE", shell("cat .git/rune-project/two.txt")),
+        child("SETTLE", edits("two.txt", "by the child", "by both")),
+        child("SETTLE", Turn::text("settled")),
+        child("SETTLE", Turn::text("settled")),
+        start(&[(
+            "third",
+            json!({"task": "THIRD look", "continue": "child-1", "write": false}),
+        )]),
+        child("THIRD", Turn::text("looked")),
+    ];
+    turns.extend(finish());
+    let run = project.ask(turns);
+    let first = run.result("first");
+    assert!(first.contains("Nothing was brought back"), "{first}");
+    assert!(first.contains("continue it to settle this"), "{first}");
+    let second = run.result("second");
+    assert!(second.starts_with("child child-1: settled"), "{second}");
+    assert!(second.contains("1 file: two.txt."), "{second}");
+    assert_eq!(project.read("two.txt").as_deref(), Some("by both\n"));
+    assert_eq!(project.copies(), Vec::<PathBuf>::new());
+
+    let bodies = |key: &str| -> Vec<&Value> {
+        run.requests
+            .iter()
+            .filter(|body| body.to_string().contains(&format!(":\"{key}")))
+            .collect()
+    };
+    // The second task goes on from the whole first conversation.
+    let (before, after) = (bodies("ALPHA"), bodies("SETTLE"));
+    let last = before
+        .iter()
+        .rfind(|body| !body.to_string().contains("SETTLE"))
+        .expect("the first task");
+    let earlier = last["messages"].as_array().expect("messages");
+    let later = after[0]["messages"].as_array().expect("messages");
+    assert_eq!(&later[..earlier.len()], earlier);
+    assert!(after[0].to_string().contains("FIRST-ANSWER"));
+    assert!(
+        after[0]
+            .to_string()
+            .contains("The project changed files that you changed too: two.txt."),
+        "{}",
+        after[0]
+    );
+    assert!(after[1].to_string().contains("by the user"), "{}", after[1]);
+    assert!(run.offered("THIRD").contains(&"read_file"));
+    assert!(!run.offered("THIRD").contains(&"shell"));
+}
+
+#[test]
+fn only_a_child_of_this_run_can_be_continued_and_as_what_it_was() {
+    let project = Project::new();
+    let run = project.ask(vec![
+        start(&[(
+            "unknown",
+            json!({"task": "ALPHA go", "continue": "child-7"}),
+        )]),
+        start(&[("look", json!({"task": "BETA look"}))]),
+        child("BETA", Turn::text("looked")),
+        start(&[(
+            "unknown again",
+            json!({"task": "ALPHA go", "continue": "child-7"}),
+        )]),
+        start(&[(
+            "other",
+            json!({"task": "ALPHA go", "continue": "child-1", "model": "another"}),
+        )]),
+        Turn::text("done"),
+    ]);
+    let unknown = run.result("unknown");
+    assert!(
+        unknown.contains("no child `child-7` can be continued"),
+        "{unknown}"
+    );
+    let again = run.result("unknown again");
+    assert!(again.contains("the ones that can are child-1"), "{again}");
+    let other = run.result("other");
+    assert!(other.contains("model"), "{other}");
+}

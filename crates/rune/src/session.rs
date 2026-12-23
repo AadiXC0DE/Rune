@@ -3329,6 +3329,10 @@ impl SessionHost {
 
     /// Points the status line at a new session.
     fn set_session_id(&self, id: &str) {
+        // Children belong to the conversation that started them.
+        if let Some(bridge) = &self.subagent {
+            bridge.forget();
+        }
         let mut slot = self
             .session_id
             .lock()
