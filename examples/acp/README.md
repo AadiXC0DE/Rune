@@ -13,6 +13,9 @@ uses the provider and key that stored.
   command and arguments do not. `--log-file` writes diagnostics to a file,
   since standard output carries the protocol.
 
+[Apps and editors](https://rune.heyaadi.com/docs/apps.html) has the steps for T3 Code,
+Paseo and Zed.
+
 If `rune` is not on the client's `PATH`, give the full path to the binary as
 the command. `examples/test_examples.py` starts each entry's command and checks
 that it answers `initialize`.

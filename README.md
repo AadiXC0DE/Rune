@@ -103,7 +103,8 @@ machine.
 
 ## Use it from other programs
 
-- `rune acp` serves the Agent Client Protocol for editors.
+- `rune acp` serves the Agent Client Protocol for editors and apps:
+  [T3 Code, Paseo and Zed](https://rune.heyaadi.com/docs/apps.html).
 - `rune rpc` holds sessions over JSON-RPC on standard input and output.
 - `crates/rune-sdk` embeds the agent in a Rust program; `bindings/node`,
   `bindings/python` and `crates/rune-capi` cover Node, Python and C, and

@@ -549,6 +549,12 @@ const WRITTEN: &[(&str, &str, &str, &str)] = &[
         "embedding.md",
     ),
     (
+        "apps.html",
+        "Apps and editors",
+        "Rune inside T3 Code, Paseo and Zed: setting it up, and what each of them shows.",
+        "apps.md",
+    ),
+    (
         "use-cases.html",
         "Use cases",
         "What Rune is used for, each with a working example.",
@@ -1090,6 +1096,13 @@ mod tests {
                 "site/pages/embedding.md",
                 "# Embedding\n\nRun it `inside` programs.\n",
             ),
+            (
+                "site/pages/apps.md",
+                "# Apps
+
+In an app.
+",
+            ),
             ("site/pages/use-cases.md", "# Use cases\n\n- one\n- two\n"),
             ("site/pages/network.md", "# Network\n\nNo telemetry.\n"),
             ("scripts/install.ps1", "Write-Output install\n"),
@@ -1195,7 +1208,7 @@ mod tests {
             .iter()
             .filter(|file| file.path.to_ascii_lowercase().ends_with(".html"))
             .collect();
-        assert_eq!(pages.len(), 10);
+        assert_eq!(pages.len(), 11);
         for page in pages {
             let html = std::str::from_utf8(&page.bytes).expect("utf8");
             assert!(html.contains("<header class=\"top\">"), "{}", page.path);

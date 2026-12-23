@@ -3141,13 +3141,14 @@ handshake offers a login that an editor runs in a terminal (`rune acp
 requests are refused as needing authentication until then. The first session request
 after the login is served on the same connection, so the editor can go on or reconnect.
 
-### Zed
+### T3 Code, Paseo and Zed
 
-Add Rune to Zed's `settings.json`:
+The [page on apps and editors](https://rune.heyaadi.com/docs/apps.html) has the steps for each
+and what they show. For Zed, add Rune to `settings.json`:
 
 ```json
 "agent_servers": {
-  "Rune": { "command": "rune", "args": ["acp"] }
+  "Rune": { "type": "custom", "command": "rune", "args": ["acp"] }
 }
 ```
 

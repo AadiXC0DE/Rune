@@ -11,7 +11,7 @@ scripted endpoint.
 | A support bot | A Python session with a `lookup_ticket` tool | `examples/python/ticket_bot.py` |
 | Fix tests from a script | A Python session with a read-only notes tool, streaming its answer | `examples/python/fix_tests.py` |
 | The same change across many repositories | One bounded `rune ask --json` per repository | `examples/batch/each-repo.sh` |
-| The agent inside an editor | `rune acp` as an Agent Client Protocol agent | `examples/acp/` |
+| The agent inside an editor or an app, also from a phone | `rune acp` as an Agent Client Protocol agent | [Apps and editors](apps.html), `examples/acp/` |
 | An agent inside your own program | The Rust SDK with a host tool | `crates/rune-sdk/examples/host_tool.rs` |
 | An agent from C, C#, Swift or Go | The C library and its header | `crates/rune-capi/include/rune.h` |
 
