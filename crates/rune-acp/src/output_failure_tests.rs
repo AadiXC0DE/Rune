@@ -47,19 +47,15 @@ fn prompt<W: Write + Send + 'static>(server: &Arc<Server<W>>, session: &str, id:
 
 fn assert_settled<W: Write + Send + 'static>(server: &Server<W>, started: Instant) {
     let remaining = SHUTDOWN_GRACE.saturating_sub(started.elapsed());
-    let (active, _) = server
+    let (turns, _) = server
         .settled
-        .wait_timeout_while(server.active.lock().expect("active"), remaining, |active| {
-            active.cancellation.is_some()
+        .wait_timeout_while(server.active.lock().expect("active"), remaining, |turns| {
+            !turns.is_empty()
         })
         .expect("settled wait");
     assert!(
-        active.cancellation.is_none(),
-        "turn exceeded shutdown grace"
-    );
-    assert!(
-        active.queue.is_empty(),
-        "disconnected prompts were retained"
+        turns.is_empty(),
+        "a turn exceeded the shutdown grace, or a disconnected prompt was retained"
     );
     assert!(started.elapsed() < SHUTDOWN_GRACE);
 }
@@ -119,7 +115,10 @@ fn output_loss_on_the_turn_thread_closes_a_silent_provider_and_drops_queued_work
         )
         .expect("response headers");
     prompt(&server, &session, 2);
-    assert_eq!(server.active.lock().expect("active").queue.len(), 1);
+    assert_eq!(
+        server.active.lock().expect("active")[&session].queue.len(),
+        1
+    );
 
     // Only output is closed. Input EOF must not be responsible for cancellation.
     drop(client);
@@ -221,7 +220,7 @@ fn output_loss_on_the_reader_thread_cancels_running_tools() {
         "session/prompt",
         json!({"sessionId": session, "prompt": [{"type": "text", "text": "later"}]}),
     )));
-    assert!(server.active.lock().expect("active").cancellation.is_none());
+    assert!(server.active.lock().expect("active").is_empty());
 }
 
 #[test]
@@ -300,7 +299,8 @@ fn output_loss_during_flush_cancels_work_and_never_retries_output() {
     let cancellation = Cancellation::new();
     let context = ExecutionContext::new(server.config.workspace.clone());
     {
-        let mut active = server.active.lock().expect("active");
+        let mut turns = server.active.lock().expect("active");
+        let active = turns.entry("running".to_owned()).or_default();
         active.cancellation = Some(cancellation.clone());
         active.tools = Some(context.cancellation());
     }
@@ -322,9 +322,8 @@ fn output_loss_before_tool_registration_prevents_provider_and_tool_work() {
     );
     let session = open(&server);
     {
-        let mut active = server.active.lock().expect("active");
-        active.cancellation = Some(Cancellation::new());
-        active.session = Some(session.clone());
+        let mut turns = server.active.lock().expect("active");
+        turns.insert(session.clone(), Active::starting());
     }
     // Closing the peer fails the next write on every platform.
     drop(client);

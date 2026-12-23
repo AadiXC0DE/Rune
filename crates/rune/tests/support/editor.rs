@@ -31,6 +31,11 @@ pub struct Editor {
     pub ran_ids: Vec<Value>,
     /// How it answers when asked for permission.
     pub answer: &'static str,
+    /// Whether it leaves such requests open for now, and those it left.
+    pub holds: bool,
+    held: Vec<Value>,
+    /// Answers nobody has asked for yet.
+    answers: Vec<Value>,
 }
 
 impl Editor {
@@ -95,6 +100,9 @@ impl Editor {
             asked_ids: Vec::new(),
             ran_ids: Vec::new(),
             answer: "allow_once",
+            holds: false,
+            held: Vec::new(),
+            answers: Vec::new(),
         };
         editor.call(1, "initialize", &json!({"protocolVersion": 1}));
         editor
@@ -114,29 +122,65 @@ impl Editor {
     /// Calls a method and returns the whole answer, an error included.
     pub fn answer_to(&mut self, id: u64, method: &str, params: &Value) -> Value {
         self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        self.answer_of(id)
+    }
+
+    /// Waits for the answer to a request that was sent.
+    pub fn answer_of(&mut self, id: u64) -> Value {
         loop {
-            let frame = self.frames.recv_timeout(TIMEOUT).expect("a frame in time");
-            let update = &frame["params"]["update"];
-            if update.is_object() {
-                self.updates.push(update.clone());
+            if let Some(at) = self.answers.iter().position(|frame| frame["id"] == id) {
+                return self.answers.remove(at);
             }
-            if update["sessionUpdate"] == "tool_call" {
-                self.ran_ids.push(update["toolCallId"].clone());
+            self.take_frame();
+        }
+    }
+
+    /// Waits until a permission request is held.
+    pub fn wait_until_asked(&mut self) {
+        while self.held.is_empty() {
+            self.take_frame();
+        }
+    }
+
+    /// Answers what was held, and from now on at once.
+    pub fn answer_held(&mut self) {
+        self.holds = false;
+        for id in std::mem::take(&mut self.held) {
+            self.answer_permission(&id);
+        }
+    }
+
+    fn answer_permission(&mut self, id: &Value) {
+        self.send(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {"outcome": {"outcome": "selected", "optionId": self.answer}},
+        }));
+    }
+
+    /// Reads one frame and keeps what it says.
+    fn take_frame(&mut self) {
+        let frame = self.frames.recv_timeout(TIMEOUT).expect("a frame in time");
+        let update = &frame["params"]["update"];
+        if update.is_object() {
+            self.updates.push(update.clone());
+        }
+        if update["sessionUpdate"] == "tool_call" {
+            self.ran_ids.push(update["toolCallId"].clone());
+        }
+        if frame["method"] == "session/request_permission" {
+            self.permissions.push(frame["params"].clone());
+            self.asked_ids
+                .push(frame["params"]["toolCall"]["toolCallId"].clone());
+            let title = &frame["params"]["toolCall"]["title"];
+            self.asked.push(title.as_str().expect("title").to_owned());
+            if self.holds {
+                self.held.push(frame["id"].clone());
+            } else {
+                self.answer_permission(&frame["id"]);
             }
-            if frame["method"] == "session/request_permission" {
-                self.permissions.push(frame["params"].clone());
-                self.asked_ids
-                    .push(frame["params"]["toolCall"]["toolCallId"].clone());
-                let title = &frame["params"]["toolCall"]["title"];
-                self.asked.push(title.as_str().expect("title").to_owned());
-                self.send(&json!({
-                    "jsonrpc": "2.0",
-                    "id": frame["id"],
-                    "result": {"outcome": {"outcome": "selected", "optionId": self.answer}},
-                }));
-            } else if frame["id"] == id {
-                return frame;
-            }
+        } else if frame.get("method").is_none() {
+            self.answers.push(frame);
         }
     }
 

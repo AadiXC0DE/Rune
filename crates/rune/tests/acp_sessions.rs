@@ -443,3 +443,38 @@ fn a_subagent_of_an_editor_session_counts_toward_its_limit() {
         .count();
     assert_eq!(sent, 10);
 }
+
+#[test]
+fn the_sessions_of_an_editor_do_not_wait_for_each_other() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let on = |text: &str, turn: Turn| Turn {
+        match_text: Some(text.to_owned()),
+        ..turn
+    };
+    let provider = ScriptedProvider::start(vec![
+        on("the first one", shell("held", "ls")),
+        on("the first one", Turn::text("first done")),
+        on("the second one", Turn::text("second done")),
+    ]);
+    let mut editor = Editor::start(root.path(), &provider, "permission_mode = 'ask'\n");
+    let first = editor.open(root.path());
+    let second = editor.open(root.path());
+    editor.holds = true;
+    let params = json!({"sessionId": first, "prompt": [{"type": "text", "text": "the first one"}]});
+    editor.send(&json!({"jsonrpc": "2.0", "id": 10, "method": "session/prompt", "params": params}));
+    // The first turn waits for the user meanwhile.
+    editor.wait_until_asked();
+    let state = editor.call(11, "_rune/session/state", &json!({"sessionId": first}));
+    assert_eq!(state["running"], true);
+    let state = editor.call(12, "_rune/session/state", &json!({"sessionId": second}));
+    assert_eq!(state["running"], false);
+    let ended = editor.say(13, &second, "the second one");
+    assert_eq!(ended["stopReason"], "end_turn");
+    assert!(editor.text("agent_message_chunk").contains("second done"));
+    // A cancel reaches the session it names and no other.
+    editor.call(14, "session/cancel", &json!({"sessionId": second}));
+    editor.answer_held();
+    let ended = editor.answer_of(10);
+    assert_eq!(ended["result"]["stopReason"], "end_turn", "{ended}");
+    assert!(editor.text("agent_message_chunk").contains("first done"));
+}

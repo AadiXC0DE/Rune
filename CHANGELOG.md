@@ -213,6 +213,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - After a session moved to another provider, `review_model`, `compaction_model` and
   `vision_model` still named models of the one it left, and each request to them failed.
   One the new provider is not known to serve is set aside, and Rune says so.
+- Two sessions of one editor work at the same time. The second waited for the first's
+  turn to end, an open approval included.
 - The C library sent the key in the wrong header for the `anthropic` and `gemini` dialects.
 - In the browser package a conversation that outgrew the model's window failed on every
   later prompt. It is summarized and goes on, and requests are shaped for the model.

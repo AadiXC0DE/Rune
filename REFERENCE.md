@@ -2289,7 +2289,8 @@ in the terminal; `notification` hooks run when a request waits for approval and 
 a turn ends, and a prompt that a hook blocks ends with the stop reason `refusal`.
 Notices during a turn arrive as `agent_thought_chunk`, apart from the answer. What the
 session has to say when it opens, such as project rules that are not approved,
-arrives as a first message.
+arrives as a first message. Sessions of one connection run their turns at the same
+time; prompts of one session wait for each other.
 
 The `model` option lists the models of every connected provider as they were last
 listed, those used last first. With more than one provider its values read

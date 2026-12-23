@@ -378,31 +378,51 @@ impl ServerConfig {
     }
 }
 
-/// A prompt waiting for the active turn to settle.
+/// A prompt waiting for its session's turn to settle.
 struct Queued {
     id: Id,
     session: String,
     prompt: Prompt,
 }
 
-/// The state of the one turn a connection may be running.
+/// The turns running, by session. One without an entry is idle.
+type Turns = BTreeMap<String, Active>;
+
+/// The state of the one turn a session may be running.
 #[derive(Default)]
 struct Active {
-    /// Absent when the connection is idle.
+    /// Absent once the turn is over.
     cancellation: Option<Cancellation>,
     /// Cancels the tools the running turn invoked. Registered once the turn has
     /// taken its execution context, which is the point at which a tool may exist.
     tools: Option<rune_tools::contract::Cancellation>,
-    /// Session the running turn belongs to.
-    session: Option<String>,
     /// The running turn's steering queue, registered with its tool handle.
     steering: Option<Arc<SteeringQueue>>,
     /// Prompts admitted while the turn runs, in arrival order.
     queue: VecDeque<Queued>,
-    /// Set while a finished turn's answer is being written. The turn is over
-    /// by then, but a prompt arriving now waits so its updates cannot precede
-    /// that answer, and shutdown waits so the answer is not lost.
-    answering: bool,
+}
+
+impl Active {
+    fn starting() -> Self {
+        Self {
+            cancellation: Some(Cancellation::new()),
+            ..Self::default()
+        }
+    }
+
+    /// Whether the turn runs, rather than having its answer written.
+    const fn is_running(&self) -> bool {
+        self.cancellation.is_some()
+    }
+
+    fn cancel(&self) {
+        if let Some(cancellation) = &self.cancellation {
+            cancellation.cancel();
+        }
+        if let Some(tools) = &self.tools {
+            tools.cancel();
+        }
+    }
 }
 
 /// A server serving one connection.
@@ -425,7 +445,7 @@ pub struct Server<W: Write + Send + 'static> {
     pending: Mutex<BTreeMap<i64, std::sync::mpsc::Sender<Response>>>,
     next_request: AtomicI64,
     log: Mutex<Option<std::fs::File>>,
-    active: Mutex<Active>,
+    active: Mutex<Turns>,
     settled: Condvar,
     /// Cap on prompts admitted while a turn runs.
     queue_depth: usize,
@@ -473,7 +493,7 @@ impl<W: Write + Send + 'static> Server<W> {
             pending: Mutex::new(BTreeMap::new()),
             next_request: AtomicI64::new(1),
             log: Mutex::new(log),
-            active: Mutex::new(Active::default()),
+            active: Mutex::default(),
             settled: Condvar::new(),
             queue_depth,
         })
@@ -529,13 +549,10 @@ impl<W: Write + Send + 'static> Server<W> {
         if let Err(err) = outcome {
             // This can run on the turn thread. Signal cancellation without
             // waiting for that same thread to settle, or holding the writer.
-            if let Ok(mut active) = self.active.lock() {
-                active.queue.clear();
-                if let Some(cancellation) = &active.cancellation {
-                    cancellation.cancel();
-                }
-                if let Some(tools) = &active.tools {
-                    tools.cancel();
+            if let Ok(mut turns) = self.active.lock() {
+                for active in turns.values_mut() {
+                    active.queue.clear();
+                    active.cancel();
                 }
             }
             if let Ok(mut pending) = self.pending.lock() {
@@ -1088,11 +1105,7 @@ impl<W: Write + Send + 'static> Server<W> {
             ))
             .with_data(json!({"code": "turn_running"}))
         };
-        let waiting = self.active.lock().map_or(true, |active| {
-            active.session.as_deref() == Some(id)
-                || active.queue.iter().any(|queued| queued.session == id)
-        });
-        if waiting {
+        if self.is_busy(id) {
             return Err(busy());
         }
         {
@@ -1199,13 +1212,11 @@ impl<W: Write + Send + 'static> Server<W> {
                 .with_data(json!({"code": "invalid_field", "field": "text"})));
         }
         let steering = {
-            let active = self
+            let turns = self
                 .active
                 .lock()
                 .map_err(|_| RpcError::internal("the turn state is unavailable"))?;
-            (active.session.as_deref() == Some(id.as_str()))
-                .then(|| active.steering.clone())
-                .flatten()
+            turns.get(&id).and_then(|active| active.steering.clone())
         };
         let Some(steering) = steering else {
             return Err(RpcError::invalid_request(format!(
@@ -1225,7 +1236,7 @@ impl<W: Write + Send + 'static> Server<W> {
         let running = self
             .active
             .lock()
-            .is_ok_and(|active| active.session.as_deref() == Some(id.as_str()));
+            .is_ok_and(|turns| turns.get(&id).is_some_and(Active::is_running));
         let sessions = self.lock_sessions()?;
         let session = sessions.get(&id).map_err(|err| RpcError::from_rune(&err))?;
         let config = session.config();
@@ -1244,10 +1255,7 @@ impl<W: Write + Send + 'static> Server<W> {
     /// this one's conversation, which the original keeps unchanged.
     fn fork_session(self: &Arc<Self>, params: &Value) -> std::result::Result<Value, RpcError> {
         let id = string_field(params, "sessionId")?;
-        let running = self.active.lock().map_or(true, |active| {
-            active.session.as_deref() == Some(id.as_str())
-        });
-        if running {
+        if self.is_busy(&id) {
             return Err(RpcError::invalid_request(format!(
                 "session `{id}` has a turn running; fork it once the turn ends"
             ))
@@ -1281,35 +1289,27 @@ impl<W: Write + Send + 'static> Server<W> {
 
     /// Requests cancellation for the active turn of one session.
     fn cancel_session(&self, id: &str) {
-        let Ok(active) = self.active.lock() else {
-            return;
-        };
-        let belongs_to_caller = active.session.as_deref() == Some(id);
-        let cancellation = active.cancellation.clone();
-        let tools = active.tools.clone();
-        drop(active);
+        if let Ok(turns) = self.active.lock()
+            && let Some(active) = turns.get(id)
+        {
+            active.cancel();
+        }
+    }
 
-        let Some(cancellation) = cancellation else {
-            return;
-        };
-        if !belongs_to_caller {
-            self.note(format_args!(
-                "a cancel for `{id}` was ignored; the active turn belongs to another session"
-            ));
-            return;
-        }
-        cancellation.cancel();
-        if let Some(tools) = tools {
-            tools.cancel();
-        }
+    /// Whether a session has a turn running or prompts waiting for one.
+    fn is_busy(&self, id: &str) -> bool {
+        self.active
+            .lock()
+            .map_or(true, |turns| turns.contains_key(id))
     }
 
     /// Admits a prompt.
     ///
-    /// The turn runs on its own thread so the reading thread stays free. A prompt
-    /// arriving while a turn runs is queued and answered once that turn settles,
-    /// which is what keeps a client from losing a message typed while the agent
-    /// was working.
+    /// The turn runs on its own thread so the reading thread stays free, and so
+    /// that the sessions of one connection do not wait for each other. A prompt
+    /// arriving while its own session has a turn running is queued and answered
+    /// once that turn settles, which is what keeps a client from losing a message
+    /// typed while the agent was working.
     fn prompt(
         self: &Arc<Self>,
         params: &Value,
@@ -1335,13 +1335,13 @@ impl<W: Write + Send + 'static> Server<W> {
             prompt,
         };
         let running = {
-            let Ok(mut active) = self.active.lock() else {
+            let Ok(mut turns) = self.active.lock() else {
                 return Err(RpcError::internal("the session state is unavailable"));
             };
             if self.output_failed.load(Ordering::SeqCst) {
                 return Err(RpcError::internal("the protocol output is unavailable"));
             }
-            if active.cancellation.is_some() || active.answering {
+            if let Some(active) = turns.get_mut(&arriving.session) {
                 {
                     if active.queue.len() >= self.queue_depth {
                         let error = RuneError::new(
@@ -1364,9 +1364,7 @@ impl<W: Write + Send + 'static> Server<W> {
                     None
                 }
             } else {
-                active.cancellation = Some(Cancellation::new());
-                active.tools = None;
-                active.session = Some(arriving.session.clone());
+                turns.insert(arriving.session.clone(), Active::starting());
                 Some(arriving)
             }
         };
@@ -1384,26 +1382,23 @@ impl<W: Write + Send + 'static> Server<W> {
             .map_err(|_| RpcError::internal("the session state is unavailable"))
     }
 
-    /// Stops any running turn and waits briefly for it to finish reporting.
+    /// Stops every running turn and waits briefly for them to finish reporting.
     fn shutdown(&self) {
-        let Ok(mut active) = self.active.lock() else {
+        let Ok(mut turns) = self.active.lock() else {
             return;
         };
-        if let Some(cancellation) = active.cancellation.clone() {
-            cancellation.cancel();
-        }
-        if let Some(tools) = active.tools.clone() {
-            tools.cancel();
+        for active in turns.values() {
+            active.cancel();
         }
         let deadline = Instant::now().checked_add(SHUTDOWN_GRACE);
         let expired = |at: Option<Instant>| at.is_none_or(|deadline| Instant::now() >= deadline);
-        while (active.cancellation.is_some() || active.answering) && !expired(deadline) {
-            match self.settled.wait_timeout(active, POLL) {
-                Ok((guard, _)) => active = guard,
+        while !turns.is_empty() && !expired(deadline) {
+            match self.settled.wait_timeout(turns, POLL) {
+                Ok((guard, _)) => turns = guard,
                 Err(_) => return,
             }
         }
-        drop(active);
+        drop(turns);
         let setups = self
             .setups
             .lock()
@@ -1452,34 +1447,37 @@ fn wait_for(
 /// The queue drains here rather than on the reading thread, so the order the
 /// prompts arrived in is the order they run and the order they are answered in.
 fn run_queued<W: Write + Send + 'static>(server: &Arc<Server<W>>, first: Queued) {
+    let session = first.session.clone();
     let mut next = Some(first);
     while let Some(queued) = next.take() {
         let answer = run_one(server, queued);
         // The turn's state is settled before its answer goes out, so a client
         // that asks about the session as soon as the answer arrives finds the
-        // turn over rather than still running. `answering` holds back new
-        // prompts and shutdown until the answer is written; the writer can
+        // turn over rather than still running. The entry that stays holds back
+        // new prompts and shutdown until the answer is written; the writer can
         // take the state lock itself, so the answer is not sent under it.
-        if let Ok(mut active) = server.active.lock() {
+        if let Ok(mut turns) = server.active.lock()
+            && let Some(active) = turns.get_mut(&session)
+        {
             active.cancellation = None;
             active.tools = None;
             active.steering = None;
-            active.session = None;
-            active.answering = true;
         }
         server.send(&answer);
         next = {
-            let Ok(mut active) = server.active.lock() else {
+            let Ok(mut turns) = server.active.lock() else {
                 return;
             };
-            active.answering = false;
-            if server.output_failed.load(Ordering::SeqCst) {
-                active.queue.clear();
-            }
-            let following = active.queue.pop_front();
-            if let Some(following) = &following {
-                active.cancellation = Some(Cancellation::new());
-                active.session = Some(following.session.clone());
+            let following = turns.get_mut(&session).and_then(|active| {
+                if server.output_failed.load(Ordering::SeqCst) {
+                    active.queue.clear();
+                }
+                active.queue.pop_front().inspect(|_| {
+                    active.cancellation = Some(Cancellation::new());
+                })
+            });
+            if following.is_none() {
+                turns.remove(&session);
             }
             following
         };
@@ -1534,7 +1532,8 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
         server
             .active
             .lock()
-            .map(|mut active| {
+            .map(|mut turns| {
+                let active = turns.entry(session.clone()).or_default();
                 // Output can fail before the turn registers its tool handle.
                 if server.output_failed.load(Ordering::SeqCst) {
                     tools.cancel();
@@ -1723,7 +1722,7 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
                     )),
                 ));
             }
-            server.retire_tools();
+            server.retire_tools(&session);
             Message::Response(Response::ok(
                 queued.id,
                 json!({ "stopReason": stop_reason(outcome.stop_reason) }),
@@ -1736,7 +1735,7 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
             let turn = host.saved_turn();
             server.record(&session, SessionEvent::TurnCancelled { turn });
             server.absorb(&session, history, rules);
-            server.retire_tools();
+            server.retire_tools(&session);
             Message::Response(Response::ok(
                 queued.id,
                 json!({ "stopReason": "cancelled" }),
@@ -1752,7 +1751,7 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
                 },
             );
             server.absorb(&session, history, rules);
-            server.retire_tools();
+            server.retire_tools(&session);
             server.note(format_args!("the turn failed: {err}"));
             Message::Response(Response::failed(Some(queued.id), RpcError::from_rune(&err)))
         }
@@ -1911,8 +1910,10 @@ impl<W: Write + Send + 'static> Server<W> {
     }
 
     /// Clears the tool cancellation handle of a turn that has stopped.
-    fn retire_tools(&self) {
-        if let Ok(mut active) = self.active.lock() {
+    fn retire_tools(&self, session: &str) {
+        if let Ok(mut turns) = self.active.lock()
+            && let Some(active) = turns.get_mut(session)
+        {
             active.tools = None;
         }
     }
