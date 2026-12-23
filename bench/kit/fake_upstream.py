@@ -16,6 +16,7 @@ import signal
 import sys
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 CHAT_USAGE = {
@@ -77,7 +78,8 @@ def _anthropic_stream(block, start_usage, output_tokens, model="fake"):
     else:
         empty = {"type": "text", "text": ""}
         delta = {"type": "text_delta", "text": block["text"]}
-    message = {"id": "msg_fake", "type": "message", "role": "assistant", "model": model, "content": [],
+    # Every reply has its own id: a client may join two that share one.
+    message = {"id": "msg_" + uuid.uuid4().hex, "type": "message", "role": "assistant", "model": model, "content": [],
                "stop_reason": None, "stop_sequence": None, "usage": start_usage}
     stop = "tool_use" if block["type"] == "tool_use" else "end_turn"
     events = [
@@ -197,7 +199,7 @@ class Anthropic:
                 given = {"command": self.plan[done]}
                 if name == "shell":
                     given["action"] = "run"
-                return {"type": "tool_use", "id": "toolu_%d" % (done + 1), "name": name, "input": given}
+                return {"type": "tool_use", "id": "toolu_" + uuid.uuid4().hex, "name": name, "input": given}
         return {"type": "text", "text": reply}
 
     def answer(self, request, reply):

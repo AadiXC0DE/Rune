@@ -14,6 +14,8 @@ HELP_FLAGS = ["--permission-mode", "--jsonl", "--no-save", "--effort"]
 DIALECTS = ["chat", "anthropic"]
 SETS_EFFORT = True
 VERIFIED = True
+# Rune is ours: where no wall can be built it may run without one.
+WALL = "if there"
 EXTRA_GLOBAL_FLAGS = []
 
 

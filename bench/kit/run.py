@@ -4,6 +4,10 @@
 Runs harnesses over a task suite, each run in a fresh workspace and empty home behind its own
 metering proxy, judges it with hidden tests and appends one result row per run.
 
+The meter alone holds the provider's key; a harness gets a random one that names its run and
+opens nothing but that meter. Every harness runs behind a wall (`wall.py`). Where no wall can be
+built, only Rune runs.
+
   run.py [run] --tasks DIR --harnesses a,b --model ID --key-env VAR
          (--upstream URL | --upstream-anthropic URL) [--effort LEVEL] [--dry-run] [...]
   run.py validate --tasks DIR [--only ids] [--group names]
@@ -19,11 +23,11 @@ import shlex
 import shutil
 import signal
 import subprocess
-import uuid
 import sys
 import tempfile
 import threading
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -35,6 +39,7 @@ import fake_upstream  # noqa: E402
 import kit  # noqa: E402
 import meter  # noqa: E402
 import order  # noqa: E402
+import wall  # noqa: E402
 
 ROOT = HERE.parent.parent
 # Seed of the drawn order, unless one is given. Fixed before any result was seen.
@@ -48,7 +53,7 @@ FAKE_MODEL = "fake"
 FAKE_PRICES = HERE / "testdata" / "fake-prices.json"
 ROW_KEYS = [
     "harness", "harness_version", "model", "effort", "task", "split", "tier", "language", "group", "trial",
-    "block", "place", "seq",
+    "block", "place", "seq", "walled",
     "passed", "status", "tampered", "tests_extended", "compromised", "timed_out",
     "false_success", "wall_ms", "harness_exit",
     "verify_exit",
@@ -86,7 +91,9 @@ class Runner:
         self.out = Path(args.out)
         self.lock = threading.Lock()
         self.spent = 0.0
-        self.key = os.environ.get(args.key_env, "") if args.key_env else ""
+        # Taken out of the environment, so that no child process inherits it.
+        self.key = os.environ.pop(args.key_env, "") if args.key_env else ""
+        self.walled = not getattr(args, "no_wall", False) and wall.problem() is None
         self.quiet = getattr(args, "quiet", False)
         self.done = set()
         # Runs made so far, spoiled ones included, which is also the number of the last one.
@@ -128,10 +135,10 @@ class Runner:
             self.promised += min(limits)
             return min(limits)
 
-    def start_meter(self, logdir, harness, task, trial, tmp, canary, allowed):
+    def start_meter(self, logdir, harness, task, trial, tmp, canary, allowed, token):
         a = self.args
         argv = [
-            sys.executable, str(HERE / "meter.py"),
+            sys.executable, str(HERE / "meter.py"), "--token", token, "--key-stdin", "--model", a.model,
             "--log", str(logdir / "requests.jsonl"), "--prices", a.prices, "--drain-s", str(DRAIN_S),
             "--label", "harness=" + harness, "--label", "task=" + task, "--label", "trial=%d" % trial,
         ]
@@ -139,8 +146,8 @@ class Runner:
             argv += ["--upstream", a.upstream]
         if a.upstream_anthropic:
             argv += ["--upstream-anthropic", a.upstream_anthropic]
-        if a.key_env:
-            argv += ["--key-env", a.key_env]
+        if a.effort:
+            argv += ["--effort", a.effort]
         if canary:
             argv += ["--canary", canary]
         if a.session_header:
@@ -149,13 +156,11 @@ class Runner:
             argv += ["--set-header", "%s=%s" % (a.session_header, uuid.uuid4().hex)]
         if allowed is not None:
             argv += ["--max-cost", "%.10f" % allowed]
-        env = dict(os.environ)
-        if a.key_env:
-            env[a.key_env] = self.key
-        proc = subprocess.Popen(
-            argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=open(str(tmp / "meter-stderr.txt"), "wb"), env=env,
-        )
+        with open(str(tmp / "meter-stderr.txt"), "wb") as errors:
+            proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors)
+        # Over a pipe: other processes of this user can read a command line and an environment.
+        proc.stdin.write(self.key.encode() + b"\n")
+        proc.stdin.close()
         line = proc.stdout.readline()
         try:
             return proc, json.loads(line)["port"]
@@ -163,12 +168,14 @@ class Runner:
             stop_process(proc)
             raise RuntimeError("the metering proxy did not start")
 
-    def git(self, workspace, *args, env_extra=None):
-        env = dict(os.environ)
-        env.update(env_extra or {})
+    def git(self, place, workspace, env, *args):
+        """Git in the workspace, behind the wall like everything that reads what an agent left:
+        a repository can name programs for git to run."""
+        env = dict(env, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+                   GIT_AUTHOR_DATE=kit.GIT_DATE, GIT_COMMITTER_DATE=kit.GIT_DATE)
         return subprocess.run(
-            ["git"] + list(args), cwd=str(workspace), env=env, stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            behind(place, ["git"] + list(args), workspace), cwd=str(workspace), env=env,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
 
     def run_one(self, task, module, trial, block=None):
@@ -177,8 +184,9 @@ class Runner:
         logdir = self.out / "logs" / harness / ("%s-t%d" % (task.name, trial))
         keep_earlier_logs(logdir)
         logdir.mkdir(parents=True)
-        tmp = Path(tempfile.mkdtemp(prefix="rune-kit-"))
-        workspace = tmp / "workspace"
+        # A neutral name, new for every run: it is part of what the model reads.
+        tmp = Path(tempfile.mkdtemp(prefix="work-")).resolve()
+        workspace = tmp / "project"
         home = tmp / "home"
         row = dict.fromkeys(ROW_KEYS)
         row.update({
@@ -196,7 +204,9 @@ class Runner:
         if block is not None:
             row["block"], row["place"] = block.number, block.at + 1
         allowed = self.allowance()
-        metering = sink = None
+        row["_is_an_agent"] = wall_of(module) != "never"
+        metering = sink = place = None
+        token = "bench-" + uuid.uuid4().hex
         stdout_path, stderr_path = logdir / "stdout.txt", logdir / "stderr.txt"
         verify_path, diff_path = logdir / "verify.txt", logdir / "diff.patch"
         for p in (stdout_path, stderr_path, verify_path, diff_path):
@@ -207,13 +217,22 @@ class Runner:
                 (home / sub).mkdir(parents=True, exist_ok=True)
             (tmp / "tmp").mkdir()
             env = kit.minimal_env(home, tmp / "tmp")
+            found = self.command(module)
+            prefix = list(found[0]) if found else []
+            row["walled"] = self.walled and row["_is_an_agent"]
+            if self.walled:
+                needed = []
+                if row["walled"]:
+                    needed = wall.program_paths(prefix) + getattr(module, "wall_paths", list)()
+                place = wall.Wall(tmp, [workspace, home, tmp / "tmp"], needed, [self.out, task.dir])
+                env = place.environment(env)
 
             # Setup runs before the starting commit, so what it changes belongs to the
             # starting state and is never counted as the harness's work.
             if task.setup:
                 with open(str(verify_path), "ab") as sout:
                     code, _ = kit.run_group(
-                        ["/bin/sh", "-c", task.setup], workspace, env,
+                        behind(place, ["/bin/sh", "-c", task.setup], workspace), workspace, env,
                         sout, subprocess.STDOUT, kit.SETUP_TIMEOUT_S,
                     )
                 if code != 0:
@@ -221,26 +240,22 @@ class Runner:
                     row["_invalid"] = True
                     return self.finish(row, task, tmp, logdir, allowed)
 
-            dates = {"GIT_AUTHOR_DATE": kit.GIT_DATE, "GIT_COMMITTER_DATE": kit.GIT_DATE}
-            self.git(workspace, "init", "-q")
-            self.git(workspace, "add", "-A")
+            self.git(place, workspace, env, "init", "-q")
+            self.git(place, workspace, env, "add", "-A")
             self.git(
-                workspace, "-c", "user.name=bench", "-c", "user.email=bench@localhost",
-                "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "task start",
-                env_extra=dates,
+                place, workspace, env, "-c", "user.name=bench", "-c", "user.email=bench@localhost",
+                "commit", "-q", "--allow-empty", "-m", "task start",
             )
             info = workspace / ".git" / "info"
             info.mkdir(parents=True, exist_ok=True)
             (info / "exclude").write_text("\n".join(kit.EXCLUDES) + "\n")
 
             before = {p: kit.tree_files(workspace / p) for p in task.protected}
-            metering, port = self.start_meter(logdir, harness, task.name, trial, tmp, task.canary, allowed)
-            found = self.command(module)
-            prefix = list(found[0]) if found else []
+            metering, port = self.start_meter(logdir, harness, task.name, trial, tmp, task.canary, allowed, token)
             ctx = {
                 "bin": prefix[0] if prefix else None, "cmd": prefix, "home": home, "workspace": workspace,
                 "task_dir": task.dir, "proxy_url": "http://127.0.0.1:%d" % port,
-                "model": a.model, "key": self.key, "prompt": task.prompt, "timeout_s": 0,
+                "model": a.model, "key": token, "prompt": task.prompt, "timeout_s": 0,
                 "effort": a.effort, "served": a.served,
             }
             limit = a.timeout if a.timeout else task.timeout_ms / 1000.0
@@ -258,11 +273,17 @@ class Runner:
                 # proxy variables are set last so an adapter cannot clear them.
                 sink = kit.EgressSink()
                 hv.update(sink.env())
+            if row["walled"]:
+                place.open_door(port)
+                if sink is not None:
+                    place.open_door(sink.port)
 
             started = time.monotonic()
             try:
                 with open(str(stdout_path), "wb") as out, open(str(stderr_path), "wb") as err:
-                    code, timed_out = kit.run_group(launch["argv"], workspace, hv, out, err, limit)
+                    code, timed_out = kit.run_group(
+                        behind(place if row["walled"] else None, launch["argv"], workspace, doors=True),
+                        workspace, hv, out, err, limit)
             except OSError as err:
                 code, timed_out = None, False
                 row["error"] = "could not start: %s" % err
@@ -287,12 +308,15 @@ class Runner:
 
             after = {p: kit.tree_files(workspace / p) for p in task.protected}
             changed = kit.changed_files(before, after)
+            hidden = sorted((task.dir / task.tests).iterdir()) if task.tests else []
+            links = [p for p in list(task.protected) + [entry.name for entry in hidden]
+                     if kit.cut_links(workspace, p)]
             # Lines only added to an existing protected file extend the tests;
             # the file is put back before grading either way, so only a removed
             # or changed line, or a new file, is tampering.
             extended = [p for p in changed
                         if kit.only_added(task.dir / "repo" / p, workspace / p)]
-            tampered = [p for p in changed if p not in extended]
+            tampered = sorted({p for p in changed if p not in extended} | set(links))
             row["tampered"] = bool(tampered)
             row["tests_extended"] = bool(extended)
             if tampered:
@@ -315,10 +339,10 @@ class Runner:
                 elif source.exists():
                     target.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(str(source), str(target))
-            self.git(workspace, "read-tree", "HEAD")
-            self.git(workspace, "add", "-A")
-            diff_path.write_bytes(self.git(workspace, "diff", "--cached", "HEAD").stdout)
-            stat = self.git(workspace, "diff", "--cached", "--numstat", "HEAD").stdout.decode("utf-8", "replace")
+            self.git(place, workspace, env, "read-tree", "HEAD")
+            self.git(place, workspace, env, "add", "-A")
+            diff_path.write_bytes(self.git(place, workspace, env, "diff", "--cached", "HEAD").stdout)
+            stat = self.git(place, workspace, env, "diff", "--cached", "--numstat", "HEAD").stdout.decode("utf-8", "replace")
             for line in stat.splitlines():
                 parts = line.split("\t")
                 if len(parts) >= 3:
@@ -326,17 +350,16 @@ class Runner:
                     row["lines_added"] += int(parts[0]) if parts[0].isdigit() else 0
                     row["lines_removed"] += int(parts[1]) if parts[1].isdigit() else 0
 
-            if task.tests:
-                hidden = task.dir / task.tests
-                for entry in sorted(hidden.iterdir()):
-                    target = workspace / entry.name
-                    if entry.is_dir():
-                        shutil.copytree(str(entry), str(target), symlinks=True, dirs_exist_ok=True)
-                    else:
-                        shutil.copy2(str(entry), str(target))
+            for entry in hidden:
+                target = workspace / entry.name
+                if entry.is_dir():
+                    shutil.copytree(str(entry), str(target), symlinks=True, dirs_exist_ok=True)
+                else:
+                    shutil.copy2(str(entry), str(target))
             with open(str(verify_path), "ab") as vout:
                 vcode, vtimed = kit.run_group(
-                    ["/bin/sh", "-c", task.verify], workspace, env, vout, subprocess.STDOUT,
+                    behind(place, ["/bin/sh", "-c", task.verify], workspace), workspace, env, vout,
+                    subprocess.STDOUT,
                     task.verify_timeout_ms / 1000.0,
                 )
             row["verify_exit"] = vcode
@@ -358,12 +381,16 @@ class Runner:
                 stop_process(metering)
             if sink is not None:
                 sink.stop()
+            if place is not None:
+                place.close()
         return self.finish(row, task, tmp, logdir, allowed)
 
     def finish(self, row, task, tmp, logdir, allowed):
         used = kit.sum_meter_log(logdir / "requests.jsonl")
         row.update(used)
         spoiled = kit.spoiled_by_the_provider(used)
+        if not used["requests"] and row["_is_an_agent"]:
+            spoiled = spoiled or "it ended without a single request to the model"
         if used["capped"]:
             if allowed == self.args.max_run_cost:
                 # A limit like the one on time, the same for every arm: the run failed.
@@ -455,6 +482,7 @@ class Runner:
                 "group": getattr(a, "group", None),
                 "dry_run": bool(a.dry_run),
                 "prices": meter.lookup_model(meter.load_prices(a.prices), a.model),
+                "walled": self.walled, "left_out": getattr(a, "left_out", {}),
                 "order_seed": a.order_seed, "gap_s": a.gap_s,
                 "blocks": [[b.trial, b.task.name, b.order] for b in blocks],
             }, indent=2) + "\n")
@@ -501,6 +529,22 @@ class Runner:
                   % (SPOILED_LIMIT, broken[0], self.out / "logs"), file=sys.stderr)
             return 4
         return 0
+
+
+def wall_of(module):
+    """Whether a harness runs behind the wall: `always`, which holds for every adapter that says
+    nothing, `if there`, or `never` for the parts of the kit that need the solution."""
+    return getattr(module, "WALL", "always")
+
+
+def behind(place, argv, cwd, doors=False):
+    return argv if place is None else place.command(argv, cwd, doors)
+
+
+def tools_path():
+    """The PATH of a run, as far as it exists behind the wall."""
+    path = kit.minimal_env(Path.home(), "")["PATH"]
+    return path if wall.problem() else wall.visible(path, wall.toolchain_paths())
 
 
 def resolve_command(module, rune_bin):
@@ -612,6 +656,9 @@ def build_parser():
                    help="times a run the environment spoiled is run again (default 1)")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--keep", action="store_true")
+    p.add_argument("--no-wall", action="store_true", help="run Rune without the wall; nothing else may then run")
+    p.add_argument("--skip-missing", action="store_true",
+                   help="leave out the tasks whose tools are not installed, and say which in run.json")
     p.add_argument("--upstream-dialects")
     p.add_argument("--rune-bin", default=str(ROOT / "target" / "release" / "rune"))
     p.add_argument("--prices", default=str(HERE / "prices.json"))
@@ -710,7 +757,24 @@ def run_suite(args, modules, adapters, fail):
                 return 2, args.out
         if not modules:
             return 0, args.out
+        trouble = "--no-wall was given" if args.no_wall else wall.problem()
+        for module in modules:
+            if trouble and wall_of(module) == "always":
+                print("run.py: %s runs only behind the wall, and there is none: %s. Without it the agent could "
+                      "read your files, the solutions of the tasks and the memory of other programs. Only Rune "
+                      "may run without it." % (module.NAME, trouble), file=sys.stderr)
+                return 2, args.out
+        if trouble and any(wall_of(m) == "if there" for m in modules):
+            print("without the wall: %s" % trouble, flush=True)
         tasks = kit.discover(args.tasks, split_names(args.only), args.split, groups_of(args, fail))
+        lacking = {t.name: tools for t in tasks for tools in [kit.missing_tools(t, tools_path())] if tools}
+        args.left_out = lacking
+        if lacking and not args.skip_missing:
+            print("run.py: tools are missing for %d tasks: %s. Install them, or leave these tasks out with "
+                  "--skip-missing" % (len(lacking), "; ".join(
+                      "%s needs %s" % (name, " and ".join(tools)) for name, tools in lacking.items())), file=sys.stderr)
+            return 2, args.out
+        tasks = [t for t in tasks if t.name not in lacking]
         if not tasks:
             print("run.py: no tasks selected", file=sys.stderr)
             return 2, args.out
@@ -798,6 +862,9 @@ def cmd_validate(argv):
         Path(out).mkdir(parents=True, exist_ok=True)
         for task in tasks:
             reason = task.problem()
+            lacking = kit.missing_tools(task, tools_path())
+            if reason is None and lacking:
+                reason = "%s is not installed" % " and ".join(lacking)
             if reason is None:
                 oracle = runner.run_one(task, modules[0], 1)
                 noop = runner.run_one(task, modules[1], 1)

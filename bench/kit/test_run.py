@@ -23,7 +23,7 @@ CANARY = "rune-canary-5e1f0a9c3b7d2468"
 ADAPTERS = HERE / "testdata" / "adapters"
 KEYS = [
     "harness", "harness_version", "model", "effort", "task", "split", "tier", "language", "group", "trial",
-    "block", "place", "seq",
+    "block", "place", "seq", "walled",
     "passed", "status", "tampered", "tests_extended", "compromised", "timed_out",
     "false_success", "wall_ms", "harness_exit", "verify_exit",
     "requests", "input_tokens", "cached_tokens", "cache_write_tokens", "cache_write_long_tokens",
@@ -34,7 +34,9 @@ KEYS = [
 
 
 @unittest.skipIf(os.name == "nt", "the runner needs Linux or macOS")
-class RunnerCase(unittest.TestCase):
+class KitCase(unittest.TestCase):
+    """Runs of the kit against the fake API."""
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = Path(self.tmp.name)
@@ -69,6 +71,8 @@ class RunnerCase(unittest.TestCase):
             rows = [json.loads(line) for line in results.read_text().splitlines()]
         return proc, rows, out
 
+
+class RunnerCase(KitCase):
     def test_validate_accepts_both_fixture_tasks(self):
         proc = self.validate(TASKS)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)

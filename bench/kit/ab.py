@@ -103,6 +103,7 @@ def variant_adapter(name, variant, base, rune_bin):
         HELP_FLAGS=base.HELP_FLAGS,
         DIALECTS=base.DIALECTS,
         SETS_EFFORT=base.SETS_EFFORT,
+        WALL=base.WALL,
         VERIFIED=getattr(base, "VERIFIED", True),
     )
     binary = os.path.abspath(rune_bin)
@@ -471,6 +472,8 @@ def build_parser():
     p.add_argument("--rune-bin", default=str(HERE.parent.parent / "target" / "release" / "rune"))
     p.add_argument("--resume", action="store_true")
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--no-wall", action="store_true")
+    p.add_argument("--skip-missing", action="store_true")
     p.add_argument("--log")
     p.add_argument("--control", action="store_true",
                    help="also run the control a second time, as rune@<control>%s, to measure "
@@ -511,7 +514,7 @@ def main(argv=None):
     for key in ("split", "group", "trials", "model", "effort", "upstream", "upstream_anthropic", "key_env",
                 "session_header", "out",
                 "only", "max_cost", "max_run_cost", "jobs", "order_seed", "gap_s", "rune_bin", "resume",
-                "dry_run"):
+                "dry_run", "no_wall", "skip_missing"):
         setattr(run_args, key, getattr(args, key))
     adapters = run.Adapters([])
     base = adapters.load("rune")

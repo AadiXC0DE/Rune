@@ -17,6 +17,12 @@ VERIFIED = False
 QUALITY = "balanced"
 
 
+def wall_paths():
+    """What the wall has to show besides the program itself: a clone that runs from source."""
+    repo = os.environ.get("BENCH_SUTRA_REPO")
+    return [repo] if repo and not shutil.which("sutra") else []
+
+
 def find_bin():
     found = shutil.which("sutra")
     if found:

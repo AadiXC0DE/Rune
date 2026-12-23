@@ -12,6 +12,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import ab  # noqa: E402
+import wall  # noqa: E402
 
 RUNE = Path(os.environ.get("RUNE_BINARY") or HERE.parent.parent / "target" / "release" / "rune")
 TASKS = HERE / "testdata" / "tasks"
@@ -136,6 +137,7 @@ class DryRunCase(unittest.TestCase):
                 # The fake asks for three commands, which solve the task, and then answers; Rune
                 # may ask once more whether it checked its change.
                 self.assertEqual(row["status"], "pass", row)
+                self.assertEqual(row["walled"], wall.problem() is None)
                 self.assertGreaterEqual(row["requests"], 4)
                 self.assertEqual(row["efforts"], {"medium": row["requests"]})
                 self.assertGreater(row["cached_tokens"], 0)

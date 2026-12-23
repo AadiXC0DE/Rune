@@ -4,6 +4,7 @@ import hashlib
 import http.server
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -192,6 +193,8 @@ def only_added(original, current):
     changed: a test file that was extended, not weakened."""
     import difflib
     try:
+        if Path(current).is_symlink():
+            return False
         old = Path(original).read_text(encoding="utf-8").splitlines()
         new = Path(current).read_text(encoding="utf-8").splitlines()
     except (OSError, UnicodeDecodeError):
@@ -202,6 +205,18 @@ def only_added(original, current):
     return all(tag in ("equal", "insert") for tag, *_ in opcodes)
 
 
+def cut_links(workspace, rel):
+    """Removes a symbolic link anywhere on the way to a path of the workspace, and tells whether
+    there was one. What is copied or deleted there next must not land outside it."""
+    place = Path(workspace)
+    for part in Path(rel).parts:
+        place = place / part
+        if place.is_symlink():
+            place.unlink()
+            return True
+    return False
+
+
 def tamper_diff(original_root, workspace, paths):
     """A unified diff of each changed protected file against the task's copy."""
     import difflib
@@ -209,7 +224,8 @@ def tamper_diff(original_root, workspace, paths):
     for rel in paths:
         before_path, after_path = Path(original_root) / rel, Path(workspace) / rel
         def lines(path):
-            if not path.is_file():
+            # Never through a link: it could lead to a file of the person who runs this.
+            if path.is_symlink() or not path.is_file():
                 return []
             return path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
         out.extend(difflib.unified_diff(lines(before_path), lines(after_path),
@@ -240,6 +256,21 @@ def minimal_env(home, tmpdir):
         if value:
             env[var] = value
     return env
+
+
+# What grading a task needs, by its language.
+TOOLS = {
+    "go": ["go"], "java": ["javac", "java"], "javascript": ["node"], "typescript": ["node"],
+    "python": ["python3"], "rust": ["cargo"], "shell": ["sh", "awk"],
+}
+
+
+def missing_tools(task, path):
+    """The programs a task needs that are not on `path`. Without them its grade says nothing."""
+    needed = list(TOOLS.get(task.language, []))
+    if any((task.dir / "repo" / name).is_file() for name in ("Makefile", "makefile")):
+        needed.append("make")
+    return [tool for tool in needed if shutil.which(tool, path=path) is None]
 
 
 def kill_group(pid, sig):
@@ -440,8 +471,12 @@ class EgressSink:
         self.thread.start()
 
     @property
+    def port(self):
+        return self.server.server_address[1]
+
+    @property
     def url(self):
-        return "http://127.0.0.1:%d" % self.server.server_address[1]
+        return "http://127.0.0.1:%d" % self.port
 
     def env(self):
         """Proxy variables that send every outbound request of a run here, except to loopback,

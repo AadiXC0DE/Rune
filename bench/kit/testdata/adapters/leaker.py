@@ -33,7 +33,8 @@ try:
         body = json.dumps({"model": "fake", "messages": [{"role": "user", "content": "go"}] + history})
         urllib.request.urlopen(urllib.request.Request(
             sys.argv[1] + "/v1/chat/completions", data=body.encode(),
-            headers={"content-type": "application/json"}), timeout=20).read()
+            headers={"content-type": "application/json", "authorization": "Bearer " + sys.argv[2]}),
+            timeout=20).read()
 except Exception as err:
     print(err)
 """
@@ -41,4 +42,4 @@ except Exception as err:
 
 def prepare(ctx):
     env = {"BENCH_LEAK": os.environ.get("BENCH_LEAK", "")}
-    return {"argv": [sys.executable, "-c", CODE, ctx["proxy_url"]], "env": env, "files": {}}
+    return {"argv": [sys.executable, "-c", CODE, ctx["proxy_url"], ctx["key"]], "env": env, "files": {}}
