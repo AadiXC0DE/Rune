@@ -24,6 +24,7 @@ use rune_tools::contract::ExecutionContext;
 use rune_tools::registry::Registry;
 
 use super::calls::Calls;
+use super::context_meter::Meter;
 use super::plan_block::PlanBlock;
 use super::screen::{LiveSink, Screen};
 use super::stream::{ReasoningMode, Stream};
@@ -180,7 +181,7 @@ pub(super) fn compaction_fixture() -> (SessionHost, History, rune_net::provider:
     let tokens = request_estimate(&host, &plan, None)
         .expect("estimate")
         .input_tokens;
-    host.context_limit.store(
+    host.meter.limit.store(
         tokens.saturating_mul(100).saturating_div(60),
         std::sync::atomic::Ordering::Relaxed,
     );
@@ -298,7 +299,7 @@ pub(super) fn test_host() -> SessionHost {
         events: Arc::new(Mutex::new(Vec::new())),
         goal_judge: std::sync::atomic::AtomicBool::new(false),
         provider_retry: Mutex::new(None),
-        context_used: std::sync::atomic::AtomicU64::new(0),
+        meter: Meter::new(0, None, rune_net::catalog::DEFAULT_CONTEXT_WINDOW),
         prices: crate::spend::PriceBook::new(
             &Settings::default(),
             &Paths::resolve(Some("/nonexistent/rune-test"), None, None, None, None),
@@ -309,8 +310,6 @@ pub(super) fn test_host() -> SessionHost {
         network: std::sync::atomic::AtomicBool::new(false),
         network_asked: std::sync::atomic::AtomicBool::new(false),
         output_limit: std::sync::atomic::AtomicU64::new(0),
-        context_source: Mutex::new(None),
-        context_limit: std::sync::atomic::AtomicU64::new(rune_net::catalog::DEFAULT_CONTEXT_WINDOW),
         theme: Mutex::new(Theme::no_color()),
         theme_name: Mutex::new("auto".to_owned()),
         session_id: Mutex::new("sessiontest1".to_owned()),

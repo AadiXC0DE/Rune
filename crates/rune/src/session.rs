@@ -45,6 +45,7 @@ use crate::context_watch;
 use crate::parts::{self, Parts, Place};
 use crate::session_log::{self, Recorder};
 use calls::{Calls, HeldRow, Running, edit_hunks, hyperlinks_enabled};
+use context_meter::{Meter, context_view};
 use plan_block::{PLAN_PIN_MIN_HEIGHT, PlanBlock, accessible_plan, plan_progress, plan_rows};
 use screen::{
     LiveSink, LockedSink, RowKind, Screen, flush_lines, supports_progress, sync_layout,
@@ -58,6 +59,7 @@ use text::{
 
 mod aside;
 mod calls;
+mod context_meter;
 mod go_on;
 mod hosts;
 mod model_picker;
@@ -322,8 +324,7 @@ struct SessionHost {
     events: Arc<Mutex<Vec<Event>>>,
     /// The pending or active retry, drawn only through the live footer.
     provider_retry: Mutex<Option<ProviderRetry>>,
-    /// Largest observed conversation size, estimated when usage is unavailable.
-    context_used: std::sync::atomic::AtomicU64,
+    meter: Meter,
     /// Largest answer the current model produces, or zero when unknown.
     output_limit: std::sync::atomic::AtomicU64,
     /// What the provider's models cost.
@@ -339,13 +340,6 @@ struct SessionHost {
     /// Set once the session has asked to allow the network after a command
     /// failed without it, so it never asks twice.
     network_asked: std::sync::atomic::AtomicBool,
-    /// Present while the meter uses an estimate rather than provider usage.
-    context_source: Mutex<Option<&'static str>>,
-    /// Size of the context window, zero when the provider stated none.
-    ///
-    /// Atomic because choosing another model mid-session changes the window the
-    /// status line is measured against, and the status line only has `&self`.
-    context_limit: std::sync::atomic::AtomicU64,
     /// Theme the status line is drawn with.
     theme: Mutex<Theme>,
     /// The theme name in force, as the user wrote it.
@@ -793,10 +787,7 @@ impl Host for SessionHost {
     }
 
     fn context_window(&self) -> Option<u64> {
-        Some(
-            self.context_limit
-                .load(std::sync::atomic::Ordering::Relaxed),
-        )
+        Some(self.meter.limit.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     fn fast_mode(&self) -> bool {
@@ -825,9 +816,10 @@ impl Host for SessionHost {
         self.tool_images.hydrate(plan);
         self.check_spend()?;
         let estimate = request_estimate(self, plan, history.anchor())?;
-        if self.context_used.load(std::sync::atomic::Ordering::Relaxed) == 0
+        if self.meter.used.load(std::sync::atomic::Ordering::Relaxed) == 0
             || self
-                .context_source
+                .meter
+                .source
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .is_some()
@@ -849,8 +841,7 @@ impl Host for SessionHost {
         let window = served.as_ref().map_or_else(
             || {
                 rune_agent::compaction::Window(
-                    self.context_limit
-                        .load(std::sync::atomic::Ordering::Relaxed),
+                    self.meter.limit.load(std::sync::atomic::Ordering::Relaxed),
                 )
             },
             rune_agent::compaction::ServedWindow::to_fit,
@@ -2359,7 +2350,8 @@ impl SessionHost {
         self.vision
             .store(false, std::sync::atomic::Ordering::Relaxed);
         if let Some(window) = context_window.filter(|window| *window > 0) {
-            self.context_limit
+            self.meter
+                .limit
                 .store(window, std::sync::atomic::Ordering::Relaxed);
         }
         // Unlike the window, an unknown ceiling is reset: a ceiling left over
@@ -2375,7 +2367,7 @@ impl SessionHost {
     fn leave_model(&self) {
         let model = self.model_name();
         // Nothing was sent yet, so nothing has to fit.
-        if model.is_empty() || self.context_used.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        if model.is_empty() || self.meter.used.load(std::sync::atomic::Ordering::Relaxed) == 0 {
             return;
         }
         lock_value(&self.earlier).get_or_insert_with(|| rune_agent::earlier::Earlier {
@@ -2483,7 +2475,8 @@ impl SessionHost {
             return;
         }
         if let Some(window) = reported.filter(|window| *window > 0) {
-            self.context_limit
+            self.meter
+                .limit
                 .store(window, std::sync::atomic::Ordering::Relaxed);
         }
     }
@@ -2504,14 +2497,13 @@ impl SessionHost {
             workspace: &self.workspace,
             terminal: self.caps.summary(),
             depth: self.depth,
-            context_used: self.context_used.load(std::sync::atomic::Ordering::Relaxed),
+            context_used: self.meter.used.load(std::sync::atomic::Ordering::Relaxed),
             context_source: *self
-                .context_source
+                .meter
+                .source
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
-            context_limit: self
-                .context_limit
-                .load(std::sync::atomic::Ordering::Relaxed),
+            context_limit: self.meter.limit.load(std::sync::atomic::Ordering::Relaxed),
             totals: self
                 .totals
                 .lock()
@@ -2906,85 +2898,6 @@ impl SessionHost {
         Ok(report)
     }
 
-    /// Records how large the conversation has become.
-    ///
-    /// Takes the largest reading rather than summing them. Each turn resends
-    /// the whole conversation, so an input count already includes every earlier
-    /// turn: adding them counts the same history once per turn, which is what
-    /// made a session appear to fill its window several times over.
-    fn record_context_size(&self, used: u64) {
-        if used == 0 {
-            return;
-        }
-        let mut source = self
-            .context_source
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if source.take().is_some() {
-            // The first live reading supersedes the resume estimate, even when
-            // the saved per-turn usage overestimated a multi-request turn.
-            self.context_used
-                .store(used, std::sync::atomic::Ordering::Relaxed);
-        } else {
-            self.context_used
-                .fetch_max(used, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-
-    /// Labels byte-derived readings separately from observed provider usage.
-    fn record_context_estimate(&self, used: u64) {
-        let mut source = self
-            .context_source
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.context_used
-            .store(used, std::sync::atomic::Ordering::Relaxed);
-        *source = Some("request bytes");
-    }
-
-    /// Estimates the current conversation, including instructions and tools.
-    fn estimate_context(&self, history: &History) -> Result<()> {
-        let mut plan = rune_net::provider::RequestPlan::new(self.model());
-        plan.instructions = self.instructions();
-        plan.messages = history.to_messages();
-        plan.tools = self.tools();
-        plan.tool_choice = if plan.tools.is_empty() {
-            rune_net::provider::ToolChoice::None
-        } else {
-            rune_net::provider::ToolChoice::Auto
-        };
-        plan.parallel_tool_calls = self
-            .limits
-            .get(rune_core::budget::LimitName::ParallelToolCalls)
-            .value()
-            != Some(1);
-        plan.effort = Host::effort(self);
-        plan.fast_mode = self.fast_mode;
-        plan.provider_order.clone_from(&self.provider_order);
-        plan.provider_strict = self.provider_strict;
-        self.record_context_estimate(request_estimate(self, &plan, history.anchor())?.input_tokens);
-        Ok(())
-    }
-
-    /// Missing counts stay estimates; explicit zero usage is still a report.
-    fn record_context_usage(
-        &self,
-        history: &History,
-        usage: &rune_net::stream::Usage,
-    ) -> Result<()> {
-        if let (Some(input), Some(output)) = (usage.input_tokens, usage.output_tokens) {
-            let used = input.saturating_add(output);
-            if used == 0 {
-                self.forget_context();
-            } else {
-                self.record_context_size(used);
-            }
-            Ok(())
-        } else {
-            self.estimate_context(history)
-        }
-    }
-
     /// Captures new turns before compaction can remove them from model context.
     fn capture_history(&self, history: &History) {
         let start = self
@@ -2998,16 +2911,6 @@ impl SessionHost {
         self.transcript_history_len
             .store(history.len(), std::sync::atomic::Ordering::Relaxed);
         *lock_value(&self.results) = Some(history.result_store().clone());
-    }
-
-    /// Forgets the context reading, for a conversation that has been replaced.
-    fn forget_context(&self) {
-        *self
-            .context_source
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        self.context_used
-            .store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Returns the identifier of the session now running.
@@ -3205,14 +3108,13 @@ impl SessionHost {
             planning: self.planning.load(std::sync::atomic::Ordering::Relaxed),
             unsandboxed: self.unsandboxed,
             workspace: self.workspace.clone(),
-            context_used: self.context_used.load(std::sync::atomic::Ordering::Relaxed),
+            context_used: self.meter.used.load(std::sync::atomic::Ordering::Relaxed),
             context_source: *self
-                .context_source
+                .meter
+                .source
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
-            context_limit: self
-                .context_limit
-                .load(std::sync::atomic::Ordering::Relaxed),
+            context_limit: self.meter.limit.load(std::sync::atomic::Ordering::Relaxed),
             session_id: self
                 .session_id
                 .lock()
@@ -3843,7 +3745,11 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         events: Arc::new(Mutex::new(Vec::new())),
         goal_judge: std::sync::atomic::AtomicBool::new(false),
         provider_retry: Mutex::new(None),
-        context_used: std::sync::atomic::AtomicU64::new(initial_context),
+        meter: Meter::new(
+            initial_context,
+            context_source,
+            model_limits.context_window.unwrap_or_default(),
+        ),
         prices,
         vision: std::sync::atomic::AtomicBool::new(false),
         tool_images: crate::attachments::ToolImages::default(),
@@ -3858,10 +3764,6 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         ),
         output_limit: std::sync::atomic::AtomicU64::new(
             model_limits.max_output.unwrap_or_default(),
-        ),
-        context_source: Mutex::new(context_source),
-        context_limit: std::sync::atomic::AtomicU64::new(
-            model_limits.context_window.unwrap_or_default(),
         ),
         theme: Mutex::new(theme),
         theme_name: Mutex::new(settings.theme.clone().unwrap_or_else(|| "auto".to_owned())),
@@ -10017,10 +9919,7 @@ fn request_estimate(
     rune_agent::compaction::request_estimate(
         host.dialect.as_ref(),
         plan,
-        rune_agent::compaction::Window(
-            host.context_limit
-                .load(std::sync::atomic::Ordering::Relaxed),
-        ),
+        rune_agent::compaction::Window(host.meter.limit.load(std::sync::atomic::Ordering::Relaxed)),
         anchor,
     )
 }
@@ -11203,220 +11102,6 @@ fn render_cost(info: &SessionInfo<'_>) -> String {
         }
     }
     out.trim_end().to_owned()
-}
-
-/// Builds the `/context` rows for the request the next turn would send.
-fn context_view(host: &SessionHost, history: &History) -> Result<Vec<String>> {
-    if history.is_empty() {
-        return Ok(vec!["no request has been sent yet".to_owned()]);
-    }
-    let mut copy = history.clone();
-    let plan = turn::request_plan(host, &mut copy);
-    let window = host.context_window().unwrap_or(0);
-    let breakdown = rune_agent::tokens::context_breakdown(
-        host.dialect(),
-        &plan,
-        Host::instruction_sizes(host),
-        history.anchor(),
-        rune_agent::tokens::ceiling(window, &host.limits),
-    )?;
-    Ok(render_context(
-        &breakdown,
-        host.width(),
-        &host.theme(),
-        host.depth,
-        host.ascii,
-    ))
-}
-
-/// Letter that marks each context part where colour is not available.
-fn context_letter(part: &str) -> char {
-    match part {
-        "base_prompt" => 'b',
-        "tool_schemas" => 's',
-        "skill_catalog" => 'k',
-        "project_instructions" => 'p',
-        "repository_map" => 'm',
-        "user_messages" => 'u',
-        "assistant_text" => 'a',
-        "reasoning" => 'r',
-        "tool_results" => 't',
-        "checkpoint" => 'c',
-        _ => 'o',
-    }
-}
-
-/// Colour slot of each context part in the bar.
-const fn context_slot(letter: char) -> Slot {
-    match letter {
-        'b' => Slot::Accent,
-        's' => Slot::Function,
-        'k' => Slot::Keyword,
-        'p' => Slot::Heading,
-        'm' => Slot::Number,
-        'u' => Slot::UserRail,
-        'a' => Slot::Fg,
-        'r' => Slot::Comment,
-        't' => Slot::String,
-        'c' => Slot::Warning,
-        _ => Slot::Dim,
-    }
-}
-
-/// Label of a context part in the listing.
-fn context_label(part: &str) -> String {
-    part.replace('_', " ")
-}
-
-/// Splits `cells` bar cells between the parts by their share of `ceiling`.
-///
-/// A part too small for one cell goes to `other`. The parts' cells and the
-/// free cells always add up to `cells`.
-fn context_cells(
-    parts: &BTreeMap<&'static str, u64>,
-    ceiling: u64,
-    cells: usize,
-) -> (Vec<(char, usize)>, usize) {
-    let share = |tokens: u64| -> usize {
-        let scaled = u128::from(tokens)
-            .saturating_mul(cells as u128)
-            .saturating_add(u128::from(ceiling / 2))
-            .checked_div(u128::from(ceiling.max(1)))
-            .unwrap_or(0);
-        usize::try_from(scaled).unwrap_or(usize::MAX)
-    };
-    let mut other = parts.get("other").copied().unwrap_or(0);
-    let mut drawn = Vec::new();
-    for (part, tokens) in parts {
-        if *part == "other" || *tokens == 0 {
-            continue;
-        }
-        let count = share(*tokens);
-        if count == 0 {
-            other = other.saturating_add(*tokens);
-        } else {
-            drawn.push((context_letter(part), count));
-        }
-    }
-    let other_cells = share(other);
-    if other_cells > 0 {
-        drawn.push(('o', other_cells));
-    }
-    // Rounding may overshoot a full window: trim the largest parts first.
-    let mut used: usize = drawn.iter().map(|(_, count)| *count).sum();
-    while used > cells {
-        let Some(largest) = drawn.iter_mut().max_by_key(|(_, count)| *count) else {
-            break;
-        };
-        largest.1 = largest.1.saturating_sub(1);
-        used = used.saturating_sub(1);
-    }
-    drawn.retain(|(_, count)| *count > 0);
-    (drawn, cells.saturating_sub(used))
-}
-
-/// Renders the `/context` view: a bar, the totals, and one row per part.
-fn render_context(
-    breakdown: &rune_agent::tokens::ContextBreakdown,
-    width: u16,
-    theme: &Theme,
-    depth: ColorDepth,
-    ascii: bool,
-) -> Vec<String> {
-    let reset = rune_term::engine::Style::RESET;
-    let letters = depth == ColorDepth::Ansi16 || depth == ColorDepth::None;
-    let total = breakdown.total_tokens;
-    let estimated = if breakdown.anchored {
-        ""
-    } else {
-        " (estimated)"
-    };
-    let mut rows = Vec::new();
-    match breakdown.ceiling_tokens {
-        Some(ceiling) => {
-            let cells = usize::from(width.saturating_sub(2)).min(60);
-            let (drawn, free) = context_cells(&breakdown.parts, ceiling, cells);
-            let mut bar = String::new();
-            for (letter, count) in drawn {
-                let mark = if letters {
-                    letter.to_string()
-                } else if ascii {
-                    "#".to_owned()
-                } else {
-                    "\u{2588}".to_owned()
-                };
-                let _ = write!(
-                    bar,
-                    "{}{}{reset}",
-                    theme.sgr(context_slot(letter), depth),
-                    mark.repeat(count)
-                );
-            }
-            let gap = if ascii || letters { "." } else { "\u{2591}" };
-            let _ = write!(
-                bar,
-                "{}{}{reset}",
-                theme.sgr(Slot::Dim, depth),
-                gap.repeat(free)
-            );
-            rows.push(bar);
-            let percent = total.saturating_mul(100).checked_div(ceiling).unwrap_or(0);
-            rows.push(format!(
-                "{} of {} tokens ({percent}%){estimated} \u{b7} compaction at {} \u{b7} {} free",
-                footer::format_tokens(total),
-                footer::format_tokens(ceiling),
-                footer::format_tokens(ceiling),
-                footer::format_tokens(breakdown.free_tokens.unwrap_or(0))
-            ));
-        }
-        None => rows.push(format!(
-            "{} tokens{estimated}, window size unknown",
-            footer::format_tokens(total)
-        )),
-    }
-    let mut parts: Vec<(&&str, &u64)> = breakdown
-        .parts
-        .iter()
-        .filter(|(_, tokens)| **tokens > 0)
-        .collect();
-    parts.sort_by(|left, right| right.1.cmp(left.1).then(left.0.cmp(right.0)));
-    let percent_of = |tokens: u64| {
-        if total == 0 {
-            0.0
-        } else {
-            #[allow(clippy::cast_precision_loss)]
-            let share = tokens as f64 * 100.0 / total as f64;
-            share
-        }
-    };
-    for (part, tokens) in parts {
-        let letter = context_letter(part);
-        let mark = if letters {
-            letter.to_string()
-        } else if ascii {
-            "#".to_owned()
-        } else {
-            "\u{2588}".to_owned()
-        };
-        rows.push(format!(
-            "{}{mark}{reset} {:<20} {:>8} {:>5.1}%",
-            theme.sgr(context_slot(letter), depth),
-            context_label(part),
-            tokens,
-            percent_of(*tokens)
-        ));
-        if **part == *"tool_results" {
-            let mut tools: Vec<(&String, &u64)> = breakdown.tool_results.iter().collect();
-            tools.sort_by(|left, right| right.1.cmp(left.1).then(left.0.cmp(right.0)));
-            for (tool, tokens) in tools.into_iter().take(5) {
-                rows.push(format!(
-                    "    {tool:<20} {tokens:>8} {:>5.1}%",
-                    percent_of(*tokens)
-                ));
-            }
-        }
-    }
-    rows
 }
 
 /// Lists the status row fields, or turns one on or off for this session.
@@ -13743,9 +13428,10 @@ fn adopt_session(
     let (used, source) = lock_value(recorder).resumed_context();
     host.forget_context();
     if source.is_some() {
-        host.context_used
+        host.meter
+            .used
             .store(used, std::sync::atomic::Ordering::Relaxed);
-        *lock_value(&host.context_source) = source;
+        *lock_value(&host.meter.source) = source;
     } else {
         host.estimate_context(history)?;
     }
@@ -18426,119 +18112,6 @@ mod tests {
     }
 
     #[test]
-    fn live_usage_supersedes_the_resume_estimate_and_new_clears_its_source() {
-        let host = test_host();
-        host.context_used
-            .store(1234, std::sync::atomic::Ordering::Relaxed);
-        *host.context_source.lock().expect("source") = Some("saved usage");
-        assert!(host.status_line(120).contains("ctx ~1.2k (saved usage)"));
-        assert!(render_status(&host.info("p", "e")).contains("saved usage (estimate)"));
-        host.record_context_size(0);
-        assert!(host.status_line(120).contains("saved usage"));
-        host.record_context_size(1000);
-        let info = host.info("p", "e");
-        assert_eq!(info.context_used, 1000);
-        assert_eq!(info.context_source, None);
-        assert!(!host.status_line(120).contains("saved usage"));
-        *host.context_source.lock().expect("source") = Some("history bytes");
-        host.forget_context();
-        let info = host.info("p", "e");
-        assert_eq!(info.context_used, 0);
-        assert_eq!(info.context_source, None);
-    }
-
-    #[test]
-    fn missing_or_partial_usage_is_estimated_and_explicit_zero_is_reported() {
-        use rune_net::stream::Usage;
-
-        let host = test_host();
-        let mut history = History::new();
-        host.estimate_context(&history).expect("initial estimate");
-        let initial = host.info("p", "e");
-        assert!(initial.context_used > 0);
-        assert_eq!(initial.context_source, Some("request bytes"));
-        assert!(render_status(&initial).contains("request bytes (estimate)"));
-        assert!(host.status_line(120).contains("(request bytes)"));
-
-        history.push_user("fixture question");
-        history.push_assistant(vec![rune_net::message::ContentPart::Text {
-            text: "fixture answer".to_owned(),
-        }]);
-        let reported = Usage {
-            input_tokens: Some(1234),
-            output_tokens: Some(66),
-            ..Usage::default()
-        };
-        host.record_context_usage(&history, &reported)
-            .expect("usage");
-        assert_eq!(host.info("p", "e").context_used, 1300);
-        assert!(render_status(&host.info("p", "e")).contains("context source provider-reported"));
-        assert!(host.status_line(120).contains("(provider-reported)"));
-
-        for usage in [
-            Usage::default(),
-            Usage {
-                input_tokens: Some(1234),
-                ..Usage::default()
-            },
-            Usage {
-                output_tokens: Some(66),
-                ..Usage::default()
-            },
-        ] {
-            host.record_context_usage(&history, &usage)
-                .expect("estimate");
-            let info = host.info("p", "e");
-            assert!(info.context_used > initial.context_used);
-            assert_eq!(info.context_source, Some("request bytes"));
-            assert!(!host.status_line(120).contains("provider-reported"));
-        }
-        host.record_context_usage(
-            &history,
-            &Usage {
-                input_tokens: Some(0),
-                output_tokens: Some(0),
-                ..Usage::default()
-            },
-        )
-        .expect("zero report");
-        assert_eq!(host.info("p", "e").context_used, 0);
-        assert_eq!(host.info("p", "e").context_source, None);
-        assert!(host.status_line(120).contains("(provider-reported)"));
-    }
-
-    #[test]
-    fn context_usage_is_the_size_of_the_conversation_not_a_running_sum() {
-        // Every turn resends the whole conversation, so an input count already
-        // contains the earlier turns. Summing them counts the same history once
-        // per turn, which is what made a session appear to fill its window
-        // several times over.
-        let host = test_host();
-        host.record_context_size(8_000);
-        host.record_context_size(8_400);
-        host.record_context_size(8_900);
-        assert_eq!(
-            host.context_used.load(std::sync::atomic::Ordering::Relaxed),
-            8_900,
-            "the readings were summed rather than taken as a high-water mark"
-        );
-    }
-
-    #[test]
-    fn a_shrinking_reading_never_lowers_the_reported_size() {
-        // A turn that reports fewer input tokens than the last is not the
-        // conversation getting smaller; taking the smaller value would hide the
-        // history that is still being sent.
-        let host = test_host();
-        host.record_context_size(9_000);
-        host.record_context_size(7_000);
-        assert_eq!(
-            host.context_used.load(std::sync::atomic::Ordering::Relaxed),
-            9_000
-        );
-    }
-
-    #[test]
     fn a_declared_model_window_is_used_and_an_undeclared_one_is_unknown() {
         // A model that accepts a million tokens must not be budgeted against a
         // hundred and twenty-eight thousand, which reports a nearly empty
@@ -18804,14 +18377,12 @@ mod tests {
         // anything has been said.
         let host = test_host();
         assert_eq!(
-            host.context_limit
-                .load(std::sync::atomic::Ordering::Relaxed),
+            host.meter.limit.load(std::sync::atomic::Ordering::Relaxed),
             rune_net::catalog::DEFAULT_CONTEXT_WINDOW
         );
         host.adopt_context_window(Some(1_000_000), false);
         assert_eq!(
-            host.context_limit
-                .load(std::sync::atomic::Ordering::Relaxed),
+            host.meter.limit.load(std::sync::atomic::Ordering::Relaxed),
             1_000_000
         );
     }
@@ -18822,13 +18393,10 @@ mod tests {
         // and an endpoint may advertise a figure that counts only part of the
         // conversation, so their choice wins.
         let host = test_host();
-        let before = host
-            .context_limit
-            .load(std::sync::atomic::Ordering::Relaxed);
+        let before = host.meter.limit.load(std::sync::atomic::Ordering::Relaxed);
         host.adopt_context_window(Some(9_999_999), true);
         assert_eq!(
-            host.context_limit
-                .load(std::sync::atomic::Ordering::Relaxed),
+            host.meter.limit.load(std::sync::atomic::Ordering::Relaxed),
             before
         );
     }
@@ -18836,14 +18404,11 @@ mod tests {
     #[test]
     fn an_absent_or_zero_reported_window_leaves_the_limit_alone() {
         let host = test_host();
-        let before = host
-            .context_limit
-            .load(std::sync::atomic::Ordering::Relaxed);
+        let before = host.meter.limit.load(std::sync::atomic::Ordering::Relaxed);
         host.adopt_context_window(None, false);
         host.adopt_context_window(Some(0), false);
         assert_eq!(
-            host.context_limit
-                .load(std::sync::atomic::Ordering::Relaxed),
+            host.meter.limit.load(std::sync::atomic::Ordering::Relaxed),
             before
         );
     }
@@ -18854,26 +18419,21 @@ mod tests {
         // smaller one is, but inventing one is worse, so an unknown window is
         // left as it stands.
         let host = test_host();
-        let before = host
-            .context_limit
-            .load(std::sync::atomic::Ordering::Relaxed);
+        let before = host.meter.limit.load(std::sync::atomic::Ordering::Relaxed);
         host.set_model("small", None, None);
         assert_eq!(
-            host.context_limit
-                .load(std::sync::atomic::Ordering::Relaxed),
+            host.meter.limit.load(std::sync::atomic::Ordering::Relaxed),
             before
         );
         host.set_model("large", Some(1_000_000), None);
         assert_eq!(
-            host.context_limit
-                .load(std::sync::atomic::Ordering::Relaxed),
+            host.meter.limit.load(std::sync::atomic::Ordering::Relaxed),
             1_000_000
         );
         // A zero means nothing is known, not a window of nothing.
         host.set_model("zero", Some(0), None);
         assert_eq!(
-            host.context_limit
-                .load(std::sync::atomic::Ordering::Relaxed),
+            host.meter.limit.load(std::sync::atomic::Ordering::Relaxed),
             1_000_000
         );
     }
@@ -19372,100 +18932,6 @@ mod tests {
             ),
             "{rendered}"
         );
-    }
-
-    fn parts(entries: &[(&'static str, u64)]) -> BTreeMap<&'static str, u64> {
-        rune_agent::tokens::CONTEXT_PARTS
-            .iter()
-            .map(|key| (*key, 0))
-            .chain(entries.iter().copied())
-            .collect()
-    }
-
-    fn breakdown(
-        entries: &[(&'static str, u64)],
-        ceiling: Option<u64>,
-    ) -> rune_agent::tokens::ContextBreakdown {
-        let parts = parts(entries);
-        let total = parts.values().sum();
-        rune_agent::tokens::ContextBreakdown {
-            total_tokens: total,
-            anchored: true,
-            ceiling_tokens: ceiling,
-            free_tokens: ceiling.map(|ceiling: u64| ceiling.saturating_sub(total)),
-            parts,
-            tool_results: std::iter::once(("read_file".to_owned(), 300)).collect(),
-        }
-    }
-
-    #[test]
-    fn context_bar_cells_sum_to_the_width() {
-        for width in [12_u16, 40, 80, 200] {
-            let cells = usize::from(width.saturating_sub(2)).min(60);
-            let shares = parts(&[
-                ("base_prompt", 333),
-                ("tool_schemas", 2_000),
-                ("tool_results", 4_100),
-            ]);
-            let (drawn, free) = context_cells(&shares, 10_000, cells);
-            let used: usize = drawn.iter().map(|(_, count)| *count).sum();
-            assert_eq!(used + free, cells, "{width}");
-        }
-        // A request over the ceiling still fills the bar exactly.
-        let (drawn, free) = context_cells(&parts(&[("tool_results", 30_000)]), 10_000, 40);
-        assert_eq!(
-            drawn.iter().map(|(_, count)| *count).sum::<usize>() + free,
-            40
-        );
-    }
-
-    #[test]
-    fn small_parts_merge_into_other() {
-        let shares = parts(&[("tool_results", 9_000), ("reasoning", 40)]);
-        let (drawn, _) = context_cells(&shares, 10_000, 38);
-        assert!(drawn.iter().all(|(letter, _)| *letter != 'r'), "{drawn:?}");
-        assert!(drawn.iter().any(|(letter, _)| *letter == 't'), "{drawn:?}");
-    }
-
-    #[test]
-    fn ansi16_bar_uses_letters() {
-        let view = render_context(
-            &breakdown(
-                &[("tool_schemas", 2_000), ("tool_results", 4_000)],
-                Some(10_000),
-            ),
-            40,
-            &Theme::dark(),
-            ColorDepth::Ansi16,
-            false,
-        );
-        let mut grid = rune_term::Grid::new(80, 2).expect("grid");
-        grid.feed(view[0].as_bytes()).expect("bar");
-        let plain = grid.row_text(0);
-        assert!(plain.contains("sss") && plain.contains("ttt"), "{plain}");
-        assert!(!plain.contains('\u{2588}'), "{plain}");
-        assert_eq!(plain.chars().count(), 38, "{plain}");
-        assert!(
-            view[1].starts_with("6.0k of 10.0k tokens (60%)"),
-            "{}",
-            view[1]
-        );
-        let tools = view
-            .iter()
-            .position(|row| row.contains("tool results"))
-            .expect("row");
-        assert!(
-            view[tools + 1].trim_start().starts_with("read_file"),
-            "{view:?}"
-        );
-        let unknown = render_context(
-            &breakdown(&[("tool_results", 10)], None),
-            40,
-            &Theme::dark(),
-            ColorDepth::Ansi16,
-            false,
-        );
-        assert_eq!(unknown[0], "10 tokens, window size unknown");
     }
 
     #[test]
@@ -20817,7 +20283,8 @@ mod tests {
         plan.instructions = "preserve the current task".to_owned();
         plan.tools = inventory::advertisement(&host.registry);
         plan.max_output_tokens = Some(128);
-        host.context_limit
+        host.meter
+            .limit
             .store(10_000, std::sync::atomic::Ordering::Relaxed);
         let estimate = request_estimate(&host, &plan, None).expect("estimate");
         assert!(estimate.input_tokens > estimate.capacity);
@@ -20907,7 +20374,7 @@ mod tests {
             if overhead != "tail" {
                 assert!(retained_tokens > tail_tokens);
             }
-            host.context_limit.store(
+            host.meter.limit.store(
                 retained_tokens - 1 + 128,
                 std::sync::atomic::Ordering::Relaxed,
             );
@@ -20932,7 +20399,8 @@ mod tests {
         let mut history = History::new();
         history.push_user("large prompt ".repeat(1000));
         plan.messages = history.to_messages();
-        host.context_limit
+        host.meter
+            .limit
             .store(1000, std::sync::atomic::Ordering::Relaxed);
         assert!(rune_agent::compaction::plan(&history, &host.limits).is_none());
         let before = history.to_messages();
@@ -20951,7 +20419,8 @@ mod tests {
     #[test]
     fn below_the_trigger_no_summary_request_is_sent() {
         let (host, mut history, mut plan) = compaction_fixture();
-        host.context_limit
+        host.meter
+            .limit
             .store(100_000, std::sync::atomic::Ordering::Relaxed);
         let fetch = SummaryFixture::new("unused");
         let before = history.to_messages();
@@ -21017,7 +20486,8 @@ mod tests {
     fn compaction_estimates_include_instructions_tools_and_dialect_output_reserve() {
         let mut host = test_host();
         host.dialect = Box::new(rune_net::anthropic::Anthropic);
-        host.context_limit
+        host.meter
+            .limit
             .store(20_000, std::sync::atomic::Ordering::Relaxed);
         let mut plan = rune_net::provider::RequestPlan::new(host.model());
         plan.messages = rune_net::transport::one_shot_messages("hello");

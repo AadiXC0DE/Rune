@@ -166,9 +166,7 @@ impl Models {
                 source.offer_default(&config.paths);
             }
         }
-        let window = host
-            .context_limit
-            .load(std::sync::atomic::Ordering::Relaxed);
+        let window = host.meter.limit.load(std::sync::atomic::Ordering::Relaxed);
         Self {
             sources,
             used: connections.used().to_vec(),
@@ -746,7 +744,7 @@ fn switch_note(host: &SessionHost, models: &Models, highlighted: Option<&Row>) -
 
 /// How much a model that has not seen the conversation has to read.
 fn conversation_size(host: &SessionHost) -> String {
-    let used = host.context_used.load(std::sync::atomic::Ordering::Relaxed);
+    let used = host.meter.used.load(std::sync::atomic::Ordering::Relaxed);
     format!("about {} tokens", footer::format_tokens(used))
 }
 

@@ -127,7 +127,7 @@ pub(super) fn prepare(
             plan.sampling = Sampling::default();
         }
     }
-    let window = host.context_limit.load(Ordering::Relaxed);
+    let window = host.meter.limit.load(Ordering::Relaxed);
     let needed = request_estimate(host, &plan, None)?
         .input_tokens
         .saturating_add(ANSWER_TOKENS);

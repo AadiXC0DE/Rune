@@ -226,7 +226,8 @@ pub(super) fn arrive(live: &mut Live, to: Destination) -> Result<()> {
     let model = settings.model.clone();
     let paths = &live.config.paths;
     let limits = crate::model_limits::resolve(&settings, paths, &model, listed.as_ref());
-    host.context_limit
+    host.meter
+        .limit
         .store(limits.context_window.unwrap_or_default(), Ordering::Relaxed);
     host.output_limit
         .store(limits.max_output.unwrap_or_default(), Ordering::Relaxed);
