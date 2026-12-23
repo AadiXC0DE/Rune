@@ -687,6 +687,22 @@ pub fn write_private_bytes(path: &Utf8Path, bytes: &[u8]) -> Result<()> {
 /// Closing it releases the lock, including after a process exits. The file must
 /// remain on disk so waiting writers all lock the same inode.
 pub fn lock_private(path: &Utf8Path) -> Result<std::fs::File> {
+    let file = open_lock(path)?;
+    file.lock()?;
+    Ok(file)
+}
+
+/// [`lock_private`], or `None` at once when another handle holds the lock.
+pub fn try_lock_private(path: &Utf8Path) -> Result<Option<std::fs::File>> {
+    let file = open_lock(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
+fn open_lock(path: &Utf8Path) -> Result<std::fs::File> {
     verify_replacement_target(path)?;
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
@@ -694,7 +710,6 @@ pub fn lock_private(path: &Utf8Path) -> Result<std::fs::File> {
     let file = options.open(path)?;
     verify_replacement_target(path)?;
     verify_mode(path, &file.metadata()?, FILE_MODE)?;
-    file.lock()?;
     Ok(file)
 }
 

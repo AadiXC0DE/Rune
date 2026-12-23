@@ -1217,7 +1217,8 @@ the caret; Enter submits the whole prompt. Not every terminal reports Shift-Ente
 `/terminal-setup` configures yours, or says how. Draft newlines appear on separate rows and reach
 the provider as newline characters. Left and Right move across line breaks;
 the terminal caret follows the line being edited. Long lines scroll horizontally
-and tall drafts scroll vertically to keep the caret visible.
+and tall drafts scroll vertically to keep the caret visible. An unsent draft of a session
+that ends without leaving, as in a crash, comes back in the next one opened in that folder.
 
 At the idle prompt, Tab completes the workspace path at the caret. A unique
 match is inserted immediately; multiple matches open a menu where Up/Down

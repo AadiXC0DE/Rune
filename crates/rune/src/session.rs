@@ -5634,10 +5634,10 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     crate::provider_setup::refresh_catalog_in_background(&config.settings, &config.paths);
 
     // A draft a session in this workspace could not send comes back.
-    let draft_path = crate::draft::path(&config.paths, &config.workspace);
     let restored_notice = if keyed && !config.accessible {
-        *lock_value(&host.autosave) = Some(crate::draft::Autosave::new(draft_path.clone()));
-        crate::draft::take(&draft_path).map(|text| {
+        let (place, left) = crate::draft::open(&config.paths, &config.workspace);
+        *lock_value(&host.autosave) = place;
+        left.map(|text| {
             if reader.line().is_empty() {
                 reader.replace(&text);
             }
@@ -10361,7 +10361,7 @@ fn await_submission(
         // even when no further key arrives.
         if let Some(due) = lock_value(&host.autosave)
             .as_mut()
-            .and_then(|autosave| autosave.due_in(reader.line()))
+            .and_then(|autosave| autosave.due_in(&reader.expanded_line()))
         {
             wait = Some(wait.map_or(due, |wait| wait.min(due)));
         }
@@ -10380,7 +10380,7 @@ fn await_submission(
                 flash = None;
             }
             if let Some(autosave) = lock_value(&host.autosave).as_mut() {
-                autosave.observe(reader.line());
+                autosave.observe(&reader.expanded_line());
             }
             continue;
         };
@@ -10486,7 +10486,7 @@ fn await_submission(
         if key == KeyAction::Suspend {
             // A stopped session is often killed; its draft is kept first.
             if let Some(autosave) = lock_value(&host.autosave).as_mut() {
-                autosave.flush(reader.line());
+                autosave.flush(&reader.expanded_line());
             }
             suspend_session(host, out)?;
             continue;
@@ -10524,7 +10524,7 @@ fn await_submission(
             continue;
         }
         if let Some(autosave) = lock_value(&host.autosave).as_mut() {
-            autosave.observe(reader.line());
+            autosave.observe(&reader.expanded_line());
         }
         let had_draft = !reader.line().is_empty();
         let images = draft_images(reader);

@@ -377,6 +377,58 @@ fn a_large_paste_becomes_a_chip() {
     assert_eq!(fixture.provider.request_count(), 0, "the paste was sent");
 }
 
+/// Waits until a draft that holds `text` is saved.
+fn saved_draft(fixture: &Fixture, text: &str) {
+    let started = std::time::Instant::now();
+    loop {
+        let drafts = std::fs::read_dir(fixture.path("state").join("drafts"));
+        let found = drafts.into_iter().flatten().flatten().any(|entry| {
+            std::fs::read_to_string(entry.path()).is_ok_and(|draft| draft.contains(text))
+        });
+        if found {
+            return;
+        }
+        assert!(started.elapsed() < WAIT, "{text:?} was not saved");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn a_draft_stays_with_its_session_and_comes_back_with_what_was_pasted() {
+    let fixture = Fixture::new(Vec::new());
+    let mut first = fixture.spawn(&[], 100, 30);
+    expect_screen(&mut first, "session ");
+    first.write(b"see ").expect("type");
+    expect_screen(&mut first, "> see");
+    std::thread::sleep(Duration::from_millis(300));
+    let pasted = (1..=40).fold(String::new(), |mut pasted, line| {
+        let _ = write!(pasted, "pasted line {line}\r");
+        pasted
+    });
+    first.write(pasted.as_bytes()).expect("paste");
+    expect_screen(&mut first, "[pasted #1:");
+    saved_draft(&fixture, "pasted line 40");
+
+    // A second session in the folder has nothing to do with that draft.
+    let mut second = fixture.spawn(&[], 100, 30);
+    let screen = second
+        .wait_until("an empty prompt", WAIT, |screen| {
+            screen.contains("session ") && prompt_rows(screen) == [">"]
+        })
+        .unwrap_or_else(|message| panic!("{message}"));
+    assert!(!screen.contains("restored the unsent draft"), "{screen}");
+    second.write(b"another").expect("type");
+    saved_draft(&fixture, "another");
+    saved_draft(&fixture, "pasted line 40");
+
+    // The first ends without leaving, as when its window is closed.
+    drop(first);
+    let mut third = fixture.spawn(&[], 100, 50);
+    let screen = expect_screen(&mut third, "restored the unsent draft");
+    assert!(!screen.contains("[pasted #1"), "{screen}");
+    expect_screen(&mut third, "pasted line 40");
+}
+
 #[test]
 fn resize_redraws_without_garbage() {
     let fixture = Fixture::new(Vec::new());
