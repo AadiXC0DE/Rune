@@ -494,6 +494,8 @@ struct State {
     /// Turns whose start snapshot was not ready when a change began.
     late: BTreeSet<u64>,
     latest: Option<CheckpointRecord>,
+    /// Whether a snapshot was asked for, rather than only the preparation.
+    asked: bool,
     /// Jobs sent and jobs finished, so a restore can wait for the queue to drain.
     sent: u64,
     done: u64,
@@ -568,7 +570,8 @@ pub fn taken_notice(commit: &str, command: &str, session: &str) -> String {
 
 /// Takes snapshots on one background thread, in the order asked.
 pub struct Checkpoints {
-    sender: Option<Sender<Job>>,
+    /// None asks only that the store is brought up to date.
+    sender: Option<Sender<Option<Job>>>,
     shared: Arc<Shared>,
     worker: Option<JoinHandle<()>>,
     shadow: Arc<Mutex<Shadow>>,
@@ -606,7 +609,7 @@ impl Checkpoints {
             }),
             ready: Condvar::new(),
         });
-        let (sender, receiver) = mpsc::channel::<Job>();
+        let (sender, receiver) = mpsc::channel::<Option<Job>>();
         let worker_shared = Arc::clone(&shared);
         let shadow = Arc::new(Mutex::new(shadow));
         let worker_shadow = Arc::clone(&shadow);
@@ -622,8 +625,12 @@ impl Checkpoints {
                     }
                     let shadow = worker_shadow.lock().unwrap_or_else(PoisonError::into_inner);
                     let session = worker_shared.lock().session.clone();
-                    let mut outcome = take(&shadow, &session, &worker_record, &worker_shared, &job);
-                    if outcome.is_ok() && job.boundary == Boundary::End && !capped {
+                    let mut outcome = match &job {
+                        Some(job) => take(&shadow, &session, &worker_record, &worker_shared, job),
+                        None => shadow.stage().map(|_| ()),
+                    };
+                    let ends = job.is_some_and(|job| job.boundary == Boundary::End);
+                    if outcome.is_ok() && ends && !capped {
                         capped = true;
                         outcome = shadow.enforce_cap(&session, STORE_CAP);
                     }
@@ -752,6 +759,12 @@ impl Checkpoints {
         Ok(Some((request, report)))
     }
 
+    /// Starts storing the project in the background, before any turn needs it.
+    /// The first time that reads every file git does not hold already.
+    pub fn prepare(&self) {
+        self.queue(None);
+    }
+
     /// Queues the start snapshot of `turn`.
     pub fn turn_started(&self, turn: u64) {
         self.shared.lock().requested = turn;
@@ -868,9 +881,14 @@ impl Checkpoints {
     }
 
     fn send(&self, turn: u64, boundary: Boundary) {
+        self.queue(Some(Job { turn, boundary }));
+    }
+
+    fn queue(&self, job: Option<Job>) {
         if let Some(sender) = &self.sender {
             let mut state = self.shared.lock();
-            if sender.send(Job { turn, boundary }).is_ok() {
+            state.asked |= job.is_some();
+            if sender.send(job).is_ok() {
                 state.sent = state.sent.saturating_add(1);
             }
         }
@@ -878,9 +896,13 @@ impl Checkpoints {
 }
 
 impl Drop for Checkpoints {
-    /// Waits for the queued snapshots, so the end of the last turn is kept.
+    /// Waits for the queued snapshots, so the end of the last turn is kept. When
+    /// there was no turn nothing is lost, so whoever leaves again does not wait.
     fn drop(&mut self) {
         self.sender.take();
+        if !self.shared.lock().asked {
+            return;
+        }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -1288,5 +1310,37 @@ mod tests {
             "{notices:?}"
         );
         assert!(recorded(&fixture, &id).is_empty());
+    }
+
+    #[test]
+    fn a_store_is_filled_before_a_turn_asks_and_nobody_waits_for_it_to_leave() {
+        if !git_present() {
+            return;
+        }
+        let fixture = fixture();
+        let shadow = open(&fixture);
+        let index = shadow.git_dir().join("rune-index");
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&events);
+        let checkpoints = Checkpoints::start(
+            shadow,
+            "s1".to_owned(),
+            Arc::new(move |event| {
+                recorded.lock().expect("events").push(event);
+                Ok(())
+            }),
+            Arc::new(|_| {}),
+        );
+        checkpoints.prepare();
+        assert!(checkpoints.wait_idle(Duration::from_secs(60)));
+        assert!(index.exists());
+        assert!(events.lock().expect("events").is_empty());
+        assert_eq!(checkpoints.timeline().current(), None);
+        // With the store held by someone else, the next one cannot finish.
+        let held = rune_core::paths::lock_private(&index.with_file_name("rune-lock"))
+            .expect("the store's lock");
+        checkpoints.prepare();
+        drop(checkpoints);
+        drop(held);
     }
 }

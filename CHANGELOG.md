@@ -145,6 +145,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Changed
 
+- The first checkpoint of a large project is much faster: what git tracks is taken over
+  from the project's repository, read only, and the rest is stored in one pack. A
+  session starts it as it opens. A home folder or a whole drive gets none.
 - One list of private files is kept to everywhere: the permission rules, the safety
   reviewer, the search and diff tools, checkpoints and the command sandbox. The sandbox
   now also hides `~/.npmrc`, `~/.pypirc`, Cargo credentials, `~/.vault-token`,
@@ -296,6 +299,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - A subagent follows the instruction files of the folders it works in, sees images it
   reads, reads several files at once, and waits for a slow or failing provider as long
   as the run that started it.
+- A first checkpoint that took over 30 seconds failed and left a lock behind that made
+  every later one fail, so nothing could be undone in that project.
 - On Windows, closing an MCP server took about two seconds.
 - A session started with `--offline`, `--network` or a limit on the command line lost
   it when the first start connected a provider.

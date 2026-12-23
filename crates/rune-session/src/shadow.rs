@@ -14,6 +14,8 @@ use rune_core::private_files::{Below, PrivateFiles};
 use rune_exec::session::{Input, POLL_INTERVAL, Process};
 use sha2::{Digest as _, Sha256};
 
+mod first;
+
 /// Directory under the state root that holds one shadow per workspace.
 const CHECKPOINTS_DIR: &str = "checkpoints";
 /// File in a shadow naming the workspace it belongs to.
@@ -22,6 +24,11 @@ const WORKSPACE_FILE: &str = "rune-workspace";
 const LARGE_FILE_BYTES: u64 = 2_097_152;
 /// Deadline of one git command.
 const DEFAULT_DEADLINE: Duration = Duration::from_secs(30);
+/// Deadline of a git command that reads or stores files, which takes as long as
+/// there are many. Whoever waits for a snapshot has a limit of their own.
+const WRITE_DEADLINE: Duration = Duration::from_secs(600);
+/// File in a store that whoever changes its index or packs holds a lock on.
+const LOCK_FILE: &str = "rune-lock";
 /// Most output kept from one git command.
 const MAX_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
 /// Deadline of the garbage collection that follows a removed session.
@@ -141,6 +148,22 @@ impl Shadow {
         if git_root(&workspace).is_none() || !git_available(&workspace) {
             return Ok(None);
         }
+        let home = paths::home_directory()
+            .is_some_and(|home| rune_policy::trust::canonical_workspace(&home) == workspace);
+        if home || workspace.parent().is_none() {
+            return Err(RuneError::new(
+                ErrorCode::Unsupported,
+                format!(
+                    "{} is not kept, since that would copy everything in it; start in the \
+                     folder of a project",
+                    if home {
+                        "a home folder"
+                    } else {
+                        "a whole drive"
+                    }
+                ),
+            ));
+        }
         let shadow = Self::at(paths, workspace);
         let marker = shadow.git_dir.join(WORKSPACE_FILE);
         match std::fs::read_to_string(&marker) {
@@ -210,9 +233,28 @@ impl Shadow {
             ("commit.gpgsign", "false"),
             ("maintenance.auto", "false"),
         ];
+        // Written at once: a command for each takes a third of a second on Windows.
+        let config = self.git_dir.join("config");
+        // Without what `init` wrote of the same names: a name set twice cannot be
+        // changed by one command later.
+        let mut text: String = std::fs::read_to_string(&config)?
+            .split_inclusive('\n')
+            .filter(|line| {
+                let name = line.split('=').next().unwrap_or_default().trim();
+                !settings.iter().any(|(key, _)| {
+                    key.split_once('.')
+                        .is_some_and(|(_, own)| own.eq_ignore_ascii_case(name))
+                })
+            })
+            .collect();
         for (key, value) in settings {
-            self.git(&["config", key, value], DEFAULT_DEADLINE)?;
+            let Some((section, name)) = key.split_once('.') else {
+                continue;
+            };
+            let value = value.replace('\\', "\\\\").replace('"', "\\\"");
+            let _ = writeln!(text, "[{section}]\n\t{name} = \"{value}\"");
         }
+        paths::write_private(&config, &text)?;
         paths::write_private(
             &self.git_dir.join(WORKSPACE_FILE),
             &format!("{}\n", self.workspace),
@@ -227,7 +269,19 @@ impl Shadow {
     }
 
     /// Writes the working tree into the shadow index and returns its tree and skipped files.
+    ///
+    /// The first time, what git already tracks is taken over from the project's
+    /// repository, which is only read.
     pub fn stage(&self) -> Result<(String, Vec<String>)> {
+        let lock = self.lock();
+        if lock.is_some() {
+            // Whoever holds the lock is the only one, so this is from a git
+            // command that was ended half way, and it would refuse every later one.
+            let _ = std::fs::remove_file(format!("{}.lock", self.index));
+        }
+        if !self.index.exists() {
+            self.seed();
+        }
         // A private file is never copied into the store, nor kept there from
         // before it was called private.
         let private = self.private_files().relative().to_vec();
@@ -244,9 +298,10 @@ impl Shadow {
         self.write_excludes(&base, &private)?;
         let listed = self.snapshot_git(
             &["ls-files", "-z", "--others", "--exclude-standard"],
-            DEFAULT_DEADLINE,
+            WRITE_DEADLINE,
         )?;
         let mut skipped = Vec::new();
+        let mut unknown = Vec::new();
         for path in listed
             .split(|byte| *byte == 0)
             .filter(|path| !path.is_empty())
@@ -256,15 +311,24 @@ impl Shadow {
                 .is_ok_and(|meta| meta.len() > LARGE_FILE_BYTES);
             if large {
                 skipped.push(path);
+            } else {
+                unknown.push(path);
             }
         }
         skipped.sort();
         if !skipped.is_empty() {
             self.write_excludes(&base, &[private, skipped.clone()].concat())?;
         }
-        self.snapshot_git(&["add", "-A", "--", "."], DEFAULT_DEADLINE)?;
-        let tree = trimmed(&self.snapshot_git(&["write-tree"], DEFAULT_DEADLINE)?);
+        self.import(&unknown)?;
+        self.snapshot_git(&["add", "-A", "--", "."], WRITE_DEADLINE)?;
+        let tree = trimmed(&self.snapshot_git(&["write-tree"], WRITE_DEADLINE)?);
         Ok((tree, skipped))
+    }
+
+    /// Waits for whoever else changes this store's index or packs. None on a file
+    /// system without locks, where git's own have to do.
+    fn lock(&self) -> Option<std::fs::File> {
+        paths::lock_private(&self.git_dir.join(LOCK_FILE)).ok()
     }
 
     /// The user's private files in the workspace, which no snapshot holds.
@@ -557,6 +621,8 @@ impl Shadow {
         if self.size() <= cap {
             return Ok(());
         }
+        // What another session is storing right now belongs to no checkpoint yet.
+        let _lock = self.lock();
         let listed = self.git(
             &[
                 "for-each-ref",
@@ -606,8 +672,8 @@ impl Shadow {
 
     /// The workspace repository's own exclude rules, when it has any.
     fn base_excludes(&self) -> String {
-        git_root(&self.workspace)
-            .and_then(|root| std::fs::read(root.join(".git").join("info").join("exclude")).ok())
+        rune_core::git_index::Repository::find(&self.workspace)
+            .and_then(|found| std::fs::read(found.common.join("info").join("exclude")).ok())
             .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
             .unwrap_or_default()
     }
@@ -633,10 +699,39 @@ impl Shadow {
 
     /// Runs a git command of a snapshot, which also reads the exclude file.
     fn snapshot_git(&self, args: &[&str], timeout: Duration) -> GitResult {
+        self.snapshot_git_with(args, None, None, timeout)
+    }
+
+    /// [`Self::snapshot_git`] with a folder of objects lent to it, and with what
+    /// writes the input it reads.
+    fn snapshot_git_with(
+        &self,
+        args: &[&str],
+        objects: Option<&Utf8Path>,
+        feed: Option<&Feed<'_>>,
+        timeout: Duration,
+    ) -> GitResult {
         let excludes = format!("core.excludesFile={}", self.exclude);
         let mut arguments = vec!["-c", excludes.as_str()];
         arguments.extend_from_slice(args);
-        self.git_status(&arguments, args.first().copied().unwrap_or("git"), timeout)
+        let name = args
+            .iter()
+            .skip_while(|arg| **arg == "-c" || arg.contains('='));
+        let mut environment = environment(Some(&self.index));
+        if let Some(objects) = objects {
+            environment.insert(
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES".to_owned(),
+                objects.to_string(),
+            );
+        }
+        run_git_named(
+            &self.argv(&arguments),
+            name.copied().next().unwrap_or("git"),
+            &self.work_tree,
+            &environment,
+            timeout,
+            feed,
+        )
     }
 
     /// Runs git against the shadow and the workspace.
@@ -647,6 +742,18 @@ impl Shadow {
 
     /// Runs git against the shadow and the workspace, keeping the exit code of a failure.
     fn git_status(&self, args: &[&str], name: &str, timeout: Duration) -> GitResult {
+        run_git_named(
+            &self.argv(args),
+            name,
+            &self.work_tree,
+            &environment(Some(&self.index)),
+            timeout,
+            None,
+        )
+    }
+
+    /// The arguments of a git command on the shadow and the workspace.
+    fn argv(&self, args: &[&str]) -> Vec<String> {
         let hooks = format!("core.hooksPath={}", self.hooks_dir());
         let mut argv = vec![
             format!("--git-dir={}", self.git_dir),
@@ -661,13 +768,7 @@ impl Shadow {
             format!("core.sharedRepository={PRIVATE_SHARING}"),
         ];
         argv.extend(args.iter().map(|arg| (*arg).to_owned()));
-        run_git_named(
-            &argv,
-            name,
-            &self.work_tree,
-            &environment(Some(&self.index)),
-            timeout,
-        )
+        argv
     }
 
     fn hooks_dir(&self) -> Utf8PathBuf {
@@ -893,8 +994,11 @@ fn run_git(
     timeout: Duration,
 ) -> Result<Vec<u8>> {
     let name = args.first().map_or("git", String::as_str).to_owned();
-    run_git_named(args, &name, cwd, environment, timeout).map_err(|failure| failure.error)
+    run_git_named(args, &name, cwd, environment, timeout, None).map_err(|failure| failure.error)
 }
+
+/// Writes what a git command reads.
+type Feed<'a> = dyn Fn(&Process) -> Result<()> + 'a;
 
 /// Runs git under a deadline and returns its standard output.
 fn run_git_named(
@@ -903,6 +1007,7 @@ fn run_git_named(
     cwd: &Utf8Path,
     environment: &BTreeMap<String, String>,
     timeout: Duration,
+    feed: Option<&Feed<'_>>,
 ) -> GitResult {
     let mut argv = vec!["git".to_owned()];
     argv.extend_from_slice(args);
@@ -912,9 +1017,18 @@ fn run_git_named(
         Some(cwd.as_std_path()),
         MAX_OUTPUT_BYTES,
         environment,
-        Input::Closed,
+        if feed.is_some() {
+            Input::Piped
+        } else {
+            Input::Closed
+        },
     )
     .map_err(RuneError::from)?;
+    if let Some(feed) = feed {
+        // A git that ended early says why itself, below.
+        let _ = feed(&process);
+        process.close_input();
+    }
     let exit = loop {
         if let Some(exit) = process.exit() {
             break exit;

@@ -15,6 +15,7 @@ pub mod config;
 pub mod error;
 pub mod experiment;
 pub mod frontmatter;
+pub mod git_index;
 pub mod id;
 pub mod paths;
 pub mod private_files;

@@ -17,23 +17,25 @@ use serde_json::{Value, json};
 /// What every file of the fixture holds.
 const NEEDLE: &str = "needle";
 
-/// A home directory that is itself the project, as a repository of dotfiles is,
-/// with one file at each private location.
-struct Home {
+/// A project with a home directory in it, and one file at each private location.
+struct Fixture {
     dir: tempfile::TempDir,
-    /// The private files, relative to the home directory.
+    /// The home directory.
+    home: PathBuf,
+    /// The private files, relative to the project.
     private: Vec<String>,
 }
 
-impl Home {
+impl Fixture {
     fn new() -> Self {
         let dir = tempfile::tempdir().expect("directory");
-        let work = dir.path().join("home");
+        let work = dir.path().join("work");
         let private: Vec<String> = HOME_DIRECTORIES
             .iter()
-            .chain(&["vault", "deploy/secrets"])
-            .map(|folder| format!("{folder}/inside"))
-            .chain(HOME_FILES.iter().map(|&file| file.to_owned()))
+            .chain(&["vault"])
+            .map(|folder| format!("home/{folder}/inside"))
+            .chain(HOME_FILES.iter().map(|file| format!("home/{file}")))
+            .chain(["deploy/secrets/inside".to_owned()])
             .collect();
         for name in private.iter().map(String::as_str).chain(["plain.txt"]) {
             let path = work.join(name);
@@ -50,13 +52,17 @@ impl Home {
         )
         .expect("config");
         private_mode(&dir.path().join("config.toml"), 0o600);
-        let home = Self { dir, private };
+        let home = Self {
+            dir,
+            home: work.join("home"),
+            private,
+        };
         home.git(&["init", "-q"]);
         home
     }
 
     fn work(&self) -> PathBuf {
-        self.dir.path().join("home")
+        self.dir.path().join("work")
     }
 
     fn git(&self, args: &[&str]) -> String {
@@ -81,7 +87,7 @@ impl Home {
         Command::new(env!("CARGO_BIN_EXE_rune"))
             .isolated_env()
             .with_external_programs()
-            .env("HOME", self.work())
+            .env("HOME", &self.home)
             .env("RUNE_HOME", root.join("state"))
             .env("XDG_CONFIG_HOME", root.join("config"))
             .env("XDG_DATA_HOME", root.join("data"))
@@ -155,7 +161,7 @@ fn result<'a>(requests: &'a [Value], id: &str) -> &'a str {
 
 #[test]
 fn a_search_and_a_diff_pass_private_files_over_and_a_checkpoint_leaves_them_out() {
-    let home = Home::new();
+    let home = Fixture::new();
     // Tracked, so that only the list keeps them out of a diff.
     home.git(&["add", "-A"]);
     home.git(&["commit", "-qm", "all"]);
@@ -209,7 +215,7 @@ fn a_search_and_a_diff_pass_private_files_over_and_a_checkpoint_leaves_them_out(
 
 #[test]
 fn reading_any_private_file_is_asked_about_and_the_reviewer_is_told() {
-    let home = Home::new();
+    let home = Fixture::new();
     let keys = home.dir.path().join("state/credentials.json");
     let mut targets: Vec<String> = home.private.clone();
     targets.push(keys.display().to_string());
@@ -254,7 +260,7 @@ fn reading_any_private_file_is_asked_about_and_the_reviewer_is_told() {
 
 #[test]
 fn the_sandbox_hides_every_location_on_the_list() {
-    let home = Home::new();
+    let home = Fixture::new();
     let output = home.rune("http://127.0.0.1:9/v1", &["sandbox", "explain", "--json"]);
     let report: Value = serde_json::from_slice(&output.stdout).expect("a report");
     let hidden: Vec<PathBuf> = report["protected_paths"]
@@ -272,4 +278,19 @@ fn the_sandbox_hides_every_location_on_the_list() {
             "{name} is visible: {hidden:?}"
         );
     }
+}
+
+#[test]
+fn a_home_folder_is_not_copied_into_a_checkpoint() {
+    let mut home = Fixture::new();
+    home.home = home.work();
+    let command = json!({ "action": "run", "command": "rm plain.txt" });
+    let requests = home.ask(&[("shell", command)], false);
+    assert!(home.work().join("plain.txt").exists());
+    assert!(
+        result(&requests, "c0").contains("no checkpoint can be made here"),
+        "{}",
+        result(&requests, "c0")
+    );
+    assert!(!home.dir.path().join("state/checkpoints").exists());
 }

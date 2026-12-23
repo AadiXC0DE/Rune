@@ -1577,6 +1577,12 @@ changed or deleted. Outside one, what commands change is not tracked.
 `--turn <n>`, or to one checkpoint with `--checkpoint <id>`, the id Rune prints when
 it takes one in the middle of a turn.
 
+A session starts its first checkpoint as it opens. What git tracks is taken over from
+the project's own repository, which is only read: the objects the checkpoint needs are
+copied into Rune's store, so a later `git gc` takes nothing from it. Files git does not
+track are read and stored once, which takes longer the more there are. A home folder or
+a whole drive gets no checkpoints, since that would copy everything in it.
+
 When the provider refuses a request on policy grounds, the session says so, with the
 category if the provider named one, and opens the model list. After you pick a model it
 asks whether to send that one the same request, unchanged. Leave the list and Enter on

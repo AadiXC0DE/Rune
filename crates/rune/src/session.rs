@@ -5044,6 +5044,9 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         &recorder,
         &checkpoint_notices,
     );
+    if let Some(checkpoints) = &checkpoints {
+        checkpoints.prepare();
+    }
     // Without a repository the edit pre-images are kept on disk instead, so
     // `/undo` still works after a restart.
     // A resumed session can undo the turns it ran before, so its timeline is

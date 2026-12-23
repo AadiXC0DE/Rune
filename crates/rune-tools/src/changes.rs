@@ -70,6 +70,7 @@ mod native {
 
     use camino::{Utf8Path, Utf8PathBuf};
     use ignore::gitignore::{Gitignore, GitignoreBuilder};
+    use rune_core::git_index::{self, Repository};
     use sha1::Sha1;
     use sha2::{Digest as _, Sha256};
 
@@ -449,7 +450,7 @@ mod native {
             changes.rewritten.sort_unstable();
             self.files = Some(after);
             if let Some(repository) = &self.repository
-                && self.index.as_ref().map(|index| index.stamp) != repository.index_stamp()
+                && self.index.as_ref().map(|index| index.stamp) != index_stamp(repository)
             {
                 self.index = Index::read(repository);
             }
@@ -904,51 +905,10 @@ mod native {
         std::fs::read(path).ok()
     }
 
-    /// Where a workspace's repository keeps its files.
-    #[derive(Debug)]
-    struct Repository {
-        /// The top of the work tree.
-        root: Utf8PathBuf,
-        /// The workspace below it, with a trailing slash unless it is the top.
-        prefix: String,
-        /// The work tree's own git directory, which holds the index.
-        directory: Utf8PathBuf,
-        /// The directory all work trees of the repository share.
-        common: Utf8PathBuf,
-    }
-
-    impl Repository {
-        fn find(workspace: &Utf8Path) -> Option<Self> {
-            let root = workspace
-                .ancestors()
-                .find(|directory| directory.join(".git").exists())?;
-            let git = root.join(".git");
-            let directory = if git.is_dir() {
-                git
-            } else {
-                let text = std::fs::read_to_string(&git).ok()?;
-                root.join(text.strip_prefix("gitdir:")?.trim())
-            };
-            let common = std::fs::read_to_string(directory.join("commondir"))
-                .map_or_else(|_| directory.clone(), |text| directory.join(text.trim()));
-            let below = workspace.strip_prefix(root).ok()?.as_str();
-            Some(Self {
-                prefix: if below.is_empty() {
-                    String::new()
-                } else {
-                    format!("{}/", below.replace('\\', "/"))
-                },
-                root: root.to_owned(),
-                directory,
-                common,
-            })
-        }
-
-        /// The index file's length and time, which every write to it changes.
-        fn index_stamp(&self) -> Option<(u64, (u64, u32))> {
-            let metadata = std::fs::metadata(self.directory.join("index")).ok()?;
-            Some((metadata.len(), since_epoch(metadata.modified().ok()?)))
-        }
+    /// The index file's length and time, which every write to it changes.
+    fn index_stamp(repository: &Repository) -> Option<(u64, (u64, u32))> {
+        let metadata = std::fs::metadata(repository.directory.join("index")).ok()?;
+        Some((metadata.len(), since_epoch(metadata.modified().ok()?)))
     }
 
     /// The tracked files below the workspace, as git's index records them.
@@ -1023,26 +983,31 @@ mod native {
         /// Reads a repository's index. None when it has none or uses a form
         /// this does not read, in which case nothing is vouched for.
         fn read(repository: &Repository) -> Option<Self> {
-            let stamp = repository.index_stamp()?;
+            let stamp = index_stamp(repository)?;
             let bytes = std::fs::read(repository.directory.join("index")).ok()?;
             // The object format is recorded elsewhere; only the right width
             // makes every entry readable.
-            let entries = parse(&bytes, 20).or_else(|| parse(&bytes, 32))?;
+            let entries = git_index::parse(&bytes, 20).or_else(|| git_index::parse(&bytes, 32))?;
             let mut index = Self {
                 files: HashMap::with_capacity(entries.len()),
                 directories: HashSet::new(),
                 stamp,
             };
-            for (path, mode, entry) in entries {
-                let Some(path) = path.strip_prefix(&repository.prefix) else {
+            for tracked in entries {
+                let Some(path) = tracked.path.strip_prefix(&repository.prefix) else {
                     continue;
                 };
-                if mode == SUBMODULE {
+                if tracked.mode() == git_index::SUBMODULE {
                     index.add_directories(path);
                     index.directories.insert(path.to_owned());
                     continue;
                 }
                 index.add_directories(path);
+                let entry = Entry {
+                    modified: tracked.modified(),
+                    len: tracked.len(),
+                    id: tracked.id.clone(),
+                };
                 index.files.insert(path.to_owned(), entry);
             }
             Some(index)
@@ -1058,96 +1023,6 @@ mod native {
                 rest = directory;
             }
         }
-    }
-
-    /// Mode of an entry that is another repository's commit.
-    const SUBMODULE: u32 = 0o160_000;
-    /// Modes an index entry can have: files, links, submodules and, in a
-    /// sparse index, whole directories.
-    const MODES: &[u32] = &[0o100_644, 0o100_755, 0o120_000, SUBMODULE, 0o040_000];
-
-    /// Reads the entries of an index file of versions 2 to 4.
-    fn parse(bytes: &[u8], id_len: usize) -> Option<Vec<(String, u32, Entry)>> {
-        let word = |at: usize| -> Option<u32> {
-            let bytes = bytes.get(at..at.checked_add(4)?)?;
-            Some(u32::from_be_bytes(bytes.try_into().ok()?))
-        };
-        if bytes.get(..4)? != b"DIRC" {
-            return None;
-        }
-        let version = word(4)?;
-        if !(2..=4).contains(&version) {
-            return None;
-        }
-        let count = usize::try_from(word(8)?).ok()?;
-        let mut entries = Vec::with_capacity(count.min(bytes.len() / 62));
-        let mut at = 12_usize;
-        let mut path: Vec<u8> = Vec::new();
-        for _ in 0..count {
-            let start = at;
-            let mode = word(at.checked_add(24)?)?;
-            if !MODES.contains(&mode) {
-                return None;
-            }
-            let entry = Entry {
-                modified: (
-                    u64::from(word(at.checked_add(8)?)?),
-                    word(at.checked_add(12)?)?,
-                ),
-                len: word(at.checked_add(36)?)?,
-                id: {
-                    let from = at.checked_add(40)?;
-                    bytes.get(from..from.checked_add(id_len)?)?.to_vec()
-                },
-            };
-            at = at.checked_add(40)?.checked_add(id_len)?;
-            let flags = *bytes.get(at)?;
-            // Bit 0x4000 of the flags says that two more bytes follow.
-            at = at.checked_add(if version >= 3 && flags & 0x40 != 0 {
-                4
-            } else {
-                2
-            })?;
-            if version == 4 {
-                // The path shares a start with the one before it.
-                let (cut, read) = varint(bytes.get(at..)?)?;
-                at = at.checked_add(read)?;
-                path.truncate(path.len().checked_sub(cut)?);
-            } else {
-                path.clear();
-            }
-            let name = bytes.get(at..)?;
-            let end = name.iter().position(|byte| *byte == 0)?;
-            path.extend_from_slice(name.get(..end)?);
-            at = at.checked_add(end)?;
-            if version == 4 {
-                at = at.checked_add(1)?;
-            } else {
-                // One to eight zeros round the entry up to eight bytes.
-                let used = at.checked_sub(start)?;
-                at = at.checked_add(8_usize.checked_sub(used % 8)?)?;
-            }
-            entries.push((String::from_utf8_lossy(&path).into_owned(), mode, entry));
-        }
-        // A split index keeps most of its entries in another file.
-        let extensions = bytes.get(at..)?;
-        if extensions.get(..4) == Some(b"link") {
-            return None;
-        }
-        (extensions.len() >= id_len).then_some(entries)
-    }
-
-    /// Reads the variable-width number of a version 4 entry, and its width.
-    fn varint(bytes: &[u8]) -> Option<(usize, usize)> {
-        let mut value = 0_usize;
-        for (at, byte) in bytes.iter().enumerate().take(5) {
-            value = value.checked_shl(7)? | usize::from(byte & 0x7f);
-            if byte & 0x80 == 0 {
-                return Some((value, at.saturating_add(1)));
-            }
-            value = value.checked_add(1)?;
-        }
-        None
     }
 
     #[cfg(test)]
