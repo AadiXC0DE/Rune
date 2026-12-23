@@ -129,7 +129,8 @@ impl ChildCopy {
              you started, uncommitted work included. Change files only there and name them by \
              relative paths. When you finish, the files you changed are brought back to {} \
              together, so do not copy anything there yourself. Files git ignores, such as \
-             installed packages and build output, are not in the copy and do not come back.",
+             installed packages and build output, and private files of the user are not in the \
+             copy and do not come back.",
             self.place.workspace, self.place.project
         );
         if !self.copy.left_out().is_empty() {

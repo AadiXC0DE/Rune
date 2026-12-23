@@ -60,6 +60,37 @@ pub fn configure(added: &[String], exposed: &[String]) {
     *CONFIGURED.lock().unwrap_or_else(PoisonError::into_inner) = (added.to_vec(), exposed.to_vec());
 }
 
+/// Working copies of projects, each with the folder it stands for.
+static COPIES: Mutex<Vec<(Utf8PathBuf, Utf8PathBuf)>> = Mutex::new(Vec::new());
+
+/// Notes that `copy` holds a copy of `project`. What is private in the project
+/// is then private at the same place in the copy, and stays so in the project
+/// for whoever works in the copy.
+pub fn copy_made(copy: &Utf8Path, project: &Utf8Path) {
+    let mut copies = COPIES.lock().unwrap_or_else(PoisonError::into_inner);
+    copies.retain(|(known, _)| known != copy);
+    copies.push((copy.to_owned(), project.to_owned()));
+}
+
+/// Notes that `copy` is gone.
+pub fn copy_gone(copy: &Utf8Path) {
+    COPIES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .retain(|(known, _)| known != copy);
+}
+
+/// The project `workspace` is a copy of.
+fn copied_from(workspace: &Utf8Path) -> Option<Utf8PathBuf> {
+    let workspace = key(workspace);
+    COPIES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .find(|(copy, _)| key(copy) == workspace)
+        .map(|(_, project)| project.clone())
+}
+
 /// One private location.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Location {
@@ -121,9 +152,32 @@ impl PrivateFiles {
     }
 
     /// Every private location, for a project at `workspace`: an addition that is
-    /// neither absolute nor under `~` is a path in the project.
+    /// neither absolute nor under `~` is a path in the project. For a copy of a
+    /// project these are the ones of the project, and each that lies in it once
+    /// more at its place in the copy.
     #[must_use]
     pub fn locations(&self, workspace: &Utf8Path) -> Vec<Location> {
+        let Some(project) = copied_from(workspace) else {
+            return self.locations_in(workspace);
+        };
+        let mut found = self.locations_in(&project);
+        let root = key(&project);
+        let inside: Vec<Location> = found
+            .iter()
+            .filter_map(|location| {
+                let path = key(&location.path);
+                let relative = rest_of(&path, &root).filter(|rest| !rest.is_empty())?;
+                Some(Location {
+                    path: workspace.join(relative),
+                    ..location.clone()
+                })
+            })
+            .collect();
+        found.extend(inside);
+        found
+    }
+
+    fn locations_in(&self, workspace: &Utf8Path) -> Vec<Location> {
         let mut found = Vec::new();
         if let Some(home) = &self.home {
             for (names, directory) in [(HOME_DIRECTORIES, true), (HOME_FILES, false)] {
@@ -367,5 +421,30 @@ mod tests {
         let closed = list.sockets(1000);
         assert!(!closed.contains(&Utf8PathBuf::from("/run/docker.sock")));
         assert!(closed.contains(&Utf8PathBuf::from("/run/user/1000")));
+    }
+
+    #[test]
+    fn a_private_file_of_a_project_is_private_in_a_copy_of_it() {
+        let base = Utf8Path::new(if cfg!(windows) { "C:/p" } else { "/p" });
+        let (project, copy) = (base.join("work/app"), base.join("data/copy/app"));
+        let absolute = project.join("keys/prod.pem").to_string();
+        let list = PrivateFiles::new(None, &["secrets".to_owned(), absolute, "~/x".to_owned()]);
+        let paths = |workspace: &Utf8Path| -> Vec<String> {
+            list.locations(workspace)
+                .into_iter()
+                .map(|location| key(&location.path))
+                .collect()
+        };
+        assert_eq!(paths(&copy).len(), 2, "not known as a copy yet");
+        copy_made(&copy, &project);
+        let expected =
+            |root: &Utf8Path| ["secrets", "keys/prod.pem"].map(|name| key(&root.join(name)));
+        assert_eq!(paths(&copy), [expected(&project), expected(&copy)].concat());
+        assert_eq!(paths(&project), expected(&project));
+        let below = list.below(&copy, &copy);
+        assert!(below.holds(&copy.join("keys/prod.pem")));
+        assert!(!below.holds(&copy.join("keys/test.pem")));
+        copy_gone(&copy);
+        assert!(!list.below(&copy, &copy).holds(&copy.join("keys/prod.pem")));
     }
 }

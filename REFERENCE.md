@@ -2391,7 +2391,9 @@ the edit tools and `shell`, and works in a private copy of the project:
 - The copy is made with git under Rune's data folder (`copies/`), never inside the
   project. It holds every file git tracks or would track, as it is on disk now,
   uncommitted and untracked work included. Files git ignores are left out, so
-  installed packages and build output are not there. Its history is the project's,
+  installed packages and build output are not there, and so are private files, the
+  built-in ones and those in `private_files`: they stay as private at their place in
+  the copy, and a file a child puts there never comes back. Its history is the project's,
   but its commits, stashes and branches stay in the copy. Making it changes nothing
   in the project or its repository. It needs a repository with at least one commit,
   and at most 200,000 files and 2 GiB that git does not ignore.
@@ -2403,7 +2405,10 @@ the edit tools and `shell`, and works in a private copy of the project:
 - When the child is done, its changes are brought back at once, as one change: they
   are shown under the call, counted in the changed files and the verification of the
   turn, and taken back by undo. `rune ask` takes a checkpoint first and prints how to
-  go back to it.
+  go back to it. A check the child ran in its copy does not count as one of the
+  project. What tools make again, such as `__pycache__`, installed packages and
+  caches, stays behind also where no `.gitignore` names it. A secret the child was
+  shown as a mark comes back as the value the file holds.
 - If one of these files changed in the project meanwhile, or a rule refuses to write
   one, nothing is brought back and no file is touched. The result names the files and
   the folder of the copy, which is kept. A child that failed, was stopped or reached

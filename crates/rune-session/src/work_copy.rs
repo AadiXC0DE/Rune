@@ -21,6 +21,7 @@ use std::time::Duration;
 use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::{self, Paths};
+use rune_core::private_files::{self, Below, PrivateFiles};
 use sha2::{Digest as _, Sha256};
 
 use crate::shadow::{
@@ -148,7 +149,9 @@ pub struct WorkCopy {
     base: BTreeMap<String, Stamp>,
     objects: Vec<Utf8PathBuf>,
     left_out: Vec<String>,
-    lock: std::fs::File,
+    /// The user's private files in the project, which are never copied.
+    private: Below,
+    _lock: std::fs::File,
 }
 
 impl Copies {
@@ -219,6 +222,7 @@ impl Copies {
         }
         let (folder, lock) = self.claim(id)?;
         let files = for_git(folder.join(FILES).canonicalize_utf8()?);
+        private_files::copy_made(&inside(&files, &source.prefix), &workspace);
         let mut copy = WorkCopy {
             copies: self.clone(),
             id: id.to_owned(),
@@ -229,7 +233,8 @@ impl Copies {
             base: BTreeMap::new(),
             objects: Vec::new(),
             left_out: Vec::new(),
-            lock,
+            private: PrivateFiles::current().below(&workspace, &source.root),
+            _lock: lock,
         };
         let filled = copy.fill(&source, &head, note, check);
         match filled {
@@ -289,6 +294,27 @@ impl Copies {
             remove_folder(&folder)?;
         }
         Ok(())
+    }
+
+    /// The copies that hold work which is not in the project, of every project,
+    /// each as the folder with its files. Changes nothing.
+    pub fn kept(&self) -> Vec<Utf8PathBuf> {
+        let mut kept: Vec<Utf8PathBuf> = self
+            .folder
+            .read_dir_utf8()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path().to_owned())
+            .filter(|folder| {
+                folder.join(KEPT).exists()
+                    || std::fs::File::open(folder.join(LOCK))
+                        .is_ok_and(|lock| lock.try_lock_shared().is_ok() && self.holds_work(folder))
+            })
+            .map(|folder| folder.join(FILES))
+            .collect();
+        kept.sort();
+        kept
     }
 
     /// Whether a left copy differs from what was copied. One that cannot be
@@ -446,7 +472,8 @@ impl Copies {
             .zip(now)
             .filter_map(|(path, after)| {
                 let before = base.get(&path).copied();
-                (before != after).then_some(Change {
+                let made_again = before.is_none() && is_generated(root, &path);
+                (before != after && !made_again).then_some(Change {
                     path,
                     before,
                     after,
@@ -530,6 +557,12 @@ impl Copies {
     }
 }
 
+impl Drop for WorkCopy {
+    fn drop(&mut self) {
+        private_files::copy_gone(&self.workspace());
+    }
+}
+
 impl WorkCopy {
     fn fill(
         &mut self,
@@ -547,7 +580,10 @@ impl WorkCopy {
             ),
         )?;
         let (names, inner, left_out) = self.copies.list(&source.root)?;
-        let names: Vec<String> = names.into_iter().collect();
+        let names: Vec<String> = names
+            .into_iter()
+            .filter(|name| !self.private.holds(&source.root.join(name)))
+            .collect();
         let mut bytes = 0_u64;
         let mut folders = BTreeSet::new();
         for name in &names {
@@ -607,11 +643,7 @@ impl WorkCopy {
     /// The folder in the copy that stands for the workspace.
     #[must_use]
     pub fn workspace(&self) -> Utf8PathBuf {
-        if self.prefix.is_empty() {
-            self.files.clone()
-        } else {
-            self.files.join(&self.prefix)
-        }
+        inside(&self.files, &self.prefix)
     }
 
     /// Folders outside the copy that git reads the history from.
@@ -664,6 +696,9 @@ impl WorkCopy {
         let _ = std::fs::remove_dir_all(&versions);
         let mut both = Vec::new();
         for change in theirs {
+            if self.private.holds(&self.root.join(&change.path)) {
+                continue;
+            }
             let (from, to) = (self.root.join(&change.path), self.files.join(&change.path));
             let place = |to: &Utf8Path| -> std::io::Result<()> {
                 if let Some(folder) = to.parent() {
@@ -704,12 +739,13 @@ impl WorkCopy {
 
     /// Removes the copy and all that is in it.
     pub fn discard(self) -> Result<()> {
-        let Self { folder, lock, .. } = self;
+        let folder = self.folder.clone();
         // Tells a later clean up that nothing in here is missed, should this
         // removal be cut short.
         let _ = std::fs::remove_file(folder.join(BASE));
         let _ = std::fs::remove_file(folder.join(KEPT));
-        drop(lock);
+        // Lets go of the lock.
+        drop(self);
         remove_folder(&folder)
     }
 
@@ -738,6 +774,13 @@ impl WorkCopy {
             .collect();
         if !outside.is_empty() {
             return named(outside, "it changed files outside the workspace");
+        }
+        let private: Vec<&Change> = changes
+            .iter()
+            .filter(|change| self.private.holds(&self.root.join(&change.path)))
+            .collect();
+        if !private.is_empty() {
+            return named(private, "these are private files of the user");
         }
         let refused: Vec<&Change> = changes
             .iter()
@@ -1184,12 +1227,36 @@ fn decode(bytes: &[u8]) -> Option<BTreeMap<String, Stamp>> {
     Some(base)
 }
 
+/// Whether a file lies in a folder of what a tool can make again, which a
+/// repository without a `.gitignore` does not say: a cache, an environment or
+/// installed packages. They do not count as changes elsewhere either.
+fn is_generated(root: &Utf8Path, path: &str) -> bool {
+    Utf8Path::new(path).ancestors().skip(1).any(|folder| {
+        matches!(
+            folder.file_name(),
+            Some("__pycache__" | "node_modules" | ".pytest_cache")
+        ) || (!folder.as_str().is_empty()
+            && ["CACHEDIR.TAG", "pyvenv.cfg"]
+                .iter()
+                .any(|mark| root.join(folder).join(mark).exists()))
+    })
+}
+
 /// Whether a path stays under the folder it is joined to and out of `.git`.
 fn is_plain(path: &str) -> bool {
     !path.is_empty()
         && Utf8Path::new(path)
             .components()
             .all(|part| matches!(part, Utf8Component::Normal(name) if !names_git_directory(name)))
+}
+
+/// The folder `prefix` of `root`, which may be `root` itself.
+fn inside(root: &Utf8Path, prefix: &str) -> Utf8PathBuf {
+    if prefix.is_empty() {
+        root.to_owned()
+    } else {
+        root.join(prefix)
+    }
 }
 
 fn join(within: &str, name: &str) -> String {
@@ -1614,6 +1681,10 @@ mod tests {
         write(&inside, "made/by/child.txt", "new\n");
         write(&inside, "target/built.bin", "ignored\n");
         std::fs::remove_file(inside.join("kept.txt")).expect("remove");
+        // What tools make again is no change, ignored or not.
+        write(&inside, "lib/__pycache__/a.pyc", "made again");
+        write(&inside, "venv/pyvenv.cfg", "home = x");
+        write(&inside, "venv/bin/tool", "made again");
         // A folder that becomes a file.
         std::fs::remove_dir_all(inside.join("sub")).expect("remove");
         write(&inside, "sub", "a file now\n");
@@ -1740,7 +1811,12 @@ mod tests {
         drop(unused);
         drop(worked);
         assert_eq!(fixture.folders(), 3);
+        // A look at them finds the one with work before anything is marked.
+        let kept = fixture.copies.kept();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert!(kept[0].join("kept.txt").exists());
         fixture.copies.clean_up().expect("clean up");
+        assert_eq!(fixture.copies.kept(), kept);
         assert_eq!(fixture.folders(), 2);
         assert!(living.workspace().join("kept.txt").exists());
         // Also after it was looked at once, and when its own `.git` is gone.

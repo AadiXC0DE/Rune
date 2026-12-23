@@ -721,15 +721,19 @@ fn a_path_into_the_project_means_the_childs_copy_of_it() {
 #[test]
 fn in_auto_mode_a_child_may_remove_files_in_its_copy_and_its_edits_are_reviewed() {
     let project = Project::new();
-    let clear = || Turn::text(r#"{"risk_level":"low","decision":"allow","reason":"asked for"}"#);
+    let review = Turn {
+        match_text: Some("called by: a subagent".to_owned()),
+        ..Turn::text("clear")
+    };
     let mut turns = vec![
         start(&[("start", json!({"task": "ALPHA change", "write": true}))]),
         child("ALPHA", shell("rm two.txt notes.txt")),
+        child("ALPHA", shell("no-such-program --now")),
         child("ALPHA", Turn::text("removed")),
         child("ALPHA", Turn::text("removed")),
     ];
     turns.extend(finish());
-    turns.push(clear());
+    turns.push(review);
     let run = project.run(
         turns,
         &[
@@ -749,6 +753,19 @@ fn in_auto_mode_a_child_may_remove_files_in_its_copy_and_its_edits_are_reviewed(
         run.stderr()
     );
     assert_eq!(project.read("two.txt"), None);
+    // The reviewer is told what the user wrote, never what the agent asked of
+    // its child. A sandbox that holds the command leaves nothing to review.
+    let reviews: Vec<String> = run
+        .requests
+        .iter()
+        .map(ToString::to_string)
+        .filter(|body| body.contains("called by: a subagent"))
+        .collect();
+    assert!(!cfg!(windows) || reviews.len() == 1, "{reviews:?}");
+    for review in &reviews {
+        assert!(review.contains("no-such-program"), "{review}");
+        assert!(!review.contains("ALPHA"), "{review}");
+    }
     // One checkpoint, of the project, right before the changes came back.
     let stderr = run.stderr();
     assert_eq!(stderr.matches("taken before").count(), 1, "{stderr}");
@@ -1121,4 +1138,110 @@ fn the_next_turn_of_a_session_hears_of_the_child_the_last_one_left_and_goes_on_w
     assert!(more.contains("1 file: two.txt."), "{more}");
     assert_eq!(project.read("two.txt").as_deref(), Some("by the child\n"));
     assert_eq!(project.copies(), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn a_child_sees_no_private_file_and_brings_secrets_back_as_they_are() {
+    let project = Project::new();
+    project.configure("private_files = [\"keys\"]\n");
+    write(&project.path("keys/prod.pem"), "TOP-PRIVATE\n");
+    git(&project.path("."), &["add", "keys"]);
+    git(
+        &project.path("."),
+        &["commit", "-qm", "a private file is tracked"],
+    );
+    let secret = "q7Zk29-Lw41-Tn83-Vd06";
+    write(
+        &project.path(".env"),
+        &format!("DB_PASSWORD={secret}\nMODE=dev\n"),
+    );
+    let mark = "DB_PASSWORD=[hidden by rune: value of DB_PASSWORD]";
+    let mut turns = vec![
+        start(&[("start", json!({"task": "ALPHA change", "write": true}))]),
+        child("ALPHA", shell("ls -a; ls keys; cat .env")),
+        child("ALPHA", call("read_file", &json!({"path": ".env"}))),
+        // The model writes what it was shown.
+        child(
+            "ALPHA",
+            edits(
+                ".env",
+                &format!("{mark}\nMODE=dev"),
+                &format!("{mark}\nMODE=prod\nEXTRA=1"),
+            ),
+        ),
+        child("ALPHA", Turn::text("changed")),
+        child("ALPHA", Turn::text("changed")),
+    ];
+    turns.extend(finish());
+    let run = project.ask(turns);
+    let result = run.result("start");
+    assert!(result.contains("1 file: .env."), "{result}");
+    assert_eq!(
+        project.read(".env"),
+        Some(format!("DB_PASSWORD={secret}\nMODE=prod\nEXTRA=1\n"))
+    );
+    assert_eq!(
+        project.read("keys/prod.pem").as_deref(),
+        Some("TOP-PRIVATE\n")
+    );
+    let sent: String = run.requests.iter().map(ToString::to_string).collect();
+    assert!(sent.contains(mark), "the child was shown the file");
+    assert!(!sent.contains(secret), "{sent}");
+    assert!(!sent.contains("TOP-PRIVATE"), "{sent}");
+}
+
+#[test]
+fn a_file_at_a_private_place_never_comes_back() {
+    let project = Project::new();
+    project.configure("private_files = [\"keys\"]\n");
+    write(&project.path("keys/prod.pem"), "TOP-PRIVATE\n");
+    let mut turns = vec![
+        start(&[("start", json!({"task": "ALPHA change", "write": true}))]),
+        child(
+            "ALPHA",
+            shell("mkdir keys && echo made > keys/prod.pem && echo x > new.txt"),
+        ),
+        child("ALPHA", Turn::text("changed")),
+        child("ALPHA", Turn::text("changed")),
+    ];
+    turns.extend(finish());
+    let run = project.ask(turns);
+    let result = run.result("start");
+    assert!(
+        result.contains("these are private files of the user: keys/prod.pem."),
+        "{result}"
+    );
+    assert_eq!(
+        project.read("keys/prod.pem").as_deref(),
+        Some("TOP-PRIVATE\n")
+    );
+    assert_eq!(project.read("new.txt"), None);
+}
+
+#[test]
+fn a_check_that_passed_in_the_copy_does_not_verify_the_project() {
+    let project = Project::new();
+    let test =
+        "import unittest\n\n\nclass T(unittest.TestCase):\n    def test_it(self):\n        pass\n";
+    let check = format!("{} -m unittest", support::python());
+    let mut turns = vec![
+        start(&[("start", json!({"task": "ALPHA change", "write": true}))]),
+        child("ALPHA", writes("test_it.py", test)),
+        child("ALPHA", shell(&check)),
+        child("ALPHA", Turn::text("changed and checked")),
+    ];
+    turns.extend(finish());
+    let run = project.ask(turns);
+    let checked = run.requests.iter().any(|body| {
+        let text = body.to_string();
+        text.contains("Ran 1 test") && text.contains(":\"ALPHA")
+    });
+    assert!(checked, "the check ran in the copy: {}", run.stderr());
+    let json = run.json();
+    assert_eq!(json["verification"], "unverified", "{json}");
+    assert_eq!(
+        json["verification_facts"],
+        json!({"unchecked_files": ["test_it.py"]}),
+        "{json}"
+    );
 }
