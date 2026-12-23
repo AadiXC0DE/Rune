@@ -306,11 +306,12 @@ pub struct LineChanges {
     pub added: usize,
 }
 
-/// Counts the lines between the first and the last that differ.
-///
-/// Lines both texts share at the start and at the end are not counted, which
-/// is exact for one contiguous change. Separate changes far apart also count
-/// the unchanged lines between them, which keeps this linear in the file.
+/// Differing lines up to which two texts are compared line by line. Beyond it
+/// all lines between the first and the last that differ count as changed, so the
+/// work stays small for two texts that have little in common.
+const COUNTED_EDITS: usize = 2_000;
+
+/// Counts the lines removed and added, as a diff of the two texts shows them.
 pub fn line_changes(before: &str, after: &str) -> LineChanges {
     let old: Vec<&str> = before.split_inclusive('\n').collect();
     let new: Vec<&str> = after.split_inclusive('\n').collect();
@@ -325,16 +326,65 @@ pub fn line_changes(before: &str, after: &str) -> LineChanges {
         .zip(new[shared_start..].iter().rev())
         .take_while(|(left, right)| left == right)
         .count();
+    let old = &old[shared_start..old.len().saturating_sub(shared_end)];
+    let new = &new[shared_start..new.len().saturating_sub(shared_end)];
+    // Every edit removes or adds one line, and the lengths say how many more
+    // were added than removed.
+    let kept = edits_between(old, new).map_or(0, |edits| {
+        old.len()
+            .saturating_add(new.len())
+            .saturating_sub(edits)
+            .div_euclid(2)
+    });
     LineChanges {
-        removed: old
-            .len()
-            .saturating_sub(shared_start)
-            .saturating_sub(shared_end),
-        added: new
-            .len()
-            .saturating_sub(shared_start)
-            .saturating_sub(shared_end),
+        removed: old.len().saturating_sub(kept),
+        added: new.len().saturating_sub(kept),
     }
+}
+
+/// The fewest lines to remove and add that make `new` of `old`, or `None` above
+/// [`COUNTED_EDITS`].
+///
+/// For each number of edits it keeps how far into `old` each diagonal of the
+/// comparison gets, a diagonal being how many more lines were added than removed.
+fn edits_between(old: &[&str], new: &[&str]) -> Option<usize> {
+    let limit = old.len().saturating_add(new.len()).min(COUNTED_EDITS);
+    let middle = limit.saturating_add(1);
+    let mut reached = vec![0_usize; middle.saturating_mul(2).saturating_add(1)];
+    for edits in 0..=limit {
+        for step in 0..=edits {
+            // From most removed to most added.
+            let diagonal = middle
+                .saturating_add(step.saturating_mul(2))
+                .saturating_sub(edits);
+            let (removed, added) = (
+                reached[diagonal.saturating_add(1)].saturating_add(1),
+                reached[diagonal.saturating_sub(1)],
+            );
+            let mut from = if edits == 0 {
+                0
+            } else if step == 0 {
+                removed
+            } else if step == edits {
+                added
+            } else {
+                removed.max(added)
+            };
+            let at = |from: usize| from.saturating_add(diagonal).checked_sub(middle);
+            while let Some(to) = at(from)
+                && from < old.len()
+                && to < new.len()
+                && old[from] == new[to]
+            {
+                from = from.saturating_add(1);
+            }
+            reached[diagonal] = from;
+            if from >= old.len() && at(from).is_some_and(|to| to >= new.len()) {
+                return Some(edits);
+            }
+        }
+    }
+    None
 }
 
 /// Returns a preview as the lines shown under a call's row, or nothing when
@@ -1487,6 +1537,80 @@ mod tests {
             }
         );
         assert_eq!(line_changes(before, before), LineChanges::default());
+    }
+
+    #[test]
+    fn lines_between_two_changes_are_not_changed() {
+        let numbered = |change: &dyn Fn(usize) -> Option<String>| -> String {
+            (0..3_000).filter_map(change).collect()
+        };
+        let line = |n: usize| Some(format!("line {n}\n"));
+        let before = numbered(&line);
+        for (after, removed, added) in [
+            (
+                numbered(&|n| match n {
+                    10 | 2_900 => Some(format!("new {n}\n")),
+                    n => line(n),
+                }),
+                2,
+                2,
+            ),
+            (
+                numbered(&|n| line(n).filter(|_| n != 5 && n != 2_000)),
+                2,
+                0,
+            ),
+            (
+                numbered(&|n| match n {
+                    5 | 2_000 => Some(format!("one\ntwo\nline {n}\n")),
+                    n => line(n),
+                }),
+                0,
+                4,
+            ),
+            // So little in common that nobody reads it as single changes.
+            (numbered(&|n| Some(format!("other {n}\n"))), 3_000, 3_000),
+        ] {
+            assert_eq!(
+                line_changes(&before, &after),
+                LineChanges { removed, added }
+            );
+            let back = line_changes(&after, &before);
+            assert_eq!((back.removed, back.added), (added, removed));
+        }
+        // Against the slow way, on every small pair.
+        let texts: Vec<Vec<&str>> = (0..3_usize.pow(5))
+            .map(|number| {
+                (0..5)
+                    .map(|place| ["a\n", "b\n", ""][number / 3_usize.pow(place) % 3])
+                    .filter(|line| !line.is_empty())
+                    .collect()
+            })
+            .collect();
+        for old in texts.iter().step_by(3) {
+            for new in &texts {
+                let mut common = vec![vec![0_usize; new.len() + 1]; old.len() + 1];
+                for (i, left) in old.iter().enumerate() {
+                    for (j, right) in new.iter().enumerate() {
+                        common[i + 1][j + 1] = if left == right {
+                            common[i][j] + 1
+                        } else {
+                            common[i][j + 1].max(common[i + 1][j])
+                        };
+                    }
+                }
+                let kept = common[old.len()][new.len()];
+                let expected = LineChanges {
+                    removed: old.len() - kept,
+                    added: new.len() - kept,
+                };
+                assert_eq!(
+                    line_changes(&old.concat(), &new.concat()),
+                    expected,
+                    "{old:?} {new:?}"
+                );
+            }
+        }
     }
 
     fn dir() -> tempfile::TempDir {

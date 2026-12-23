@@ -746,6 +746,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 #### Everything else
 
+- The lines an edit added and removed are counted as a diff shows them. Two small changes far
+  apart in a file showed as hundreds of lines.
 - In `auto` mode the text of a here-document is no longer taken for commands, so
   `cat > script.py <<'EOF'` is not refused for a line of Python in it. It still is judged
   as commands where something in the line could run it.
