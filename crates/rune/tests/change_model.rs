@@ -68,6 +68,14 @@ struct Home {
 impl Home {
     fn new(first: &RouteServer, second: &RouteServer, more: &str) -> Self {
         let root = tempfile::tempdir().expect("temporary directory");
+        // The choice of a model is saved beside the configuration, in a folder
+        // that has to be private.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700))
+                .expect("private profile");
+        }
         let state = camino::Utf8PathBuf::from_path_buf(root.path().join("state")).expect("utf8");
         std::fs::create_dir(root.path().join("project")).expect("project");
         for index in 0..6 {
@@ -91,9 +99,9 @@ impl Home {
         rune_core::paths::create_dir_private(&state).expect("state");
         rune_core::paths::write_private(&state.join("connections.json"), &known.to_string())
             .expect("connections");
-        std::fs::write(
-            root.path().join("config.toml"),
-            format!(
+        rune_core::paths::write_private(
+            &state.with_file_name("config.toml"),
+            &format!(
                 "provider = 'first'\nbase_url = '{}/v1'\nanonymous = true\n{more}\n\
                  [models.first]\nid = 'large'\ncontext_window = 200000\n\
                  [models.second]\nid = 'small'\ncontext_window = 20000\n",
