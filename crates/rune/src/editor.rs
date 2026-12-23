@@ -659,7 +659,7 @@ impl Extras for EditorSession {
             OwnCommand {
                 name: "redo",
                 description: "Bring back what the last undo took away",
-                hint: None,
+                hint: Some("confirm to go over changes made outside"),
             },
         ]
     }
@@ -671,6 +671,7 @@ impl Extras for EditorSession {
             ["undo", "preview"] => (RestoreAsk::Undo, true),
             ["undo", "confirm"] => (RestoreAsk::UndoConfirm, false),
             ["redo"] => (RestoreAsk::Redo, false),
+            ["redo", "confirm"] => (RestoreAsk::RedoConfirm, false),
             _ => return None,
         };
         let (lines, update) = crate::checkpoint::undo_or_redo(&checkpoints, ask, preview);

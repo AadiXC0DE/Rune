@@ -392,6 +392,51 @@ fn undo_and_redo_give_back_the_bytes_whatever_the_attributes_say() {
 }
 
 #[test]
+fn redo_can_go_over_changes_made_outside() {
+    let project = Project::new();
+    let write = |text: &str| {
+        let arguments = json!({"path": "draft.txt", "content": text}).to_string();
+        [
+            Turn::call(text, "write_file", &arguments),
+            Turn::text("done"),
+            Turn::text("nothing checks it"),
+        ]
+    };
+    project.run(
+        [write("first"), write("second")].concat(),
+        &["--accessible"],
+        "One.\nTwo.\n/undo\n/quit\n",
+    );
+    assert_eq!(
+        project.read("draft.txt").as_deref(),
+        Some(b"first".as_slice())
+    );
+    std::fs::write(project.path("notes.txt"), "from another editor\n").expect("file");
+
+    let go_on = ["--accessible", "resume", "last"];
+    let refused = project.run(Vec::new(), &go_on, "/redo\n/quit\n");
+    let shown = String::from_utf8_lossy(&refused.output.stdout);
+    assert!(shown.contains("M notes.txt"), "{shown}");
+    assert!(shown.contains("run /redo confirm"), "{shown}");
+    assert!(!shown.contains("/undo confirm"), "{shown}");
+    assert_eq!(
+        project.read("draft.txt").as_deref(),
+        Some(b"first".as_slice())
+    );
+
+    let done = project.run(Vec::new(), &go_on, "/redo confirm\n/quit\n");
+    let shown = String::from_utf8_lossy(&done.output.stdout);
+    assert!(
+        shown.contains("restored the workspace to after turn 2"),
+        "{shown}"
+    );
+    assert_eq!(
+        project.read("draft.txt").as_deref(),
+        Some(b"second".as_slice())
+    );
+}
+
+#[test]
 fn a_run_that_can_keep_no_checkpoint_removes_nothing() {
     let project = Project::new();
     let run = project.ask(&["rm tracked.bin"], &["--no-save"]);

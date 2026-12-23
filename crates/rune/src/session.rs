@@ -6281,6 +6281,7 @@ fn converse(live: Live) -> Result<Ended> {
                     Handled::Undo => return Ok(Step::Restore(RestoreAsk::Undo)),
                     Handled::UndoConfirm => return Ok(Step::Restore(RestoreAsk::UndoConfirm)),
                     Handled::Redo => return Ok(Step::Restore(RestoreAsk::Redo)),
+                    Handled::RedoConfirm => return Ok(Step::Restore(RestoreAsk::RedoConfirm)),
                     Handled::UndoPreview => {
                         let lines = host
                             .checkpoint_restore(RestoreAsk::Undo, true)
@@ -11709,7 +11710,7 @@ fn report_undo(host: &SessionHost, sink: &mut LockedSink, ask: RestoreAsk) -> Re
         flush_lines(host, sink, &lines)?;
         return Ok(());
     }
-    if ask == RestoreAsk::Redo {
+    if matches!(ask, RestoreAsk::Redo | RestoreAsk::RedoConfirm) {
         flush_lines(host, sink, &["nothing to redo".to_owned()])?;
         return Ok(());
     }
@@ -14607,7 +14608,9 @@ fn restore_for_rewind(
             host.commit_lines(&lines);
             Ok(true)
         }
-        Ok(RestoreReport::OutsideChanges(changes)) => refused(&outside_change_lines(&changes)),
+        Ok(RestoreReport::OutsideChanges(changes)) => {
+            refused(&outside_change_lines(&changes, false))
+        }
         Err(err) => refused(&error_lines(&err)),
     }
 }
@@ -15028,6 +15031,8 @@ enum Handled {
     UndoPreview,
     /// Put back what the last undo restored.
     Redo,
+    /// Redo although files changed outside the session.
+    RedoConfirm,
     /// Summarize older turns to free the context window.
     Compact,
     /// Show exact summarized and retained record counts without compacting.
@@ -15639,6 +15644,7 @@ fn handle_command<W: std::io::Write>(
         "undo" if arguments.trim() == "preview" => Ok(Handled::UndoPreview),
         "undo" if arguments.trim() == "confirm" => Ok(Handled::UndoConfirm),
         "undo" => Ok(Handled::Undo),
+        "redo" if arguments.trim() == "confirm" => Ok(Handled::RedoConfirm),
         "redo" => Ok(Handled::Redo),
         "resume" => {
             let id = arguments.trim();

@@ -357,6 +357,7 @@ pub enum RestoreAsk {
     Undo,
     UndoConfirm,
     Redo,
+    RedoConfirm,
 }
 
 /// Undoes or redoes through a session's checkpoints, or previews an undo.
@@ -368,7 +369,7 @@ pub fn undo_or_redo(
     dry_run: bool,
 ) -> (Vec<String>, Option<String>) {
     let mut update = None;
-    let redo = ask == RestoreAsk::Redo;
+    let redo = matches!(ask, RestoreAsk::Redo | RestoreAsk::RedoConfirm);
     let outcome = checkpoints.restore(
         |timeline| {
             let found = if redo {
@@ -387,13 +388,15 @@ pub fn undo_or_redo(
                 by_id: false,
             }))
         },
-        ask == RestoreAsk::UndoConfirm,
+        matches!(ask, RestoreAsk::UndoConfirm | RestoreAsk::RedoConfirm),
         dry_run,
     );
     let lines = match outcome {
         Ok(None) if redo => vec!["nothing to redo".to_owned()],
         Ok(None) => vec!["nothing to undo: no turn in this session changed files".to_owned()],
-        Ok(Some((_, RestoreReport::OutsideChanges(changes)))) => outside_change_lines(&changes),
+        Ok(Some((_, RestoreReport::OutsideChanges(changes)))) => {
+            outside_change_lines(&changes, redo)
+        }
         Ok(Some((request, RestoreReport::Done(changes)))) => {
             let turn = request.turn;
             let heading = if dry_run {
@@ -429,13 +432,18 @@ pub fn undo_or_redo(
 pub const OUTSIDE_CHANGES: &str =
     "these files changed outside this session since the last checkpoint:";
 
-/// The lines shown when files changed outside the session since its last checkpoint.
-pub fn outside_change_lines(changes: &[FileChange]) -> Vec<String> {
+/// The lines shown when files changed outside the session since its last checkpoint,
+/// with the command that goes ahead with the undo or the `redo` all the same.
+pub fn outside_change_lines(changes: &[FileChange], redo: bool) -> Vec<String> {
     let mut lines = vec![OUTSIDE_CHANGES.to_owned()];
     lines.extend(changes.iter().map(FileChange::line));
     lines.push(
-        "run /undo confirm to restore anyway (a snapshot of the current state is kept, so /redo brings it back)"
-            .to_owned(),
+        if redo {
+            "run /redo confirm to go ahead anyway, which replaces these changes"
+        } else {
+            "run /undo confirm to restore anyway (a snapshot of the current state is kept, so /redo brings it back)"
+        }
+        .to_owned(),
     );
     lines
 }

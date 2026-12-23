@@ -134,7 +134,7 @@ pub const BUILTINS: &[Builtin] = &[
     },
     Builtin {
         name: "redo",
-        arguments: "",
+        arguments: "[confirm]",
         summary: "put back what the last /undo restored",
     },
     Builtin {

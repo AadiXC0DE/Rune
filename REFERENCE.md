@@ -1281,7 +1281,7 @@ with the keys.
 | `/goal [--budget <tokens>] [objective]` | set or show the objective |
 | `/pin [constraint]` | keep a constraint word for word, or list what is pinned |
 | `/retry` | send the last failed or interrupted message again |
-| `/undo [preview\|confirm]`, `/redo` | take back the files of the last turn that changed some, or put them back |
+| `/undo [preview\|confirm]`, `/redo [confirm]` | take back the files of the last turn that changed some, or put them back; `confirm` goes ahead although files changed outside the session |
 | `/rewind [<n> [conversation\|files\|both]]` | go back to before a message |
 | `/diff [path]` | show what this session changed |
 | `/new`, `/fork`, `/resume [id]`, `/rename <title>` | start, branch, open or name a session |
@@ -2998,7 +2998,7 @@ lists the sessions of every way of running Rune there. The one tool missing is
 `ask_user_question`, because the protocol has no question to the user. In `auto` mode
 a call no rule decides is settled as in the terminal, and a permission request says
 what the reviewer held it for. Where the folder has a git repository and `checkpoints`
-is on, a prompt of `/undo`, `/undo preview`, `/undo confirm` or `/redo` works between
+is on, a prompt of `/undo` or `/redo`, with the same words after it, works between
 turns without asking the model. Hooks run as
 in the terminal; `notification` hooks run when a request waits for approval and when
 a turn ends, and a prompt that a hook blocks ends with the stop reason `refusal`. So
