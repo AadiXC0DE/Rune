@@ -345,6 +345,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 #### Costs and limits
 
+- `rune review` sent changes to files on your `private_files` list. They are left out, in
+  a pull request too, and it says how many files that were.
 - `/undo` deleted ignored files, such as a local database or `.env`, after a turn that
   had changed `.gitignore`. They stay, and the list says so.
 - In the Windows sandbox a command of one project could change the npm, pnpm and cargo

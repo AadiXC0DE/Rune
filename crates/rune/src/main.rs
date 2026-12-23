@@ -975,6 +975,10 @@ fn run_review(
     settings.require_valid_user_config()?;
     let bounds = bounded(launch)?;
     let target = review_target::Target::find(launch, workspace, settings.offline)?;
+    if target.left_out > 0 {
+        let note = rune_tools::git_diff::LeftOut::note(target.left_out);
+        eprintln!("rune: {note} of the review");
+    }
     if target.changes.trim().is_empty() {
         // Reviewing nothing would produce an invented report, so the condition
         // is reported instead.
@@ -1022,9 +1026,13 @@ fn run_review(
 ///
 /// Uses `git diff` for tracked files and adds untracked paths by name, so a new
 /// file is not silently absent from a review.
-fn pending_changes(workspace: &Utf8Path) -> Result<String> {
-    let tracked = run_git(workspace, &["diff", "HEAD"])?;
-    let untracked = run_git(workspace, &["ls-files", "--others", "--exclude-standard"])?;
+///
+/// The user's private files are left out, and counted in `left_out`.
+fn pending_changes(workspace: &Utf8Path, left_out: &mut usize) -> Result<String> {
+    let run = |arguments: &[&str]| run_git(workspace, arguments);
+    let tracked = review_target::without_private(workspace, &["diff", "HEAD"], left_out, run)?;
+    let listing = ["ls-files", "--others", "--exclude-standard"];
+    let untracked = review_target::without_private(workspace, &listing, left_out, run)?;
 
     let mut out = tracked;
     let untracked = untracked.trim();
@@ -1063,6 +1071,7 @@ fn run_git(workspace: &Utf8Path, arguments: &[&str]) -> Result<String> {
         let stderr = String::from_utf8_lossy(&output.stderr).to_lowercase();
         let nothing_to_compare = stderr.contains("not a git repository")
             || stderr.contains("unknown revision")
+            || stderr.contains("bad revision 'head'")
             || stderr.contains("does not have any commits");
         if nothing_to_compare {
             return Ok(String::new());
@@ -3867,7 +3876,7 @@ mod tests {
         // Nothing to compare against is not an error; it is nothing to review.
         let dir = tempfile::tempdir().expect("temp");
         let root = Utf8Path::from_path(dir.path()).expect("utf8");
-        let changes = pending_changes(root).expect("read");
+        let changes = pending_changes(root, &mut 0).expect("read");
         assert!(changes.trim().is_empty(), "{changes}");
     }
 
@@ -3894,7 +3903,7 @@ mod tests {
         std::fs::write(root.join("tracked.txt"), "first\nsecond\n").expect("write");
         std::fs::write(root.join("untracked.txt"), "new\n").expect("write");
 
-        let changes = pending_changes(root).expect("read");
+        let changes = pending_changes(root, &mut 0).expect("read");
         assert!(changes.contains("+second"), "{changes}");
         assert!(changes.contains("untracked.txt"), "{changes}");
     }
@@ -3906,7 +3915,7 @@ mod tests {
         setup_review_git(root, &["init", "-q", "."]);
         // `diff HEAD` fails without a commit, and reporting failure would make
         // a fresh repository look broken.
-        let changes = pending_changes(root).expect("read");
+        let changes = pending_changes(root, &mut 0).expect("read");
         assert!(changes.trim().is_empty(), "{changes}");
     }
 

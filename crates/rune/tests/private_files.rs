@@ -343,3 +343,52 @@ fn a_home_folder_is_not_copied_into_a_checkpoint() {
     );
     assert!(!home.dir.path().join("state/checkpoints").exists());
 }
+
+#[test]
+fn a_review_leaves_changes_of_private_files_out_and_says_how_many() {
+    let home = Fixture::new();
+    home.git(&["add", "-A"]);
+    home.git(&["commit", "-qm", "all"]);
+    let change = |text: &str| {
+        for name in home.private.iter().map(String::as_str).chain(["plain.txt"]) {
+            std::fs::write(home.work().join(name), format!("{text} {name}\n")).expect("file");
+        }
+    };
+    let review = |flags: &[&str], changed: usize| {
+        let provider = ScriptedProvider::start(vec![Turn::text("Fine.")]);
+        let mut arguments = vec!["review"];
+        arguments.extend(flags);
+        let output = home.rune(&provider.base_url(), &arguments);
+        assert!(output.status.success(), "{flags:?}: {output:?}");
+        let sent = provider.requests()[0].body.clone();
+        assert!(sent.contains("plain.txt"), "{flags:?}: {sent}");
+        for name in &home.private {
+            assert!(!sent.contains(name.as_str()), "{flags:?} sends {name}");
+        }
+        let said = String::from_utf8_lossy(&output.stderr).into_owned();
+        let note = format!("{changed} private files were left out");
+        assert!(said.contains(&note), "{flags:?}: {said}");
+    };
+    change("two");
+    // One git does not know yet.
+    std::fs::write(home.work().join("deploy/secrets/new"), "x\n").expect("file");
+    review(&[], home.private.len() + 1);
+    home.git(&["add", "-A"]);
+    review(&["--staged"], home.private.len() + 1);
+    home.git(&["checkout", "-qb", "topic"]);
+    home.git(&["commit", "-qm", "two"]);
+    review(&["--commit", "HEAD"], home.private.len() + 1);
+    let base = home.git(&["rev-parse", "HEAD~1"]);
+    review(&["--base", base.trim()], home.private.len() + 1);
+
+    // With nothing else to look at, that is said and nothing is sent.
+    std::fs::write(home.work().join("deploy/secrets/new"), "y\n").expect("file");
+    let provider = ScriptedProvider::start(Vec::new());
+    let output = home.rune(&provider.base_url(), &["review"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let said = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(said.contains("no pending changes to review"), "{said}");
+    let said = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(said.contains("1 private file was left out"), "{said}");
+    assert_eq!(provider.request_count(), 0);
+}

@@ -1106,7 +1106,9 @@ Commits only at the remote are found too, as in a CI checkout that has `origin/m
 but no `main`. The model gets the diff with the commit messages, or the title and
 description of the pull request, marked as the author's words and not as
 instructions. When the files on disk are at another version than the one reviewed, it
-is told so. Nothing to review prints a note and exits 0. `--json`, `--output-schema`,
+is told so. Changes to your [private files](#private-files) are left out, those of a
+pull request too, and standard error says how many files that were. Nothing to review
+prints a note and exits 0. `--json`, `--output-schema`,
 `--output-file`, `--max-steps`, `--timeout` and `--max-cost` work as for `rune ask`,
 so a CI job can take the findings as data:
 
@@ -2703,7 +2705,7 @@ private_files = ["~/vault", "deploy/secrets", ".env"]
   your list has a path in the project, `git diff`, `git show` and `git log -p` ask as well.
   A search of the project itself (`grep -r key .`) as a command does not, and prints what
   it finds there; `grep_files` leaves private files out.
-- `grep_files`, `glob_files` and `git_diff` pass it over and say so.
+- `grep_files`, `glob_files`, `git_diff` and `rune review` pass it over and say so.
 - No checkpoint holds it, so undo does not bring it back, and a command that would
   remove it asks.
 

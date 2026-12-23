@@ -8,6 +8,7 @@ use std::process::Stdio;
 
 use camino::Utf8Path;
 use rune_core::error::{ErrorCode, Result, RuneError};
+use rune_tools::git_diff::LeftOut;
 
 use crate::cli::Launch;
 
@@ -24,6 +25,8 @@ pub struct Target {
     author: String,
     /// The version the workspace is at, when it is not the one reviewed.
     elsewhere: Option<String>,
+    /// How many of the user's private files changed too. They are not in the diff.
+    pub left_out: usize,
 }
 
 impl Target {
@@ -33,6 +36,7 @@ impl Target {
             changes,
             author: String::new(),
             elsewhere: None,
+            left_out: 0,
         }
     }
 
@@ -57,18 +61,17 @@ impl Target {
             ));
         }
         if !named.contains(&true) {
-            return Ok(Self::new(
-                "the pending changes",
-                crate::pending_changes(workspace)?,
-            ));
+            let mut left_out = 0;
+            let changes = crate::pending_changes(workspace, &mut left_out)?;
+            return Ok(Self::new("the pending changes", changes).leaving(left_out));
         }
         if let Some(number) = launch.flag("--pr") {
             return Self::pull_request(number, workspace, offline);
         }
         git(workspace, &["rev-parse", "--git-dir"])?;
         if launch.has_flag("--staged") {
-            let changes = git(workspace, &["diff", "--no-ext-diff", "--cached"])?;
-            return Ok(Self::new("the staged changes", changes));
+            let (changes, left_out) = diff(workspace, &["diff", "--no-ext-diff", "--cached"])?;
+            return Ok(Self::new("the staged changes", changes).leaving(left_out));
         }
         match launch.flag("--commit") {
             Some(name) => Self::commit(name, workspace),
@@ -80,10 +83,14 @@ impl Target {
         }
     }
 
+    fn leaving(self, left_out: usize) -> Self {
+        Self { left_out, ..self }
+    }
+
     fn commit(name: &str, workspace: &Utf8Path) -> Result<Self> {
         let commit = resolve(name, "--commit", workspace)?;
         // A merge is shown as what it brought to the branch it went into.
-        let changes = git(
+        let (changes, left_out) = diff(
             workspace,
             &[
                 "show",
@@ -93,7 +100,8 @@ impl Target {
                 &commit,
             ],
         )?;
-        let mut target = Self::new(format!("the changes of commit {}", short(&commit)), changes);
+        let mut target = Self::new(format!("the changes of commit {}", short(&commit)), changes)
+            .leaving(left_out);
         target.author = git(workspace, &["show", "-s", "--format=%B", &commit])?;
         target.note_version(&commit, workspace)?;
         Ok(target)
@@ -113,7 +121,7 @@ impl Target {
             )
             .with_hint("a shallow clone lacks it; run `git fetch --unshallow` first")
         })?;
-        let changes = git(workspace, &["diff", "--no-ext-diff", start.trim(), &head])?;
+        let (changes, left_out) = diff(workspace, &["diff", "--no-ext-diff", start.trim(), &head])?;
         let whose = if name == "HEAD" {
             "this branch".to_owned()
         } else {
@@ -122,7 +130,8 @@ impl Target {
         let mut target = Self::new(
             format!("the changes {whose} makes to `{base_name}`"),
             changes,
-        );
+        )
+        .leaving(left_out);
         target.author = git(
             workspace,
             &[
@@ -160,7 +169,9 @@ impl Target {
         })?;
         let text = |name: &str| about.get(name).and_then(serde_json::Value::as_str);
         let changes = gh(workspace, &["pr", "diff", digits, "--color", "never"])?;
-        let mut target = Self::new(format!("the changes of pull request {digits}"), changes);
+        let (changes, left_out) = without_private_sections(changes, &LeftOut::of(workspace));
+        let mut target =
+            Self::new(format!("the changes of pull request {digits}"), changes).leaving(left_out);
         target.author = format!(
             "{}\n\n{}",
             text("title").unwrap_or_default(),
@@ -201,6 +212,13 @@ impl Target {
                 prompt,
                 "The files in the workspace are at another version, commit {version}. Read them \
                  for context, and take the changed code from the diff.\n\n"
+            );
+        }
+        if self.left_out > 0 {
+            let _ = write!(
+                prompt,
+                "{}: the user keeps them from you.\n\n",
+                LeftOut::note(self.left_out)
             );
         }
         if !context.trim().is_empty() {
@@ -268,6 +286,119 @@ fn default_branch(workspace: &Utf8Path) -> Result<(String, String)> {
             RuneError::missing_field("--base")
                 .with_hint("name the branch this one started from, as in `--base develop`")
         })
+}
+
+/// Runs a git command that prints a diff or a listing, without the user's private
+/// files, and adds how many it would have named to `left_out`.
+pub fn without_private(
+    workspace: &Utf8Path,
+    arguments: &[&str],
+    left_out: &mut usize,
+    git: impl Fn(&[&str]) -> Result<String>,
+) -> Result<String> {
+    let private = LeftOut::of(workspace);
+    if private.is_empty() {
+        return git(arguments);
+    }
+    let with = |options: &[&str], paths: &[String]| {
+        let mut all = arguments.to_vec();
+        all.extend(options);
+        all.push("--");
+        all.extend(paths.iter().map(String::as_str));
+        git(&all)
+    };
+    // A listing names files from here down, a diff those of the whole repository.
+    let listing = arguments.first() == Some(&"ls-files");
+    let named = if listing {
+        with(&["-z"], &private.only())?
+    } else {
+        with(&["--name-only", "-z"], &private.only())?
+    };
+    let count = named.split('\0').filter(|name| !name.trim().is_empty());
+    *left_out = left_out.saturating_add(count.count());
+    let mut paths = vec![if listing { "." } else { ":(top)" }.to_owned()];
+    paths.extend(private.excluded());
+    with(&[], &paths)
+}
+
+/// The same for a diff of this repository.
+fn diff(workspace: &Utf8Path, arguments: &[&str]) -> Result<(String, usize)> {
+    let mut left_out = 0;
+    let run = |arguments: &[&str]| git(workspace, arguments);
+    let changes = without_private(workspace, arguments, &mut left_out, run)?;
+    Ok((changes, left_out))
+}
+
+/// Takes the private files out of a diff somebody else made, and counts them.
+fn without_private_sections(diff: String, private: &LeftOut) -> (String, usize) {
+    const HEADER: &str = "diff --git ";
+    if private.is_empty() {
+        return (diff, 0);
+    }
+    let (mut kept, mut left_out, mut leaving) = (String::with_capacity(diff.len()), 0_usize, false);
+    for line in diff.split_inclusive('\n') {
+        if let Some(names) = line.strip_prefix(HEADER) {
+            leaving = names_in_header(names.trim_end())
+                .iter()
+                .any(|name| private.holds(name));
+            left_out = left_out.saturating_add(usize::from(leaving));
+        }
+        if !leaving {
+            kept.push_str(line);
+        }
+    }
+    (kept, left_out)
+}
+
+/// The files `a/<old> b/<new>` names, each of them in quotes when it has unusual
+/// characters. A name with ` b/` in it can be read in more than one way, and then
+/// every way counts.
+fn names_in_header(names: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for middle in [" b/", " \"b/"] {
+        for (at, _) in names.match_indices(middle) {
+            let (old, new) = names.split_at(at);
+            for name in [old, new.trim_start()] {
+                let name = unquoted(name);
+                let name = name.split_once('/').map_or(name.as_str(), |(_, name)| name);
+                found.push(name.to_owned());
+            }
+        }
+    }
+    found
+}
+
+/// A name as git writes it, without the quotes and with its bytes put back.
+fn unquoted(name: &str) -> String {
+    let Some(inner) = name.strip_prefix('"').and_then(|it| it.strip_suffix('"')) else {
+        return name.to_owned();
+    };
+    let mut bytes = Vec::with_capacity(inner.len());
+    let mut rest = inner.as_bytes();
+    while let [first, after @ ..] = rest {
+        rest = after;
+        if *first != b'\\' {
+            bytes.push(*first);
+            continue;
+        }
+        let octal = after
+            .get(..3)
+            .and_then(|digits| std::str::from_utf8(digits).ok())
+            .and_then(|digits| u8::from_str_radix(digits, 8).ok());
+        if let Some(byte) = octal {
+            bytes.push(byte);
+            rest = after.get(3..).unwrap_or_default();
+        } else if let [escaped, after @ ..] = after {
+            bytes.push(match escaped {
+                b't' => b'\t',
+                b'n' => b'\n',
+                b'r' => b'\r',
+                other => *other,
+            });
+            rest = after;
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 fn git(workspace: &Utf8Path, arguments: &[&str]) -> Result<String> {

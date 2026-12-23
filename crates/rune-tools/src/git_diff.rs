@@ -3,8 +3,10 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use camino::{Utf8Path, Utf8PathBuf};
 use rune_core::error::{ErrorCode, Result, RuneError};
-use rune_core::private_files::PrivateFiles;
+use rune_core::git_index::Repository;
+use rune_core::private_files::{Below, PrivateFiles};
 use rune_exec::command::{Exit, minimal_environment};
 use rune_exec::session::{Input, POLL_INTERVAL, Process, Reading};
 
@@ -17,6 +19,66 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_PATHS: usize = 16;
 const UNTRACKED_BYTES: usize = 16 * 1024;
 const UNTRACKED_SHOWN: usize = 20;
+
+/// The user's private files in the repository of a workspace, which no diff
+/// shows a model: it would show what they hold.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeftOut {
+    root: Utf8PathBuf,
+    below: Below,
+}
+
+impl LeftOut {
+    /// The private files as the user has them configured now.
+    #[must_use]
+    pub fn of(workspace: &Utf8Path) -> Self {
+        let root = Repository::find(workspace).map_or_else(|| workspace.to_owned(), |it| it.root);
+        Self {
+            below: PrivateFiles::current().below(workspace, &root),
+            root,
+        }
+    }
+
+    /// Whether the repository can hold none, so that nothing has to be left out.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.below.relative().is_empty()
+    }
+
+    /// Whether a file, named from the top of the repository, is one of them.
+    #[must_use]
+    pub fn holds(&self, path: &str) -> bool {
+        self.below.holds(&self.root.join(path))
+    }
+
+    /// Pathspecs that take them out of what other pathspecs name.
+    #[must_use]
+    pub fn excluded(&self) -> Vec<String> {
+        self.pathspecs("top,exclude,icase,literal")
+    }
+
+    /// Pathspecs that name them and nothing else, to count them.
+    #[must_use]
+    pub fn only(&self) -> Vec<String> {
+        self.pathspecs("top,icase,literal")
+    }
+
+    fn pathspecs(&self, magic: &str) -> Vec<String> {
+        let paths = self.below.relative().iter();
+        paths.map(|path| format!(":({magic}){path}")).collect()
+    }
+
+    /// Says how many were left out: `2 private files were left out`.
+    #[must_use]
+    pub fn note(count: usize) -> String {
+        let (files, were) = if count == 1 {
+            ("file", "was")
+        } else {
+            ("files", "were")
+        };
+        format!("{count} private {files} {were} left out")
+    }
+}
 
 /// Inspects tracked changes under the workspace without staging or editing them.
 #[derive(Clone, Copy, Debug, Default)]
@@ -99,9 +161,9 @@ impl Tool for GitDiff {
         }
         let workspace = resolve(context, ".")?.path;
         let mut pathspecs = pathspecs(arguments, context, &workspace)?;
-        // A diff shows what files hold, so the user's private ones stay out.
-        let private = PrivateFiles::current().below(&workspace, &workspace);
-        let literal = private.relative().is_empty();
+        let private = LeftOut::of(&workspace);
+        let literal = private.is_empty();
+        let everything = pathspecs == ["."];
         if !literal {
             if pathspecs.is_empty() {
                 pathspecs.push(".".to_owned());
@@ -109,12 +171,7 @@ impl Tool for GitDiff {
             pathspecs = pathspecs
                 .iter()
                 .map(|path| format!(":(literal){path}"))
-                .chain(
-                    private
-                        .relative()
-                        .iter()
-                        .map(|path| format!(":(exclude,icase,literal){path}")),
-                )
+                .chain(private.excluded())
                 .collect();
         }
         let started = Instant::now();
@@ -202,11 +259,12 @@ impl Tool for GitDiff {
         if staged {
             argv.push("--cached".to_owned());
         }
+        let mut left_argv = argv.clone();
         argv.push("--".to_owned());
         argv.extend(pathspecs.iter().cloned());
         let diff = inspect(&argv, &workspace, cap, &environment, context, started)?;
         let failed = !diff.exit.is_success();
-        let untracked = if failed {
+        let mut untracked = if failed {
             String::new()
         } else {
             untracked_argv.extend(
@@ -226,6 +284,27 @@ impl Tool for GitDiff {
                 _ => String::new(),
             }
         };
+        if !failed && !literal && everything {
+            left_argv.extend(["--name-only", "-z", "--"].map(str::to_owned));
+            left_argv.extend(private.only());
+            let left = inspect(
+                &left_argv,
+                &workspace,
+                UNTRACKED_BYTES,
+                &environment,
+                context,
+                started,
+            )?;
+            let count = left
+                .stdout
+                .bytes
+                .split(|byte| *byte == 0)
+                .count()
+                .saturating_sub(1);
+            if count > 0 {
+                untracked = format!("[{}]\n{untracked}", LeftOut::note(count));
+            }
+        }
         Ok(render(
             label,
             if failed { &diff.stderr } else { &diff.stdout },
@@ -240,7 +319,7 @@ impl Tool for GitDiff {
 fn pathspecs(
     arguments: &serde_json::Value,
     context: &ExecutionContext,
-    workspace: &camino::Utf8Path,
+    workspace: &Utf8Path,
 ) -> Result<Vec<String>> {
     let entries: &[serde_json::Value] = match arguments.get("paths") {
         None | Some(serde_json::Value::Null) => &[],
@@ -352,7 +431,7 @@ const OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 /// Runs `git` with the inspection environment and returns standard output, or `None` on
 /// any failure or when `limit` passes (the process group is stopped).
 #[must_use]
-pub fn git_output(workspace: &camino::Utf8Path, args: &[&str], limit: Duration) -> Option<String> {
+pub fn git_output(workspace: &Utf8Path, args: &[&str], limit: Duration) -> Option<String> {
     let started = Instant::now();
     let mut argv = base_argv();
     argv.extend(args.iter().map(|arg| (*arg).to_owned()));
@@ -390,7 +469,7 @@ struct Inspection {
 
 fn inspect(
     argv: &[String],
-    workspace: &camino::Utf8Path,
+    workspace: &Utf8Path,
     cap: usize,
     environment: &BTreeMap<String, String>,
     context: &ExecutionContext,
@@ -500,7 +579,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::process::{Command, Output};
 
-    use camino::Utf8Path;
+    use Utf8Path;
     use serde_json::json;
 
     use super::*;
