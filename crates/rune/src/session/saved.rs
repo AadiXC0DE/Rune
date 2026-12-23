@@ -279,7 +279,7 @@ pub(super) fn adopt_session(
     host.follow_session(paths, key, same_files);
     host.leave_conversation(same_files);
     host.reopen_prefix(paths, key);
-    if let Ok(mut grants) = host.grants.lock() {
+    if let Ok(mut grants) = host.approvals.grants.lock() {
         grants.clear();
     }
     let (used, source) = lock_value(recorder).resumed_context();

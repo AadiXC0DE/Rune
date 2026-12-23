@@ -180,9 +180,9 @@ mod tests {
     use rune_policy::approval::ApprovalOutcome;
 
     use super::*;
+    use crate::session::approval::{ApprovalRequest, collect_approval};
     use crate::session::questions::collect_questions;
     use crate::session::test_support::{capture_output, fixture_question, test_host};
-    use crate::session::{ApprovalRequest, collect_approval};
 
     #[test]
     fn should_notify_rules() {

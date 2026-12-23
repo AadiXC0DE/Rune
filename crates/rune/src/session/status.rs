@@ -65,7 +65,7 @@ impl SessionHost {
         // whole statement.
         let provider_retry = *lock_value(&self.provider_retry);
         let retry_waiting = provider_retry.is_some_and(|retry| retry.delay.is_some());
-        let approval_hint = *lock_value(&self.approval_hint);
+        let approval_hint = *lock_value(&self.approvals.hint);
         let offline = lock_value(&self.endpoint).offline;
         let agents = self.footer_agents();
         let state = FooterState {

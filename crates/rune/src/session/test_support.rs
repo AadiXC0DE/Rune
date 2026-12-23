@@ -12,7 +12,6 @@ use rune_core::budget::BudgetSet;
 use rune_core::config::{Effort, PermissionMode, Settings};
 use rune_core::paths::Paths;
 use rune_net::transport::Endpoint;
-use rune_policy::approval::Grants;
 use rune_term::footer::StatusField;
 use rune_term::notify::Channel;
 use rune_term::theme::{ColorDepth, Theme};
@@ -21,6 +20,7 @@ use rune_tools::ask_user::Question;
 use rune_tools::contract::ExecutionContext;
 use rune_tools::registry::Registry;
 
+use super::approval::Approvals;
 use super::calls::Calls;
 use super::context_meter::Meter;
 use super::costs::{Costs, Totals};
@@ -302,7 +302,7 @@ pub(super) fn test_host() -> SessionHost {
         tool_images: crate::attachments::ToolImages::default(),
         costs: Costs::default(),
         network: std::sync::atomic::AtomicBool::new(false),
-        network_asked: std::sync::atomic::AtomicBool::new(false),
+        approvals: Approvals::default(),
         output_limit: std::sync::atomic::AtomicU64::new(0),
         theme: Mutex::new(Theme::no_color()),
         theme_name: Mutex::new("auto".to_owned()),
@@ -337,13 +337,7 @@ pub(super) fn test_host() -> SessionHost {
         helper_usage: crate::helper_usage::HelperUsage::default(),
         undo: Undo::default(),
         hook_notices: Arc::default(),
-        approval_requests: Mutex::new(None),
-        approval_preview: Mutex::new(Vec::new()),
-        approval_cwd: Mutex::new(None),
-        approval_hint: Mutex::new(None),
-        grants: Mutex::new(Grants::new()),
         planning: std::sync::atomic::AtomicBool::new(false),
-        typed_command: std::sync::atomic::AtomicBool::new(false),
         unsandboxed: false,
         branch: Mutex::new(None),
         statusline: Mutex::new(StatusField::ALL.to_vec()),

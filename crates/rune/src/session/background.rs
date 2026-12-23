@@ -11,10 +11,11 @@ use rune_term::theme::Slot;
 use rune_term::transcript;
 use rune_tools::contract::ToolOutput;
 
+use super::approval::draw_choice;
 use super::pickers::{ScreenHold, pick_index, read_line_field};
 use super::screen::LiveSink;
 use super::text::{shorten, styled};
-use super::{SessionHost, draw_choice, lock_value, menu_window, view_agent};
+use super::{SessionHost, lock_value, menu_window, view_agent};
 
 impl SessionHost {
     /// The subagents of the current turn, when the session can start any.
@@ -135,7 +136,7 @@ pub(super) fn choose_agent(
             break;
         };
         let menu = agent_menu(host, &rows, cursor, said.as_deref());
-        *lock_value(&host.approval_hint) = Some(AGENTS_HINT);
+        *lock_value(&host.approvals.hint) = Some(AGENTS_HINT);
         if draw_choice(host, AGENTS_TITLE, &menu, &[], paced).is_err() {
             break;
         }
@@ -182,7 +183,7 @@ pub(super) fn choose_agent(
             ChoiceKey::Char(_) | ChoiceKey::Bound(_) | ChoiceKey::Action(_) => {}
         }
     }
-    lock_value(&host.approval_hint).take();
+    lock_value(&host.approvals.hint).take();
     drop(hold);
 }
 
@@ -336,8 +337,9 @@ mod tests {
 
     use super::*;
     use crate::agent_board::AgentState;
+    use crate::session::approval::{ApprovalRequest, approval_lines};
+    use crate::session::lock_rules;
     use crate::session::test_support::{SharedSink, test_host};
-    use crate::session::{ApprovalRequest, approval_lines, lock_rules};
 
     #[test]
     fn stopping_a_task_from_the_picker_answers_an_ask() {
@@ -647,7 +649,7 @@ mod tests {
             Arc::new(SteeringQueue::new(1)),
         );
         let (requests, pending) = mpsc::channel();
-        *host.approval_requests.lock().expect("lock") = Some(requests);
+        *host.approvals.requests.lock().expect("lock") = Some(requests);
         std::thread::scope(|scope| {
             let asked = scope.spawn(|| {
                 rune_agent::acting::as_child(4, || {
@@ -689,7 +691,7 @@ mod tests {
         assert_eq!(shared.rows()[0].state, AgentState::Running);
         // The parent's own approvals carry no label.
         let (requests, pending) = mpsc::channel();
-        *host.approval_requests.lock().expect("lock") = Some(requests);
+        *host.approvals.requests.lock().expect("lock") = Some(requests);
         std::thread::scope(|scope| {
             let asked =
                 scope.spawn(|| host.request_approval("read_file", "/etc/hosts", "x".to_owned()));

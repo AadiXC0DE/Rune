@@ -8,10 +8,10 @@ use rune_term::input::KeyAction;
 use rune_term::theme::{ColorDepth, Theme};
 use rune_term::transcript;
 
+use super::approval::COMMENT_HINT;
 use super::screen::{LiveSink, LockedSink};
 use super::{
-    COMMENT_HINT, SessionHost, draw_prompt, lock_value, menu_window, next_key, suspend_session,
-    view_transcript,
+    SessionHost, draw_prompt, lock_value, menu_window, next_key, suspend_session, view_transcript,
 };
 
 /// Keeps streamed frames and committed rows off the screen while a menu is
@@ -73,7 +73,7 @@ pub(super) fn read_line_field(
     reader: &mut rune_term::input::KeyReader,
     title: &str,
 ) -> Option<String> {
-    let previous = lock_value(&host.approval_hint).replace(COMMENT_HINT);
+    let previous = lock_value(&host.approvals.hint).replace(COMMENT_HINT);
     reader.set_context(rune_term::keys::Context::Editor);
     let line = reader.with_temporary_line(|field| {
         loop {
@@ -102,7 +102,7 @@ pub(super) fn read_line_field(
             }
         }
     });
-    *lock_value(&host.approval_hint) = previous;
+    *lock_value(&host.approvals.hint) = previous;
     line
 }
 

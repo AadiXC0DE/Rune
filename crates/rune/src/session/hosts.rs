@@ -25,6 +25,7 @@ impl SessionHost {
             Some("let the command reach this host?"),
         );
         let lasting = self
+            .approvals
             .grants
             .lock()
             .is_ok_and(|grants| grants.allows(TOOL, host));
