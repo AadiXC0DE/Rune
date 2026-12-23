@@ -277,3 +277,106 @@ fn thinking_in_tags_is_not_part_of_the_answer() {
     assert_eq!(result["final_output"], "Blue.", "{result}");
     assert_eq!(result["output"], "Blue.", "{result}");
 }
+
+/// A call of the shell tool as open models write it, which leaves a mark.
+const CALL: &str = r#"<tool_call>{"name": "shell", "arguments": {"action": "run", "command": "echo ran > mark.txt"}}</tool_call>"#;
+
+/// What a run made of a model that first says `answer`, and `asked` when it is
+/// asked whether it meant the call in it.
+struct Told {
+    said: String,
+    requests: usize,
+    asked: bool,
+    ran: bool,
+}
+
+fn tell(provider: &str, prompt: &str, answer: &str, asked: &str) -> Told {
+    let (answer, asked) = (answer.to_owned(), asked.to_owned());
+    let server = RouteServer::start(move |request| {
+        let said = if request.body.contains("function_call_output")
+            || request.body.contains("\"role\":\"tool\"")
+        {
+            "Done."
+        } else if request.body.contains("and it was not run") {
+            &asked
+        } else {
+            &answer
+        };
+        match request.path.as_str() {
+            "/v1/chat/completions" => Reply::chat(&[said], &usage()),
+            "/v1/responses" => Reply::events(&[
+                json!({"type": "response.output_text.delta", "delta": said}),
+                json!({"type": "response.completed",
+                    "response": {"status": "completed", "output": [], "usage": {}}}),
+            ]),
+            _ => Reply::missing(),
+        }
+    });
+    let models =
+        format!("[models]\n{provider} = 'm'\n[models.m]\nid = 'm'\ncontext_window = 200000");
+    let home = Home::new(&server, provider, &models);
+    let (result, said) = home.ask(&["--allow-unsandboxed", prompt]);
+    let answers = |asked: &Asked| asked.method == "POST" && asked.path.starts_with("/v1/");
+    Told {
+        said: result["final_output"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{result} {said}"))
+            .to_owned(),
+        requests: server.asked().iter().filter(|asked| answers(asked)).count(),
+        asked: chats(&server)
+            .iter()
+            .any(|asked| asked.body.contains("and it was not run")),
+        ran: home.0.path().join("work/mark.txt").exists(),
+    }
+}
+
+#[test]
+fn a_tool_call_the_model_only_shows_is_never_run() {
+    let shown = [
+        format!("The README quotes this:\n```\n{CALL}\n```\nIt is only an example."),
+        format!("The README ends with this:\n\n```text\n{CALL}\n```"),
+        format!("It looks like this:\n\n{CALL}\n\nThe parser looks for the tag."),
+        format!("Models write `{CALL}`"),
+    ];
+    for provider in ["chat_completions", "ollama", "openai"] {
+        for text in &shown {
+            let told = tell(provider, "what does the README say?", text, "");
+            assert!(!told.ran, "{provider}: {text}");
+            assert_eq!(&told.said, text, "{provider}");
+            assert_eq!(told.requests, 1, "{provider}: {text}");
+        }
+    }
+    // So is one it was given to read.
+    let told = tell("ollama", &format!("Say this again: {CALL}"), CALL, "");
+    assert!(!told.ran);
+    assert_eq!((told.said.as_str(), told.requests), (CALL, 1));
+}
+
+#[test]
+fn a_tool_call_that_could_be_an_example_is_asked_about() {
+    let shown = format!("A call has this form:\n\n{CALL}");
+    let told = tell("ollama", "how do calls look?", &shown, "It was an example.");
+    assert!(!told.ran);
+    assert_eq!(told.said, format!("{shown}\n\nIt was an example."));
+    assert!(told.asked);
+    assert_eq!(told.requests, 2);
+
+    let meant = format!("I leave a mark:\n\n{CALL}");
+    let told = tell("ollama", "leave a mark", &meant, CALL);
+    assert!(told.ran);
+    assert!(told.asked);
+    assert_eq!(told.said, "Done.");
+}
+
+#[test]
+fn a_tool_call_a_local_server_did_not_parse_runs() {
+    let told = tell(
+        "ollama",
+        "leave a mark",
+        &format!("I leave a mark.\n{CALL}"),
+        "",
+    );
+    assert!(told.ran);
+    assert!(!told.asked);
+    assert_eq!(told.said, "Done.");
+}

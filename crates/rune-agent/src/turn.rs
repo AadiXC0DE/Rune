@@ -1359,6 +1359,11 @@ large writes into smaller steps.</harness_check>";
 const INTERRUPTED_CONTINUE: &str = "<harness_check>The previous response was interrupted. \
 Continue from where it stopped without repeating what is already there.</harness_check>";
 
+/// Asks about a call that was written as text and may only have been shown.
+const TEXT_CALL_NOTE: &str = "<harness_check>Your reply ends with a tool call written as text, \
+and it was not run. If you meant to make that call, reply with the call alone. If you only \
+showed it, say so in one sentence.</harness_check>";
+
 /// Cut streams continued in a row before the next cut is retried in full.
 const MAX_CUT_CONTINUATIONS: u8 = 2;
 
@@ -1469,6 +1474,8 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
     let mut text = String::new();
     // The answer given before a note asked about finished work.
     let mut explained = String::new();
+    // An answer with a call in it that may be an example, while that is asked.
+    let mut showed: Option<String> = None;
     let mut narration: Vec<Narration> = Vec::new();
     let mut judge: Option<JudgeReport> = None;
     // The judge's last reason, normalized, and how many times in a row it came.
@@ -1627,9 +1634,12 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
         // Everything below judges the calls so far by the files they changed.
         record_changes(&mut watcher, &mut calls, history);
 
-        // A local server that failed to parse a call hands it back as text;
-        // read it as the call it is rather than ending the turn on it.
-        crate::text_calls::recover(&mut outcome, &host.tools());
+        let unclear = take_text_calls(&mut outcome, host, history, showed.is_some());
+        if let Some(showed) = showed.take()
+            && outcome.tool_calls().is_empty()
+        {
+            explained = with_check(&explained, &showed);
+        }
         host.observe_response(&outcome);
         usage = usage.merge_sum(outcome.usage);
         last_request = outcome.usage;
@@ -1725,6 +1735,11 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                 && host.objective_tokens_remaining() != Some(0)
                 && host.late_work().is_some_and(LateWork::wait)
             {
+                continue;
+            }
+            if unclear && !last_step && host.objective_tokens_remaining() != Some(0) {
+                showed = Some(text.clone());
+                push_user_note(history, host, "text_call", TEXT_CALL_NOTE);
                 continue;
             }
             // A reply cut off before any answer is asked for once more, shorter.
@@ -2173,6 +2188,58 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
             explained.clear();
         }
     }
+}
+
+/// Reads a call that a local server failed to parse and handed back as text as
+/// the call it is, rather than ending the turn on it. Returns true when it may
+/// as well be an example, which is asked about unless it was `asked` already.
+///
+/// The services in the provider table parse the calls of their models, so what
+/// is text there is an answer. So is a call the model was given to read before.
+fn take_text_calls(
+    outcome: &mut StreamOutcome,
+    host: &dyn Host,
+    history: &History,
+    asked: bool,
+) -> bool {
+    use rune_net::message::Role;
+
+    let Some(written) = crate::text_calls::find(outcome, &host.tools()) else {
+        return false;
+    };
+    if rune_net::providers::is_hosted(&host.endpoint().base_url) {
+        return false;
+    }
+    let given = history
+        .turns()
+        .iter()
+        .filter(|turn| turn.role != Role::Assistant)
+        .flat_map(|turn| &turn.parts)
+        .any(|part| match part {
+            ContentPart::Text { text } | ContentPart::ToolResult { content: text, .. } => {
+                written.repeats(text)
+            }
+            _ => false,
+        });
+    if given {
+        return false;
+    }
+    // A server that parsed a call of this model can parse the next.
+    let origin = request_origin(host);
+    let parsed = history
+        .turns()
+        .iter()
+        .filter(|turn| turn.origin.as_ref() == Some(&origin))
+        .flat_map(|turn| &turn.parts)
+        .any(|part| {
+            matches!(part, ContentPart::ToolCall { id, .. }
+                if !id.as_str().starts_with(crate::text_calls::ID_PREFIX))
+        });
+    if !asked && (written.unclear || parsed) {
+        return true;
+    }
+    written.apply(outcome);
+    false
 }
 
 /// Joins an answer and what a later check of it reported. A reply that says

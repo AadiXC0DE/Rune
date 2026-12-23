@@ -470,6 +470,15 @@ A model whose server does not separate its thinking sends it in the answer betwe
 answer opens with the tag. Set `thinking_tags = false` under
 `[providers.<name>.compat]` to keep such text as it comes.
 
+A server whose tool-call parser does not match the model returns a call as text: a
+`<tool_call>` object or a `<function=...>` block. Rune runs such a call when the answer
+ends with it. It stays text, and nothing runs, when it is in a code block or a quotation,
+when anything follows it, or when the model was given the same call to read, in a file or
+in your message. When a colon or other text on its line introduces it, or when the server
+has parsed a call of this model before, Rune asks the model once whether it meant the call.
+The services in the provider table parse calls themselves, so from them such text is always
+part of the answer.
+
 ### A server elsewhere on your network
 
 `rune connect ollama --url http://192.168.1.20:11434/v1` connects a server on another

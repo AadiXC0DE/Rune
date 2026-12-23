@@ -92,6 +92,8 @@ struct TestHost {
     /// Cancels the turn from inside the next tool call, as a user pressing
     /// Escape while a tool runs would.
     cancel_on_execute: Mutex<bool>,
+    /// Where requests really go, when `endpoint` only names another service.
+    stand_in: Option<String>,
     /// Runs before each tool call with the tool's name.
     on_execute: Mutex<Option<OnExecute>>,
     /// Largest answer the model is described as producing.
@@ -133,6 +135,19 @@ struct TestHost {
     checks_contract: bool,
 }
 
+/// Sends what is meant for the first address to the second.
+struct StandIn(String, String);
+
+impl rune_net::fetch::Fetch for StandIn {
+    fn send(
+        &self,
+        mut request: rune_net::fetch::FetchRequest,
+    ) -> rune_net::error::NetResult<rune_net::fetch::FetchResponse> {
+        request.url = request.url.replace(&self.0, &self.1);
+        rune_net::transport::UreqFetch::new().send(request)
+    }
+}
+
 impl TestHost {
     fn new(endpoint: MockEndpoint) -> Self {
         let base = endpoint.base_url();
@@ -140,6 +155,7 @@ impl TestHost {
             server: Some(endpoint),
             endpoint: Endpoint::new(base, "test-key"),
             offline_fetch_calls: None,
+            stand_in: None,
             dialect: Box::new(rune_net::chat_completions::ChatCompletions),
             model: "test/model".to_owned(),
             tools: Vec::new(),
@@ -437,6 +453,8 @@ impl Host for TestHost {
     fn fetch(&self) -> Box<dyn rune_net::fetch::Fetch> {
         if let Some(calls) = &self.offline_fetch_calls {
             Box::new(CountingOfflineFetch(Arc::clone(calls)))
+        } else if let Some(address) = &self.stand_in {
+            Box::new(StandIn(self.endpoint.base_url.clone(), address.clone()))
         } else {
             Box::new(rune_net::transport::UreqFetch::new())
         }
@@ -1310,6 +1328,64 @@ fn a_completed_request_anchors_the_next_estimate() {
     assert_eq!(anchor.model, host.model);
     assert_eq!(anchor.dialect, host.dialect.name());
     assert!(anchor.measure.text_bytes > 0, "{anchor:?}");
+}
+
+const TEXT_CALL: &str = r#"I will read it.
+<tool_call>{"name": "read_file", "arguments": {"path": "a.rs"}}</tool_call>"#;
+
+#[test]
+fn a_call_in_the_text_of_a_known_service_is_part_of_the_answer() {
+    for (url, runs) in [
+        ("https://api.deepseek.com", false),
+        ("https://openrouter.ai/api/v1", false),
+        ("https://models.example.test/v1", true),
+    ] {
+        let endpoint = MockEndpoint::start(vec![Script::text(TEXT_CALL), Script::text("done")]);
+        let mut host = TestHost::new(endpoint).with_tools(vec![read_tool()]);
+        host.stand_in = Some(std::mem::replace(
+            &mut host.endpoint.base_url,
+            url.to_owned(),
+        ));
+        let mut history = rune_agent::History::new();
+        history.push_user("read a.rs");
+        let outcome = run_turn(&mut history, &host).expect("turn");
+        assert_eq!(host.executed_calls().len(), usize::from(runs), "{url}");
+        assert_eq!(
+            outcome.answer,
+            if runs { "done" } else { TEXT_CALL },
+            "{url}"
+        );
+    }
+}
+
+#[test]
+fn a_call_in_the_text_is_asked_about_where_an_earlier_one_was_parsed() {
+    let bare = TEXT_CALL.lines().nth(1).expect("call");
+    let endpoint = MockEndpoint::start(vec![
+        Script::tool_call("call_1", "read_file", "{\"path\":\"b.rs\"}"),
+        Script::text(TEXT_CALL),
+        Script::text(bare),
+        Script::text("done"),
+    ]);
+    let host = TestHost::new(endpoint).with_tools(vec![read_tool()]);
+    let mut history = rune_agent::History::new();
+    history.push_user("read a.rs");
+    let outcome = run_turn(&mut history, &host).expect("turn");
+    let paths: Vec<_> = host
+        .executed_calls()
+        .into_iter()
+        .map(|(_, arguments)| arguments["path"].clone())
+        .collect();
+    assert_eq!(paths, ["b.rs", "a.rs"]);
+    assert_eq!(outcome.answer, "done");
+    let asked = |turn: &rune_agent::history::Turn| {
+        let text = turn
+            .parts
+            .first()
+            .and_then(rune_net::message::ContentPart::as_text);
+        text.is_some_and(|text| text.contains("and it was not run"))
+    };
+    assert_eq!(history.turns().iter().filter(|turn| asked(turn)).count(), 1);
 }
 
 #[test]

@@ -510,6 +510,18 @@ pub fn base_url(name: &str) -> Option<&'static str> {
     lookup(name).and_then(|entry| entry.base_url)
 }
 
+/// Whether an address is that of a vendor or a gateway in the table, and not of
+/// a server somebody set up themselves.
+#[must_use]
+pub fn is_hosted(url: &str) -> bool {
+    let host = crate::compat::host_from_url(url);
+    KNOWN_PROVIDERS
+        .iter()
+        .filter(|entry| entry.group != ProviderGroup::Local)
+        .filter_map(|entry| entry.base_url)
+        .any(|known| crate::compat::host_from_url(known) == host)
+}
+
 /// Returns the variable a credential for a provider is read from.
 ///
 /// Falls back to the credential layer for a provider that is not in the table,
@@ -951,6 +963,26 @@ mod tests {
         assert!(similar("foo").is_empty(), "{:?}", similar("foo"));
         assert!(similar("nosuch").is_empty(), "{:?}", similar("nosuch"));
         assert!(similar("").is_empty());
+    }
+
+    #[test]
+    fn only_a_service_of_the_table_is_hosted() {
+        for url in [
+            "https://api.openai.com/v1",
+            "https://eu.api.openai.com/v1",
+            "https://OPENROUTER.ai/api/v1/",
+            "https://api.deepseek.com/beta",
+        ] {
+            assert!(is_hosted(url), "{url}");
+        }
+        for url in [
+            "http://127.0.0.1:11434/v1",
+            "http://localhost:1234/v1",
+            "https://models.example.test/v1",
+            "http://127.0.0.1:8080/api.openai.com",
+        ] {
+            assert!(!is_hosted(url), "{url}");
+        }
     }
 
     #[test]

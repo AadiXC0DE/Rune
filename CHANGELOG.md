@@ -313,6 +313,12 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 - `cat < ~/.netrc` and other commands that read a private file through a redirection ran in
   `auto` mode without a question. They are judged like `cat ~/.netrc`.
+- A tool call that a model only quoted in its answer was run, and the answer was lost. A
+  file or a page with such text in it was enough. Calls written as text are now taken for
+  calls only from a server of your own, where they are meant for one whose parser does not
+  match the model, and only when the answer ends with them. One in a code block, followed
+  by anything, or repeated from what the model was given to read stays part of the answer,
+  which you see whole. Where it could be either, the model is asked which it was.
 - In an editor a custom command that came with the project spoke to the safety reviewer
   in your name, and so did a file you attached and what a `user_prompt` hook added, there
   and elsewhere. The reviewer is now told only what you wrote, also when the turn is

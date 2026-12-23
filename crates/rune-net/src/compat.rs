@@ -1476,7 +1476,7 @@ fn claude_controls(id: &str, traits: &mut ModelTraits) -> String {
 ///
 /// OpenAI serves a project whose data stays in a region at the same API with the
 /// region in front, as in `eu.api.openai.com`, so that is the same host here.
-fn host_from_url(base_url: &str) -> String {
+pub(crate) fn host_from_url(base_url: &str) -> String {
     let lower = base_url.trim().to_ascii_lowercase();
     let rest = lower
         .split_once("://")
