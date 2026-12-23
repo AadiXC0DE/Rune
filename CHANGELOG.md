@@ -830,6 +830,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 #### Everything else
 
+- `!command` and `!!command` print what the command printed, the last 40 lines of it. Only
+  its exit status was shown.
+- The row of a failed command shows the end of what it printed, where the error is, not the
+  command again. A search that finds nothing is `no match` and no failure.
 - The lines an edit added and removed are counted as a diff shows them. Two small changes far
   apart in a file showed as hundreds of lines.
 - In `auto` mode the text of a here-document is no longer taken for commands, so

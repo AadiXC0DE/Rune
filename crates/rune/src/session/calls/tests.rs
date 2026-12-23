@@ -563,6 +563,41 @@ fn a_failed_call_shows_its_error_on_the_next_row() {
     assert_eq!(done.plain(true), "done read_file a.rs - 1 line, 1.2s");
 }
 
+/// The first line of a command's result is the command, which says nothing of
+/// what went wrong.
+#[test]
+fn a_failed_command_shows_the_end_of_what_it_printed() {
+    let row = |command: &str, printed: &str, code: i32| {
+        let mut output = ToolOutput::failure(format!(
+            "$ {command}\n{printed}[exited with status {code}]\n"
+        ));
+        output.check = Some(rune_tools::contract::CheckRun {
+            exit_code: Some(code),
+            ..rune_tools::contract::CheckRun::default()
+        });
+        tool_row(
+            "shell",
+            command,
+            &output,
+            std::time::Duration::ZERO,
+            RowGlyphs::Words,
+        )
+        .plain(true)
+    };
+    let failed = row("make", "cc a.c\na.c:1: error: no such thing\n\n", 2);
+    assert!(
+        failed.starts_with("failed shell make - a.c:1: error: no such thing"),
+        "{failed}"
+    );
+    // A search says with 1 that it found nothing.
+    for search in ["grep -rn todo src", "cat a | rg todo", "git grep todo"] {
+        let row = row(search, "", 1);
+        assert_eq!(row, format!("done shell {search} - no match"));
+    }
+    assert!(row("grep x missing", "grep: missing: No such file\n", 2).starts_with("failed"));
+    assert!(row("make", "", 1).starts_with("failed"));
+}
+
 #[test]
 fn hyperlinks_auto_is_off_inside_tmux_and_on_elsewhere() {
     let caps = |term: &str, vte: Option<&str>, tmux: bool| {

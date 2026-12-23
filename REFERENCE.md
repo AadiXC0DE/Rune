@@ -1265,7 +1265,8 @@ Use forward slashes in paths.
 spend a step reading them (at most 400 lines; the block says where the rest
 is). A line that starts with `!` runs a command in the workspace under the same
 policy as the model's commands and hands what it printed to the next prompt;
-`!!` runs it the same way and keeps the output on the screen only.
+`!!` runs it the same way and keeps the output on the screen only. Both print the last 40
+lines of what the command printed.
 
 At the idle prompt, Ctrl-R searches recorded prompts from the current workspace,
 newest first. Type any substring, ignoring case, and use Up/Down to choose a

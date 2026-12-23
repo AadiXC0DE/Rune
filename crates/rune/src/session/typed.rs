@@ -12,6 +12,7 @@ use rune_policy::decision::Outcome;
 use rune_term::transcript::{self, Entry};
 use rune_tools::contract::{ExecutionContext, ToolOutput};
 
+use super::calls::printed_lines;
 use super::commands::Step;
 use super::line::{Conversation, Keys};
 use super::pickers::confirm_choice;
@@ -80,10 +81,35 @@ impl SessionHost {
             output: output.clone(),
             elapsed: started.elapsed(),
         });
+        self.commit_lines(&typed_output(&output));
         if ran && carry {
             lock_value(&self.user_shell).push(user_shell_block(command, &output));
         }
     }
+}
+
+/// Lines of what a typed command printed that are shown.
+const TYPED_OUTPUT_LINES: usize = 40;
+
+/// What a typed command printed, as the user sees it under the command: the end
+/// of it, where the outcome is.
+fn typed_output(output: &ToolOutput) -> Vec<String> {
+    let printed = match output.full_text.as_deref().map(printed_lines) {
+        Some(whole) if !whole.is_empty() => whole,
+        _ => printed_lines(&output.text),
+    };
+    let left_out = printed.len().saturating_sub(TYPED_OUTPUT_LINES);
+    let mut rows = Vec::new();
+    if left_out > 0 {
+        rows.push(format!("  [{left_out} earlier lines left out]"));
+    }
+    rows.extend(
+        printed
+            .iter()
+            .skip(left_out)
+            .map(|line| format!("  {}", transcript::sanitize(line))),
+    );
+    rows
 }
 
 /// Output bytes of a command the user ran that the next prompt carries.
@@ -295,6 +321,35 @@ mod tests {
             )
         );
         assert_eq!(host.take_user_shell(), None, "a block rides on one prompt");
+    }
+
+    #[test]
+    fn a_typed_command_shows_the_end_of_what_it_printed() {
+        let short = exited("$ echo one\none\n\n[exited with status 0]\n".to_owned(), 0);
+        assert_eq!(typed_output(&short), ["  one"]);
+        let failed = exited(
+            "$ x\nx: \u{1b}[31mnot found\n[exited with status 127]\n".to_owned(),
+            127,
+        );
+        assert_eq!(typed_output(&failed), ["  x: not found"]);
+        let quiet = exited("$ true\n[exited with status 0]\n".to_owned(), 0);
+        assert!(typed_output(&quiet).is_empty());
+        let refused = ToolOutput::failure("refused by policy");
+        assert!(typed_output(&refused).is_empty());
+
+        let all = (1..=100)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut long = exited("$ seq\ncut\n[exited with status 0]\n".to_owned(), 0);
+        long.full_text = Some(format!("$ seq\n{all}\n[exited with status 0]\n"));
+        let rows = typed_output(&long);
+        assert_eq!(rows.len(), 41);
+        assert_eq!(rows[0], "  [60 earlier lines left out]");
+        assert_eq!(
+            (rows[1].as_str(), rows[40].as_str()),
+            ("  line 61", "  line 100")
+        );
     }
 
     #[test]

@@ -627,18 +627,59 @@ fn tool_row(
     glyphs: RowGlyphs,
 ) -> ToolRow {
     let ascii = glyphs != RowGlyphs::Unicode;
+    // A search that ends with 1 and prints nothing has worked.
+    let nothing_found = name == "shell"
+        && output.is_error
+        && output.check.as_ref().and_then(|check| check.exit_code) == Some(1)
+        && printed_lines(&output.text).is_empty()
+        && is_search(target);
+    let failed = output.is_error && !nothing_found;
     ToolRow {
-        glyph: row_glyph(!output.is_error, glyphs),
+        glyph: row_glyph(!failed, glyphs),
         label: transcript::sanitize(name),
         target: transcript::sanitize(target),
-        result: if output.is_error {
+        result: if nothing_found {
+            "no match".to_owned()
+        } else if failed {
             String::new()
         } else {
             transcript::sanitize(&result_summary(name, output, ascii))
         },
         elapsed: shown_elapsed(elapsed),
-        failure: output.is_error.then(|| error_line(&output.text)),
+        failure: failed.then(|| match (name, printed_lines(&output.text).last()) {
+            // What went wrong is at the end of what a command prints.
+            ("shell", Some(last)) => transcript::sanitize(last.trim()),
+            _ => error_line(&output.text),
+        }),
         link: None,
+    }
+}
+
+/// What a command printed, line by line: its result without the command at the
+/// top and what Rune says about it in brackets. Empty for a result that is not
+/// one of a command that ran.
+pub(super) fn printed_lines(text: &str) -> Vec<&str> {
+    let Some((_, printed)) = text.strip_prefix("$ ").and_then(|it| it.split_once('\n')) else {
+        return Vec::new();
+    };
+    let mut lines: Vec<&str> = printed.lines().collect();
+    while let Some(last) = lines.last()
+        && (last.trim().is_empty() || last.starts_with('[') && last.ends_with(']'))
+    {
+        lines.pop();
+    }
+    lines
+}
+
+/// Whether the last program of a line only looks for text, which says with 1
+/// that there is none.
+fn is_search(line: &str) -> bool {
+    let last = line.rsplit(['|', ';', '&']).next().unwrap_or_default();
+    let mut words = last.split_whitespace();
+    match words.next() {
+        Some("grep" | "egrep" | "fgrep" | "rg" | "ag" | "ack" | "findstr") => true,
+        Some("git") => words.next() == Some("grep"),
+        _ => false,
     }
 }
 
