@@ -195,6 +195,85 @@ pub const GLOBAL_FLAGS: &[FlagSpec] = &[
     flag("-v, --version", "Print the version."),
 ];
 
+// Flags every headless run takes.
+const OUTPUT_SCHEMA: FlagSpec = option(
+    "--output-schema",
+    "file",
+    "Make the final answer JSON that matches this JSON Schema. The provider enforces it where it can and Rune checks it either way, asking once more if it does not match. An answer that still does not match exits 4.",
+);
+
+const OUTPUT_FILE: FlagSpec = option(
+    "--output-file",
+    "path",
+    "Also write the final answer to this file.",
+);
+
+const MAX_STEPS: FlagSpec = option(
+    "--max-steps",
+    "n",
+    "Stop after this many model steps; the last one answers without tools. 0 means no limit.",
+);
+
+const TIMEOUT: FlagSpec = option(
+    "--timeout",
+    "seconds",
+    "Stop the run after this many seconds and report what it did.",
+);
+
+const MAX_COST: FlagSpec = option(
+    "--max-cost",
+    "usd",
+    "Stop the run once its estimated cost reaches this many dollars.",
+);
+
+/// Flags of the commands that print one answer to a prompt.
+const ANSWER_FLAGS: &[FlagSpec] = &[
+    flag("--json", "Print one JSON object instead of Markdown."),
+    flag(
+        "--jsonl",
+        "Stream bounded JSONL events (takes precedence over --json); the records are listed in REFERENCE.md under Headless runs.",
+    ),
+    OUTPUT_SCHEMA,
+    OUTPUT_FILE,
+    flag("--no-save", "Do not create a session."),
+    option(
+        "--resume",
+        "id",
+        "Send the prompt to this saved session as its next message. `last` is the latest session in this workspace; a session open elsewhere is refused.",
+    ),
+    flag("--continue", "Same as `--resume last`. Also -c."),
+    option(
+        "--continue-turn",
+        "id",
+        "Continue the last turn of this saved session, which stopped before it finished, instead of sending a prompt. Calls that finished are not run again. `last` is the latest session in this workspace.",
+    ),
+    flag(
+        "--checkpoints",
+        "Snapshot the workspace before and after the turn so it can be restored with rune session restore.",
+    ),
+    option(
+        "--image",
+        "path",
+        "Attach a PNG, JPEG, GIF, or WebP file. Repeatable; 8 MiB total, at most 16 images.",
+    ),
+    MAX_STEPS,
+    TIMEOUT,
+    MAX_COST,
+    option(
+        "--goal",
+        "objective",
+        "Work toward this objective; it is added to the instructions.",
+    ),
+    flag(
+        "--judge",
+        "With --goal, check the result against the objective before finishing.",
+    ),
+    flag(
+        "--context-report",
+        "Add a context object to the JSON result: the last request's estimated tokens by part.",
+    ),
+];
+
 /// Commands that start an interactive session rather than performing one action.
 pub const RUN: &[CommandSpec] = &[
     CommandSpec {
@@ -211,72 +290,16 @@ pub const RUN: &[CommandSpec] = &[
         aliases: &[],
         summary: "Run one bounded turn without an interactive session",
         usage: "rune ask [flags] <prompt>",
-        flags: &[
-            flag("--json", "Print one JSON object instead of Markdown."),
-            flag(
-                "--jsonl",
-                "Stream bounded JSONL events (takes precedence over --json); the records are listed in REFERENCE.md under Headless runs.",
-            ),
-            option(
-                "--output-schema",
-                "file",
-                "Make the final answer JSON that matches this JSON Schema. The provider enforces it where it can and Rune checks it either way, asking once more if it does not match. An answer that still does not match exits 4.",
-            ),
-            option(
-                "--output-file",
-                "path",
-                "Also write the final answer to this file.",
-            ),
-            flag("--no-save", "Do not create a session."),
-            option(
-                "--resume",
-                "id",
-                "Send the prompt to this saved session as its next message. `last` is the latest session in this workspace; a session open elsewhere is refused.",
-            ),
-            flag("--continue", "Same as `--resume last`. Also -c."),
-            option(
-                "--continue-turn",
-                "id",
-                "Continue the last turn of this saved session, which stopped before it finished, instead of sending a prompt. Calls that finished are not run again. `last` is the latest session in this workspace.",
-            ),
-            flag(
-                "--checkpoints",
-                "Snapshot the workspace before and after the turn so it can be restored with rune session restore.",
-            ),
-            option(
-                "--image",
-                "path",
-                "Attach a PNG, JPEG, GIF, or WebP file. Repeatable; 8 MiB total, at most 16 images.",
-            ),
-            option(
-                "--max-steps",
-                "n",
-                "Stop after this many model steps; the last one answers without tools. 0 means no limit.",
-            ),
-            option(
-                "--timeout",
-                "seconds",
-                "Stop the run after this many seconds and report what it did.",
-            ),
-            option(
-                "--max-cost",
-                "usd",
-                "Stop the run once its estimated cost reaches this many dollars.",
-            ),
-            option(
-                "--goal",
-                "objective",
-                "Work toward this objective; it is added to the instructions.",
-            ),
-            flag(
-                "--judge",
-                "With --goal, check the result against the objective before finishing.",
-            ),
-            flag(
-                "--context-report",
-                "Add a context object to the JSON result: the last request's estimated tokens by part.",
-            ),
-        ],
+        flags: ANSWER_FLAGS,
+        requirements: Requirements::FULL,
+        supports_json: true,
+    },
+    CommandSpec {
+        name: "run",
+        aliases: &[],
+        summary: "Run a custom command without an interactive session",
+        usage: "rune run [flags] <name> [arguments]",
+        flags: ANSWER_FLAGS,
         requirements: Requirements::FULL,
         supports_json: true,
     },

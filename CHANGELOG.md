@@ -51,6 +51,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
   either way, with one retry that says what is wrong. `--json` holds the answer as
   `structured_output`; one that still does not match exits 4, with `schema_errors`.
 - `rune ask --output-file <path>` writes the final answer to a file as well.
+- `rune run <name> [arguments]` runs a custom command and prints the answer, with every
+  flag of `rune ask`. `rune ask "/name arguments"` works too; the text was sent
+  unexpanded before.
 - `rune session delete <id>` removes one saved session. `--dry-run` only names it.
 - `verification` can be `unknown`: a command may have changed files that were not
   seen, because the workspace is not a git repository or is too large to compare.

@@ -93,6 +93,9 @@ pub const MAX_STDIN_PROMPT_BYTES: usize = 8 * 1024 * 1024;
 pub struct Options {
     /// The prompt text.
     pub prompt: String,
+    /// What the user typed, when the prompt is text of the project's that it
+    /// stands for.
+    pub typed: Option<String>,
     /// What was piped in beside the prompt, sent with it but kept apart from it:
     /// it is material to work on, not the user's own words.
     pub piped: Option<String>,
@@ -2616,6 +2619,7 @@ pub fn run(
         Some(resumed) if unfinished.is_some() => resumed.prompt.clone(),
         _ => prompt_text.clone(),
     };
+    let reviewed = options.typed.as_ref().unwrap_or(&asked);
     let implicit_goal = settings.experiments.goal_judge && options.tool_loop && !options.read_only;
     let judged = match &options.goal {
         Some(goal) => options.judge.then(|| goal.clone()),
@@ -2761,7 +2765,7 @@ pub fn run(
             let review = AutoReview::new(reviewer, &limits);
             // The prompt alone: what a hook or the harness added to the first
             // message is not something the user asked for.
-            review.begin_turn(&asked);
+            review.begin_turn(reviewed);
             if let Some(goal) = &options.goal {
                 review.add_message(goal);
             }

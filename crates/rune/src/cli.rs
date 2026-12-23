@@ -19,6 +19,8 @@ use crate::spec;
 pub enum Command {
     /// Run one bounded turn without an interactive session.
     Ask,
+    /// Run a custom command as `Ask` runs a prompt.
+    Run,
     /// Serve the Agent Client Protocol.
     Acp,
     /// Review the pending changes in the workspace.
@@ -91,6 +93,7 @@ impl Command {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Ask => "ask",
+            Self::Run => "run",
             Self::Acp => "acp",
             Self::Review => "review",
             Self::Bench => "bench",
@@ -124,6 +127,11 @@ impl Command {
             Self::Interactive => "interactive",
             Self::Resume => "resume",
         }
+    }
+
+    /// Whether the command prints one answer to a prompt and ends.
+    const fn answers_once(self) -> bool {
+        matches!(self, Self::Ask | Self::Run)
     }
 }
 
@@ -353,6 +361,7 @@ pub fn parse(args: Vec<OsString>, benchmark: bool) -> Result<Launch> {
         {
             launch.command = match spec::find(token).map_or(token.as_str(), |spec| spec.name) {
                 "ask" => Command::Ask,
+                "run" => Command::Run,
                 "acp" => Command::Acp,
                 "review" => Command::Review,
                 "bench" => Command::Bench,
@@ -441,7 +450,7 @@ pub fn parse(args: Vec<OsString>, benchmark: bool) -> Result<Launch> {
 
 /// Settles which session one printed answer continues, wherever it was named.
 fn resumed_ask(mut launch: Launch) -> Result<Launch> {
-    if launch.command != Command::Ask {
+    if !launch.command.answers_once() {
         return Ok(launch);
     }
     if let Some(named) = launch.flag("--resume").map(classify_resume) {
@@ -608,7 +617,7 @@ fn finish(mut launch: Launch, tokens: &[String], mut index: usize) -> Result<Lau
     // Help and version print and exit, and whatever follows them is only read
     // as the name of a command to describe.
     let lenient = matches!(launch.command, Command::Help | Command::Version);
-    let free_text = matches!(launch.command, Command::Ask | Command::Review);
+    let free_text = launch.command.answers_once() || launch.command == Command::Review;
     let declared: &[spec::FlagSpec] = spec::spec_for(launch.command).map_or(&[], |spec| spec.flags);
     let mut text_started = false;
 
@@ -637,7 +646,7 @@ fn finish(mut launch: Launch, tokens: &[String], mut index: usize) -> Result<Lau
         // Short, so inside a prompt it is a word of it; next to one quoted
         // prompt it is the flag.
         let quoted = matches!(launch.args.as_slice(), [text] if text.contains(char::is_whitespace));
-        if launch.command == Command::Ask && token == "-c" && (!text_started || quoted) {
+        if launch.command.answers_once() && token == "-c" && (!text_started || quoted) {
             launch.resume = Some(ResumeTarget::Latest);
             index = index.saturating_add(1);
             continue;
@@ -706,7 +715,7 @@ fn undeclared_flag(raw: &str, command: Command) -> RuneError {
         err.with_hint("put `--` before the command, as in `rune sandbox -- rm -rf /`; run `rune help sandbox` for flags")
     } else if command == Command::Mcp {
         err.with_hint("put `--` before a server's command, as in `rune mcp add files -- npx -y some-server`; run `rune help mcp` for flags")
-    } else if matches!(command, Command::Ask | Command::Review) {
+    } else if command.answers_once() || command == Command::Review {
         err.with_hint(format!(
             "run `rune help {name}` for its flags, or put `--` before text that starts with a dash"
         ))

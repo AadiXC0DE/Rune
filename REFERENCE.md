@@ -1162,6 +1162,15 @@ as a value, so `jq .structured_output.findings` needs no second parse. A schema 
 a keyword Rune cannot check, such as `unevaluatedProperties` or a `$ref` to another
 file, is refused before the run; `format` restricts nothing, as the standard has it.
 
+`rune run <name> [arguments]` runs a custom command, a file in `.rune/commands` or in
+the `commands` folder of your configuration, with every flag of `rune ask`; `rune ask
+"/name arguments"` does the same. Each word is one argument, so quoting works as in
+the shell. A model named in the command's file
+applies unless `--model` is given. A session shows you the expanded text before it is
+sent and a headless run cannot, so the safety reviewer is told only what you typed: a
+command that came with a project cannot ask for something in your name. Only a prompt
+given as an argument is looked up; text piped in is sent as it is.
+
 `--output-file <path>` also writes the final answer to a file, with or without a
 schema. Its directory has to exist, and a run without a usable answer leaves the file
 as it was.

@@ -34,6 +34,7 @@ mod continue_turn;
 mod diagnostics;
 mod draft;
 mod file_index;
+mod headless_command;
 mod help;
 mod helper_usage;
 mod hints;
@@ -188,7 +189,7 @@ fn apply_project_rule_approval(
 const fn takes_agent(command: Command) -> bool {
     matches!(
         command,
-        Command::Interactive | Command::Resume | Command::Ask
+        Command::Interactive | Command::Resume | Command::Ask | Command::Run
     )
 }
 
@@ -490,7 +491,7 @@ fn run(launch: &Launch) -> Result<ExitCode> {
         Command::Projects => run_projects(&paths, launch, &workspace, &output_flags),
         Command::Skills => run_skills(&paths, launch, &workspace, &output_flags),
         Command::Workspace => run_workspace(&settings, &paths, launch, &output_flags),
-        Command::Ask => run_ask(&settings, &paths, launch, &output_flags),
+        Command::Ask | Command::Run => run_ask(&settings, &paths, launch, &output_flags),
         Command::Acp => run_acp(&settings, &paths, &workspace, launch),
         Command::Interactive
             if has_prompt(launch) && !interactive_stdin() && !launch.accessible =>
@@ -631,7 +632,7 @@ fn run_doctor_provider(
     Ok(ExitCode::from(u8::try_from(code).unwrap_or(EXIT_FAILURE)))
 }
 
-/// Runs `ask`.
+/// Runs `ask`, and `run`, which is `ask` with a custom command as its prompt.
 ///
 /// With `--json` the result object is always printed, including on failure, so a
 /// caller parsing standard output never receives an empty stream.
@@ -664,7 +665,22 @@ fn run_ask(
         )
         .with_hint("use --resume with a prompt, or --continue-turn without one"));
     }
-    let submitted: String = launch.args.join(" ");
+    let expanded = headless_command::expand(launch, paths, &current_workspace()?)?;
+    let mut on_model = None;
+    let (submitted, typed) = match expanded {
+        Some(expanded) => {
+            if let Some(model) = expanded.model {
+                let settings = on_model.insert(settings.clone());
+                settings.model = model;
+                // The window belongs to the model it was set for.
+                settings.context_window = None;
+                settings.sources.sources.remove("context_window");
+            }
+            (expanded.prompt, expanded.typed)
+        }
+        None => (launch.args.join(" "), None),
+    };
+    let settings = on_model.as_ref().unwrap_or(settings);
     let continue_turn = match launch.flag("--continue-turn") {
         Some(raw) => Some(continue_target(launch, paths, raw, &submitted)?),
         None => None,
@@ -796,6 +812,7 @@ fn run_ask(
 
     let options = ask::Options {
         prompt,
+        typed,
         piped,
         json: output.json,
         jsonl,
@@ -929,6 +946,7 @@ fn run_review(
 
     let options = ask::Options {
         prompt,
+        typed: None,
         piped: None,
         json: output.json,
         jsonl: false,
