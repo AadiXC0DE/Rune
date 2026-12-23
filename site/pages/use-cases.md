@@ -24,10 +24,11 @@ cleared that way.
 
 ## Reading what a run did
 
-`--json` reports the steps, the tokens and cost, every tool call with its status and action, the
-notes the harness added, whether a check ran after the last change, and the files changed. A saved
-session can be exported as one HTML page with `rune session export <id> --html` and attached to an
-issue.
+`--json` reports the steps, the tokens and cost, every tool call with what it acted on, how long it
+took and how it ended, the notes the harness added, whether a check ran after the last change, and
+the files changed. A saved session can be exported as one HTML page with `rune session export <id>
+--html` and attached to an issue. With `--output-schema findings.schema.json` the answer itself is
+data too: JSON that matches the schema, or exit code 4.
 
 ## Continuing after an interruption
 

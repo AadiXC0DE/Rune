@@ -705,6 +705,72 @@ fn a_pull_request_is_read_with_gh() {
 }
 
 #[test]
+fn a_tool_record_says_what_ran_on_what_and_how_it_ended() {
+    let shell =
+        |command: &str| serde_json::json!({"action": "run", "command": command}).to_string();
+    // An id given again in a later step is another call.
+    let fixture = Fixture::new(vec![
+        Turn::call("call_1", "read_file", r#"{"path":"notes.txt"}"#),
+        Turn::call("call_2", "shell", &shell("exit 3")),
+        Turn::call(
+            "call_1",
+            "shell",
+            &shell("echo scenario-key ghp_0123456789abcdefghijABCDEFGHIJ012345"),
+        ),
+        Turn::call("call_3", "read_file", r#"{"path":"missing.txt"}"#),
+        Turn::text("Done."),
+    ]);
+    fixture.write("notes.txt", "alpha\n");
+    let result = fixture.json(&["ask", "--json", "look around"]);
+    let calls = result["tool_calls"].as_array().expect("calls");
+    assert_eq!(calls.len(), 4, "{result}");
+    let field = |name: &str| {
+        calls
+            .iter()
+            .map(|call| call[name].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(field("id"), ["call_1", "call_2", "call_1", "call_3"]);
+    assert_eq!(field("name"), ["read_file", "shell", "shell", "read_file"]);
+    assert_eq!(field("status"), ["success", "error", "success", "error"]);
+    assert_eq!(
+        field("exit_code"),
+        [Value::Null, 3.into(), 0.into(), Value::Null]
+    );
+    assert!(
+        calls.iter().all(|call| call["duration_ms"].is_u64()),
+        "{result}"
+    );
+    assert_eq!(calls[0]["target"], "notes.txt");
+    assert_eq!(calls[1]["target"], "exit 3");
+    let echoed = calls[2]["target"].as_str().expect("target");
+    assert!(echoed.starts_with("echo ["), "{echoed}");
+    let records = result["tool_calls"].to_string();
+    assert!(!records.contains("scenario-key"), "{records}");
+    assert!(!records.contains("ghp_"), "{records}");
+}
+
+#[test]
+fn a_call_that_was_refused_has_no_duration() {
+    let fixture = Fixture::new(vec![
+        Turn::call(
+            "call_1",
+            "shell",
+            r#"{"action":"run","command":"git push"}"#,
+        ),
+        Turn::text("Done."),
+    ]);
+    // Nobody is there to approve it.
+    let result = fixture.json(&["--permission-mode", "ask", "ask", "--json", "push it"]);
+    assert_eq!(result["exit_code"], 0, "{result}");
+    let call = &result["tool_calls"][0];
+    assert_eq!(call["status"], "error", "{result}");
+    assert_eq!(call["target"], "git push");
+    assert!(call.get("duration_ms").is_none(), "{call}");
+    assert!(call.get("exit_code").is_none(), "{call}");
+}
+
+#[test]
 fn what_a_resumed_run_cannot_do_is_a_usage_error() {
     let fixture = Fixture::new(Vec::new());
     for (arguments, says) in [

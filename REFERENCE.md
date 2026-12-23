@@ -1079,10 +1079,9 @@ model and MCP requests together with the system bundle; `rune doctor` shows
 which roots are in use.
 Rejected credentials never retry. Retries consume no extra model steps or usage.
 Reaching the cap exits 3 with `limit_exceeded`; the last step's answer is the
-`final_output`. JSON reports the steps, summed usage, and each tool's
-`success` or `error` status, with its `action` for a tool that takes one
-(`run`, `interact` or `stop` for `shell`), so the polls of a running command
-can be counted, and `notes` counts the notes the harness added by kind
+`final_output`. JSON reports the steps, summed usage and a [record of each
+tool call](#headless-runs), whose `action` lets the polls of a running command
+be counted, and `notes` counts the notes the harness added by kind
 (`verification`, `question_nudge`, `check_failed`, `stall`, `repeat`,
 `continue`, `last_step` and others). `counters` reports what the harness did,
 for comparing two configurations: `first_input_tokens` (the fixed cost every
@@ -1199,6 +1198,14 @@ given as an argument is looked up; text piped in is sent as it is.
 `--output-file <path>` also writes the final answer to a file, with or without a
 schema. Its directory has to exist, and a run without a usable answer leaves the file
 as it was.
+
+`tool_calls` of a `--json` result lists every call in order. Each has `name`,
+`status` (`success` or `error`) and `id`, the id it has in the session and in the
+`--jsonl` records, and where they apply: `action` (such as `run` or `stop` of
+`shell`), `target` (the path, command or address the call acts on, up to 1 KiB),
+`duration_ms` (absent for a call that did not run) and `exit_code` (of a command that
+ended during the call). Keys Rune knows and anything shaped like a secret are masked
+in `target`, as in tool output and exports.
 
 Every `--json` result has a `stop_reason`, and the exit code says how the run
 ended: 0 the model finished (`end_turn`); 1 it failed (`provider_error`,

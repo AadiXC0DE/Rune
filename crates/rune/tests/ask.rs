@@ -599,10 +599,13 @@ fn ask_json_reports_tool_errors_and_stops_at_the_configured_cap() {
         let error = result["error"].as_str().expect("failure detail");
         assert!(error.contains("limit of 1 model steps"), "{error}");
         assert_eq!(
-            result["tool_calls"],
+            call_reports(&result),
             json!([
-                {"name": "shell", "status": "error", "action": "run"},
-                {"name": "read_file", "status": "error"}
+                {
+                    "name": "shell", "status": "error", "action": "run", "id": "call-shell",
+                    "target": "printf SHOULD_NOT_RUN",
+                },
+                {"name": "read_file", "status": "error", "id": "call-read", "target": "private.txt"}
             ])
         );
         assert_eq!(result["output"], "I will run the command.");
@@ -616,8 +619,9 @@ fn ask_json_reports_tool_errors_and_stops_at_the_configured_cap() {
             json!({"input_tokens": 11, "output_tokens": 0})
         );
         let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(!stdout.contains("SHOULD_NOT_RUN"), "{stdout}");
-        assert!(!stdout.contains("private.txt"), "{stdout}");
+        // Each is named once, as what its call would have acted on.
+        assert_eq!(stdout.matches("SHOULD_NOT_RUN").count(), 1, "{stdout}");
+        assert_eq!(stdout.matches("private.txt").count(), 1, "{stdout}");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("limit of 1 model steps"), "{stderr}");
     }
@@ -938,12 +942,34 @@ fn ask_never_retries_an_invalid_credential_even_with_retry_after() {
     }
 }
 
-/// The report `--json` gives a failed call: its name, and the `action` its
-/// arguments name, when they name one.
-fn failed_report(name: &str, arguments: &Value) -> Value {
-    let mut report = json!({"name": name, "status": "error"});
+/// The call records of a `--json` result, less how long each call took, which
+/// no test can know.
+fn call_reports(result: &Value) -> Value {
+    let mut reports = result["tool_calls"].clone();
+    for report in reports.as_array_mut().expect("call reports") {
+        if let Some(took) = report
+            .as_object_mut()
+            .expect("a record")
+            .remove("duration_ms")
+        {
+            assert!(took.is_u64(), "{took}");
+        }
+    }
+    reports
+}
+
+/// The report `--json` gives a failed call: its name and id, and the `action`
+/// and the target its arguments name, when they name one.
+fn failed_report(id: &str, name: &str, arguments: &Value) -> Value {
+    let mut report = json!({"name": name, "status": "error", "id": id});
     if let Some(action) = arguments.get("action").and_then(Value::as_str) {
         report["action"] = json!(action);
+    }
+    if let Some(target) = ["path", "command", "url"]
+        .iter()
+        .find_map(|key| arguments.get(key))
+    {
+        report["target"] = target.clone();
     }
     report
 }
@@ -1072,14 +1098,19 @@ fn review_refuses_mutations_by_a_named_rule_and_still_reads_in_every_permission_
         assert!(!dir.path().join("config/rune/skills/fixture-skill").exists());
         let result: Value = serde_json::from_slice(&output.stdout).expect("review JSON");
         assert_eq!(result["final_output"], "Review complete.");
-        let reports = result["tool_calls"].as_array().expect("call reports");
-        for (report, (name, arguments)) in reports.iter().zip(&denied) {
-            assert_eq!(report, &failed_report(name, arguments));
+        let reports = call_reports(&result);
+        let reports = reports.as_array().expect("call reports");
+        for (index, (report, (name, arguments))) in reports.iter().zip(&denied).enumerate() {
+            let id = format!("denied-{index}");
+            assert_eq!(report, &failed_report(&id, name, arguments));
         }
         assert_eq!(reports.len(), denied.len() + 1);
         assert_eq!(
             reports.last(),
-            Some(&json!({"name": "read_file", "status": "success"}))
+            Some(&json!({
+                "name": "read_file", "status": "success", "id": "call-fixture",
+                "target": "fixture.txt",
+            }))
         );
         let session_dir = dir
             .path()
@@ -1305,8 +1336,11 @@ fn ask_reads_an_allowed_file_and_sends_its_result_before_the_final_answer() {
             assert_eq!(result["exit_code"], 0);
             assert_eq!(result["final_output"], "Final fixture answer.");
             assert_eq!(
-                result["tool_calls"],
-                json!([{"name": "read_file", "status": "success"}])
+                call_reports(&result),
+                json!([{
+                    "name": "read_file", "status": "success", "id": "call-fixture",
+                    "target": "fixture.txt",
+                }])
             );
             assert_eq!(
                 result["usage"],
@@ -1357,7 +1391,10 @@ fn ask_returns_denied_unknown_and_malformed_calls_to_the_model_without_running_t
         );
         let result: Value = serde_json::from_slice(&output.stdout).expect("one JSON result");
         let parsed: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
-        assert_eq!(result["tool_calls"], json!([failed_report(name, &parsed)]));
+        assert_eq!(
+            call_reports(&result),
+            json!([failed_report("call-fixture", name, &parsed)])
+        );
         let tool_result = requests[1]["messages"][3]["content"]
             .as_str()
             .expect("failure feedback");
@@ -1727,8 +1764,11 @@ fn ask_jsonl_preserves_tool_steps_and_saved_exchange() {
     let result = &events[10]["result"];
     assert_eq!(result["final_output"], "Final answer.");
     assert_eq!(
-        result["tool_calls"],
-        json!([{"name": "read_file", "status": "success"}])
+        call_reports(result),
+        json!([{
+            "name": "read_file", "status": "success", "id": "call-fixture",
+            "target": "fixture.txt",
+        }])
     );
     let session_dir = dir
         .path()

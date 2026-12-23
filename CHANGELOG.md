@@ -58,6 +58,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
   `--branch <name>` for a branch, `--commit <rev>`, `--staged`, and `--pr <number>` for a
   pull request on GitHub when `gh` is installed. It takes the limits, `--output-schema`
   and `--output-file` of `rune ask`, and still changes nothing.
+- Each entry of `tool_calls` in `rune ask --json` also has the call's `id`, its `target`
+  with secrets masked, `duration_ms`, and the `exit_code` of a command.
 - `rune session delete <id>` removes one saved session. `--dry-run` only names it.
 - `verification` can be `unknown`: a command may have changed files that were not
   seen, because the workspace is not a git repository or is too large to compare.

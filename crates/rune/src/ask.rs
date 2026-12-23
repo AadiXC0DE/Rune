@@ -687,7 +687,22 @@ pub struct ToolCallReport {
     /// polled a running command.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,
+    /// The id the model gave the call, as in the session and the JSONL records.
+    pub id: String,
+    /// What the call acts on, such as a path, a command or an address, without
+    /// secrets. Absent for a tool that acts on nothing named.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// How long the call ran. Absent when it did not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    /// Exit status of a command that ended during the call.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
 }
+
+/// Longest `target` of a call in the JSON result.
+const MAX_TARGET_BYTES: usize = 1024;
 
 /// The `action` argument of a call, when it is a short word.
 fn call_action(arguments: &str) -> Option<String> {
@@ -1298,6 +1313,10 @@ struct AskHost<'a> {
     enforced_schema: Option<std::sync::Arc<serde_json::Value>>,
     /// Whether an answer that did not match was already sent back.
     answer_returned: std::sync::atomic::AtomicBool,
+    /// How long each call ran, by its id. A provider may give an id again in a
+    /// later step, so an id has its times in order.
+    durations:
+        std::sync::Mutex<std::collections::BTreeMap<String, std::collections::VecDeque<u64>>>,
 }
 
 impl crate::auto_review::Keeper for AskHost<'_> {
@@ -1415,6 +1434,45 @@ impl AskHost<'_> {
             self.context.workspace(),
             &map_limits(&self.limits, self.settings.experiments),
         )
+    }
+
+    /// The record of one call for the JSON result.
+    fn report_call(&self, result: &turn::CallResult) -> ToolCallReport {
+        let call = &result.call;
+        let duration = lock(&self.durations)
+            .get_mut(&call.id)
+            .and_then(std::collections::VecDeque::pop_front);
+        let arguments: serde_json::Value =
+            serde_json::from_str(&call.arguments).unwrap_or_default();
+        // A rule is about a fetch's host; a reader wants the address.
+        let address = (call.name == "web_fetch")
+            .then(|| arguments.get("url")?.as_str())
+            .flatten();
+        let target = address
+            .map(str::to_owned)
+            .or_else(|| self.tool_permission_target(&call.name, &arguments))
+            .map(|target| {
+                let target = rune_net::redact::redact_credentials(&target, &self.secrets());
+                let target = rune_net::redact::redact(&target);
+                cut_at_boundary(target.trim_end(), MAX_TARGET_BYTES).to_owned()
+            });
+        ToolCallReport {
+            name: call.name.clone(),
+            status: if result.output.is_error {
+                "error"
+            } else {
+                "success"
+            },
+            action: call_action(&call.arguments),
+            id: call.id.clone(),
+            target,
+            duration_ms: duration.filter(|_| result.executed),
+            exit_code: result
+                .output
+                .check
+                .as_ref()
+                .and_then(|check| check.exit_code),
+        }
     }
 
     /// Number of the turn this run is.
@@ -2014,6 +2072,12 @@ impl Host for AskHost<'_> {
                 kind.replace('_', " "),
                 delay.as_secs_f64()
             );
+        }
+        if let Event::ToolFinished { call, elapsed, .. } = &event {
+            lock(&self.durations)
+                .entry(call.id.clone())
+                .or_default()
+                .push_back(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
         }
         {
             let mut counters = lock(&self.counters);
@@ -2724,6 +2788,7 @@ pub fn run(
             .map(std::sync::Arc::new),
         output_schema: options.output_schema.clone(),
         answer_returned: std::sync::atomic::AtomicBool::new(false),
+        durations: std::sync::Mutex::new(std::collections::BTreeMap::new()),
         objective,
         judged,
         effort,
@@ -2971,15 +3036,7 @@ pub fn run(
     let tool_calls = outcome
         .calls
         .iter()
-        .map(|call| ToolCallReport {
-            name: call.call.name.clone(),
-            status: if call.output.is_error {
-                "error"
-            } else {
-                "success"
-            },
-            action: call_action(&call.call.arguments),
-        })
+        .map(|call| host.report_call(call))
         .collect();
     let narration = outcome
         .narration
@@ -4050,14 +4107,18 @@ mod tests {
     #[test]
     fn a_tool_call_report_carries_a_name_and_status() {
         let report = ToolCallReport {
-            name: "read_file".to_owned(),
+            name: "update_plan".to_owned(),
             status: "success",
             action: None,
+            id: "c1".to_owned(),
+            target: None,
+            duration_ms: None,
+            exit_code: None,
         };
         let json = serde_json::to_value(&report).expect("serialize");
         assert_eq!(
             json,
-            serde_json::json!({"name": "read_file", "status": "success"})
+            serde_json::json!({"name": "update_plan", "status": "success", "id": "c1"})
         );
     }
 
