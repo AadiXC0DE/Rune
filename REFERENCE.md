@@ -1967,6 +1967,11 @@ copied into Rune's store, so a later `git gc` takes nothing from it. Files git d
 track are read and stored once, which takes longer the more there are. A home folder or
 a whole drive gets no checkpoints, since that would copy everything in it.
 
+A checkpoint holds files byte for byte, whatever `.gitattributes` says about line
+endings, encodings or filters. A checkpoint an earlier version took holds what git made
+of some of them. Going back to one gives a file the line endings or the encoding it has
+now, or those git gives it on a checkout when the file is gone.
+
 ### When a provider refuses or a limit is reached
 
 When the provider refuses a request on policy grounds, the session says so, with the

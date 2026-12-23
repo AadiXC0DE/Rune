@@ -14,6 +14,7 @@ use rune_core::private_files::{Below, PrivateFiles};
 use rune_exec::session::{Input, POLL_INTERVAL, Process};
 use sha2::{Digest as _, Sha256};
 
+mod exact;
 mod first;
 #[cfg(unix)]
 mod modes;
@@ -266,6 +267,7 @@ impl Shadow {
             let _ = writeln!(text, "[{section}]\n\t{name} = \"{value}\"");
         }
         paths::write_private(&config, &text)?;
+        self.keep_as_they_are()?;
         paths::write_private(
             &self.git_dir.join(WORKSPACE_FILE),
             &format!("{}\n", self.workspace),
@@ -290,6 +292,7 @@ impl Shadow {
             // command that was ended half way, and it would refuse every later one.
             let _ = std::fs::remove_file(format!("{}.lock", self.index));
         }
+        let mut unknown = self.upgrade()?;
         if !self.index.exists() {
             self.seed();
         }
@@ -312,7 +315,6 @@ impl Shadow {
             WRITE_DEADLINE,
         )?;
         let mut skipped = Vec::new();
-        let mut unknown = Vec::new();
         for path in listed
             .split(|byte| *byte == 0)
             .filter(|path| !path.is_empty())
@@ -335,6 +337,7 @@ impl Shadow {
         #[cfg(unix)]
         self.record_modes();
         let tree = trimmed(&self.snapshot_git(&["write-tree"], WRITE_DEADLINE)?);
+        self.note_tree(&tree, &[])?;
         Ok((tree, skipped))
     }
 
@@ -382,6 +385,8 @@ impl Shadow {
 
     /// Files that differ from `from` to `to`; binary files have no line counts.
     pub fn diff(&self, from: &str, to: &str) -> Result<Vec<FileChange>> {
+        let from = &*self.read_as_now(from, to)?;
+        let to = &*self.read_as_now(to, from)?;
         let base = ["diff-tree", "-r", "-z", "--no-renames"];
         let mut status_args = base.to_vec();
         status_args.extend(["--name-status", from, to]);
@@ -437,6 +442,7 @@ impl Shadow {
     /// deleted, and one that is there although `current` lacks it is not written
     /// over: both are [`ChangeKind::Kept`].
     pub fn restoring(&self, current: &str, target: &str) -> Result<Vec<FileChange>> {
+        let target = &*self.read_as_now(target, current)?;
         let mut changes = self.diff(current, target)?;
         let gone = |changes: &[FileChange]| -> Vec<String> {
             changes
@@ -532,6 +538,7 @@ impl Shadow {
     /// Every path is checked before anything is written, so an unsafe entry
     /// leaves the workspace as it was.
     pub fn restore(&self, current: &str, target: &str) -> Result<Vec<FileChange>> {
+        let target = &*self.read_as_now(target, current)?;
         let changes = self.restoring(current, target)?;
         for change in &changes {
             self.check_safe(&change.path)?;

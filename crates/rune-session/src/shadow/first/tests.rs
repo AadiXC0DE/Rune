@@ -7,9 +7,9 @@ use rune_core::paths::Paths;
 use crate::shadow::Shadow;
 
 /// Enough files for a first snapshot to go the quick way.
-const FILES: usize = 150;
+pub(in crate::shadow) const FILES: usize = 150;
 
-struct Fixture {
+pub(in crate::shadow) struct Fixture {
     _root: tempfile::TempDir,
     base: Utf8PathBuf,
     paths: Paths,
@@ -17,7 +17,7 @@ struct Fixture {
 
 /// Runs git as a user whose configuration holds only `config`, or returns false
 /// when there is no git.
-fn git(at: &Utf8Path, config: &[&str], args: &[&str]) -> Vec<u8> {
+pub(in crate::shadow) fn git(at: &Utf8Path, config: &[&str], args: &[&str]) -> Vec<u8> {
     let mut command = Command::new("git");
     for setting in [
         "user.name=t",
@@ -47,7 +47,7 @@ fn git(at: &Utf8Path, config: &[&str], args: &[&str]) -> Vec<u8> {
 impl Fixture {
     /// A repository with [`FILES`] committed files whose index is newer than all
     /// of them.
-    fn new(config: &[&str]) -> Self {
+    pub(in crate::shadow) fn new(config: &[&str]) -> Self {
         let root = tempfile::tempdir().expect("tempdir");
         let base = Utf8PathBuf::from_path_buf(root.path().canonicalize().expect("canonical"))
             .expect("utf8");
@@ -73,14 +73,14 @@ impl Fixture {
     }
 
     /// Commits everything, from files that are older than the index.
-    fn commit(&self, config: &[&str]) {
+    pub(in crate::shadow) fn commit(&self, config: &[&str]) {
         let work = self.work();
         age(&work);
         git(&work, config, &["add", "-A"]);
         git(&work, config, &["commit", "-qm", "all"]);
     }
 
-    fn work(&self) -> Utf8PathBuf {
+    pub(in crate::shadow) fn work(&self) -> Utf8PathBuf {
         self.base.join("work")
     }
 
@@ -90,7 +90,7 @@ impl Fixture {
         std::fs::write(path, text).expect("file");
     }
 
-    fn open(&self, workspace: &Utf8Path) -> Shadow {
+    pub(in crate::shadow) fn open(&self, workspace: &Utf8Path) -> Shadow {
         Shadow::open(&self.paths, workspace)
             .expect("open")
             .expect("a git workspace has a store")
@@ -112,7 +112,7 @@ fn age(root: &Utf8Path) {
 }
 
 /// Every file below a folder, relative to it, without git's own.
-fn files(root: &Utf8Path) -> Vec<String> {
+pub(in crate::shadow) fn files(root: &Utf8Path) -> Vec<String> {
     let mut found = Vec::new();
     let mut folders = vec![root.to_owned()];
     while let Some(folder) = folders.pop() {
@@ -133,7 +133,7 @@ fn files(root: &Utf8Path) -> Vec<String> {
 }
 
 /// The content of every file below a folder.
-fn contents(root: &Utf8Path) -> BTreeMap<String, Vec<u8>> {
+pub(in crate::shadow) fn contents(root: &Utf8Path) -> BTreeMap<String, Vec<u8>> {
     files(root)
         .into_iter()
         .map(|file| {
@@ -155,7 +155,7 @@ fn stamps(root: &Utf8Path) -> BTreeMap<String, (u64, std::time::SystemTime)> {
 }
 
 /// Objects the store holds in files of their own.
-fn loose(shadow: &Shadow) -> usize {
+pub(in crate::shadow) fn loose(shadow: &Shadow) -> usize {
     files(&shadow.git_dir().join("objects"))
         .iter()
         .filter(|file| !file.starts_with("pack/") && !file.starts_with("info/"))
@@ -164,7 +164,7 @@ fn loose(shadow: &Shadow) -> usize {
 
 /// Checks that a snapshot holds exactly the files of the work tree, byte for
 /// byte, and has all of it in the store.
-fn holds_everything(shadow: &Shadow, work: &Utf8Path, tree: &str) {
+pub(in crate::shadow) fn holds_everything(shadow: &Shadow, work: &Utf8Path, tree: &str) {
     let there = files(work);
     assert_eq!(shadow.first_not_held(tree, &there).expect("compared"), None);
     let store = format!("--git-dir={}", shadow.git_dir());

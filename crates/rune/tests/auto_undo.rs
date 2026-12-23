@@ -280,18 +280,88 @@ fn a_file_is_replaced_and_moved_without_a_question() {
 }
 
 #[test]
-fn a_file_git_would_store_changed_is_not_removed() {
+fn a_file_git_would_store_changed_is_removed_and_comes_back_as_it_was() {
     let project = Project::new();
     std::fs::write(project.path(".gitattributes"), "*.txt text eol=lf\n").expect("attributes");
     std::fs::write(project.path("notes.txt"), "one\r\ntwo\r\n").expect("file");
     let run = project.ask(&["rm notes.txt"], &[]);
-    assert!(project.read("notes.txt").is_some());
-    assert!(
-        run.result("c0")
-            .contains("git would store `notes.txt` changed"),
-        "{}",
-        run.result("c0")
+    assert_eq!(project.read("notes.txt"), None, "{}", run.result("c0"));
+    project.restore(&["--turn", "1"]);
+    assert_eq!(
+        project.read("notes.txt").as_deref(),
+        Some(b"one\r\ntwo\r\n".as_slice())
     );
+}
+
+/// The name of a file, what it holds and what a command turns it into.
+type Edited = (&'static str, Vec<u8>, Vec<u8>);
+
+/// A project whose attributes make git store none of its files as they are:
+/// with other line endings, in another encoding, as a pointer.
+fn converted() -> (Project, Vec<Edited>) {
+    fn wide(text: &str) -> Vec<u8> {
+        std::iter::once(0xfeff)
+            .chain(text.encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect()
+    }
+    let project = Project::new();
+    let attributes = "* text=auto\n*.bat text eol=crlf\n\
+                      *.rc text working-tree-encoding=UTF-16LE-BOM\n*.psd filter=large -text\n";
+    std::fs::write(project.path(".gitattributes"), attributes).expect("attributes");
+    let files = vec![
+        (
+            "dos.txt",
+            b"one\r\ntwo\r\n".to_vec(),
+            b"one\r\n2\r\n".to_vec(),
+        ),
+        ("run.bat", b"echo 1\r\n".to_vec(), b"echo 2\r\n".to_vec()),
+        ("app.rc", wide("one\r\n"), wide("two\r\n")),
+        ("art.psd", vec![0, 1, 13, 10], vec![0, 2, 13, 10]),
+    ];
+    std::fs::create_dir(project.path("new")).expect("folder");
+    for (name, before, after) in &files {
+        std::fs::write(project.path(name), before).expect("file");
+        std::fs::write(project.path("new").join(name), after).expect("file");
+    }
+    let work = project.path("");
+    let clean = "filter.large.clean=git hash-object --stdin";
+    git(&work, &["-c", clean, "add", "-A"]);
+    git(&work, &["-c", clean, "commit", "-qm", "converted"]);
+    (project, files)
+}
+
+#[test]
+fn undo_and_redo_give_back_the_bytes_whatever_the_attributes_say() {
+    for (undone, input) in [
+        (true, "Go.\n/undo\n/quit\n"),
+        (false, "Go.\n/undo\n/redo\n/quit\n"),
+    ] {
+        let (project, files) = converted();
+        let copy = r#"{"action":"run","command":"cp new/* ."}"#;
+        let provider = ScriptedProvider::start(vec![
+            Turn::call("copy", "shell", copy),
+            Turn::text("done"),
+            Turn::text("nothing checks it"),
+        ]);
+        let free = [
+            "--permission-mode",
+            "full-access",
+            "--allow-unsandboxed",
+            "--accessible",
+        ];
+        let output = project.rune(&provider.base_url(), &free, input);
+        let shown = String::from_utf8_lossy(&output.stdout);
+        for (name, before, after) in &files {
+            assert!(shown.contains(&format!("restored {name}")), "{shown}");
+            let expected = if undone { before } else { after };
+            assert_eq!(
+                project.read(name).as_ref(),
+                Some(expected),
+                "{name}\n{shown}"
+            );
+        }
+    }
 }
 
 #[test]
