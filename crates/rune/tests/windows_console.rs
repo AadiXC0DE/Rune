@@ -634,3 +634,18 @@ fn an_accessible_session_announces_a_child_in_lines() {
     expect_screen(&mut console, "PARENT_DONE");
     assert!(!screen.contains("1 agent"), "{screen}");
 }
+
+#[test]
+fn two_escapes_that_arrive_together_open_the_rewind_list() {
+    let fixture = Fixture::new(vec![Turn::text("Noted.")]);
+    let mut console = fixture.spawn(&[], 100, 24);
+    expect_screen(&mut console, "/ commands");
+    submit(&mut console, "remember this");
+    console
+        .wait_until("the end of the turn", WAIT, |screen| {
+            screen.contains("Noted.") && screen.contains("/ commands")
+        })
+        .unwrap_or_else(|message| panic!("{message}"));
+    console.write(b"\x1b\x1b").expect("escape twice");
+    expect_screen(&mut console, "rewind to before which message?");
+}

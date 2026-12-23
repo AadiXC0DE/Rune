@@ -484,6 +484,8 @@ pub struct KeyReader {
     /// The side arrow pressed since the last look, while they are reported.
     side: Option<Side>,
     burst: Burst,
+    /// An Escape still to be reported: the second of two read as one.
+    escape_owed: bool,
 }
 
 /// A plain left or right arrow, for a menu that gives them a meaning.
@@ -540,6 +542,7 @@ impl KeyReader {
             side_keys: false,
             side: None,
             burst: Burst::default(),
+            escape_owed: false,
         }
     }
 
@@ -561,6 +564,7 @@ impl KeyReader {
             side_keys: false,
             side: None,
             burst: Burst::default(),
+            escape_owed: false,
         }
     }
 
@@ -799,10 +803,13 @@ impl KeyReader {
         if !self.active {
             return KeyAction::Ignored;
         }
+        if std::mem::take(&mut self.escape_owed) {
+            return self.apply(KeyCode::Esc.into());
+        }
         // Polled rather than blocking, so a resumed process redraws without
         // waiting for a key.
         let queued = self.queued();
-        loop {
+        let pair = loop {
             if crate::modes::redraw_pending() {
                 return KeyAction::Ignored;
             }
@@ -811,17 +818,20 @@ impl KeyReader {
             } else {
                 REDRAW_POLL
             };
-            if crossterm::event::poll(wait).unwrap_or(true) {
-                break;
+            match poll_event(wait) {
+                Ok(Polled::Nothing) => {}
+                Ok(Polled::Event { two_bytes }) => break two_bytes,
+                Err(_) => break false,
             }
             if self.burst.active() {
                 self.end_burst();
                 return KeyAction::Ignored;
             }
-        }
+        };
         let Ok(event) = crossterm::event::read() else {
             return KeyAction::Ignored;
         };
+        let event = self.split_escapes(event, pair);
         self.handle_at(event, Instant::now(), queued)
             .unwrap_or(KeyAction::Ignored)
     }
@@ -835,13 +845,16 @@ impl KeyReader {
         if !self.active {
             return None;
         }
+        if std::mem::take(&mut self.escape_owed) {
+            return Some(self.apply(KeyCode::Esc.into()));
+        }
         let queued = self.queued();
         let wait = if self.burst.active() {
             timeout.min(BURST_IDLE)
         } else {
             timeout
         };
-        if !crossterm::event::poll(wait).unwrap_or(false) {
+        let Ok(Polled::Event { two_bytes }) = poll_event(wait) else {
             let idle = self
                 .burst
                 .last
@@ -851,11 +864,24 @@ impl KeyReader {
                 return Some(KeyAction::Ignored);
             }
             return None;
-        }
+        };
         let Ok(event) = crossterm::event::read() else {
             return None;
         };
+        let event = self.split_escapes(event, two_bytes);
         self.handle_at(event, Instant::now(), queued)
+    }
+
+    /// Makes two presses of an Escape that stands for two: the second is
+    /// reported by the next read. A Windows console names them Alt with Escape.
+    fn split_escapes(&mut self, event: Event, two_bytes: bool) -> Event {
+        let one = Event::Key(KeyCode::Esc.into());
+        self.escape_owed = if cfg!(windows) {
+            event == Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::ALT))
+        } else {
+            two_bytes && event == one
+        };
+        if self.escape_owed { one } else { event }
     }
 
     /// Returns whether an event is already waiting, which means it arrived
@@ -925,6 +951,7 @@ impl KeyReader {
         if !self.active {
             return;
         }
+        self.escape_owed = false;
         while crossterm::event::poll(Duration::ZERO).unwrap_or(false) {
             match crossterm::event::read() {
                 Ok(event) => self.note_focus(&event),
@@ -1295,6 +1322,67 @@ impl Default for KeyReader {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// What a wait for the next terminal event ended with.
+enum Polled {
+    /// The time passed without one.
+    Nothing,
+    /// One is ready to be read.
+    Event {
+        /// It came from a read that took exactly two bytes. When it is a plain
+        /// Escape, those were two Escape bytes, which the key library reports
+        /// as one key: any other second byte would have made another key.
+        two_bytes: bool,
+    },
+}
+
+/// Waits up to `timeout` for a terminal event.
+///
+/// On Unix it waits on the terminal itself, so the bytes can be counted before
+/// the key library takes them. Only a read that empties the terminal counts:
+/// events the library still held leave the count as it was. Two bytes and no
+/// more, because Option with an arrow also begins with two Escape bytes on
+/// some terminals.
+#[cfg(unix)]
+fn poll_event(timeout: Duration) -> std::io::Result<Polled> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let started = Instant::now();
+    let stdin = rustix::stdio::stdin();
+    let waiting = || rustix::io::ioctl_fionread(stdin).unwrap_or(0);
+    // Once the terminal has bytes, or cannot be waited on here, the rest of
+    // the wait is the library's: the bytes may be only part of a key.
+    let mut handed_over = false;
+    loop {
+        let before = waiting();
+        let left = timeout.saturating_sub(started.elapsed());
+        let wait = if handed_over { left } else { Duration::ZERO };
+        if crossterm::event::poll(wait)? {
+            return Ok(Polled::Event {
+                two_bytes: before == 2 && waiting() == 0,
+            });
+        }
+        if left.is_zero() || handed_over {
+            return Ok(Polled::Nothing);
+        }
+        // Short, because a new window size is an event this wait does not see.
+        let wait = Timespec::try_from(left.min(REDRAW_POLL)).ok();
+        let mut fds = [PollFd::new(&stdin, PollFlags::IN)];
+        handed_over = !matches!(
+            poll(&mut fds, wait.as_ref()),
+            Ok(0) | Err(rustix::io::Errno::INTR)
+        );
+    }
+}
+
+/// Waits up to `timeout` for a terminal event. The console reports each press.
+#[cfg(not(unix))]
+fn poll_event(timeout: Duration) -> std::io::Result<Polled> {
+    Ok(if crossterm::event::poll(timeout)? {
+        Polled::Event { two_bytes: false }
+    } else {
+        Polled::Nothing
+    })
 }
 
 /// Restores key input even when spawning or reading the editor fails.
@@ -1773,6 +1861,7 @@ mod tests {
             side_keys: false,
             side: None,
             burst: Burst::default(),
+            escape_owed: false,
         }
     }
 

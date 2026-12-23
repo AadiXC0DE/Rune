@@ -174,6 +174,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Fixed
 
+- Two quick presses of Escape are two presses again when a slow link or a busy machine
+  delivers them together, so rewinding and interrupting no longer need another try.
 - On Windows, closing an MCP server took about two seconds.
 - A session started with `--offline`, `--network` or a limit on the command line lost
   it when the first start connected a provider.

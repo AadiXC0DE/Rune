@@ -20,7 +20,7 @@ import time
 requests = []
 errors = []
 scenario = sys.argv[2]
-assert scenario in {"edit", "files"}, scenario
+assert scenario in {"edit", "files", "fast"}, scenario
 
 
 def chunk(delta, finish=None):
@@ -169,13 +169,41 @@ with tempfile.TemporaryDirectory(prefix="rune-rewind-") as directory:
         settle()
 
     def rewind(begin):
-        # Two Escape bytes in one read are taken for one press, so the second
-        # waits until the first has been drawn.
+        # Each press is drawn before the next is sent, as slow keys are.
         os.write(master, b"\x1b")
         wait_for("\x1b[?25h", begin)
         os.write(master, b"\x1b")
         wait_for("rewind to before which message?", begin)
         settle()
+
+    def fast_scenario():
+        send("one", "A1")
+        # What a slow link delivers at once: two presses, then the same two
+        # reported the unambiguous way.
+        for presses in (b"\x1b\x1b", b"\x1b[27u\x1b[27u"):
+            begin = len(transcript)
+            os.write(master, presses)
+            wait_for("rewind to before which message?", begin)
+            settle()
+            os.write(master, b"\x1b")
+            settle()
+            # The gesture starts over: one more press opens nothing.
+            begin = len(transcript)
+            os.write(master, b"\x1b")
+            settle()
+            os.write(master, b"x")
+            wait_for("> x", begin)
+            # Option with an arrow begins with the same two bytes.
+            os.write(master, b"\x7f\x1b\x1b[A")
+            wait_for("[A", begin)
+            settle()
+            assert b"rewind to before which" not in transcript[begin:], (
+                transcript[begin:].decode(errors="replace")
+            )
+            os.write(master, b"\x7f\x7f")
+            settle()
+        os.write(master, b"/quit\r")
+        assert drain_wait(child, master, 15, transcript) == 0
 
     def files_scenario(original):
         made = workspace / "x.txt"
@@ -226,6 +254,9 @@ with tempfile.TemporaryDirectory(prefix="rune-rewind-") as directory:
         settle()
         if scenario == "files":
             files_scenario(original)
+            sys.exit(0)
+        if scenario == "fast":
+            fast_scenario()
             sys.exit(0)
         send("one", "A1")
         send("two", "A2")
