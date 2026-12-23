@@ -171,7 +171,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
   child still only reads. It needs a git repository with a commit.
 - An earlier subagent can be given another task with `continue: "child-1"`. It goes on
   from its whole conversation, and one whose changes could not be brought back works on
-  in its copy, with the project's version of each file beside its own.
+  in its copy, with the project's version of each file beside its own. Asked with
+  `write: false` it only answers, and its unfinished changes stay in the copy.
 - Subagents can work in the background. With `background: true` the call returns at
   once and the agent goes on; the result reaches it before its next request, and
   changes come back at that moment. A turn waits for the children it left running, and
@@ -634,6 +635,12 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 #### Windows
 
+- Characters that need AltGr can be typed: `@`, `{`, `[`, `\`, `|`, `~` and the euro sign on
+  German, French, Spanish and similar keyboards, and the Polish letters. Nothing appeared.
+- An MCP server, a hook or a project tool named by a script, such as `npx`, starts. It said
+  "program not found", although the same name worked in every shell.
+- Ctrl-G opens the draft in your editor and `v` in the transcript opens the pager. Both were
+  given a file name with quotes in it. Without `EDITOR` the editor is Notepad.
 - `rune upgrade` and `auto_upgrade = "install"` failed with "Access is denied" on the
   installed program, since Windows does not let a running one be replaced. It is now moved
   aside, comes back if the new one cannot take its place, and is deleted when Rune next
@@ -664,6 +671,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 #### Linux and macOS
 
+- Closing the terminal, or ending Rune or an editor's server with a signal, ends the commands
+  it started. On macOS, and on Linux without a sandbox, a development server kept running and
+  held its port.
 - On Linux and macOS, Rune would not start when its configuration folder had been
   made by hand with the usual permissions. That folder is now closed to others
   instead, unless others could write to it. Folders that hold credentials are
@@ -676,6 +686,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 #### Libraries
 
+- `askStream` of the Node package failed on every run, since it did not know the newer
+  records of `rune ask --jsonl`. It yields all of them, and what a later version adds.
 - The C library sent the key in the wrong header for the `anthropic` and `gemini` dialects.
 - In the browser package a conversation that outgrew the model's window failed on every
   later prompt. It is summarized and goes on, and requests are shaped for the model.
@@ -685,6 +697,12 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 #### Everything else
 
+- A command that keeps running and has printed more than 32 KiB, such as a development
+  server, is heard again: `interact` gives what it printed since the last look. It gave
+  nothing, and `wait_for` could match a line without showing it.
+- `write_file` keeps the line endings of a file that ends every line with CRLF.
+- Tool calls recovered from the text of a local model have ids of their own. An export
+  showed one result under all of them, and old results were not cleared from the context.
 - Every start, and every request of an editor session, walked the whole project,
   `node_modules` included, to find `AGENTS.md` files in subdirectories. Rune now
   looks for them only on the way to a path a tool touches. One beyond the first
