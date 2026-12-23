@@ -253,7 +253,7 @@ pub(super) fn arrive(live: &mut Live, to: Destination) -> Result<()> {
     );
     lock_value(&host.effort_noticed).clear();
     lock_value(&host.pending_model).take();
-    lock_value(&host.last_plan).take();
+    lock_value(&host.warming.last_plan).take();
     host.permission_settings = settings.clone();
     host.setup.connected();
 

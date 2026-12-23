@@ -30,6 +30,7 @@ use super::plan_block::PlanBlock;
 use super::screen::{LiveSink, Screen};
 use super::status::SessionInfo;
 use super::stream::{ReasoningMode, Stream};
+use super::warming::Warming;
 use super::{FrozenObjective, SessionHost, TerminalQuestions, request_estimate, setup};
 use crate::auto_review::AutoReview;
 use crate::context_watch;
@@ -360,10 +361,8 @@ pub(super) fn test_host() -> SessionHost {
         branch: Mutex::new(None),
         statusline: Mutex::new(StatusField::ALL.to_vec()),
         questions,
-        last_plan: Mutex::new(None),
+        warming: Warming::new(std::time::Duration::from_millis(50)),
         asides: Arc::default(),
-        warming: Arc::default(),
-        warm_interval: std::time::Duration::from_millis(50),
         pending_model: Mutex::new(None),
         earlier: Mutex::new(None),
         ignored_reported: Mutex::new(std::collections::BTreeSet::new()),
