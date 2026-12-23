@@ -228,6 +228,51 @@ fn calls_that_are_stopped_do_not_use_up_the_reconnects() {
 }
 
 #[test]
+fn a_stopped_call_to_a_remote_server_is_not_waited_for() {
+    let answer = json!({ "content": [{ "type": "text", "text": "answered" }] });
+    let mut slow = healthy_steps("2025-06-18");
+    slow.retain(|step| step.method != "tools/call");
+    slow.push(once("tools/call", Scripted::Hang));
+    slow.push(step("tools/call", Scripted::Call(answer)));
+    let slow = ScriptedHttp::start(slow);
+    let other = ScriptedHttp::start(healthy_steps("2025-06-18"));
+    let mut configured = slow.config("slow");
+    configured.operation_timeout_ms = 600_000;
+    let client = Client::new(&budget());
+    client
+        .connect_all(&[configured, other.config("other")])
+        .expect("connect");
+    let tool = |server: &str| {
+        let tools = client.tools();
+        let tool = tools.iter().find(|tool| tool.server == server);
+        tool.expect("a tool").name.clone()
+    };
+    // Stopped once the server has the request, which it never answers.
+    let error = client
+        .call_cancellable(&tool("slow"), &json!({"who":"world"}), &|| {
+            slow.count("tools/call") > 0
+        })
+        .expect_err("cancelled");
+    assert_eq!(error.code(), ErrorCode::Cancelled, "{error}");
+    let arguments = json!({"who":"world"});
+    client.call(&tool("other"), &arguments).expect("the other");
+    let outcome = client.call(&tool("slow"), &arguments).expect("again");
+    assert_eq!(outcome.text, "answered");
+    let status = client.server("slow").expect("status");
+    assert!(status.connected && status.restarts == 0, "{status:?}");
+    assert_eq!(slow.count("initialize"), 1);
+    let started = Instant::now();
+    while !slow
+        .session_headers()
+        .iter()
+        .any(|(method, session, _)| method == "notifications/cancelled" && session.is_some())
+    {
+        assert!(started.elapsed() < Duration::from_secs(30), "never told");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
 fn a_stdio_server_connects_lists_tools_and_executes_one() {
     let fixture = Fixture::new("standard");
     let client = Client::new(&budget());

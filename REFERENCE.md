@@ -612,9 +612,11 @@ Full-access mode does not grant project startup trust. Optional startup failures
 appear as notices (warnings on standard error in `rune ask`), between turns when the
 server fails later; a required server
 failure prevents the session or run from starting.
-Startup and calls use the configured MCP timeouts. Ctrl-C cancels a pending
-stdio call, and exiting the session terminates its server process groups with a
-bounded termination grace. HTTP servers are skipped with `--offline`, including
+Startup and calls use the configured MCP timeouts. Escape or Ctrl-C stops a pending
+call: a stdio server is ended and starts again with the next call, and a remote one is
+told that the answer is no longer wanted. Exiting the session terminates its server
+process groups with a bounded termination grace. HTTP servers are skipped with
+`--offline`, including
 loopback endpoints, before resolving credentials or connecting. SSE servers are
 not connected by interactive sessions.
 

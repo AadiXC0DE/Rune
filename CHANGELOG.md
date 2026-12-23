@@ -600,6 +600,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
   the model in sessions started within a day, unless there is a key.
 - Hooks saw `max_tokens`, `input_tokens` and other counts as `[redacted]`.
 - Stopping two calls to an MCP server in a row no longer removes its tools from the session.
+- Escape and Ctrl-C stop a call to an MCP server over HTTP. The turn waited for the answer,
+  up to a minute.
 
 #### Editor sessions
 

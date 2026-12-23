@@ -7,13 +7,17 @@ mod support;
 use support::CommandExt as _;
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use rune_testkit::routes::{Reply, RouteServer};
 use rune_testkit::scripted::{ScriptedProvider, Turn};
 use serde_json::{Value, json};
 
-/// A server offering `echo`, `fail` and `draw`. With a second argument it does
+/// A server offering `echo`, `fail`, `draw` and `hang`, which makes the file
+/// `hanging` and never answers. With a second argument it does
 /// not answer `initialize` until that file exists. It greets on the stream the
 /// protocol uses, as many servers do.
 const SERVER: &str = r#"
@@ -31,9 +35,13 @@ for line in sys.stdin:
     elif method == "tools/list":
         schema = {"type": "object", "properties": {}}
         result = {"tools": [{"name": name, "description": "Fixture " + name, "inputSchema": schema}
-                            for name in ("echo", "fail", "draw")]}
+                            for name in ("echo", "fail", "draw", "hang")]}
     elif request["params"]["name"] == "fail":
         result = {"content": [{"type": "text", "text": "disk full"}], "isError": True}
+    elif request["params"]["name"] == "hang":
+        open("hanging", "w").close()
+        while True:
+            time.sleep(1)
     elif request["params"]["name"] == "draw":
         result = {"content": [{"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo="}]}
     else:
@@ -279,4 +287,123 @@ fn a_check_shows_what_the_server_printed_beside_the_protocol() {
     let said = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "{output:?}");
     assert!(said.contains("fixture server listening"), "{said}");
+}
+
+/// A server over HTTP that never answers a call of `hang`, and sets `hanging`.
+fn remote_server(hanging: Arc<AtomicBool>) -> RouteServer {
+    RouteServer::start(move |asked| {
+        let request = asked.json();
+        let result = match request["method"].as_str().unwrap_or_default() {
+            "initialize" => json!({
+                "protocolVersion": request["params"]["protocolVersion"],
+                "capabilities": {"tools": {}},
+            }),
+            "tools/list" => {
+                let schema = json!({"type": "object"});
+                let tool = |name| json!({"name": name, "description": name, "inputSchema": schema});
+                json!({"tools": [tool("echo"), tool("hang")]})
+            }
+            "tools/call" if request["params"]["name"] == "hang" => {
+                hanging.store(true, Ordering::SeqCst);
+                loop {
+                    std::thread::park();
+                }
+            }
+            _ => json!({"content": [{"type": "text", "text": "the far echo"}]}),
+        };
+        Reply::json(&json!({"jsonrpc": "2.0", "id": request["id"], "result": result}))
+    })
+}
+
+/// Waits for something another process does.
+fn until(what: &str, shown: &Mutex<String>, happened: impl Fn() -> bool) {
+    let started = std::time::Instant::now();
+    while !happened() {
+        let waited = started.elapsed() < Duration::from_secs(60);
+        assert!(waited, "not {what}: {}", shown.lock().expect("output"));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_call_that_is_stopped_ends_at_once_and_its_server_stays_usable() {
+    let home = Home::new(&[]);
+    let far_hangs = Arc::new(AtomicBool::new(false));
+    let remote = remote_server(Arc::clone(&far_hangs));
+    let local = std::fs::read_to_string(home.path("config.toml")).expect("configuration");
+    let config = format!(
+        "{local}[mcp_servers.far]\nurl = \"{}/mcp\"\n[limits]\nmcp_operation_timeout_ms = 600000\n",
+        remote.address()
+    );
+    std::fs::write(home.path("config.toml"), config).expect("configuration");
+    home.list_tools();
+    let call = |name: &str| Turn::call("use", name, "{}");
+    let provider = ScriptedProvider::start(vec![
+        call("mcp_far_hang"),
+        call("mcp_local_hang"),
+        call("mcp_local_hang"),
+        call("mcp_local_echo"),
+        call("mcp_far_echo"),
+        Turn::text("done"),
+    ]);
+    let mut child = home
+        .command()
+        .env("RUNE_PROVIDER", "groq")
+        .env("RUNE_BASE_URL", provider.base_url())
+        .env("RUNE_MODEL", "fixture-model")
+        .env("RUNE_API_KEY_ENV", "RUNE_MCP_TEST_KEY")
+        .env("RUNE_MCP_TEST_KEY", "fixture-key")
+        .env("RUNE_MODELS_DEV_URL", "http://127.0.0.1:9/none")
+        .args(["--accessible", "--permission-mode", "full-access"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("CLI");
+    let mut input = child.stdin.take().expect("stdin");
+    let output = std::io::BufReader::new(child.stdout.take().expect("stdout"));
+    let shown = Arc::new(Mutex::new(String::new()));
+    let printed = Arc::clone(&shown);
+    let reader = std::thread::spawn(move || {
+        for line in std::io::BufRead::lines(output).map_while(Result::ok) {
+            let mut printed = printed.lock().expect("output");
+            printed.push_str(&line);
+            printed.push('\n');
+        }
+    });
+    let count = |text: &str| shown.lock().expect("output").matches(text).count();
+    let mut write = |text: &str| {
+        std::io::Write::write_all(&mut input, text.as_bytes()).expect("typed");
+        std::io::Write::flush(&mut input).expect("typed");
+    };
+    let hanging = home.path("hanging");
+    for turn in 1..=3 {
+        write("go\n");
+        if turn == 1 {
+            until("the far server is called", &shown, || {
+                far_hangs.load(Ordering::SeqCst)
+            });
+        } else {
+            until("the local server is called", &shown, || hanging.exists());
+            std::fs::remove_file(&hanging).expect("seen");
+        }
+        write("/cancel\n");
+        until("the turn ends", &shown, || {
+            count("Notice: interrupted") >= turn
+        });
+    }
+    write("/mcp\n");
+    until("the servers are listed", &shown, || {
+        count("the next call starts it again") > 0
+    });
+    write("go on\n");
+    until("the turn is answered", &shown, || {
+        count("Assistant: done") > 0
+    });
+    write("/quit\n");
+    assert!(child.wait().expect("ended").success());
+    reader.join().expect("output");
+    let requests = bodies(&provider);
+    let results = requests.last().expect("a request")["messages"].to_string();
+    assert!(results.contains("the echo"), "{results}");
+    assert!(results.contains("the far echo"), "{results}");
 }
