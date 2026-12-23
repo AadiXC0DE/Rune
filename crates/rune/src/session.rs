@@ -7625,8 +7625,14 @@ fn run_accessible<T: Send>(
 /// Anything but `/cancel` waits for the turn to end: a prompt typed ahead stays
 /// the next prompt.
 fn take_typed(host: &SessionHost, input: &mut dyn InputSource, wait: std::time::Duration) -> bool {
-    let Ok(rune_term::shell::Polled::Line(line)) = input.poll_line(wait) else {
-        return false;
+    let line = match input.poll_line(wait) {
+        Ok(rune_term::shell::Polled::Line(line)) => line,
+        Ok(rune_term::shell::Polled::Nothing) => return false,
+        // An input that has ended says so at once, however often it is asked.
+        Ok(rune_term::shell::Polled::End) | Err(_) => {
+            std::thread::sleep(wait);
+            return false;
+        }
     };
     if line.trim() == "/cancel" {
         host.interrupt();
@@ -20577,6 +20583,39 @@ mod tests {
         );
         assert_eq!(task_age(std::time::Duration::from_secs(65)), "1m05s");
         assert_eq!(task_age(std::time::Duration::from_secs(3725)), "1h02m");
+    }
+
+    /// Input that has ended, counting how often it is asked.
+    struct EndedInput(usize);
+
+    impl InputSource for EndedInput {
+        fn next_line(&mut self) -> Result<Option<String>> {
+            Ok(None)
+        }
+
+        fn poll_line(&mut self, _timeout: std::time::Duration) -> Result<rune_term::shell::Polled> {
+            self.0 = self.0.saturating_add(1);
+            Ok(rune_term::shell::Polled::End)
+        }
+    }
+
+    #[test]
+    fn a_turn_without_input_does_not_keep_asking_for_it() {
+        let host = test_host();
+        let mut input = EndedInput(0);
+        let started = std::time::Instant::now();
+        let steered = run_accessible(&mut History::new(), &host, &mut input, |_| {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            Ok(())
+        });
+        steered.outcome.expect("the work ended");
+        let most = started
+            .elapsed()
+            .as_millis()
+            .checked_div(rune_term::shell::POLL_INTERVAL.as_millis())
+            .and_then(|polls| usize::try_from(polls).ok())
+            .expect("a count");
+        assert!(input.0 <= most.saturating_add(1), "{} of {most}", input.0);
     }
 
     #[test]
