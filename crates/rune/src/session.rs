@@ -3,6 +3,15 @@
 //! Connects the terminal shell loop to the agent. One turn runs at a time; a
 //! line typed while a turn is running is queued rather than refused, which is
 //! what makes the shell usable while the model is working.
+//!
+//! This file says what a session is and holds its loop, [`converse`]. What it
+//! does is in the files of `session/`, each with the state it owns:
+//! - starting: `opening`, `setup`, `reconnect`, `saved`, `prefix`;
+//! - the prompt: `composer`, `completing`, `mentions`, `prompt_search`, `pickers`;
+//! - what a line does: `line`, `commands`, `message`, `typed`, `aside`;
+//! - a turn: `turns`, `host`, `approval`, `questions`, `hooks`, `turn_report`;
+//! - what is drawn: `screen`, `stream`, `calls`, `plan_block`, `status`, `viewer`;
+//! - one file for each of the larger commands, by its name.
 
 use std::io::Write as _;
 use std::sync::{Arc, Mutex};
