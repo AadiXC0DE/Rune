@@ -1303,9 +1303,12 @@ mod tests {
     /// whether its last bytes have been copied out of the pipe yet. A caller
     /// that reads immediately after this sees whatever the reader thread has
     /// managed to move so far, which is a race a loaded machine can win.
+    ///
+    /// The limit is for a process that hangs. The first start of PowerShell alone
+    /// can take over ten seconds on a small machine.
     fn exit_of(process: &Process) -> Exit {
         assert!(
-            wait_until(|| process.exit().is_some(), Duration::from_secs(10)),
+            wait_until(|| process.exit().is_some(), Duration::from_secs(60)),
             "the process did not end"
         );
         process.drain_output(Duration::from_secs(5));
