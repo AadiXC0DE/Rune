@@ -44,6 +44,10 @@ use crate::checkpoint::{OUTSIDE_CHANGES, RestoreAsk, error_lines, outside_change
 use crate::context_watch;
 use crate::parts::{self, Parts, Place};
 use crate::session_log::{self, Recorder};
+use text::{
+    RESET, error_line, error_note, escape_controls, first_line_cut, format_elapsed, output_lines,
+    plural, shorten, shorten_middle, styled,
+};
 
 mod aside;
 mod go_on;
@@ -55,6 +59,7 @@ mod setup;
 mod spending;
 #[cfg(test)]
 mod test_support;
+mod text;
 
 pub(crate) use rune_tools::contract::base64_encode;
 pub use setup::{can_open_unconnected, prepare_unconnected};
@@ -9081,30 +9086,6 @@ const FILE_TOOLS: &[&str] = &[
 /// repeated under a request.
 const PLAIN_APPROVAL_REASON: &str = "requires approval";
 
-/// Returns true for the zero-width and direction-changing characters that
-/// can make text read differently from what it is.
-const fn is_invisible_format(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
-    )
-}
-
-/// Shows control characters, invisible format characters and backslashes
-/// escaped, so a line cannot hide what follows it or pass for another.
-fn escape_controls(text: &str) -> String {
-    text.chars()
-        .map(|ch| {
-            let hidden = ch == '\\' || ch.is_control() || is_invisible_format(ch);
-            if hidden {
-                ch.escape_debug().to_string()
-            } else {
-                ch.to_string()
-            }
-        })
-        .collect()
-}
-
 /// Whether the target of an approval for `tool` is a command line.
 fn names_command(tool: &str) -> bool {
     matches!(tool, "shell" | rune_tools::shell::OUTSIDE_SANDBOX)
@@ -12179,9 +12160,6 @@ fn diff_entries(
     Ok(entries)
 }
 
-/// Closes a styled row.
-const RESET: &str = "\u{1b}[0m";
-
 /// How many completions are shown at once.
 ///
 /// A short window keeps the list from swallowing the screen: a bare slash
@@ -12610,17 +12588,6 @@ fn slash_word(line: &str) -> Option<&str> {
     Some(rest)
 }
 
-/// Wraps `text` in `open`, closing it again.
-///
-/// A theme without color yields an empty sequence, and a row surrounded by two
-/// empty strings would carry escapes the terminal has nothing to do with.
-fn styled(open: &str, text: &str) -> String {
-    if open.is_empty() {
-        return text.to_owned();
-    }
-    format!("{open}{text}{RESET}")
-}
-
 /// Wraps finished command output and leaves the prompt under it.
 ///
 /// Every writer must go through the renderer: text written straight to the
@@ -12655,19 +12622,6 @@ fn flush_lines(host: &SessionHost, sink: &mut LockedSink, lines: &[String]) -> R
         sink.flush()?;
     }
     Ok(())
-}
-
-/// Splits captured command output into logical lines for [`flush_lines`].
-///
-/// A trailing newline produces an empty final line, which would commit a blank
-/// row and move the prompt down for no reason, so it is dropped.
-fn output_lines(bytes: &[u8]) -> Vec<String> {
-    let text = String::from_utf8_lossy(bytes);
-    let trimmed = text.strip_suffix('\n').unwrap_or(&text);
-    if trimmed.is_empty() {
-        return Vec::new();
-    }
-    trimmed.lines().map(str::to_owned).collect()
 }
 
 /// Reports a model choice through the renderer.
@@ -14288,17 +14242,6 @@ enum RewindAction {
     Fork,
 }
 
-/// The first line of `text`, at most `limit` characters, `…` when cut.
-fn first_line_cut(text: &str, limit: usize) -> String {
-    let first = text.lines().next().unwrap_or("").trim();
-    if first.chars().count() <= limit {
-        return first.to_owned();
-    }
-    let mut cut: String = first.chars().take(limit).collect();
-    cut.push('…');
-    cut
-}
-
 /// The actions offered when only the conversation can go back.
 const REWIND_ACTIONS: [&str; 2] = ["edit and resend", "fork here"];
 
@@ -15355,14 +15298,6 @@ struct SessionInfo<'a> {
 const RESUME_USAGE: &str =
     "use /resume <id> to open one; `rune sessions --all` lists those of every folder";
 
-/// Formats an error as a note: its message, then its hint.
-fn error_note(err: &RuneError) -> String {
-    match err.hint() {
-        Some(hint) => format!("{}\n{hint}", err.message()),
-        None => err.message().to_owned(),
-    }
-}
-
 /// Reads a saved session for `/resume`, naming an unknown id plainly.
 fn open_saved(
     paths: &Paths,
@@ -16061,27 +15996,6 @@ fn shown_elapsed(elapsed: std::time::Duration) -> String {
     } else {
         String::new()
     }
-}
-
-/// Returns the first non-empty line of a failed call's result, sanitized.
-///
-/// A structured error is a JSON object; its message is the line shown.
-fn error_line(text: &str) -> String {
-    let line = text
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or_default();
-    let message = serde_json::from_str::<serde_json::Value>(line)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("message")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
-        });
-    let message = message.unwrap_or_else(|| line.to_owned());
-    transcript::sanitize(message.lines().next().unwrap_or_default())
 }
 
 /// A successful exploration call held to be folded into one row with others.
@@ -16918,83 +16832,6 @@ fn test_counts(text: &str) -> Option<(usize, usize)> {
         }
     }
     Some((passed, failed))
-}
-
-/// Counts something, in the singular when there is one.
-fn plural(count: usize, noun: &str) -> String {
-    if count == 1 {
-        format!("1 {noun}")
-    } else {
-        format!("{count} {noun}s")
-    }
-}
-
-/// Renders a duration the way a person reads it.
-fn format_elapsed(elapsed: std::time::Duration) -> String {
-    let millis = elapsed.as_millis();
-    if millis < 1000 {
-        format!("{millis}ms")
-    } else if millis < 60_000 {
-        format!("{:.1}s", elapsed.as_secs_f64())
-    } else {
-        format!("{}m{:02}s", millis / 60_000, (millis / 1000) % 60)
-    }
-}
-
-/// Cuts text to `width` columns, marking the cut.
-fn shorten(text: &str, width: usize, ascii: bool) -> String {
-    let marker = if ascii { "..." } else { "\u{2026}" };
-    if rune_term::width::str_width(text) <= width {
-        return text.to_owned();
-    }
-    let mut out = String::new();
-    let mut used: usize = 0;
-    let room = width.saturating_sub(rune_term::width::str_width(marker));
-    for ch in text.chars() {
-        let cell = rune_term::width::str_width(ch.encode_utf8(&mut [0; 4]));
-        if used.saturating_add(cell) > room {
-            break;
-        }
-        used = used.saturating_add(cell);
-        out.push(ch);
-    }
-    out.push_str(marker);
-    out
-}
-
-/// Cuts text to `width` columns in the middle, keeping its start and its end
-/// around the mark; the end keeps the larger half.
-fn shorten_middle(text: &str, width: usize, ascii: bool) -> String {
-    let marker = if ascii { "..." } else { "\u{2026}" };
-    if rune_term::width::str_width(text) <= width {
-        return text.to_owned();
-    }
-    let room = width.saturating_sub(rune_term::width::str_width(marker));
-    let head_room = room / 2;
-    let tail_room = room.saturating_sub(head_room);
-    let graphemes: Vec<&str> = rune_term::width::graphemes(text).collect();
-    let mut head = String::new();
-    let mut used = 0usize;
-    for grapheme in &graphemes {
-        let cell = rune_term::width::grapheme_width(grapheme);
-        if used.saturating_add(cell) > head_room {
-            break;
-        }
-        used = used.saturating_add(cell);
-        head.push_str(grapheme);
-    }
-    let mut tail: Vec<&str> = Vec::new();
-    let mut used = 0usize;
-    for grapheme in graphemes.iter().rev() {
-        let cell = rune_term::width::grapheme_width(grapheme);
-        if used.saturating_add(cell) > tail_room {
-            break;
-        }
-        used = used.saturating_add(cell);
-        tail.push(grapheme);
-    }
-    tail.reverse();
-    format!("{head}{marker}{}", tail.concat())
 }
 
 /// Renders what a turn produced, as the lines to print.

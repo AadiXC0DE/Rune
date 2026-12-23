@@ -22,9 +22,10 @@ use rune_term::{footer, transcript};
 
 use super::reconnect::{After, move_to};
 use super::setup::fitted;
+use super::text::styled;
 use super::{
     LiveSink, LockedSink, MODEL_PICKER_TIMEOUT, SessionHost, Standing, draw_prompt, flush_lines,
-    known_vision, lock_value, next_key, picker_menu, report_model_choice, set_effort, styled,
+    known_vision, lock_value, next_key, picker_menu, report_model_choice, set_effort,
     suspend_session, view_transcript,
 };
 use crate::connections::{Connections, Used};

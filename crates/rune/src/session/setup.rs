@@ -23,10 +23,11 @@ use rune_term::theme::Slot;
 use rune_term::transcript;
 
 use super::reconnect::{After, move_to};
+use super::text::{RESET, error_note, styled};
 use super::{
-    CONNECTION_UNCHANGED, LiveSink, RESET, SessionConfig, SessionHost, Standing, assemble,
-    draft_images, draw_prompt, error_note, lock_value, menu_window, next_key, plan_sign_in,
-    prompt_marker, run_picker, styled, suspend_session, take_submission,
+    CONNECTION_UNCHANGED, LiveSink, SessionConfig, SessionHost, Standing, assemble, draft_images,
+    draw_prompt, lock_value, menu_window, next_key, plan_sign_in, prompt_marker, run_picker,
+    suspend_session, take_submission,
 };
 use crate::connect_flow::{self, Choice, Picked};
 use crate::provider_setup::{self, Answer, Ready};
