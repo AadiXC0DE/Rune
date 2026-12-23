@@ -601,6 +601,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
   change and adds what the check showed. Only the last part was kept.
 - `python -m unittest discover` with a file pattern that matches every test, such as
   `-p "*.py"`, counts as running the whole suite.
+- `rune bench` fails a run that changed or removed a line of a protected test, or added or
+  removed a file there, whatever `verify` says; it was marked `tampered` and still counted as
+  passed. Lines only added to a test are allowed and marked `tests extended`, and caches that
+  running the tests writes are no longer taken for changes.
 - `rune ask` prints what helps after a run that failed part way, not only what failed.
 - `rune review` finds what is staged in a repository without a commit, and new files outside
   the folder it is started in. A diff program or colours you set for git no longer get into

@@ -1163,9 +1163,12 @@ permission rules still apply to reads. The review exchange is saved in session s
 configured model and harness did. A task is a directory holding `task.json`,
 with a `prompt`, a `verify` command, the `protected` paths, and an optional
 `timeoutMs`, and a `repo/` to work in. Each run copies `repo/` to a fresh
-directory with one git commit, runs `rune ask --json` there with full access,
-restores the protected paths so tests cannot be edited into passing (a run that
-changed them is marked `tampered`), and passes only when `verify` exits zero.
+directory with one git commit, runs `rune ask --json` there with full access
+and then restores the protected paths, so tests cannot be edited into passing. A run passes
+when `verify` exits zero and it left the protected files as they were: one that changed or
+removed a line, or added or removed a file there, is marked `tampered` and fails. A test
+file that only gained lines is allowed and marked `tests extended`, and caches that running
+the tests writes do not count.
 It prints a row per run and a summary of the pass rate, median time, input
 tokens per run, cache share, and cost where the model's prices are known.
 `--only a,b` picks tasks, `--trials N` repeats each, `--jobs N` runs several at once,
@@ -1174,9 +1177,9 @@ run and the summary as one object. A task may name its `split`, `dev` or `heldou
 `--split` runs one of them. Runs use your configuration, and every
 global option given to `rune bench`, such as `--model` or `--agent`, applies to each of them,
 except `--permission-mode`. The exit status is 0
-only when every run passed. `bench/tasks/` holds six tasks in JavaScript, Python, Go
-and Rust, each with a `solution/` that `python3 bench/kit/run.py validate` uses to prove the task
-fails as shipped and passes once solved; see `bench/README.md`.
+only when every run passed. `bench/tasks/` holds 64 tasks in seven languages, each with a
+`solution/` that `python3 bench/kit/run.py validate` uses to prove the task fails as shipped
+and passes once solved; see `bench/README.md`.
 
 ### Screen readers, ASCII and colours
 

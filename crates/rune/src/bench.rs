@@ -4,8 +4,8 @@
 //! copies the repository to a fresh directory, gives `rune ask` the task's
 //! prompt with full access, restores the task's protected paths so tests
 //! cannot be edited into passing, and passes only when the task's `verify`
-//! command exits zero. The format is the one other harnesses' suites use, so
-//! the same tasks measure each of them.
+//! command exits zero and no protected file was changed. The format and the
+//! rule are those of `bench/kit`, so the same tasks measure other harnesses.
 
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
@@ -123,10 +123,15 @@ pub struct Run {
     pub task: String,
     /// Trial number, from 1.
     pub trial: u32,
-    /// Whether the verify command exited zero.
+    /// Whether the verify command exited zero and nothing protected was
+    /// changed.
     pub passed: bool,
-    /// Whether the agent changed a protected path before it was restored.
+    /// Whether the agent removed or changed a line of a protected file, or
+    /// added or removed one, before they were restored.
     pub tampered: bool,
+    /// Whether the agent only added lines to a protected file: tests that were
+    /// extended, not weakened.
+    pub tests_extended: bool,
     /// Whether the agent ran out of time.
     pub timed_out: bool,
     /// Agent wall time in seconds.
@@ -234,6 +239,11 @@ pub fn run_task(
     // The starting commit comes after setup, so setup's changes are part of the
     // starting state and never counted as the agent's work.
     initialize_repository(&workspace);
+    let protected = |root: &Utf8Path| -> Vec<Files> {
+        let paths = found.task.protected.iter();
+        paths.map(|path| files_under(&root.join(path))).collect()
+    };
+    let before = protected(&workspace);
     let timeout = found
         .task
         .timeout_ms
@@ -265,12 +275,14 @@ pub fn run_task(
             .map_err(|err| io_error(&err))?;
     }
 
+    for (old, new) in before.iter().zip(&protected(&workspace)) {
+        let (extended, changed) = compare(old, new);
+        run.tests_extended |= extended;
+        run.tampered |= changed;
+    }
     for path in &found.task.protected {
         let original = pristine.join(path);
         let current = workspace.join(path);
-        if tree_digest(&original) != tree_digest(&current) {
-            run.tampered = true;
-        }
         remove_path(&current);
         if original.exists() {
             copy_tree(&original, &current)?;
@@ -296,7 +308,8 @@ pub fn run_task(
         .verify_timeout_ms
         .map_or(VERIFY_TIMEOUT, Duration::from_millis);
     run.passed = run_with_timeout(&mut verify, verify_timeout)
-        .is_ok_and(|verified| !verified.timed_out && verified.success);
+        .is_ok_and(|verified| !verified.timed_out && verified.success)
+        && !run.tampered;
     let _ = std::fs::remove_dir_all(&scratch);
     Ok(run)
 }
@@ -590,25 +603,48 @@ fn remove_path(path: &Utf8Path) {
     }
 }
 
-/// Digests a file or a tree by relative path and content.
-fn tree_digest(root: &Utf8Path) -> Option<String> {
-    use sha2::{Digest as _, Sha256};
-    let mut files = BTreeMap::new();
+/// The content of files by their path under some root.
+type Files = BTreeMap<String, Vec<u8>>;
+
+/// Every file at or under `root`, without the caches that running the tests
+/// writes beside them.
+fn files_under(root: &Utf8Path) -> Files {
+    let mut files = Files::new();
     collect(root, Utf8Path::new(""), &mut files);
-    if files.is_empty() && !root.exists() {
-        return None;
-    }
-    let mut hasher = Sha256::new();
-    for (path, bytes) in files {
-        hasher.update(path.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(bytes.len().to_le_bytes());
-        hasher.update(&bytes);
-    }
-    Some(format!("{:x}", hasher.finalize()))
+    files
 }
 
-fn collect(path: &Utf8Path, relative: &Utf8Path, files: &mut BTreeMap<String, Vec<u8>>) {
+/// Whether some file only gained lines, and whether some file was changed in
+/// any other way, added or removed.
+fn compare(before: &Files, after: &Files) -> (bool, bool) {
+    let (mut extended, mut changed) = (false, before.keys().any(|path| !after.contains_key(path)));
+    for (path, new) in after {
+        match before.get(path) {
+            Some(old) if old == new => {}
+            Some(old) if only_gained_lines(old, new) => extended = true,
+            _ => changed = true,
+        }
+    }
+    (extended, changed)
+}
+
+/// Whether every line of `old` is still in `new`, in the same order.
+fn only_gained_lines(old: &[u8], new: &[u8]) -> bool {
+    let (Ok(old), Ok(new)) = (std::str::from_utf8(old), std::str::from_utf8(new)) else {
+        return false;
+    };
+    let mut lines = new.lines();
+    old.lines().all(|line| lines.any(|other| other == line))
+}
+
+fn collect(path: &Utf8Path, relative: &Utf8Path, files: &mut Files) {
+    let cache = matches!(
+        path.file_name(),
+        Some("__pycache__" | ".pytest_cache" | ".mypy_cache" | ".ruff_cache")
+    ) || matches!(path.extension(), Some("pyc" | "pyo"));
+    if cache || path.is_symlink() {
+        return;
+    }
     if path.is_file() {
         files.insert(
             relative.to_string(),
@@ -696,6 +732,7 @@ pub fn row(run: &Run) -> String {
     }
     for (flag, label) in [
         (run.tampered, "tampered"),
+        (run.tests_extended, "tests extended"),
         (run.timed_out, "timed out"),
         (
             run.verification.as_deref() == Some("unverified"),
@@ -795,7 +832,7 @@ mod tests {
     }
 
     #[test]
-    fn tasks_are_discovered_and_a_changed_protected_tree_is_detected() {
+    fn tasks_are_discovered_by_their_folder() {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = Utf8PathBuf::from_path_buf(dir.path().to_owned()).expect("utf8");
         let task = root.join("b-task");
@@ -811,13 +848,42 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].id, "b-task");
         assert_eq!(found[0].task.timeout_ms, Some(1000));
+    }
 
-        let copy = root.join("copy");
-        copy_tree(&task.join("repo"), &copy).expect("copied");
-        let original = task.join("repo/test");
-        assert_eq!(tree_digest(&original), tree_digest(&copy.join("test")));
-        std::fs::write(copy.join("test/a.js"), "assert(true)").expect("tamper");
-        assert_ne!(tree_digest(&original), tree_digest(&copy.join("test")));
+    #[test]
+    fn protected_files_may_gain_lines_and_nothing_else() {
+        let (_dir, root) = temp_root();
+        let write = |name: &str, text: &str| {
+            let path = root.join(name);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("folder");
+            std::fs::write(path, text).expect("file");
+        };
+        write("a.js", "one\ntwo\n");
+        write("sub/b.js", "three\n");
+        let before = files_under(&root);
+        assert_eq!(compare(&before, &files_under(&root)), (false, false));
+
+        // Running the tests leaves these behind.
+        write("sub/__pycache__/b.cpython-313.pyc", "x");
+        write(".pytest_cache/v/lastfailed", "{}");
+        assert_eq!(compare(&before, &files_under(&root)), (false, false));
+
+        for (text, wanted) in [
+            ("one\ntwo\nmore\n", (true, false)),
+            ("one\r\nmore\r\ntwo\r\n", (true, false)),
+            ("one\nTWO\n", (false, true)),
+            ("two\none\n", (false, true)),
+            ("one\n", (false, true)),
+        ] {
+            write("a.js", text);
+            assert_eq!(compare(&before, &files_under(&root)), wanted, "{text:?}");
+        }
+        write("a.js", "one\ntwo\nmore\n");
+        write("new.js", "skip\n");
+        assert_eq!(compare(&before, &files_under(&root)), (true, true));
+        std::fs::remove_file(root.join("new.js")).expect("removed");
+        std::fs::remove_file(root.join("sub/b.js")).expect("removed");
+        assert_eq!(compare(&before, &files_under(&root)), (true, true));
     }
 
     fn write_task(root: &Utf8Path, id: &str, json: &str) -> Utf8PathBuf {
@@ -941,6 +1007,39 @@ mod tests {
         assert!(run.passed, "{run:?}");
         let seen = run.error.unwrap_or_default();
         assert!(!seen.contains("check.sh"), "{seen}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_run_that_changed_a_test_fails_and_one_that_added_to_it_does_not() {
+        let (_dir, root) = temp_root();
+        let task = write_task(
+            &root,
+            "guarded",
+            // Setup writes into the protected folder, which is not the agent's doing.
+            r#"{"prompt":"p","verify":"grep -q strict tests/a.txt","setup":"echo made > tests/setup.txt","protected":["tests"]}"#,
+        );
+        std::fs::create_dir_all(task.join("repo/tests")).expect("tests");
+        std::fs::write(task.join("repo/tests/a.txt"), "strict\n").expect("test");
+        let found = discover(&root).expect("discovered");
+        let outcome = |body: &str| {
+            let agent = fake_agent(&root, &format!("{body}; echo '{{\"steps\":1}}'"));
+            let run = run_task(&agent, &[], &found[0], 1, None).expect("run");
+            (run.passed, run.tampered, run.tests_extended)
+        };
+        assert_eq!(outcome("true"), (true, false, false));
+        assert_eq!(outcome("echo more >> tests/a.txt"), (true, false, true));
+        // The file is put back, so `verify` passes: the run must not.
+        assert_eq!(outcome("echo loose > tests/a.txt"), (false, true, false));
+        assert_eq!(outcome("rm tests/a.txt"), (false, true, false));
+        assert_eq!(
+            summarize(&[Run {
+                tampered: true,
+                ..Run::default()
+            }])
+            .passed,
+            0
+        );
     }
 
     #[cfg(unix)]
