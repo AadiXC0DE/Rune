@@ -164,8 +164,11 @@ with tempfile.TemporaryDirectory(prefix="rune-rewind-") as directory:
         while len(requests) == count:
             assert time.monotonic() < deadline, "no request"
             time.sleep(0.02)
-        # A message sent before the turn has ended would steer it instead.
-        wait_for(" · idle", transcript.index(reply.encode(), begin))
+        # A message sent before the turn has ended would steer it instead. The
+        # title of a short turn may turn idle before its answer is drawn, so it
+        # is looked for from where this turn began.
+        wait_for(" · working", begin)
+        wait_for(" · idle", transcript.index(" · working".encode(), begin))
         settle()
 
     def rewind(begin):

@@ -360,20 +360,30 @@ fn an_answer_on_the_side_counts_where_it_was_given() {
     console.submit("go on");
     console.see("FROM THE SECOND");
     console.see("FROM THE FIRST");
-    let output = home
-        .command()
-        .args(["usage", "export"])
-        .output()
-        .expect("usage");
-    let mut counted: Vec<(String, String, String)> = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).expect("record"))
-        .map(|record| {
-            let text = |name: &str| record[name].as_str().unwrap_or_default().to_owned();
-            (text("provider"), text("model"), text("total_cost"))
-        })
-        .collect();
-    counted.sort();
+    let count = || {
+        let output = home
+            .command()
+            .args(["usage", "export"])
+            .output()
+            .expect("usage");
+        let mut counted: Vec<(String, String, String)> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).expect("record"))
+            .map(|record| {
+                let text = |name: &str| record[name].as_str().unwrap_or_default().to_owned();
+                (text("provider"), text("model"), text("total_cost"))
+            })
+            .collect();
+        counted.sort();
+        counted
+    };
+    // An answer is on the screen before its turn has ended and is counted.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut counted = count();
+    while counted.len() < 2 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        counted = count();
+    }
     // A thousand tokens at ten dollars a million, and at one.
     let expected = [
         ("first", "large", "0.010000"),
