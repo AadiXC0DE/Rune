@@ -471,9 +471,10 @@ mod tests {
     use rune_tools::contract::ExecutionContext;
 
     use super::*;
+    use crate::session::mentions::path_key;
     use crate::session::pickers::picker_menu;
     use crate::session::test_support::{test_host, test_info};
-    use crate::session::{Handled, Idle, IdleGestures, handle_command, idle_key, path_key};
+    use crate::session::{Handled, Idle, IdleGestures, handle_command, idle_key};
 
     #[test]
     fn the_dropdown_offers_a_command_being_typed() {
