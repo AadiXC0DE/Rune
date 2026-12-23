@@ -347,6 +347,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 - `/undo` deleted ignored files, such as a local database or `.env`, after a turn that
   had changed `.gitignore`. They stay, and the list says so.
+- In the Windows sandbox a command of one project could change the npm, pnpm and cargo
+  settings that the next project's commands obey.
 - Undo gave a file only you could read to everyone on the machine, and took a group's
   right to write away. A file comes back with the permissions it had.
 - On Linux and macOS, two sessions started at the same moment in a new home could have one

@@ -925,7 +925,8 @@ without changing anything on disk:
   `PATH`, `~/.rustup` and your git configuration. The rest of your home directory is
   closed, credentials included.
 - `.git/config` and `.git/hooks` stay read-only, the hooks folder also before it
-  exists.
+  exists. So do the settings of npm, pnpm and cargo in Rune's folder, and cargo's
+  `bin`: downloads are shared between projects, what tools obey is not.
 - They have no network unless you allow it, as in the other sandboxes. That then
   includes the servers on this machine. `network_hosts` allows single hosts.
 

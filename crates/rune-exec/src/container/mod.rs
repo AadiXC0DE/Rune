@@ -23,6 +23,7 @@ mod system;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Write as _;
+use std::os::windows::fs::OpenOptionsExt as _;
 use std::path::Path;
 use std::process::Command;
 use std::sync::OnceLock;
@@ -52,6 +53,10 @@ const REACHED_OUTSIDE: i32 = 2;
 const NO_GIT: i32 = 4;
 /// How far the number of the first shell that works is shifted, one-based.
 const SHELL_SHIFT: i32 = 8;
+
+/// `FILE_SHARE_READ` with `FILE_SHARE_WRITE`, and `FILE_FLAG_BACKUP_SEMANTICS`.
+const SHARE_READ_AND_WRITE: u32 = 3;
+const OPENS_A_FOLDER: u32 = 0x0200_0000;
 
 /// Longest the trial may take.
 const TRIAL_LIMIT: Duration = Duration::from_secs(60);
@@ -254,6 +259,15 @@ fn contained(
     }
     for path in &paths.protected_paths {
         option("--keep", path.to_string());
+    }
+    for name in grants::SHARED_SETTINGS {
+        let place = Utf8Path::new(&cache).join(name.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let folder = place.parent().unwrap_or(&place);
+        // Windows holds a name in a folder that is there, and only by its path: a
+        // folder that is renamed takes what it holds out of the rule.
+        std::fs::create_dir_all(folder)?;
+        option("--stay", folder.to_string());
+        option("--keep", place.into_string());
     }
     option("--read", helper);
     for path in &paths.credential_paths {
@@ -517,6 +531,7 @@ fn outer(mut arguments: impl Iterator<Item = String>) -> std::result::Result<i32
         .and_then(|path| path.into_os_string().into_string().ok())
         .ok_or("Rune's own program was not found")?;
     let mut inside = vec![helper, VERB.to_owned(), "inner".to_owned()];
+    let mut staying = Vec::new();
     // Named one by one: with none named, Windows passes the user's defaults.
     let mut environment: Vec<(OsString, OsString)> = std::env::vars_os().collect();
     loop {
@@ -538,6 +553,16 @@ fn outer(mut arguments: impl Iterator<Item = String>) -> std::result::Result<i32
                 existing(folder.unwrap_or_default().to_owned())?;
                 policy.readable.push(path);
             }
+            // Open without leave to delete, a folder can be neither moved nor
+            // removed until the command has ended.
+            "--stay" => staying.push(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(SHARE_READ_AND_WRITE)
+                    .custom_flags(OPENS_A_FOLDER)
+                    .open(value()?)
+                    .map_err(|error| format!("Rune's folder for commands: {error}"))?,
+            ),
             "--deny" => policy.denied.push(existing(value()?)?),
             "--set" => {
                 let pair = value()?;
@@ -565,6 +590,7 @@ fn outer(mut arguments: impl Iterator<Item = String>) -> std::result::Result<i32
     let code = container.run(&inside, &environment).map_err(|error| {
         format!("it could not be started in the Windows container: {error}; {UNAVAILABLE_HINT}")
     })?;
+    drop(staying);
     Ok(code.cast_signed())
 }
 

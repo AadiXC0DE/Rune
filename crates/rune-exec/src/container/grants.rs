@@ -56,6 +56,19 @@ const CACHES: &[(&str, &str, &str)] = &[
     ("CARGO_HOME", ".cargo", "cargo"),
 ];
 
+/// What tools obey in the folder commands of every project share, beside the
+/// downloads there: settings, and the programs `cargo` finds by itself. None is
+/// a command's to write, or one project's script would decide for the next.
+pub const SHARED_SETTINGS: &[&str] = &[
+    "npmrc",
+    "pnpm/config",
+    "cargo/config",
+    "cargo/config.toml",
+    "cargo/credentials",
+    "cargo/credentials.toml",
+    "cargo/bin",
+];
+
 /// Resolves a path to the one Windows matches rules against, spelled plainly.
 ///
 /// A rule is about the file itself, so a junction or a link is followed here.

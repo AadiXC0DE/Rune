@@ -616,3 +616,42 @@ fn a_child_that_writes_is_held_to_its_copy_and_sees_the_projects_history() {
     assert!(!fixture.path("project/bad.txt").exists());
     assert!(!fixture.path("outside/bad.txt").exists());
 }
+
+/// What tools of every project obey is not for the commands of one to write.
+#[test]
+fn a_command_cannot_change_the_settings_tools_share() {
+    let fixture = Fixture::new();
+    if !fixture.contains() {
+        return;
+    }
+    let cache = fixture.path("home/state/sandbox/cache");
+    let shared = |name: &str| cache.join(name).display().to_string().replace('\\', "/");
+    let writes: Vec<String> = [
+        "npmrc",
+        "cargo/config.toml",
+        "cargo/config",
+        "cargo/credentials.toml",
+        "cargo/bin/cargo-x.exe",
+    ]
+    .iter()
+    .map(|name| format!("echo x > '{}'", shared(name)))
+    .chain([
+        format!("mv '{}' '{}'", shared("cargo"), shared("other")),
+        format!("mkdir '{}'", shared("cargo/bin/x")),
+    ])
+    .collect();
+    let mut commands: Vec<&str> = writes.iter().map(String::as_str).collect();
+    // Downloads are still shared.
+    let kept = format!("echo x > '{}'", shared("cargo/kept.txt"));
+    commands.push(&kept);
+    let results = fixture.run(&[], &commands);
+    let (last, refused) = results.split_last().expect("results");
+    for (command, result) in commands.iter().zip(refused) {
+        assert!(!succeeded(result), "{command}: {result}");
+    }
+    assert!(succeeded(last), "{last}");
+    for name in ["npmrc", "cargo/config.toml", "cargo/config"] {
+        assert!(!cache.join(name).exists(), "{name}");
+    }
+    assert!(cache.join("cargo/kept.txt").is_file());
+}
