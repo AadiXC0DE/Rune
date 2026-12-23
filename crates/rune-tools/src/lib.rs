@@ -15,6 +15,7 @@ mod encoding;
 pub mod git_diff;
 pub mod glob_files;
 pub mod grep_files;
+pub mod hosts;
 pub mod inventory;
 pub mod matching;
 pub mod mcp_tools;

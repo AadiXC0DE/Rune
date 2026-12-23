@@ -208,8 +208,8 @@ Offline mode blocks:
 - the update check and `rune upgrade`;
 - catalog downloads;
 - remote MCP servers;
-- network access for sandboxed commands and command tools, overriding `--network` and
-  `shell_network = true`.
+- network access for sandboxed commands and command tools, overriding `--network`,
+  `shell_network = true` and `network_hosts`.
 
 It does not block:
 
@@ -229,3 +229,19 @@ Sandboxed commands (macOS and Linux) have no network access unless you allow it 
 `RUNE_NETWORK=1`, `shell_network = true` or `/network on`. Permission modes never grant it. When
 network access is allowed, or a command runs without a sandbox, it can reach whatever it chooses;
 those connections are the command's, not Rune's.
+
+`network_hosts` in the user configuration names the only hosts such commands may reach instead. Rune
+then makes the connection for the command: it checks the name, looks it up, checks that it does not
+lead to this machine or a private network, and passes the bytes on without opening encrypted
+connections. A host you did not list is never looked up. The names of four package managers stand for
+their registries, which Rune contacts only when a command asks for them:
+
+| Name | Hosts |
+|---|---|
+| `npm` | `registry.npmjs.org` |
+| `cargo` | `index.crates.io`, `static.crates.io`; on Windows also `ocsp.globalsign.com` and `crl.globalsign.com`, which cargo asks whether the registry's certificate was revoked |
+| `pip` | `pypi.org`, `files.pythonhosted.org` |
+| `go` | `proxy.golang.org`, `sum.golang.org` |
+
+In a session you are asked about any other host a command failed to reach. Offline mode allows none of
+them.

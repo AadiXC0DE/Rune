@@ -474,6 +474,7 @@ Settings are read from the user configuration file, the project's file, the envi
 | `edit_tool` | one of auto, replace, patch | auto | `RUNE_EDIT_TOOL` | File-edit tool offered to the model: auto, replace or patch. |
 | `mcp_tools` | one of auto, eager, deferred | auto | none | How MCP tools are offered: auto, eager or deferred. |
 | `shell_network` | boolean | false | none | Let sandboxed shell commands use the network. |
+| `network_hosts` | list of strings | off | none | The only hosts sandboxed shell commands may reach. |
 | `sandbox` | one of auto, windows | auto | `RUNE_SANDBOX` | Which sandbox holds commands: auto, or windows for the Windows container. |
 | `allow_unsandboxed` | boolean | false (true on Windows) | `RUNE_ALLOW_UNSANDBOXED` | Run commands unsandboxed when no sandbox works on this machine. |
 | `sandbox_cache_roots` | list of strings | default | none | Directories commands may write besides the workspace. |
@@ -1251,7 +1252,7 @@ Set `offline = true` in the user configuration, pass `--offline`, or set `RUNE_O
 - the update check and `rune upgrade`;
 - catalog downloads;
 - remote MCP servers;
-- network access for sandboxed commands and command tools, overriding `--network` and `shell_network = true`.
+- network access for sandboxed commands and command tools, overriding `--network`, `shell_network = true` and `network_hosts`.
 
 It does not block:
 
@@ -1265,4 +1266,15 @@ Offline mode is enforced where Rune makes each request; it is not a filter on th
 ## Commands the model runs
 
 Sandboxed commands (macOS and Linux) have no network access unless you allow it with `--network`, `RUNE_NETWORK=1`, `shell_network = true` or `/network on`. Permission modes never grant it. When network access is allowed, or a command runs without a sandbox, it can reach whatever it chooses; those connections are the command's, not Rune's.
+
+`network_hosts` in the user configuration names the only hosts such commands may reach instead. Rune then makes the connection for the command: it checks the name, looks it up, checks that it does not lead to this machine or a private network, and passes the bytes on without opening encrypted connections. A host you did not list is never looked up. The names of four package managers stand for their registries, which Rune contacts only when a command asks for them:
+
+| Name | Hosts |
+|---|---|
+| `npm` | `registry.npmjs.org` |
+| `cargo` | `index.crates.io`, `static.crates.io`; on Windows also `ocsp.globalsign.com` and `crl.globalsign.com`, which cargo asks whether the registry's certificate was revoked |
+| `pip` | `pypi.org`, `files.pythonhosted.org` |
+| `go` | `proxy.golang.org`, `sum.golang.org` |
+
+In a session you are asked about any other host a command failed to reach. Offline mode allows none of them.
 

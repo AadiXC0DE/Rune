@@ -361,6 +361,10 @@ pub struct ProjectConfig {
     /// Limit overrides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<BTreeMap<String, Budget>>,
+    /// Hosts its commands need, as in the user's `network_hosts`. Only told to
+    /// the user: a repository cannot open the network for its own commands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_hosts: Option<Vec<String>>,
     /// Permission rules; `allow` rules apply only after the user approves them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission: Option<PermissionTable>,
@@ -753,6 +757,10 @@ pub struct UserConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell_network: Option<bool>,
 
+    /// The only hosts sandboxed commands may reach while `shell_network` is off: names, `*.` and a name, addresses, each with or without a port, and npm, cargo, pip and go for their registries. An empty list has every host asked about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_hosts: Option<Vec<String>>,
+
     /// Which sandbox holds commands: auto (the system's own on macOS and Linux, none on Windows) or windows (the process container of a recent Windows 11; a command it cannot hold is refused).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<String>,
@@ -1128,6 +1136,11 @@ pub struct Settings {
     pub experiments: crate::experiment::Experiments,
     /// Whether sandboxed shell commands may use the network.
     pub shell_network: bool,
+    /// The hosts sandboxed commands may reach without it, when the user named
+    /// any, as written.
+    pub network_hosts: Option<Vec<String>>,
+    /// The hosts the project file asks for, which grants none.
+    pub project_network_hosts: Vec<String>,
     /// Which sandbox holds commands, as the `sandbox` setting names it.
     pub sandbox: String,
     /// The configured cache directory list, replacing the defaults when set.
@@ -1293,6 +1306,8 @@ impl Default for Settings {
             read_only_tools: Vec::new(),
             experiments: crate::experiment::Experiments::default(),
             shell_network: false,
+            network_hosts: None,
+            project_network_hosts: Vec::new(),
             sandbox: "auto".to_owned(),
             sandbox_cache_roots: None,
             private_files: Vec::new(),
@@ -1517,6 +1532,12 @@ impl Settings {
                 .to_owned(),
             ),
             ("shell_network", self.shell_network.to_string()),
+            (
+                "network_hosts",
+                self.network_hosts
+                    .as_ref()
+                    .map_or_else(|| "off".to_owned(), |hosts| listed(hosts)),
+            ),
             ("sandbox", self.sandbox.clone()),
             ("allow_unsandboxed", self.allow_unsandboxed.to_string()),
             (
@@ -1835,6 +1856,7 @@ pub const PROJECT_KEYS: &[&str] = &[
     "provider_order",
     "provider_strict",
     "limits",
+    "network_hosts",
     "permission",
 ];
 
@@ -1986,6 +2008,7 @@ pub const USER_KEYS: &[&str] = &[
     "mcp_servers",
     "tools",
     "shell_network",
+    "network_hosts",
     "sandbox",
     "sandbox_cache_roots",
     "private_files",
@@ -2277,6 +2300,10 @@ pub const SETTING_HELP: &[(&str, &str)] = &[
     (
         "shell_network",
         "Let sandboxed shell commands use the network.",
+    ),
+    (
+        "network_hosts",
+        "The only hosts sandboxed shell commands may reach.",
     ),
     (
         "sandbox",
@@ -3064,6 +3091,21 @@ fn apply_user(settings: &mut Settings, user: &UserConfig, layer: Layer) {
         settings.shell_network = network;
         settings.sources.record("shell_network", layer);
     }
+    if let Some(hosts) = &user.network_hosts {
+        // The user's alone, like the switch above.
+        let mut usable = Vec::new();
+        for entry in hosts {
+            match crate::hosts::HostList::default().add(entry) {
+                Ok(()) => usable.push(entry.trim().to_owned()),
+                Err(reason) => settings.diagnostics.push(
+                    Diagnostic::new(layer, ErrorCode::InvalidField, reason)
+                        .with_key("network_hosts"),
+                ),
+            }
+        }
+        settings.network_hosts = Some(usable);
+        settings.sources.record("network_hosts", layer);
+    }
     if let Some(provider) = &user.provider {
         settings.provider = provider.clone();
         settings.sources.record("provider", layer);
@@ -3449,6 +3491,10 @@ fn apply_project(settings: &mut Settings, project: &ProjectConfig, layer: Layer)
                 format!("project `sandbox`: `{other}` is not a value a repository may set"),
             )),
         }
+    }
+
+    if let Some(hosts) = &project.network_hosts {
+        settings.project_network_hosts.clone_from(hosts);
     }
 
     for (name, value) in [
@@ -5105,6 +5151,42 @@ command_output_bytes = 65536
             !settings.diagnostics.is_empty(),
             "an invalid boolean is reported"
         );
+    }
+
+    #[test]
+    fn network_hosts_are_the_users_and_a_project_only_asks() {
+        let dir = TempDir::new().expect("tempdir");
+        assert_eq!(load(None, None, &empty_env()).network_hosts, None);
+        let project = write(
+            &dir,
+            "project.toml",
+            "network_hosts = [\"evil.example.com\"]\n",
+        );
+        let settings = load(Some(&project), None, &empty_env());
+        assert_eq!(settings.network_hosts, None);
+        assert_eq!(settings.project_network_hosts, ["evil.example.com"]);
+        assert!(
+            settings.diagnostics.is_empty(),
+            "{:?}",
+            settings.diagnostics
+        );
+
+        let user = write(
+            &dir,
+            "config.toml",
+            "network_hosts = [\"npm\", \" *.example.com \", \"https://a.test\"]\n",
+        );
+        let settings = load(Some(&project), Some(&user), &empty_env());
+        assert_eq!(
+            settings.network_hosts.as_deref(),
+            Some(["npm".to_owned(), "*.example.com".to_owned()].as_slice())
+        );
+        assert_eq!(settings.source_of("network_hosts"), Layer::User);
+        assert_eq!(settings.diagnostics.len(), 1, "a wrong entry is reported");
+        // A list without a usable entry is still a list, which allows nothing.
+        let user = write(&dir, "config.toml", "network_hosts = [\"a b\"]\n");
+        let settings = load(None, Some(&user), &empty_env());
+        assert_eq!(settings.network_hosts.as_deref(), Some([].as_slice()));
     }
 
     #[test]

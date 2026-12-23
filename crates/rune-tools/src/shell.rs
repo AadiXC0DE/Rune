@@ -7,6 +7,7 @@
 //! `timeout_ms` has its group killed at that deadline, whether or not a call is
 //! still waiting on it.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -22,6 +23,7 @@ use crate::contract::{
     Activity, BackgroundTask, CheckRun, ExecutionContext, Tool, ToolOutput,
     validate_closed_arguments,
 };
+use crate::hosts::tell_refused;
 use crate::workspace::{
     FileLimits, bool_arg, head_and_tail_split, resolve, string_arg, truncate_to_bytes, usize_arg,
 };
@@ -548,6 +550,7 @@ impl Shell {
                 cap,
                 Some(&self.runs),
             );
+            tell_refused(&mut text, exit.is_success(), &process, context);
             self.keep_leftovers(Leftover::Run(process), &mut text);
             if !exit.is_success()
                 && let Some(note) = dialect_note(rune_exec::command::shell().1, &text)
@@ -755,6 +758,7 @@ impl Shell {
             let _ = lock(&self.state).sessions.remove(&id);
             self.keep_leftovers(Leftover::Session(Arc::clone(&held)), &mut text);
             let exit = session.judged_exit(exit);
+            tell_refused(&mut text, exit.is_success(), &session.process, context);
             let mut output = finish(text, exit, session.held);
             output.check = check.map(|check| with_exit(check, exit));
             return Ok(output);
@@ -1164,7 +1168,8 @@ pub fn sandbox_policy(context: &ExecutionContext) -> rune_exec::SandboxPolicy {
 }
 
 /// The sandbox that would hold a `run` call with these arguments: it confines
-/// the command's writes, has no network for it and hides every credential.
+/// the command's writes, has no network for it, not even hosts the user named,
+/// and hides every credential.
 ///
 /// `None` when any of that is not confirmed for this very command, by building
 /// what would be started. Whoever relies on the answer runs the command in a
@@ -1188,6 +1193,7 @@ fn held_by(
     if !context.sandboxed
         || context.outside_sandbox
         || policy.network
+        || context.holds_to_hosts()
         || !backend.support().is_full()
         || !policy.hides_every_credential()
     {
@@ -1255,7 +1261,18 @@ const NETWORK_FAILURES: &[&str] = &[
     "eai_again",
     "network is unreachable",
     "failed to connect",
+    // PowerShell.
+    "unable to connect to the remote server",
+    "remote name could not be resolved",
 ];
+
+/// Whether output reads like that of a failed connection.
+pub(crate) fn looks_disconnected(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    NETWORK_FAILURES
+        .iter()
+        .any(|failure| lower.contains(failure))
+}
 
 /// Returns the command to run, wrapped by `backend` unless the context says no
 /// sandbox applies.
@@ -1315,6 +1332,10 @@ fn start(
         },
     )
     .map_err(|err| {
+        // A refusal by the sandbox says what to do about it.
+        if err.code() == ErrorCode::Unsupported {
+            return err;
+        }
         let hint = match cwd {
             Some(cwd) => format!("the command starts in `{cwd}`"),
             None => String::from("the command starts in the workspace root"),
@@ -1337,7 +1358,19 @@ pub(crate) fn spawn(
     options: SpawnOptions,
 ) -> Result<(Process, Held)> {
     let workspace = &prepared.cwd;
-    let policy = sandbox_policy(context);
+    let mut policy = sandbox_policy(context);
+    let mut environment = Cow::Borrowed(&prepared.environment);
+    let gate = match &context.hosts {
+        Some(hosts)
+            if context.sandboxed && !context.outside_sandbox && context.holds_to_hosts() =>
+        {
+            let gate = hosts.gate()?;
+            gate.way().name_in(environment.to_mut());
+            policy = policy.with_gate(gate.way().clone());
+            Some(gate)
+        }
+        _ => None,
+    };
     // Reaching outside the workspace and skipping the sandbox are different
     // questions, so the second is read from its own field rather than borrowed
     // from the first. A context that is not unconfined still goes through the
@@ -1348,7 +1381,7 @@ pub(crate) fn spawn(
     // a failed connection on it; the unsandboxed fallback had network.
     let confined = context.sandboxed && !context.outside_sandbox && backend.holds_commands();
     let held = Held {
-        network_denied: confined && !policy.network,
+        network_denied: confined && !policy.network && gate.is_none(),
         contained: confined && rune_exec::sandbox::windows_container_chosen(),
     };
 
@@ -1374,12 +1407,12 @@ pub(crate) fn spawn(
         &wrapped.argv,
         Some(start_in.as_std_path()),
         cap,
-        &prepared.environment,
+        &environment,
         input,
         options,
     )
     .map_err(RuneError::from)
-    .map(|process| (process, held))
+    .map(|process| (process.with_gate(gate), held))
 }
 
 /// Returns the total bytes both streams have produced.
@@ -1668,12 +1701,7 @@ fn finish(mut text: String, exit: Exit, held: Held) -> ToolOutput {
     if refused && !text.contains(CONTAINER_NOTICE) {
         push_line(&mut text, CONTAINER_NOTICE);
     }
-    if held.network_denied
-        && NETWORK_FAILURES
-            .iter()
-            .any(|failure| lower.contains(failure))
-        && !text.contains(NETWORK_NOTICE)
-    {
+    if held.network_denied && looks_disconnected(&text) && !text.contains(NETWORK_NOTICE) {
         if !text.ends_with('\n') {
             text.push('\n');
         }
@@ -1683,7 +1711,7 @@ fn finish(mut text: String, exit: Exit, held: Held) -> ToolOutput {
 }
 
 /// Appends `line` to `text` on a line of its own.
-fn push_line(text: &mut String, line: &str) {
+pub(crate) fn push_line(text: &mut String, line: &str) {
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
     }
@@ -2931,6 +2959,16 @@ mod tests {
         assert_eq!(held_by(&partial, &run, &lenient), None);
         let online = context.fork().with_network(true);
         assert_eq!(held_by(&full, &run, &online), None);
+        // A host the user listed is still one a command can send things to.
+        let hosts = rune_exec::network::Hosts::new(
+            rune_core::hosts::HostList::default(),
+            "/fixture/rune".into(),
+            &|_| None,
+        );
+        let listed = context.fork().with_hosts(Some(Arc::new(hosts)));
+        assert_eq!(held_by(&full, &run, &listed), None);
+        let offline = listed.with_offline(true);
+        assert_eq!(held_by(&full, &run, &offline), Some("namespaces"));
         assert_eq!(held_by(&full, &run, &context.fork().unconfined()), None);
         let missing = serde_json::json!({ "action": "run", "command": "ls", "cwd": "/nowhere/x" });
         assert_eq!(held_by(&full, &missing, &context), None);

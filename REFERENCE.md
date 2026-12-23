@@ -866,7 +866,7 @@ without changing anything on disk:
 - `.git/config` and `.git/hooks` stay read-only, the hooks folder also before it
   exists.
 - They have no network unless you allow it, as in the other sandboxes. That then
-  includes the servers on this machine.
+  includes the servers on this machine. `network_hosts` allows single hosts.
 
 **It does not protect:**
 
@@ -908,6 +908,70 @@ When a command needs what the sandbox refuses, the model can ask to run that one
 command outside. The question is always put to you, in every permission mode, and
 the answer covers that command only. `rune ask` has nobody to ask, so there it is
 refused. `rune sandbox explain` lists what a command could reach.
+
+### Hosts commands may reach
+
+Sandboxed commands have no network, and `--network` gives them all of it.
+`network_hosts` in the user configuration is what lies between: the hosts they may
+reach, and no other.
+
+```toml
+network_hosts = ["npm", "cargo", "api.example.com", "*.example.org", "git.example.com:8443"]
+```
+
+- An entry is a name, `*.` and a name for everything below it, or an address. Without
+  a port it means 80 and 443.
+- `npm`, `cargo`, `pip` and `go` stand for the registries those tools download from:
+  `registry.npmjs.org`; `index.crates.io` and `static.crates.io`; `pypi.org` and
+  `files.pythonhosted.org`; `proxy.golang.org` and `sum.golang.org`. What a single
+  package fetches from elsewhere while it installs is not among them. On Windows
+  `cargo` includes `ocsp.globalsign.com` and `crl.globalsign.com` on port 80, which
+  cargo asks there whether the registry's certificate was revoked.
+- An empty list allows none and has you asked about each.
+- Only the user configuration can allow a host. A project's `.rune.toml` may hold
+  `network_hosts` too: that is shown in the question about such a host and by
+  `rune sandbox explain`, and allows nothing.
+
+**When a host is refused**, the result of the command names it. A session, in the
+terminal or an editor, then asks you about that host if the command failed: once, for
+the rest of the session, or no. A yes runs the command again from its start. No rule,
+permission mode or reviewing model answers this question, and after a no it is not
+asked again. `rune ask` has nobody to ask and only names the host and the setting.
+
+**How it works.** A command gets a small proxy of its own inside Rune, named in
+`HTTP_PROXY` and `HTTPS_PROXY`, and the sandbox leaves it no other way out. The proxy
+checks the name before anyone looks it up, looks it up itself, and connects to the
+address it checked. It does not open encrypted connections.
+
+| System | What keeps a command to it |
+| --- | --- |
+| Linux | its own network namespace, which has no other way out |
+| macOS | a Seatbelt profile that allows the proxy's port on this machine and nothing else |
+| Windows, with `sandbox = "windows"` | a filter of Windows for that one port, tried out once per run before it is relied on |
+| No sandbox | nothing, so commands are refused. `--network`, or taking `network_hosts` out, runs them |
+
+- A program that does not use a proxy reaches nothing. npm, pip, cargo, Go, git over
+  https and curl do; ssh and the web commands of Windows PowerShell do not, and Java
+  tools need their own settings. A proxy named
+  in the settings of git, npm or cargo comes before the variables, and is not reached.
+- What is sent to a host you listed is not looked at, and a host that passes requests
+  on to others is a way to them.
+- A listed name that leads to this machine or a private network is refused, so nobody
+  can point it there. List the address as well, such as `"10.1.2.3"`, if that is where
+  it should lead. For a server on this machine write `"localhost:5000"`.
+- If this machine has a proxy of its own in `HTTPS_PROXY` or `HTTP_PROXY`, the
+  connection goes through it, except for hosts in `NO_PROXY`. It then looks the name up,
+  so the check of the address is its own. Only an `http://` proxy can be used; with
+  another kind the connection is refused.
+- On macOS and Windows another program on this machine that finds the port of a running
+  command's proxy can reach the same hosts through it.
+- On Windows such a command can also be reached from your private network, as far as
+  the Windows firewall lets it.
+- In `auto` mode commands are reviewed as they are with the network on.
+
+`--offline` allows none of these hosts, and `--network`, `shell_network = true` or
+`/network on` allows every host. `rune sandbox explain` and `rune doctor` show what
+holds.
 
 ### The shell
 
@@ -1807,8 +1871,9 @@ and reading one says so.
   `--no-additional-dirs` ignores saved roots).
   Sandboxed commands have no network access unless `--network`,
   `RUNE_NETWORK=1` or `shell_network = true` in the user configuration allows it
-  (`/network on` in a session); `--offline` overrides all three. Permission modes
-  never grant network access. A failed command whose output looks like a blocked
+  (`/network on` in a session); `--offline` overrides all three. `network_hosts`
+  allows single hosts instead ([Hosts commands may reach](#hosts-commands-may-reach)).
+  Permission modes never grant network access. A failed command whose output looks like a blocked
   connection says so and names `--network`. `sandbox explain` previews the policy,
   also with `--external-access`; `--json` emits the same report.
   Refused commands apply no protections; an unsandboxed fallback has unrestricted
@@ -1847,7 +1912,7 @@ keeps working offline; loopback remote MCP servers are still refused.
 | Image analysis | The CLI omits the vision backend and labels the tool unavailable, even with `vision_model` set. Configured tools also refuse an offline execution context before reading images. | [`absent_configuration_and_offline_runs_have_no_vision_client`](crates/rune/src/vision_client.rs); [`an_offline_context_does_not_reach_a_configured_backend`](crates/rune-tools/src/vision.rs) |
 | Remote MCP over HTTP or SSE | `rune mcp list`, `rune mcp check` and interactive sessions skip remote declarations before resolving credentials or connecting, including approved loopback servers. Online interactive sessions connect approved, enabled HTTP servers; SSE remains unsupported there. | [`pending_rejected_disabled_and_offline_servers_are_never_contacted` and `check_respects_trust_disabled_and_offline_states_without_contact_or_expansion`](crates/rune/tests/mcp_list.rs); [interactive HTTP MCP fixture](crates/rune/tests/mcp_http.rs) |
 | Local MCP over stdio | Approved, enabled servers still start during offline listing, checking and interactive sessions. These child processes do not use the shell sandbox; their own network traffic remains unrestricted by Rune offline mode. Project trust approval authorizes startup, not network isolation. | [`approved_stdio_can_start_during_offline_listing`, `check_local_stdio_works_offline_without_a_provider` and `offline_stdio_mcp_can_send_network_traffic`](crates/rune/tests/mcp_list.rs); [interactive MCP fixture](crates/rune/tests/mcp_stdio.rs) |
-| Shell commands | Offline mode disables the sandbox's network grant, overriding external access and full-access permission mode. Linux uses a network namespace; macOS generates a network-denying Seatbelt profile. Without a usable sandbox, commands are refused unless `--allow-unsandboxed` permits fallback. That fallback has no network isolation, including offline. | [`offline_shell_policy_restricts_network_even_with_external_access` and `an_offline_full_access_shell_cannot_reach_a_local_fixture`](crates/rune-tools/src/shell.rs); [sandbox profile and argv tests](crates/rune-exec/src/sandbox.rs); [`offline_shell_fallback_requires_opt_in_and_applies_no_isolation`](crates/rune/tests/egress.rs) |
+| Shell commands | Offline mode disables the sandbox's network grant and `network_hosts`, overriding external access and full-access permission mode. Linux uses a network namespace; macOS generates a network-denying Seatbelt profile. Without a usable sandbox, commands are refused unless `--allow-unsandboxed` permits fallback. That fallback has no network isolation, including offline. | [`offline_shell_policy_restricts_network_even_with_external_access` and `an_offline_full_access_shell_cannot_reach_a_local_fixture`](crates/rune-tools/src/shell.rs); [sandbox profile and argv tests](crates/rune-exec/src/sandbox.rs); [`offline_shell_fallback_requires_opt_in_and_applies_no_isolation`](crates/rune/tests/egress.rs) |
 
 Linux CI requires a live socket-connect smoke check with source editing:
 `RUNE_REQUIRE_LINUX_SANDBOX=1 cargo test -p rune-exec --test linux_network live_linux_network_isolation -- --exact --nocapture`.
@@ -2288,7 +2353,7 @@ rule that asks about the line, yours or a built-in one, comes first.
 - **What loses nothing.** `chmod +x` on a project file, `rmdir`, and `kill` of a process
   this session started.
 - **What the sandbox contains.** Where the platform sandbox is confirmed for that very
-  command, with writes confined, no network and every credential location hidden
+  command, with writes confined, no network, no `network_hosts` and every credential location hidden
   (never the Windows sandbox, which leaves more open),
   commands that only add run without a review, and so do `git add`, `git commit`, `git
   stash`, a new branch or tag, and formatters such as `cargo fmt`, `black` and

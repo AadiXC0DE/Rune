@@ -71,6 +71,60 @@ pub fn cache_paths(settings: &Settings) -> Vec<camino::Utf8PathBuf> {
         .collect()
 }
 
+/// What the commands of one new session may reach without the whole network,
+/// when the user named hosts. Each session gets its own.
+pub fn hosts(settings: &Settings) -> Result<Option<std::sync::Arc<rune_exec::network::Hosts>>> {
+    let Some(entries) = &settings.network_hosts else {
+        return Ok(None);
+    };
+    let mut list = rune_core::hosts::HostList::default();
+    for entry in entries {
+        // Read once already, with a warning for one that means nothing.
+        let _ = list.add(entry);
+    }
+    let hosts = rune_exec::network::Hosts::new(list, own_program("network_hosts")?, &|name| {
+        std::env::var(name).ok()
+    });
+    Ok(Some(std::sync::Arc::new(hosts)))
+}
+
+/// Whether commands are held to the hosts the user named: offline mode allows
+/// none, and the whole network makes a list pointless.
+pub fn holds_to_hosts(settings: &Settings) -> bool {
+    settings.network_hosts.is_some() && !settings.offline && !settings.shell_network
+}
+
+/// The hosts of a list, for a line of text.
+pub fn listed_hosts(hosts: &[String]) -> String {
+    if hosts.is_empty() {
+        "hosts you allow when asked".to_owned()
+    } else {
+        hosts.join(", ")
+    }
+}
+
+/// Says that the project's own file names a host, for the question about it.
+pub fn project_asks_for(settings: &Settings, place: &str) -> &'static str {
+    let mut asked = rune_core::hosts::HostList::default();
+    for entry in &settings.project_network_hosts {
+        let _ = asked.add(entry);
+    }
+    let named = rune_core::hosts::split_port(place)
+        .and_then(|(host, port)| Some((rune_core::hosts::Host::parse(host)?, port?)))
+        .is_some_and(|(host, port)| asked.allows(&host, port));
+    if named {
+        ", which this project's .rune.toml names"
+    } else {
+        ""
+    }
+}
+
+/// This program, which a sandbox starts once more for `setting`.
+fn own_program(setting: &'static str) -> Result<camino::Utf8PathBuf> {
+    camino::Utf8PathBuf::from_path_buf(std::env::current_exe()?)
+        .map_err(|_| RuneError::invalid_field(setting, "Rune's own path is not Unicode"))
+}
+
 /// Whether these settings put commands in the Windows container.
 ///
 /// A value that is no sandbox counts as the container: a slip in the setting
@@ -101,8 +155,7 @@ pub fn choose(settings: &Settings, paths: &rune_core::paths::Paths) -> Result<()
         eprintln!("warning: setting `sandbox`: `{value}` is not auto or windows");
     }
     if windows_container(settings) {
-        let helper = camino::Utf8PathBuf::from_path_buf(std::env::current_exe()?)
-            .map_err(|_| RuneError::invalid_field("sandbox", "Rune's own path is not Unicode"))?;
+        let helper = own_program("sandbox")?;
         rune_exec::sandbox::choose_windows_container(helper, paths.state_root.join("sandbox"));
     }
     Ok(())
@@ -230,6 +283,12 @@ pub struct Report {
     writable_device_paths: Vec<PathRule>,
     network: Sourced<bool>,
     effective_network: &'static str,
+    /// The only hosts commands may reach, when the user named some.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    network_hosts: Option<Sourced<Vec<String>>>,
+    /// Hosts the project file asks for, which allows none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    project_network_hosts: Vec<String>,
     protected_paths: Vec<PathRule>,
     /// The only other places a command can read, when reading is limited.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -319,7 +378,16 @@ fn report(
         .retain(|path| !caches.iter().any(|cache| shown(&cache.path) == shown(path)));
     let support = backend.support();
     let partial = backend.holds_commands() && !support.is_full();
-    let (enforcement, reason) = match backend.wrap(prepared, policy, settings.allow_unsandboxed) {
+    let held_to_hosts = holds_to_hosts(settings) && !policy.network;
+    let held = if held_to_hosts {
+        backend
+            .holds_to_gate()
+            .map_err(|reason| rune_exec::sandbox::not_held(&reason))
+    } else {
+        Ok(())
+    };
+    let wrapped = held.and_then(|()| backend.wrap(prepared, policy, settings.allow_unsandboxed));
+    let (enforcement, reason) = match wrapped {
         Ok(_) if support.is_full() => ("enforced", None),
         Ok(_) if partial => ("partial", None),
         Ok(_) => ("unsandboxed", support.reason().map(str::to_owned)),
@@ -446,8 +514,18 @@ fn report(
             "unsandboxed" => "unrestricted",
             "refused" => "not_run",
             _ if policy.network => "allowed",
+            _ if held_to_hosts => "network_hosts",
             _ => "denied",
         },
+        network_hosts: settings.network_hosts.as_ref().map(|hosts| Sourced {
+            value: hosts.clone(),
+            source: format!(
+                "{} network_hosts{}",
+                settings.source_of("network_hosts"),
+                if held_to_hosts { "" } else { ", overruled" }
+            ),
+        }),
+        project_network_hosts: settings.project_network_hosts.clone(),
         protected_paths,
         readable_roots: paths
             .readable_roots
@@ -528,6 +606,26 @@ pub fn render(report: &Report) -> String {
         report.effective_network,
         report.network.source
     );
+    if let Some(hosts) = &report.network_hosts {
+        let _ = writeln!(
+            out,
+            "network hosts: {} (source: {})",
+            listed_hosts(&hosts.value),
+            hosts.source
+        );
+    }
+    if report.effective_network == "network_hosts" {
+        for open in rune_exec::network::NOT_CHECKED {
+            let _ = writeln!(out, "  {open}");
+        }
+    }
+    if !report.project_network_hosts.is_empty() {
+        let _ = writeln!(
+            out,
+            "network hosts this project asks for: {} (.rune.toml; allows nothing)",
+            report.project_network_hosts.join(", ")
+        );
+    }
     for cache in &report.cache_roots {
         let _ = writeln!(out, "cache root: {} (source: {})", cache.path, cache.source);
     }

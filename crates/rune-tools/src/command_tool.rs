@@ -531,7 +531,10 @@ impl Tool for CommandTool {
             Ok(Some(_)) => {}
         }
         process.drain_output(DRAIN_WINDOW);
-        Ok(self.result(&process, self.limits.output_cap(context)))
+        let mut output = self.result(&process, self.limits.output_cap(context));
+        let ended_well = !output.is_error;
+        crate::hosts::tell_refused(&mut output.text, ended_well, &process, context);
+        Ok(output)
     }
 }
 

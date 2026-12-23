@@ -20,6 +20,8 @@ With the sandbox in use (Seatbelt on macOS, bubblewrap on Linux):
 - On Linux, commands reaching the sockets of host services such as docker, podman
   and the user's runtime directory, unless you list one in `sandbox_expose`.
 - Commands reaching the network, unless the network is allowed for the session.
+  With `network_hosts` they reach the hosts you list and no other; without a sandbox
+  that can hold them to it they are refused.
 
 The Windows sandbox (`sandbox = "windows"`, off until you choose it) stops the same
 writes, deletes and reads and controls the network, but leaves more open than the
@@ -58,6 +60,10 @@ and a result returned by an MCP server begin with
   `allow_unsandboxed = true`, and Windows unless `sandbox = "windows"` is set.
 - Reads outside the private files. A sandboxed command can read the rest of
   your home directory.
+- What a command sends to a host you allowed. Rune checks the name and the address of
+  a connection, not what goes through it, so a list keeps data from other hosts only.
+  A registry anyone can publish to, or a host that passes requests on, is a way out for
+  a command that means harm.
 - Hooks and local MCP servers. They run as you, outside the sandbox, once you
   approve them.
 - A model that is persuaded by text in files, web pages or tool output to do

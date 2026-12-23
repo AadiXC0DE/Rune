@@ -34,6 +34,13 @@ Notable changes, newest first. Each entry describes what a user can observe.
   Windows 11 and is tried out once per run; a command it cannot hold is refused, never
   run without it. The model can ask you to let one command out, and only your yes
   does. `rune sandbox explain` and `rune doctor` say what it does not protect.
+- `network_hosts` in the user configuration names the hosts sandboxed commands may
+  reach, so `npm install` or `cargo build` works while everything else stays closed:
+  names, `*.example.com`, addresses, ports, and `npm`, `cargo`, `pip` and `go` for their
+  registries. A refused host is named in the result, and a session asks you about it,
+  once or for the session. A listed name cannot lead to this machine or your private
+  network. Linux, macOS and the Windows sandbox hold commands to it; without a sandbox
+  they are refused. `rune sandbox explain` and `rune doctor` show it.
 - A session says under each answer that changed files what the result rests on, such as
   "verified: `cargo test` passed after the last change" or "not verified: nothing checked
   src/a.py after it changed", where it used to say `verified` or `unverified` alone.

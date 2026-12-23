@@ -256,6 +256,7 @@ pub fn configure(
         additional_roots: settings.additional_directories.clone(),
         environment: crate::provider_setup::command_environment(&settings),
         network: settings.shell_network,
+        hosts: crate::sandbox::hosts(&settings)?,
         allow_unsandboxed: settings.allow_unsandboxed,
         cache_roots: crate::sandbox::cache_paths(&settings),
         session_setup: None,

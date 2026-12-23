@@ -222,7 +222,11 @@ fn run_with(
     let sandbox = check_sandbox(settings);
     let sandboxed = sandbox.outcome == Outcome::Ok;
     checks.push(sandbox);
-    checks.push(network_check(settings, sandboxed));
+    checks.push(if crate::sandbox::holds_to_hosts(settings) {
+        network_hosts_check(settings, rune_exec::detect().holds_to_gate())
+    } else {
+        network_check(settings, sandboxed)
+    });
     checks.push(web_search_check(settings, paths));
     checks.push(git_check());
     checks.push(checkpoints_check(crate::checkpoint::store_size(
@@ -563,6 +567,28 @@ fn network_check(settings: &Settings, sandboxed: bool) -> Check {
         detail.push_str("; offline mode");
     }
     Check::ok("network", detail)
+}
+
+/// The hosts commands are held to, or why they are refused instead.
+fn network_hosts_check(settings: &Settings, held: Result<(), String>) -> Check {
+    let hosts = crate::sandbox::listed_hosts(settings.network_hosts.as_deref().unwrap_or_default());
+    match held {
+        Ok(()) => Check::ok(
+            "network",
+            format!(
+                "commands reach only {hosts} ({} network_hosts)",
+                settings.source_of("network_hosts")
+            ),
+        ),
+        Err(reason) => {
+            let error = rune_exec::sandbox::not_held(&reason);
+            let check = Check::warn(
+                "network",
+                format!("commands are refused: nothing here can hold them to {hosts}: {reason}"),
+            );
+            check.with_hint(error.hint().unwrap_or_default())
+        }
+    }
 }
 
 /// What `web_search` asks, from what is known without searching.
@@ -1472,6 +1498,24 @@ mod tests {
             .map(|check| check["outcome"].as_str().expect("outcome"))
             .collect();
         assert_eq!(outcomes, ["ok", "warn", "fail", "unknown"]);
+    }
+
+    #[test]
+    fn listed_hosts_are_named_and_a_missing_sandbox_is_a_warning() {
+        let mut settings = Settings {
+            network_hosts: Some(vec!["npm".to_owned(), "a.test".to_owned()]),
+            ..Settings::default()
+        };
+        settings.sources.record("network_hosts", Layer::User);
+        let held = network_hosts_check(&settings, Ok(()));
+        assert_eq!(
+            held.detail,
+            "commands reach only npm, a.test (user network_hosts)"
+        );
+        let refused = network_hosts_check(&settings, Err("no bwrap".to_owned()));
+        assert_eq!(refused.outcome, Outcome::Warn);
+        assert!(refused.detail.contains("commands are refused"));
+        assert!(refused.hint.is_some_and(|hint| hint.contains("--network")));
     }
 
     #[test]

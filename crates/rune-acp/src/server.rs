@@ -47,6 +47,7 @@ use rune_session::event::SessionEvent;
 use rune_session::usage::HelperKind;
 use rune_tools::Registry;
 use rune_tools::contract::{ExecutionContext, ToolOutput};
+use rune_tools::hosts::{HostAnswer, Hosts};
 use rune_tools::workspace::FileLimits;
 use serde_json::{Value, json};
 
@@ -204,6 +205,9 @@ pub struct ServerConfig {
     pub environment: Arc<rune_tools::EnvironmentPolicy>,
     /// Whether sandboxed shell commands may use the network.
     pub network: bool,
+    /// The hosts they may reach without it, when the user named some. A
+    /// session with a configuration of its own has its own answers too.
+    pub hosts: Option<Arc<Hosts>>,
     /// Whether shell commands may run where the host has no sandbox.
     pub allow_unsandboxed: bool,
     /// Tool cache directories sandboxed commands may write.
@@ -292,6 +296,7 @@ impl ServerConfig {
             additional_roots: Vec::new(),
             environment: Arc::default(),
             network: false,
+            hosts: None,
             // The configured default: Windows has no command sandbox yet.
             allow_unsandboxed: cfg!(windows),
             cache_roots: Vec::new(),
@@ -1608,6 +1613,7 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
             .with_offline(setup.endpoint.offline)
             .with_environment(Arc::clone(&setup.environment))
             .with_network(setup.network)
+            .with_hosts(setup.hosts.clone())
             .with_allow_unsandboxed(setup.allow_unsandboxed)
             .with_cache_roots(setup.cache_roots.clone())
             .with_output_cap(setup.limits.get_usize(LimitName::MaxToolResultBytes)),
@@ -2358,6 +2364,109 @@ impl<W: Write + Send + 'static> TurnHost<W> {
         why: Option<&str>,
         lasting: bool,
     ) -> (Outcome, String) {
+        let option = match self.ask_client(name, target, why, lasting) {
+            Ok(option) => option,
+            Err(reason) => return (Outcome::Deny, reason),
+        };
+        match option.as_str() {
+            "allow_once" => (Outcome::Allow, format!("the user allowed {name} once")),
+            "allow_always" if lasting => {
+                if let Ok(mut rules) = self.rules.lock() {
+                    crate::session::grant(&mut rules, name, target);
+                }
+                (
+                    Outcome::Allow,
+                    format!("the user allowed {name} for the rest of the session"),
+                )
+            }
+            _ => (Outcome::Deny, format!("the user rejected {name}")),
+        }
+    }
+
+    /// Runs a call that was decided.
+    fn run_call(
+        &self,
+        name: &str,
+        arguments: &Value,
+        context: &ExecutionContext,
+    ) -> Result<ToolOutput> {
+        if self.host_tool(name).is_some() {
+            self.context.check_cancelled()?;
+            let params = crate::host_tools::call_params(&self.session, name, arguments);
+            let output = match self.server.call_client(
+                crate::host_tools::CALL_METHOD,
+                params,
+                &self.cancellation,
+                HOST_TOOL_TIMEOUT,
+            ) {
+                ClientAnswer::Result(answer) => crate::host_tools::output(&answer),
+                ClientAnswer::Error(error) => ToolOutput::failure(format!(
+                    "the client could not run `{name}`: {}",
+                    error.message
+                )),
+                ClientAnswer::TimedOut => ToolOutput::failure(format!(
+                    "the client did not answer `{name}` within {} s",
+                    HOST_TOOL_TIMEOUT.as_secs()
+                )),
+                ClientAnswer::Cancelled => {
+                    self.context.check_cancelled()?;
+                    ToolOutput::failure(format!("the call to `{name}` was cancelled"))
+                }
+            };
+            self.context.check_cancelled()?;
+            return Ok(output);
+        }
+        if let Some(client) = &self.mcp
+            && client.tools().iter().any(|tool| tool.name == name)
+        {
+            self.context.check_cancelled()?;
+            let output = match client
+                .call_cancellable(name, arguments, &|| self.context.check_cancelled().is_err())
+            {
+                Ok(outcome) => rune_tools::mcp_tools::tool_output(&outcome, context.accepts_images),
+                Err(err) => ToolOutput::from_error(&err),
+            };
+            self.context.check_cancelled()?;
+            return Ok(output);
+        }
+        if let Some(extras) = &self.setup.extras
+            && let Some(output) = extras.execute(self, &self.setup, name, arguments, context)
+        {
+            return output;
+        }
+        self.setup.registry.call(name, arguments, context)
+    }
+
+    /// Asks whether commands may reach `host`, a name with its port. No rule
+    /// and no mode answers this.
+    fn ask_about_host(&self, host: &str, arguments: &Value) -> HostAnswer {
+        let why = format!(
+            "Let the command reach {host}? It failed after it was refused this host, and runs \
+             again if you allow it."
+        );
+        let command = arguments.get("command").and_then(Value::as_str);
+        match self
+            .ask_client("shell", command, Some(&why), true)
+            .as_deref()
+        {
+            // A stopped turn answers its questions with a no.
+            _ if self.cancellation.is_cancelled() => HostAnswer::Unanswered,
+            Ok("allow_once") => HostAnswer::Once,
+            Ok("allow_always") => HostAnswer::Session,
+            Ok(_) => HostAnswer::No,
+            Err(_) => HostAnswer::Unanswered,
+        }
+    }
+
+    /// Puts a question about a call to the client and returns the option it
+    /// chose, or why there is no answer.
+    fn ask_client(
+        &self,
+        name: &str,
+        target: Option<&str>,
+        why: Option<&str>,
+        lasting: bool,
+    ) -> std::result::Result<String, String> {
         // The client matches the request to the call it will be told about, so
         // both carry the call's own identifier.
         let call = self
@@ -2433,38 +2542,21 @@ impl<W: Write + Send + 'static> TurnHost<W> {
             .ask("session/request_permission", params, &self.cancellation)
         {
             Ok(Some(answer)) => answer,
-            Ok(None) => {
-                return (
-                    Outcome::Deny,
-                    format!("the approval for {name} was not answered"),
-                );
-            }
+            Ok(None) => return Err(format!("the approval for {name} was not answered")),
             Err(err) => {
                 let reason = err.message().to_owned();
                 let _ = self.permission_timeout.set(err);
                 self.cancellation.cancel();
                 self.context.cancellation().cancel();
-                return (Outcome::Deny, reason);
+                return Err(reason);
             }
         };
-        let option = answer
+        Ok(answer
             .get("outcome")
             .and_then(|outcome| outcome.get("optionId"))
             .and_then(Value::as_str)
-            .unwrap_or("reject_once");
-        match option {
-            "allow_once" => (Outcome::Allow, format!("the user allowed {name} once")),
-            "allow_always" if lasting => {
-                if let Ok(mut rules) = self.rules.lock() {
-                    crate::session::grant(&mut rules, name, target);
-                }
-                (
-                    Outcome::Allow,
-                    format!("the user allowed {name} for the rest of the session"),
-                )
-            }
-            _ => (Outcome::Deny, format!("the user rejected {name}")),
-        }
+            .unwrap_or("reject_once")
+            .to_owned())
     }
 }
 
@@ -2958,51 +3050,12 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
         arguments: &Value,
         context: &ExecutionContext,
     ) -> Result<ToolOutput> {
-        if self.host_tool(name).is_some() {
-            self.context.check_cancelled()?;
-            let params = crate::host_tools::call_params(&self.session, name, arguments);
-            let output = match self.server.call_client(
-                crate::host_tools::CALL_METHOD,
-                params,
-                &self.cancellation,
-                HOST_TOOL_TIMEOUT,
-            ) {
-                ClientAnswer::Result(answer) => crate::host_tools::output(&answer),
-                ClientAnswer::Error(error) => ToolOutput::failure(format!(
-                    "the client could not run `{name}`: {}",
-                    error.message
-                )),
-                ClientAnswer::TimedOut => ToolOutput::failure(format!(
-                    "the client did not answer `{name}` within {} s",
-                    HOST_TOOL_TIMEOUT.as_secs()
-                )),
-                ClientAnswer::Cancelled => {
-                    self.context.check_cancelled()?;
-                    ToolOutput::failure(format!("the call to `{name}` was cancelled"))
-                }
-            };
-            self.context.check_cancelled()?;
-            return Ok(output);
-        }
-        if let Some(client) = &self.mcp
-            && client.tools().iter().any(|tool| tool.name == name)
-        {
-            self.context.check_cancelled()?;
-            let output = match client
-                .call_cancellable(name, arguments, &|| self.context.check_cancelled().is_err())
-            {
-                Ok(outcome) => rune_tools::mcp_tools::tool_output(&outcome, context.accepts_images),
-                Err(err) => ToolOutput::from_error(&err),
-            };
-            self.context.check_cancelled()?;
-            return Ok(output);
-        }
-        if let Some(extras) = &self.setup.extras
-            && let Some(output) = extras.execute(self, &self.setup, name, arguments, context)
-        {
-            return output;
-        }
-        self.setup.registry.call(name, arguments, context)
+        rune_tools::hosts::run_asking(
+            context,
+            arguments,
+            |context| self.run_call(name, arguments, context),
+            |host| self.ask_about_host(host, arguments),
+        )
     }
 
     fn decide_with_arguments(

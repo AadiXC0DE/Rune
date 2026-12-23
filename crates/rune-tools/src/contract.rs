@@ -296,6 +296,9 @@ pub struct ExecutionContext {
     /// Separate from `external_access`, which also lets file tools reach
     /// outside the workspace: granting network must not grant that.
     pub network: bool,
+    /// The hosts sandboxed commands may reach when they may not use the whole
+    /// network, for a user who named some.
+    pub hosts: Option<Arc<crate::hosts::CallHosts>>,
     /// Tool cache directories sandboxed commands may write.
     pub cache_roots: Vec<Utf8PathBuf>,
     /// Whether a tool may quote file contents in an error, such as the lines
@@ -330,6 +333,7 @@ impl ExecutionContext {
             owner: None,
             environment: Arc::default(),
             network: false,
+            hosts: None,
             cache_roots: Vec::new(),
             quote_files: true,
             check_edits: false,
@@ -378,6 +382,25 @@ impl ExecutionContext {
     pub const fn with_network(mut self, network: bool) -> Self {
         self.network = network;
         self
+    }
+
+    /// Lets sandboxed shell commands reach the hosts a session allows.
+    #[must_use]
+    pub fn with_hosts(mut self, hosts: Option<Arc<rune_exec::network::Hosts>>) -> Self {
+        self.hosts = hosts.map(|hosts| {
+            Arc::new(crate::hosts::CallHosts::new(
+                hosts,
+                rune_core::hosts::HostList::default(),
+            ))
+        });
+        self
+    }
+
+    /// Whether commands are held to the hosts the user named. Offline mode
+    /// allows none of them, and the whole network makes a list pointless.
+    #[must_use]
+    pub const fn holds_to_hosts(&self) -> bool {
+        self.hosts.is_some() && !self.offline && !self.network && !self.external_access
     }
 
     /// Sets what shell commands receive beyond the minimal environment.
@@ -523,6 +546,7 @@ impl ExecutionContext {
             owner: self.owner.clone(),
             environment: Arc::clone(&self.environment),
             network: self.network,
+            hosts: self.hosts.clone(),
             cache_roots: self.cache_roots.clone(),
             quote_files: self.quote_files,
             check_edits: self.check_edits,

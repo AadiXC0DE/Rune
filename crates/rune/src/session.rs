@@ -48,6 +48,7 @@ use rune_tools::registry::Registry;
 
 mod aside;
 mod go_on;
+mod hosts;
 mod model_picker;
 mod plan_sign_in;
 mod reconnect;
@@ -1640,7 +1641,12 @@ impl Host for SessionHost {
             .review
             .confine(name, arguments, &context)
             .unwrap_or(context);
-        let output = self.registry.call(name, arguments, &context)?;
+        let output = rune_tools::hosts::run_asking(
+            &context,
+            arguments,
+            |context| self.registry.call(name, arguments, context),
+            |host| self.ask_about_host(host),
+        )?;
         if name == "shell" && self.allow_network_after(&output) {
             // The first output is discarded: the rerun is the call's result.
             let context = self.context();
@@ -2253,7 +2259,9 @@ impl SessionHost {
             rememberable,
             project_pattern: rememberable
                 .then(|| rune_policy::approval::project_pattern(tool, target))
-                .flatten(),
+                .flatten()
+                // Hosts are listed in the configuration, not in a rule.
+                .filter(|_| tool != hosts::TOOL),
             preview: self
                 .approval_preview
                 .lock()
@@ -5081,6 +5089,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         .with_allow_unsandboxed(config.settings.allow_unsandboxed)
         .with_environment(crate::provider_setup::command_environment(&config.settings))
         .with_edit_checks()
+        .with_hosts(crate::sandbox::hosts(&config.settings)?)
         .with_cache_roots(crate::sandbox::cache_paths(&config.settings));
     context
         .additional_roots
@@ -12876,12 +12885,16 @@ fn set_network(host: &SessionHost, requested: Option<&str>) -> String {
     match requested {
         None => {
             let on = host.network.load(Ordering::Relaxed);
+            let hosts = host.permission_settings.network_hosts.as_ref();
+            let only = hosts.filter(|_| !on).map_or_else(String::new, |hosts| {
+                format!(", except for {}", crate::sandbox::listed_hosts(hosts))
+            });
             let offline = if lock_value(&host.endpoint).offline {
                 " (offline mode overrides it)"
             } else {
                 ""
             };
-            format!("shell network: {}{offline}", state(on))
+            format!("shell network: {}{only}{offline}", state(on))
         }
         Some(choice @ ("on" | "off")) => {
             let on = choice == "on";
@@ -20870,6 +20883,52 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_host_is_the_users_question_in_every_mode() {
+        use rune_tools::hosts::HostAnswer;
+        for mode in [PermissionMode::Auto, PermissionMode::FullAccess] {
+            let mut host = host_with_reviewer(ReviewOutcome::Clear {
+                reviewed_action: "a.test:443".to_owned(),
+            });
+            *host.mode.get_mut().expect("mode") = mode;
+            host.permission_settings.project_network_hosts = vec!["a.test".to_owned()];
+            // Nobody to ask is no answer, so a later question is still put.
+            assert_eq!(host.ask_about_host("a.test:443"), HostAnswer::Unanswered);
+            let (requests, pending) = mpsc::channel();
+            *host.approval_requests.lock().expect("lock") = Some(requests);
+            for (answer, expected) in [
+                (ApprovalOutcome::Deny, HostAnswer::No),
+                (ApprovalOutcome::RunOnce, HostAnswer::Once),
+                (ApprovalOutcome::RememberForSession, HostAnswer::Session),
+            ] {
+                std::thread::scope(|scope| {
+                    let worker = scope.spawn(|| host.ask_about_host("a.test:443"));
+                    let request = pending
+                        .recv_timeout(std::time::Duration::from_secs(20))
+                        .expect("a question");
+                    // Once or for the session: no rule is offered.
+                    assert!(request.rememberable && request.project_pattern.is_none());
+                    let shown = approval_lines(&request, 300).join("\n");
+                    for part in [
+                        "let the command reach this host?",
+                        "a.test:443",
+                        "which this project's .rune.toml names",
+                        "it runs again if you allow it",
+                    ] {
+                        assert!(shown.contains(part), "{shown}");
+                    }
+                    request.answer.send(answer.into()).expect("answer");
+                    assert_eq!(worker.join().expect("worker"), expected, "{mode}");
+                });
+            }
+        }
+        let host = test_host();
+        assert_eq!(
+            crate::sandbox::project_asks_for(&host.permission_settings, "a.test:443"),
+            ""
+        );
+    }
+
+    #[test]
     fn only_an_explicit_user_private_network_rule_can_grant_access() {
         use rune_policy::decision::Layer;
         use rune_policy::rules::Rule;
@@ -26434,6 +26493,12 @@ mod tests {
         let host = test_host();
         assert_eq!(set_network(&host, None), "shell network: off");
         assert!(!host.context().network);
+        let mut listed = test_host();
+        listed.permission_settings.network_hosts = Some(vec!["npm".to_owned()]);
+        assert_eq!(
+            set_network(&listed, None),
+            "shell network: off, except for npm"
+        );
         assert_eq!(
             set_network(&host, Some("on")),
             "shell network: on for this session"

@@ -11,6 +11,7 @@ use std::path::Path;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 
 use crate::command::{Exit, apply_limits, own_group, resource_limits};
+use crate::network::Gate;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread::JoinHandle;
@@ -243,6 +244,8 @@ impl Default for SpawnOptions {
 #[derive(Debug)]
 pub struct Process {
     inner: Arc<Inner>,
+    /// Where it reaches the network, open for as long as it is held here.
+    gate: Option<Gate>,
 }
 
 /// The write side of a child's standard input.
@@ -513,7 +516,7 @@ impl Process {
             inner.shutdown();
             return Err(err);
         }
-        Ok(Self { inner })
+        Ok(Self { inner, gate: None })
     }
 
     /// Returns the process id, which is also the id of its group.
@@ -576,6 +579,19 @@ impl Process {
     #[must_use]
     pub fn exit(&self) -> Option<Exit> {
         *lock(&self.inner.exit)
+    }
+
+    /// Keeps a gate open until this process is dropped.
+    #[must_use]
+    pub fn with_gate(mut self, gate: Option<Gate>) -> Self {
+        self.gate = gate;
+        self
+    }
+
+    /// The gate it reaches the network through, if it has one.
+    #[must_use]
+    pub const fn gate(&self) -> Option<&Gate> {
+        self.gate.as_ref()
     }
 
     /// Ends the process group once `limit` has passed, unless it has exited.

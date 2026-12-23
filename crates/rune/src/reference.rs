@@ -422,6 +422,7 @@ fn structured_type(key: &str) -> Option<&'static str> {
         "model" => "string, in the models table under the provider's name",
         "context_window" => "number, in the models table entry of the model",
         "statusline"
+        | "network_hosts"
         | "sandbox_cache_roots"
         | "private_files"
         | "sandbox_expose"

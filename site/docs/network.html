@@ -124,7 +124,7 @@
   <li>the update check and <code>rune upgrade</code>;</li>
   <li>catalog downloads;</li>
   <li>remote MCP servers;</li>
-  <li>network access for sandboxed commands and command tools, overriding <code>--network</code> and <code>shell_network = true</code>.</li>
+  <li>network access for sandboxed commands and command tools, overriding <code>--network</code>, <code>shell_network = true</code> and <code>network_hosts</code>.</li>
 </ul>
 <p>It does not block:</p>
 <ul>
@@ -136,6 +136,17 @@
 <p>Offline mode is enforced where Rune makes each request; it is not a filter on the whole process. To isolate local MCP servers or unsandboxed commands, use an operating system or container network restriction.</p>
 <h2>Commands the model runs</h2>
 <p>Sandboxed commands (macOS and Linux) have no network access unless you allow it with <code>--network</code>, <code>RUNE_NETWORK=1</code>, <code>shell_network = true</code> or <code>/network on</code>. Permission modes never grant it. When network access is allowed, or a command runs without a sandbox, it can reach whatever it chooses; those connections are the command&#39;s, not Rune&#39;s.</p>
+<p><code>network_hosts</code> in the user configuration names the only hosts such commands may reach instead. Rune then makes the connection for the command: it checks the name, looks it up, checks that it does not lead to this machine or a private network, and passes the bytes on without opening encrypted connections. A host you did not list is never looked up. The names of four package managers stand for their registries, which Rune contacts only when a command asks for them:</p>
+<div class="table"><table>
+<thead><tr><th>Name</th><th>Hosts</th></tr></thead>
+<tbody>
+<tr><td><code>npm</code></td><td><code>registry.npmjs.org</code></td></tr>
+<tr><td><code>cargo</code></td><td><code>index.crates.io</code>, <code>static.crates.io</code>; on Windows also <code>ocsp.globalsign.com</code> and <code>crl.globalsign.com</code>, which cargo asks whether the registry&#39;s certificate was revoked</td></tr>
+<tr><td><code>pip</code></td><td><code>pypi.org</code>, <code>files.pythonhosted.org</code></td></tr>
+<tr><td><code>go</code></td><td><code>proxy.golang.org</code>, <code>sum.golang.org</code></td></tr>
+</tbody>
+</table></div>
+<p>In a session you are asked about any other host a command failed to reach. Offline mode allows none of them.</p>
 </main>
 
 </body>
