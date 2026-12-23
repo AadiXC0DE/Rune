@@ -13,7 +13,8 @@ use rune_term::footer::UiState;
 use rune_term::theme::Slot;
 use rune_term::transcript::{self, Entry};
 
-use super::{SessionHost, lock_value, prompt_marker, render_entries};
+use super::saved::render_entries;
+use super::{SessionHost, lock_value, prompt_marker};
 
 /// What is on the terminal, and what is still to be put there.
 pub(super) struct Screen {

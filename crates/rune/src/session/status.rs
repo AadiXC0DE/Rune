@@ -391,7 +391,7 @@ mod tests {
     use rune_agent::turn::{Event, StopReason};
 
     use super::*;
-    use crate::session::event_entries;
+    use crate::session::saved::event_entries;
     use crate::session::test_support::{SharedSink, end_frame_interval, test_host, test_info};
 
     #[test]
