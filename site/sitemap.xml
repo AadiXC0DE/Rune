@@ -22,9 +22,6 @@
     <loc>https://rune.heyaadi.com/docs/troubleshooting.html</loc>
   </url>
   <url>
-    <loc>https://rune.heyaadi.com/docs/benchmarks.html</loc>
-  </url>
-  <url>
     <loc>https://rune.heyaadi.com/docs/embedding.html</loc>
   </url>
   <url>
@@ -32,6 +29,9 @@
   </url>
   <url>
     <loc>https://rune.heyaadi.com/docs/use-cases.html</loc>
+  </url>
+  <url>
+    <loc>https://rune.heyaadi.com/docs/trust.html</loc>
   </url>
   <url>
     <loc>https://rune.heyaadi.com/docs/network.html</loc>

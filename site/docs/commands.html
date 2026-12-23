@@ -20,16 +20,17 @@
       <a href="providers.html">providers</a>
       <a href="keys.html">key bindings</a>
       <a href="troubleshooting.html">troubleshooting</a>
-      <a href="benchmarks.html">benchmarks</a>
       <a href="embedding.html">embedding</a>
       <a href="apps.html">apps and editors</a>
       <a href="use-cases.html">use cases</a>
+      <a href="trust.html">trust</a>
       <a href="network.html">network</a>
     </nav>
   </div>
 </header>
 
 <main class="wrap">
+<p>This page describes the next version. For the one the installer gives you, read the <a href="https://github.com/AadiXC0DE/Rune/blob/v0.1.18/REFERENCE.md">reference of v0.1.18</a>.</p>
 <h1>Commands</h1>
 <p>Generated from the command table the parser reads, so every entry here is a command the binary accepts.</p>
 <h2>Global flags</h2>
@@ -95,6 +96,7 @@
   2    a user_prompt hook blocked the prompt
   3    a limit ended the run and its output is usable: max_model_turns, max_output_tokens, time_limit, spend_limit, objective_token_budget
   4    the answer does not match --output-schema
+  5    with --judge: the run ended by itself, but its goal is not met, cannot be reached, or could not be checked
   130  interrupted by SIGINT
   143  stopped by SIGTERM or SIGHUP</pre>
 <h3><code>rune run [flags] &lt;name&gt; [arguments]</code></h3>

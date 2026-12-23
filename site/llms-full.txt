@@ -1,18 +1,20 @@
+This page describes the next version. For the one the installer gives you, read the reference of v0.1.18: https://github.com/AadiXC0DE/Rune/blob/v0.1.18/REFERENCE.md
+
 <!-- https://rune.heyaadi.com/docs/index.html -->
 
 # Documentation
 
-The reference pages are generated from `rune reference --json` of rune 0.1.18, so they describe what the binary does. Embedding and Use cases are written by hand in `site/pages`.
+The reference pages are generated from `rune reference --json` of the development version, so they describe what the binary does. The guides are written by hand in `site/pages`.
 
 - [Commands](commands.html): Every command and flag the binary accepts.
 - [Configuration](configuration.html): Every setting with its type, default and variable, and every limit.
 - [Providers](providers.html): How to connect each provider preset.
 - [Key bindings](keys.html): Every action and the keys it has by default.
 - [Troubleshooting](troubleshooting.html): What `rune doctor` checks and how to fix each problem.
-- [Benchmarks](benchmarks.html): Published benchmark results.
 - [Embedding](embedding.html): Running Rune inside other programs: commands, the protocol, Python, Node, Rust and C.
 - [Apps and editors](apps.html): Rune inside T3 Code, Paseo and Zed: setting it up, and what each of them shows.
 - [Use cases](use-cases.html): What Rune is used for, each with a working example.
+- [Trust](trust.html): What runs, what is sent and what is kept before you are asked, and how to turn it off.
 - [Network](network.html): Every host Rune can contact, when, what it sends, and how to turn it off.
 
 <!-- https://rune.heyaadi.com/docs/commands.html -->
@@ -88,6 +90,7 @@ Exit status:
   2    a user_prompt hook blocked the prompt
   3    a limit ended the run and its output is usable: max_model_turns, max_output_tokens, time_limit, spend_limit, objective_token_budget
   4    the answer does not match --output-schema
+  5    with --judge: the run ended by itself, but its goal is not met, cannot be reached, or could not be checked
   130  interrupted by SIGINT
   143  stopped by SIGTERM or SIGHUP
 ```
@@ -1005,12 +1008,6 @@ The keys each action has when the key file does not name it. `rune keys` lists t
 | proxy | proxy variables in the environment | unset a proxy that is wrong |
 | certificates | the certificate roots requests trust | set SSL_CERT_FILE |
 
-<!-- https://rune.heyaadi.com/docs/benchmarks.html -->
-
-# Benchmarks
-
-No results are published yet.
-
 <!-- https://rune.heyaadi.com/docs/embedding.html -->
 
 # Embedding
@@ -1029,7 +1026,7 @@ Rune runs inside other programs as well as in a terminal. Every route below runs
 
 ## One command per job
 
-`rune ask` runs one prompt and exits. `--json` prints one result with the answer, the steps, the tokens, the cost when prices are known, each tool call with its status, and whether a check ran after the last change. `--jsonl` prints a record per event as it happens, each stamped with `t_ms`. Exit status 0 means the model finished, 3 means a limit ended the run with usable output, 4 means the answer does not match `--output-schema`, 2 means a hook blocked the prompt, and 1 means it failed.
+`rune ask` runs one prompt and exits. `--json` prints one result with the answer, the steps, the tokens, the cost when prices are known, each tool call with its status, and whether a check ran after the last change. `--jsonl` prints a record per event as it happens, each stamped with `t_ms`. Exit status 0 means the model finished, 3 means a limit ended the run with usable output, 4 means the answer does not match `--output-schema`, 5 means a goal set with `--goal` and `--judge` was not met, 2 means a hook blocked the prompt, and 1 means it failed.
 
 ```text
 rune ask --json --max-steps 40 --max-cost 0.50 "Fix the failing test in tests/test_parser.py"
@@ -1217,6 +1214,39 @@ A run killed part way can be continued: `rune ask --continue-turn last` finishes
 
 A finished run can be asked something more: `rune ask --resume last "..."` sends the next message to the latest session of the directory, with everything that session has read.
 
+<!-- https://rune.heyaadi.com/docs/trust.html -->
+
+# What Rune does without asking you
+
+What happens before you are asked, and how to turn it off. Each point below is held by tests that run with Rune's own; a point that stops being true fails them.
+
+## On your machine
+
+- Rune reads files, and changes those of the project, without asking. It asks first, or in `auto` has the change reviewed, before it touches a private file such as those in `~/.ssh`, or a file that runs on its own later, such as a git hook or a CI workflow.
+- In `auto`, the default, three kinds of commands run at once: those that only read, test or build, those whose changes undo can take back, and, where a sandbox holds them, those that only add to the project.
+- Any other command is first read by a second model, at the provider you use. It can let the command run. What it does not clear is put to you, or refused where nobody can answer, as in `rune ask`.
+- A command that publishes something, or destroys what undo cannot bring back, is always put to you.
+- In `ask` mode every command is put to you, unless a rule you wrote allows it. `--permission-mode ask` starts in it, and Shift-Tab switches to it.
+- What a project brings to run by itself (tool servers, hooks, tools, rules that allow something) waits until you approve the project.
+- Rune installs no service and starts nothing at login. When you close a session, the commands it started are ended. Two things go on: a run you started with `rune ask --background`, and, on macOS and on Linux without a sandbox, a program that detaches itself from what started it.
+- Rune never installs an update by itself. It names a newer version once in a session, and `rune upgrade` installs it. `auto_upgrade = "install"` allows it to do so when a session ends.
+- "Always allow in this project" saves the first words of a command as a rule: the program and its subcommand, or the script it runs. What follows is not in the rule. It is in the saved session, like everything else in the conversation, in a file only you can read.
+
+## Over the network
+
+- Your messages, and the files and output the model reads, go to the model provider in use. On the first start none is contacted before you pick one.
+- By itself Rune contacts two other places. A session in the terminal asks GitHub for the newest version, and not again for a day once it has an answer. `models.dev` is asked for prices and context windows when the saved list is missing or a day old. Both requests carry the version of Rune and nothing about you.
+- `auto_upgrade = "off"` turns the first off, `model_catalog = false` the second, and `--offline` both.
+- When the model searches the web, the search service gets the words it searches for, without a question. Opening a page asks first, except for an address you wrote yourself and, in `auto`, one that the second model clears. `web_tools = false` turns both off.
+- Rune has no account and no telemetry. A tool server, a hook or a command you allow gets what it is given and can contact what it likes; that is not in Rune's hands.
+- [Network](network.html): every address, and what is sent there.
+
+## What you can look at
+
+- The second model is paid for like any other request. `/cost` shows it on a line of its own.
+- `rune prompt --show` prints the instructions the model gets.
+- `--trace DIR` writes every request to the provider and every answer into a folder, without your key.
+
 <!-- https://rune.heyaadi.com/docs/network.html -->
 
 # Network
@@ -1262,6 +1292,8 @@ Rune talks to the provider you chose in a session, connected with `rune connect`
 | `ollama`, `lmstudio`, `llamacpp` | `127.0.0.1` on the server's usual port |
 
 A `base_url` in the configuration replaces the preset's host. Rune also recognizes a few regional hosts (`open.bigmodel.cn`, `api.moonshot.cn`, `dashscope.aliyuncs.com`, `dashscope-intl.aliyuncs.com`) to adjust the request format when you set one as `base_url`; it never contacts them otherwise.
+
+Behind `openrouter` and `vercel` stand many providers. `data_policy = "no-retention"` or `"no-training"` under `[providers.openrouter]` or `[providers.vercel]` asks the gateway to use only those that do not keep, or do not train on, what they are sent.
 
 What the provider receives: the system prompt, the conversation, every tool result the model reads (file contents, command output, fetched pages), images you attach or ask the `vision` tool to read, and your key in a request header. The active key, and the credential variables withheld from commands, are replaced with `[redacted credential]` in tool output before it is sent. Keys of a known shape, private keys and the secret values of your `.env` files are replaced by a mark that names them (`mask_secrets`, on by default). All of these go to the same configured endpoint:
 
