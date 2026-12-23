@@ -8,6 +8,7 @@
 use std::sync::Arc;
 
 use camino::Utf8PathBuf;
+use rune_agent::compaction;
 use rune_agent::history::History;
 use rune_agent::steering::{Cancellation, SteeringQueue};
 use rune_agent::turn::{self, Event, Host, StopReason, TurnOutcome};
@@ -314,9 +315,6 @@ impl Host for Session {
         fast_mode,
         provider_order,
         provider_strict,
-        compat,
-        prepare_request,
-        compact_now,
         observed_overflow,
         context_replaced,
         compaction_abandoned,
@@ -343,6 +341,39 @@ impl Host for Session {
 
     fn dialect(&self) -> &dyn Provider {
         self.dialect.as_ref()
+    }
+
+    /// What the endpoint and the model want is known from their names, as in
+    /// every other host.
+    fn compat(
+        &self,
+        model: &str,
+    ) -> (
+        rune_net::compat::EndpointCompat,
+        rune_net::compat::ModelTraits,
+    ) {
+        rune_net::compat::resolve(self.dialect.name(), Some(&self.endpoint.base_url), model)
+    }
+
+    /// The page knows no window, so the usual one is taken until the endpoint
+    /// refuses a request as too long.
+    fn prepare_request(
+        &self,
+        history: &mut History,
+        plan: &mut rune_net::provider::RequestPlan,
+        client: &dyn Fetch,
+    ) -> Result<()> {
+        compaction::auto_compact(history, plan, self, client, compaction::Window(0)).map(|_| ())
+    }
+
+    fn compact_now(
+        &self,
+        history: &mut History,
+        client: &dyn Fetch,
+        reason: turn::CompactReason,
+    ) -> Result<bool> {
+        let turn::CompactReason::Overflow { target_tokens, .. } = reason;
+        compaction::compact_now(history, self, client, target_tokens)
     }
 
     fn endpoint(&self) -> std::borrow::Cow<'_, Endpoint> {
@@ -612,6 +643,8 @@ mod tests {
         commands: Mutex<Vec<String>>,
         calls: Mutex<Vec<(String, serde_json::Value)>>,
         allow: bool,
+        /// Longest request body the endpoint takes, when it has a limit.
+        longest: Option<usize>,
     }
 
     impl ScriptedPage {
@@ -643,18 +676,24 @@ mod tests {
 
         fn open(&self, request: &serde_json::Value) -> Result<Head, String> {
             self.requests.lock().unwrap().push(request.clone());
-            let body = self
-                .replies
-                .lock()
-                .unwrap()
-                .pop()
-                .ok_or("the script is spent")?;
+            let too_long = self
+                .longest
+                .is_some_and(|longest| request["body"].as_str().unwrap().len() > longest);
+            let body = if too_long {
+                br#"{"error":{"message":"This model's maximum context length is 8000 tokens.","code":"context_length_exceeded"}}"#.to_vec()
+            } else {
+                self.replies
+                    .lock()
+                    .unwrap()
+                    .pop()
+                    .ok_or("the script is spent")?
+            };
             let mut bodies = self.bodies.lock().unwrap();
             let handle = i32::try_from(bodies.len()).unwrap();
             bodies.push((handle, body));
             Ok(Head {
                 handle,
-                status: 200,
+                status: if too_long { 400 } else { 200 },
                 content_type: String::from("text/event-stream"),
                 retry_after: None,
             })
@@ -824,6 +863,57 @@ mod tests {
             page.questions.lock().unwrap().is_empty(),
             "a read asked first"
         );
+    }
+
+    #[test]
+    fn a_conversation_the_endpoint_finds_too_long_is_shortened_and_goes_on() {
+        const SUMMARY: &str = "## Goal
+- count
+## Constraints
+- none
+## Decisions
+- none
+## State
+### Done
+- counted
+### In progress
+- none
+### Blocked
+- none
+## Next steps
+- answer
+## Files that matter
+- none
+## Facts to keep
+- none";
+        let (_guard, root) = workspace();
+        let mut page = ScriptedPage::new(
+            vec![
+                answer("one"),
+                answer("two"),
+                answer(SUMMARY),
+                answer("three"),
+                answer("four"),
+            ],
+            false,
+        );
+        Arc::get_mut(&mut page).unwrap().longest = Some(40_000);
+        let mut session = session(&page, &root);
+        let long = "count these words ".repeat(700);
+        for (expected, prompt) in [
+            ("one", long.as_str()),
+            ("two", &long),
+            ("three", &long),
+            ("four", "and now?"),
+        ] {
+            let outcome = session.prompt(prompt).expect("the turn");
+            assert_eq!(outcome.text, expected);
+            if expected == "three" {
+                let requests = page.requests.lock().unwrap();
+                let last = requests.last().unwrap()["body"].as_str().unwrap();
+                assert!(last.contains("conversation-checkpoint"), "{last}");
+            }
+        }
     }
 
     #[test]
