@@ -372,6 +372,17 @@ pub(crate) fn required_string<'a>(
 /// `path` is expected to be resolved already. A missing file is not an error:
 /// the mutation then requires the path to stay missing until it is applied.
 pub fn prepare(path: &Utf8Path, desired: &str) -> Result<Prepared> {
+    prepare_as(path, desired, false)
+}
+
+/// [`prepare`] for text whose author was not shown how the file ends its lines.
+/// A file that ends every line with a carriage return and a line feed keeps
+/// doing so when `desired` has only line feeds.
+pub(crate) fn prepare_rewrite(path: &Utf8Path, desired: &str) -> Result<Prepared> {
+    prepare_as(path, desired, true)
+}
+
+fn prepare_as(path: &Utf8Path, desired: &str, keep_line_ends: bool) -> Result<Prepared> {
     if desired.len() > MAX_WRITE_BYTES {
         return Err(RuneError::too_large(
             "content",
@@ -398,6 +409,26 @@ pub fn prepare(path: &Utf8Path, desired: &str) -> Result<Prepared> {
     let before = before.as_ref();
     let restored = secrets::restore(path, before, desired)?;
     let desired = restored.as_ref();
+    let lines = before.matches('\n').count();
+    let kept_ends;
+    let desired = if keep_line_ends
+        && lines > 0
+        && before.matches("\r\n").count() == lines
+        && !desired.contains('\r')
+    {
+        kept_ends = desired.replace('\n', "\r\n");
+        let total = bytes.len().saturating_add(kept_ends.len());
+        if kept_ends.len() > MAX_WRITE_BYTES || total > MAX_TOTAL_BYTES {
+            return Err(RuneError::too_large(
+                "content",
+                kept_ends.len(),
+                MAX_WRITE_BYTES,
+            ));
+        }
+        kept_ends.as_str()
+    } else {
+        desired
+    };
     // A file that starts with a byte order mark keeps it.
     let kept_mark;
     let desired = if before.starts_with('\u{FEFF}') && !desired.starts_with('\u{FEFF}') {

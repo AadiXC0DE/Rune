@@ -952,11 +952,12 @@ mod tests {
                 json!({ "path": name, "old_string": line, "new_string": "WORLD é" }),
             );
             assert_eq!(std::fs::read(&path).expect("read"), after, "{name}");
-            // A whole file written over it keeps the encoding too.
+            // A whole file written over it keeps the encoding and the line
+            // endings too.
             call("write_file", json!({ "path": name, "content": "é\n" }));
             let whole = std::fs::read(&path).expect("read");
             assert!(
-                whole == utf16("\u{feff}é\n") || whole == b"\xe9\n",
+                whole == utf16("\u{feff}é\r\n") || whole == b"\xe9\r\n",
                 "{name}: {whole:?}"
             );
         }
