@@ -3906,6 +3906,35 @@ fn alone(dir: &std::path::Path, args: &[&str]) -> Output {
 }
 
 #[test]
+fn words_and_values_a_command_cannot_use_are_refused() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    for (args, said) in [
+        (&["limits", "set"][..], "`set`"),
+        (&["sessions", "frob"], "`frob`"),
+        (&["sessions", "--limit", "1000"], "from 1 to 100"),
+        (&["sessions", "--limit", "0"], "from 1 to 100"),
+        (&["config", "set", "theme", "zzz"], "zzz"),
+    ] {
+        let refused = alone(dir.path(), args);
+        assert_ne!(refused.status, Some(0), "{args:?}: {}", refused.stdout);
+        assert!(
+            refused.stderr.contains(said),
+            "{args:?}: {}",
+            refused.stderr
+        );
+    }
+    assert!(!dir.path().join("config.toml").exists());
+    for args in [
+        &["limits"][..],
+        &["sessions"],
+        &["sessions", "--limit", "100"],
+        &["config", "set", "theme", "dusk"],
+    ] {
+        let done = alone(dir.path(), args);
+        assert_eq!(done.status, Some(0), "{args:?}: {}", done.stderr);
+    }
+}
+#[test]
 fn a_provider_named_for_one_run_comes_with_its_own_model() {
     let dir = tempfile::TempDir::new().expect("tempdir");
     let shown = alone(dir.path(), &["--provider", "openai", "auth", "--json"]);

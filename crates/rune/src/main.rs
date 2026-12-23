@@ -240,6 +240,20 @@ fn check_flag_values(launch: &Launch, settings: &Settings, paths: &Paths) -> Res
     Ok(())
 }
 
+/// Refuses words after a command that reads none, rather than dropping them.
+fn no_words(launch: &Launch, hint: &str) -> Result<()> {
+    launch.args.first().map_or(Ok(()), |word| {
+        Err(RuneError::invalid_field(
+            "arguments",
+            format!(
+                "`{word}` is not something `rune {}` takes",
+                launch.command.as_str()
+            ),
+        )
+        .with_hint(hint))
+    })
+}
+
 /// Whether text came with the command, as in `rune "fix the bug"`.
 fn has_prompt(launch: &Launch) -> bool {
     launch.args.iter().any(|text| !text.trim().is_empty())
@@ -404,7 +418,7 @@ fn run(launch: &Launch) -> Result<ExitCode> {
     match launch.command {
         Command::Doctor => run_doctor(&settings, &paths, &workspace, launch, &output_flags),
         Command::Status => run_status(&settings, &paths, &workspace, &output_flags),
-        Command::Limits => run_limits(&settings, &output_flags),
+        Command::Limits => run_limits(&settings, launch, &output_flags),
         Command::Keys => run_keys(&paths, &output_flags),
         Command::Agents => {
             print!(
@@ -3139,11 +3153,22 @@ fn run_sessions(
     workspace: &Utf8Path,
     output: &OutputFlags,
 ) -> Result<ExitCode> {
+    no_words(
+        launch,
+        "`rune sessions` lists them, `stop <id>` ends one that runs, and `prune` deletes old ones",
+    )?;
     let limit = match launch.flag("--limit") {
-        Some(raw) => raw.parse::<usize>().map_err(|_| {
-            RuneError::invalid_field("limit", format!("`{raw}` is not a number"))
-                .with_hint("pass a count between 1 and 100")
-        })?,
+        Some(raw) => raw
+            .parse::<usize>()
+            .ok()
+            .filter(|limit| (1..=session_log::MAX_PAGE).contains(limit))
+            .ok_or_else(|| {
+                RuneError::invalid_field(
+                    "limit",
+                    format!("`{raw}` is not a count from 1 to {}", session_log::MAX_PAGE),
+                )
+                .with_hint("`next` in the output continues a longer list with --cursor")
+            })?,
         None => session_log::DEFAULT_PAGE,
     };
     let cursor = launch.flag("--cursor");
@@ -3309,7 +3334,11 @@ fn run_status(
 }
 
 /// Runs `limits`.
-fn run_limits(settings: &Settings, output: &OutputFlags) -> Result<ExitCode> {
+fn run_limits(settings: &Settings, launch: &Launch, output: &OutputFlags) -> Result<ExitCode> {
+    no_words(
+        launch,
+        "limits are set in the `[limits]` table of the user configuration",
+    )?;
     if output.json {
         let value = diagnostics::limits_json(settings);
         println!(
@@ -3380,7 +3409,11 @@ fn run_config_action(
                 ));
             }
             if action == "set" {
-                let line = config_edit::set(&user, key, argument(2, "value")?)?;
+                let value = argument(2, "value")?;
+                if key == "theme" {
+                    session::check_theme(value, paths)?;
+                }
+                let line = config_edit::set(&user, key, value)?;
                 println!("set {line} in {user}");
             } else {
                 config_edit::unset(&user, key)?;

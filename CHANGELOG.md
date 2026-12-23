@@ -446,6 +446,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 #### Settings and flags that had no effect
 
+- Words a command does not take are refused: `rune limits set` and `rune sessions frob` ran
+  without them. So are `rune sessions --limit` outside 1 to 100, which was cut, and
+  `rune config set theme` with a theme that does not exist.
 - `context = false` had no effect: `AGENTS.md` and the other instruction files were
   sent anyway. It now keeps them out of `ask`, the terminal and editor sessions.
 - `--no-additional-dirs` worked only for `rune sandbox`. It applies everywhere.
