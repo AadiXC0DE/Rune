@@ -666,6 +666,20 @@ pub trait Host {
         )
     }
 
+    /// Resolves the user's own decision to run one command outside the sandbox
+    /// they chose. As with private-network access, no rule, mode or review
+    /// stands in for it, and a host that cannot ask refuses.
+    fn decide_outside_sandbox(
+        &self,
+        _command: Option<&str>,
+        _arguments: &serde_json::Value,
+    ) -> (Outcome, String) {
+        (
+            Outcome::Deny,
+            "only the user can allow it, and nothing here can ask them".to_owned(),
+        )
+    }
+
     /// Executes with the per-call authority resolved by the loop.
     /// Hosts running web or plan tools must pass this context to their implementation.
     fn execute_with_context(
@@ -3882,6 +3896,27 @@ fn authorize(
             });
         }
     }
+    let outside_sandbox = call.name == "shell"
+        && arguments
+            .get(rune_tools::shell::OUTSIDE_SANDBOX)
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+    if outside_sandbox {
+        let (outcome, reason) = host.decide_outside_sandbox(target.as_deref(), &arguments);
+        if outcome != Outcome::Allow {
+            host.emit(Event::ToolDenied {
+                call: call.clone(),
+                reason: reason.clone(),
+            });
+            return Err(CallResult {
+                call: call.clone(),
+                output: ToolOutput::failure(format!(
+                    "running outside the sandbox was not approved: {reason}"
+                )),
+                executed: false,
+            });
+        }
+    }
     let outcome = if rewritten {
         Ok(PreToolOutcome::Allow)
     } else {
@@ -3938,7 +3973,10 @@ fn authorize(
             executed: false,
         });
     }
-    let mut context = host.context().with_private_network_access(private_access);
+    let mut context = host
+        .context()
+        .with_private_network_access(private_access)
+        .with_outside_sandbox(outside_sandbox);
     // Tools cut their own output to the result cap, so what they keep is what
     // the model is shown.
     let output_cap = context.max_output_bytes.min(tool_cap);

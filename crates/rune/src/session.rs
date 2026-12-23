@@ -1614,7 +1614,10 @@ impl Host for SessionHost {
         arguments: &serde_json::Value,
         context: &ExecutionContext,
     ) -> Result<ToolOutput> {
-        if matches!(name, "web_fetch" | "update_plan" | "read_file") {
+        if context.outside_sandbox {
+            self.note_command_without_repository();
+        }
+        if context.outside_sandbox || matches!(name, "web_fetch" | "update_plan" | "read_file") {
             self.wait_for_checkpoint(name);
             return self.registry.call(name, arguments, context);
         }
@@ -1643,6 +1646,28 @@ impl Host for SessionHost {
             return (decision.outcome, reason);
         }
         self.request_approval("web_fetch_private", target, reason)
+    }
+
+    fn decide_outside_sandbox(
+        &self,
+        command: Option<&str>,
+        arguments: &serde_json::Value,
+    ) -> (Outcome, String) {
+        *lock_value(&self.approval_cwd) = Some(
+            arguments
+                .get("cwd")
+                .and_then(serde_json::Value::as_str)
+                .map_or_else(|| self.workspace.clone(), str::to_owned),
+        );
+        let decision = self.request_approval_with(
+            rune_tools::shell::OUTSIDE_SANDBOX,
+            command.unwrap_or_default(),
+            "it can then change and delete any file of yours; this covers this one command"
+                .to_owned(),
+            Some("run this command outside the sandbox?"),
+        );
+        lock_value(&self.approval_cwd).take();
+        decision
     }
 
     fn decide_quietly(&self, name: &str, target: Option<&str>) -> Outcome {
@@ -8104,7 +8129,7 @@ impl ApprovalMenu {
         Self {
             rows,
             highlight: None,
-            confirm: !request.rememberable && request.tool == "shell",
+            confirm: !request.rememberable && names_command(&request.tool),
         }
     }
 
@@ -8536,9 +8561,12 @@ fn project_rule_block(rule: &rune_core::config::ConfiguredRule) -> String {
 /// Returns true when an approval may be remembered for the session.
 ///
 /// A command that destroys data or publishes is approved one run at a time,
-/// and so is reaching a private network address.
+/// and so is reaching a private network address or leaving the sandbox.
 fn rememberable(tool: &str, target: &str) -> bool {
-    if matches!(tool, "web_fetch_private" | "network") {
+    if matches!(
+        tool,
+        "web_fetch_private" | "network" | rune_tools::shell::OUTSIDE_SANDBOX
+    ) {
         return false;
     }
     // Every command the line runs is read, a script handed to a shell
@@ -8720,6 +8748,11 @@ fn escape_controls(text: &str) -> String {
         .collect()
 }
 
+/// Whether the target of an approval for `tool` is a command line.
+fn names_command(tool: &str) -> bool {
+    matches!(tool, "shell" | rune_tools::shell::OUTSIDE_SANDBOX)
+}
+
 /// The request as committed above the menu. Control characters are shown
 /// escaped, so what is on screen is what would run; the approved scope is the
 /// original text.
@@ -8736,7 +8769,7 @@ fn approval_lines(request: &ApprovalRequest, width: usize) -> Vec<String> {
         .iter()
         .flat_map(|header| rune_term::width::wrap(header, width))
         .collect();
-    if request.tool == "shell" {
+    if names_command(&request.tool) {
         lines.extend(rune_term::width::wrap(
             &format!("{label}shell wants to run:"),
             width,
@@ -20744,6 +20777,59 @@ mod tests {
                     .answer
                     .send(ApprovalOutcome::Deny.into())
                     .expect("deny");
+                let (first, second) = worker.join().expect("worker");
+                assert_eq!(first.0, Outcome::Allow);
+                assert_eq!(second.0, Outcome::Deny);
+            });
+        }
+    }
+
+    #[test]
+    fn leaving_the_sandbox_is_asked_every_time_in_every_mode() {
+        for mode in [
+            PermissionMode::Ask,
+            PermissionMode::Auto,
+            PermissionMode::FullAccess,
+        ] {
+            let mut host = host_with_reviewer(ReviewOutcome::Clear {
+                reviewed_action: "touch x".to_owned(),
+            });
+            *host.mode.get_mut().expect("mode") = mode;
+            for tool in ["*", "shell", rune_tools::shell::OUTSIDE_SANDBOX] {
+                host.rules
+                    .get_mut()
+                    .expect("rules")
+                    .push(rune_policy::rules::Rule::allow(
+                        tool,
+                        "*",
+                        rune_policy::decision::Layer::User,
+                    ));
+            }
+            let arguments = serde_json::json!({ "cwd": "sub" });
+            let ask = || host.decide_outside_sandbox(Some("touch x"), &arguments);
+            // Nobody to ask leaves it open, which the loop does not run.
+            assert_eq!(ask().0, Outcome::Ask, "{mode}");
+            let (requests, pending) = mpsc::channel();
+            *host.approval_requests.lock().expect("lock") = Some(requests);
+            std::thread::scope(|scope| {
+                let worker = scope.spawn(|| (ask(), ask()));
+                for answer in [ApprovalOutcome::RunOnce, ApprovalOutcome::Deny] {
+                    let request = pending
+                        .recv_timeout(std::time::Duration::from_secs(20))
+                        .expect("a question for each command");
+                    assert!(!request.rememberable && request.project_pattern.is_none());
+                    let shown = approval_lines(&request, 200).join("\n");
+                    for part in [
+                        "run this command outside the sandbox?",
+                        "shell wants to run:",
+                        "touch x",
+                        "in sub",
+                        "delete any file of yours",
+                    ] {
+                        assert!(shown.contains(part), "{shown}");
+                    }
+                    request.answer.send(answer.into()).expect("answer");
+                }
                 let (first, second) = worker.join().expect("worker");
                 assert_eq!(first.0, Outcome::Allow);
                 assert_eq!(second.0, Outcome::Deny);

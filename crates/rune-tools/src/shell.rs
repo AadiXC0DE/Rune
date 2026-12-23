@@ -287,8 +287,8 @@ struct Session {
     process: Process,
     seen: Mutex<(usize, usize)>,
     input: Input,
-    /// Whether the sandbox kept this command off the network.
-    network_denied: bool,
+    /// What the sandbox kept this command from.
+    held: Held,
     /// The deadline the command was given, in milliseconds.
     timeout_ms: Option<u64>,
     /// Interactions in a row that sent nothing and saw no new output.
@@ -325,7 +325,7 @@ impl Session {
         process: Process,
         seen: (usize, usize),
         input: Input,
-        network_denied: bool,
+        held: Held,
     ) -> Self {
         let _ = lock(&COMMANDS).insert(id.clone(), command.clone());
         Self {
@@ -334,7 +334,7 @@ impl Session {
             process,
             seen: Mutex::new(seen),
             input,
-            network_denied,
+            held,
             timeout_ms: None,
             idle_polls: AtomicU32::new(0),
             started: Instant::now(),
@@ -504,7 +504,20 @@ impl Shell {
 
         // The start happens outside the map lock, because a command that runs
         // for its whole yield window would otherwise hold every other call up.
-        let (process, network_denied) = start(&command, cwd.as_deref(), cap, context, input)?;
+        if bool_arg(arguments, OUTSIDE_SANDBOX)?.unwrap_or(false) && !context.outside_sandbox {
+            return Err(RuneError::new(
+                ErrorCode::PermissionDenied,
+                "running outside the sandbox needs the user's own answer",
+            ));
+        }
+        // The answer was about this command. Input would run others.
+        if context.outside_sandbox && input != Input::Closed {
+            return Err(RuneError::invalid_field(
+                "interactive",
+                "a command outside the sandbox takes no input",
+            ));
+        }
+        let (process, held) = start(&command, cwd.as_deref(), cap, context, input)?;
         if let Some(timeout) = timeout {
             process
                 .kill_after(Duration::from_millis(timeout))
@@ -544,7 +557,7 @@ impl Shell {
             if null_note {
                 push_line(&mut text, NULL_REDIRECT_NOTE);
             }
-            let mut output = finish(text, exit, network_denied);
+            let mut output = finish(text, exit, held);
             output.full_text = full_text;
             output.check = check.map(|check| with_exit(check, exit));
             return Ok(output);
@@ -564,7 +577,7 @@ impl Shell {
         if null_note {
             push_line(&mut text, NULL_REDIRECT_NOTE);
         }
-        let mut session = Session::new(id.clone(), command, process, seen, input, network_denied);
+        let mut session = Session::new(id.clone(), command, process, seen, input, held);
         session.timeout_ms = timeout;
         session.owner = context.owner().map(Arc::from);
         let session = Arc::new(session);
@@ -742,7 +755,7 @@ impl Shell {
             let _ = lock(&self.state).sessions.remove(&id);
             self.keep_leftovers(Leftover::Session(Arc::clone(&held)), &mut text);
             let exit = session.judged_exit(exit);
-            let mut output = finish(text, exit, session.network_denied);
+            let mut output = finish(text, exit, session.held);
             output.check = check.map(|check| with_exit(check, exit));
             return Ok(output);
         }
@@ -927,7 +940,7 @@ impl Tool for Shell {
     }
 
     fn input_schema(&self) -> serde_json::Value {
-        serde_json::json!({
+        let mut schema = serde_json::json!({
             "type": "object",
             "properties": {
                 "action": {
@@ -996,7 +1009,15 @@ impl Tool for Shell {
             },
             "required": ["action"],
             "additionalProperties": false,
-        })
+        });
+        // Offered only where there is a sandbox the user can let one command out of.
+        if rune_exec::sandbox::windows_container_chosen() {
+            schema["properties"][OUTSIDE_SANDBOX] = serde_json::json!({
+                "type": "boolean",
+                "description": "Ask the user to run this one command outside the sandbox.",
+            });
+        }
+        schema
     }
 
     fn activity(&self) -> Activity {
@@ -1165,6 +1186,7 @@ fn held_by(
 ) -> Option<&'static str> {
     let policy = sandbox_policy(context);
     if !context.sandboxed
+        || context.outside_sandbox
         || policy.network
         || !backend.support().is_full()
         || !policy.hides_every_credential()
@@ -1194,6 +1216,36 @@ fn held_by(
 pub const NETWORK_NOTICE: &str =
     "[commands in this run have no network access; the user can allow it with --network]";
 
+/// The argument that asks to run a command outside the Windows container.
+pub const OUTSIDE_SANDBOX: &str = "outside_sandbox";
+
+/// Added to a failed command's output when the Windows container may be why.
+pub const CONTAINER_NOTICE: &str = "[this command ran in the Windows sandbox, which hides and refuses \
+     files outside the project, junctions and hard links; if it needs one of these, run it \
+     again with outside_sandbox: true, and the user is asked]";
+
+/// What a refusal by the Windows container prints, in the same tools.
+const CONTAINER_REFUSALS: &[&str] = &[
+    "is denied",
+    "permission denied",
+    "operation not permitted",
+    "eperm",
+    "eacces",
+    "winerror 5]",
+    // PowerShell and bash, about a path they may not look at.
+    "cannot find path",
+    ": is a directory",
+];
+
+/// What the sandbox kept a command from.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Held {
+    /// It has no network.
+    network_denied: bool,
+    /// It runs in the Windows container.
+    contained: bool,
+}
+
 /// What a failed connection prints, in the tools agents run most.
 const NETWORK_FAILURES: &[&str] = &[
     "could not resolve host",
@@ -1218,7 +1270,7 @@ fn confined(
     input: Input,
     backend: &dyn rune_exec::Sandbox,
 ) -> Result<rune_exec::PreparedCommand> {
-    if !context.sandboxed {
+    if !context.sandboxed || context.outside_sandbox {
         return Ok(prepared.clone());
     }
     if matches!(input, Input::Pty { .. }) {
@@ -1240,7 +1292,7 @@ fn start(
     cap: usize,
     context: &ExecutionContext,
     input: Input,
-) -> Result<(Process, bool)> {
+) -> Result<(Process, Held)> {
     let workspace = cwd.unwrap_or(&context.workspace);
     // The shell tool exists to run shell commands, so its input always goes to a
     // shell: routing a bare word to direct argv would break builtins such as
@@ -1276,14 +1328,14 @@ fn start(
 ///
 /// Every command a tool runs goes through here, so a command tool is confined
 /// by the same sandbox and sees the same environment as a shell command.
-/// Returns the process and whether the sandbox keeps it off the network.
+/// Returns the process and what the sandbox keeps it from.
 pub(crate) fn spawn(
     prepared: &rune_exec::PreparedCommand,
     cap: usize,
     context: &ExecutionContext,
     input: Input,
     options: SpawnOptions,
-) -> Result<(Process, bool)> {
+) -> Result<(Process, Held)> {
     let workspace = &prepared.cwd;
     let policy = sandbox_policy(context);
     // Reaching outside the workspace and skipping the sandbox are different
@@ -1294,7 +1346,11 @@ pub(crate) fn spawn(
     let wrapped = confined(prepared, &policy, context, input, &*backend)?;
     // Only a command the sandbox actually confines without network can blame
     // a failed connection on it; the unsandboxed fallback had network.
-    let network_denied = context.sandboxed && !policy.network && backend.support().is_full();
+    let confined = context.sandboxed && !context.outside_sandbox && backend.holds_commands();
+    let held = Held {
+        network_denied: confined && !policy.network,
+        contained: confined && rune_exec::sandbox::windows_container_chosen(),
+    };
 
     // The working directory is the resolved workspace, which is the path the
     // sandbox rule was built from. Starting in the path as written would leave
@@ -1323,7 +1379,7 @@ pub(crate) fn spawn(
         options,
     )
     .map_err(RuneError::from)
-    .map(|process| (process, network_denied))
+    .map(|process| (process, held))
 }
 
 /// Returns the total bytes both streams have produced.
@@ -1594,12 +1650,20 @@ fn unknown_session(state: &State, id: &str, owner: Option<&str>) -> RuneError {
 /// Marks a finished result as a failure when the command did not succeed.
 /// Builds a command's result; a failure that looks like a blocked connection
 /// from a command kept off the network says how the user can allow it.
-fn finish(mut text: String, exit: Exit, network_denied: bool) -> ToolOutput {
+/// One the Windows container may have refused says how to ask for a way out.
+fn finish(mut text: String, exit: Exit, held: Held) -> ToolOutput {
     if exit.is_success() {
         return ToolOutput::success(text);
     }
     let lower = text.to_ascii_lowercase();
-    if network_denied
+    let refused = held.contained
+        && CONTAINER_REFUSALS
+            .iter()
+            .any(|refusal| lower.contains(refusal));
+    if refused && !text.contains(CONTAINER_NOTICE) {
+        push_line(&mut text, CONTAINER_NOTICE);
+    }
+    if held.network_denied
         && NETWORK_FAILURES
             .iter()
             .any(|failure| lower.contains(failure))
@@ -4457,25 +4521,83 @@ mod tests {
     #[test]
     fn a_name_resolution_failure_names_the_network_flag() {
         let text = "curl: (6) Could not resolve host: example.com".to_owned();
-        let denied = finish(text.clone(), Exit::Code(6), true);
+        let offline = Held {
+            network_denied: true,
+            contained: false,
+        };
+        let denied = finish(text.clone(), Exit::Code(6), offline);
         assert!(denied.is_error);
         assert!(denied.text.ends_with(NETWORK_NOTICE), "{}", denied.text);
         assert_eq!(denied.text.matches(NETWORK_NOTICE).count(), 1);
         assert!(
-            !finish(text.clone(), Exit::Code(6), false)
+            !finish(text.clone(), Exit::Code(6), Held::default())
                 .text
                 .contains(NETWORK_NOTICE)
         );
         assert!(
-            !finish(text, Exit::Code(0), true)
+            !finish(text, Exit::Code(0), offline)
                 .text
                 .contains(NETWORK_NOTICE)
         );
         assert!(
-            !finish("ordinary failure".to_owned(), Exit::Code(1), true)
+            !finish("ordinary failure".to_owned(), Exit::Code(1), offline)
                 .text
                 .contains(NETWORK_NOTICE)
         );
+    }
+
+    #[test]
+    fn a_command_the_container_may_have_refused_says_how_to_ask() {
+        let contained = Held {
+            network_denied: true,
+            contained: true,
+        };
+        for refusal in [
+            "Access is denied.",
+            "bash: /c/x: Permission denied",
+            "Error: EPERM: operation not permitted, symlink 'a' -> 'b'",
+            "cat : Cannot find path 'x' because it does not exist.",
+        ] {
+            let result = |exit, held| finish(refusal.to_owned(), Exit::Code(exit), held).text;
+            let said = result(1, contained);
+            assert_eq!(
+                said,
+                format!(
+                    "{refusal}
+{CONTAINER_NOTICE}"
+                )
+            );
+            // Not after a success, and not where no container held it.
+            assert_eq!(result(0, contained), refusal);
+            assert_eq!(result(1, Held::default()), refusal);
+        }
+        let other = finish("2 tests failed".to_owned(), Exit::Code(1), contained);
+        assert_eq!(other.text, "2 tests failed");
+    }
+
+    #[test]
+    fn the_way_out_is_offered_only_where_there_is_a_container() {
+        // No test process chooses it, so this is what every other system sees.
+        let schema = Shell::default().input_schema();
+        assert!(schema["properties"].get(OUTSIDE_SANDBOX).is_none());
+        let (_dir, context) = workspace();
+        let arguments = serde_json::json!({
+            "action": "run", "command": "echo x", OUTSIDE_SANDBOX: true,
+        });
+        assert!(Shell::default().call(&arguments, &context).is_err());
+    }
+
+    #[test]
+    fn a_command_let_out_takes_no_further_input() {
+        let (_dir, context) = workspace();
+        let context = context.with_outside_sandbox(true);
+        let arguments = serde_json::json!({
+            "action": "run", "command": "echo x", "interactive": true,
+        });
+        let error = Shell::default()
+            .call(&arguments, &context)
+            .expect_err("refused");
+        assert_eq!(error.field(), Some("interactive"), "{error}");
     }
 
     #[test]

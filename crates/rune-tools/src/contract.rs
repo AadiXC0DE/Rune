@@ -227,6 +227,9 @@ pub struct ExecutionContext {
     pub external_access: bool,
     /// Whether a separate user decision allowed private-network web access.
     pub private_network_access: bool,
+    /// Whether the user approved running this one command outside the sandbox
+    /// they chose. Nothing but that answer may set it.
+    pub outside_sandbox: bool,
     /// Whether shell network access is disabled, even with external access.
     pub offline: bool,
     /// Whether a command may run without a sandbox.
@@ -285,6 +288,7 @@ impl ExecutionContext {
             additional_roots: Vec::new(),
             external_access: false,
             private_network_access: false,
+            outside_sandbox: false,
             offline: false,
             allow_unsandboxed: false,
             sandboxed: true,
@@ -370,6 +374,13 @@ impl ExecutionContext {
     #[must_use]
     pub const fn with_private_network_access(mut self, allowed: bool) -> Self {
         self.private_network_access = allowed;
+        self
+    }
+
+    /// Carries the user's answer about running this command outside the sandbox.
+    #[must_use]
+    pub const fn with_outside_sandbox(mut self, approved: bool) -> Self {
+        self.outside_sandbox = approved;
         self
     }
 
@@ -470,6 +481,7 @@ impl ExecutionContext {
             additional_roots: self.additional_roots.clone(),
             external_access: self.external_access,
             private_network_access: self.private_network_access,
+            outside_sandbox: self.outside_sandbox,
             offline: self.offline,
             allow_unsandboxed: self.allow_unsandboxed,
             sandboxed: self.sandboxed,
