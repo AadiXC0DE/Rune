@@ -188,25 +188,65 @@ fn redact_header(line: &str) -> Option<String> {
 fn redact_tokens(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut current = String::new();
+    // Where the path or word begins that the current token is a part of.
+    let mut word = 0;
 
     for character in line.chars() {
         if character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.' | '+') {
             current.push(character);
             continue;
         }
-        flush_token(&mut current, &mut out);
+        flush_token(&mut current, &mut out, word);
         out.push(character);
+        if !matches!(character, '/' | '\\' | ':' | '~') {
+            word = out.len();
+        }
     }
-    flush_token(&mut current, &mut out);
+    flush_token(&mut current, &mut out, word);
     out
 }
 
-/// Appends the current token, replaced when it looks like a credential.
-fn flush_token(current: &mut String, out: &mut String) {
+/// Whether a word begins as a path on this machine does. An address does not,
+/// and some services put a key into the path of one.
+fn is_local_path(word: &str) -> bool {
+    let word = word.replace('\\', "/");
+    let drive = |rest: &str| {
+        let mut rest = rest.chars();
+        rest.next()
+            .is_some_and(|letter| letter.is_ascii_alphabetic())
+            && rest.next().is_none_or(|next| next == '/')
+    };
+    match word.split_once(":/") {
+        Some((letter, _)) => letter.len() == 1 && letter.is_ascii(),
+        None => {
+            word.strip_prefix('/').is_some_and(drive)
+                || [
+                    "~/",
+                    "/home/",
+                    "/Users/",
+                    "/tmp/",
+                    "/private/",
+                    "/var/",
+                    "/mnt/",
+                    "/opt/",
+                ]
+                .iter()
+                .any(|start| word.starts_with(start))
+        }
+    }
+}
+
+/// Appends the current token, replaced when it looks like a credential. The
+/// name of a folder can look like an opaque key, but not like one of a service.
+fn flush_token(current: &mut String, out: &mut String, word: usize) {
     if current.is_empty() {
         return;
     }
-    if looks_like_token(current) {
+    let known = SECRET_PREFIXES
+        .iter()
+        .any(|prefix| current.starts_with(prefix));
+    let folder = || out.get(word..).is_some_and(is_local_path);
+    if known || (looks_like_token(current) && !folder()) {
         out.push_str(placeholder());
     } else {
         out.push_str(current);
@@ -369,6 +409,28 @@ mod tests {
             "x-opencode-session",
         ] {
             assert!(!is_secret_header(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn folders_of_this_machine_keep_their_names() {
+        for line in [
+            r"cd C:\Users\ada\AppData\Local\Temp\97ee0bbe5681214d\88659b76-8768-43a7-a94d-5775259a3a7b\repo",
+            r#"cd "C:/work/97ee0bbe5681214d0011/x" && ls"#,
+            "cat /c/work/88659b76-8768-43a7-a94d-5775259a3a7b/a.py",
+            "ls /tmp/build-1a2b3c4d5e6f7a8b9c0d ~/.cache/1a2b3c4d5e6f7a8b9c0d",
+        ] {
+            assert_eq!(redact(line), line);
+        }
+        for line in [
+            "https://hooks.example.com/services/T000/B000/1a2b3c4d5e6f7a8b9c0d1a2b",
+            "/services/T000/B000/1a2b3c4d5e6f7a8b9c0d1a2b",
+            "cp a 1a2b3c4d5e6f7a8b9c0d1a2b",
+            "/tmp/x 1a2b3c4d5e6f7a8b9c0d1a2b",
+            "/tmp/sk-ant-api03-abcdefghijklmnop",
+            "see 88659b76-8768-43a7-a94d-5775259a3a7b",
+        ] {
+            assert!(redact(line).contains("[redacted]"), "{line}");
         }
     }
 
