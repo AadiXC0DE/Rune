@@ -84,7 +84,8 @@ jobs:
         run: python3 -c "import fcntl, pty, termios"
 
       - name: Test workspace including the real PTY replay gate
-        run: cargo test --workspace
+        # Every failure in one run: a push costs half an hour.
+        run: cargo test --workspace --no-fail-fast
 
   wasm:
     name: WASM build and smoke test
@@ -272,7 +273,8 @@ jobs:
           # that stalls at a deadline (rather than unwinding) still explains
           # which side stalled and how far the other side had got.
           RUST_TEST_NOCAPTURE: '1'
-        run: cargo test --workspace
+        # Every failure in one run: a push costs half an hour.
+        run: cargo test --workspace --no-fail-fast
 
       - name: Test the PowerShell installer against a local release
         if: runner.os == 'Windows'
