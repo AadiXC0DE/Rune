@@ -696,3 +696,66 @@ fn an_answer_that_goes_on_after_a_check_starts_a_new_paragraph() {
         "It is written.\n\nNothing checks it."
     );
 }
+
+/// Only the user lets a command out of the sandbox, and only that one: full
+/// access is no answer, and a client that answers for the whole session, which
+/// it was not offered, has not allowed it.
+#[cfg(windows)]
+#[test]
+fn an_editor_is_asked_before_one_command_leaves_the_sandbox() {
+    for (answer, runs) in [("allow_once", true), ("allow_always", false)] {
+        let fixture = Fixture::new();
+        let provider = ScriptedProvider::start(vec![
+            Turn::call(
+                "out",
+                "shell",
+                r#"{"action":"run","command":"echo x > made.txt","outside_sandbox":true}"#,
+            ),
+            Turn::text("done"),
+            Turn::text("done"),
+        ]);
+        let mut editor = Editor::start_with(
+            fixture.root(),
+            &provider,
+            "permission_mode = 'full-access'
+",
+            &[("RUNE_SANDBOX", "windows")],
+        );
+        editor.answer = answer;
+        let session = editor.open(&fixture.project());
+        editor.prompt(3, &session);
+        assert_eq!(editor.asked.len(), 1, "{:?}", editor.asked);
+        let request = &editor.permissions[0];
+        assert!(
+            request["toolCall"]["content"]
+                .to_string()
+                .contains("outside the sandbox?"),
+            "{request}"
+        );
+        assert!(
+            !request["options"].to_string().contains("allow_always"),
+            "{request}"
+        );
+        assert_eq!(
+            fixture.project().join("made.txt").exists(),
+            runs,
+            "{answer}"
+        );
+    }
+}
+
+/// The user's `deny` rules open an editor session as they open a terminal's.
+#[test]
+fn an_editor_session_states_what_the_users_rules_refuse() {
+    let fixture = Fixture::new();
+    let provider = ScriptedProvider::start(vec![Turn::text("done")]);
+    let mut editor = Editor::start(
+        fixture.root(),
+        &provider,
+        "[[permission.rules]]\ntool = 'shell'\nmatch = 'git push *'\ndecision = 'deny'\n",
+    );
+    let session = editor.open(&fixture.project());
+    editor.prompt(3, &session);
+    let sent = body(&provider, 0).to_string();
+    assert!(sent.contains("- shell: `git push *`"), "{sent}");
+}

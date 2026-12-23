@@ -2279,6 +2279,18 @@ impl<W: Write + Send + 'static> TurnHost<W> {
         target: Option<&str>,
         why: Option<&str>,
     ) -> (Outcome, String) {
+        self.request_permission_for(name, target, why, true)
+    }
+
+    /// Asks as [`Self::request_permission`] does. Unless `lasting`, the answer
+    /// covers this one call and the client is not offered more.
+    fn request_permission_for(
+        &self,
+        name: &str,
+        target: Option<&str>,
+        why: Option<&str>,
+        lasting: bool,
+    ) -> (Outcome, String) {
         // The client matches the request to the call it will be told about, so
         // both carry the call's own identifier.
         let call = self
@@ -2319,14 +2331,18 @@ impl<W: Write + Send + 'static> TurnHost<W> {
         if !content.is_empty() {
             tool_call["content"] = Value::Array(content);
         }
+        let mut options =
+            vec![json!({"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"})];
+        if lasting {
+            options.push(json!({
+                "optionId": "allow_always", "name": "Allow for this session", "kind": "allow_always",
+            }));
+        }
+        options.push(json!({"optionId": "reject_once", "name": "Reject", "kind": "reject_once"}));
         let params = json!({
             "sessionId": self.session,
             "toolCall": tool_call,
-            "options": [
-                {"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
-                {"optionId": "allow_always", "name": "Allow for this session", "kind": "allow_always"},
-                {"optionId": "reject_once", "name": "Reject", "kind": "reject_once"},
-            ],
+            "options": options,
         });
         if let Some(extras) = &self.setup.extras {
             extras.notify(
@@ -2361,7 +2377,7 @@ impl<W: Write + Send + 'static> TurnHost<W> {
             .unwrap_or("reject_once");
         match option {
             "allow_once" => (Outcome::Allow, format!("the user allowed {name} once")),
-            "allow_always" => {
+            "allow_always" if lasting => {
                 if let Ok(mut rules) = self.rules.lock() {
                     crate::session::grant(&mut rules, name, target);
                 }
@@ -2685,6 +2701,21 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
             .map(|image| self.images.attach(image))
             .into_iter()
             .collect()
+    }
+
+    fn decide_outside_sandbox(
+        &self,
+        command: Option<&str>,
+        _arguments: &Value,
+    ) -> (Outcome, String) {
+        self.request_permission_for(
+            "shell",
+            command,
+            Some(
+                "Run this command outside the sandbox? It can then change and delete any                  file of yours. This covers this one command.",
+            ),
+            false,
+        )
     }
 
     fn decide_private_network(&self, target: Option<&str>) -> (Outcome, String) {

@@ -858,8 +858,8 @@ reason. `allow_unsandboxed` and `--allow-unsandboxed` do not apply then.
 
 When a command needs what the sandbox refuses, the model can ask to run that one
 command outside. The question is always put to you, in every permission mode, and
-the answer covers that command only. `rune ask` and editors have no such question,
-so there it is refused. `rune sandbox explain` lists what a command could reach.
+the answer covers that command only. `rune ask` has nobody to ask, so there it is
+refused. `rune sandbox explain` lists what a command could reach.
 
 ### The shell
 
