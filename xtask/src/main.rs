@@ -82,8 +82,8 @@ mod targets {
         // of the four requests, and 75 for what a subagent can be asked.
         Session {
             name: "fix_one_file",
-            first_bytes: 9_711,
-            total_bytes: 40_785,
+            first_bytes: 9_558,
+            total_bytes: 40_173,
             requests: 4,
             prefix_breaks: 0,
         },
@@ -91,8 +91,8 @@ mod targets {
         // what an ordinary small task sends.
         Session {
             name: "ten_steps",
-            first_bytes: 9_748,
-            total_bytes: 114_870,
+            first_bytes: 9_595,
+            total_bytes: 113_340,
             requests: 10,
             prefix_breaks: 0,
         },

@@ -953,29 +953,25 @@ impl Tool for Shell {
                 },
                 "command": {
                     "type": "string",
-                    "description": "Required by `run`.",
+                    "description": "For `run`.",
                 },
                 "cwd": {
                     "type": "string",
-                    "description": "Defaults to the workspace root.",
+                    "description": "Default: workspace root.",
                 },
                 "interactive": {
                     "type": "boolean",
-                    "description": "Keep standard input open.",
+                    "description": "Keep stdin open.",
                 },
                 "pty": {
                     "type": "boolean",
-                    "description": "Linux only: run under a terminal.",
+                    "description": "Run in a terminal; Linux only.",
                 },
                 "rows": {
                     "type": "integer",
-                    "minimum": 1,
-                    "maximum": 65535,
                 },
                 "cols": {
                     "type": "integer",
-                    "minimum": 1,
-                    "maximum": 65535,
                 },
                 "session_id": {
                     "type": "string",
@@ -983,19 +979,17 @@ impl Tool for Shell {
                 },
                 "chars": {
                     "type": "string",
-                    "description": "Input to send, newline included.",
+                    "description": "Input, newline included.",
                 },
                 "yield_time_ms": {
                     "type": "integer",
-                    "minimum": 0,
                     "maximum": MAX_YIELD_MS,
                     "description": "Wait before returning.",
                 },
                 "timeout_ms": {
                     "type": "integer",
-                    "minimum": 1,
                     "maximum": MAX_TIMEOUT_MS,
-                    "description": "Kill the command after this long.",
+                    "description": "Kill it after this long.",
                 },
                 "wait_for": {
                     "type": "string",
@@ -1004,7 +998,7 @@ impl Tool for Shell {
                 "until": {
                     "type": "string",
                     "enum": ["output", "exit"],
-                    "description": "`exit`: wait for the command to end, not for new output.",
+                    "description": "`exit`: wait until it ends.",
                 },
                 "force": {
                     "type": "boolean",
