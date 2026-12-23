@@ -5,161 +5,15 @@
 
 mod support;
 use support::CommandExt as _;
+#[path = "support/editor.rs"]
+mod editor;
+use editor::{Editor, TIMEOUT};
 
-use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{Receiver, channel};
-use std::time::Duration;
+use std::process::Command;
 
 use rune_testkit::routes::{Reply, RouteServer};
 use rune_testkit::scripted::{ScriptedProvider, Turn};
 use serde_json::{Value, json};
-
-const TIMEOUT: Duration = Duration::from_secs(30);
-
-/// A running `rune acp` that allows every permission request once.
-struct Editor {
-    child: Child,
-    input: ChildStdin,
-    frames: Receiver<Value>,
-    /// The title of each tool call the client was asked about.
-    asked: Vec<String>,
-    /// The identifier of each of those calls, then of each call that ran.
-    asked_ids: Vec<Value>,
-    ran_ids: Vec<Value>,
-}
-
-impl Editor {
-    fn start(root: &Path, provider: &ScriptedProvider, user_config: &str) -> Self {
-        Self::start_with(root, provider, user_config, &[])
-    }
-
-    /// Starts the server with these variables added to the fixture's own.
-    fn start_with(
-        root: &Path,
-        provider: &ScriptedProvider,
-        user_config: &str,
-        variables: &[(&str, &str)],
-    ) -> Self {
-        let config = root.join("config.toml");
-        std::fs::write(&config, user_config).expect("user configuration");
-        let mut command = Command::new(env!("CARGO_BIN_EXE_rune"));
-        command.isolated_env().with_external_programs();
-        // Windows has no command sandbox, so its default is what is tested
-        // there. Elsewhere a host without one must not decide this test.
-        #[cfg(not(windows))]
-        command.env("RUNE_ALLOW_UNSANDBOXED", "1");
-        let mut child = command
-            .env("HOME", root)
-            .env("RUNE_HOME", root.join("state"))
-            .env("RUNE_CONFIG", &config)
-            .env("XDG_CONFIG_HOME", root.join("config"))
-            .env("XDG_DATA_HOME", root.join("data"))
-            .env("RUNE_PROVIDER", "chat_completions")
-            .env("RUNE_BASE_URL", provider.base_url())
-            .env("RUNE_MODEL", "fixture-model")
-            .env("RUNE_API_KEY_ENV", "RUNE_ACP_TEST_KEY")
-            .env("RUNE_ACP_TEST_KEY", "fixture-key")
-            .envs(variables.iter().copied())
-            .current_dir(root)
-            .arg("acp")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .expect("editor server");
-        let input = child.stdin.take().expect("stdin");
-        let output = child.stdout.take().expect("stdout");
-        let (sender, frames) = channel();
-        std::thread::spawn(move || {
-            for line in BufReader::new(output).lines().map_while(Result::ok) {
-                let frame = serde_json::from_str(&line).expect("protocol frame");
-                if sender.send(frame).is_err() {
-                    break;
-                }
-            }
-        });
-        let mut editor = Self {
-            child,
-            input,
-            frames,
-            asked: Vec::new(),
-            asked_ids: Vec::new(),
-            ran_ids: Vec::new(),
-        };
-        editor.call(1, "initialize", &json!({"protocolVersion": 1}));
-        editor
-    }
-
-    fn send(&mut self, frame: &Value) {
-        writeln!(self.input, "{frame}").expect("write frame");
-        self.input.flush().expect("flush frame");
-    }
-
-    fn call(&mut self, id: u64, method: &str, params: &Value) -> Value {
-        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
-        loop {
-            let frame = self.frames.recv_timeout(TIMEOUT).expect("a frame in time");
-            let update = &frame["params"]["update"];
-            if update["sessionUpdate"] == "tool_call" {
-                self.ran_ids.push(update["toolCallId"].clone());
-            }
-            if frame["method"] == "session/request_permission" {
-                self.asked_ids
-                    .push(frame["params"]["toolCall"]["toolCallId"].clone());
-                let title = &frame["params"]["toolCall"]["title"];
-                self.asked.push(title.as_str().expect("title").to_owned());
-                self.send(&json!({
-                    "jsonrpc": "2.0",
-                    "id": frame["id"],
-                    "result": {"outcome": {"outcome": "selected", "optionId": "allow_once"}},
-                }));
-            } else if frame["id"] == id {
-                assert!(frame.get("error").is_none(), "{frame}");
-                return frame["result"].clone();
-            }
-        }
-    }
-
-    fn open(&mut self, workspace: &Path) -> Value {
-        let params = json!({"cwd": workspace, "mcpServers": []});
-        self.call(2, "session/new", &params)["sessionId"].clone()
-    }
-
-    /// Reopens a stored session, as an editor does after it was closed.
-    fn load(&mut self, session: &Value, workspace: &Path) {
-        let params = json!({"sessionId": session, "cwd": workspace, "mcpServers": []});
-        self.call(2, "session/load", &params);
-    }
-
-    /// Sends a prompt and returns once the tool call of this title is running.
-    fn prompt_until(&mut self, id: u64, session: &Value, title: &str) {
-        let params = json!({"sessionId": session, "prompt": [{"type": "text", "text": "go"}]});
-        self.send(
-            &json!({"jsonrpc": "2.0", "id": id, "method": "session/prompt", "params": params}),
-        );
-        loop {
-            let frame = self.frames.recv_timeout(TIMEOUT).expect("a frame in time");
-            let update = &frame["params"]["update"];
-            if update["sessionUpdate"] == "tool_call" && update["title"] == title {
-                return;
-            }
-        }
-    }
-
-    fn prompt(&mut self, id: u64, session: &Value) {
-        let params = json!({"sessionId": session, "prompt": [{"type": "text", "text": "go"}]});
-        self.call(id, "session/prompt", &params);
-    }
-}
-
-impl Drop for Editor {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
 
 fn shell(id: &str, command: &str) -> Turn {
     let arguments = json!({"action": "run", "command": command});
@@ -476,4 +330,58 @@ fn an_edit_that_breaks_a_file_says_so_in_its_result() {
         body.contains("`a.toml` has a syntax error since this edit: line 2: "),
         "{body}"
     );
+}
+
+#[test]
+fn an_editor_session_stops_at_the_spending_limit() {
+    // Each request costs $0.00105, so the tenth passes one cent.
+    let usage = json!({"prompt_tokens": 100, "completion_tokens": 5});
+    let server = RouteServer::start(move |asked| {
+        let read = asked.body.matches("\"role\":\"tool\"").count();
+        Reply::events(&[
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+                "index":0,"id":format!("c{read}"),"type":"function",
+                "function":{"name":"read_file","arguments":format!(r#"{{"path":"f{read}.txt"}}"#)}
+            }]}}]}),
+            json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+            json!({"choices":[],"usage":usage}),
+        ])
+    });
+    let root = tempfile::tempdir().expect("temporary directory");
+    for index in 0..30 {
+        std::fs::write(root.path().join(format!("f{index}.txt")), "text\n").expect("file");
+    }
+    let unused = ScriptedProvider::start(Vec::new());
+    let mut editor = Editor::start_with(
+        root.path(),
+        &unused,
+        "limits = { session_spend_cents = 1, max_agent_steps = 30 }\n[models.chat_completions]\n\
+         id = 'fixture-model'\nprices = { input = 10000000, output = 10000000 }\n",
+        &[("RUNE_BASE_URL", &format!("{}/v1", server.address()))],
+    );
+    let sent = || {
+        let lines = server.lines();
+        lines
+            .iter()
+            .filter(|line| line.starts_with("POST /v1/chat"))
+            .count()
+    };
+    let session = editor.open(root.path());
+    let params = json!({"sessionId": session, "prompt": [{"type": "text", "text": "go"}]});
+    let answer = editor.answer_to(3, "session/prompt", &params);
+    let error = answer["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        error.contains("this session has spent about $0.010500"),
+        "{answer}"
+    );
+    assert_eq!(sent(), 10);
+    // The next prompt is refused before anything is sent.
+    let answer = editor.answer_to(4, "session/prompt", &params);
+    assert!(answer.get("error").is_some(), "{answer}");
+    assert_eq!(sent(), 10);
+    // Another session has its own limit.
+    let session = editor.open(root.path());
+    let params = json!({"sessionId": session, "prompt": [{"type": "text", "text": "go"}]});
+    editor.answer_to(5, "session/prompt", &params);
+    assert!(sent() > 10);
 }

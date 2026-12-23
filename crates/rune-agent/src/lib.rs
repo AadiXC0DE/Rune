@@ -9,6 +9,7 @@ pub mod ledger;
 pub mod prune;
 pub mod repair;
 pub mod retry;
+pub mod spend_limit;
 pub mod steering;
 pub mod subagent;
 pub mod subagent_role;

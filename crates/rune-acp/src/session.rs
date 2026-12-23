@@ -10,7 +10,7 @@
 //! for older stored sessions that have no recorded workspace.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use rune_agent::history::History;
@@ -23,7 +23,6 @@ use rune_core::id::SessionId;
 use rune_core::paths::Paths;
 use rune_net::cost::Tally;
 use rune_net::message::{ContentPart, Role};
-use rune_net::stream::Usage;
 use rune_policy::decision::Layer;
 use rune_policy::rules::{Rule, RuleSet};
 use rune_session::conversation::history_from_events;
@@ -136,7 +135,7 @@ pub struct Session {
     /// The number of the latest turn begun, zero before the first.
     turn: u64,
     /// What its requests on this connection cost.
-    spent: Tally,
+    spent: Arc<Mutex<Tally>>,
     /// Whether it was reopened: its log does not say what came before cost.
     reopened: bool,
     store: SessionStore,
@@ -193,7 +192,8 @@ impl Session {
     /// total, with no way to say that something is missing from it.
     #[must_use]
     pub fn cost(&self) -> Option<u64> {
-        self.spent.cost().whole().filter(|_| !self.reopened)
+        let cost = self.spent.lock().ok()?.cost();
+        cost.whole().filter(|_| !self.reopened)
     }
 }
 
@@ -221,6 +221,8 @@ pub struct Snapshot {
     pub host_tools: Arc<Vec<HostTool>>,
     /// The session's attached images, shared with the turn.
     pub(crate) images: Arc<SessionImages>,
+    /// What the session has cost, shared with the turn.
+    pub(crate) spent: Arc<Mutex<Tally>>,
 }
 
 /// The sessions held by one connection.
@@ -321,7 +323,7 @@ impl Sessions {
                             host_tools: Arc::default(),
                             images: Arc::default(),
                             turn: 0,
-                            spent: Tally::default(),
+                            spent: Arc::default(),
                             reopened: false,
                             store,
                         },
@@ -479,7 +481,7 @@ impl Sessions {
                 host_tools: Arc::default(),
                 images: Arc::default(),
                 turn: latest_turn(&state.events),
-                spent: Tally::default(),
+                spent: Arc::default(),
                 reopened: latest_turn(&state.events) > 0,
                 store,
             },
@@ -640,6 +642,7 @@ impl Sessions {
             mcp: session.mcp.clone(),
             host_tools: Arc::clone(&session.host_tools),
             images: Arc::clone(&session.images),
+            spent: Arc::clone(&session.spent),
         })
     }
 
@@ -685,24 +688,6 @@ impl Sessions {
         session.store.append(SessionEvent::TurnStarted { turn })?;
         session.turn = turn;
         Ok(turn)
-    }
-
-    /// Adds a request to what a session has cost, pricing the ones that had no
-    /// price before.
-    pub(crate) fn charge(
-        &mut self,
-        id: &str,
-        model: &str,
-        usage: &Usage,
-        price: impl Fn(&str, &Usage, jiff::Timestamp) -> Option<u64>,
-    ) {
-        if let Some(session) = self.entries.get_mut(id) {
-            // One connection has one provider, so it goes without a name.
-            session.spent.add("", model, usage, None);
-            session
-                .spent
-                .settle(|_, model, usage, at| price(model, usage, at));
-        }
     }
 
     /// Appends one event to a session's log.

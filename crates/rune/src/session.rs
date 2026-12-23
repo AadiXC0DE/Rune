@@ -4567,7 +4567,7 @@ impl SessionHost {
             None if unsettled == 0 => None,
             spent => Some(spent.unwrap_or_default().saturating_add(unsettled)),
         };
-        crate::spend::check(spent, limit, "session").map_err(|err| {
+        rune_agent::spend_limit::check(spent, limit, "session").map_err(|err| {
             err.with_hint("raise it with /budget <dollars> or session_spend_cents, or start /new")
         })
     }

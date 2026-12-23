@@ -201,6 +201,7 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - Rewinding with the files works for a message whose turn changed no file, too.
 - Two quick presses of Escape are two presses again when a slow link or a busy machine
   delivers them together, so rewinding and interrupting no longer need another try.
+- `session_spend_cents` holds in editor sessions too. It was read and never applied.
 - A subagent summarizes earlier work when its conversation nears its model's window. It
   used to fail there, and everything it had read was lost. One that stops early for
   any other reason now returns what it said and which files it had looked at.

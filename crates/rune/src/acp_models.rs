@@ -3,6 +3,7 @@
 use rune_acp::models::{ModelProfile, Models};
 use rune_core::config::{Settings, provider_key};
 use rune_core::paths::Paths;
+use rune_net::cost::Tally;
 use rune_net::stream::Usage;
 use rune_session::usage::HelperKind;
 
@@ -47,9 +48,18 @@ impl Models for ConfiguredModels {
         }
     }
 
-    fn cost(&self, model: &str, usage: &Usage, at: jiff::Timestamp) -> Option<u64> {
-        self.prices
-            .cost(self.settings.provider.as_str(), model, usage, at)
+    fn charge(&self, spent: &mut Tally, model: &str, usage: &Usage) {
+        let provider = self.settings.provider.as_str();
+        let cost = self.prices.cost_now(provider, model, usage);
+        spent.add(provider, model, usage, cost);
+    }
+
+    fn settle(&self, spent: &mut Tally) {
+        for (kind, model, usage) in self.helpers.drain() {
+            self.charge(spent, &model, &usage);
+            self.used(kind, &model, &usage, 1);
+        }
+        spent.settle(|provider, model, usage, at| self.prices.cost(provider, model, usage, at));
     }
 
     fn served_window(
@@ -67,30 +77,19 @@ impl Models for ConfiguredModels {
     }
 
     fn used(&self, kind: HelperKind, model: &str, usage: &Usage, requests: u64) {
-        // Images the server had described for a model that sees none were
-        // requests too, made inside the turn this one belongs to.
-        let mut finished = vec![(kind, model.to_owned(), *usage, requests)];
-        finished.extend(
-            self.helpers
-                .drain()
-                .into_iter()
-                .map(|(kind, model, usage)| (kind, model, usage, 1)),
-        );
-        for (kind, model, usage, requests) in finished {
-            let provider = &self.settings.provider;
-            let cost = self.prices.cost_now(provider.as_str(), &model, &usage);
-            if let Err(err) = crate::helper_usage::append_to_ledger(
-                &self.paths,
-                provider,
-                kind,
-                &model,
-                &usage,
-                requests,
-                cost,
-            ) {
-                // Standard output carries the protocol.
-                eprintln!("rune: usage was not recorded: {err}");
-            }
+        let provider = &self.settings.provider;
+        let cost = self.prices.cost_now(provider.as_str(), model, usage);
+        if let Err(err) = crate::helper_usage::append_to_ledger(
+            &self.paths,
+            provider,
+            kind,
+            model,
+            usage,
+            requests,
+            cost,
+        ) {
+            // Standard output carries the protocol.
+            eprintln!("rune: usage was not recorded: {err}");
         }
     }
 }

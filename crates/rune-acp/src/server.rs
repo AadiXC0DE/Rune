@@ -35,6 +35,7 @@ use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::Paths;
 use rune_net::catalog::Catalog;
 use rune_net::compat::{EndpointCompat, ModelTraits};
+use rune_net::cost::Tally;
 use rune_net::message::ToolSpec;
 use rune_net::provider::{Provider, RequestPlan};
 use rune_net::stream::Usage;
@@ -1400,6 +1401,7 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
         deciding: Mutex::default(),
         saved: Mutex::new(saved),
         used: Mutex::default(),
+        spent: snapshot.spent,
     };
 
     let outcome = run_turn(&mut history, &host).and_then(turn::TurnOutcome::into_strict);
@@ -1671,6 +1673,8 @@ struct TurnHost<W: Write + Send + 'static> {
     saved: Mutex<SavedTurn>,
     /// What the turn's requests used so far, and how many there were.
     used: Mutex<(Usage, u64)>,
+    /// What the session has cost, this turn's requests included.
+    spent: Arc<Mutex<Tally>>,
 }
 
 /// What a running turn has written to its session's log so far.
@@ -1709,28 +1713,34 @@ impl<W: Write + Send + 'static> TurnHost<W> {
         if let Some(models) = &self.server.config.models {
             models.used(HelperKind::Main, &self.config.model, &usage, requests);
         }
+        drop(self.spent());
     }
 
-    /// Adds a request to what the session has cost.
-    fn charge(&self, usage: &Usage) {
-        if let Some(models) = &self.server.config.models
-            && let Ok(mut sessions) = self.server.sessions.lock()
-        {
-            sessions.charge(
-                &self.session,
-                &self.config.model,
-                usage,
-                |model, usage, at| models.cost(model, usage, at),
-            );
-        }
-    }
-
-    /// Counts a request that summarized the conversation.
-    fn count_summary(&self, usage: &Usage) {
-        self.charge(usage);
+    /// Adds a finished request to what the session has cost.
+    fn charge(&self, model: &str, usage: &Usage) {
         if let Some(models) = &self.server.config.models {
-            models.used(HelperKind::Compaction, &self.config.model, usage, 1);
+            models.charge(&mut self.spent(), model, usage);
         }
+    }
+
+    /// Counts a finished request that is none of the turn's own steps.
+    fn count(&self, kind: HelperKind, model: &str, usage: &Usage) {
+        self.charge(model, usage);
+        if let Some(models) = &self.server.config.models {
+            models.used(kind, model, usage, 1);
+        }
+    }
+
+    /// What the session has cost, with every request so far in it.
+    fn spent(&self) -> std::sync::MutexGuard<'_, Tally> {
+        let mut spent = self
+            .spent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(models) = &self.server.config.models {
+            models.settle(&mut spent);
+        }
+        spent
     }
 
     /// Returns the number this turn has in the session's log.
@@ -1909,6 +1919,8 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
         plan: &mut RequestPlan,
         client: &dyn rune_net::fetch::Fetch,
     ) -> Result<()> {
+        // Before compacting, whose summary request costs money too.
+        self.check_spending()?;
         // Image bytes are supplied first so the size estimate counts them.
         self.images.hydrate(plan);
         let served = self
@@ -2080,11 +2092,19 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
     }
 
     fn context_replaced(&self, report: &rune_agent::compaction::CompactionReport) {
-        self.count_summary(&report.usage);
+        self.count(HelperKind::Compaction, &self.config.model, &report.usage);
     }
 
     fn compaction_abandoned(&self, usage: &Usage) {
-        self.count_summary(usage);
+        self.count(HelperKind::Compaction, &self.config.model, usage);
+    }
+
+    fn check_spending(&self) -> Result<()> {
+        let limits = &self.server.config.limits;
+        let limit = limits.get(LimitName::SessionSpendCents).value();
+        let limit = limit.map(|cents| cents.saturating_mul(10_000));
+        rune_agent::spend_limit::check(self.spent().cost().known, limit, "session")
+            .map_err(|err| err.with_hint("raise session_spend_cents, or start a new session"))
     }
 
     fn observe_response(&self, outcome: &rune_net::transport::StreamOutcome) {
@@ -2092,7 +2112,7 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
             used.0 = used.0.merge_sum(outcome.usage);
             used.1 = used.1.saturating_add(1);
         }
-        self.charge(&outcome.usage);
+        self.charge(&self.config.model, &outcome.usage);
         let (parts, _) = turn::assistant_parts(outcome);
         if parts.is_empty() {
             return;
@@ -2193,6 +2213,7 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
             // The update reports how full the context window is, which is the
             // last request's size rather than the turn's billed total.
             Event::Finished { last_request, .. } => {
+                drop(self.spent());
                 let cost = self
                     .server
                     .sessions

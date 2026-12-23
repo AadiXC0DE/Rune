@@ -1879,7 +1879,7 @@ impl Host for AskHost<'_> {
 
     fn check_spending(&self) -> Result<()> {
         self.absorb_helper_usage();
-        crate::spend::check(self.spend().known, self.spend_limit, "run")
+        rune_agent::spend_limit::check(self.spend().known, self.spend_limit, "run")
             .map_err(|err| err.with_hint("raise it with --max-cost, or with session_spend_cents"))
     }
 

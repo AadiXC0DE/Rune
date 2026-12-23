@@ -1,0 +1,188 @@
+//! A client of `rune acp`, as an editor is one.
+
+#![allow(dead_code, clippy::expect_used, clippy::panic)]
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{Receiver, channel};
+use std::time::Duration;
+
+use rune_testkit::scripted::ScriptedProvider;
+use serde_json::{Value, json};
+
+use crate::support::CommandExt as _;
+
+pub const TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A running `rune acp` that allows every permission request once.
+pub struct Editor {
+    child: Child,
+    input: ChildStdin,
+    pub frames: Receiver<Value>,
+    /// Every update the client was sent, oldest first.
+    pub updates: Vec<Value>,
+    /// The title of each tool call the client was asked about.
+    pub asked: Vec<String>,
+    /// The identifier of each of those calls, then of each call that ran.
+    pub asked_ids: Vec<Value>,
+    pub ran_ids: Vec<Value>,
+    /// How it answers when asked for permission.
+    pub answer: &'static str,
+}
+
+impl Editor {
+    pub fn start(root: &Path, provider: &ScriptedProvider, user_config: &str) -> Self {
+        Self::start_with(root, provider, user_config, &[])
+    }
+
+    /// Starts the server with these variables added to the fixture's own.
+    pub fn start_with(
+        root: &Path,
+        provider: &ScriptedProvider,
+        user_config: &str,
+        variables: &[(&str, &str)],
+    ) -> Self {
+        let config = root.join("config.toml");
+        std::fs::write(&config, user_config).expect("user configuration");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rune"));
+        command.isolated_env().with_external_programs();
+        // Windows has no command sandbox, so its default is what is tested
+        // there. Elsewhere a host without one must not decide this test.
+        #[cfg(not(windows))]
+        command.env("RUNE_ALLOW_UNSANDBOXED", "1");
+        let mut child = command
+            .env("HOME", root)
+            .env("RUNE_HOME", root.join("state"))
+            .env("RUNE_CONFIG", &config)
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("RUNE_PROVIDER", "chat_completions")
+            .env("RUNE_BASE_URL", provider.base_url())
+            .env("RUNE_MODEL", "fixture-model")
+            .env("RUNE_API_KEY_ENV", "RUNE_ACP_TEST_KEY")
+            .env("RUNE_ACP_TEST_KEY", "fixture-key")
+            .envs(variables.iter().copied())
+            .current_dir(root)
+            .arg("acp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("editor server");
+        let input = child.stdin.take().expect("stdin");
+        let output = child.stdout.take().expect("stdout");
+        let (sender, frames) = channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(output).lines().map_while(Result::ok) {
+                let frame = serde_json::from_str(&line).expect("protocol frame");
+                if sender.send(frame).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut editor = Self {
+            child,
+            input,
+            frames,
+            updates: Vec::new(),
+            asked: Vec::new(),
+            asked_ids: Vec::new(),
+            ran_ids: Vec::new(),
+            answer: "allow_once",
+        };
+        editor.call(1, "initialize", &json!({"protocolVersion": 1}));
+        editor
+    }
+
+    pub fn send(&mut self, frame: &Value) {
+        writeln!(self.input, "{frame}").expect("write frame");
+        self.input.flush().expect("flush frame");
+    }
+
+    pub fn call(&mut self, id: u64, method: &str, params: &Value) -> Value {
+        let frame = self.answer_to(id, method, params);
+        assert!(frame.get("error").is_none(), "{frame}");
+        frame["result"].clone()
+    }
+
+    /// Calls a method and returns the whole answer, an error included.
+    pub fn answer_to(&mut self, id: u64, method: &str, params: &Value) -> Value {
+        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        loop {
+            let frame = self.frames.recv_timeout(TIMEOUT).expect("a frame in time");
+            let update = &frame["params"]["update"];
+            if update.is_object() {
+                self.updates.push(update.clone());
+            }
+            if update["sessionUpdate"] == "tool_call" {
+                self.ran_ids.push(update["toolCallId"].clone());
+            }
+            if frame["method"] == "session/request_permission" {
+                self.asked_ids
+                    .push(frame["params"]["toolCall"]["toolCallId"].clone());
+                let title = &frame["params"]["toolCall"]["title"];
+                self.asked.push(title.as_str().expect("title").to_owned());
+                self.send(&json!({
+                    "jsonrpc": "2.0",
+                    "id": frame["id"],
+                    "result": {"outcome": {"outcome": "selected", "optionId": self.answer}},
+                }));
+            } else if frame["id"] == id {
+                return frame;
+            }
+        }
+    }
+
+    pub fn open(&mut self, workspace: &Path) -> Value {
+        let params = json!({"cwd": workspace, "mcpServers": []});
+        self.call(2, "session/new", &params)["sessionId"].clone()
+    }
+
+    /// Reopens a stored session, as an editor does after it was closed.
+    pub fn load(&mut self, session: &Value, workspace: &Path) {
+        let params = json!({"sessionId": session, "cwd": workspace, "mcpServers": []});
+        self.call(2, "session/load", &params);
+    }
+
+    /// Sends a prompt and returns once the tool call of this title is running.
+    pub fn prompt_until(&mut self, id: u64, session: &Value, title: &str) {
+        let params = json!({"sessionId": session, "prompt": [{"type": "text", "text": "go"}]});
+        self.send(
+            &json!({"jsonrpc": "2.0", "id": id, "method": "session/prompt", "params": params}),
+        );
+        loop {
+            let frame = self.frames.recv_timeout(TIMEOUT).expect("a frame in time");
+            let update = &frame["params"]["update"];
+            if update["sessionUpdate"] == "tool_call" && update["title"] == title {
+                return;
+            }
+        }
+    }
+
+    pub fn prompt(&mut self, id: u64, session: &Value) {
+        self.say(id, session, "go");
+    }
+
+    /// Sends a prompt and returns the result once its turn has ended.
+    pub fn say(&mut self, id: u64, session: &Value, text: &str) -> Value {
+        let params = json!({"sessionId": session, "prompt": [{"type": "text", "text": text}]});
+        self.call(id, "session/prompt", &params)
+    }
+
+    /// The text of every update of this kind so far, joined.
+    pub fn text(&self, kind: &str) -> String {
+        self.updates
+            .iter()
+            .filter(|update| update["sessionUpdate"] == kind)
+            .filter_map(|update| update["content"]["text"].as_str())
+            .collect()
+    }
+}
+
+impl Drop for Editor {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}

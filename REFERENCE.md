@@ -1456,7 +1456,8 @@ spend limit for the session, and `session_spend_cents` in `[limits]` sets one
 for every session: once the turns run so far reach it, the next request is
 refused with `limit_exceeded` until the limit is raised, removed with
 `/budget off`, or a new session starts. The turn that crosses the limit finishes,
-but a subagent in it stops.
+but a subagent in it stops. An editor session is held to `session_spend_cents` as
+well, checked before each request; the prompt that reaches it ends with that error.
 
 Interactive assistant text is journalled in bounded, durable frames before it is
 displayed.
