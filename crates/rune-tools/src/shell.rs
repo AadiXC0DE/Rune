@@ -1656,10 +1656,15 @@ fn finish(mut text: String, exit: Exit, held: Held) -> ToolOutput {
         return ToolOutput::success(text);
     }
     let lower = text.to_ascii_lowercase();
-    let refused = held.contained
-        && CONTAINER_REFUSALS
+    // Compared without spaces: PowerShell breaks a message where its line is
+    // full, which a long path moves into the middle of these words.
+    let bare = |text: &str| -> String { text.split_whitespace().collect() };
+    let refused = held.contained && {
+        let said = bare(&lower);
+        CONTAINER_REFUSALS
             .iter()
-            .any(|refusal| lower.contains(refusal));
+            .any(|refusal| said.contains(&bare(refusal)))
+    };
     if refused && !text.contains(CONTAINER_NOTICE) {
         push_line(&mut text, CONTAINER_NOTICE);
     }
@@ -4554,6 +4559,7 @@ mod tests {
         };
         for refusal in [
             "Access is denied.",
+            "Access to the path 'C:\\a\\new.txt' is \ndenied.",
             "bash: /c/x: Permission denied",
             "Error: EPERM: operation not permitted, symlink 'a' -> 'b'",
             "cat : Cannot find path 'x' because it does not exist.",
