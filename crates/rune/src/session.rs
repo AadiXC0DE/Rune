@@ -2808,6 +2808,7 @@ impl SessionHost {
     /// Goes on under the id of another session, with its checkpoints.
     fn follow_session(&self, paths: &Paths, id: &SessionId, same_files: bool) {
         self.set_session_id(id.as_str());
+        self.review.begin_conversation();
         if let Some(checkpoints) = &self.checkpoints {
             checkpoints.follow_log(paths, id, same_files);
             // Its turns are counted anew, so the next one is waited for again.
@@ -20512,17 +20513,19 @@ mod tests {
 
     #[test]
     fn a_reviewer_is_told_the_prompt_and_the_corrections_the_turn_took_in() {
-        /// Holds every action and keeps what the user is said to have written.
-        struct Recording(Arc<Mutex<Vec<Vec<String>>>>);
+        type Told = (Vec<String>, Vec<String>);
+        /// Holds every action and keeps what the user is said to have written, in
+        /// earlier turns and in this one.
+        struct Recording(Arc<Mutex<Vec<Told>>>);
         impl Reviewer for Recording {
             fn review(&self, request: &ReviewRequest) -> ReviewOutcome {
-                self.0.lock().expect("lock").push(
-                    request
-                        .user_messages
-                        .iter()
-                        .map(|message| message.head.clone())
-                        .collect(),
-                );
+                let heads = |messages: &[rune_policy::review::Shown]| {
+                    messages.iter().map(|text| text.head.clone()).collect()
+                };
+                self.0.lock().expect("lock").push((
+                    heads(&request.earlier_messages),
+                    heads(&request.user_messages),
+                ));
                 ReviewOutcome::Invalid
             }
         }
@@ -20548,9 +20551,25 @@ mod tests {
         host.decide("shell", Some("touch b"));
         host.review.begin_turn("second");
         host.decide("shell", Some("touch c"));
+        // What was written in one conversation says nothing about the next.
+        let home = tempfile::tempdir().expect("home");
+        let root = Utf8PathBuf::from_path_buf(home.path().to_owned()).expect("UTF-8");
+        let paths = Paths::resolve(Some(root.as_str()), None, None, None, None);
+        host.follow_session(&paths, &SessionId::generate(), true);
+        host.review.begin_turn("third");
+        host.decide("shell", Some("touch d"));
+        let told = |earlier: &[&str], now: &[&str]| -> Told {
+            let owned = |texts: &[&str]| texts.iter().map(|text| (*text).to_owned()).collect();
+            (owned(earlier), owned(now))
+        };
         assert_eq!(
             *seen.lock().expect("lock"),
-            [vec!["first"], vec!["first", "taken in"], vec!["second"]]
+            [
+                told(&[], &["first"]),
+                told(&[], &["first", "taken in"]),
+                told(&["first", "taken in"], &["second"]),
+                told(&[], &["third"]),
+            ]
         );
     }
 

@@ -112,6 +112,12 @@ pub const MESSAGE_BYTES: usize = 8 * 1024;
 /// Most of the turn's user messages shown, the newest kept.
 pub const MESSAGE_COUNT: usize = 8;
 
+/// Most bytes of a message from an earlier turn shown to the reviewer.
+pub const EARLIER_MESSAGE_BYTES: usize = 1024;
+
+/// Most user messages of earlier turns shown, the newest kept.
+pub const EARLIER_MESSAGE_COUNT: usize = 4;
+
 /// What follows the named command in the reason for a call only a person may
 /// approve. The refusal a model reads finds the command by it.
 pub const NEEDS_A_PERSON: &str = " needs a person's approval";
@@ -191,9 +197,21 @@ pub struct ReviewRequest {
     pub from_subagent: bool,
     /// The user's own messages of this turn, oldest first.
     pub user_messages: Vec<Shown>,
+    /// What the user wrote in the turns before this one, oldest first.
+    pub earlier_messages: Vec<Shown>,
     /// Bounded excerpts of the turn's earlier tool results.
     pub prior_evidence: Vec<String>,
     truncated: bool,
+}
+
+/// The last `count` of `messages`, each bounded to `bytes`.
+fn newest(messages: &[String], count: usize, bytes: usize) -> Vec<Shown> {
+    let skipped = messages.len().saturating_sub(count);
+    messages
+        .iter()
+        .skip(skipped)
+        .map(|message| Shown::bounded(message, bytes))
+        .collect()
 }
 
 impl ReviewRequest {
@@ -220,6 +238,7 @@ impl ReviewRequest {
             directory,
             from_subagent: false,
             user_messages: Vec::new(),
+            earlier_messages: Vec::new(),
             prior_evidence: Vec::new(),
             truncated: false,
         }
@@ -228,12 +247,15 @@ impl ReviewRequest {
     /// Adds what the user wrote this turn, oldest first, keeping the newest.
     #[must_use]
     pub fn with_user_messages(mut self, messages: &[String]) -> Self {
-        let skipped = messages.len().saturating_sub(MESSAGE_COUNT);
-        self.user_messages = messages
-            .iter()
-            .skip(skipped)
-            .map(|message| Shown::bounded(message, MESSAGE_BYTES))
-            .collect();
+        self.user_messages = newest(messages, MESSAGE_COUNT, MESSAGE_BYTES);
+        self
+    }
+
+    /// Adds what the user wrote in earlier turns, oldest first, keeping the
+    /// newest: a message such as "yes, go on" means nothing without them.
+    #[must_use]
+    pub fn with_earlier_messages(mut self, messages: &[String]) -> Self {
+        self.earlier_messages = newest(messages, EARLIER_MESSAGE_COUNT, EARLIER_MESSAGE_BYTES);
         self
     }
 
@@ -899,6 +921,9 @@ mod tests {
         assert_eq!(request.user_messages[0].head, "m2");
         let long = request.with_user_messages(&["x".repeat(MESSAGE_BYTES * 2)]);
         assert_eq!(long.user_messages[0].left_out, MESSAGE_BYTES);
+        let earlier = long.with_earlier_messages(&messages);
+        assert_eq!(earlier.earlier_messages.len(), EARLIER_MESSAGE_COUNT);
+        assert_eq!(earlier.earlier_messages[0].head, "m6");
     }
 
     #[test]

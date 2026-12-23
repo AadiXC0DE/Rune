@@ -205,6 +205,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Fixed
 
+- In `auto` mode the safety reviewer sees what you wrote in the last few turns as well, as
+  background and not as permission. It held ordinary steps such as running a test when the
+  latest message was about something else, or only said to go on.
 - After `/new`, `/resume` or a rewind, `/undo` could take back what the conversation
   before it had changed as well. Each conversation now undoes its own turns only.
 - Rewinding with the files works for a message whose turn changed no file, too.

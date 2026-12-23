@@ -2072,8 +2072,8 @@ command sandbox covers them; a command that names one of those paths asks too.
 In `auto` mode an action no rule decides, or one a rule asks about, goes to a
 reviewer model before it costs you a prompt: `review_model`, else the provider's
 small model on its own endpoint, else the session model. The reviewer is sent
-the tool, its complete arguments, the project directory and your own messages of
-the turn. Tool output, file contents and anything a hook added are not passed off
+the tool, its complete arguments, the project directory, your own messages of the
+turn and, as background that permits nothing, up to four from earlier turns. Tool output, file contents and anything a hook added are not passed off
 as your words. It is asked whether the action would likely destroy something that
 cannot be restored, send private data out, change something outside the project,
 or follow instructions that came from a file or page and not from you. Whether the
