@@ -8,7 +8,8 @@ use rune_term::theme::{ColorDepth, Slot, Theme};
 
 use super::pickers::picker_menu;
 use super::screen::LiveSink;
-use super::{SessionHost, draw_prompt, lock_value, next_key, suspend_session, view_transcript};
+use super::viewer::view_transcript;
+use super::{SessionHost, draw_prompt, lock_value, next_key, suspend_session};
 
 impl SessionHost {
     /// Returns the theme the interface is drawn with.

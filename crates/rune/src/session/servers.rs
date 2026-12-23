@@ -6,7 +6,8 @@ use camino::Utf8Path;
 use rune_core::config::Settings;
 use rune_core::paths::Paths;
 
-use super::{SessionHost, TranscriptScreen, lock_value};
+use super::viewer::TranscriptScreen;
+use super::{SessionHost, lock_value};
 
 /// Shows the spend limit, or sets it from an amount in dollars, or turns it off.
 /// Shows or sets whether sandboxed shell commands may use the network.

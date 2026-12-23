@@ -26,9 +26,8 @@ use super::reconnect::{After, move_to};
 use super::screen::{LiveSink, LockedSink, flush_lines};
 use super::setup::fitted;
 use super::text::styled;
-use super::{
-    SessionHost, Standing, draw_prompt, lock_value, next_key, suspend_session, view_transcript,
-};
+use super::viewer::view_transcript;
+use super::{SessionHost, Standing, draw_prompt, lock_value, next_key, suspend_session};
 use crate::connections::{Connections, Used};
 use crate::provider_setup::{self, CompatSource};
 

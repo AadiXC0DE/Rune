@@ -15,7 +15,8 @@ use super::approval::draw_choice;
 use super::pickers::{ScreenHold, pick_index, read_line_field};
 use super::screen::LiveSink;
 use super::text::{shorten, styled};
-use super::{SessionHost, lock_value, menu_window, view_agent};
+use super::viewer::view_agent;
+use super::{SessionHost, lock_value, menu_window};
 
 impl SessionHost {
     /// The subagents of the current turn, when the session can start any.
