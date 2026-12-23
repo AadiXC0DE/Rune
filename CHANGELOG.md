@@ -409,6 +409,11 @@ Notable changes, newest first. Each entry describes what a user can observe.
   `rune ask` and editor sessions what its subagents used.
 - An answer to `/btw` that arrives after the session moved to another provider is
   counted and priced at the provider that gave it, not at the new one.
+- With GPT-6.2 and later, OpenAI's documentation says that the field Rune sent its
+  instructions in, `AGENTS.md` included, is never cached and is paid in full on every
+  request. They are now the first message of the conversation there, which the
+  documentation names as the way to have them cached, with an API key and on a ChatGPT
+  plan. Older models and other services with the same API get what they got before.
 
 #### Sessions and undo
 

@@ -864,6 +864,15 @@ what the vendor charges as well. The settings `gateway_caching`, `billed_cost` a
 `cache_control` under `[providers.<name>.compat]` change this for one provider, and
 `rune models --explain` shows what applies.
 
+OpenAI is sent Rune's instructions, `AGENTS.md` among them, as the first message of the
+conversation when the model is GPT-6.2 or later or has a name without a version. Its
+[prompt caching guide](https://developers.openai.com/api/docs/guides/prompt-caching)
+says that the `instructions` field is placed after the conversation for these models and
+billed at the uncached rate on every request, and that a first message can be cached.
+Older models are sent the field. So is every model behind another `base_url`, unless
+`system_role = "developer"` is set under `[providers.openai.compat]`, which is for a proxy
+that passes requests on to OpenAI.
+
 Any other OpenAI-compatible service or self-hosted gateway is reached with
 `chat_completions` and its URL. To give one a name of its own, set `provider` and
 `base_url` in the user config, then run `rune connect` with that name. A

@@ -1,9 +1,9 @@
 //! The OpenAI Responses dialect.
 //!
 //! Used by subscription endpoints. Differs from Chat Completions in the message
-//! model: instructions live in a dedicated field, content is a list of typed
-//! items, and reasoning is carried as an opaque item that must be replayed
-//! verbatim rather than reconstructed.
+//! model: instructions live in a dedicated field or a first message of their
+//! own, content is a list of typed items, and reasoning is carried as an opaque
+//! item that must be replayed verbatim rather than reconstructed.
 
 use rune_core::error::{Result, RuneError};
 use rune_core::id::ToolCallId;
@@ -26,7 +26,7 @@ pub const MODELS_PATH: &str = "/models";
 
 /// Default instructions when a plan carries none.
 ///
-/// The endpoint requires the field, so an empty plan still produces a valid
+/// Some endpoints require them, so an empty plan still produces a valid
 /// request rather than a rejection.
 pub const DEFAULT_INSTRUCTIONS: &str = "You are a helpful assistant.";
 
@@ -73,12 +73,6 @@ impl Provider for Responses {
     }
 
     fn build_request(&self, plan: &RequestPlan) -> Result<serde_json::Value> {
-        let mut input: Vec<serde_json::Value> = Vec::new();
-
-        for message in &plan.messages {
-            encode_message(message, plan, &mut input)?;
-        }
-
         let instructions = if plan.instructions.is_empty() {
             DEFAULT_INSTRUCTIONS.to_owned()
         } else {
@@ -89,7 +83,25 @@ impl Provider for Responses {
         body.insert("model".to_owned(), serde_json::json!(plan.model));
         body.insert("store".to_owned(), serde_json::json!(false));
         body.insert("stream".to_owned(), serde_json::json!(true));
-        body.insert("instructions".to_owned(), serde_json::json!(instructions));
+
+        // Only at the vendor itself. A gateway or a local server that speaks
+        // this dialect may know the field and not the role.
+        let mut input: Vec<serde_json::Value> = Vec::new();
+        if plan.compat.system_role == crate::compat::SystemRole::Developer
+            && crate::compat::instructions_come_last(&plan.model)
+        {
+            input.push(serde_json::json!({
+                "type": "message",
+                "role": "developer",
+                "content": [{ "type": "input_text", "text": instructions }],
+            }));
+        } else {
+            body.insert("instructions".to_owned(), serde_json::json!(instructions));
+        }
+        for message in &plan.messages {
+            encode_message(message, plan, &mut input)?;
+        }
+
         body.insert(
             "prompt_cache_key".to_owned(),
             serde_json::json!(plan.cache_key.clone().unwrap_or_else(|| {
@@ -865,6 +877,40 @@ mod tests {
         assert_eq!(body["input"][0]["role"], "user");
         assert_eq!(body["input"][0]["content"][0]["type"], "input_text");
         assert_eq!(body["include"][0], "reasoning.encrypted_content");
+    }
+
+    #[test]
+    fn instructions_are_the_first_message_where_their_field_comes_last() {
+        const OPENAI: &str = "https://api.openai.com/v1";
+        let body = |url: &str, model: &str| {
+            let mut plan = plan_with_user("hi");
+            plan.model = model.to_owned();
+            (plan.compat, plan.traits) = crate::compat::resolve("openai", Some(url), model);
+            Responses.build_request(&plan).expect("build")
+        };
+        for model in ["gpt-6.2-sol", "gpt-6.3-astra", "gpt-7", "nova"] {
+            let body = body(OPENAI, model);
+            assert!(body.get("instructions").is_none(), "{model}");
+            assert_eq!(
+                body["input"][0],
+                serde_json::json!({
+                    "type": "message",
+                    "role": "developer",
+                    "content": [{ "type": "input_text", "text": "be helpful" }],
+                })
+            );
+            assert_eq!(body["input"][1]["role"], "user");
+        }
+        for (url, model) in [
+            (OPENAI, "gpt-6.1-sol"),
+            (OPENAI, "gpt-5.6-astra"),
+            ("https://gateway.example.test/v1", "gpt-6.3-astra"),
+            ("http://127.0.0.1:8080/v1", "gpt-6.3-astra"),
+        ] {
+            let body = body(url, model);
+            assert_eq!(body["instructions"], "be helpful", "{url} {model}");
+            assert_eq!(body["input"][0]["role"], "user", "{url} {model}");
+        }
     }
 
     #[test]

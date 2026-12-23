@@ -619,6 +619,9 @@ impl Key {
     }
 }
 
+/// Where OpenAI serves its API.
+const OPENAI_HOST: &str = "api.openai.com";
+
 fn openai(compat: &mut EndpointCompat) {
     compat.system_role = SystemRole::Developer;
     compat.max_tokens_field = MaxTokensField::MaxCompletionTokens;
@@ -749,7 +752,8 @@ const ENDPOINT_RULES: &[EndpointRule] = &[
     on(Key::Family(Family::Kimi), replay_reasoning_always),
     on(Key::Family(Family::Glm), replay_reasoning_content),
     on(Key::Family(Family::MiniMax), replay_as_observed),
-    on(Key::Host("api.openai.com"), openai),
+    on(Key::Host(OPENAI_HOST), openai),
+    on(Key::Preset(crate::chatgpt::NAME), openai),
     on(Key::Preset("deepseek"), deepseek),
     on(Key::Host("api.deepseek.com"), deepseek),
     on(Key::Preset("openrouter"), openrouter),
@@ -1391,6 +1395,27 @@ fn gemini_efforts(id: &str) -> &'static [Effort] {
     }
 }
 
+/// Whether OpenAI places the `instructions` of a request to this model behind
+/// the conversation, where no prompt cache reaches them and each request pays
+/// for them in full. What holds for the whole conversation is then to be sent
+/// as its first message.
+///
+/// The vendor says so of "models starting with GPT-6.2"
+/// (<https://developers.openai.com/api/docs/guides/prompt-caching>, read
+/// 2026-12-24). A name without a version is taken for a newer one: the models
+/// before that take a first message as well, so nothing is lost if it is not.
+pub(crate) fn instructions_come_last(model: &str) -> bool {
+    let id = model.to_ascii_lowercase();
+    version_after(&id, "gpt-").map_or_else(
+        || {
+            !["o1", "o3", "o4", "codex-mini", "gpt-oss"]
+                .iter()
+                .any(|older| id.starts_with(older))
+        },
+        |version| version >= (6, 2),
+    )
+}
+
 /// The efforts a model accepts when the Gemini dialect carries it.
 pub(crate) fn gemini_dialect_efforts(model: &str) -> &'static [Effort] {
     gemini_efforts(&model.to_ascii_lowercase())
@@ -1448,12 +1473,19 @@ fn claude_controls(id: &str, traits: &mut ModelTraits) -> String {
 }
 
 /// Returns the host of a base URL, lower-cased.
+///
+/// OpenAI serves a project whose data stays in a region at the same API with the
+/// region in front, as in `eu.api.openai.com`, so that is the same host here.
 fn host_from_url(base_url: &str) -> String {
     let lower = base_url.trim().to_ascii_lowercase();
     let rest = lower
         .split_once("://")
         .map_or(lower.as_str(), |(_, rest)| rest);
-    crate::transport::host_of(rest).to_owned()
+    let host = crate::transport::host_of(rest);
+    match host.split_once('.') {
+        Some((_, OPENAI_HOST)) => OPENAI_HOST.to_owned(),
+        _ => host.to_owned(),
+    }
 }
 
 /// Resolves the settings for a provider, endpoint and model, naming the rule
@@ -1664,6 +1696,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn instructions_come_last_from_gpt_6_2_on() {
+        for (model, last) in [
+            ("gpt-4.1", false),
+            ("gpt-5-2025-08-07", false),
+            ("gpt-5.6-astra", false),
+            ("gpt-6-luna", false),
+            ("gpt-6.1-sol", false),
+            ("ft:gpt-6.1-sol:acme::x1", false),
+            ("o4-mini", false),
+            ("codex-mini-latest", false),
+            ("gpt-6.2-sol", true),
+            ("GPT-6.2-Astra-2026-11-01", true),
+            ("ft:gpt-6.2-sol:acme::x1", true),
+            ("gpt-6.3-astra", true),
+            ("gpt-6.10", true),
+            ("gpt-7", true),
+            // Names nobody knows yet.
+            ("gpt-nova", true),
+            ("astra-latest", true),
+        ] {
+            assert_eq!(instructions_come_last(model), last, "{model}");
+        }
+    }
+
+    #[test]
     fn call_id_shapes_are_stable_and_distinct() {
         assert_eq!(shape_call_id("call:1/x", CallIdShape::Any), "call:1/x");
         assert_eq!(
@@ -1740,6 +1797,11 @@ mod tests {
         ("chat_completions", OPENAI, "gpt-5", "max_tokens_field", "max_completion_tokens"),
         ("chat_completions", OPENAI, "gpt-5", "tool_call_id", "max40"),
         ("chat_completions", OPENAI, "gpt-5", "prompt_cache_key", "true"),
+        // The same API on a plan, and for a project whose data stays in a region.
+        ("chatgpt", None, "gpt-6.2-sol", "system_role", "developer"),
+        ("openai", Some("https://eu.api.openai.com/v1"), "gpt-6.2-sol", "system_role", "developer"),
+        ("openai", Some("https://notapi.openai.com/v1"), "gpt-6.2-sol", "system_role", "system"),
+        ("openai", Some("https://api.openai.com.example.test/v1"), "gpt-6.2-sol", "system_role", "system"),
         ("deepseek", None, "deepseek-flash", "thinking_format", "deepseek"),
         ("deepseek", None, "deepseek-flash", "reasoning_replay", "reasoning_content"),
         ("chat_completions", Some("https://api.deepseek.com"), "deepseek-flash", "reasoning_always", "true"),
