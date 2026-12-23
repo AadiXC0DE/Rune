@@ -19821,7 +19821,9 @@ mod tests {
             );
             let capture = stdout
                 .lines()
-                .find_map(|line| line.strip_prefix("R059_CAPTURE:"))
+                // With one test thread the test's own name begins the line.
+                .find_map(|line| line.split_once("R059_CAPTURE:"))
+                .map(|(_, capture)| capture)
                 .expect("renderer capture");
             let bytes: Vec<u8> = serde_json::from_str(capture).expect("frame bytes");
             let mut grid = rune_term::Grid::new(80, 24).expect("grid");

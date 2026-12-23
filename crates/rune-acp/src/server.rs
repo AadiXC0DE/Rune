@@ -1300,10 +1300,21 @@ impl<W: Write + Send + 'static> Server<W> {
     }
 
     /// Whether a session has a turn running or prompts waiting for one.
+    ///
+    /// A client may act on a turn's answer before the thread that wrote it has let
+    /// go of the session, which is a moment later, so that moment is waited for.
     fn is_busy(&self, id: &str) -> bool {
-        self.active
-            .lock()
-            .map_or(true, |turns| turns.contains_key(id))
+        let answering = |turns: &mut Turns| {
+            turns
+                .get(id)
+                .is_some_and(|active| !active.is_running() && active.queue.is_empty())
+        };
+        let Ok(turns) = self.active.lock() else {
+            return true;
+        };
+        self.settled
+            .wait_timeout_while(turns, SHUTDOWN_GRACE, answering)
+            .map_or(true, |(turns, _)| turns.contains_key(id))
     }
 
     /// Admits a prompt.
@@ -3231,6 +3242,42 @@ mod tests {
             })
         });
         assert!(dropped.is_empty(), "WithImages drops {dropped:?}");
+    }
+
+    /// Between a turn's answer and the end of its thread the session is still held.
+    /// A client that acts on the answer at once must not be told that a turn runs.
+    #[test]
+    fn a_session_is_free_once_its_answer_is_out() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let path = Utf8PathBuf::from_path_buf(root.path().to_owned()).expect("UTF-8 path");
+        let config = ServerConfig::new(
+            Paths {
+                config_root: path.join("config"),
+                state_root: path.join("state"),
+                data_root: path.join("data"),
+            },
+            path,
+            Endpoint::new("http://127.0.0.1:1", "test-key"),
+            "test/model",
+        )
+        .expect("config");
+        let server = Arc::new(Server::new(config, Vec::new()).expect("server"));
+        let hold = |active: Active| {
+            let mut turns = server.active.lock().expect("active");
+            turns.insert("s".to_owned(), active);
+        };
+        hold(Active::starting());
+        assert!(server.is_busy("s"), "a running turn is not waited for");
+
+        hold(Active::default());
+        let writer = Arc::clone(&server);
+        let ending = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            writer.active.lock().expect("active").remove("s");
+            writer.settled.notify_all();
+        });
+        assert!(!server.is_busy("s"));
+        ending.join().expect("ended");
     }
 
     #[test]

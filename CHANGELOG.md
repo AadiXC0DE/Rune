@@ -248,6 +248,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Fixed
 
+- An editor that changed to a model of another provider right after an answer could be
+  told that a turn was still running.
 - On Linux and macOS, `rune ask --no-save` as the very first command left a state folder
   others could read, and the next saved run was refused for it.
 - `/undo`, `/redo` and `/rewind` put many files back at once. On Windows it took over 10 s
