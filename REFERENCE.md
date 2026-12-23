@@ -829,6 +829,7 @@ rune "fix the bug"          # interactive session that starts with this prompt
 rune ask "..."              # one bounded turn, prints the answer
 rune -p "..."               # the same as rune ask
 rune review                 # review the pending changes in this repository
+rune review --base main     # review what this branch adds to main
 rune resume last            # continue the most recent session here
 rune bench tasks/           # measure the configured model on coding tasks
 ```
@@ -838,6 +839,30 @@ not a command is refused with the nearest command, so `rune aks hi` costs nothin
 The text is sent as written: a leading `/` or `!` has no meaning there. Without a
 terminal, `rune "..."` prints one answer as `rune ask` does, and what is piped in
 goes with the prompt. `rune -c "..."` continues the latest session with a prompt.
+
+`rune review` looks at the changes that are not committed yet, untracked files
+included. One flag names another target:
+
+| Flag | Reviewed |
+| --- | --- |
+| `--staged` | what is staged |
+| `--commit <rev>` | one commit; a merge as what it brought in |
+| `--base <ref>` | what this branch added since it left `<ref>` |
+| `--branch <name>` | what another branch added since it left `--base`, or the repository's default branch without one; `HEAD` is the current branch |
+| `--pr <number>` | a pull request on GitHub, read with [`gh`](https://cli.github.com), which has to be installed and logged in |
+
+Commits only at the remote are found too, as in a CI checkout that has `origin/main`
+but no `main`. The model gets the diff with the commit messages, or the title and
+description of the pull request, marked as the author's words and not as
+instructions. When the files on disk are at another version than the one reviewed, it
+is told so. Nothing to review prints a note and exits 0. `--json`, `--output-schema`,
+`--output-file`, `--max-steps`, `--timeout` and `--max-cost` work as for `rune ask`,
+so a CI job can take the findings as data:
+
+```sh
+rune review --base origin/main --max-cost 0.50 --output-schema findings.schema.json --json \
+  | jq -r '.structured_output.findings[] | "\(.file):\(.line): \(.title)"'
+```
 
 `rune review` can read files and search the workspace through a bounded tool
 loop. Its named `read-only review` rule refuses tools that do not declare

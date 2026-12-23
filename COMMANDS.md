@@ -104,15 +104,28 @@ Aliases:
 |---|---|
 | `--log-file <path>` | Write diagnostics to this file. |
 | `--login` | Choose a model provider and save its key, then exit; the login an editor runs in a terminal. |
-### `rune review [context]`
+### `rune review [flags] [context]`
 
-Review the pending changes in the workspace
+Review pending changes, a branch, a commit or a pull request, changing nothing
 
 Aliases:
 
 - `pr`: Same as `rune review`; reviews pending workspace changes with optional context.
 - `issue`: Same as `rune review`; reviews pending workspace changes with optional context.
 
+| Flag | Description |
+|---|---|
+| `--base <ref>` | Review what this branch added since it left this branch or commit. |
+| `--branch <name>` | Review what this branch added since it left --base, or the default branch without one. HEAD is the current branch. |
+| `--commit <rev>` | Review one commit. |
+| `--staged` | Review what is staged. |
+| `--pr <number>` | Review a pull request on GitHub, read with the gh command. |
+| `--json` | Print one JSON object instead of Markdown. |
+| `--output-schema <file>` | Make the final answer JSON that matches this JSON Schema. The provider enforces it where it can and Rune checks it either way, asking once more if it does not match. An answer that still does not match exits 4. |
+| `--output-file <path>` | Also write the final answer to this file. |
+| `--max-steps <n>` | Stop after this many model steps; the last one answers without tools. 0 means no limit. |
+| `--timeout <seconds>` | Stop the run after this many seconds and report what it did. |
+| `--max-cost <usd>` | Stop the run once its estimated cost reaches this many dollars. |
 ### `rune bench <tasks-dir> [--only <ids>] [--trials <n>] [--split <name>] [--jobs <n>] [--logs <dir>] [--json]`
 
 Measure the configured model and harness on coding tasks

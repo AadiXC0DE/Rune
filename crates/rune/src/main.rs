@@ -54,6 +54,7 @@ mod prompt_history;
 mod provider_setup;
 mod reference;
 mod resume_picker;
+mod review_target;
 mod sandbox;
 mod search_service;
 mod served_window;
@@ -777,6 +778,59 @@ fn run_ask(
         return Err(RuneError::invalid_field("--judge", "needs --goal")
             .with_hint("pass --goal <objective> as well"));
     }
+    let options = ask::Options {
+        prompt,
+        typed,
+        piped,
+        json: output.json,
+        jsonl,
+        session_id,
+        no_save: launch.has_flag("--no-save"),
+        tool_loop: true,
+        read_only: false,
+        continue_turn,
+        resume,
+        goal,
+        judge,
+        context_report,
+        checkpoints,
+        images: launch
+            .flags
+            .iter()
+            .filter(|(name, _)| name == "--image")
+            .filter_map(|(_, value)| value.as_ref().map(std::path::PathBuf::from))
+            .collect(),
+        ..bounded(launch)?
+    };
+
+    match ask::run(settings, paths, &options) {
+        Ok(result) => {
+            let code = ask::report(&result, &options)?;
+            Ok(ExitCode::from(code))
+        }
+        Err(err) => {
+            if options.jsonl || options.json {
+                let result = ask::JsonResult::failure(
+                    &settings.model,
+                    settings.effort.as_str(),
+                    &err,
+                    i32::from(EXIT_FAILURE),
+                );
+                // The returned error is reported by main, including its hint.
+                if options.jsonl {
+                    ask::final_jsonl(&result)?;
+                } else {
+                    let _ = writeln!(std::io::stdout().lock(), "{}", result.render()?);
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
+/// Reads the flags every headless run takes: its limits, and what its answer
+/// has to be and where it goes.
+fn bounded(launch: &Launch) -> Result<ask::Options> {
     let max_steps = match launch.flag("--max-steps") {
         Some(raw) => Some(raw.parse::<u64>().map_err(|_| {
             RuneError::invalid_field("--max-steps", format!("`{raw}` is not a whole number"))
@@ -809,62 +863,17 @@ fn run_ask(
         })?),
         None => None,
     };
-
-    let options = ask::Options {
-        prompt,
-        typed,
-        piped,
-        json: output.json,
-        jsonl,
+    Ok(ask::Options {
         max_steps,
         timeout,
         max_cost_cents,
-        session_id,
-        no_save: launch.has_flag("--no-save"),
-        tool_loop: true,
-        read_only: false,
-        continue_turn,
-        resume,
-        goal,
-        judge,
-        context_report,
-        checkpoints,
         output_schema: launch
             .flag("--output-schema")
             .map(|path| output_schema::OutputSchema::read(Utf8Path::new(path)))
             .transpose()?,
         output_file: launch.flag("--output-file").map(Utf8PathBuf::from),
-        images: launch
-            .flags
-            .iter()
-            .filter(|(name, _)| name == "--image")
-            .filter_map(|(_, value)| value.as_ref().map(std::path::PathBuf::from))
-            .collect(),
-    };
-
-    match ask::run(settings, paths, &options) {
-        Ok(result) => {
-            let code = ask::report(&result, &options)?;
-            Ok(ExitCode::from(code))
-        }
-        Err(err) => {
-            if options.jsonl || options.json {
-                let result = ask::JsonResult::failure(
-                    &settings.model,
-                    settings.effort.as_str(),
-                    &err,
-                    i32::from(EXIT_FAILURE),
-                );
-                // The returned error is reported by main, including its hint.
-                if options.jsonl {
-                    ask::final_jsonl(&result)?;
-                } else {
-                    let _ = writeln!(std::io::stdout().lock(), "{}", result.render()?);
-                }
-            }
-            Err(err)
-        }
-    }
+        ..ask::Options::default()
+    })
 }
 
 /// Resolves the session `--continue-turn` names, refusing what it cannot be
@@ -900,11 +909,11 @@ fn continue_target(
     session_log::resolve_target(&cli::classify_resume(raw), paths, &current_workspace()?)
 }
 
-/// Reviews the pending changes in the workspace.
+/// Reviews the pending changes in the workspace, or the ones a flag names.
 ///
-/// Builds the prompt from the working tree rather than asking the model to go
-/// looking, so what is reviewed is what the repository reports as pending and
-/// nothing else.
+/// Builds the prompt from the changes rather than asking the model to go
+/// looking, so what is reviewed is what the repository reports and nothing
+/// else.
 fn run_review(
     settings: &Settings,
     paths: &Paths,
@@ -913,59 +922,32 @@ fn run_review(
     output: &OutputFlags,
 ) -> Result<ExitCode> {
     settings.require_valid_user_config()?;
-    let changes = pending_changes(workspace)?;
-    if changes.trim().is_empty() {
+    let bounds = bounded(launch)?;
+    let target = review_target::Target::find(launch, workspace, settings.offline)?;
+    if target.changes.trim().is_empty() {
         // Reviewing nothing would produce an invented report, so the condition
         // is reported instead.
+        let note = target.nothing();
         if output.json {
             let value = serde_json::json!({
                 "output": "",
                 "exit_code": 0,
                 "usage": serde_json::Value::Null,
-                "note": "there are no pending changes to review",
+                "note": note,
             });
             println!("{}", serde_json::to_string_pretty(&value)?);
         } else {
-            println!("there are no pending changes to review");
+            println!("{note}");
         }
         return Ok(ExitCode::from(EXIT_OK));
     }
 
-    let context = launch.args.join(" ");
-    let mut prompt = String::from(
-        "Review the pending changes below. Report defects, risky behavior, and \
-         missing tests. Name each finding with the file it is in. Do not change \
-         any file.\n\n",
-    );
-    if !context.trim().is_empty() {
-        prompt.push_str("Additional context from the caller:\n");
-        prompt.push_str(context.trim());
-        prompt.push_str("\n\n");
-    }
-    prompt.push_str(&changes);
-
     let options = ask::Options {
-        prompt,
-        typed: None,
-        piped: None,
+        prompt: target.prompt(&launch.args.join(" ")),
         json: output.json,
-        jsonl: false,
-        no_save: false,
         tool_loop: true,
         read_only: true,
-        goal: None,
-        judge: false,
-        context_report: false,
-        checkpoints: false,
-        max_steps: None,
-        timeout: None,
-        max_cost_cents: None,
-        session_id: None,
-        images: Vec::new(),
-        continue_turn: None,
-        resume: None,
-        output_schema: None,
-        output_file: None,
+        ..bounds
     };
 
     match ask::run(settings, paths, &options) {

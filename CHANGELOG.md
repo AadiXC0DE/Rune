@@ -54,6 +54,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - `rune run <name> [arguments]` runs a custom command and prints the answer, with every
   flag of `rune ask`. `rune ask "/name arguments"` works too; the text was sent
   unexpanded before.
+- `rune review` can look at more than pending changes: `--base <ref>` and
+  `--branch <name>` for a branch, `--commit <rev>`, `--staged`, and `--pr <number>` for a
+  pull request on GitHub when `gh` is installed. It takes the limits, `--output-schema`
+  and `--output-file` of `rune ask`, and still changes nothing.
 - `rune session delete <id>` removes one saved session. `--dry-run` only names it.
 - `verification` can be `unknown`: a command may have changed files that were not
   seen, because the workspace is not a git repository or is too large to compare.

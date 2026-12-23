@@ -53,8 +53,8 @@ inline comments, the findings are posted as one comment instead.
 When `REVIEW.md` exists at the repository root, its text is added to the prompt
 as the maintainers' review instructions; `instructions-file` names another file.
 
-Review mode does not use `rune review`, which reviews uncommitted changes and
-prints prose. It runs `rune ask --json` in the `ask` permission mode instead:
+Review mode does not use `rune review`, because it posts comments on lines of the
+diff. It runs `rune ask --json` in the `ask` permission mode instead:
 reads run, and anything that would need approval, such as an edit or a shell
 command, is refused because nobody can approve it.
 
