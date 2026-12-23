@@ -236,6 +236,8 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Before and after installing
 
+- A page in the documentation, Trust, says what Rune does without asking you: what runs, what
+  is sent and where, and how to turn it off. Each line of it is held by a test.
 - `examples/first-fix` is a small project with one failing test, with what to type and what
   you see, for trying Rune before you let it into a project of your own.
 - The README and the site say when they describe a version that is not released yet, and

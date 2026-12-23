@@ -16,8 +16,9 @@ your project, changes files, runs commands and checks the result. It works with 
 model you choose, hosted or on your own machine.
 
 It is one native binary for macOS, Linux and Windows, written in Rust, with no account
-and no telemetry. It also runs in scripts and CI, in editors that speak the Agent Client
-Protocol, and inside other programs.
+and no telemetry: [what it does without asking you](https://rune.heyaadi.com/docs/trust.html).
+It also runs in scripts and CI, in editors that speak the Agent Client Protocol, and
+inside other programs.
 
 <!-- five numbers -->
 <!-- /five numbers -->

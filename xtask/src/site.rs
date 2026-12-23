@@ -569,6 +569,12 @@ const WRITTEN: &[(&str, &str, &str, &str)] = &[
         "use-cases.md",
     ),
     (
+        "trust.html",
+        "Trust",
+        "What runs, what is sent and what is kept before you are asked, and how to turn it off.",
+        "trust.md",
+    ),
+    (
         "network.html",
         "Network",
         "Every host Rune can contact, when, what it sends, and how to turn it off.",
@@ -1148,6 +1154,7 @@ In an app.
 ",
             ),
             ("README.md", "# Rune\n"),
+            ("site/pages/trust.md", "# Trust\n\nIt asks.\n"),
             ("site/pages/use-cases.md", "# Use cases\n\n- one\n- two\n"),
             ("site/pages/network.md", "# Network\n\nNo telemetry.\n"),
             ("scripts/install.ps1", "Write-Output install\n"),
