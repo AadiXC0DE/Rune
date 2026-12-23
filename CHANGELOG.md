@@ -232,6 +232,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Fixed
 
+- `/undo`, `/redo` and `/rewind` put many files back at once. On Windows it took over 10 s
+  for 150 files, since git was started twice for each.
 - An editor session opened again under another name of its folder, such as a link or the
   short form of a long name on Windows, sent a changed opening, which cost the provider's
   cache of the whole conversation.

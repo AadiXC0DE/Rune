@@ -434,12 +434,12 @@ impl Shadow {
         {
             self.remove_path(&change.path)?;
         }
-        for change in changes
+        let written: Vec<&str> = changes
             .iter()
             .filter(|change| change.kind != ChangeKind::Deleted)
-        {
-            self.write_path(target, &change.path)?;
-        }
+            .map(|change| change.path.as_str())
+            .collect();
+        self.write_paths(target, &written)?;
         Ok(changes)
     }
 
@@ -539,26 +539,112 @@ impl Shadow {
         Ok(())
     }
 
-    /// Writes one path from `target` through a temporary file and a rename.
+    /// Writes `paths` as `target` has them.
     ///
-    /// Every path reaching here has passed [`Self::check_safe`].
-    fn write_path(&self, target: &str, path: &str) -> Result<()> {
-        let listed = self.git(&["ls-tree", "-z", target, "--", path], DEFAULT_DEADLINE)?;
-        let entry = listed.split(|byte| *byte == 0).next().unwrap_or_default();
-        let entry = String::from_utf8_lossy(entry);
-        let meta = entry.split('\t').next().unwrap_or_default();
-        let mut fields = meta.split(' ');
-        let (Some(mode), Some(_), Some(object)) = (fields.next(), fields.next(), fields.next())
-        else {
-            return Err(RuneError::new(
-                ErrorCode::Internal,
-                format!("checkpoint has no entry for {path}"),
-            ));
-        };
-        if mode == "160000" {
+    /// Every path reaching here has passed [`Self::check_safe`]. Starting git takes
+    /// longer than reading a file from it, on Windows above all, so it is asked for
+    /// many files at once.
+    fn write_paths(&self, target: &str, paths: &[&str]) -> Result<()> {
+        if paths.is_empty() {
             return Ok(());
         }
-        let bytes = self.git(&["cat-file", "blob", object], DEFAULT_DEADLINE)?;
+        let listed = self.git(
+            &["ls-tree", "-r", "-l", "-z", "--full-tree", target],
+            DEFAULT_DEADLINE,
+        )?;
+        let mut held: BTreeMap<&str, Stored<'_>> = BTreeMap::new();
+        for entry in listed.split(|byte| *byte == 0) {
+            // `<mode> <type> <id> <size>\t<path>`, the size padded with spaces.
+            let Some((meta, path)) = std::str::from_utf8(entry)
+                .ok()
+                .and_then(|entry| entry.split_once('\t'))
+            else {
+                continue;
+            };
+            let mut fields = meta.split_ascii_whitespace();
+            if let (Some(mode), Some(_), Some(object), Some(size)) =
+                (fields.next(), fields.next(), fields.next(), fields.next())
+            {
+                let size = size.parse().unwrap_or_default();
+                held.insert(path, Stored { mode, object, size });
+            }
+        }
+        let mut wanted = Vec::with_capacity(paths.len());
+        for path in paths {
+            let stored = held.get(path).ok_or_else(|| {
+                RuneError::new(
+                    ErrorCode::Internal,
+                    format!("checkpoint has no entry for {path}"),
+                )
+            })?;
+            // A repository inside the workspace has its own history.
+            if stored.mode != "160000" {
+                wanted.push((*path, stored));
+            }
+        }
+        while !wanted.is_empty() {
+            let mut bytes = 0_usize;
+            let fits = wanted
+                .iter()
+                .take_while(|(_, stored)| {
+                    bytes = bytes.saturating_add(stored.size);
+                    bytes <= READ_AT_ONCE
+                })
+                .count();
+            // One that is too large on its own is still read, by itself.
+            let rest = wanted.split_off(fits.clamp(1, wanted.len()));
+            self.write_batch(&wanted)?;
+            wanted = rest;
+        }
+        Ok(())
+    }
+
+    /// Reads these files from the store with one git and writes them.
+    fn write_batch(&self, files: &[(&str, &Stored<'_>)]) -> Result<()> {
+        let ids: String = files
+            .iter()
+            .flat_map(|(_, stored)| [stored.object, "\n"])
+            .collect();
+        let output = self
+            .snapshot_git_with(
+                &["cat-file", "--batch"],
+                None,
+                Some(&|process| Ok(process.write(ids.as_bytes(), DEFAULT_DEADLINE)?)),
+                DEFAULT_DEADLINE,
+            )
+            .map_err(|failure| failure.error)?;
+        let mut rest = output.as_slice();
+        for (path, stored) in files {
+            // `<id> blob <size>\n`, the content, and a line break.
+            let content = rest
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .and_then(|end| {
+                    let header = std::str::from_utf8(rest.get(..end)?).ok()?;
+                    let size = header
+                        .strip_prefix(stored.object)?
+                        .strip_prefix(" blob ")?
+                        .parse::<usize>()
+                        .ok()?;
+                    let start = end.checked_add(1)?;
+                    let stop = start.checked_add(size)?;
+                    let content = rest.get(start..stop)?;
+                    rest = rest.get(stop.checked_add(1)?..)?;
+                    Some(content)
+                })
+                .ok_or_else(|| {
+                    RuneError::new(
+                        ErrorCode::Internal,
+                        format!("the checkpoint store does not hold {path}"),
+                    )
+                })?;
+            self.write_path(path, stored.mode, content)?;
+        }
+        Ok(())
+    }
+
+    /// Writes one path through a temporary file and a rename.
+    fn write_path(&self, path: &str, mode: &str, bytes: &[u8]) -> Result<()> {
         let destination = self.workspace.join(path);
         if let Some(parent) = destination.parent() {
             std::fs::create_dir_all(parent)?;
@@ -568,11 +654,11 @@ impl Shadow {
         let _ = std::fs::remove_file(&temporary);
         if mode == "120000" {
             #[cfg(unix)]
-            std::os::unix::fs::symlink(String::from_utf8_lossy(&bytes).as_ref(), &temporary)?;
+            std::os::unix::fs::symlink(String::from_utf8_lossy(bytes).as_ref(), &temporary)?;
             #[cfg(not(unix))]
-            std::fs::write(&temporary, &bytes)?;
+            std::fs::write(&temporary, bytes)?;
         } else {
-            std::fs::write(&temporary, &bytes)?;
+            std::fs::write(&temporary, bytes)?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt as _;
@@ -829,6 +915,16 @@ impl Shadow {
     }
 }
 
+/// A file as a snapshot holds it.
+struct Stored<'a> {
+    mode: &'a str,
+    object: &'a str,
+    size: usize,
+}
+
+/// Most bytes of files read from the store with one git.
+const READ_AT_ONCE: usize = 32 * 1024 * 1024;
+
 /// Most bytes read to compare files with a snapshot.
 const COMPARED_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -1009,6 +1105,8 @@ fn run_git_named(
     timeout: Duration,
     feed: Option<&Feed<'_>>,
 ) -> GitResult {
+    #[cfg(test)]
+    tests::STARTED.with(|started| started.set(started.get().saturating_add(1)));
     let mut argv = vec!["git".to_owned()];
     argv.extend_from_slice(args);
     let started = Instant::now();
@@ -1498,6 +1596,54 @@ mod tests {
             line(ChangeKind::Modified, None, None, false),
             "restore a.txt"
         );
+    }
+
+    thread_local! {
+        /// How many times this thread started git.
+        pub(super) static STARTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Starting a program is slow on Windows, so undoing many files must not
+    /// start git for each. The contents are what a wrong split would mix up.
+    #[test]
+    fn many_files_are_put_back_with_a_handful_of_git_commands() {
+        if !git_present() {
+            return;
+        }
+        let fixture = fixture();
+        let shadow = open(&fixture);
+        let content = |index: usize| match index % 4 {
+            0 => Vec::new(),
+            1 => format!("{index}\n\n").into_bytes(),
+            2 => format!("no line break {index}").into_bytes(),
+            _ => vec![0, b'\n', u8::try_from(index).expect("small"), b'\r', b'\n'],
+        };
+        let file = |index: usize| {
+            fixture
+                .workspace
+                .join(format!("d {}/ö{index}.txt", index % 7))
+        };
+        for index in 0..60 {
+            std::fs::create_dir_all(file(index).parent().expect("folder")).expect("folder");
+            std::fs::write(file(index), content(index)).expect("file");
+        }
+        let before = shadow.snapshot("s", "turn 1 start").expect("snapshot");
+        for index in 0..60 {
+            if index % 2 == 0 {
+                std::fs::remove_file(file(index)).expect("removed");
+            } else {
+                std::fs::write(file(index), "changed").expect("changed");
+            }
+        }
+        let after = shadow.snapshot("s", "turn 1 end").expect("snapshot");
+
+        let started = STARTED.with(std::cell::Cell::get);
+        shadow.restore(&after.tree, &before.tree).expect("restore");
+        let started = STARTED.with(std::cell::Cell::get) - started;
+        assert!(started <= 6, "{started} git commands for 60 files");
+        for index in 0..60 {
+            assert_eq!(std::fs::read(file(index)).expect("read"), content(index));
+        }
     }
 
     #[test]
