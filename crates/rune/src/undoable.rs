@@ -7,6 +7,10 @@
 //! the command to be approved as before: a path outside the project, a link, a
 //! file a rule protects, a folder with too many files to look at.
 
+use std::collections::BTreeMap;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, SystemTime};
+
 use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 use rune_policy::decision::Outcome;
 use rune_policy::effects::{self, Dialect, Effect, Operand, Step};
@@ -19,6 +23,13 @@ const MAX_FILES: usize = 2_000;
 
 /// Most directories a line with several `cd` may turn out to run in.
 const MAX_DIRECTORIES: usize = 16;
+
+/// The files this process let commands write in the temporary folder, each with
+/// the time. Models put their own scripts there, and take them away again.
+static SCRATCH: Mutex<BTreeMap<Utf8PathBuf, SystemTime>> = Mutex::new(BTreeMap::new());
+
+/// How far the clock of a file system may be behind ours.
+const CLOCK_SLACK: Duration = Duration::from_secs(2);
 
 /// Where a line would run and what applies there.
 pub struct Place<'a> {
@@ -246,7 +257,7 @@ impl Place<'_> {
         for directory in directories {
             match effect {
                 Effect::Remove(paths) => {
-                    for located in self.each(directory, paths)? {
+                    for located in self.each(directory, &self.beside_scratch(paths, false))? {
                         self.lose(&located, &mut lost)?;
                     }
                 }
@@ -265,7 +276,7 @@ impl Place<'_> {
                     }
                 }
                 Effect::Write(paths) => {
-                    for located in self.each(directory, paths)? {
+                    for located in self.each(directory, &self.beside_scratch(paths, true))? {
                         self.overwrite(&located, &mut lost)?;
                     }
                 }
@@ -293,6 +304,63 @@ impl Place<'_> {
             Effect::Enter(_) => Standing::Harmless("it only changes directory"),
             _ => Standing::Undoable(lost.files),
         })
+    }
+
+    /// The operands but for files of this process in the temporary folder: with
+    /// `writes` one that is new there becomes such a file, and one that is can be
+    /// written again or removed. Nothing of anybody else is lost with it.
+    fn beside_scratch(&self, operands: &[Operand], writes: bool) -> Vec<Operand> {
+        let mut known = SCRATCH.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut others = Vec::new();
+        for operand in operands {
+            let Some(path) = self.temporary(operand) else {
+                others.push(operand.clone());
+                continue;
+            };
+            let own = match std::fs::symlink_metadata(&path) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    if writes {
+                        known.insert(path, SystemTime::now());
+                    }
+                    true
+                }
+                Ok(meta) => known.get(&path).is_some_and(|since| {
+                    let from = since.checked_sub(CLOCK_SLACK).unwrap_or(*since);
+                    meta.is_file() && meta.modified().is_ok_and(|changed| changed >= from)
+                }),
+                Err(_) => false,
+            };
+            if !own {
+                others.push(operand.clone());
+            }
+        }
+        others
+    }
+
+    /// The file in the temporary folder that an absolute path names, unless it is
+    /// in the project as well.
+    fn temporary(&self, operand: &Operand) -> Option<Utf8PathBuf> {
+        if operand.pattern || self.locate("", &operand.path).is_ok() {
+            return None;
+        }
+        let folder = Utf8PathBuf::from_path_buf(std::env::temp_dir()).ok()?;
+        // Git Bash has the user's temporary folder at `/tmp`.
+        let path = match operand.path.strip_prefix("/tmp/") {
+            Some(rest) if cfg!(windows) && self.dialect == Dialect::Posix => folder.join(rest),
+            _ => Utf8PathBuf::from(rune_policy::reach::from_bash(&operand.path)),
+        };
+        let plain = path
+            .components()
+            .all(|part| !matches!(part, Utf8Component::ParentDir));
+        if !plain || !path.is_absolute() {
+            return None;
+        }
+        // Where the folder really is, so that no link leads out of it.
+        let folder = folder.canonicalize_utf8().ok()?;
+        let parent = path.parent()?.canonicalize_utf8().ok()?;
+        parent
+            .starts_with(folder)
+            .then(|| parent.join(path.file_name().unwrap_or_default()))
     }
 
     /// Every path the operands name, patterns replaced by what they match.
@@ -776,6 +844,51 @@ mod tests {
                 let line = format!("cd \"{project}\" && {line}");
                 assert_eq!(standing(&line, &work, &rules), expected, "{line}");
             }
+        }
+    }
+
+    #[test]
+    fn a_file_of_ours_in_the_temporary_folder_can_go_again() {
+        let (_dir, work) = project();
+        let rules = rules();
+        let folder = tempfile::tempdir().expect("folder");
+        let name = |name: &str| {
+            let path = folder.path().join(name);
+            path.to_str().expect("UTF-8").replace('\\', "/")
+        };
+        let (own, others) = (name("own.py"), name("others.py"));
+        std::fs::write(&others, "x").expect("file");
+        let outside = |line: &str| standing(line, &work, &rules).contains("outside the project");
+        assert_eq!(standing(&format!("rm '{own}'"), &work, &rules), "creates");
+        let write = format!("cat > '{own}' <<'EOF'\nx\nEOF");
+        assert_eq!(standing(&write, &work, &rules), "creates");
+        std::fs::write(&own, "x").expect("file");
+        for line in [write, format!("echo y > '{own}'"), format!("rm -f '{own}'")] {
+            assert_eq!(standing(&line, &work, &rules), "creates", "{line}");
+        }
+        for line in [
+            format!("rm '{others}'"),
+            format!("echo x > '{others}'"),
+            format!("rm '{own}' '{others}'"),
+            format!("rm -rf '{}'", name("")),
+            format!("rm '{}'", name("x/../others.py")),
+            format!("rm {}", name("*.py")),
+        ] {
+            assert!(outside(&line), "{line}: {}", standing(&line, &work, &rules));
+        }
+        // Older than the time we wrote it, so it is another file by now.
+        let old = SystemTime::now() - Duration::from_secs(3_600);
+        let file = std::fs::File::options().write(true).open(&own);
+        file.expect("open").set_modified(old).expect("time");
+        assert!(outside(&format!("rm '{own}'")));
+        #[cfg(unix)]
+        {
+            let link = name("link");
+            std::os::unix::fs::symlink(&work, &link).expect("link");
+            assert_ne!(
+                standing(&format!("rm '{link}/a.txt'"), &work, &rules),
+                "creates"
+            );
         }
     }
 

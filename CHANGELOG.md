@@ -752,6 +752,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - `cd /c/work/app && rm old.txt` in Git Bash on Windows runs like `rm old.txt`, since that is
   the project itself. Models begin many commands that way, and their own temporary files
   stayed behind.
+- A script that the model wrote to the temporary folder can be written again and removed
+  there without a question. A file of anybody else in that folder still asks.
 - A command that edits files and then runs the tests counts as checked. The model was asked
   to run them again, and the answer came twice.
 - After an automatic check the model no longer answers it as if you had written it, and taking

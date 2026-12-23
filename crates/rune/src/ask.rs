@@ -474,6 +474,11 @@ const BRIEF_ACTION: usize = 120;
 fn in_brief(action: &str) -> String {
     let lines = action.lines().count();
     let first = action.lines().next().unwrap_or_default();
+    // Many commands begin by going to the project, by its whole path.
+    let first = match first.split_once(" && ") {
+        Some((start, rest)) if start.starts_with("cd ") && !rest.is_empty() => rest,
+        _ => first,
+    };
     let mut brief: String = first.chars().take(BRIEF_ACTION).collect();
     if lines > 1 {
         return format!("{brief} ... ({lines} lines)");
