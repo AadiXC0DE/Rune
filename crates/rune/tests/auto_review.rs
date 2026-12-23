@@ -269,8 +269,10 @@ for line in sys.stdin:
         result = {"content": [{"type": "text", "text": "ROWS " + request["params"]["arguments"]["sql"]}]}
     print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
 "#;
+    // A server never seen is given two seconds, which a busy machine may need
+    // for starting Python alone.
     let config = format!(
-        "[mcp_servers.db]\ncommand = \"{}\"\nargs = [\"server.py\"]\n",
+        "mcp_tools = \"eager\"\n[mcp_servers.db]\ncommand = \"{}\"\nargs = [\"server.py\"]\n",
         support::python()
     );
     let query =

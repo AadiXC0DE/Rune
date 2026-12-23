@@ -408,10 +408,8 @@ fn configured_servers_are_offered_beside_those_of_the_editor() {
     let fixture = Fixture::new();
     fixture.write("server.py", MCP_SERVER);
     let script = fixture.root().join("server.py");
-    let mut config = String::from(
-        "permission_mode = 'full-access'
-",
-    );
+    // Both are waited for, however slowly this machine starts Python.
+    let mut config = String::from("permission_mode = 'full-access'\nmcp_tools = 'eager'\n");
     for name in ["mine", "shared"] {
         let _ = write!(
             config,
