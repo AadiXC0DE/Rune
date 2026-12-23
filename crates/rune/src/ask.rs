@@ -1611,7 +1611,7 @@ impl AskHost<'_> {
 }
 
 impl Host for AskHost<'_> {
-    rune_agent::host_without!(refused);
+    rune_agent::host_without!(refused, host_refused);
 
     fn dialect(&self) -> &dyn Provider {
         self.dialect.as_ref()

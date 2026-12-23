@@ -12,6 +12,8 @@ impl SessionHost {
     /// mode or reviewer answers this.
     pub(super) fn ask_about_host(&self, host: &str) -> HostAnswer {
         let asked = crate::sandbox::project_asks_for(&self.permission_settings, host);
+        // A child may be deciding a call meanwhile.
+        let _one = self.subagent.as_ref().map(|bridge| bridge.one_decision());
         let (outcome, _) = self.request_approval_with(
             TOOL,
             host,
@@ -28,7 +30,11 @@ impl SessionHost {
         match outcome {
             Outcome::Allow if lasting => HostAnswer::Session,
             Outcome::Allow => HostAnswer::Once,
-            Outcome::Deny if !self.cancellation.is_cancelled() => HostAnswer::No,
+            Outcome::Deny
+                if !self.cancellation.is_cancelled() && !rune_agent::acting::stopped() =>
+            {
+                HostAnswer::No
+            }
             _ => HostAnswer::Unanswered,
         }
     }

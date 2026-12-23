@@ -1232,6 +1232,14 @@ impl Host for SessionHost {
         self.charge_summary(usage, by);
     }
 
+    fn host_refused(
+        &self,
+        host: &str,
+        _arguments: &serde_json::Value,
+    ) -> rune_tools::hosts::HostAnswer {
+        self.ask_about_host(host)
+    }
+
     fn late_work(&self) -> Option<&dyn turn::LateWork> {
         Some(self)
     }
@@ -2372,7 +2380,10 @@ impl SessionHost {
         let child_header = child
             .as_ref()
             .map(|(_, _, name)| format!("agent {name} asks:"));
-        let header = header.or(child_header.as_deref());
+        let header = match (child_header, header) {
+            (Some(child), Some(question)) => Some(format!("{child} {question}")),
+            (child, question) => child.or_else(|| question.map(str::to_owned)),
+        };
         let _waiting = AgentWaiting::begin(child.map(|(board, seq, _)| (board, seq)));
         let _asking = self.asking(&rune_session::live::approval_question(tool, target));
         self.notify("approval_needed", &format!("approve {tool}: {target}"));
@@ -2393,7 +2404,7 @@ impl SessionHost {
                 .lock()
                 .map(|mut preview| std::mem::take(&mut *preview))
                 .unwrap_or_default(),
-            header: header.map(str::to_owned),
+            header,
             cwd: lock_value(&self.approval_cwd).clone(),
             answer,
         };
@@ -2484,6 +2495,7 @@ impl SessionHost {
         {
             return false;
         }
+        let _one = self.subagent.as_ref().map(|bridge| bridge.one_decision());
         let (outcome, _) = self.request_approval_with(
             "network",
             "commands in this session",
@@ -28952,6 +28964,22 @@ mod tests {
                 .expect("answer");
             let (outcome, _) = asked.join().expect("thread");
             assert_eq!(outcome, Outcome::Allow);
+            // A question of its own keeps it, behind the name of who asks.
+            let asked = scope
+                .spawn(|| rune_agent::acting::as_child(4, || host.ask_about_host("a.test:443")));
+            let request: ApprovalRequest = pending
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("request");
+            assert_eq!(
+                request.header.as_deref(),
+                Some("agent explore-4 asks: let the command reach this host?")
+            );
+            request
+                .answer
+                .send(ApprovalOutcome::RunOnce.into())
+                .expect("answer");
+            let answer = asked.join().expect("thread");
+            assert_eq!(answer, rune_tools::hosts::HostAnswer::Once);
         });
         assert_eq!(shared.rows()[0].state, AgentState::Running);
         // The parent's own approvals carry no label.

@@ -2400,8 +2400,10 @@ the edit tools and `shell`, and works in a private copy of the project:
 - Every call is decided by the session's mode, rules, reviewer and prompts, as the
   agent's own calls are. A rule about a project path covers the same path in the
   copy. The child can read folders added to the session but change only its copy, its
-  commands are held by the same sandbox, and hooks run in the copy. Tools of MCP
-  servers and custom tools that change things are not offered to it.
+  commands are held by the same sandbox and the same `network_hosts`, and hooks run
+  in the copy. Tools of MCP servers and custom tools that change things are not
+  offered to it. A question about one of its calls, or about a host its command was
+  refused, says which child asks.
 - When the child is done, its changes are brought back at once, as one change: they
   are shown under the call, counted in the changed files and the verification of the
   turn, and taken back by undo. `rune ask` takes a checkpoint first and prints how to

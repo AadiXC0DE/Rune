@@ -31,6 +31,7 @@ use rune_policy::decision::Outcome;
 use rune_policy::rules::RuleSet;
 use rune_tools::changes::Watcher;
 use rune_tools::contract::{Activity, ExecutionContext, ToolOutput};
+use rune_tools::hosts::HostAnswer;
 use rune_tools::{Registry, Tool};
 
 use crate::history::History;
@@ -613,6 +614,11 @@ pub trait Host {
     /// Work that calls leave running after they were answered, for a host whose
     /// tools do so.
     fn late_work(&self) -> Option<&dyn LateWork>;
+
+    /// Asks the user whether a command may reach `host`, a name with its port,
+    /// after a call with these arguments was refused it. The command of a subagent
+    /// runs apart from its parent's calls and is asked about here.
+    fn host_refused(&self, host: &str, arguments: &serde_json::Value) -> HostAnswer;
 
     /// Records delegated provider usage without adding child conversation events.
     fn record_child_usage(&self, model: &str, usage: &Usage);

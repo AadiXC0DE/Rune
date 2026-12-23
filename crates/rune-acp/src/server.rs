@@ -2470,12 +2470,15 @@ impl<W: Write + Send + 'static> TurnHost<W> {
              again if you allow it."
         );
         let command = arguments.get("command").and_then(Value::as_str);
+        let _one = self.one_decision();
         match self
             .ask_client("shell", command, Some(&why), true)
             .as_deref()
         {
             // A stopped turn answers its questions with a no.
-            _ if self.cancellation.is_cancelled() => HostAnswer::Unanswered,
+            _ if self.cancellation.is_cancelled() || rune_agent::acting::stopped() => {
+                HostAnswer::Unanswered
+            }
             Ok("allow_once") => HostAnswer::Once,
             Ok("allow_always") => HostAnswer::Session,
             Ok(_) => HostAnswer::No,
@@ -2615,6 +2618,10 @@ impl<W: Write + Send + 'static> turn::LateWork for TurnHost<W> {
 
 impl<W: Write + Send + 'static> Host for TurnHost<W> {
     rune_agent::host_without!(answer_note);
+
+    fn host_refused(&self, host: &str, arguments: &Value) -> HostAnswer {
+        self.ask_about_host(host, arguments)
+    }
 
     fn late_work(&self) -> Option<&dyn turn::LateWork> {
         Some(self)

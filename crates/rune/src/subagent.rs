@@ -1014,6 +1014,7 @@ impl Host for ChildHost<'_> {
         step_results,
         record_child_usage,
         late_work,
+        host_refused,
         check_spending
     );
 
@@ -1296,7 +1297,12 @@ impl Host for ChildHost<'_> {
         match self.copy {
             Some(copy) => {
                 let _acting = self.acting();
-                copy.run(self.home, self.registry, name, arguments, context)
+                rune_tools::hosts::run_asking(
+                    context,
+                    arguments,
+                    |context| copy.run(self.home, self.registry, name, arguments, context),
+                    |host| self.parent.host_refused(host, arguments),
+                )
             }
             None => self.parent.execute_with_context(name, arguments, context),
         }
@@ -1368,6 +1374,7 @@ mod tests {
             step_results,
             record_child_usage,
             late_work,
+            host_refused,
             check_spending,
             step_cost,
             other_providers,

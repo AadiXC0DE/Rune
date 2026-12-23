@@ -8,6 +8,8 @@ pub use rune_net::message::ContentPart;
 pub use rune_net::provider::RequestPlan;
 pub use rune_net::stream::Usage;
 pub use rune_net::transport::StreamOutcome;
+pub use rune_tools::hosts::HostAnswer;
+pub use serde_json::Value;
 
 /// Names, inside an `impl Host`, the parts of [`Host`](crate::Host) a host does
 /// not have.
@@ -140,6 +142,11 @@ macro_rules! host_without {
     (@ late_work) => {
         fn late_work(&self) -> Option<&dyn $crate::turn::LateWork> {
             None
+        }
+    };
+    (@ host_refused) => {
+        fn host_refused(&self, _host: &str, _arguments: &$crate::without::Value) -> $crate::without::HostAnswer {
+            $crate::without::HostAnswer::Unanswered
         }
     };
     (@ check_spending) => {

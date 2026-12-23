@@ -328,6 +328,7 @@ impl Host for Session {
         step_results,
         record_child_usage,
         late_work,
+        host_refused,
         check_spending,
         step_cost,
         other_providers,

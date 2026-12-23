@@ -572,6 +572,93 @@ fn an_editor_asks_about_a_host_and_each_session_has_its_own_answers() {
     assert_eq!(outside.asked().len(), 2);
 }
 
+/// A child that writes runs its commands in its copy, held to the same hosts, and
+/// the user is asked about others by its name.
+#[test]
+fn a_child_in_its_copy_is_asked_about_too() {
+    let outside = Server::start("from-the-registry");
+    let config = "network_hosts = [\"listed.test\"]
+permission_mode = 'full-access'
+";
+    let fixture = Fixture::new(config);
+    if !fixture.holds() {
+        return;
+    }
+    let root = tempfile::tempdir().expect("tempdir");
+    let project = root.path().join("project");
+    std::fs::create_dir(&project).expect("project");
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(&project)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", root.path().join("no-such-config"))
+            .output()
+            .expect("git runs");
+        assert!(output.status.success(), "{output:?}");
+    };
+    git(&["init", "-q"]);
+    std::fs::write(
+        project.join("one.txt"),
+        "one
+",
+    )
+    .expect("file");
+    git(&["add", "."]);
+    git(&["commit", "-qm", "init"]);
+    // The parent holds the task too, but escaped.
+    let child = |turn: Turn| Turn {
+        match_text: Some(":\"CHILD".to_owned()),
+        ..turn
+    };
+    let get = |id: &str, url: &str| {
+        let run = json!({"action": "run", "command": fetch(url)});
+        child(Turn::call(id, "shell", &run.to_string()))
+    };
+    let start = json!({"action": "run", "task": "CHILD fetch", "write": true});
+    let provider = ScriptedProvider::start(vec![
+        Turn::call("start", "subagent", &start.to_string()),
+        get("listed", "http://listed.test/a"),
+        get("other", "http://other.test/b"),
+        get("again", "http://other.test/c"),
+        child(Turn::text("CHILD-DONE")),
+        Turn::text("Done."),
+    ]);
+    let proxy = format!("http://127.0.0.1:{}", outside.port);
+    let mut variables = vec![("HTTP_PROXY", proxy.as_str()), ("RUNE_SANDBOX", "windows")];
+    let programs = std::env::var("ProgramFiles").unwrap_or_default();
+    if cfg!(windows) {
+        variables.push(("ProgramFiles", &programs));
+    }
+    let mut editor = editor::Editor::start_with(root.path(), &provider, config, &variables);
+    editor.answer = "allow_always";
+    let session = editor.open(&project);
+    editor.prompt(3, &session);
+    assert_eq!(
+        outside.asked(),
+        [
+            "GET http://listed.test/a HTTP/1.1",
+            "GET http://other.test/b HTTP/1.1",
+            "GET http://other.test/c HTTP/1.1"
+        ],
+        "{:?}",
+        provider.requests().last().map(|request| &request.body)
+    );
+    // Only the host no list names, once, and by the child's name.
+    assert_eq!(editor.permissions.len(), 1, "{:?}", editor.permissions);
+    let question = &editor.permissions[0]["toolCall"];
+    let title = question["title"].as_str().expect("title");
+    assert!(title.starts_with("Agent child-1: "), "{title}");
+    assert!(
+        question
+            .to_string()
+            .contains("Let the command reach other.test:80?"),
+        "{question}"
+    );
+}
+
 #[test]
 fn the_reports_say_what_commands_reach() {
     let fixture = Fixture::new("network_hosts = [\"npm\", \"a.test:8080\"]\n");
