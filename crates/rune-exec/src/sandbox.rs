@@ -38,6 +38,7 @@ use rune_core::paths::Paths;
 use rune_core::private_files::PrivateFiles;
 
 use crate::command::PreparedCommand;
+use crate::network::Way;
 
 /// The flag a caller passes to run a command with no sandbox.
 pub const UNSANDBOXED_OVERRIDE: &str = "--allow-unsandboxed";
@@ -141,6 +142,9 @@ pub struct SandboxPolicy {
     pub writable_roots: Vec<Utf8PathBuf>,
     /// Whether the command is granted network access.
     pub network: bool,
+    /// The one place it can connect to when it is not, a proxy that reaches
+    /// the hosts the user named.
+    pub gate: Option<Way>,
     /// Tool cache directories that are writable too, such as `~/.cache`.
     ///
     /// Writable like the other roots, with credentials still masked inside
@@ -157,8 +161,16 @@ impl SandboxPolicy {
             workspace,
             writable_roots,
             network,
+            gate: None,
             cache_roots: Vec::new(),
         }
+    }
+
+    /// Lets the command connect to this gate and to nothing else.
+    #[must_use]
+    pub fn with_gate(mut self, gate: Way) -> Self {
+        self.gate = Some(gate);
+        self
     }
 
     /// Adds tool cache directories commands may write.
@@ -270,6 +282,19 @@ pub trait Sandbox {
     /// partial backend may hold one too, and says what it leaves open.
     fn holds_commands(&self) -> bool {
         self.support().is_full()
+    }
+
+    /// Whether a command with a gate reaches that and nothing else, or why
+    /// not. A command that has one is refused where this fails.
+    fn holds_to_gate(&self) -> std::result::Result<(), String> {
+        if self.support().is_full() {
+            return Ok(());
+        }
+        Err(self
+            .support()
+            .reason()
+            .unwrap_or("no sandbox works here")
+            .to_owned())
     }
 
     /// Returns what this command could reach under the policy.
@@ -686,6 +711,21 @@ fn unavailable_with(backend: &str, support: &Support, container: bool) -> RuneEr
     })
 }
 
+/// The error for a command that nothing here can hold to the hosts the user
+/// named. Running it would open every host.
+#[must_use]
+pub fn not_held(reason: &str) -> RuneError {
+    RuneError::new(
+        ErrorCode::Unsupported,
+        format!("the command was not run: nothing here can hold it to network_hosts: {reason}"),
+    )
+    .with_hint(if cfg!(windows) && !windows_container_chosen() {
+        "set sandbox = \"windows\" to run commands in the Windows container, or remove network_hosts; --network lets commands reach every host for one run"
+    } else {
+        "--network lets commands reach every host for one run; without network_hosts they run as before"
+    })
+}
+
 /// Returns the error for a path the backend cannot express a rule about.
 fn unresolved(path: &Utf8Path, what: &str) -> RuneError {
     RuneError::new(
@@ -1018,9 +1058,12 @@ impl Sandbox for NullSandbox {
     fn wrap(
         &self,
         prepared: &PreparedCommand,
-        _policy: &SandboxPolicy,
+        policy: &SandboxPolicy,
         allow_unsandboxed: bool,
     ) -> Result<PreparedCommand> {
+        if policy.gate.is_some() {
+            return Err(not_held("commands have no sandbox"));
+        }
         if allow_unsandboxed {
             return Ok(prepared.clone());
         }
@@ -1126,6 +1169,13 @@ impl MacSandbox {
         }
         if !policy.network {
             let _ = writeln!(profile, "(deny network*)");
+            if let Some(gate) = &policy.gate {
+                let _ = writeln!(
+                    profile,
+                    "(allow network-outbound (remote ip \"localhost:{}\"))",
+                    gate.port
+                );
+            }
         }
         Ok(profile)
     }
@@ -1158,6 +1208,9 @@ impl Sandbox for MacSandbox {
         allow_unsandboxed: bool,
     ) -> Result<PreparedCommand> {
         if !self.support.is_full() {
+            if let Some(reason) = self.support.reason().filter(|_| policy.gate.is_some()) {
+                return Err(not_held(reason));
+            }
             if allow_unsandboxed {
                 return Ok(prepared.clone());
             }
@@ -1314,7 +1367,22 @@ impl LinuxSandbox {
         if hides_sockets {
             push_masks(&mut argv, &paths.service_sockets);
         }
+        let mut inside = Vec::new();
+        if let Some(gate) = policy.gate.as_ref().filter(|_| !policy.network) {
+            let Some(socket) = &gate.socket else {
+                return Err(not_held("its gate has no socket"));
+            };
+            // The folder of the socket is in the host's own `/tmp`, which is
+            // hidden above, so only these two are there. Last, so that nothing
+            // covers them again.
+            let program = socket.with_file_name("rune");
+            for (from, to) in [(&gate.program, &program), (socket, socket)] {
+                argv.extend(["--ro-bind".to_owned(), from.to_string(), to.to_string()]);
+            }
+            inside = Way::step(&program, socket);
+        }
         argv.push(String::from("--"));
+        argv.extend(inside);
         argv.extend(prepared.argv.iter().cloned());
         Ok(argv)
     }
@@ -1367,6 +1435,9 @@ impl Sandbox for LinuxSandbox {
         allow_unsandboxed: bool,
     ) -> Result<PreparedCommand> {
         if !self.support.is_full() {
+            if let Some(reason) = self.support.reason().filter(|_| policy.gate.is_some()) {
+                return Err(not_held(reason));
+            }
             if allow_unsandboxed {
                 return Ok(prepared.clone());
             }
@@ -2245,6 +2316,100 @@ mod tests {
         let granted = SandboxPolicy::new(dir.as_path().to_owned(), Vec::new(), true);
         let wrapped = sandbox.wrap(&prepared, &granted, false).expect("wrap");
         assert!(!wrapped.argv.contains(&String::from("--unshare-net")));
+    }
+
+    #[test]
+    fn what_cannot_hold_a_command_to_its_gate_refuses_it() {
+        let (_dir, dir) = tempdir();
+        let prepared = prepare("echo hello", dir.as_path(), None, environment()).expect("prepare");
+        let policy = policy(dir.as_path()).with_gate(Way::through(4711));
+        let half = || Support::Partial {
+            reason: "half of it".to_owned(),
+        };
+        let backends: [Box<dyn Sandbox>; 3] = [
+            Box::new(NullSandbox),
+            Box::new(LinuxSandbox::with_support(half())),
+            Box::new(MacSandbox::with_support(half())),
+        ];
+        for backend in backends {
+            assert!(backend.holds_to_gate().is_err(), "{}", backend.name());
+            // Running it freely would open every host.
+            for allow_unsandboxed in [false, true] {
+                let error = backend
+                    .wrap(&prepared, &policy, allow_unsandboxed)
+                    .expect_err("refused");
+                assert!(error.message().contains("network_hosts"), "{error}");
+                assert!(error.hint().is_some_and(|hint| hint.contains("--network")));
+            }
+        }
+    }
+
+    // The text only: whether the system follows it is seen where it runs.
+    #[cfg(unix)]
+    #[test]
+    fn the_seatbelt_profile_leaves_a_gate_as_the_only_way_out() {
+        let (_dir, dir) = tempdir();
+        let profile = |policy: &SandboxPolicy| MacSandbox::profile(policy).expect("profile");
+        let gate = policy(dir.as_path()).with_gate(Way::through(4711));
+        let text = profile(&gate);
+        let about_network: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("network"))
+            .collect();
+        // The last rule that matches decides.
+        assert_eq!(
+            about_network,
+            [
+                "(deny network*)",
+                "(allow network-outbound (remote ip \"localhost:4711\"))"
+            ]
+        );
+        let open = SandboxPolicy {
+            network: true,
+            ..gate
+        };
+        assert!(!profile(&open).contains("network"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_linux_argv_keeps_its_own_network_and_puts_the_gate_in_it() {
+        let (_dir, dir) = tempdir();
+        let sandbox = LinuxSandbox::with_helper(Utf8PathBuf::from("/usr/bin/bwrap"));
+        let prepared = prepare("echo hello", dir.as_path(), None, environment()).expect("prepare");
+        let hosts = crate::network::Hosts::new(
+            rune_core::hosts::HostList::default(),
+            "/fixture/rune".into(),
+            &|_| None,
+        );
+        let gate = crate::network::Gate::open(
+            &std::sync::Arc::new(hosts),
+            rune_core::hosts::HostList::default(),
+        )
+        .expect("a gate");
+        let policy = policy(dir.as_path()).with_gate(gate.way().clone());
+        let argv = sandbox.wrap(&prepared, &policy, false).expect("wrap").argv;
+        assert!(argv.contains(&"--unshare-net".to_owned()));
+        let separator = argv.iter().position(|arg| arg == "--").expect("separator");
+        let socket = gate.way().socket.clone().expect("a socket");
+        let program = socket.with_file_name("rune");
+        assert_eq!(
+            argv[separator.saturating_sub(6)..separator],
+            [
+                "--ro-bind",
+                "/fixture/rune",
+                program.as_str(),
+                "--ro-bind",
+                socket.as_str(),
+                socket.as_str()
+            ]
+        );
+        let inside = &argv[separator.saturating_add(1)..];
+        assert_eq!(
+            inside[..4],
+            [program.as_str(), "__relay", "run", socket.as_str()]
+        );
+        assert_eq!(inside[4..], prepared.argv);
     }
 
     #[cfg(target_os = "linux")]

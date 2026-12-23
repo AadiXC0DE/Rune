@@ -31,17 +31,21 @@ mod rename;
 #[cfg(windows)]
 pub use rename::rename_no_replace;
 
-/// Runs this process as a step of the Windows container and ends it, when its
-/// arguments say it is one. The program passed to
-/// [`sandbox::choose_windows_container`] calls this before anything else.
+/// Runs this process as a step of a sandbox and ends it, when its arguments
+/// say it is one. The program passed to
+/// [`sandbox::choose_windows_container`] or [`network::Hosts::new`] calls this
+/// before anything else.
 pub fn run_container_step() {
     #[cfg(windows)]
     container::run_step();
+    #[cfg(target_os = "linux")]
+    network::run_step();
 }
 
 pub mod command;
 pub mod detach;
 pub mod disk;
+pub mod network;
 pub mod sandbox;
 pub mod session;
 

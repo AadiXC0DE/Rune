@@ -12,11 +12,13 @@
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
+use std::net::IpAddr;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use rune_core::budget::{BudgetSet, LimitName};
 use rune_core::error::{ErrorCode, Result, RuneError};
+use rune_core::hosts::is_inward;
 
 use crate::contract::{Activity, ExecutionContext, Tool, ToolOutput, validate_closed_arguments};
 use crate::workspace::{bool_arg, string_arg, truncate_to_bytes, usize_arg};
@@ -460,29 +462,12 @@ pub fn is_local_host(host: &str) -> bool {
         return true;
     }
     if let Some(octets) = parse_ipv4(&host) {
-        return is_local_v4(octets);
+        return is_inward(IpAddr::from(octets));
     }
     if let Some(groups) = parse_ipv6(&host) {
-        return is_local_v6(groups);
+        return is_inward(IpAddr::from(groups));
     }
     false
-}
-
-/// Returns true when an IPv4 address is not routable on the public internet.
-fn is_local_v4(octets: [u8; 4]) -> bool {
-    match octets[0] {
-        0 | 10 | 127 => true,
-        // Carrier-grade NAT.
-        100 if (64..=127).contains(&octets[1]) => true,
-        // Link local, which is where a cloud metadata service sits.
-        169 if octets[1] == 254 => true,
-        172 if (16..=31).contains(&octets[1]) => true,
-        192 if octets[1] == 168 => true,
-        // Benchmarking.
-        198 if (18..=19).contains(&octets[1]) => true,
-        255 if octets[1] == 255 => true,
-        _ => false,
-    }
 }
 
 /// Parses an IPv4 address, accepting the decimal, octal, and hexadecimal
@@ -575,30 +560,6 @@ fn groups(part: &str) -> Option<Vec<u16>> {
         out.push(u16::from_str_radix(group, 16).ok()?);
     }
     Some(out)
-}
-
-/// Returns true when an IPv6 address is not routable on the public internet.
-fn is_local_v6(groups: [u16; 8]) -> bool {
-    let zero_head = groups
-        .get(..7)
-        .is_some_and(|head| head.iter().all(|g| *g == 0));
-    if zero_head && (groups[7] == 0 || groups[7] == 1) {
-        return true;
-    }
-    // fe80::/10 is link local, fc00::/7 is unique local.
-    if groups[0] & 0xffc0 == 0xfe80 || groups[0] & 0xfe00 == 0xfc00 {
-        return true;
-    }
-    let mapped = groups
-        .get(..5)
-        .is_some_and(|head| head.iter().all(|g| *g == 0))
-        && groups[5] == 0xffff;
-    if mapped {
-        let high = groups[6].to_be_bytes();
-        let low = groups[7].to_be_bytes();
-        return is_local_v4([high[0], high[1], low[0], low[1]]);
-    }
-    false
 }
 
 /// Returns true when a host equals a domain or sits under it.
