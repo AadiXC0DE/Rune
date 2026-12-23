@@ -91,13 +91,7 @@ const SETTINGS: &[Row] = &[
     (
         "a skill can be loaded",
         |seen| seen.result(SKILL).contains("SKILL BODY"),
-        [
-            Has,
-            Has,
-            Without("offered, and refused because no reviewer is there to call it routine"),
-            Has,
-            Has,
-        ],
+        ALL,
     ),
     (
         "custom commands",

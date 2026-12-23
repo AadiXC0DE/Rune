@@ -2680,18 +2680,18 @@ pub fn run(
         emit_error: std::sync::Mutex::new(None),
         window: std::sync::atomic::AtomicU64::new(model_limits.context_window.unwrap_or_default()),
         max_output: model_limits.max_output,
-        // The mode stays what it is, so only `auto` ever asks for one.
-        review: (place.host.reviewer.is_there()
-            && settings.permission_mode == rune_core::config::PermissionMode::Auto)
-            .then(|| {
-                // The prompt alone: what a hook or the harness added to the first
-                // message is not something the user asked for.
-                review.begin_turn(&typed);
-                if let Some(goal) = &options.goal {
-                    review.add_message(goal);
-                }
-                review
-            }),
+        // The mode stays what it is, so only `auto` ever asks for one. A run
+        // without a reviewer still needs none for a call that is routine.
+        review: (settings.permission_mode == rune_core::config::PermissionMode::Auto).then(|| {
+            // The prompt alone: what a hook or the harness added to the first
+            // message is not something the user asked for. The prompt of a review
+            // is mostly someone's changes, so nothing in it counts as the user's.
+            review.begin_turn(if options.read_only { "" } else { &typed });
+            if let Some(goal) = &options.goal {
+                review.add_message(goal);
+            }
+            review
+        }),
         helper_usage,
         main_usage: crate::helper_usage::MainUsage::default(),
         helper_spend: std::sync::Mutex::new(HelperSpend::default()),
