@@ -268,14 +268,15 @@ fn exported(service: Service) -> Option<String> {
         .map(|key| key.trim().to_owned())
 }
 
-/// The stored key `rune auth logout [name]` removes: the provider's, or that of
-/// the search service named.
+/// The stored key `rune auth logout [name]` removes: that of the provider in
+/// use, or of the provider or the search service named.
 ///
 /// # Errors
 ///
-/// Fails for any other name, so a mistyped one never removes the provider's key.
+/// Fails for a name of neither, so a mistyped one is not taken for a removal.
 pub fn credential_named(
     settings: &rune_core::config::Settings,
+    paths: &Paths,
     named: Option<&str>,
 ) -> Result<String> {
     let provider = settings.provider.to_string();
@@ -284,15 +285,31 @@ pub fn credential_named(
         Some(name) if name.eq_ignore_ascii_case(&provider) => Ok(provider),
         // One sign-in, whatever is in use now.
         Some(name) if crate::chatgpt::signs_in(name) => Ok(rune_net::chatgpt::NAME.to_owned()),
-        Some(name) => Service::named(name)
-            .map(|service| service.name().to_owned())
-            .ok_or_else(|| {
-                RuneError::invalid_field(
-                    "name",
-                    format!("`{name}` is neither the configured provider nor a search service"),
-                )
-                .with_hint("run `rune auth` to see the provider, or name chatgpt, brave or tavily")
-            }),
+        Some(name) => {
+            if let Some(service) = Service::named(name) {
+                return Ok(service.name().to_owned());
+            }
+            // A stored name is taken as it is before it is read as an alias.
+            let stored = auth::stored_providers(paths)?;
+            if let Some(stored) = stored
+                .iter()
+                .find(|stored| stored.eq_ignore_ascii_case(name))
+            {
+                return Ok(stored.clone());
+            }
+            let known = crate::connect_flow::connection_name(name);
+            if stored.contains(&known)
+                || rune_net::providers::lookup(&known).is_some()
+                || crate::connections::Connections::load(paths).has(&known)
+            {
+                return Ok(known);
+            }
+            Err(RuneError::invalid_field(
+                "name",
+                format!("`{name}` is neither a provider nor a search service"),
+            )
+            .with_hint("run `rune auth` to see what is connected"))
+        }
     }
 }
 

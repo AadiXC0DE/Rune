@@ -214,13 +214,13 @@ Aliases:
 
 ## Account and configuration
 
-### `rune auth [status | logout [chatgpt|brave|tavily]] [--json]`
+### `rune auth [status | logout [name]] [--json]`
 
 Show or manage stored credentials
 
 Aliases:
 
-- `logout`: Same as `rune auth`; without an action, shows connection status. Use `rune auth logout` to remove the stored credential.
+- `logout`: Same as `rune auth`; without an action, shows connection status. Use `rune auth logout` to remove the stored credential of the provider in use, or name another connection.
 
 | Flag | Description |
 |---|---|

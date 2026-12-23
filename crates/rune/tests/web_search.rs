@@ -336,6 +336,12 @@ fn a_connected_service_is_used_without_the_variable_and_can_be_removed() {
             .expect("run rune")
     };
     assert!(!logout("tavly").status.success(), "a mistyped name passed");
+    // It is listed beside the provider in use.
+    let listed = rune(root.path(), &search)
+        .arg("auth")
+        .output()
+        .expect("run rune");
+    assert!(stdout(&listed).contains("tavily"), "{listed:?}");
     assert!(stdout(&logout("tavily")).contains("removed the stored credential for tavily"));
 }
 

@@ -394,7 +394,58 @@ pub fn disconnect(paths: &Paths, provider: &str) -> Result<bool> {
     auth::remove(paths, provider)
 }
 
-/// Reports what the harness will use for a provider.
+/// The other connections with what each is reached with: the providers that can
+/// be used right now, then every other stored key, such as a search service's.
+#[must_use]
+pub fn other_connections(settings: &Settings, paths: &Paths) -> Vec<(String, String)> {
+    let mut others: Vec<(String, String)> = crate::connections::Connections::load(paths)
+        .others(settings, paths)
+        .iter()
+        .map(|other| {
+            let name = rune_core::config::provider_key(&other.provider);
+            (name, credential_text(other, paths))
+        })
+        .collect();
+    let current = rune_core::config::provider_key(&settings.provider);
+    for name in auth::stored_providers(paths).unwrap_or_default() {
+        if name != current && !others.iter().any(|(other, _)| *other == name) {
+            others.push((name, "set (from the profile file)".to_owned()));
+        }
+    }
+    others
+}
+
+/// Says what a provider is reached with, never the secret itself.
+fn credential_text(settings: &Settings, paths: &Paths) -> String {
+    let provider = settings.provider.to_string();
+    if settings.anonymous {
+        return "anonymous (this machine or network only)".to_owned();
+    }
+    if crate::chatgpt::signs_in(&provider) {
+        let account = crate::chatgpt::account::load(paths).ok().flatten();
+        return match account.filter(|account| account.tokens.is_some()) {
+            Some(account) => format!("signed in as {}", account.name()),
+            None => format!("not signed in; run `rune connect {provider}`"),
+        };
+    }
+    // The length is reported rather than the value, so the output can be pasted
+    // into a report without carrying the secret.
+    auth::resolve(paths, &provider, settings.api_key_env.as_deref())
+        .ok()
+        .flatten()
+        .map_or_else(
+            || "not set".to_owned(),
+            |credential| {
+                format!(
+                    "set ({} characters, from {})",
+                    credential.len(),
+                    source_name(credential.source())
+                )
+            },
+        )
+}
+
+/// Reports what the harness will use for a provider, and what else is connected.
 #[must_use]
 pub fn render_connection(settings: &Settings, paths: &Paths) -> String {
     let provider = settings.provider.to_string();
@@ -414,42 +465,23 @@ pub fn render_connection(settings: &Settings, paths: &Paths) -> String {
         }
     }
 
-    if settings.anonymous {
-        let _ = writeln!(out, "credential anonymous (this machine or network only)");
-        return out.trim_end().to_owned();
+    let credential = credential_text(settings, paths);
+    let _ = writeln!(out, "credential {credential}");
+    if !settings.anonymous
+        && crate::chatgpt::signs_in(&provider)
+        && crate::chatgpt::account::is_signed_in(paths)
+    {
+        let _ = writeln!(out, "usage     {}", rune_net::chatgpt::USAGE_PAGE);
     }
-    if crate::chatgpt::signs_in(&provider) {
-        let account = crate::chatgpt::account::load(paths).ok().flatten();
-        let _ = match account.filter(|account| account.tokens.is_some()) {
-            Some(account) => writeln!(
-                out,
-                "credential signed in as {}\nusage     {}",
-                account.name(),
-                rune_net::chatgpt::USAGE_PAGE
-            ),
-            None => writeln!(
-                out,
-                "credential not signed in; run `rune connect {provider}`"
-            ),
-        };
-        return out.trim_end().to_owned();
-    }
-    let resolved = auth::resolve(paths, &provider, settings.api_key_env.as_deref())
-        .ok()
-        .flatten();
-    match resolved {
-        Some(credential) => {
-            // The length is reported rather than the value, so the output can be
-            // pasted into a report without carrying the secret.
-            let _ = writeln!(
-                out,
-                "credential set ({} characters, from {})",
-                credential.len(),
-                source_name(credential.source()),
-            );
-        }
-        None => {
-            let _ = writeln!(out, "credential not set");
+    let others = other_connections(settings, paths);
+    if !others.is_empty() {
+        let _ = writeln!(
+            out,
+            "\nalso connected (`rune auth logout <name>` removes a key):"
+        );
+        let width = others.iter().map(|(name, _)| name.len()).max().unwrap_or(0);
+        for (name, credential) in others {
+            let _ = writeln!(out, "  {name:width$}  {credential}");
         }
     }
     out.trim_end().to_owned()

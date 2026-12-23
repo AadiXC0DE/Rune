@@ -1309,7 +1309,7 @@ fn run_auth(
     match action {
         Some("remove" | "logout") => {
             let named = launch.args.get(1).map(String::as_str);
-            let provider = search_service::credential_named(settings, named)?;
+            let provider = search_service::credential_named(settings, paths, named)?;
             if chatgpt::signs_in(&provider) {
                 return sign_out(settings, paths, output);
             }
@@ -1329,6 +1329,12 @@ fn run_auth(
                     "provider": settings.provider.to_string(),
                     "model": settings.model,
                     "base_url": settings.base_url,
+                    "also_connected": provider_setup::other_connections(settings, paths)
+                        .into_iter()
+                        .map(|(name, credential)| {
+                            serde_json::json!({ "name": name, "credential": credential })
+                        })
+                        .collect::<Vec<_>>(),
                 });
                 println!("{}", serde_json::to_string_pretty(&value)?);
             } else {

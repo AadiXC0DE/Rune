@@ -104,6 +104,22 @@ impl Home {
     }
 }
 
+/// The key [`Home::store_key`] stores.
+pub const STORED_KEY: &str = "stored-fixture-key";
+
+impl Home {
+    /// Stores a key for a provider, as `rune connect` does.
+    pub fn store_key(&self, provider: &str) {
+        let state = self.root.path().join("state");
+        rune_net::auth::store(
+            &rune_core::paths::Paths::resolve(state.to_str(), None, None, None, state.to_str()),
+            provider,
+            STORED_KEY,
+        )
+        .expect("a stored key");
+    }
+}
+
 /// A session of such a profile in a console, for what needs keys.
 #[cfg(windows)]
 pub struct Keys(crate::support::conpty::ConPty);

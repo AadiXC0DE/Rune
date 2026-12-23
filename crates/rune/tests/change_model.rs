@@ -458,3 +458,53 @@ fn a_child_goes_on_with_the_model_its_session_moved_to() {
     editor.say(5, &session, "go on");
     check(0);
 }
+
+#[test]
+fn every_connected_provider_is_listed_and_its_key_removed_by_name() {
+    let (first, second) = (
+        RouteServer::start(|_| Reply::missing()),
+        RouteServer::start(|_| Reply::missing()),
+    );
+    let home = Home::new(&first, &second, "");
+    for provider in ["openai", "moonshot"] {
+        home.store_key(provider);
+    }
+    let auth = |args: &[&str]| {
+        let output = home
+            .command()
+            .arg("auth")
+            .args(args)
+            .output()
+            .expect("rune");
+        let shown = [output.stdout, output.stderr]
+            .map(|shown| String::from_utf8_lossy(&shown).into_owned())
+            .concat();
+        assert!(!shown.contains(two_providers::STORED_KEY), "{shown}");
+        (output.status.success(), shown)
+    };
+    let (_, listed) = auth(&[]);
+    assert!(listed.starts_with("provider  first"), "{listed}");
+    for line in [
+        "  moonshot  set (18 characters, from the profile file)",
+        "  openai    set (18 characters, from the profile file)",
+        "  second    anonymous",
+    ] {
+        assert!(listed.contains(line), "{line}: {listed}");
+    }
+    let (_, json) = auth(&["--json"]);
+    let json: Value = serde_json::from_str(&json).expect("JSON");
+    assert_eq!(json["also_connected"].as_array().map(Vec::len), Some(3));
+
+    // By its name, or by another name it answers to.
+    for (named, provider) in [("OpenAI", "openai"), ("kimi", "moonshot")] {
+        let (removed, said) = auth(&["logout", named]);
+        assert!(removed, "{said}");
+        let line = format!("removed the stored credential for {provider}");
+        assert!(said.contains(&line), "{said}");
+        assert!(!auth(&[]).1.contains(provider), "{provider} is still there");
+    }
+    let (again, said) = auth(&["logout", "openai"]);
+    assert!(again && said.contains("no credential was stored"), "{said}");
+    let (mistyped, said) = auth(&["logout", "opnai"]);
+    assert!(!mistyped, "{said}");
+}

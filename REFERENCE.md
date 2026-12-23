@@ -388,9 +388,9 @@ all of them:
 only that one is known to serve the id. The addresses, last models and last listings are kept in
 `connections.json` in the state directory, without keys.
 
-`rune auth` shows the provider in use, its address and where its key comes from, and
-`rune auth logout` removes that key. For another connected provider, name it first:
-`rune --provider openai auth logout`.
+`rune auth` shows the provider in use, its address and where its key comes from, and under
+it every other connection. `rune auth logout` removes the stored key of the provider in
+use, and `rune auth logout openai` that of another one, or of a search service.
 
 `rune models` lists the models the endpoint serves. It asks the endpoint rather than a
 table compiled into the binary, so a model released after this build still appears.

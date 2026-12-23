@@ -575,10 +575,10 @@ pub const ACCOUNT: &[CommandSpec] = &[
         name: "auth",
         aliases: &[alias(
             "logout",
-            "Same as `rune auth`; without an action, shows connection status. Use `rune auth logout` to remove the stored credential.",
+            "Same as `rune auth`; without an action, shows connection status. Use `rune auth logout` to remove the stored credential of the provider in use, or name another connection.",
         )],
         summary: "Show or manage stored credentials",
-        usage: "rune auth [status | logout [chatgpt|brave|tavily]] [--json]",
+        usage: "rune auth [status | logout [name]] [--json]",
         flags: &[flag("--json", "Emit JSON.")],
         requirements: Requirements::CONFIG,
         supports_json: true,
