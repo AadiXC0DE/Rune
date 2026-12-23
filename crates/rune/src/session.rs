@@ -526,7 +526,7 @@ struct SessionHost {
     cancellation: Cancellation,
     steering: SteeringQueue,
     /// Messages to run as turns after the running one, oldest first.
-    queued: Mutex<std::collections::VecDeque<String>>,
+    queued: Mutex<std::collections::VecDeque<Queued>>,
     /// The model ids of the newest catalog the session saw, for `/model`'s
     /// value menu.
     model_ids: Mutex<Vec<String>>,
@@ -3976,7 +3976,10 @@ impl SessionHost {
         const SHOWN: usize = 3;
         const CUT: usize = 60;
         let steering = lock_value(&self.pending_steer).clone();
-        let queued: Vec<String> = lock_value(&self.queued).iter().cloned().collect();
+        let queued: Vec<String> = lock_value(&self.queued)
+            .iter()
+            .map(|message| message.text.clone())
+            .collect();
         let ellipsis = if self.ascii { "..." } else { "\u{2026}" };
         let preview = |text: &str| {
             let flat: String = transcript::sanitize(text)
@@ -7202,8 +7205,9 @@ fn converse(live: Live) -> Result<Ended> {
                 setup::pick_model()
             } else if let Some(input) = setup::send_held(&host, &mut reader) {
                 input
-            } else if let Some(text) = next() {
-                Input::parse(&text)
+            } else if let Some(message) = next() {
+                *lock_value(&host.pending_images) = message.files();
+                Input::parse(&message.text)
             } else {
                 match await_submission(
                     &completions,
@@ -8077,7 +8081,7 @@ fn run_steerable<T: Send>(
                         // itself: a /quit typed as an answer finishes would
                         // otherwise sit in the draft until a second Enter.
                         TurnCommandKind::Later if matches!(name.as_str(), "quit" | "exit") => {
-                            lock_value(&host.queued).push_back(text.trim().to_owned());
+                            lock_value(&host.queued).push_back(text.into());
                             lanes.push(Lane::Queue);
                             reader.clear();
                             host.draw_notice_with(&turn_quit_queued(), "", 0);
@@ -8094,9 +8098,17 @@ fn run_steerable<T: Send>(
                         TurnCommandKind::Steer => {}
                     }
                 }
+                let message = Queued::of(reader, text.clone());
                 reader.clear();
                 if text.is_empty() {
                     host.draw_stream_with("", 0);
+                    return;
+                }
+                // A correction is words alone, so this waits for its own turn.
+                if !message.images.is_empty() {
+                    lock_value(&host.queued).push_back(message);
+                    lanes.push(Lane::Queue);
+                    host.draw_notice_with(IMAGE_WAITS, "", 0);
                     return;
                 }
                 let notice = match host.steering.submit(text.clone()) {
@@ -8158,7 +8170,7 @@ fn run_steerable<T: Send>(
                 if text.is_empty() {
                     return;
                 }
-                lock_value(&host.queued).push_back(text);
+                lock_value(&host.queued).push_back(Queued::of(reader, text));
                 lanes.push(Lane::Queue);
                 reader.clear();
                 host.draw_stream_with("", 0);
@@ -8167,28 +8179,25 @@ fn run_steerable<T: Send>(
             // steering message the turn already took in is skipped.
             KeyAction::PullQueued => {
                 gesture.disarm();
-                let mut recovered = None;
+                let mut recovered: Option<Queued> = None;
                 while recovered.is_none() {
                     let Some(lane) = lanes.pop() else {
                         break;
                     };
                     recovered = match lane {
                         Lane::Queue => lock_value(&host.queued).pop_back(),
-                        Lane::Steer => host.steering.take_newest().inspect(|_| {
+                        Lane::Steer => host.steering.take_newest().map(|text| {
                             lock_value(&host.pending_steer).pop();
                             submitted.pop();
+                            text.into()
                         }),
                     };
                 }
-                let Some(text) = recovered else {
+                let Some(message) = recovered else {
                     return;
                 };
-                let typed = reader.expanded_line();
-                if typed.trim().is_empty() {
-                    reader.replace(&text);
-                } else {
-                    reader.replace(&format!("{typed}\n\n{text}"));
-                }
+                let typed = Queued::of(reader, reader.expanded_line());
+                put_in_draft(reader, &[typed, message]);
                 host.draw_stream_with(reader.line(), reader.column());
             }
             KeyAction::TogglePlan => {
@@ -9348,6 +9357,69 @@ impl<T> Steered<T> {
     }
 }
 
+/// A message that waits for a turn to end, with the images of its draft.
+struct Queued {
+    text: String,
+    /// Each file, its size, and the label that stands for it in the text.
+    images: Vec<(std::path::PathBuf, u64, String)>,
+}
+
+impl From<String> for Queued {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            images: Vec::new(),
+        }
+    }
+}
+
+impl Queued {
+    /// The draft as a message of this text, which has its images as labels.
+    fn of(reader: &rune_term::input::KeyReader, text: String) -> Self {
+        let mut images = reader.images();
+        for (_, _, marker) in &mut images {
+            // `[image #1: shot.png 420 KB]` is sent as `[image #1]`.
+            if let Some(end) = marker.find(':') {
+                marker.truncate(end);
+                marker.push(']');
+            }
+        }
+        Self { text, images }
+    }
+
+    fn files(&self) -> Vec<std::path::PathBuf> {
+        self.images
+            .iter()
+            .map(|(path, _, _)| path.clone())
+            .collect()
+    }
+}
+
+/// Makes these messages the draft, one after the other, their images attached.
+fn put_in_draft(reader: &mut rune_term::input::KeyReader, messages: &[Queued]) {
+    reader.replace("");
+    for message in messages {
+        if message.text.trim().is_empty() {
+            continue;
+        }
+        if !reader.line().is_empty() {
+            reader.type_ahead("\n\n");
+        }
+        let mut rest = message.text.as_str();
+        for (path, bytes, label) in &message.images {
+            if let Some((before, after)) = rest.split_once(label.as_str()) {
+                reader.type_ahead(before);
+                reader.attach_image(path.clone(), *bytes);
+                rest = after;
+            }
+        }
+        reader.type_ahead(rest);
+    }
+}
+
+/// Said when a message with an image is sent while a turn runs.
+const IMAGE_WAITS: &str = "a message with an image is sent when this turn has finished";
+
 /// Which lane a message typed during a turn went to, newest last.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Lane {
@@ -9380,16 +9452,14 @@ fn close_turn(
 ) -> Result<()> {
     host.refresh_branch();
     let mut notice = activity.map(str::to_owned);
-    let mut returned: Vec<String> = unsent.to_vec();
+    let mut returned: Vec<Queued> = unsent.iter().cloned().map(Queued::from).collect();
     if ended_early {
         returned.extend(lock_value(&host.queued).drain(..));
     }
     if !returned.is_empty() {
         let count = returned.len();
-        if !reader.line().trim().is_empty() {
-            returned.push(reader.expanded_line());
-        }
-        reader.replace(&returned.join("\n\n"));
+        returned.push(Queued::of(reader, reader.expanded_line()));
+        put_in_draft(reader, &returned);
         notice = Some(if ended_early {
             format!("{count} unsent message(s) returned to the draft")
         } else {
@@ -20516,7 +20586,7 @@ mod tests {
             plain_rows(&host.pinned_plan(80)),
             ["[~] step 1", "[ ] step 2"]
         );
-        lock_value(&host.queued).push_back("later".to_owned());
+        lock_value(&host.queued).push_back("later".to_owned().into());
         let rows = plain_rows(&host.status_rows(None));
         let plan = rows
             .iter()
@@ -20623,7 +20693,7 @@ mod tests {
         let host = test_host();
         assert!(host.lane_rows(100).is_empty());
         lock_value(&host.pending_steer).push("a".to_owned());
-        lock_value(&host.queued).extend(["b".to_owned(), "c".to_owned(), "d".to_owned()]);
+        lock_value(&host.queued).extend(["b", "c", "d"].map(|text| text.to_owned().into()));
         assert_eq!(
             plain_rows(&host.lane_rows(100)),
             ["steering: a", "queued 1: b", "queued 2: c", "and 1 more"]
@@ -20633,7 +20703,7 @@ mod tests {
     #[test]
     fn lane_rows_cut_at_sixty_characters() {
         let mut host = test_host();
-        lock_value(&host.queued).extend(["x".repeat(70), "one\ntwo".to_owned()]);
+        lock_value(&host.queued).extend(["x".repeat(70), "one\ntwo".to_owned()].map(Into::into));
         let long = format!("queued 1: {}\u{2026}", "x".repeat(60));
         assert_eq!(
             plain_rows(&host.lane_rows(100)),
@@ -20654,7 +20724,7 @@ mod tests {
         let hints = transcript::sanitize(&host.status_line_in(200, Some(UiState::Running)));
         assert!(hints.contains("enter steer   tab queue"), "{hints}");
         assert!(!hints.contains("alt-up edit queued"), "{hints}");
-        lock_value(&host.queued).push_back("later".to_owned());
+        lock_value(&host.queued).push_back("later".to_owned().into());
         let hints = transcript::sanitize(&host.status_line_in(200, Some(UiState::Running)));
         assert!(hints.contains("tab queue   alt-up edit queued"), "{hints}");
         assert!(hints.contains("queued 1"), "{hints}");
@@ -20663,7 +20733,7 @@ mod tests {
     #[test]
     fn an_interrupted_turn_returns_steering_and_the_queue_to_the_draft() {
         let host = test_host();
-        lock_value(&host.queued).extend(["x".to_owned(), "y".to_owned()]);
+        lock_value(&host.queued).extend(["x", "y"].map(|text| text.to_owned().into()));
         let bytes = Arc::new(Mutex::new(Vec::new()));
         let mut sink = LockedSink {
             stream: Arc::new(Mutex::new(SharedSink(Arc::clone(&bytes)))),
@@ -20690,9 +20760,38 @@ mod tests {
     }
 
     #[test]
+    fn a_queued_image_is_attached_again_when_its_message_returns_to_the_draft() {
+        let host = test_host();
+        let mut reader = rune_term::input::KeyReader::line_mode();
+        let queue = |reader: &mut rune_term::input::KeyReader, name: &str| {
+            reader.type_ahead("look at");
+            reader.attach_image(name.into(), 2048);
+            reader.type_ahead(" closely");
+            let message = Queued::of(reader, lane_text(reader));
+            assert_eq!(message.text, "look at [image #1] closely");
+            assert_eq!(message.files(), [std::path::PathBuf::from(name)]);
+            lock_value(&host.queued).push_back(message);
+            reader.clear();
+        };
+        queue(&mut reader, "one.png");
+        queue(&mut reader, "two.png");
+        reader.type_ahead("typing");
+        let mut sink = LockedSink {
+            stream: Arc::new(Mutex::new(SharedSink(Arc::default()))),
+        };
+        close_turn(&host, &mut sink, &mut reader, &[], None, &[], true).expect("closed");
+        assert_eq!(
+            reader.expanded_line(),
+            "look at [image #1] closely\n\nlook at [image #2] closely\n\ntyping"
+        );
+        let files: Vec<_> = reader.images().into_iter().map(|image| image.0).collect();
+        assert_eq!(files, ["one.png", "two.png"].map(std::path::PathBuf::from));
+    }
+
+    #[test]
     fn a_finished_turn_keeps_the_queue_and_restores_steering_with_blank_lines() {
         let host = test_host();
-        lock_value(&host.queued).push_back("next".to_owned());
+        lock_value(&host.queued).push_back("next".to_owned().into());
         let bytes = Arc::new(Mutex::new(Vec::new()));
         let mut sink = LockedSink {
             stream: Arc::new(Mutex::new(SharedSink(Arc::clone(&bytes)))),

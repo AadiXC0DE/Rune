@@ -31,6 +31,11 @@ fn a_pasted_image_path_reaches_the_model() {
 }
 
 #[test]
+fn an_image_in_a_message_sent_during_a_turn_goes_out_with_its_own_turn() {
+    scenario("queue");
+}
+
+#[test]
 fn image_refuses_a_file_that_is_not_an_image() {
     scenario("refuse");
 }

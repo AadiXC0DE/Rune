@@ -20,7 +20,8 @@ import time
 requests = []
 errors = []
 scenario = sys.argv[3]
-assert scenario in {"paste", "refuse"}, scenario
+assert scenario in {"paste", "refuse", "queue"}, scenario
+release = threading.Event()
 
 
 def chunk(delta, finish=None):
@@ -50,6 +51,8 @@ class Provider(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
+            if scenario == "queue" and len(requests) == 1:
+                assert release.wait(20), "the held turn was never released"
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError):
             pass
@@ -137,6 +140,33 @@ with tempfile.TemporaryDirectory(prefix="rune-image-") as directory:
             assert urls and urls[0].startswith("data:image/png;base64,"), content
             texts = [part["text"] for part in content if part.get("type") == "text"]
             assert any("[image #1]" in text and "what is this" in text for text in texts), content
+        elif scenario == "queue":
+            os.write(master, b"wait\r")
+            wait_for("enter steer   tab queue", start)
+            # Enter would send a correction, which has no place for an image.
+            for number, (word, key) in enumerate([("by enter", b"\r"), ("by tab", b"\t")], 1):
+                at = len(transcript)
+                os.write(master, b"\x1b[200~" + str(image).encode() + b"\x1b[201~")
+                wait_for("[image #1: attachment.png", at)
+                os.write(master, b" " + word.encode())
+                wait_for(word, at)
+                time.sleep(0.2)
+                os.write(master, key)
+                wait_for(f"queued {number}: [image #1] {word}", at)
+            release.set()
+            deadline = time.monotonic() + 15
+            while len(requests) < 3:
+                assert time.monotonic() < deadline, transcript.decode(errors="replace")
+                if select.select([master], [], [], 0.05)[0]:
+                    transcript.extend(os.read(master, 65536))
+            for request, word in zip(requests[1:], ["by enter", "by tab"]):
+                content = request["messages"][-1]["content"]
+                assert isinstance(content, list), content
+                kinds = [part["type"] for part in content]
+                assert kinds.count("image_url") == 1, content
+                assert word in content[0]["text"], content
+            start = len(transcript)
+            wait_for("SAW-IT", start)
         else:
             os.write(master, b"/image notes.txt\r")
             wait_for("notes.txt is not a PNG, JPEG, GIF or WebP image", start)
@@ -146,6 +176,7 @@ with tempfile.TemporaryDirectory(prefix="rune-image-") as directory:
         os.write(master, b"/quit\r")
         assert drain_wait(child, master, 15, transcript) == 0
     finally:
+        release.set()
         if child.poll() is None:
             child.kill()
             drain_wait(child, master, 10, bytearray())
