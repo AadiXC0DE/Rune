@@ -16,7 +16,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use camino::Utf8Path;
+use camino::{Utf8Path, Utf8PathBuf};
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::id::SessionId;
 use rune_core::paths::{self, Paths};
@@ -109,6 +109,8 @@ pub fn start(paths: &Paths, id: &SessionId, json: bool) -> Result<ExitCode> {
 
 /// Looks for a request to stop while a run is under way.
 pub struct Listener {
+    /// The request it looks for.
+    path: Utf8PathBuf,
     end: Sender<()>,
     thread: Option<JoinHandle<bool>>,
 }
@@ -118,15 +120,19 @@ impl Listener {
     /// another thread, when this process is asked to stop.
     pub fn start(dir: &Utf8Path, stop: impl FnOnce() + Send + 'static) -> Self {
         let path = dir.join(STOP_FILE);
-        // One meant for an earlier run that ended by itself.
-        let _ = std::fs::remove_file(&path);
-        let (end, ended): (Sender<()>, Receiver<()>) = channel();
         let me = std::process::id().to_string();
+        // One meant for an earlier run that ended by itself. This run shows as
+        // running before it gets here, so one can be waiting for it already.
+        if std::fs::read_to_string(&path).is_ok_and(|asked| asked != me) {
+            let _ = std::fs::remove_file(&path);
+        }
+        let (end, ended): (Sender<()>, Receiver<()>) = channel();
+        let request = path.clone();
         let thread = std::thread::Builder::new()
             .name("rune-stop".to_owned())
             .spawn(move || {
                 while ended.recv_timeout(LISTEN) == Err(RecvTimeoutError::Timeout) {
-                    if std::fs::read_to_string(&path).is_ok_and(|asked| asked == me) {
+                    if std::fs::read_to_string(&request).is_ok_and(|asked| asked == me) {
                         stop();
                         return true;
                     }
@@ -134,16 +140,19 @@ impl Listener {
                 false
             })
             .ok();
-        Self { end, thread }
+        Self { path, end, thread }
     }
 
     /// Stops looking and returns the error of a run that was asked to stop.
     pub fn finish(mut self) -> Option<RuneError> {
         let _ = self.end.send(());
-        self.thread
+        let stopped = self
+            .thread
             .take()
-            .is_some_and(|thread| thread.join().unwrap_or(false))
-            .then(|| RuneError::new(ErrorCode::Cancelled, "the run was stopped by the user"))
+            .is_some_and(|thread| thread.join().unwrap_or(false));
+        // A later run can get the number of this process.
+        let _ = std::fs::remove_file(&self.path);
+        stopped.then(|| RuneError::new(ErrorCode::Cancelled, "the run was stopped by the user"))
     }
 }
 
@@ -246,4 +255,35 @@ pub fn output(paths: &Paths, id: &SessionId, json: bool) -> Result<ExitCode> {
         _ => Ok(()),
     };
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used)]
+
+    use super::*;
+
+    /// Starts a listener where `asked` was written before and returns whether it
+    /// stopped the run.
+    fn stopped(asked: &str) -> bool {
+        let folder = tempfile::tempdir().expect("folder");
+        let dir = Utf8Path::from_path(folder.path()).expect("text");
+        std::fs::write(dir.join(STOP_FILE), asked).expect("request");
+        let (sender, stops) = channel();
+        let listener = Listener::start(dir, move || {
+            let _ = sender.send(());
+        });
+        let there = dir.join(STOP_FILE).exists();
+        // One for this process is found soon; the other is gone at once.
+        let stopped = there && stops.recv_timeout(Duration::from_secs(30)).is_ok();
+        assert_eq!(listener.finish().is_some(), stopped);
+        assert!(!dir.join(STOP_FILE).exists());
+        stopped
+    }
+
+    #[test]
+    fn a_request_from_before_the_run_listened_stops_it() {
+        assert!(stopped(&std::process::id().to_string()));
+        assert!(!stopped("1"));
+    }
 }
