@@ -130,6 +130,9 @@ impl Provider for AttachedProvider {
     fn name(&self) -> &'static str {
         self.dialect.name()
     }
+    fn reasoning_source(&self) -> &'static str {
+        self.dialect.reasoning_source()
+    }
     fn capabilities(&self) -> ProviderCapabilities {
         self.dialect.capabilities()
     }
@@ -183,6 +186,9 @@ pub struct SharedImages {
 impl Provider for SharedImages {
     fn name(&self) -> &'static str {
         self.dialect.name()
+    }
+    fn reasoning_source(&self) -> &'static str {
+        self.dialect.reasoning_source()
     }
     fn capabilities(&self) -> ProviderCapabilities {
         self.dialect.capabilities()

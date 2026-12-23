@@ -220,6 +220,9 @@ impl Provider for ImageRequest {
     fn name(&self) -> &'static str {
         self.dialect.name()
     }
+    fn reasoning_source(&self) -> &'static str {
+        self.dialect.reasoning_source()
+    }
     fn capabilities(&self) -> rune_net::provider::ProviderCapabilities {
         self.dialect.capabilities()
     }

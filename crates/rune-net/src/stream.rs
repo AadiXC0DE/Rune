@@ -386,6 +386,12 @@ pub fn stream_failure(error: &serde_json::Value, fallback: &str) -> RuneError {
     let code = ["code", "type"]
         .iter()
         .find_map(|key| error.get(*key).and_then(serde_json::Value::as_str));
+    if let Some((kind, hint)) = code.and_then(crate::chatgpt::meaning) {
+        return crate::error::NetError::new(kind, message)
+            .with_provider_code(code.unwrap_or_default())
+            .with_hint(hint)
+            .to_rune_error();
+    }
     // Read first: a limit that is used up is often named as a rate limit too.
     if let Some(limit) = crate::error::limit_in_stream(error, code, message) {
         return limit.to_rune_error();

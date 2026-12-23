@@ -288,6 +288,9 @@ impl<'de> Deserialize<'de> for Provider {
 /// The preset for OpenAI's own endpoint, which speaks the Responses dialect.
 pub const OPENAI_PRESET: &str = "openai";
 
+/// The preset for the same endpoint paid by a ChatGPT plan.
+pub const CHATGPT_PRESET: &str = "chatgpt";
+
 impl Provider {
     /// Returns true when a provider has been connected.
     #[must_use]
@@ -298,7 +301,7 @@ impl Provider {
     /// Returns the wire dialect the provider speaks: `anthropic`,
     /// `responses`, `gemini` or `chat_completions`.
     ///
-    /// OpenAI's own preset speaks Responses, the only dialect in which its
+    /// OpenAI's own presets speak Responses, the only dialect in which its
     /// reasoning models keep their reasoning between tool calls. Every other
     /// named endpoint speaks Chat Completions, the format compatible servers
     /// share.
@@ -308,7 +311,7 @@ impl Provider {
             Self::Anthropic => "anthropic",
             Self::Responses => "responses",
             Self::Gemini => "gemini",
-            Self::Named(name) if name == OPENAI_PRESET => "responses",
+            Self::Named(name) if name == OPENAI_PRESET || name == CHATGPT_PRESET => "responses",
             _ => "chat_completions",
         }
     }

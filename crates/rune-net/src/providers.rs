@@ -509,6 +509,7 @@ pub fn key_variable(name: &str) -> Option<&'static str> {
 pub fn dialect_for(provider: &Provider) -> Box<dyn crate::provider::Provider> {
     match provider.dialect() {
         "anthropic" => Box::new(crate::anthropic::Anthropic),
+        "responses" if crate::chatgpt::is_plan(provider.as_str()) => Box::new(crate::chatgpt::Plan),
         "responses" => Box::new(crate::responses::Responses),
         "gemini" => Box::new(crate::gemini::Gemini),
         _ => Box::new(crate::chat_completions::ChatCompletions),

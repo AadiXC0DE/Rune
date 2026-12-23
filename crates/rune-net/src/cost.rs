@@ -7,6 +7,7 @@
 
 use jiff::Timestamp;
 
+use crate::chatgpt::{COVERED, is_plan};
 use crate::stream::Usage;
 
 /// A request waiting for a price.
@@ -24,14 +25,17 @@ struct Request {
 pub struct Tally {
     spent: Option<u64>,
     unpriced: Vec<Request>,
+    covered: u64,
 }
 
 impl Tally {
     /// Adds a request that was just made. `cost` is in millionths of a dollar,
     /// absent when no price is known. The same model may cost something else at
     /// another provider, so both are kept until it is.
+    /// What a plan covers has no price to wait for, and is only counted.
     pub fn add(&mut self, provider: &str, model: &str, usage: &Usage, cost: Option<u64>) {
         match cost {
+            _ if is_plan(provider) => self.covered = self.covered.saturating_add(1),
             Some(cost) => self.spent = Some(self.spent.unwrap_or(0).saturating_add(cost)),
             None => self.unpriced.push(Request {
                 provider: provider.to_owned(),
@@ -66,6 +70,7 @@ impl Tally {
         Cost {
             known: self.spent,
             unpriced: u64::try_from(self.unpriced.len()).unwrap_or(u64::MAX),
+            covered: self.covered,
         }
     }
 }
@@ -77,6 +82,8 @@ pub struct Cost {
     pub known: Option<u64>,
     /// Requests no price is known for.
     pub unpriced: u64,
+    /// Requests that a plan covers, which have no price at all.
+    pub covered: u64,
 }
 
 impl Cost {
@@ -89,6 +96,7 @@ impl Cost {
                 (one, two) => one.or(two),
             },
             unpriced: self.unpriced.saturating_add(other.unpriced),
+            covered: self.covered.saturating_add(other.covered),
         }
     }
 
@@ -101,12 +109,18 @@ impl Cost {
     /// Says the cost in words: `$0.0123`, `at least $0.0123` when a part is
     /// unknown, or `cost unknown`. Absent when nothing was requested. A known part
     /// under a hundredth of a cent says nothing of the whole, so it is left out.
+    /// What a plan covers is said to be, and is never an amount.
     #[must_use]
     pub fn words(self, amount: impl Fn(u64) -> String) -> Option<String> {
-        match (self.known, self.unpriced) {
+        let priced = match (self.known, self.unpriced) {
             (known, 0) => known.map(amount),
             (Some(known), _) if known >= 100 => Some(format!("at least {}", amount(known))),
             _ => Some(UNKNOWN.to_owned()),
+        };
+        match priced {
+            priced if self.covered == 0 => priced,
+            Some(priced) => Some(format!("{priced}, the rest {COVERED}")),
+            None => Some(COVERED.to_owned()),
         }
     }
 }
@@ -137,6 +151,23 @@ mod tests {
             input_tokens: Some(input),
             ..Usage::default()
         }
+    }
+
+    #[test]
+    fn what_a_plan_covers_is_never_an_amount() {
+        let words = |tally: &Tally| tally.cost().words(short_dollars).expect("asked");
+        let mut tally = Tally::default();
+        // An amount that reaches here all the same is not believed.
+        tally.add("chatgpt", "gpt-6.1-sol", &usage(3), Some(20_000));
+        assert_eq!(words(&tally), "covered by your ChatGPT plan");
+        assert_eq!(tally.cost().whole(), None);
+        tally.settle(|_, _, _, _| Some(20_000));
+        assert_eq!(words(&tally), "covered by your ChatGPT plan");
+        tally.add("openai", "gpt-6.1-sol", &usage(3), Some(20_000));
+        assert_eq!(
+            words(&tally),
+            "$0.0200, the rest covered by your ChatGPT plan"
+        );
     }
 
     #[test]

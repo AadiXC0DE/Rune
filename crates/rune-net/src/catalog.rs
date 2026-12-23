@@ -383,8 +383,10 @@ pub fn from_configured_models(
 #[must_use]
 pub fn from_endpoint_listing(provider: &str, body: &str) -> Option<Catalog> {
     let parsed: serde_json::Value = serde_json::from_str(body).ok()?;
+    let on_a_plan = crate::chatgpt::is_plan(provider);
     let entries = parsed
         .get("data")
+        .filter(|_| !on_a_plan)
         .or_else(|| parsed.get("models"))
         .and_then(serde_json::Value::as_array)?;
 
@@ -400,8 +402,12 @@ pub fn from_endpoint_listing(provider: &str, body: &str) -> Option<Catalog> {
         {
             continue;
         }
+        // A plan's list also names models that are not meant to be offered.
+        if on_a_plan && entry.get("visibility").is_none_or(|shown| shown != "list") {
+            continue;
+        }
         let id = entry
-            .get("id")
+            .get(if on_a_plan { "slug" } else { "id" })
             .or_else(|| entry.get("name"))
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default()
@@ -521,6 +527,23 @@ fn number(entry: &serde_json::Value, keys: &[&str]) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plan_offers_the_models_marked_for_it_in_the_order_given() {
+        let body = r#"{"models":[
+            {"slug":"b","display_name":"Model B","visibility":"list"},
+            {"slug":"hidden","display_name":"Hidden","visibility":"hide"},
+            {"slug":"unmarked","display_name":"Unmarked"},
+            {"slug":"a","display_name":"Model A","visibility":"list"}
+        ]}"#;
+        let catalog = from_endpoint_listing("chatgpt", body).expect("a list");
+        let shown: Vec<(&str, &str)> = catalog
+            .models
+            .iter()
+            .map(|model| (model.id.as_str(), model.label()))
+            .collect();
+        assert_eq!(shown, [("b", "Model B"), ("a", "Model A")]);
+    }
 
     #[test]
     fn a_servers_loaded_window_is_read_and_its_trained_length_is_not() {

@@ -87,7 +87,7 @@ impl Options {
         let auth = match dialect {
             Dialect::Anthropic => AuthStyle::ApiKeyHeader,
             Dialect::Gemini => AuthStyle::GoogleApiKeyHeader,
-            Dialect::ChatCompletions | Dialect::Responses => AuthStyle::Bearer,
+            Dialect::ChatCompletions | Dialect::Responses | Dialect::ChatGpt => AuthStyle::Bearer,
         };
         let endpoint = Endpoint::new(self.base_url, self.api_key).with_auth(auth);
         let mut config = ServerConfig::new(paths, self.workspace, endpoint, self.model)

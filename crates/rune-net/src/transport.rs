@@ -167,7 +167,14 @@ pub struct Endpoint {
     pub plain_http: Option<String>,
     /// Where each request and its response are recorded, when tracing is on.
     pub trace: Option<std::sync::Arc<TraceSink>>,
+    /// Asked for the credential before each request, for one that runs out and
+    /// is replaced while the endpoint is in use. `credential` is then only the
+    /// first of them.
+    pub renewed: Option<CurrentCredential>,
 }
+
+/// Returns the credential to use now.
+pub type CurrentCredential = std::sync::Arc<dyn Fn() -> Result<String> + Send + Sync>;
 
 impl fmt::Debug for Endpoint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -193,6 +200,7 @@ impl fmt::Debug for Endpoint {
             .field("offline", &self.offline)
             .field("plain_http", &self.plain_http)
             .field("trace", &if self.trace.is_some() { "on" } else { "off" })
+            .field("renewed", &self.renewed.is_some())
             .finish()
     }
 }
@@ -223,6 +231,7 @@ impl Endpoint {
             offline: false,
             plain_http: None,
             trace: None,
+            renewed: None,
         }
     }
 
@@ -288,7 +297,14 @@ impl Endpoint {
             })?;
             Ok(request)
         } else {
-            Ok(request.with_header(self.auth.header(), self.auth.value(&self.credential)))
+            let value = match &self.renewed {
+                Some(current) => {
+                    let credential = current().map_err(NetError::from_rune_error)?;
+                    self.auth.value(&credential)
+                }
+                None => self.auth.value(&self.credential),
+            };
+            Ok(request.with_header(self.auth.header(), value))
         }
     }
 
@@ -935,6 +951,9 @@ pub fn stream_completion_encoded(
         if let Some(verdict) = should_retry {
             error = error.with_should_retry(verdict);
         }
+        if provider.reasoning_source() == crate::chatgpt::NAME {
+            error = crate::chatgpt::explained(error, &text);
+        }
         return Err(error);
     }
 
@@ -1405,6 +1424,9 @@ fn list_page(
                 "provider `{}` refused to list its models",
                 provider.name()
             ));
+        }
+        if provider.reasoning_source() == crate::chatgpt::NAME {
+            error = crate::chatgpt::explained(error, &text);
         }
         return Err(error);
     }

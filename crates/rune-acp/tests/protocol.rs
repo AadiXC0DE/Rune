@@ -520,12 +520,13 @@ fn advertised_images_reach_the_selected_model_in_every_acp_dialect() {
     for dialect in [
         Dialect::ChatCompletions,
         Dialect::Responses,
+        Dialect::ChatGpt,
         Dialect::Anthropic,
         Dialect::Gemini,
     ] {
         let script = match dialect {
             Dialect::ChatCompletions => Script::text("seen"),
-            Dialect::Responses => Script::Frames(vec![r#"{"type":"response.completed","response":{"status":"completed","output":[]}}"#.to_owned()]),
+            Dialect::Responses | Dialect::ChatGpt => Script::Frames(vec![r#"{"type":"response.completed","response":{"status":"completed","output":[]}}"#.to_owned()]),
             Dialect::Anthropic => Script::Frames(vec![
                 r#"{"type":"message_start","message":{"id":"msg","usage":{"input_tokens":10}}}"#.to_owned(),
                 r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}"#.to_owned(),
@@ -574,7 +575,7 @@ fn advertised_images_reach_the_selected_model_in_every_acp_dialect() {
             assert_eq!(body["model"], selected);
         }
         let messages = match dialect {
-            Dialect::Responses => &body["input"],
+            Dialect::Responses | Dialect::ChatGpt => &body["input"],
             Dialect::Gemini => &body["contents"],
             _ => &body["messages"],
         };
@@ -597,7 +598,7 @@ fn advertised_images_reach_the_selected_model_in_every_acp_dialect() {
                     content[index]["image_url"]["url"],
                     format!("data:image/gif;base64,{image}")
                 ),
-                Dialect::Responses => assert_eq!(
+                Dialect::Responses | Dialect::ChatGpt => assert_eq!(
                     content[index]["image_url"],
                     format!("data:image/gif;base64,{image}")
                 ),

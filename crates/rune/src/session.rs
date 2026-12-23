@@ -14800,6 +14800,7 @@ impl Totals {
         let earlier = Cost {
             known: None,
             unpriced: self.earlier,
+            covered: 0,
         };
         self.by_model
             .values()

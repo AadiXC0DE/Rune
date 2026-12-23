@@ -104,6 +104,8 @@ pub enum Dialect {
     Anthropic,
     /// A native Gemini Generate Content endpoint.
     Gemini,
+    /// An OpenAI Responses endpoint paid by a ChatGPT plan.
+    ChatGpt,
 }
 
 impl Dialect {
@@ -120,6 +122,7 @@ impl Dialect {
             Self::Responses => &RESPONSES,
             Self::Anthropic => &ANTHROPIC,
             Self::Gemini => &GEMINI,
+            Self::ChatGpt => &rune_net::chatgpt::Plan,
         }
     }
 
@@ -131,10 +134,12 @@ impl Dialect {
             Self::Responses => "responses",
             Self::Anthropic => "anthropic",
             Self::Gemini => "gemini",
+            Self::ChatGpt => rune_net::chatgpt::NAME,
         }
     }
 
-    /// Parses the wire name.
+    /// Parses the wire name. A plan has none: it takes a sign-in, which a
+    /// program that names its dialect does not have.
     #[must_use]
     pub fn from_name(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
@@ -1999,6 +2004,9 @@ impl Provider for WithImages {
     fn name(&self) -> &'static str {
         self.dialect.name()
     }
+    fn reasoning_source(&self) -> &'static str {
+        self.dialect.reasoning_source()
+    }
     fn build_request(&self, plan: &RequestPlan) -> Result<Value> {
         let mut hydrated = plan.clone();
         self.images.hydrate(&mut hydrated);
@@ -3364,6 +3372,7 @@ mod tests {
             assert!(!dialect.provider().name().is_empty());
         }
         assert_eq!(Dialect::from_name("nope"), None);
+        assert_eq!(Dialect::from_name("chatgpt"), None);
     }
 
     #[test]

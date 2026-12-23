@@ -366,7 +366,9 @@ impl NetError {
         let has = |phrases: &[&str]| phrases.iter().any(|phrase| lower.contains(phrase));
         let client_error = (400..500).contains(&status);
 
-        let (kind, hint) = if is_overflow(Some(status), code, &text) {
+        let (kind, hint) = if let Some((kind, hint)) = code.and_then(crate::chatgpt::meaning) {
+            (kind, Some(hint))
+        } else if is_overflow(Some(status), code, &text) {
             (FailureKind::ContextTooLong, Some(OVERFLOW_HINT))
         } else if status == 413 {
             (FailureKind::InvalidRequest, Some(BODY_TOO_LARGE_HINT))
@@ -611,10 +613,12 @@ pub fn is_limit(error: &RuneError) -> bool {
 #[must_use]
 pub fn as_limit(error: RuneError) -> RuneError {
     let error = error.with_invariant(LIMIT);
-    let Some(wait) = error
-        .detail()
+    let detail = error.detail();
+    // The vendor asks not to take any delay for the time this one resets.
+    let unsaid = detail.provider_code.as_deref() == Some(crate::chatgpt::LIMIT_REACHED);
+    let Some(wait) = detail
         .retry_after_ms
-        .filter(|wait| *wait >= NAMED_RESET_MS)
+        .filter(|wait| *wait >= NAMED_RESET_MS && !unsaid)
     else {
         return error;
     };

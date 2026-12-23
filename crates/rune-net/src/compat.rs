@@ -1451,7 +1451,7 @@ pub fn explain(provider: &str, base_url: Option<&str>, model: &str) -> Resolutio
     // that spells only some levels.
     if model_traits.family == Family::Other {
         let named = match target.preset.as_str() {
-            "openai" => Some(RESPONSES_EFFORTS),
+            "openai" | crate::chatgpt::NAME => Some(RESPONSES_EFFORTS),
             "gemini" => Some(MINIMAL_TO_HIGH),
             _ => None,
         };

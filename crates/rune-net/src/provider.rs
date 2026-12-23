@@ -325,6 +325,13 @@ pub trait Provider: Send + Sync {
     /// Short name, used in diagnostics and in the model key.
     fn name(&self) -> &'static str;
 
+    /// Whose reasoning this is, recorded with an answer. Reasoning is sent back
+    /// only to where it came from, which for one dialect can be two places that
+    /// cannot read each other's.
+    fn reasoning_source(&self) -> &'static str {
+        self.name()
+    }
+
     /// Serializes a request body.
     fn build_request(&self, plan: &RequestPlan) -> Result<serde_json::Value>;
 
@@ -578,6 +585,9 @@ pub mod forwarding {
         fn name(&self) -> &'static str {
             "probe"
         }
+        fn reasoning_source(&self) -> &'static str {
+            "probe reasoning"
+        }
         fn build_request(&self, plan: &RequestPlan) -> Result<serde_json::Value> {
             Ok(serde_json::json!({ "probe": plan.model }))
         }
@@ -633,6 +643,7 @@ pub mod forwarding {
         let reducer = |reducer: Box<dyn StreamReducer>| format!("{:?}", reducer.finish().err());
         vec![
             ("name", provider.name().to_owned()),
+            ("reasoning_source", provider.reasoning_source().to_owned()),
             (
                 "build_request",
                 format!("{:?}", provider.build_request(&plan).ok()),
@@ -681,6 +692,9 @@ pub mod forwarding {
         impl Provider for Forgetful {
             fn name(&self) -> &'static str {
                 self.0.name()
+            }
+            fn reasoning_source(&self) -> &'static str {
+                self.0.reasoning_source()
             }
             fn build_request(&self, plan: &RequestPlan) -> Result<serde_json::Value> {
                 self.0.build_request(plan)
@@ -746,6 +760,7 @@ pub mod forwarding {
             assert_eq!(
                 unforwarded(|inner| Box::new(Same(inner))),
                 vec![
+                    "reasoning_source",
                     "completion_path",
                     "models_path",
                     "reducer_for",

@@ -7,6 +7,7 @@ pub mod anthropic;
 pub mod auth;
 pub mod catalog;
 pub mod chat_completions;
+pub mod chatgpt;
 pub mod compat;
 pub mod cost;
 pub mod error;
