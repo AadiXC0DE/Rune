@@ -76,6 +76,21 @@ impl Fixture {
         serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{output:?}"))
     }
 
+    /// Runs an interactive session on what is typed into it.
+    fn session(&self, typed: &str) -> Output {
+        let mut child = self
+            .command(&[])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("a session");
+        let mut input = child.stdin.take().expect("stdin");
+        input.write_all(typed.as_bytes()).expect("typed");
+        drop(input);
+        child.wait_with_output().expect("the session ends")
+    }
+
     /// The body of each request so far.
     fn sent(&self) -> Vec<Value> {
         self.provider
@@ -183,20 +198,7 @@ fn a_saved_session_goes_on_headless_with_the_bytes_it_was_sent() {
 #[test]
 fn a_session_from_the_terminal_goes_on_headless() {
     let fixture = Fixture::new(vec![Turn::text("Hello."), Turn::text("Still here.")]);
-    let mut child = fixture
-        .command(&[])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("a session");
-    child
-        .stdin
-        .take()
-        .expect("stdin")
-        .write_all(b"say hello\n")
-        .expect("prompt");
-    assert!(child.wait().expect("the session ends").success());
+    assert!(fixture.session("say hello\n").status.success());
     fixture.write("later.py", "def later():\n    pass\n");
 
     let result = fixture.json(&["ask", "--json", "--resume", "last", "are you there?"]);
@@ -204,6 +206,44 @@ fn a_session_from_the_terminal_goes_on_headless() {
     let sent = fixture.sent();
     assert_goes_on(&sent[0], &sent[1]);
     assert_eq!(fixture.sessions().len(), 1);
+}
+
+#[test]
+fn a_question_on_the_side_sees_the_conversation_and_leaves_no_trace() {
+    let fixture = Fixture::new(vec![
+        Turn::text("The answer is forty-two."),
+        Turn::text("You asked for the ANSWER-ON-THE-SIDE."),
+        Turn::text("Goodbye."),
+    ]);
+    let output = fixture.session("find the answer\n/btw what did I ask?\nsay goodbye\n");
+    assert!(output.status.success(), "{output:?}");
+    let shown = String::from_utf8_lossy(&output.stdout);
+    assert!(shown.contains("ANSWER-ON-THE-SIDE"), "{shown}");
+
+    let sent = fixture.sent();
+    assert_eq!(sent.len(), 3, "one request for the question");
+    // It opens with the whole conversation, answer included.
+    assert_goes_on(&sent[0], &sent[1]);
+    let asked = messages(&sent[1]);
+    assert!(asked[asked.len() - 2].to_string().contains("forty-two"));
+    let question = asked[asked.len() - 1].to_string();
+    assert!(question.contains("what did I ask?"), "{question}");
+    // Nothing of it is in the next request, nor in the session.
+    assert_goes_on(&sent[0], &sent[2]);
+    assert_eq!(
+        messages(&sent[2]).len(),
+        asked.len(),
+        "the prompt took the question's place"
+    );
+    let id = fixture.sessions().remove(0);
+    for text in [sent[2].to_string(), format!("{:?}", fixture.events(&id))] {
+        assert!(!text.contains("what did I ask?"), "{text}");
+        assert!(!text.contains("ANSWER-ON-THE-SIDE"), "{text}");
+    }
+    // It was paid for all the same.
+    let usage = fixture.run(&["usage", "--json"]);
+    let usage: Value = serde_json::from_slice(&usage.stdout).expect("usage");
+    assert!(usage.to_string().contains("\"requests\":3"), "{usage}");
 }
 
 #[test]

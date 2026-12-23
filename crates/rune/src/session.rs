@@ -44,6 +44,7 @@ use rune_tools::contract::{ExecutionContext, ToolOutput};
 use rune_tools::inventory;
 use rune_tools::registry::Registry;
 
+mod aside;
 mod model_picker;
 mod reconnect;
 mod setup;
@@ -770,6 +771,8 @@ struct SessionHost {
     /// Status row fields shown, highest priority first; `/statusline` changes it.
     statusline: Mutex<Vec<StatusField>>,
     questions: Arc<TerminalQuestions>,
+    /// The questions asked with `/btw`.
+    asides: Arc<aside::Asides>,
     /// The last request as it was sent, which a cache warming ping repeats.
     last_plan: Mutex<Option<rune_net::provider::RequestPlan>>,
     /// Ends cache warming when the session is no longer idle.
@@ -1136,6 +1139,7 @@ impl Host for SessionHost {
             self.record_context_estimate(done.after_tokens);
         }
         self.remember_plan(plan);
+        self.asides.remember(plan);
         Ok(())
     }
 
@@ -2554,8 +2558,6 @@ impl SessionHost {
 
     /// Adds requests to one model, of a turn or of a helper, to the session's
     /// totals and the usage ledger, and returns what they cost.
-    ///
-    /// A ledger write must never end a session, so a failure is only reported.
     ///
     /// A ledger write must never end a session, so a failure is only reported.
     fn charge(
@@ -5210,6 +5212,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         approval_hint: Mutex::new(None),
         grants: Mutex::new(Grants::new()),
         last_plan: Mutex::new(None),
+        asides: Arc::default(),
         warming: Arc::default(),
         warm_interval: crate::cache_warming::WARM_INTERVAL,
         pending_model: Mutex::new(None),
@@ -5894,6 +5897,21 @@ fn converse(live: Live) -> Result<Ended> {
                     Handled::CompactPreview => {
                         return preview_compaction(&host, &history, sink);
                     }
+                    Handled::Aside(None) => note(aside::USAGE.to_owned()),
+                    Handled::Aside(Some(question)) => {
+                        match aside::prepare(&host, Some(&history), &question) {
+                            Err(err) => note(error_note(&err)),
+                            Ok(asked) if reader.is_active() => {
+                                asked.send(&host.asides);
+                                note(aside::ASKING.to_owned());
+                            }
+                            Ok(asked) => {
+                                for entry in host.aside_entries(asked.ask()) {
+                                    note(format!("{}\n", entry.text));
+                                }
+                            }
+                        }
+                    }
                     Handled::Pin(constraint) => {
                         if let Some(constraint) = constraint {
                             let mut candidate = history.clone();
@@ -6347,6 +6365,7 @@ fn converse(live: Live) -> Result<Ended> {
                 // correcting a long turn and waiting it out.
                 host.transcript_history_len
                     .store(history.len(), std::sync::atomic::Ordering::Relaxed);
+                host.asides.forget();
                 let turn_number = {
                     let mut recorder = recorder
                         .lock()
@@ -7233,6 +7252,7 @@ const TURN_SAFE_COMMANDS: &[&str] = &[
     "network",
     "statusline",
     "theme",
+    "btw",
 ];
 
 /// What a slash command typed during a turn does.
@@ -7332,6 +7352,14 @@ fn turn_command(
                 lines.extend(task_list(host));
                 None
             }
+            Handled::Aside(None) => Some(aside::USAGE.to_owned()),
+            Handled::Aside(Some(question)) => Some(match aside::prepare(host, None, &question) {
+                Ok(asked) => {
+                    asked.send(&host.asides);
+                    aside::ASKING.to_owned()
+                }
+                Err(err) => error_note(&err),
+            }),
             Handled::Copy(_) if host.accessible => {
                 Some("accessible mode: copy the reply from terminal scrollback".to_owned())
             }
@@ -7456,6 +7484,9 @@ fn run_steerable<T: Send>(
         let polled = reader.poll_key(rune_term::shell::POLL_INTERVAL);
         reader.set_context(rune_term::keys::Context::Menu);
         let Some(key) = polled else {
+            if host.show_asides() {
+                host.draw_stream_with(reader.line(), reader.column());
+            }
             host.flush_frame();
             host.tick();
             if host.turn_elapsed() >= QUEUE_HINT_AFTER {
@@ -9688,6 +9719,7 @@ fn await_submission(
                 host.menu_room(),
             )
         };
+        host.show_asides();
         // The setup card takes the place under the prompt that no menu needs.
         let card = if rows.is_empty() {
             setup::card_rows(host)
@@ -9716,6 +9748,10 @@ fn await_submission(
         }
         // The first index build is drawn when it lands, without a key.
         if mention.as_ref().is_some_and(|menu| menu.matches.is_none()) {
+            wait = Some(wait.map_or(INDEX_POLL, |wait| wait.min(INDEX_POLL)));
+        }
+        // An answer on the side is printed when it lands.
+        if host.asides.pending() {
             wait = Some(wait.map_or(INDEX_POLL, |wait| wait.min(INDEX_POLL)));
         }
         // A draft change not yet saved is saved once its interval has passed,
@@ -14264,6 +14300,8 @@ enum Handled {
     /// Place this text in the composer for review, with the model the next
     /// turn runs on when the command names one.
     Expand { text: String, model: Option<String> },
+    /// Answer this question from the conversation without adding to it.
+    Aside(Option<String>),
     /// Forget every recorded prompt.
     ClearHistory,
     /// Send later turns to this model.
@@ -14863,6 +14901,9 @@ fn handle_command<W: std::io::Write>(
         )),
         "compact" if arguments.trim() == "preview" => Ok(Handled::CompactPreview),
         "compact" => Ok(Handled::Compact),
+        "btw" => Ok(Handled::Aside(
+            (!arguments.trim().is_empty()).then(|| arguments.trim().to_owned()),
+        )),
         "reload" => Ok(Handled::Reload),
         "context" => Ok(Handled::Context),
         "theme" => Ok(Handled::Theme(
@@ -25287,6 +25328,55 @@ mod tests {
     }
 
     #[test]
+    fn a_question_during_a_turn_joins_its_last_request() {
+        use crate::helper_usage::fixture::{answer_one, anthropic_reply};
+        let (port, body) = answer_one(anthropic_reply("It is forty-two.", "end_turn"));
+        let mut host = test_host();
+        host.dialect = Box::new(rune_net::anthropic::Anthropic);
+        host.permission_settings.provider = rune_core::config::Provider::Anthropic;
+        *lock_value(&host.endpoint) = Endpoint::new(format!("http://127.0.0.1:{port}"), "k");
+        let discovery = empty_commands();
+        let paths = Paths::resolve(Some("/tmp"), None, None, None, Some("/tmp/rune-state"));
+        let context = TurnCommands {
+            commands: &discovery,
+            provider: "anthropic",
+            endpoint: "e",
+            workspace: Utf8Path::new("/w"),
+            paths: &paths,
+        };
+        // Nothing has been sent, so there is nothing to join.
+        let early = turn_command(&host, &context, "btw", "why?");
+        assert!(early[0].contains("has not sent anything yet"), "{early:?}");
+        assert_eq!(turn_command(&host, &context, "btw", ""), [aside::USAGE]);
+
+        let mut history = History::new();
+        history.push_user("find the answer");
+        prepare_next(&host, &mut history);
+        assert_eq!(
+            turn_command(&host, &context, "btw", "why?"),
+            [aside::ASKING]
+        );
+        let body: serde_json::Value =
+            serde_json::from_str(&body.join().expect("one request")).expect("body");
+        let sent = body["messages"].to_string();
+        let asked = sent.find("why?").expect("the question");
+        assert!(
+            sent.find("find the answer").expect("the turn") < asked,
+            "{sent}"
+        );
+        assert_eq!(body["system"][0]["text"], "Be brief.");
+
+        let started = std::time::Instant::now();
+        while !host.show_asides() {
+            assert!(started.elapsed().as_secs() < 20, "no answer landed");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!host.asides.pending());
+        assert_eq!(history.len(), 1);
+        assert_eq!(lock_value(&host.totals).requests, 1, "it was not counted");
+    }
+
+    #[test]
     fn turn_safe_commands_are_recognised() {
         assert_eq!(turn_command_kind("status", false), TurnCommandKind::Run);
         assert_eq!(turn_command_kind("effort", false), TurnCommandKind::Run);
@@ -28413,6 +28503,7 @@ mod tests {
             statusline: Mutex::new(StatusField::ALL.to_vec()),
             questions,
             last_plan: Mutex::new(None),
+            asides: Arc::default(),
             warming: Arc::default(),
             warm_interval: std::time::Duration::from_millis(50),
             pending_model: Mutex::new(None),

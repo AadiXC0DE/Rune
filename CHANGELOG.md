@@ -60,6 +60,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
   and `--output-file` of `rune ask`, and still changes nothing.
 - Each entry of `tool_calls` in `rune ask --json` also has the call's `id`, its `target`
   with secrets masked, `duration_ms`, and the `exit_code` of a command.
+- `/btw <question>` in a session asks something on the side, also while a turn runs. The
+  answer sees the whole conversation and leaves nothing in it, for one short request that
+  reads the provider's cache.
 - `rune session delete <id>` removes one saved session. `--dry-run` only names it.
 - `verification` can be `unknown`: a command may have changed files that were not
   seen, because the workspace is not a git repository or is too large to compare.

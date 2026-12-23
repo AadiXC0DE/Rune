@@ -123,6 +123,11 @@ pub const BUILTINS: &[Builtin] = &[
         summary: "pin a user constraint across compaction, or list current pins",
     },
     Builtin {
+        name: "btw",
+        arguments: "<question>",
+        summary: "ask about the conversation on the side, leaving nothing in it",
+    },
+    Builtin {
         name: "undo",
         arguments: "[preview|confirm]",
         summary: "restore the files of the last turn that changed them, or preview it",

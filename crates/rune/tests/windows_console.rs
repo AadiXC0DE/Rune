@@ -260,6 +260,37 @@ fn a_streamed_answer_appears() {
 }
 
 #[test]
+fn a_question_on_the_side_is_answered_during_a_turn_and_between_turns() {
+    let aside = |matching: &str, answer: &str| Turn {
+        match_text: Some(matching.to_owned()),
+        ..Turn::text(answer)
+    };
+    let fixture = Fixture::new(vec![
+        // Long enough to ask in; asked later, the question is answered too.
+        Turn {
+            delay_ms: 3_000,
+            ..Turn::text("THE_TURN_IS_DONE")
+        },
+        aside("while it runs?", "ANSWERED_MEANWHILE"),
+        aside("and now?", "ANSWERED_AFTER"),
+    ]);
+    let mut console = fixture.spawn(&[], 100, 30);
+    expect_screen(&mut console, "session ");
+    submit(&mut console, "hello");
+    expect_screen(&mut console, "thinking");
+    submit(&mut console, "/btw while it runs?");
+    expect_screen(&mut console, "ANSWERED_MEANWHILE");
+    expect_screen(&mut console, "THE_TURN_IS_DONE");
+
+    submit(&mut console, "/btw and now?");
+    expect_screen(&mut console, "ANSWERED_AFTER");
+    // The prompt is free again.
+    console.write(b"next draft").expect("type");
+    expect_screen(&mut console, "> next draft");
+    assert_eq!(fixture.provider.request_count(), 3);
+}
+
+#[test]
 fn an_approval_can_be_answered() {
     let fixture = Fixture::new(vec![
         Turn::call(

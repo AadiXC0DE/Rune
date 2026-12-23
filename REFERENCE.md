@@ -1449,6 +1449,15 @@ requests in its reported usage and cost.
 A request the provider rejects as longer than the context window is compacted
 and sent again, at most twice per step and without using a provider attempt.
 
+`/btw <question>` asks something about the conversation without adding to it, such as
+what a function above does while the agent works on another. It is one request: the
+conversation as it was last sent, which the provider reads from its prompt cache, and
+the question, answered in a few sentences at low effort and without tools. The answer
+is printed when it arrives and you can go on typing meanwhile; during a turn it knows
+what the turn knew at its last request. Neither the question nor the answer is sent
+again or saved with the session. Its cost counts in `/cost`, `rune usage` and
+`/budget`.
+
 Use `/compact preview` to see the exact counts of conversation records that
 manual compaction would summarize and retain verbatim. Records are the current
 user, assistant, and tool-result turns, including an existing handoff summary;
