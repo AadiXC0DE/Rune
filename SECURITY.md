@@ -33,7 +33,8 @@ Everywhere:
 - A repository starting MCP servers, running hooks or adding allow rules
   without your approval. Project files are untrusted until you approve them,
   and a changed file needs approval again.
-- A model's request running without the permission mode or a rule allowing it.
+- A model's request running without the permission mode or a rule allowing it. The
+  mode `full-access` allows everything: in it no rule holds, not even a `deny` of yours.
   Text in a file, a page or a tool result cannot add a rule or change the mode.
 
 Commands also receive a minimal environment: the active provider's credential
