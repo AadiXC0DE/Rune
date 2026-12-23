@@ -2415,8 +2415,8 @@ the edit tools and `shell`, and works in a private copy of the project:
   its step limit brings nothing back either and says where its changes are.
 - A copy is removed once its changes are in the project or when there are none. One
   that a crash left behind is removed when the next copy is made, unless it holds
-  changes that were not brought back; delete such a folder yourself when you no longer
-  need it.
+  changes that were not brought back. `rune doctor` lists the folders that do; delete
+  one yourself when you no longer need it.
 
 #### Continuing a child
 

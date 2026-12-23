@@ -32,8 +32,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
   disturbing each other or you. Its changes come back together when it is done, count
   like any other edit and are taken back by undo. If the project changed the same
   files meanwhile, nothing is brought back and the result names the files and where the
-  child's version is. Without `write` a child still only reads. It needs a git
-  repository with a commit.
+  child's version is, and `rune doctor` lists what was left behind. Without `write` a
+  child still only reads. It needs a git repository with a commit.
 - An earlier subagent can be given another task with `continue: "child-1"`. It goes on
   from its whole conversation, and one whose changes could not be brought back works on
   in its copy, with the project's version of each file beside its own.

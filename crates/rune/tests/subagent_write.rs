@@ -686,6 +686,15 @@ fn a_run_that_ends_midway_stops_the_child_and_says_where_its_changes_are() {
         "{stderr}"
     );
     assert!(stderr.contains("two.txt"), "{stderr}");
+    // The report on the installation names it.
+    let doctor = project.rune("http://127.0.0.1:9/v1", &["doctor"], "");
+    let report = String::from_utf8_lossy(&doctor.stdout).into_owned();
+    let line = report
+        .lines()
+        .find(|line| line.contains("subagents left changes"))
+        .unwrap_or_else(|| panic!("{report}"));
+    let folder = kept[0].parent().and_then(Path::file_name).expect("folder");
+    assert!(line.contains(folder.to_str().expect("name")), "{line}");
     // Another child's copy does not take the kept one away.
     let run = project.ask(vec![
         start(&[("start", json!({"task": "BETA look", "write": true}))]),

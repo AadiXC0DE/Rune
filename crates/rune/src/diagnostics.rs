@@ -232,6 +232,9 @@ fn run_with(
     checks.push(checkpoints_check(crate::checkpoint::store_size(
         paths, workspace,
     )));
+    checks.extend(copies_check(
+        &rune_session::work_copy::Copies::new(paths).kept(),
+    ));
     checks.extend(mcp_checks(settings, paths, workspace));
     checks.extend(command_tool_checks(&crate::command_tools::load(
         settings, paths, workspace,
@@ -683,6 +686,23 @@ fn checkpoints_check(size: Option<u64>) -> Check {
             format!("checkpoint store for this workspace: {}", readable_size(bytes)),
         ),
     }
+}
+
+/// The copies subagents worked in whose changes are in no project; nothing when
+/// there are none.
+fn copies_check(kept: &[camino::Utf8PathBuf]) -> Option<Check> {
+    let paths = kept
+        .iter()
+        .map(|path| path.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    (!kept.is_empty()).then(|| {
+        Check::warn(
+            "copies",
+            format!("subagents left changes that were not brought back: {paths}"),
+        )
+        .with_hint("take over what you need, then delete the folder each lies in")
+    })
 }
 
 /// Every enabled MCP server, connected once: one line for the servers that
