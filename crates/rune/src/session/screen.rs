@@ -844,12 +844,12 @@ mod tests {
 
     use super::*;
     use crate::session::approval::{ApprovalRequest, collect_approval, draw_choice};
-    use crate::session::close_turn;
     use crate::session::composer::draw_prompt;
     use crate::session::questions::collect_questions;
     use crate::session::test_support::{
         SharedSink, end_frame_interval, fixture_question, test_host,
     };
+    use crate::session::turns::close_turn;
 
     #[test]
     fn progress_is_sent_only_to_supporting_terminals() {

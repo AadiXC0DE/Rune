@@ -328,7 +328,7 @@ mod tests {
             plain_rows(&host.pinned_plan(80)),
             ["[~] step 1", "[ ] step 2"]
         );
-        lock_value(&host.queued).push_back("later".to_owned().into());
+        lock_value(&host.lanes.queued).push_back("later".to_owned().into());
         let rows = plain_rows(&host.status_rows(None));
         let plan = rows
             .iter()

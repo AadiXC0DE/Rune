@@ -28,8 +28,9 @@ use super::prompt_search::{RecordedPrompts, search_prompt_history};
 use super::screen::{LiveSink, RowKind, sync_layout};
 use super::text::{RESET, styled};
 use super::turn_report::{Recovery, retry_on_enter};
+use super::turns::Queued;
 use super::viewer::{TranscriptScreen, view_transcript};
-use super::{Queued, SessionHost, lock_value, setup};
+use super::{SessionHost, lock_value, setup};
 
 /// What is typed at the idle prompt and not sent yet.
 #[derive(Default)]
@@ -889,7 +890,7 @@ mod tests {
     use crate::session::completing::command_candidates;
     use crate::session::screen::LockedSink;
     use crate::session::test_support::{SharedSink, capture_output, test_host};
-    use crate::session::{close_turn, lane_text};
+    use crate::session::turns::{close_turn, lane_text};
 
     #[test]
     fn accessible_sessions_offer_only_hints_that_apply_to_line_input() {

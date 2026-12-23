@@ -31,6 +31,7 @@ use super::questions::TerminalQuestions;
 use super::screen::{LiveSink, Screen};
 use super::status::SessionInfo;
 use super::stream::{ReasoningMode, Stream};
+use super::turns::Lanes;
 use super::undo::Undo;
 use super::warming::Warming;
 use super::{SessionHost, request_estimate, setup};
@@ -278,7 +279,7 @@ pub(super) fn test_host() -> SessionHost {
         subagent: None,
         cancellation: questions.cancellation.clone(),
         steering: SteeringQueue::new(4),
-        queued: Mutex::new(std::collections::VecDeque::new()),
+        lanes: Lanes::default(),
         model_ids: Mutex::new(Vec::new()),
         recent_models: Mutex::new(vec!["test".to_owned()]),
         last_failed: Mutex::new(None),
@@ -288,7 +289,6 @@ pub(super) fn test_host() -> SessionHost {
         files: crate::file_index::SharedIndex::default(),
         touched: Mutex::new(std::collections::BTreeSet::new()),
         drafts: Drafts::default(),
-        pending_steer: Mutex::new(Vec::new()),
         events: Arc::new(Mutex::new(Vec::new())),
         goal_judge: std::sync::atomic::AtomicBool::new(false),
         provider_retry: Mutex::new(None),

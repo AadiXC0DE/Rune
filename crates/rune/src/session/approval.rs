@@ -1303,7 +1303,8 @@ mod tests {
         host.review.begin_turn("first");
         host.decide("shell", Some("touch a"));
         for text in ["taken in", "still waiting"] {
-            host.pending_steer
+            host.lanes
+                .steered
                 .lock()
                 .expect("lock")
                 .push(text.to_owned());

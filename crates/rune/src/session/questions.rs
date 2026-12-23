@@ -10,9 +10,10 @@ use rune_term::transcript;
 use rune_tools::ask_user::{Answer, Answerer, Question, Unavailable};
 use rune_tools::contract::ExecutionContext;
 
+use super::SessionHost;
 use super::approval::{APPROVAL_QUARANTINE, draw_choice};
 use super::screen::RowKind;
-use super::{SessionHost, set_typed_aside};
+use super::turns::set_typed_aside;
 
 /// A tool worker hands questions to the thread that owns terminal input.
 #[derive(Debug)]

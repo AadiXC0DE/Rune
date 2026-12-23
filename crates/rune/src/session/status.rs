@@ -143,7 +143,7 @@ impl SessionHost {
             fields: Some(lock_value(&self.statusline).clone()),
             branch: lock_value(&self.branch).clone(),
             effort: (effort != Effort::Auto).then(|| effort.to_string()),
-            queued: lock_value(&self.queued).len(),
+            queued: lock_value(&self.lanes.queued).len(),
             net: self.network.load(std::sync::atomic::Ordering::Relaxed) && !offline,
             mcp: self.mcp.as_ref().map(|client| client.server_count()),
             tasks: self.background_tasks().len(),
