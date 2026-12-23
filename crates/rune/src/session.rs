@@ -6077,7 +6077,7 @@ fn converse(live: Live) -> Result<Ended> {
                                 crate::overview::waiting_first(&mut rows);
                                 let now = crate::overview::now_ms();
                                 note(crate::overview::render(&rows, false, None, now));
-                                note(RESUME_USAGE.to_owned());
+                                note(format!("\n{RESUME_USAGE}"));
                                 None
                             }
                             None => {

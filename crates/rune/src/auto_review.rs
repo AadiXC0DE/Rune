@@ -538,7 +538,7 @@ pub fn foresee(
         },
         (Line::Runs { .. }, Some(files)) if files.is_empty() => Foreseen {
             settled: "runs_with_checkpoint",
-            reason: "destroys nothing: runs without asking once the turn has a checkpoint, and                      is put to the safety reviewer otherwise"
+            reason: "destroys nothing: runs without asking once the turn has a checkpoint, and is put to the safety reviewer otherwise"
                 .to_owned(),
         },
         (Line::Runs { .. }, Some(files)) => {

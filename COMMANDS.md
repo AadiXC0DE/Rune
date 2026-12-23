@@ -66,6 +66,7 @@ Run one bounded turn without an interactive session
 Exit status:
   0    the model finished (stop_reason end_turn)
   1    the run failed: provider_error, refused, content_filter, stalled, or an error before the first request
+  2    a user_prompt hook blocked the prompt
   3    a limit ended the run and its output is usable: max_model_turns, max_output_tokens, time_limit, spend_limit, objective_token_budget
   4    the answer does not match --output-schema
   130  interrupted by SIGINT
@@ -213,7 +214,7 @@ Aliases:
 
 ## Account and configuration
 
-### `rune auth [status | logout [brave|tavily]] [--json]`
+### `rune auth [status | logout [chatgpt|brave|tavily]] [--json]`
 
 Show or manage stored credentials
 

@@ -904,7 +904,7 @@ impl Client {
                         entry.config.name
                     ),
                 )
-                .with_hint("raise restart_limit to allow another reconnect")
+                .with_hint("raise mcp_restart_limit to allow another reconnect")
             } else {
                 RuneError::new(
                     ErrorCode::TransportFailure,

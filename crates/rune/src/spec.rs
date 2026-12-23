@@ -578,7 +578,7 @@ pub const ACCOUNT: &[CommandSpec] = &[
             "Same as `rune auth`; without an action, shows connection status. Use `rune auth logout` to remove the stored credential.",
         )],
         summary: "Show or manage stored credentials",
-        usage: "rune auth [status | logout [brave|tavily]] [--json]",
+        usage: "rune auth [status | logout [chatgpt|brave|tavily]] [--json]",
         flags: &[flag("--json", "Emit JSON.")],
         requirements: Requirements::CONFIG,
         supports_json: true,
@@ -921,6 +921,7 @@ pub fn notes(name: &str) -> &'static str {
 Exit status:
   0    the model finished (stop_reason end_turn)
   1    the run failed: provider_error, refused, content_filter, stalled, or an error before the first request
+  2    a user_prompt hook blocked the prompt
   3    a limit ended the run and its output is usable: max_model_turns, max_output_tokens, time_limit, spend_limit, objective_token_budget
   4    the answer does not match --output-schema
   130  interrupted by SIGINT

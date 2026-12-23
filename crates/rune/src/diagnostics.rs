@@ -347,7 +347,11 @@ pub fn catalogue() -> Vec<(&'static str, &'static str, &'static str)> {
             "command tools and the file each is defined in",
             "fix the named definition or run rune projects approve",
         ),
-        ("shell", "the shell commands run through", "set SHELL"),
+        (
+            "shell",
+            "the shell commands run through",
+            "set the shell setting",
+        ),
         ("disk", "free space where sessions are kept", "free space"),
         (
             "proxy",

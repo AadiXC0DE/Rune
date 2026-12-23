@@ -2625,7 +2625,7 @@ fn run_upgrade(settings: &Settings, launch: &Launch, output: &OutputFlags) -> Re
     }
     let Some(source) = launch.flag("--from") else {
         return Err(RuneError::missing_field("from")
-            .with_hint("name the artifact to install, as `--from <path>` or `--from <url>`"));
+            .with_hint("name the artifact to install, as `--from <path>`; `rune upgrade` alone downloads the latest release"));
     };
     let Some(checksum) = launch.flag("--checksum") else {
         return Err(RuneError::missing_field("checksum")

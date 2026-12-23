@@ -199,9 +199,11 @@ Idle prompt and menus:
   Esc           close a path menu first; otherwise clear the idle draft
 
 Permission and question menus:
+{}
   Up / Down     select an option without editing the draft
   Enter         confirm the selected option
-  Esc / Ctrl-C / Ctrl-D  cancel the turn, preserving the draft and caret
+  Esc           cancel the turn at a question; at a permission it denies
+  Ctrl-C / Ctrl-D  cancel the turn, preserving the draft and caret
 
 Interrupting:
   Esc           with an empty draft, stop the running turn now;
@@ -226,6 +228,7 @@ Paste:
   are removed. Terminals without bracketed paste send ordinary keys.{}",
         rows(&[Context::Editor]),
         rows(&[Context::Turn]),
+        rows(&[Context::Approval]),
         crate::shell::ESCAPE_CANCEL_WINDOW.as_millis(),
         rows(&[Context::Viewer]),
         WINDOWS_QUIRKS,

@@ -2902,7 +2902,7 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
             "shell",
             command,
             Some(
-                "Run this command outside the sandbox? It can then change and delete any                  file of yours. This covers this one command.",
+                "Run this command outside the sandbox? It can then change and delete any file of yours. This covers this one command.",
             ),
             false,
         )

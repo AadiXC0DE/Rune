@@ -13,7 +13,7 @@ pub fn render_top_level() -> String {
     let mut out = String::new();
     out.push_str("rune: a tiny, native coding agent harness\n\n");
     out.push_str("Usage:\n  rune [global flags] [command] [flags] [arguments]\n\n");
-    out.push_str("Run `rune` with no command to start an interactive session, `rune \"<prompt>\"` to\nstart one with a prompt, or `rune -p \"<prompt>\"` to print one answer.\n\n");
+    out.push_str("Run `rune` with no command to start an interactive session, `rune \"<prompt>\"` to\nstart one with a prompt, or `rune -p \"<prompt>\"` to print one answer. `rune -c`\ncontinues the latest session of this folder and `rune -r` lists them to choose from.\n\n");
 
     for (group, specs) in spec::GROUPS {
         out.push_str(group);
