@@ -1,8 +1,8 @@
-"""Tests for the soak's analysis and its scripted endpoint; no rune run."""
+"""Tests for the soak: its analysis, its script, and a short run when there is a binary."""
 
 from __future__ import annotations
 
-import json
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -40,31 +40,28 @@ class Analysis(unittest.TestCase):
         self.assertTrue(any("peak" in failure for failure in report["failures"]), report)
 
 
-class Endpoint(unittest.TestCase):
-    def setUp(self):
-        self.endpoint = soak.Endpoint(steps=2, lines=100)
+class Script(unittest.TestCase):
+    def test_reads_and_commands_until_the_steps_are_done(self):
+        script = soak.script(steps=5, lines=100)
+        calls = [script(step) for step in range(1, 7)]
+        self.assertEqual([call and call[0] for call in calls],
+                         ["read_file"] * 4 + ["shell"] + [None])
 
-    def tearDown(self):
-        self.endpoint.close()
 
-    def frames(self, text):
-        return [json.loads(line[6:]) for line in text.splitlines()
-                if line.startswith("data: {")]
-
-    def test_steps_then_an_answer_and_summaries_on_request(self):
-        tools = {"tools": [{"type": "function"}], "messages": [{"role": "user", "content": "go"}]}
-        first = self.frames(self.endpoint.answer(tools, 400))
-        self.assertIn("tool_calls", first[1]["choices"][0]["delta"])
-        summary = self.frames(self.endpoint.answer(
-            {"tools": [{}], "messages": [{"role": "user", "content":
-             "Write a checkpoint of the conversation above. Use exactly these headings"}]}, 400))
-        text = summary[1]["choices"][0]["delta"]["content"]
-        self.assertGreaterEqual(len(text), 200)
-        self.assertIn("## Next steps", text)
-        self.assertEqual(self.endpoint.summaries, 1)
-        self.endpoint.answer(tools, 400)
-        done = self.frames(self.endpoint.answer(tools, 400))
-        self.assertEqual(done[1]["choices"][0]["delta"]["content"], "Done.")
+class ShortSoak(unittest.TestCase):
+    def test_two_hundred_steps_with_compaction(self):
+        """The soak itself, short: a change to how Rune asks for a summary must show here."""
+        if not Path(soak.binary()).is_file():
+            if os.environ.get("RUNE_BENCH_REQUIRED"):
+                self.fail("no rune binary at %s" % soak.binary())
+            self.skipTest("no rune binary at %s" % soak.binary())
+        report = soak.run(steps=200, window=32000, timeout=900.0)
+        # So short a run is still warming up, so its slope says nothing: only the peak is held.
+        failures = [text for text in report["failures"] if "grew" not in text]
+        self.assertEqual(failures, [], report.get("error"))
+        self.assertEqual((report["exit_code"], report["requests"]), (0, 201))
+        self.assertGreaterEqual(report["compactions"], 1)
+        self.assertEqual(report["summaries"], report["compactions"])
 
 
 if __name__ == "__main__":

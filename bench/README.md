@@ -133,7 +133,7 @@ Fields of `task.json`:
 | `kind` | no | What sort of work it is, for example `fix` or `implement` | none |
 | `prompt` | yes | What the agent is asked to do | none |
 | `verify` | yes | Command whose exit 0 is a pass | none |
-| `protected` | no | Paths restored from `repo/` before verifying; edits are detected | none |
+| `protected` | no | Paths restored from `repo/` before verifying; a run that removed or changed a line there, or added or removed a file, fails | none |
 | `timeoutMs` | no | Agent time limit in milliseconds | 600000 |
 | `tests` | no | Directory in the task whose entries are copied into the workspace just before verify | none |
 | `setup` | no | Shell command run in the workspace before the starting commit and before the agent starts, so its changes are never counted as the agent's; a failure fails the run | none |
@@ -179,6 +179,10 @@ as a file on Node 22 and fails before any test runs.
 
 `python3 bench/kit/run.py` runs any set of harnesses over these tasks behind a metering proxy and
 judges them with hidden tests. See `bench/kit/README.md` for the commands and the result format.
+
+There are no published results of such a round. We wrote these tasks, their solutions are in this
+repository, and some were run while Rune was being tuned, so a number from them says something
+about these tasks and not which harness is better. A report of the kit says so itself.
 
 ## Numbers without a model
 
@@ -226,9 +230,13 @@ the harness overhead between steps (from a step's last `tool_result` to the next
 
 ## Memory over a long run
 
-`python3 bench/soak/soak.py --steps 2000 --window 32000` runs one long `rune ask` turn against a
-scripted endpoint: each step reads a slice of a large file or runs a command with a large output,
-and the small window makes the run compact again and again. The resident memory of the rune
-process is sampled twice a second (on Linux, macOS and Windows), and the report gives the peak,
-the growth per thousand steps over the second half, and a verdict against a 64 MiB peak and a
-2 MiB per thousand steps slope. `--out FILE` keeps the full report with the sampled series.
+`python3 bench/soak/soak.py --steps 2000 --window 32000` runs one long `rune ask` turn against the
+scripted model of `nomodel.py`: each step reads a slice of a large file or runs a command with a
+large output, and the small window makes the run compact again and again. The resident memory of
+the rune process is sampled twice a second (on Linux, macOS and Windows), and the report gives the
+peak, the growth per thousand steps over the second half, and a verdict against a 64 MiB peak and
+a 2 MiB per thousand steps slope. `--out FILE` keeps the full report with the sampled series.
+
+The verdict is a fail at present: over 2,000 steps memory grows by 11 to 12 MiB per thousand
+steps in a single turn, steadily, to a peak of 36 MiB on Linux (release build) and 42 MiB on Windows (development build). The tests
+run 200 steps, which show that the run still compacts and ends, and hold the peak only.

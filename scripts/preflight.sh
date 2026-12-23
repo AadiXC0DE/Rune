@@ -48,9 +48,6 @@ step "every host in source is listed on the network page"
 "$python" -m unittest discover -s scripts -p 'test_check_network_hosts.py'
 "$python" scripts/check_network_hosts.py
 
-step "soak analysis"
-"$python" -m unittest discover -s bench/soak -p 'test_*.py'
-
 step "notification hook example"
 "$python" -m unittest discover -s examples/hooks -p 'test_*.py'
 
@@ -70,8 +67,9 @@ if [[ "${1:-}" != "--quick" ]]; then
     step "harness overhead between steps (against the debug binary)"
     "$python" -m unittest discover -s bench/overhead -p 'test_*.py'
 
-    step "sizes and restore without a model (against the debug binary)"
+    step "sizes, restore and a short soak without a model (against the debug binary)"
     "$python" -m unittest discover -s bench -p 'test_nomodel.py'
+    "$python" -m unittest discover -s bench/soak -p 'test_*.py'
 
     if command -v node >/dev/null 2>&1; then
         step "node session tests (against the same debug binary)"

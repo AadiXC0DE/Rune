@@ -104,7 +104,7 @@ jobs:
             cargo test --workspace --no-fail-fast
           fi
 
-      - name: Measure bytes and a restore without a model
+      - name: Measure bytes, a restore and a short soak without a model
         shell: bash
         env:
           # The tests above built it: a missing binary is a failure, not a skip.
@@ -113,6 +113,7 @@ jobs:
           python=python3
           python3 -c '' 2>/dev/null || python=python
           "$python" -m unittest discover -s bench -p 'test_nomodel.py'
+          "$python" -m unittest discover -s bench/soak -p 'test_*.py'
 
       # A pull request reads this one; what it would save itself nobody reads.
       - name: Save the build cache
@@ -345,7 +346,7 @@ jobs:
             cargo test --workspace --no-fail-fast
           fi
 
-      - name: Measure bytes and a restore without a model
+      - name: Measure bytes, a restore and a short soak without a model
         shell: bash
         env:
           # The tests above built it: a missing binary is a failure, not a skip.
@@ -354,6 +355,7 @@ jobs:
           python=python3
           python3 -c '' 2>/dev/null || python=python
           "$python" -m unittest discover -s bench -p 'test_nomodel.py'
+          "$python" -m unittest discover -s bench/soak -p 'test_*.py'
 
       - name: Test the PowerShell installer against a local release
         if: runner.os == 'Windows'
