@@ -972,6 +972,7 @@ dependencies = [
  "rune-exec",
  "rune-net",
  "rune-policy",
+ "rune-sdk",
  "rune-session",
  "rune-term",
  "rune-testkit",

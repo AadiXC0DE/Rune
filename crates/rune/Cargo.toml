@@ -41,6 +41,8 @@ regex.workspace = true
 signal-hook.workspace = true
 
 [dev-dependencies]
+# Runs the same conversation as the binary does, to compare what they send.
+rune-sdk.workspace = true
 tempfile.workspace = true
 rune-testkit.workspace = true
 
