@@ -913,6 +913,14 @@ pub fn stream_completion_encoded(
         check_request_timeout(started, timeouts.total)?;
         let sanitized = redact::redact(&text);
         let mut error = NetError::classify_status(response.status, &sanitized);
+        let retry_after = retry_after.or_else(|| {
+            let limited = matches!(
+                error.kind(),
+                FailureKind::RateLimited | FailureKind::QuotaExceeded | FailureKind::PlanInactive
+            );
+            let body = limited.then(|| serde_json::from_str(&text).ok())??;
+            crate::error::reset_in(&body, now_timestamp())
+        });
         if error.hint().is_none() {
             error = error.with_hint(format!(
                 "provider `{}` rejected the request",

@@ -663,6 +663,9 @@ impl Host for ChildHost<'_> {
     ) -> Option<u64> {
         self.parent.step_cost(provider, model, usage)
     }
+    fn other_providers(&self) -> Vec<String> {
+        self.parent.other_providers()
+    }
     fn model(&self) -> String {
         self.model.clone()
     }
@@ -930,6 +933,7 @@ mod tests {
             record_child_usage,
             check_spending,
             step_cost,
+            other_providers,
             pre_tool_outcome,
             post_tool_effect,
             retry_policy,

@@ -118,6 +118,7 @@ impl Host for Reader<'_> {
         step_results,
         record_child_usage,
         check_spending,
+        other_providers,
         pre_tool_outcome,
         post_tool_effect,
         retry_policy,

@@ -278,6 +278,7 @@ impl Host for TestHost {
         record_child_usage,
         check_spending,
         step_cost,
+        other_providers,
         provider_head_timeout_ms,
         conversation
     );

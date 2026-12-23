@@ -89,6 +89,12 @@ impl Connections {
         &self.used
     }
 
+    /// Whether a provider was connected before.
+    #[must_use]
+    pub fn has(&self, provider: &str) -> bool {
+        self.providers.contains_key(provider)
+    }
+
     /// The models a provider listed the last time it answered.
     #[must_use]
     pub fn models(&self, provider: &str) -> &[ModelMetadata] {
@@ -132,6 +138,74 @@ impl Connections {
                 usable.then_some(target)
             })
             .collect()
+    }
+}
+
+/// Another provider that can be used right now.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Other {
+    /// Its settings key.
+    pub provider: String,
+    /// The model to go on with there, when one is known.
+    pub model: Option<String>,
+}
+
+/// The connected providers besides the one in use, the one used last first.
+#[must_use]
+pub fn elsewhere(settings: &Settings, paths: &Paths) -> Vec<Other> {
+    let known = Connections::load(paths);
+    let last = |provider: &str| known.used.iter().position(|used| used.provider == provider);
+    let mut others: Vec<Other> = known
+        .others(settings, paths)
+        .into_iter()
+        .map(|target| {
+            let provider = provider_key(&target.provider);
+            let model = last(&provider)
+                .and_then(|at| known.used.get(at))
+                .map(|used| used.model.clone())
+                .or_else(|| {
+                    let model = settings.configured_models.get(&provider)?;
+                    Some(model.id().to_owned())
+                })
+                .or_else(|| {
+                    let entry = rune_net::providers::lookup(&provider)?;
+                    entry.default_model.map(str::to_owned)
+                })
+                .or_else(|| {
+                    known
+                        .models(&provider)
+                        .first()
+                        .map(|model| model.id.clone())
+                });
+            Other { provider, model }
+        })
+        .collect();
+    others.sort_by_key(|other| last(&other.provider).unwrap_or(usize::MAX));
+    others
+}
+
+/// Names one of several: `a`, `a or b`, `a, b or c`.
+#[must_use]
+pub fn either(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [only] => only.clone(),
+        [first @ .., last] => format!("{} or {last}", first.join(", ")),
+    }
+}
+
+/// Points settings that were just switched to another provider by name at the
+/// place it was connected at before. The name alone finds only the providers
+/// Rune ships with.
+pub fn reach(settings: &mut Settings, paths: &Paths) {
+    let mut known = Connections::load(paths).providers;
+    let Some(known) = known.remove(&provider_key(&settings.provider)) else {
+        return;
+    };
+    if settings.base_url.is_none() && known.base_url.is_some() {
+        settings.base_url = known.base_url;
+        settings.api_key_env = known.api_key_env;
+        settings.anonymous = known.anonymous;
     }
 }
 

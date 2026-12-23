@@ -383,12 +383,16 @@ pub fn stream_failure(error: &serde_json::Value, fallback: &str) -> RuneError {
         .and_then(serde_json::Value::as_str)
         .or_else(|| error.as_str())
         .unwrap_or(fallback);
-    if is_transient_failure(error) {
-        return RuneError::new(ErrorCode::RequestRejected, message.to_owned());
-    }
     let code = ["code", "type"]
         .iter()
         .find_map(|key| error.get(*key).and_then(serde_json::Value::as_str));
+    // Read first: a limit that is used up is often named as a rate limit too.
+    if let Some(limit) = crate::error::limit_in_stream(error, code, message) {
+        return limit.to_rune_error();
+    }
+    if is_transient_failure(error) {
+        return RuneError::new(ErrorCode::RequestRejected, message.to_owned());
+    }
     if crate::error::is_overflow(None, code, message) {
         return RuneError::new(ErrorCode::TooLarge, message.to_owned())
             .with_provider_code("context_overflow");
@@ -510,6 +514,21 @@ mod tests {
         let merged = first.merge_max(second);
         assert_eq!(merged.input_tokens, Some(150));
         assert_eq!(merged.output_tokens, Some(10));
+    }
+
+    #[test]
+    fn a_limit_named_inside_a_stream_is_not_taken_for_a_short_one() {
+        let limit = stream_failure(
+            &serde_json::json!({"type": "rate_limit_error", "message": "Usage limit reached"}),
+            "failed",
+        );
+        assert!(crate::error::is_limit(&limit), "{limit}");
+        assert_eq!(limit.message(), "Usage limit reached");
+        let short = stream_failure(
+            &serde_json::json!({"type": "rate_limit_error", "message": "Slow down"}),
+            "failed",
+        );
+        assert_eq!(short.code(), ErrorCode::RequestRejected);
     }
 
     #[test]

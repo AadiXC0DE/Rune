@@ -34,9 +34,14 @@ pub(super) struct Destination {
 }
 
 impl Destination {
-    /// The model the session goes on with.
-    pub(super) fn model(&self) -> &str {
-        &self.config.settings.model
+    /// The model the session goes on with, and where.
+    pub(super) fn name(&self) -> String {
+        let settings = &self.config.settings;
+        format!(
+            "{} on {}",
+            settings.model,
+            rune_core::config::provider_key(&settings.provider)
+        )
     }
 
     /// Adds a line to what is said on arrival.

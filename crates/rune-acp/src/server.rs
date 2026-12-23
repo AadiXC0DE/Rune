@@ -1766,9 +1766,30 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
             server.absorb(&session, history, rules);
             server.retire_tools(&session);
             server.note(format_args!("the turn failed: {err}"));
+            if rune_net::error::is_limit(&err) {
+                host.say(&limit_words(&err, &host.other_providers()));
+            }
             Message::Response(Response::failed(Some(queued.id), RpcError::from_rune(&err)))
         }
     }
+}
+
+/// Says that a limit of the provider's account is reached, and where the
+/// conversation can go on. It goes nowhere by itself: that is the user's to
+/// choose, in the list their editor shows.
+fn limit_words(err: &RuneError, others: &[String]) -> String {
+    let mut said = err.message().to_owned();
+    if let Some(hint) = err.hint() {
+        said = format!("{said}\n\n{hint}");
+    }
+    if !others.is_empty() {
+        said = format!(
+            "{said}\n\nThis conversation can go on at another connected provider ({}): choose one \
+             of its models in the model list, then send \"go on\".",
+            others.join(", ")
+        );
+    }
+    said
 }
 
 /// Returns the protocol stop reason for a turn outcome.
@@ -2137,6 +2158,16 @@ impl<W: Write + Send + 'static> TurnHost<W> {
             &self.session,
             "agent_thought_chunk",
             &format!("{text}\n\n"),
+        )));
+    }
+
+    /// Tells the user something the turn ends on, apart from what the model said.
+    fn say(&self, text: &str) {
+        let gap = if self.saved().response { "\n\n" } else { "" };
+        self.server.send(&Message::Notification(message_chunk(
+            &self.session,
+            "agent_message_chunk",
+            &format!("{gap}{text}"),
         )));
     }
 
@@ -2623,6 +2654,18 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
 
     fn compaction_abandoned(&self, usage: &Usage, by: Option<&Earlier>) {
         self.count_summary(usage, by);
+    }
+
+    fn other_providers(&self) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for choice in self.setup.extras.iter().flat_map(|extras| extras.models()) {
+            if Some(&choice.provider) != self.setup.provider.as_ref()
+                && !names.contains(&choice.provider)
+            {
+                names.push(choice.provider);
+            }
+        }
+        names
     }
 
     fn step_cost(&self, provider: Option<&str>, model: &str, usage: &Usage) -> Option<u64> {

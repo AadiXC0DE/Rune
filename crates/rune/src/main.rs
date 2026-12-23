@@ -43,6 +43,7 @@ mod hooks;
 mod html_export;
 mod install;
 mod keys_file;
+mod limit_reached;
 mod live_prompt;
 mod mcp;
 mod mcp_edit;
@@ -210,7 +211,8 @@ fn check_flag_values(launch: &Launch, settings: &Settings, paths: &Paths) -> Res
         let known = provider == settings.provider
             || rune_net::providers::lookup(name).is_some()
             || settings.providers.contains_key(&key)
-            || settings.configured_models.contains_key(&key);
+            || settings.configured_models.contains_key(&key)
+            || connections::Connections::load(paths).has(&key);
         if !known {
             return Err(connect_flow::unknown_provider(name));
         }
@@ -263,7 +265,11 @@ fn apply_flags(
     workspace: &Utf8Path,
     settings: &mut Settings,
 ) -> Result<()> {
+    let before = settings.provider.clone();
     cli::apply_to_settings(launch, settings);
+    if settings.provider != before {
+        connections::reach(settings, paths);
+    }
     apply_limit_overrides(launch, settings)?;
     if takes_agent(launch.command) {
         agent_profiles::apply_launch(launch, paths, workspace, settings)?;

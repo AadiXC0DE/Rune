@@ -524,6 +524,7 @@ impl Host for RoundTripHost {
         record_child_usage,
         check_spending,
         step_cost,
+        other_providers,
         pre_tool_outcome,
         post_tool_effect,
         tool_attachments,

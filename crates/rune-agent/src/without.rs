@@ -147,6 +147,11 @@ macro_rules! host_without {
             None
         }
     };
+    (@ other_providers) => {
+        fn other_providers(&self) -> Vec<String> {
+            Vec::new()
+        }
+    };
     (@ pre_tool_outcome) => {
         fn pre_tool_outcome(&self, _call: &$crate::turn::PreparedCall) -> $crate::without::Result<$crate::turn::PreToolOutcome> {
             Ok($crate::turn::PreToolOutcome::Allow)

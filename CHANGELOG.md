@@ -6,6 +6,11 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Added
 
+- When a plan or usage limit is reached or credit is gone, the terminal says when the
+  limit resets, if the provider did, opens the model list on your other connected
+  providers and asks before it sends the same request there. `rune ask` names the command
+  that goes on with the conversation, and an editor session points at its model list.
+  A short rate limit is still waited out.
 - A sandbox for commands on Windows, for those who choose it: with
   `sandbox = "windows"` a mistaken command cannot write or delete outside the
   project, read credentials or, unless allowed, use the network. It needs a recent
@@ -212,6 +217,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - In `auto` mode the safety reviewer sees what you wrote in the last few turns as well, as
   background and not as permission. It held ordinary steps such as running a test when the
   latest message was about something else, or only said to go on.
+- `--provider` with the name of a provider connected at an address of its own goes to
+  that address with its key. It used to know only the providers Rune ships with.
+- `rune ask` prints what helps after a run that failed part way, not only what failed.
 - Some models charge more once a prompt passes a size, five times as much over 100,000
   tokens for one of them. Rune showed the ordinary price, and `--max-cost` and
   `session_spend_cents` stopped late. Each request is now priced by its own size, in

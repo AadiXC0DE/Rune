@@ -122,6 +122,8 @@ struct Models {
     used: Vec<Used>,
     /// The model in use, which the first provider serves.
     current: String,
+    /// Whether the models of the other providers are shown first.
+    elsewhere: bool,
     /// Its window and prices as the session has them.
     current_window: Option<u64>,
     current_prices: Option<rune_net::models_dev::Prices>,
@@ -159,6 +161,7 @@ impl Models {
             sources,
             used: connections.used().to_vec(),
             current: host.model_name(),
+            elsewhere: false,
             current_window: (window > 0).then_some(window),
             current_prices: host.prices.prices(host.provider_name(), &host.model_name()),
         }
@@ -219,6 +222,10 @@ impl Models {
             for model in &source.models {
                 add(at, &model.id);
             }
+        }
+        if self.elsewhere {
+            // The sort keeps the order within both halves.
+            rows.sort_by_key(|row| matches!(row, Row::Model { source: 0, .. }));
         }
         if nothing {
             rows.insert(0, Row::Empty);
@@ -415,14 +422,16 @@ pub(super) enum Picked {
 /// Lets the user pick a model from every connected provider.
 ///
 /// A choice is applied to this session and written to the configuration, so the
-/// next one starts on it.
+/// next one starts on it. With `elsewhere` the other providers come first.
 pub(super) fn choose(
     reader: &mut rune_term::input::KeyReader,
     host: &SessionHost,
     out: &LiveSink,
     config: &Standing,
+    elsewhere: bool,
 ) -> Result<Picked> {
     let mut models = Models::known(host, config);
+    models.elsewhere = elsewhere;
     let (send, answers) = mpsc::channel();
     for (at, source) in models.sources.iter_mut().enumerate() {
         if source.state != State::Asked {
@@ -893,6 +902,7 @@ mod tests {
             current: current.to_owned(),
             current_window: None,
             current_prices: None,
+            elsewhere: false,
         }
     }
 

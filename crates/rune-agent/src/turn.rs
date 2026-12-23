@@ -565,6 +565,11 @@ pub trait Host {
     /// so a run killed later still has every step it completed.
     fn step_results(&self, results: &[CallResult]);
 
+    /// The other providers the user could go on with right now, by name. When a
+    /// limit of the one in use lasts longer than a turn waits at once and there
+    /// is another, the turn ends and says so instead of waiting it out.
+    fn other_providers(&self) -> Vec<String>;
+
     /// Records delegated provider usage without adding child conversation events.
     fn record_child_usage(&self, model: &str, usage: &Usage);
 
@@ -2443,13 +2448,25 @@ fn stream_with_retry(
                     return Err(err.to_rune_error().with_hint(OVERFLOW_HINT));
                 }
                 let delay = match retry_policy.decide(&mut retry_state, &err) {
+                    Decision::Wait(delay)
+                        if retry::outlasts(&err, delay) && !host.other_providers().is_empty() =>
+                    {
+                        return Err(rune_net::error::as_limit(err.to_rune_error()));
+                    }
                     Decision::Wait(delay) => delay,
                     Decision::Stop => return Err(err.to_rune_error()),
                     Decision::TooLong(requested) => {
                         let seconds = requested.as_millis().div_ceil(1000);
-                        return Err(err.to_rune_error().with_hint(format!(
+                        let hint = format!(
                             "the provider asked to wait {seconds} s, longer than this run allows"
-                        )));
+                        );
+                        let failed = err.to_rune_error();
+                        return Err(if retry::outlasts(&err, retry::LASTING) {
+                            rune_net::error::as_limit(failed)
+                        } else {
+                            failed
+                        }
+                        .with_hint(hint));
                     }
                 };
                 check_objective_budget(host)?;

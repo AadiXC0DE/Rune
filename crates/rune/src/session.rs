@@ -47,6 +47,7 @@ use rune_tools::inventory;
 use rune_tools::registry::Registry;
 
 mod aside;
+mod go_on;
 mod model_picker;
 mod reconnect;
 mod setup;
@@ -1019,6 +1020,18 @@ impl Host for SessionHost {
 
     fn guards_tests(&self) -> bool {
         self.permission_settings.experiments.test_guard
+    }
+
+    fn other_providers(&self) -> Vec<String> {
+        let others = self
+            .usage_paths
+            .as_ref()
+            .map(|paths| crate::connections::elsewhere(&self.permission_settings, paths));
+        others
+            .into_iter()
+            .flatten()
+            .map(|other| other.provider)
+            .collect()
     }
 
     fn step_cost(
@@ -5760,15 +5773,8 @@ fn converse(live: Live) -> Result<Ended> {
                             },
                         ));
                     }
-                    // A refused request goes out again as it was.
-                    Handled::Retry
-                        if *lock_value(&host.continue_offer)
-                            == Some(crate::continue_turn::StopPoint::Refused) =>
-                    {
-                        return Ok(Step::Retry(String::new()));
-                    }
-                    Handled::Retry => match lock_value(&host.last_failed).clone() {
-                        Some((text, _)) => return Ok(Step::Retry(text)),
+                    Handled::Retry => match host.failed_message() {
+                        Some(text) => return Ok(Step::Retry(text)),
                         None => note("nothing to retry".to_owned()),
                     },
                     Handled::Connect(provider) => return Ok(Step::Connect(provider)),
@@ -6558,7 +6564,8 @@ fn converse(live: Live) -> Result<Ended> {
                             .transcript_history_len
                             .load(std::sync::atomic::Ordering::Relaxed)
                             .min(history.len());
-                        let refused = rune_net::error::is_refusal(&err);
+                        let limited = rune_net::error::is_limit(&err);
+                        let refused = limited || rune_net::error::is_refusal(&err);
                         if refused {
                             // What a refused request began to answer is no part of
                             // the conversation, so the same request can go out again.
@@ -6603,7 +6610,12 @@ fn converse(live: Live) -> Result<Ended> {
                         let recovery = if err.code() == ErrorCode::Cancelled {
                             Recovery::None
                         } else {
-                            recovery(&err, &provider_name)
+                            go_on::recovery_here(&host, &err, &provider_name)
+                        };
+                        // Another model of the same provider has the same limit.
+                        let elsewhere = match &recovery {
+                            Recovery::Limit { others, .. } => !others.is_empty(),
+                            _ => false,
                         };
                         // A continued turn has no message to send again;
                         // what it did is saved, so a resume can continue it.
@@ -6624,7 +6636,9 @@ fn converse(live: Live) -> Result<Ended> {
                         if refused {
                             *lock_value(&host.continue_offer) =
                                 Some(crate::continue_turn::StopPoint::Refused);
-                            return Ok(Step::AnotherModel);
+                            if elsewhere || !limited {
+                                return Ok(Step::AnotherModel { elsewhere });
+                            }
                         }
                         return Ok(Step::Continue);
                     }
@@ -6924,7 +6938,7 @@ fn converse(live: Live) -> Result<Ended> {
                     host.setup.open(None);
                 }
                 Step::PickModel => {
-                    match model_picker::choose(&mut reader, &host, &out, &config)? {
+                    match model_picker::choose(&mut reader, &host, &out, &config, false)? {
                         // A message that waited for the model is a draft again.
                         model_picker::Picked::Nothing => host.setup.release(),
                         model_picker::Picked::Here => {}
@@ -6934,27 +6948,12 @@ fn converse(live: Live) -> Result<Ended> {
                         }
                     }
                 }
-                Step::AnotherModel => {
-                    let model = match model_picker::choose(&mut reader, &host, &out, &config)? {
-                        model_picker::Picked::Nothing => None,
-                        model_picker::Picked::Here => Some(host.model_name()),
-                        model_picker::Picked::Add => {
-                            host.setup.open_again();
-                            None
-                        }
-                        model_picker::Picked::Elsewhere(after) => {
-                            moving = follow(&host, &mut sink, after)?;
-                            moving.as_ref().map(|to| to.model().to_owned())
-                        }
-                    };
-                    if let Some(model) = model
-                        && confirm_choice(
-                            &mut reader,
-                            &host,
-                            &out,
-                            &format!("send the same message to {model}?"),
-                        )?
-                    {
+                Step::AnotherModel { elsewhere } => {
+                    let next = go_on::offer(&mut reader, &host, &out, &config, elsewhere)?;
+                    if let Some(after) = next.after {
+                        moving = follow(&host, &mut sink, after)?;
+                    }
+                    if next.send {
                         retry_next = Some(String::new());
                     }
                 }
@@ -6969,18 +6968,17 @@ fn converse(live: Live) -> Result<Ended> {
                 Step::Connect(Some(name)) => {
                     let after = setup::connect(&mut reader, &host, &out, &config, &name)?;
                     moving = follow(&host, &mut sink, after)?;
-                    if moving.is_some() && !host.setup.is_holding() {
-                        let failed = lock_value(&host.last_failed).clone();
-                        if let Some((text, _)) = failed
-                            && confirm_choice(
-                                &mut reader,
-                                &host,
-                                &out,
-                                "retry the failed message now?",
-                            )?
-                        {
-                            retry_next = Some(text);
-                        }
+                    if moving.is_some()
+                        && !host.setup.is_holding()
+                        && let Some(text) = host.failed_message()
+                        && confirm_choice(
+                            &mut reader,
+                            &host,
+                            &out,
+                            "retry the failed message now?",
+                        )?
+                    {
+                        retry_next = Some(text);
                     }
                 }
                 Step::PickTheme => {
@@ -7083,7 +7081,7 @@ fn converse(live: Live) -> Result<Ended> {
                     flush_lines(&host, &mut sink, &task_list(&host))?;
                 }
                 // What helps was said with the failure.
-                Step::AnotherModel | Step::Continue => {}
+                Step::AnotherModel { .. } | Step::Continue => {}
             }
             if moving.is_some() {
                 break ExitReason::Requested;
@@ -7099,7 +7097,7 @@ fn converse(live: Live) -> Result<Ended> {
             };
             match handle_input(input, &mut sink, &mut history_file, &mut reader, &mut cancellation_gesture, None)? {
                 Step::Exit => Ok(Action::Exit),
-                Step::AnotherModel | Step::Continue => Ok(Action::Continue),
+                Step::AnotherModel { .. } | Step::Continue => Ok(Action::Continue),
                 Step::Restore(ask) => {
                     report_undo(&host, &mut sink, ask)?;
                     Ok(Action::Continue)
@@ -15054,8 +15052,9 @@ enum Step {
     Tasks,
     /// Send this message again as a new turn.
     Retry(String),
-    /// The provider refused: offer to send the same request to another model.
-    AnotherModel,
+    /// The provider refused: offer to send the same request to another model,
+    /// one of another provider first when `elsewhere`.
+    AnotherModel { elsewhere: bool },
     /// Connect a provider, then maybe send the failed message again.
     Connect(Option<String>),
     /// Go on with this model, named without the list.
@@ -16657,7 +16656,7 @@ fn report_failed_turn(
             err.message().to_owned(),
             err.hint().map(str::to_owned),
         ));
-        let recovery = recovery(err, provider);
+        let recovery = go_on::recovery_here(host, err, provider);
         // A line-mode session has no empty prompt for Enter to retry from.
         if host.accessible && recovery == Recovery::Retry {
             Some("/retry sends the message again".to_owned())
@@ -16707,6 +16706,11 @@ enum Recovery {
     Compact,
     /// The provider declined; another model may not.
     Refused,
+    /// A limit of the account is reached; another provider may go on.
+    Limit {
+        provider: String,
+        others: Vec<String>,
+    },
     /// Nothing in particular.
     None,
 }
@@ -16757,6 +16761,7 @@ fn recovery_row(recovery: &Recovery, model: &str) -> Option<String> {
         Recovery::Refused => {
             Some("/model picks another model; enter sends it the same message".to_owned())
         }
+        Recovery::Limit { provider, others } => Some(go_on::limit_row(provider, others)),
         Recovery::None => None,
     }
 }

@@ -207,6 +207,18 @@ fn default_jitter() -> u64 {
     std::collections::hash_map::RandomState::new().hash_one(Instant::now())
 }
 
+/// How long a rate limit has to last to count as a usage limit in a run that
+/// does not wait for it. A shorter one is what a retry is for.
+pub(crate) const LASTING: Duration = HEADLESS_RETRY_AFTER_CAP;
+
+/// Whether the endpoint's rate limit lasts longer than `wait`.
+pub(crate) fn outlasts(error: &NetError, wait: Duration) -> bool {
+    error.kind() == FailureKind::RateLimited
+        && error
+            .retry_after_ms()
+            .is_some_and(|millis| Duration::from_millis(millis) > wait)
+}
+
 /// Waits in short slices so cancelling a turn interrupts its retry delay.
 pub fn wait(delay: Duration, cancellation: &Cancellation) -> Result<()> {
     let started = Instant::now();

@@ -335,10 +335,11 @@ impl NetError {
         if let Some(millis) = self.retry_after_ms {
             error = error.with_retry_after(millis);
         }
-        if self.kind == FailureKind::ContentFiltered {
-            error = error.with_invariant(REFUSED);
+        match self.kind {
+            FailureKind::ContentFiltered => error.with_invariant(REFUSED),
+            FailureKind::QuotaExceeded | FailureKind::PlanInactive => as_limit(error),
+            _ => error,
         }
-        error
     }
 
     /// Returns the repair hint, when one was attached.
@@ -505,6 +506,7 @@ const QUOTA: &[&str] = &[
     "exceeded_current_quota",
     "budget exceeded",
     "usage limit",
+    "usage_limit",
     "spending limit",
     "key limit exceeded",
     "credit balance is too low",
@@ -588,6 +590,110 @@ const REFUSED: &str = "provider_policy";
 #[must_use]
 pub fn is_refusal(error: &RuneError) -> bool {
     error.detail().invariant.as_deref() == Some(REFUSED)
+}
+
+/// The invariant of an error that says a limit of the account is reached.
+const LIMIT: &str = "provider_limit";
+
+/// Shortest wait worth naming as the time a limit resets.
+const NAMED_RESET_MS: u64 = 60_000;
+
+/// Whether `error` says that a plan or usage limit is reached or that credit is
+/// gone. Sending the request again does not help, another account may.
+#[must_use]
+pub fn is_limit(error: &RuneError) -> bool {
+    error.detail().invariant.as_deref() == Some(LIMIT)
+}
+
+/// Marks a failure as such a limit, and says when it resets if the provider did.
+#[must_use]
+pub fn as_limit(error: RuneError) -> RuneError {
+    let error = error.with_invariant(LIMIT);
+    let Some(wait) = error
+        .detail()
+        .retry_after_ms
+        .filter(|wait| *wait >= NAMED_RESET_MS)
+    else {
+        return error;
+    };
+    let resets = format!("the limit resets in {}", in_words(wait));
+    let hint = match error.hint() {
+        Some(hint) => format!("{hint}; {resets}"),
+        None => resets,
+    };
+    error.with_hint(hint)
+}
+
+/// Says how long a wait is, to the minute: `3 h 20 min`.
+fn in_words(millis: u64) -> String {
+    let minutes = millis.div_ceil(60_000);
+    let (days, hours) = (minutes / 1_440, minutes % 1_440 / 60);
+    let rest = minutes % 60;
+    let parts = [(days, "d"), (hours, "h"), (rest, "min")];
+    parts
+        .iter()
+        .filter(|(count, _)| *count > 0)
+        .take(2)
+        .map(|(count, unit)| format!("{count} {unit}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Reads from an error's body in how many milliseconds a limit resets, for the
+/// endpoints that say so there rather than in a header.
+#[must_use]
+pub fn reset_in(body: &serde_json::Value, now: jiff::Timestamp) -> Option<u64> {
+    let error = body.get("error").unwrap_or(body);
+    if let Some(seconds) = error.get("resets_in_seconds").and_then(as_number) {
+        return Some(seconds.saturating_mul(1_000));
+    }
+    let at = [
+        "/resets_at",
+        "/reset_at",
+        "/metadata/headers/X-RateLimit-Reset",
+    ]
+    .iter()
+    .find_map(|path| error.pointer(path))?;
+    let at = match as_number(at) {
+        // A moment in seconds has ten digits until the year 2286.
+        Some(moment) if moment < 100_000_000_000 => moment.saturating_mul(1_000),
+        Some(moment) => moment,
+        None => at
+            .as_str()?
+            .parse::<jiff::Timestamp>()
+            .ok()?
+            .as_millisecond()
+            .try_into()
+            .ok()?,
+    };
+    at.checked_sub(u64::try_from(now.as_millisecond()).ok()?)
+}
+
+/// A whole number, also one written as text.
+fn as_number(value: &serde_json::Value) -> Option<u64> {
+    value.as_u64().or_else(|| value.as_str()?.parse().ok())
+}
+
+/// The failure a stream reports when it names a limit of the account.
+pub(crate) fn limit_in_stream(
+    error: &serde_json::Value,
+    code: Option<&str>,
+    message: &str,
+) -> Option<NetError> {
+    let lower = format!("{} {message}", code.unwrap_or_default()).to_lowercase();
+    let has = |phrases: &[&str]| phrases.iter().any(|phrase| lower.contains(phrase));
+    let (kind, hint) = if has(PLAN) {
+        (FailureKind::PlanInactive, PLAN_HINT)
+    } else if has(QUOTA) {
+        (FailureKind::QuotaExceeded, QUOTA_HINT)
+    } else {
+        return None;
+    };
+    let found = NetError::new(kind, message).with_hint(hint);
+    Some(match reset_in(error, crate::transport::now_timestamp()) {
+        Some(millis) => found.with_retry_after(millis),
+        None => found,
+    })
 }
 
 /// The failure of a request whose answer ended with the provider declining.
@@ -796,11 +902,16 @@ impl From<RuneError> for NetError {
             }
             ErrorCode::TooLarge | ErrorCode::InvalidField => FailureKind::InvalidRequest,
             ErrorCode::RequestRejected if is_refusal(&err) => FailureKind::ContentFiltered,
+            ErrorCode::LimitExceeded if is_limit(&err) => FailureKind::QuotaExceeded,
             ErrorCode::RequestRejected => FailureKind::ProviderError,
             _ => FailureKind::Decode,
         };
         let mut error = Self::new(kind, err.message().to_owned());
-        if kind == FailureKind::ContentFiltered {
+        if matches!(
+            kind,
+            FailureKind::ContentFiltered | FailureKind::QuotaExceeded
+        ) {
+            // It has all there is to say, the time a limit resets included.
             error.hint = err.hint().map(str::to_owned);
         }
         error
@@ -939,6 +1050,49 @@ mod tests {
     fn a_cancellation_is_never_retried() {
         // Retrying a cancellation would resurrect work the user stopped.
         assert!(!FailureKind::Cancelled.is_retryable());
+    }
+
+    #[test]
+    fn a_limit_that_is_reached_says_when_it_resets() {
+        let now: jiff::Timestamp = "2026-12-23T10:00:00Z".parse().expect("time");
+        let at = now.as_second() + 9_000;
+        for body in [
+            serde_json::json!({"error": {"resets_in_seconds": 9_000}}),
+            serde_json::json!({"error": {"resets_at": at}}),
+            serde_json::json!({"error": {"reset_at": "2026-12-23T12:30:00Z"}}),
+            serde_json::json!({"error": {"metadata": {"headers":
+                {"X-RateLimit-Reset": (at * 1_000).to_string()}}}}),
+        ] {
+            assert_eq!(reset_in(&body, now), Some(9_000_000), "{body}");
+        }
+        for body in [
+            serde_json::json!({"error": {"message": "x"}}),
+            serde_json::json!({"error": {"resets_at": now.as_second() - 5}}),
+            serde_json::json!({"error": {"resets_at": "soon"}}),
+        ] {
+            assert_eq!(reset_in(&body, now), None, "{body}");
+        }
+
+        let used_up = NetError::classify_status(429, r#"{"error":{"message":"usage limit"}}"#);
+        let said = |wait| {
+            let error = used_up.clone().with_retry_after(wait).to_rune_error();
+            assert!(is_limit(&error));
+            error.hint().expect("hint").to_owned()
+        };
+        assert!(said(9_000_000).ends_with("; the limit resets in 2 h 30 min"));
+        assert!(said(200_000_000).ends_with("in 2 d 7 h"));
+        assert_eq!(said(5_000), QUOTA_HINT);
+        // A failure that passed through the shared error type stays one.
+        let restored = NetError::from(used_up.with_retry_after(9_000_000).to_rune_error());
+        let again = restored.to_rune_error();
+        assert!(is_limit(&again));
+        assert_eq!(
+            again.hint().map(|hint| hint.matches("resets").count()),
+            Some(1)
+        );
+
+        let slow = NetError::classify_status(429, r#"{"error":{"message":"slow down"}}"#);
+        assert!(!is_limit(&slow.to_rune_error()));
     }
 
     #[test]

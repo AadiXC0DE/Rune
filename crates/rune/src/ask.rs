@@ -1779,6 +1779,11 @@ impl Host for AskHost<'_> {
         *count = count.saturating_add(1);
     }
 
+    fn other_providers(&self) -> Vec<String> {
+        let others = crate::connections::elsewhere(self.settings, self.paths);
+        others.into_iter().map(|other| other.provider).collect()
+    }
+
     fn step_cost(&self, provider: Option<&str>, model: &str, usage: &Usage) -> Option<u64> {
         let provider = provider.unwrap_or_else(|| self.settings.provider.as_str());
         self.prices.cost_now(provider, model, usage)
@@ -2812,6 +2817,8 @@ pub fn run(
         }
         (_, outcome) => outcome,
     };
+    let saved = host.log.as_ref().map(|log| &log.id);
+    let outcome = crate::limit_reached::explain(outcome, settings, paths, saved);
     host.absorb_helper_usage();
     // Before anything below can return: a run that fails has spent all the same.
     host.record_main_usage();
@@ -3294,6 +3301,13 @@ pub fn report(result: &JsonResult, options: &Options) -> Result<u8> {
     if let Some(error) = &result.error {
         let mut stderr = std::io::stderr().lock();
         let _ = writeln!(stderr, "rune: {error}");
+        if let Some(hint) = result
+            .error_detail
+            .as_ref()
+            .and_then(|detail| detail.hint.as_ref())
+        {
+            let _ = writeln!(stderr, "hint: {hint}");
+        }
     }
     // Scripts read the facts from the JSON; a person at a terminal gets them
     // in one quiet line under the answer.

@@ -1583,6 +1583,18 @@ asks whether to send that one the same request, unchanged. Leave the list and En
 an empty prompt sends it to the model in use; `/model` and `/retry` do the same by hand.
 Nothing is sent, and no model is changed, without your answer.
 
+When a plan or usage limit is reached, or the credit is gone, sending the request again
+does not help. The session says so, with the time the limit resets if the provider gave
+one. With another provider connected it opens the model list on that one's models, and
+after you pick one it asks whether to send the same request there; the conversation goes
+along. Enter on an empty prompt tries the provider in use again. A rate limit that
+passes soon is waited out as before; one of more than 15 minutes counts as such a limit
+when there is another provider to go to. `rune ask` has nobody to ask, so it fails and
+its hint has the command that goes on elsewhere, such as
+`rune ask --resume <id> --provider <name> --model <id> "go on"`. An editor session says
+the same in the conversation; choose the model in the editor's list. In JSON the
+invariant in `error_detail` is `provider_limit`.
+
 `/rewind`, or Escape twice on an empty prompt, lists your messages, newest first, and
 says which of them led to changed files. For the one you choose, the conversation, the
 files or both go back to before it. The conversation goes on in a new session, with the
