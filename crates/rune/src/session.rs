@@ -79,6 +79,7 @@ use servers::{mcp_command, mcp_login};
 use status::{SessionInfo, git_branch, render_settings, render_status, set_statusline};
 use stream::{LazyRows, ReasoningMode, Stream};
 use text::{RESET, error_note, format_elapsed, output_lines, plural, shorten, styled};
+use theme::{THEME_USAGE, choose_theme, resolve_theme, set_theme_named, theme_names};
 use undo::{
     HOLD_WAIT, Undo, diff_entries, load_preimages, mutating_path, rename_snapshot, report_undo,
     start_checkpoints,
@@ -115,12 +116,14 @@ mod stream;
 #[cfg(test)]
 mod test_support;
 mod text;
+mod theme;
 mod undo;
 mod warming;
 
 pub(crate) use rune_tools::contract::base64_encode;
 pub(crate) use saved::attach_results;
 pub use setup::{can_open_unconnected, prepare_unconnected};
+pub use theme::check_theme;
 
 /// Loads the settings a session continues with on the connection it is given.
 pub type Reload = Box<dyn Fn(&crate::provider_setup::Selection) -> Result<Settings>>;
@@ -1571,31 +1574,6 @@ impl SessionHost {
         if ran && carry {
             lock_value(&self.user_shell).push(user_shell_block(command, &output));
         }
-    }
-
-    /// Returns the theme the interface is drawn with.
-    fn theme(&self) -> Theme {
-        lock_value(&self.theme).clone()
-    }
-
-    /// Switches the theme, recolouring the reasoning lane and repainting the
-    /// live region in full so no row keeps the old colours.
-    fn set_theme(&self, theme: Theme) {
-        *lock_value(&self.stream.reasoning_style) = theme.sgr(Slot::Dim, self.depth);
-        *lock_value(&self.theme) = theme;
-        if let Ok(mut inline) = self.screen.inline.lock() {
-            inline.invalidate();
-        }
-    }
-
-    /// Returns true when the terminal's background is light.
-    fn terminal_is_light(&self) -> bool {
-        rune_term::theme::terminal_is_light(&self.caps)
-    }
-
-    /// Returns how many colors the terminal renders.
-    const fn depth(&self) -> ColorDepth {
-        self.depth
     }
 
     /// Records a path for `@` ranking, when it lies in the workspace.
@@ -7698,160 +7676,6 @@ fn prompt_marker(host: &SessionHost) -> String {
     }
 }
 
-/// Resolves the theme for a session.
-///
-/// A terminal that accepts no color gets the colorless theme whatever the
-/// configuration names, because the setting expresses a preference and the
-/// terminal states a capability.
-fn resolve_theme(settings: &Settings, paths: &Paths, light: bool) -> (Theme, Option<String>) {
-    resolve_theme_for(
-        settings,
-        paths,
-        std::env::var_os("NO_COLOR").is_some(),
-        light,
-    )
-}
-
-/// Resolves the theme for a stated terminal capability.
-///
-/// The capability is a parameter because reading it from the environment makes a
-/// test that asserts the colorless path pass or fail depending on the shell it
-/// happens to run in.
-fn resolve_theme_for(
-    settings: &Settings,
-    paths: &Paths,
-    accepts_no_color: bool,
-    light: bool,
-) -> (Theme, Option<String>) {
-    if accepts_no_color {
-        return (Theme::no_color(), None);
-    }
-    let name = settings.theme.as_deref();
-    match theme_named(name, light, paths) {
-        Ok(theme) => (theme, None),
-        Err(err) => {
-            let (fallback, polarity) = if light {
-                (Theme::light(), "light")
-            } else {
-                (Theme::dark(), "dark")
-            };
-            let warning = format!(
-                "theme {}: {}; using {polarity}",
-                name.unwrap_or_default(),
-                err.message()
-            );
-            (fallback, Some(warning))
-        }
-    }
-}
-
-/// Resolves a theme name against the configuration and data theme folders.
-fn theme_named(name: Option<&str>, light: bool, paths: &Paths) -> Result<Theme> {
-    Theme::try_resolve(
-        name,
-        light,
-        &paths.config_root.join("themes"),
-        &paths.themes_dir(),
-    )
-}
-
-/// Refuses a `--theme` that names no theme, on a dark terminal or a light one:
-/// which of them this is has yet to be asked.
-pub fn check_theme(name: &str, paths: &Paths) -> Result<()> {
-    let found = theme_named(Some(name), false, paths);
-    let found = found.or_else(|err| theme_named(Some(name), true, paths).map_err(|_| err));
-    found.map(|_| ()).map_err(|err| {
-        RuneError::invalid_field("--theme", format!("theme {name}: {}", err.message()))
-            .with_hint(THEME_USAGE.replace("use /theme <name>", "the themes are"))
-    })
-}
-
-/// What `/theme` says where no picker can be drawn.
-const THEME_USAGE: &str = "use /theme <name>: auto, dark, light, high-contrast, colorblind, ansi, ember, fjord, moss, dusk, or a file in the themes folder";
-
-/// Lets the user pick a theme, previewing each highlighted one live.
-///
-/// Enter keeps and saves the highlighted theme; Esc and Ctrl-C put back the
-/// theme in force before the picker. Returns the line to report, if any.
-fn choose_theme(
-    reader: &mut rune_term::input::KeyReader,
-    host: &SessionHost,
-    out: &LiveSink,
-    paths: &Paths,
-) -> Result<Option<String>> {
-    let before = host.theme();
-    let current = lock_value(&host.theme_name).clone();
-    let mut picker = rune_term::picker::Picker::new(
-        "themes",
-        theme_names(paths),
-        rune_term::picker::DEFAULT_WINDOW,
-    )
-    .with_current(Some(current.as_str()))
-    .with_fuzzy();
-    let marker = rune_term::shell::prompt();
-    let draft = reader.line().to_owned();
-    reader.clear();
-    let light = host.terminal_is_light();
-    let preview = |picker: &rune_term::picker::Picker| {
-        if before.base() == rune_term::theme::Base::Mono {
-            return;
-        }
-        if let Some(name) = picker.selected()
-            && let Ok(theme) = theme_named(Some(name), light, paths)
-        {
-            host.set_theme(theme);
-        }
-    };
-    let chosen = loop {
-        let room = host.menu_room();
-        let below = picker_menu(&mut picker, &host.theme(), host.depth, room);
-        draw_prompt(reader, host, out, &below, marker, None)?;
-        let Some(key) = next_key(reader, host) else {
-            continue;
-        };
-        match key {
-            KeyAction::Suspend => suspend_session(host, out)?,
-            KeyAction::Submit | KeyAction::Complete => {
-                if let Some(choice) = picker.selected().map(str::to_owned) {
-                    break Some(choice);
-                }
-            }
-            KeyAction::Interrupt | KeyAction::Cancel | KeyAction::Escape => break None,
-            response @ (KeyAction::Up | KeyAction::Down) => {
-                if response == KeyAction::Up {
-                    picker.up();
-                } else {
-                    picker.down();
-                }
-                preview(&picker);
-            }
-            KeyAction::Transcript => view_transcript(reader, host)?,
-            KeyAction::ExternalEditor | KeyAction::HistorySearch => {}
-            KeyAction::Ignored
-            | KeyAction::CycleReasoning
-            | KeyAction::ModeCycle
-            | KeyAction::TogglePlan
-            | KeyAction::EffortCycle
-            | KeyAction::ModelCycle
-            | KeyAction::Help
-            | KeyAction::PasteImage
-            | KeyAction::ExpandChip
-            | KeyAction::PullQueued
-            | KeyAction::Agents
-            | KeyAction::Queue => {
-                picker.set_query(reader.line());
-                preview(&picker);
-            }
-        }
-    };
-    reader.replace(&draft);
-    if let Some(name) = chosen {
-        return Ok(Some(set_theme_named(host, paths, &name)));
-    }
-    host.set_theme(before);
-    Ok(None)
-}
-
 /// Said when `/connect` changed nothing.
 const CONNECTION_UNCHANGED: &str = "connection unchanged";
 
@@ -7977,63 +7801,6 @@ keep what is still true and correct the rest. Create or update it with a file to
 /// What a Windows console without terminal sequences is told at the start.
 #[cfg(windows)]
 const CONSOLE_WITHOUT_SEQUENCES: &str = "this console does not support terminal sequences; using line mode (Windows Terminal gives the full interface)";
-
-/// The built-in theme names the picker offers, before the user's own files.
-const BUILTIN_THEME_NAMES: [&str; 10] = [
-    "auto",
-    "dark",
-    "light",
-    "high-contrast",
-    "colorblind",
-    "ansi",
-    "ember",
-    "fjord",
-    "moss",
-    "dusk",
-];
-
-/// Returns the names `/theme` offers: the built-ins, then the stems of the
-/// TOML files in the configuration themes folder, sorted.
-fn theme_names(paths: &Paths) -> Vec<String> {
-    let mut own: Vec<String> = std::fs::read_dir(paths.config_root.join("themes"))
-        .into_iter()
-        .flatten()
-        .filter_map(std::result::Result::ok)
-        .filter_map(|entry| {
-            let name = entry.file_name().into_string().ok()?;
-            name.strip_suffix(".toml").map(str::to_owned)
-        })
-        .collect();
-    own.sort();
-    BUILTIN_THEME_NAMES
-        .iter()
-        .map(|name| (*name).to_owned())
-        .chain(own)
-        .collect()
-}
-
-/// Switches to the named theme and saves it, or reports why it cannot be used
-/// and keeps the current one.
-fn set_theme_named(host: &SessionHost, paths: &Paths, name: &str) -> String {
-    match theme_named(Some(name), host.terminal_is_light(), paths) {
-        Ok(theme) => {
-            // A terminal without colour stays without it, whatever is chosen.
-            if host.theme().base() != rune_term::theme::Base::Mono {
-                host.set_theme(theme);
-            }
-            name.clone_into(&mut lock_value(&host.theme_name));
-            match crate::provider_setup::save_key(
-                paths,
-                "theme",
-                Some(toml::Value::String(name.to_owned())),
-            ) {
-                Ok(()) => format!("theme {name}"),
-                Err(err) => format!("theme {name} for this session; it was not saved: {err}"),
-            }
-        }
-        Err(err) => format!("theme {name}: {}", err.message()),
-    }
-}
 
 /// Locks a mutex, recovering the value when a holder panicked.
 fn lock_value<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -10625,116 +10392,6 @@ mod tests {
     }
 
     #[test]
-    fn a_colorless_terminal_cannot_be_forced_into_color() {
-        // Capability beats preference: the setting expresses a wish, the
-        // terminal states what it accepts, and the terminal wins.
-        let settings = Settings::default();
-        let paths = test_paths();
-        let (theme, _) = resolve_theme_for(&settings, &paths, true, false);
-        assert_eq!(theme.base(), Theme::no_color().base());
-
-        // The same configuration with a terminal that accepts color does take
-        // the configured theme, which is what shows the capability is the input
-        // rather than the configuration.
-        let (with_color, _) = resolve_theme_for(&settings, &paths, false, false);
-        assert_ne!(with_color.base(), Theme::no_color().base());
-    }
-
-    #[test]
-    fn a_light_terminal_gets_the_light_theme_and_a_broken_one_warns() {
-        let mut settings = Settings::default();
-        let (theme, warning) = resolve_theme_for(&settings, &test_paths(), false, true);
-        assert_eq!(theme, Theme::light());
-        assert!(warning.is_none());
-        // A theme directory of its own: the shared fixture root is used by
-        // other tests running at the same time.
-        let dir = tempfile::tempdir().expect("temp");
-        let root = Utf8Path::from_path(dir.path()).expect("utf8");
-        let paths = Paths::resolve(
-            Some(root.as_str()),
-            None,
-            None,
-            None,
-            Some(root.join("s").as_str()),
-        );
-        let themes = paths.config_root.join("themes");
-        std::fs::create_dir_all(&themes).expect("themes");
-        std::fs::write(
-            themes.join("mine.toml"),
-            "base = \"dark\"\ncolour = \"#fff\"\n",
-        )
-        .expect("theme");
-        settings.theme = Some("mine".to_owned());
-        let (theme, warning) = resolve_theme_for(&settings, &paths, false, false);
-        assert_eq!(theme, Theme::dark());
-        let warning = warning.expect("a warning");
-        assert!(
-            warning.starts_with("theme mine: unknown theme slot `colour`"),
-            "{warning}"
-        );
-        assert!(warning.ends_with("; using dark"), "{warning}");
-    }
-
-    fn theme_paths() -> (tempfile::TempDir, Paths) {
-        let root = tempfile::tempdir().expect("tempdir");
-        let base = Utf8PathBuf::from_path_buf(root.path().to_owned()).expect("utf8");
-        let paths = Paths {
-            config_root: base.join("config"),
-            state_root: base.join("state"),
-            data_root: base.join("data"),
-        };
-        rune_core::paths::create_dir_private(&paths.config_root).expect("config");
-        (root, paths)
-    }
-
-    #[test]
-    fn a_theme_command_switches_and_saves() {
-        let (_root, paths) = theme_paths();
-        let mut host = test_host();
-        host.theme = Mutex::new(Theme::dark());
-        let reply = set_theme_named(&host, &paths, "light");
-        assert_eq!(reply, "theme light");
-        assert_eq!(host.theme(), Theme::light());
-        let saved = std::fs::read_to_string(paths.config_file(None)).expect("config");
-        assert!(saved.contains("theme = \"light\""), "{saved}");
-    }
-
-    #[test]
-    fn an_unknown_theme_name_keeps_the_current_theme() {
-        let (_root, paths) = theme_paths();
-        let mut host = test_host();
-        host.theme = Mutex::new(Theme::dark());
-        let reply = set_theme_named(&host, &paths, "../elsewhere");
-        assert!(reply.contains("is a path, not a theme name"), "{reply}");
-        assert_eq!(host.theme(), Theme::dark());
-        assert!(!paths.config_file(None).exists());
-        // A colourless terminal stays colourless, whatever is named.
-        host.theme = Mutex::new(Theme::no_color());
-        assert_eq!(set_theme_named(&host, &paths, "ansi"), "theme ansi");
-        assert_eq!(host.theme(), Theme::no_color());
-    }
-
-    #[test]
-    fn no_color_overrides_the_named_high_contrast_theme() {
-        let settings = Settings {
-            theme: Some("high-contrast".to_owned()),
-            ..Settings::default()
-        };
-        let paths = test_paths();
-        assert_eq!(
-            resolve_theme_for(&settings, &paths, false, false).0,
-            Theme::high_contrast()
-        );
-        let (theme, _) = resolve_theme_for(&settings, &paths, true, false);
-        assert_eq!(theme, Theme::no_color());
-        for slot in rune_term::theme::SLOTS {
-            for depth in ColorDepth::ALL {
-                assert!(theme.sgr(slot, depth).is_empty());
-            }
-        }
-    }
-
-    #[test]
     fn the_shell_reports_an_unknown_command_without_leaving() {
         let mut output = Vec::new();
         let action = handle_command(
@@ -10816,155 +10473,6 @@ mod tests {
         )
         .expect("handled");
         assert_eq!(action, Handled::PickModel);
-    }
-
-    #[test]
-    fn no_deeper_escape_than_the_depth_is_written() {
-        let themes = [
-            Theme::dark(),
-            Theme::light(),
-            Theme::high_contrast(),
-            Theme::no_color(),
-        ];
-        for theme in themes {
-            for depth in ColorDepth::ALL {
-                let written = fixture_transcript(&theme, depth);
-                let context = format!("{:?} at {depth:?}", theme.base());
-                let codes = sgr_codes(&written);
-                assert!(!codes.is_empty(), "{context}: no styling at all");
-                let colored = codes.iter().any(|code| {
-                    code.starts_with("38;") || code.starts_with("48;") || basic_color_code(code)
-                });
-                match depth {
-                    ColorDepth::TrueColor | ColorDepth::Ansi256 | ColorDepth::Ansi16
-                        if theme.base() != rune_term::theme::Base::Mono =>
-                    {
-                        assert!(colored, "{context}: no color written");
-                    }
-                    _ => {}
-                }
-                for code in &codes {
-                    match depth {
-                        ColorDepth::TrueColor => {}
-                        ColorDepth::Ansi256 => {
-                            assert!(
-                                !code.contains("38;2;") && !code.contains("48;2;"),
-                                "{context}: {code}"
-                            );
-                        }
-                        ColorDepth::Ansi16 => {
-                            for deep in ["38;5;", "48;5;", "38;2;", "48;2;"] {
-                                assert!(!code.contains(deep), "{context}: {code}");
-                            }
-                        }
-                        ColorDepth::None => {
-                            assert!(
-                                !code.contains("38;")
-                                    && !code.contains("48;")
-                                    && !basic_color_code(code),
-                                "{context}: {code}"
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// Returns the bytes a turn with tool rows, an edit diff, a Markdown answer,
-    /// a failure notice and the footer writes with one theme and depth.
-    fn fixture_transcript(theme: &Theme, depth: ColorDepth) -> String {
-        let bytes = Arc::new(Mutex::new(Vec::new()));
-        let mut host = test_host();
-        host.theme = Mutex::new(theme.clone());
-        host.depth = depth;
-        *host.screen.live_out.lock().expect("lock") =
-            Some(Arc::new(Mutex::new(SharedSink(Arc::clone(&bytes)))));
-        host.emit(Event::ToolFinished {
-            call: turn::PreparedCall {
-                id: "c1".to_owned(),
-                name: "read_file".to_owned(),
-                arguments: r#"{"path":"src/lib.rs"}"#.to_owned(),
-            },
-            output: ToolOutput::success("     1\ta\n     2\tb\n"),
-            elapsed: std::time::Duration::from_millis(2),
-        });
-        host.emit(Event::ToolFinished {
-            call: turn::PreparedCall {
-                id: "c2".to_owned(),
-                name: "edit_file".to_owned(),
-                arguments: serde_json::json!({
-                    "path": "src/lib.rs",
-                    "old_string": "keep\nold line",
-                    "new_string": "keep\nnew line",
-                })
-                .to_string(),
-            },
-            output: ToolOutput::success("edited src/lib.rs (1 replacement, +1 -1, line 2)"),
-            elapsed: std::time::Duration::from_millis(3),
-        });
-        host.emit(Event::ToolFinished {
-            call: turn::PreparedCall {
-                id: "c3".to_owned(),
-                name: "read_file".to_owned(),
-                arguments: r#"{"path":"missing.rs"}"#.to_owned(),
-            },
-            output: ToolOutput::failure("missing.rs does not exist"),
-            elapsed: std::time::Duration::from_millis(1),
-        });
-        let mut written = String::from_utf8_lossy(&bytes.lock().expect("lock")).into_owned();
-        let answer = "# Plan\n\nSome **bold** and `code` with a [link](https://a.test).\n\n\
-                      ```rust\nfn main() { let x = 1; // note\n}\n```\n\n- one\n- two\n";
-        written.push_str(&render_entries(&[Entry::assistant(answer)], &host).join("\r\n"));
-        let err = RuneError::new(ErrorCode::InvalidField, "the provider refused the request")
-            .with_hint("check the model name");
-        written.push_str(&report_failed_turn(&err, &host, None, "test").join("\r\n"));
-        written.push_str(&host.status_line(100));
-        written
-    }
-
-    /// Returns the parameters of every SGR sequence in a byte string.
-    fn sgr_codes(text: &str) -> Vec<String> {
-        let mut codes = Vec::new();
-        let mut rest = text;
-        while let Some(start) = rest.find("\u{1b}[") {
-            let after = &rest[start.saturating_add(2)..];
-            let end = after
-                .find(|ch: char| !(ch.is_ascii_digit() || ch == ';' || ch == ':'))
-                .unwrap_or(after.len());
-            if after[end..].starts_with('m') {
-                codes.push(format!("{};", &after[..end]));
-            }
-            rest = &after[end..];
-        }
-        codes
-    }
-
-    /// Returns true when an SGR parameter list holds a basic color code.
-    fn basic_color_code(code: &str) -> bool {
-        let params: Vec<u16> = code
-            .split(';')
-            .filter_map(|param| param.parse().ok())
-            .collect();
-        let mut index = 0;
-        while let Some(param) = params.get(index) {
-            match param {
-                38 | 48 => {
-                    // Skip the extended color's own arguments.
-                    let skip = if params.get(index.saturating_add(1)) == Some(&2) {
-                        5
-                    } else {
-                        3
-                    };
-                    index = index.saturating_add(skip);
-                    continue;
-                }
-                30..=37 | 40..=47 | 90..=97 | 100..=107 => return true,
-                _ => {}
-            }
-            index = index.saturating_add(1);
-        }
-        false
     }
 
     #[test]
@@ -13213,11 +12721,6 @@ mod tests {
                 "{tool} was allowed with the web tools off"
             );
         }
-    }
-
-    /// Paths of a profile that holds nothing.
-    fn test_paths() -> Paths {
-        Paths::resolve(Some("/tmp"), None, None, None, Some("/tmp/s"))
     }
 
     #[test]
