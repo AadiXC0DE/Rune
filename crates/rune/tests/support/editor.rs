@@ -232,6 +232,11 @@ impl Editor {
     }
 
     /// Ends the server at once, whatever it is doing.
+    /// The process id of the server.
+    pub fn id(&self) -> u32 {
+        self.child.id()
+    }
+
     pub fn kill(mut self) {
         self.child.kill().expect("the server is killed");
         self.child.wait().expect("the server ended");

@@ -3330,6 +3330,11 @@ fn run_acp(
 
     let server = std::sync::Arc::new(rune_acp::Server::new(config, std::io::stdout())?);
     let input = std::io::BufReader::new(std::io::stdin());
+    // An editor that is ended ends this process with a signal.
+    let _signals = shutdown::Shutdown::install(|| {
+        rune_exec::session::end_all();
+        std::process::exit(143);
+    })?;
     server.run(input)?;
     Ok(ExitCode::from(EXIT_OK))
 }

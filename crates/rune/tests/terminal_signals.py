@@ -27,7 +27,7 @@ def launch(root, environment):
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
     child = subprocess.Popen(
-        [sys.argv[1], "--offline"], stdin=slave, stdout=slave, stderr=slave,
+        [sys.argv[1], "--offline", "--permission-mode", "full-access", "--allow-unsandboxed"], stdin=slave, stdout=slave, stderr=slave,
         cwd=root, env=environment, preexec_fn=controlling_terminal,
     )
     os.close(slave)
@@ -138,12 +138,33 @@ with tempfile.TemporaryDirectory(prefix="rune-signals-") as directory:
                 os.write(master, b"\x04")
                 result["status"] = until_exit()
             else:
-                number = {"term": signal.SIGTERM, "hup": signal.SIGHUP, "int": signal.SIGINT}[scenario]
+                pid_file = root / "command.pid"
+                if scenario == "command":
+                    os.write(master, b"!echo $$ > command.pid; exec sleep 300\r")
+                    deadline = time.monotonic() + 15
+                    while not pid_file.exists() or not pid_file.read_text().strip():
+                        assert time.monotonic() < deadline, transcript.decode(errors="replace")
+                        select.select([master], [], [], 0.05)
+                number = {
+                    "term": signal.SIGTERM, "hup": signal.SIGHUP, "int": signal.SIGINT, "command": signal.SIGHUP,
+                }[scenario]
                 os.kill(child.pid, number)
                 result["status"] = until_exit()
                 after = bytes(transcript[mark:])
                 assert restored(after), after
                 result["signal"] = int(number)
+                if scenario == "command":
+                    command = int(pid_file.read_text())
+                    deadline = time.monotonic() + 10
+                    while True:
+                        try:
+                            os.kill(command, 0)
+                        except ProcessLookupError:
+                            break
+                        if time.monotonic() > deadline:
+                            os.kill(command, signal.SIGKILL)
+                            raise AssertionError("the command outlived the session")
+                        time.sleep(0.05)
         print(json.dumps(result))
     finally:
         if child.poll() is None:

@@ -498,3 +498,60 @@ fn the_sessions_of_an_editor_do_not_wait_for_each_other() {
     assert_eq!(ended["result"]["stopReason"], "end_turn", "{ended}");
     assert!(editor.text("agent_message_chunk").contains("first done"));
 }
+
+/// An editor that is ended ends the server with a signal, and what the server
+/// started would otherwise keep its port and go on writing.
+#[cfg(unix)]
+#[test]
+fn a_command_ends_with_a_server_that_a_signal_ends() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let workspace = root.path().join("project");
+    std::fs::create_dir(&workspace).expect("workspace");
+    let provider = ScriptedProvider::start(vec![shell(
+        "serve",
+        "echo $$ > command.pid; exec sleep 300",
+    )]);
+    let mut editor = Editor::start_args(
+        root.path(),
+        &provider,
+        "",
+        &[],
+        &[
+            "--permission-mode",
+            "full-access",
+            "--allow-unsandboxed",
+            "acp",
+        ],
+    );
+    let session = editor.open(&workspace);
+    editor.send(&json!({
+        "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+        "params": {"sessionId": session, "prompt": [{"type": "text", "text": "serve"}]},
+    }));
+    let started = std::time::Instant::now();
+    let pid = loop {
+        let written = std::fs::read_to_string(workspace.join("command.pid")).unwrap_or_default();
+        if written.ends_with('\n') {
+            break written.trim().to_owned();
+        }
+        assert!(started.elapsed() < TIMEOUT, "the command did not start");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let kill = |arguments: &[&str]| {
+        Command::new("kill")
+            .args(arguments)
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("kill")
+            .success()
+    };
+    assert!(kill(&["-TERM", &editor.id().to_string()]));
+    let ended = std::time::Instant::now();
+    while kill(&["-0", &pid]) {
+        if ended.elapsed() > TIMEOUT {
+            kill(&["-KILL", &pid]);
+            panic!("the command outlived the server");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}

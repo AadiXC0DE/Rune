@@ -28,7 +28,9 @@ use crate::workspace::{
     FileLimits, bool_arg, head_and_tail_split, resolve, string_arg, truncate_to_bytes, usize_arg,
 };
 use rune_exec::command::Exit;
-use rune_exec::session::{Input, Leftovers, POLL_INTERVAL, Process, SpawnOptions, Streams};
+use rune_exec::session::{
+    Input, Leftovers, POLL_INTERVAL, Position, Process, SpawnOptions, Streams,
+};
 use sha2::{Digest as _, Sha256};
 
 /// Yield window a `run` uses when none is requested.
@@ -287,7 +289,7 @@ struct Session {
     id: String,
     command: String,
     process: Process,
-    seen: Mutex<(usize, usize)>,
+    seen: Mutex<Position>,
     input: Input,
     /// What the sandbox kept this command from.
     held: Held,
@@ -312,10 +314,10 @@ impl Session {
     }
 
     /// Retained output bytes the model has not read yet. Standard error shares
-    /// the standard output stream, whose position is the first of `seen`.
+    /// the standard output stream.
     fn unread(&self) -> usize {
-        let read = lock(&self.seen).0;
-        self.process.stdout().totals().0.saturating_sub(read)
+        let unseen = self.process.stdout().unseen(*lock(&self.seen));
+        unseen.head.len().saturating_add(unseen.newest.len())
     }
 }
 
@@ -325,7 +327,7 @@ impl Session {
         id: String,
         command: String,
         process: Process,
-        seen: (usize, usize),
+        seen: Position,
         input: Input,
         held: Held,
     ) -> Self {
@@ -531,7 +533,14 @@ impl Shell {
         {
             process.terminate(true);
             process.drain_output(DRAIN_WINDOW);
-            let (text, _, _) = observe(&process, &command, STOPPED, &mut (0, 0), cap, None);
+            let (text, _, _) = observe(
+                &process,
+                &command,
+                STOPPED,
+                &mut Position::default(),
+                cap,
+                None,
+            );
             return Err(stopped(text));
         }
         if let Some(exit) = waited? {
@@ -546,7 +555,7 @@ impl Shell {
                 &process,
                 &command,
                 &state,
-                &mut (0, 0),
+                &mut Position::default(),
                 cap,
                 Some(&self.runs),
             );
@@ -575,7 +584,7 @@ impl Shell {
             seconds(u64::try_from(window.as_millis()).unwrap_or(u64::MAX)),
             ended_by(process.id())
         );
-        let mut seen = (0, 0);
+        let mut seen = Position::default();
         let (mut text, _, _) = observe(&process, &command, &state, &mut seen, cap, None);
         if null_note {
             push_line(&mut text, NULL_REDIRECT_NOTE);
@@ -632,7 +641,7 @@ impl Shell {
         // answers straight away satisfies the wait rather than being waited on
         // for the whole window.
         let baseline = produced(&session.process);
-        let unread = lock(&session.seen).0;
+        let unread = *lock(&session.seen);
         let mut matched = None;
         let interaction = (|| {
             if let Some((rows, cols)) = dimensions {
@@ -1433,22 +1442,20 @@ fn observe(
     process: &Process,
     command: &str,
     state: &str,
-    seen: &mut (usize, usize),
+    seen: &mut Position,
     cap: usize,
     runs: Option<&Mutex<BTreeMap<String, String>>>,
 ) -> (String, Option<String>, Option<CheckRun>) {
     // Standard error shares the standard output pipe, so this one stream holds
     // everything in the order the command wrote it.
-    let stdout = process.stdout().since(seen.0);
-    // An ended command is observed for the last time, so the newest bytes of a
-    // stream that outgrew its head follow that head, once.
+    let unseen = process.stdout().unseen(*seen);
     let exit = process.exit();
-    let mut body = String::from_utf8_lossy(&stdout.bytes).into_owned();
+    let mut body = String::from_utf8_lossy(&unseen.head).into_owned();
     let mut full = None;
     let mut check = None;
-    if exit.is_some() {
-        push_tail(&mut body, process.stdout());
-    }
+    // What a command prints once its retained start is full follows it, each
+    // part once: a server says there what the last request did.
+    push_newest(&mut body, &unseen.newest, unseen.skipped);
     let mut body = crate::plain_output::plain(body);
     if let Some(exit) = exit {
         check = Some(with_exit(check_run(&body), exit));
@@ -1475,15 +1482,13 @@ fn observe(
             }
         }
     }
-    seen.0 = stdout.next;
+    *seen = unseen.next;
 
-    // A capture that stopped at the cap says so, because the bytes the command
-    // printed and the bytes retained are then different numbers, and only the
-    // pair makes the shortfall visible. The comparison is the retained head
-    // against total production; what a caller has not yet read says nothing
-    // about the capture.
+    // Output that was not kept says so, because the bytes the command printed
+    // and the bytes retained are then different numbers, and only the pair makes
+    // the shortfall visible.
     let (retained, total) = process.stdout().totals();
-    let note = if total > retained as u64 {
+    let note = if unseen.skipped > 0 {
         format!(
             "[output capture stopped after {retained} bytes, the command produced {total} bytes]"
         )
@@ -1549,14 +1554,20 @@ fn with_exit(check: CheckRun, exit: Exit) -> CheckRun {
 /// Appends a stream's newest bytes past its retained head, with the gap.
 pub(crate) fn push_tail(body: &mut String, stream: &rune_exec::Buffer) {
     let (tail, skipped) = stream.tail();
-    if tail.is_empty() {
+    push_newest(body, &tail, skipped);
+}
+
+fn push_newest(body: &mut String, newest: &[u8], skipped: u64) {
+    if newest.is_empty() {
         return;
     }
     if !body.is_empty() && !body.ends_with('\n') {
         body.push('\n');
     }
-    let _ = writeln!(body, "[{skipped} bytes not retained]");
-    body.push_str(&String::from_utf8_lossy(&tail));
+    if skipped > 0 {
+        let _ = writeln!(body, "[{skipped} bytes not retained]");
+    }
+    body.push_str(&String::from_utf8_lossy(newest));
 }
 
 /// Renders the command, the bytes it produced, and the state it ended in.
@@ -1978,7 +1989,7 @@ const WAIT_ENDED: &str = "[wait_for: the command ended without a match]";
 fn wait_for_match(
     process: &Process,
     window: Duration,
-    unread: usize,
+    unread: Position,
     pattern: &regex::Regex,
     context: &ExecutionContext,
 ) -> Result<bool> {
@@ -2012,13 +2023,12 @@ fn wait_for_match(
 /// The newest output past `unread`: the retained head the caller has not
 /// read, then the newest bytes kept past the head, at most
 /// [`WAIT_SCAN_BYTES`] in all.
-fn unread_text(process: &Process, unread: usize) -> String {
-    let head = process.stdout().since(unread).bytes;
-    let (newest, _) = process.stdout().tail();
-    let mut bytes = head;
-    if !newest.is_empty() {
+fn unread_text(process: &Process, unread: Position) -> String {
+    let unseen = process.stdout().unseen(unread);
+    let mut bytes = unseen.head;
+    if !unseen.newest.is_empty() {
         bytes.push(b'\n');
-        bytes.extend_from_slice(&newest);
+        bytes.extend_from_slice(&unseen.newest);
     }
     let start = bytes.len().saturating_sub(WAIT_SCAN_BYTES);
     String::from_utf8_lossy(bytes.get(start..).unwrap_or_default()).into_owned()
@@ -3977,6 +3987,62 @@ mod tests {
             "{started}"
         );
         let (id, _group) = running(&started);
+        let _ = stop(&tool, &context, &id);
+    }
+
+    /// A server prints more in a session than is kept of its start. What it says
+    /// to a request is then still told, and told once.
+    #[cfg(unix)]
+    #[test]
+    fn a_running_command_is_heard_after_its_retained_start_is_full() {
+        let tool = shell(4, TEST_CAP);
+        let (_dir, context) = workspace();
+        let started = text(
+            &tool,
+            &context,
+            &serde_json::json!({
+                "action": "run",
+                "command": format!(
+                    "{}; echo waiting; while read line; do echo \"answer to $line\"; done",
+                    numbered_lines(2000)
+                ),
+                "interactive": true,
+                "yield_time_ms": 2_000,
+            }),
+        );
+        let (id, _group) = running(&started);
+        let ask = |request: serde_json::Value| {
+            let mut arguments = serde_json::json!({
+                "action": "interact", "session_id": id, "yield_time_ms": 10_000,
+            });
+            for (key, value) in request.as_object().expect("fields") {
+                arguments[key] = value.clone();
+            }
+            text(&tool, &context, &arguments)
+        };
+        let first = ask(serde_json::json!({ "chars": "one
+", "wait_for": "answer to one" }));
+        assert!(
+            first.contains(
+                "answer to one
+"
+            ),
+            "{first}"
+        );
+        let second = ask(serde_json::json!({ "chars": "two
+", "wait_for": "answer to two" }));
+        assert!(
+            second.contains(
+                "answer to two
+"
+            ),
+            "{second}"
+        );
+        assert!(!second.contains("answer to one"), "{second}");
+        assert!(!second.contains("not retained"), "{second}");
+        // What was read cannot end a later wait.
+        let old = ask(serde_json::json!({ "wait_for": "answer to two", "yield_time_ms": 200 }));
+        assert!(!old.contains(WAIT_MATCHED), "{old}");
         let _ = stop(&tool, &context, &id);
     }
 

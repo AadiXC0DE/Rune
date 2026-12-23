@@ -129,7 +129,8 @@ pub fn edit(path: &Utf8Path) -> Result<ExitCode> {
     let editor = editor_command();
     let mut words = editor.split_whitespace();
     let program = words.next().unwrap_or(DEFAULT_EDITOR);
-    let status = std::process::Command::new(program)
+    let file = rune_exec::session::program_file(program, std::env::var_os("PATH").as_deref());
+    let status = std::process::Command::new(file)
         .args(words)
         .arg(path.as_str())
         .status()

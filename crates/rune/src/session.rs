@@ -5253,6 +5253,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         reader.set_keymap(keymap);
     }
     let keyed = reader.is_active();
+    rune_term::modes::before_exit(rune_exec::session::end_all);
 
     let probe = rune_term::probe::run(
         TerminalEnv::from_lookup(|k| std::env::var(k).ok()),

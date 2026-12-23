@@ -1620,11 +1620,16 @@ impl StdioSession {
         // the provider credential, and a server must not be able to read it back
         // out of its own environment. What the profile declares for this server
         // is added on top of the resolved set.
-        let mut builder = Command::new(program);
+        let inherited = rune_exec::minimal_environment();
+        let path = environment.get("PATH").or_else(|| inherited.get("PATH"));
+        let mut builder = Command::new(rune_exec::session::program_file(
+            program,
+            path.map(AsRef::as_ref),
+        ));
         builder
             .args(command.iter().skip(1))
             .env_clear()
-            .envs(rune_exec::minimal_environment())
+            .envs(inherited)
             .envs(environment)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
