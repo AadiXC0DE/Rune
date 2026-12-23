@@ -146,6 +146,22 @@ pub struct Prepared {
 }
 
 impl Prepared {
+    /// Writes `text` as the file at `origin` is kept: in its encoding and with
+    /// its permissions. A file moved and changed in one step stays what it was.
+    ///
+    /// # Errors
+    ///
+    /// Returns what reading `origin` or encoding `text` failed with.
+    pub(crate) fn keep_form_of(&mut self, origin: &Utf8Path, text: &str) -> Result<()> {
+        if let Some(origin) = read_preimage(origin)?
+            && let Some((_, encoding)) = decode(&origin.bytes)
+        {
+            self.postimage = encoding.encode(text)?;
+            self.permissions = Some(origin.permissions);
+        }
+        Ok(())
+    }
+
     /// The normalisations an edit needed to match, if any.
     #[must_use]
     pub fn relaxed(&self) -> &[crate::matching::Tier] {
