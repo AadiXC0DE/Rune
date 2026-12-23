@@ -8,14 +8,25 @@
 //! A model of the provider in use is chosen as before. One of another provider
 //! moves the session there through [`super::reconnect`].
 
-use rune_core::config::provider_key;
+use std::fmt::Write as _;
+use std::sync::{Arc, mpsc};
+
+use rune_core::config::{Effort, Settings, provider_key};
+use rune_core::error::Result;
+use rune_core::paths::Paths;
 use rune_net::catalog::ModelMetadata;
-use rune_term::input::Side;
+use rune_term::input::{KeyAction, Side};
 use rune_term::picker::Picker;
+use rune_term::theme::Slot;
+use rune_term::{footer, transcript};
 
 use super::reconnect::{After, move_to};
 use super::setup::fitted;
-use super::*;
+use super::{
+    LiveSink, LockedSink, MODEL_PICKER_TIMEOUT, SessionHost, Standing, draw_prompt, flush_lines,
+    known_vision, lock_value, next_key, picker_menu, report_model_choice, set_effort, styled,
+    suspend_session, view_transcript,
+};
 use crate::connections::{Connections, Used};
 use crate::provider_setup::{self, CompatSource};
 

@@ -5,12 +5,29 @@
 //! A message sent before there is anywhere to send it stays in the draft and is
 //! sent once there is.
 
+use std::sync::{Mutex, mpsc};
+
+use camino::Utf8Path;
+use rune_core::config::Settings;
+use rune_core::error::{ErrorCode, Result, RuneError};
+use rune_core::id::SessionId;
+use rune_core::paths::Paths;
 use rune_net::catalog::ModelMetadata;
 use rune_net::providers::{self, KnownProvider};
+use rune_net::transport::Endpoint;
+use rune_term::footer::UiState;
+use rune_term::input::KeyAction;
 use rune_term::picker::Picker;
+use rune_term::shell::{Input, InputSource};
+use rune_term::theme::Slot;
+use rune_term::transcript;
 
 use super::reconnect::{After, move_to};
-use super::*;
+use super::{
+    CONNECTION_UNCHANGED, LiveSink, RESET, SessionConfig, SessionHost, Standing, assemble,
+    draft_images, draw_prompt, error_note, lock_value, menu_window, next_key, plan_sign_in,
+    prompt_marker, run_picker, styled, suspend_session, take_submission,
+};
 use crate::connect_flow::{self, Choice, Picked};
 use crate::provider_setup::{self, Answer, Ready};
 

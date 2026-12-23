@@ -9,11 +9,6 @@ use std::fmt::Write as _;
 use std::io::{BufRead, IsTerminal as _, Write as _};
 use std::sync::{Arc, Mutex, mpsc};
 
-use crate::auto_review::{AutoReview, Left, OpenCall};
-use crate::checkpoint::{OUTSIDE_CHANGES, RestoreAsk, error_lines, outside_change_lines};
-use crate::context_watch;
-use crate::parts::{self, Parts, Place};
-use crate::session_log::{self, Recorder};
 use camino::{Utf8Path, Utf8PathBuf};
 use rune_agent::history::History;
 use rune_agent::steering::{Cancellation, SteeringQueue};
@@ -37,14 +32,18 @@ use rune_term::footer::{self, FooterState, ProviderRetry, StatusField, UiState};
 use rune_term::input::KeyAction;
 use rune_term::notify::Channel;
 use rune_term::probe::{TerminalEnv, Tri};
-use rune_term::shell::ExitReason;
-use rune_term::shell::{Action, Input, InputSource, Shell};
+use rune_term::shell::{Action, ExitReason, Input, InputSource, Shell};
 use rune_term::theme::{ColorDepth, Slot, Theme, detect_depth};
 use rune_term::transcript::{self, Display, Entry};
 use rune_tools::ask_user::{Answer, Answerer, Question, Unavailable};
-pub(crate) use rune_tools::contract::base64_encode;
 use rune_tools::contract::{ExecutionContext, ToolOutput};
 use rune_tools::registry::Registry;
+
+use crate::auto_review::{AutoReview, Left, OpenCall};
+use crate::checkpoint::{OUTSIDE_CHANGES, RestoreAsk, error_lines, outside_change_lines};
+use crate::context_watch;
+use crate::parts::{self, Parts, Place};
+use crate::session_log::{self, Recorder};
 
 mod aside;
 mod go_on;
@@ -55,6 +54,7 @@ mod reconnect;
 mod setup;
 mod spending;
 
+pub(crate) use rune_tools::contract::base64_encode;
 pub use setup::{can_open_unconnected, prepare_unconnected};
 
 /// Loads the settings a session continues with on the connection it is given.
@@ -10677,6 +10677,7 @@ fn path_completion_rows(
 
 /// Paths a menu ranks for one `@` mention.
 const MENTION_LIMIT: usize = 50;
+
 /// How often an open `@` menu looks for the first index build.
 const INDEX_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
@@ -17372,11 +17373,23 @@ pub fn advertised(
 }
 
 #[cfg(test)]
+mod send_probe {
+    use super::SessionHost;
+    #[test]
+    fn session_host_can_cross_a_thread() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<SessionHost>();
+    }
+}
+
+#[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::agent_board::AgentState;
+    use rune_policy::review::{ReviewOutcome, ReviewRequest, Reviewer};
     use rune_term::shell::{ScriptedSource, Shell};
     use rune_tools::inventory;
+
+    use super::*;
+    use crate::agent_board::AgentState;
 
     #[test]
     fn a_rebuilt_prefix_keeps_the_tool_guidance_of_the_variant() {
@@ -20806,8 +20819,6 @@ mod tests {
         );
         assert!(prompt.instructions.starts_with(prompt::SYSTEM_PROMPT));
     }
-
-    use rune_policy::review::{ReviewOutcome, ReviewRequest, Reviewer};
 
     /// A reviewer that answers with whatever it was given. A clear names the
     /// action it was sent, as a real one does.
@@ -29699,15 +29710,5 @@ for line in sys.stdin:
             assert!(!text.contains("tool 3"), "no viewer headers: {text}");
             assert!(text.contains("answer"));
         }
-    }
-}
-
-#[cfg(test)]
-mod send_probe {
-    use super::SessionHost;
-    #[test]
-    fn session_host_can_cross_a_thread() {
-        fn assert_send_sync<T: Send + Sync>() {}
-        assert_send_sync::<SessionHost>();
     }
 }

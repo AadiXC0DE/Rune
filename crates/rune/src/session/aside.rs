@@ -7,13 +7,21 @@
 //! turn too, and the answer is printed when it lands.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
+use rune_agent::history::History;
+use rune_agent::turn::{self, Host};
+use rune_core::config::Effort;
+use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_net::compat::{Sampling, accepts_sampling, clamp_effort};
 use rune_net::message::Message;
-use rune_net::provider::{MarkerPolicy, RequestPlan, ToolChoice};
+use rune_net::provider::{MarkerPolicy, Provider, RequestPlan, ToolChoice};
 use rune_net::stream::Usage;
+use rune_net::transport::Endpoint;
+use rune_session::usage::HelperKind;
+use rune_term::transcript::{self, Entry};
 
-use super::*;
+use super::{RowKind, SessionHost, error_note, lock_value, request_estimate};
 
 /// Room for an answer of a few sentences, and for a model that thinks first.
 const ANSWER_TOKENS: u64 = 4_096;

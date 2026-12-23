@@ -3,10 +3,14 @@
 //! The browser does the asking, so all there is to show is what to do there.
 //! The prompt stays alive meanwhile, and Escape stops waiting.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use rune_core::config::Settings;
+use rune_core::error::{Result, RuneError};
+
 use super::setup::{Asked, ask_provider, meanwhile};
-use super::*;
+use super::{LiveSink, SessionHost, Standing};
 use crate::chatgpt::{account, sign_in};
 use crate::provider_setup::Answer;
 
