@@ -14,7 +14,7 @@
 use std::io::Write as _;
 use std::time::Duration;
 
-use rune_core::config::Settings;
+use rune_core::config::{Layer, Settings};
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::Paths;
 use rune_net::chatgpt::USAGE_PAGE;
@@ -629,6 +629,10 @@ pub fn target_settings(settings: &Settings, name: &str, base_url: &str) -> Setti
     let mut target = settings.clone();
     target.provider = rune_core::config::parse_provider(name);
     target.base_url = Some(base_url.to_owned());
+    if target.base_url != settings.base_url {
+        // Chosen now, whatever the environment said for the one before.
+        target.sources.record("base_url", Layer::User);
+    }
     target.anonymous = (same && settings.anonymous)
         || providers::lookup(name)
             .is_some_and(|entry| entry.credential == CredentialKind::AnonymousLoopback);

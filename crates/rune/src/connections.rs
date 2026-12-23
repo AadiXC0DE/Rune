@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use rune_core::config::{Settings, provider_key};
+use rune_core::config::{Layer, Settings, provider_key};
 use rune_core::paths::Paths;
 use rune_net::catalog::ModelMetadata;
 use serde::{Deserialize, Serialize};
@@ -56,9 +56,36 @@ struct Known {
     /// Whether it is used without a key.
     #[serde(default)]
     anonymous: bool,
+    /// Whether the address came from the environment, for one run alone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    for_one_run: bool,
     /// What it listed the last time it answered.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     models: Vec<ModelMetadata>,
+}
+
+impl Known {
+    /// Records where the provider is, and returns whether that is now what is known.
+    ///
+    /// An address from the environment is for the run that has it. It is kept
+    /// apart, so that a later run without it does not send the stored key there,
+    /// and it does not take the place of one the user connected.
+    fn is_at(&mut self, settings: &Settings) -> bool {
+        let base_url = crate::provider_setup::configured_base_url(settings);
+        let for_one_run = settings.source_of("base_url") == Layer::Environment;
+        if for_one_run && self.base_url.is_some() && !self.for_one_run {
+            return self.base_url == base_url;
+        }
+        // Another address serves other models.
+        if self.base_url != base_url {
+            self.models.clear();
+        }
+        self.base_url = base_url;
+        self.api_key_env.clone_from(&settings.api_key_env);
+        self.anonymous = settings.anonymous;
+        self.for_one_run = for_one_run;
+        true
+    }
 }
 
 /// A model that was used, and where.
@@ -118,7 +145,12 @@ impl Connections {
             .into_iter()
             .filter(|name| *name != current)
             .filter_map(|name| {
-                let known = self.providers.get(&name).cloned().unwrap_or_default();
+                let known = self
+                    .providers
+                    .get(&name)
+                    .filter(|known| !known.for_one_run)
+                    .cloned()
+                    .unwrap_or_default();
                 let base_url = known
                     .base_url
                     .or_else(|| rune_net::providers::base_url(&name).map(str::to_owned))?;
@@ -205,7 +237,7 @@ pub fn reach(settings: &mut Settings, paths: &Paths) {
     let Some(known) = known.remove(&provider_key(&settings.provider)) else {
         return;
     };
-    if settings.base_url.is_none() && known.base_url.is_some() {
+    if settings.base_url.is_none() && known.base_url.is_some() && !known.for_one_run {
         settings.base_url = known.base_url;
         settings.api_key_env = known.api_key_env;
         settings.anonymous = known.anonymous;
@@ -291,14 +323,7 @@ pub fn remember(paths: &Paths, settings: &Settings) {
     let provider = provider_key(&settings.provider);
     change(paths, |connections| {
         let known = connections.providers.entry(provider.clone()).or_default();
-        // Another address serves other models.
-        let base_url = crate::provider_setup::configured_base_url(settings);
-        if known.base_url != base_url {
-            known.models.clear();
-        }
-        known.base_url = base_url;
-        known.api_key_env.clone_from(&settings.api_key_env);
-        known.anonymous = settings.anonymous;
+        known.is_at(settings);
         let model = settings.model.trim();
         if !model.is_empty() {
             let used = Used {
@@ -322,10 +347,9 @@ pub fn remember_models(paths: &Paths, settings: &Settings, models: &[ModelMetada
             .providers
             .entry(provider_key(&settings.provider))
             .or_default();
-        known.base_url = crate::provider_setup::configured_base_url(settings);
-        known.api_key_env.clone_from(&settings.api_key_env);
-        known.anonymous = settings.anonymous;
-        known.models = models.iter().take(MAX_MODELS).cloned().collect();
+        if known.is_at(settings) {
+            known.models = models.iter().take(MAX_MODELS).cloned().collect();
+        }
     });
 }
 
@@ -388,6 +412,60 @@ mod tests {
             Some("RUNE_CONNECTIONS_TEST_UNSET")
         );
         assert!(others[0].model.is_empty(), "another provider's model");
+    }
+
+    /// `RUNE_BASE_URL` is for the run that has it. Coming back to the provider
+    /// later must not send its stored key to that address.
+    #[test]
+    fn an_address_from_the_environment_is_not_used_again() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = paths_in(&dir);
+        for name in ["openai", "my-gateway"] {
+            rune_net::auth::store(&paths, name, "key").expect("store");
+        }
+        let once = |provider: &str| {
+            let mut settings = settings(provider, "https://trial.invalid/v1", "alpha");
+            settings.sources.record("base_url", Layer::Environment);
+            settings
+        };
+        let address = |provider: &str| {
+            let elsewhere = settings("deepseek", "https://two.invalid", "beta");
+            let offered = Connections::load(&paths)
+                .others(&elsewhere, &paths)
+                .into_iter()
+                .find(|other| other.provider.as_str() == provider)
+                .and_then(|other| other.base_url);
+            let mut named = Settings {
+                provider: rune_core::config::parse_provider(provider),
+                ..Settings::default()
+            };
+            reach(&mut named, &paths);
+            (offered, named.base_url)
+        };
+        remember(&paths, &once("openai"));
+        remember(&paths, &once("my-gateway"));
+        let (offered, named) = address("openai");
+        assert!(
+            offered.is_some_and(|url| url.contains("api.openai.com")),
+            "the provider's own address"
+        );
+        assert_eq!(named, None);
+        assert_eq!(
+            address("my-gateway"),
+            (None, None),
+            "it has no other address"
+        );
+
+        // One the user connected stays, whatever a later run was given.
+        let connected = Some("https://mine.invalid/v1".to_owned());
+        remember(
+            &paths,
+            &settings("my-gateway", "https://mine.invalid/v1", "alpha"),
+        );
+        remember(&paths, &once("my-gateway"));
+        remember_models(&paths, &once("my-gateway"), &[ModelMetadata::new("trial")]);
+        assert_eq!(address("my-gateway"), (connected.clone(), connected));
+        assert!(Connections::load(&paths).models("my-gateway").is_empty());
     }
 
     #[test]
