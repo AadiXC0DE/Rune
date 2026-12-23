@@ -70,7 +70,7 @@ impl Target {
         }
         git(workspace, &["rev-parse", "--git-dir"])?;
         if launch.has_flag("--staged") {
-            let (changes, left_out) = diff(workspace, &["diff", "--no-ext-diff", "--cached"])?;
+            let (changes, left_out) = diff(workspace, &["diff", "--cached"])?;
             return Ok(Self::new("the staged changes", changes).leaving(left_out));
         }
         match launch.flag("--commit") {
@@ -90,16 +90,8 @@ impl Target {
     fn commit(name: &str, workspace: &Utf8Path) -> Result<Self> {
         let commit = resolve(name, "--commit", workspace)?;
         // A merge is shown as what it brought to the branch it went into.
-        let (changes, left_out) = diff(
-            workspace,
-            &[
-                "show",
-                "--no-ext-diff",
-                "--first-parent",
-                "--format=",
-                &commit,
-            ],
-        )?;
+        let (changes, left_out) =
+            diff(workspace, &["show", "--first-parent", "--format=", &commit])?;
         let mut target = Self::new(format!("the changes of commit {}", short(&commit)), changes)
             .leaving(left_out);
         target.author = git(workspace, &["show", "-s", "--format=%B", &commit])?;
@@ -121,7 +113,7 @@ impl Target {
             )
             .with_hint("a shallow clone lacks it; run `git fetch --unshallow` first")
         })?;
-        let (changes, left_out) = diff(workspace, &["diff", "--no-ext-diff", start.trim(), &head])?;
+        let (changes, left_out) = diff(workspace, &["diff", start.trim(), &head])?;
         let whose = if name == "HEAD" {
             "this branch".to_owned()
         } else {
@@ -288,8 +280,10 @@ fn default_branch(workspace: &Utf8Path) -> Result<(String, String)> {
         })
 }
 
-/// Runs a git command that prints a diff or a listing, without the user's private
-/// files, and adds how many it would have named to `left_out`.
+/// Runs a git command that prints a diff or a listing of the whole repository,
+/// without the user's private files, and adds how many it would have named to
+/// `left_out`. What the user set for their own screen, colours or another diff
+/// program, does not apply.
 pub fn without_private(
     workspace: &Utf8Path,
     arguments: &[&str],
@@ -297,27 +291,32 @@ pub fn without_private(
     git: impl Fn(&[&str]) -> Result<String>,
 ) -> Result<String> {
     let private = LeftOut::of(workspace);
-    if private.is_empty() {
-        return git(arguments);
-    }
+    // A listing names files from here down unless it is told otherwise.
+    let listing = arguments.first() == Some(&"ls-files");
     let with = |options: &[&str], paths: &[String]| {
         let mut all = arguments.to_vec();
+        all.extend(if listing {
+            &["--full-name"][..]
+        } else {
+            &["--no-ext-diff", "--no-color"]
+        });
         all.extend(options);
         all.push("--");
         all.extend(paths.iter().map(String::as_str));
         git(&all)
     };
-    // A listing names files from here down, a diff those of the whole repository.
-    let listing = arguments.first() == Some(&"ls-files");
-    let named = if listing {
-        with(&["-z"], &private.only())?
-    } else {
-        with(&["--name-only", "-z"], &private.only())?
-    };
-    let count = named.split('\0').filter(|name| !name.trim().is_empty());
-    *left_out = left_out.saturating_add(count.count());
-    let mut paths = vec![if listing { "." } else { ":(top)" }.to_owned()];
-    paths.extend(private.excluded());
+    let mut paths = vec![":(top)".to_owned()];
+    if !private.is_empty() {
+        let options = if listing {
+            &["-z"][..]
+        } else {
+            &["--name-only", "-z"]
+        };
+        let named = with(options, &private.only())?;
+        let count = named.split('\0').filter(|name| !name.trim().is_empty());
+        *left_out = left_out.saturating_add(count.count());
+        paths.extend(private.excluded());
+    }
     with(&[], &paths)
 }
 

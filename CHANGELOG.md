@@ -562,6 +562,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - `python -m unittest discover` with a file pattern that matches every test, such as
   `-p "*.py"`, counts as running the whole suite.
 - `rune ask` prints what helps after a run that failed part way, not only what failed.
+- `rune review` finds what is staged in a repository without a commit, and new files outside
+  the folder it is started in. A diff program or colours you set for git no longer get into
+  the diff the model reads.
 
 #### Local model servers
 

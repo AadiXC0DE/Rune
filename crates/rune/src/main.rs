@@ -1048,7 +1048,15 @@ fn run_review(
 /// The user's private files are left out, and counted in `left_out`.
 fn pending_changes(workspace: &Utf8Path, left_out: &mut usize) -> Result<String> {
     let run = |arguments: &[&str]| run_git(workspace, arguments);
-    let tracked = review_target::without_private(workspace, &["diff", "HEAD"], left_out, run)?;
+    // Without a commit yet all of it is new, which is a diff from nothing.
+    let base = match run(&["rev-parse", "--verify", "--quiet", "HEAD"]) {
+        // Not a repository.
+        Ok(head) if head.trim().is_empty() => return Ok(String::new()),
+        Ok(_) => "HEAD".to_owned(),
+        Err(_) => run(&["hash-object", "-t", "tree", "--stdin"])?,
+    };
+    let compare = ["diff", base.trim()];
+    let tracked = review_target::without_private(workspace, &compare, left_out, run)?;
     let listing = ["ls-files", "--others", "--exclude-standard"];
     let untracked = review_target::without_private(workspace, &listing, left_out, run)?;
 
@@ -1067,8 +1075,8 @@ fn pending_changes(workspace: &Utf8Path, left_out: &mut usize) -> Result<String>
 
 /// Runs a git subcommand in the workspace.
 ///
-/// A repository that is absent or has no commits yet yields no changes rather
-/// than a failure, because there is nothing to review in either case.
+/// A repository that is absent yields no changes rather than a failure, because
+/// there is nothing to review.
 fn run_git(workspace: &Utf8Path, arguments: &[&str]) -> Result<String> {
     let output = std::process::Command::new("git")
         .args(arguments)
