@@ -400,6 +400,7 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 #### Sessions and undo
 
+- A conversation started with `/new` had no title. It takes one from its first message.
 - `/undo` deleted ignored files, such as a local database or `.env`, after a turn that
   had changed `.gitignore`. They stay, and the list says so.
 - Undo gave a file only you could read to everyone on the machine, and took a group's

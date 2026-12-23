@@ -443,3 +443,31 @@ fn files_stay_when_the_conversation_cannot_go_back() {
     assert_eq!(fixture.read("x.txt").as_deref(), Some("x\n"), "{shown}");
     assert_eq!(fixture.sessions().len(), 1, "{shown}");
 }
+
+/// The title is what the list of sessions calls it, and it comes from the first
+/// prompt of each.
+#[test]
+fn a_conversation_started_with_new_gets_a_title_of_its_own() {
+    let fixture = Fixture::new();
+    fixture.run(
+        &[],
+        vec![Turn::text("one"), Turn::text("two"), Turn::text("three")],
+        &["count the files", "/new", "sort the names", "and again"],
+    );
+    let mut titles: Vec<String> = fixture
+        .sessions()
+        .iter()
+        .flat_map(|id| {
+            let log = fixture.paths().sessions_dir().join(id).join("events.jsonl");
+            let text = std::fs::read_to_string(log).expect("log");
+            text.lines()
+                .filter(|line| line.contains("\"title_set\""))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    titles.sort_by_key(|line| line.contains("sort the names"));
+    assert_eq!(titles.len(), 2, "{titles:?}");
+    assert!(titles[0].contains("count the files"), "{titles:?}");
+    assert!(titles[1].contains("sort the names"), "{titles:?}");
+}

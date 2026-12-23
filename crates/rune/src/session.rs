@@ -6122,6 +6122,7 @@ fn converse(live: Live) -> Result<Ended> {
                         // a session that has sent nothing.
                         host.forget_context();
                         host.estimate_context(&history)?;
+                        is_first_prompt = config.settings.session_titles;
                         note(format!("started session {id}"));
                     }
                     Handled::Fork => {
