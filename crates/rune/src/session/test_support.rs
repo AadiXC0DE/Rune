@@ -24,6 +24,7 @@ use rune_tools::contract::ExecutionContext;
 use rune_tools::registry::Registry;
 
 use super::calls::Calls;
+use super::plan_block::PlanBlock;
 use super::screen::{LiveSink, Screen};
 use super::stream::{ReasoningMode, Stream};
 use super::{
@@ -287,8 +288,7 @@ pub(super) fn test_host() -> SessionHost {
         last_failed: Mutex::new(None),
         continue_offer: Mutex::new(None),
         refusal: Mutex::new(None),
-        plan: Mutex::new(None),
-        plan_visible: std::sync::atomic::AtomicBool::new(true),
+        plan_block: PlanBlock::new(true),
         files: crate::file_index::SharedIndex::default(),
         touched: Mutex::new(std::collections::BTreeSet::new()),
         cleared: Mutex::new(std::collections::VecDeque::new()),
