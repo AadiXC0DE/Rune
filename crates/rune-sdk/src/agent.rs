@@ -26,7 +26,7 @@ use rune_agent::steering::{Cancellation, SteeringQueue};
 use rune_agent::turn::{CallResult, Event, StopReason, TurnOutcome};
 pub use rune_agent::turn::{HookVeto, PostToolEffect, PreToolOutcome, PreparedCall};
 use rune_core::budget::{Budget, BudgetSet, LimitDescription, LimitName};
-use rune_core::config::Layer;
+use rune_core::config::{Effort, Layer};
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::tool::ToolSpec;
 use rune_net::error::NetError;
@@ -651,6 +651,14 @@ impl fmt::Debug for AgentOptions {
     }
 }
 
+/// What the embedder chose about how the model answers.
+#[derive(Clone, Copy, Debug, Default)]
+struct ModelChoices {
+    effort: Effort,
+    max_output: Option<u64>,
+    temperature: Option<f64>,
+}
+
 /// Options for one prompt.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct PromptOptions {
@@ -891,6 +899,7 @@ pub struct Agent {
     limits: BudgetSet,
     /// The window automatic compaction decides against, when it is on.
     auto_compact: Option<compaction::Window>,
+    choices: ModelChoices,
     hooks: Option<Arc<dyn Hooks>>,
     snapshots: Option<Snapshots>,
     sources: AgentSources,
@@ -1012,6 +1021,7 @@ impl Agent {
                         .unwrap_or(rune_net::catalog::DEFAULT_CONTEXT_WINDOW),
                 )
             }),
+            choices: ModelChoices::default(),
             hooks: None,
             snapshots: None,
             sources,
@@ -1053,6 +1063,30 @@ impl Agent {
     #[must_use]
     pub fn with_limits(mut self, limits: BudgetSet) -> Self {
         self.limits = limits;
+        self
+    }
+
+    /// Sets the reasoning effort asked of the model. One it does not take becomes
+    /// the nearest it does. Without it the model's own default applies.
+    #[must_use]
+    pub const fn with_effort(mut self, effort: Effort) -> Self {
+        self.choices.effort = effort;
+        self
+    }
+
+    /// Sets the largest answer the model is known to produce, in tokens. Without
+    /// it a dialect that requires a limit uses a small one, which cuts a long
+    /// answer short.
+    #[must_use]
+    pub const fn with_max_output_tokens(mut self, tokens: u64) -> Self {
+        self.choices.max_output = Some(tokens);
+        self
+    }
+
+    /// Sets the sampling temperature, over the model's default.
+    #[must_use]
+    pub const fn with_temperature(mut self, temperature: f64) -> Self {
+        self.choices.temperature = Some(temperature);
         self
     }
 
@@ -1264,6 +1298,7 @@ impl Agent {
             specs: Arc::clone(&self.specs),
             limits: self.limits.clone(),
             auto_compact: self.auto_compact,
+            choices: self.choices,
             hooks: self.hooks.clone(),
             snapshots: self.snapshots.clone(),
             max_steps: if options.max_steps == 0 {
@@ -1463,6 +1498,7 @@ struct TurnContext {
     limits: BudgetSet,
     max_steps: u64,
     auto_compact: Option<compaction::Window>,
+    choices: ModelChoices,
     hooks: Option<Arc<dyn Hooks>>,
     snapshots: Option<Snapshots>,
 }
@@ -1613,13 +1649,9 @@ impl rune_agent::turn::Host for SdkHost<'_> {
     // The program that embeds this keeps its own record and limits, and has not
     // been given a way to say these.
     rune_agent::host_without!(
-        effort,
-        max_output_tokens,
-        context_window,
         fast_mode,
         provider_order,
         provider_strict,
-        compat,
         observed_overflow,
         pre_compact,
         answer_note,
@@ -1633,8 +1665,7 @@ impl rune_agent::turn::Host for SdkHost<'_> {
         accepts_images,
         provider_head_timeout_ms,
         cache_key,
-        conversation,
-        temperature
+        conversation
     );
 
     fn dialect(&self) -> &dyn Provider {
@@ -1737,6 +1768,40 @@ impl rune_agent::turn::Host for SdkHost<'_> {
     fn context_replaced(&self, report: &compaction::CompactionReport) {
         // The summary request is billed like any other.
         self.context.store_usage(report.usage);
+    }
+
+    /// What the endpoint and the model want is known from their names, as in
+    /// every other host.
+    fn compat(
+        &self,
+        model: &str,
+    ) -> (
+        rune_net::compat::EndpointCompat,
+        rune_net::compat::ModelTraits,
+    ) {
+        rune_net::compat::resolve(
+            self.provider.name(),
+            Some(&self.context.endpoint.base_url),
+            model,
+        )
+    }
+
+    fn effort(&self) -> Effort {
+        let requested = self.context.choices.effort;
+        let (_, traits) = self.compat(&self.context.model);
+        rune_net::compat::effective_effort(requested, requested != Effort::Auto, &traits)
+    }
+
+    fn max_output_tokens(&self) -> Option<u64> {
+        self.context.choices.max_output
+    }
+
+    fn temperature(&self) -> Option<f64> {
+        self.context.choices.temperature
+    }
+
+    fn context_window(&self) -> Option<u64> {
+        self.context.auto_compact.map(|window| window.0)
     }
 
     fn compaction_abandoned(&self, usage: &Usage) {

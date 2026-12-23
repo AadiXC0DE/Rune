@@ -2402,6 +2402,11 @@ Three more requests round out a session for an embedding program:
 can drive a session. `rune-sdk` is the library an embedder links against: the
 host supplies the credential, the tools, and the network path.
 
+Requests are shaped for the endpoint and the model as everywhere else in Rune.
+`with_effort`, `with_max_output_tokens` and `with_temperature` choose how the model
+answers; set the output limit for a model whose dialect requires one, or a long answer
+is cut at a small default.
+
 An agent can also take `with_hooks`, whose `pre_tool`, `post_tool` and
 `turn_end` callbacks run where the terminal's hooks run (a rewritten call is
 checked by policy again, and a turn is continued at most three times), and

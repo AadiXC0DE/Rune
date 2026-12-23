@@ -112,6 +112,32 @@ fn options(base_url: &str, fetch: Arc<dyn HostFetch>) -> AgentOptions {
 }
 
 #[test]
+fn a_request_is_shaped_for_its_model_and_carries_what_was_chosen() {
+    let frames = [
+        r#"{"type":"message_start","message":{"id":"m","usage":{"input_tokens":10}}}"#,
+        r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}"#,
+        r#"{"type":"message_stop"}"#,
+    ];
+    let endpoint = MockEndpoint::start(vec![Script::Frames(frames.map(str::to_owned).to_vec())]);
+    let mut options = options(&endpoint.base_url(), Arc::new(CountingFetch::new()));
+    options.dialect = Dialect::Anthropic;
+    options.model = Some("claude-sonnet-5-6".to_owned());
+    let mut agent = Agent::new(options)
+        .expect("agent")
+        .with_effort(rune_core::config::Effort::High)
+        .with_max_output_tokens(20_000);
+    let mut turn = agent
+        .prompt("hello", PromptOptions::default())
+        .expect("turn");
+    turn.result().expect("result");
+    let body = endpoint.last_body().expect("a request");
+    // This model refuses a thinking budget and takes an effort instead.
+    assert_eq!(body["thinking"]["type"], "adaptive", "{body}");
+    assert_eq!(body["output_config"]["effort"], "high", "{body}");
+    assert_eq!(body["max_tokens"], 20_000, "{body}");
+}
+
+#[test]
 fn native_gemini_executes_a_host_tool_and_replays_its_signature() {
     struct GeminiFetch(AtomicUsize);
     impl HostFetch for GeminiFetch {

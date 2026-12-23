@@ -15,6 +15,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - The model is told your `deny` rules when a session starts, with what a narrower rule
   still allows, so it no longer spends calls on what you refuse. `rune prompt --show`
   prints the list; it is sent to your provider like the rest of the instructions.
+- In the Rust SDK `Agent::with_effort`, `with_max_output_tokens` and `with_temperature`
+  choose how the model answers, and requests are shaped for the model: a thinking model
+  gets its thinking back, and one that takes an effort is not sent a budget it refuses.
 - An editor's model list has the models of every connected provider, the ones used last
   first, and choosing one of another provider continues the same conversation there. A
   session opened again goes on with the provider it was on.
