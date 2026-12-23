@@ -374,6 +374,28 @@ fn torn_tail_does_not_change_the_requested_durable_prefix_or_source_bytes() {
 }
 
 #[test]
+fn calls_that_were_given_up_can_be_passed_and_calls_that_may_still_run_cannot() {
+    let fixture = Fixture::new();
+    let store = SessionStore::open(&fixture.paths.session_dir(&fixture.id)).expect("store");
+    let call = SessionEvent::ToolCall {
+        call_id: "c".into(),
+        name: "shell".into(),
+        arguments: "{}".into(),
+    };
+    store.append(call).expect("call");
+    // Another process may be running it right now.
+    assert!(!fixture.fork(fixture.id.as_str(), "15").status.success());
+    let went_on = SessionEvent::UserMessage {
+        text: "go on".into(),
+    };
+    store.append(went_on).expect("message");
+    for at in ["15", "16"] {
+        let output = fixture.fork(fixture.id.as_str(), at);
+        assert!(output.status.success(), "{at}: {output:?}");
+    }
+}
+
+#[test]
 fn malformed_tool_sequences_are_refused_before_a_destination_is_created() {
     use rune_session::{EventFrame, write_log_atomic};
 

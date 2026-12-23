@@ -1756,10 +1756,11 @@ Resume either session by its ID. The copied events retain their sequence numbers
 and timestamps, followed by a `forked_from` provenance event. The original is
 never rewritten. Boundaries that leave any tool call unanswered are refused,
 including partial result groups; choose the final result of the group or a later
-event. Child sessions cannot be forked. An unfinished assistant answer retains
-the usual interrupted replay behavior. Forking copies journal history only,
-without changing workspace files or copying undo journals, manual compaction
-archives, or global usage ledger entries.
+event. Calls that a killed run left without a result count as interrupted and can be
+passed. Child sessions cannot be forked. An unfinished assistant answer retains
+the usual interrupted replay behavior. Forking copies journal history
+and the instructions its requests open with, without changing workspace files or
+copying undo journals, manual compaction archives, or global usage ledger entries.
 
 ### Objectives, plans and approvals
 
@@ -1987,7 +1988,8 @@ says which of them led to changed files. For the one you choose, the conversatio
 files or both go back to before it. The conversation goes on in a new session, with the
 message in the prompt to edit unless you pick `fork here`; `/resume <id>` returns to the
 earlier session, which is left as it was. Before files are restored you see what would
-change, files changed outside the session named first, and are asked. `/redo` brings
+change, files changed outside the session named first, and are asked. When the
+conversation cannot go back, the files stay as well. `/redo` brings
 them back. A message sent while a turn ran has no checkpoint of its own, so only the
 conversation can go back to it, as in a folder that is not a git repository.
 `/rewind <n> [conversation|files|both]` does it at once, where 1 is the newest message;

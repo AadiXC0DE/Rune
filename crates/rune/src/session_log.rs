@@ -192,7 +192,7 @@ impl Recorder {
                 RuneError::new(ErrorCode::NotFound, "the session has nothing to fork yet")
             })?;
         let destination = SessionId::generate();
-        rune_session::fork::fork(paths, &self.store.id(), &destination, last)?;
+        rune_session::fork::fork_at_rest(paths, &self.store.id(), &destination, last)?;
         Ok(destination)
     }
 
@@ -218,7 +218,7 @@ impl Recorder {
                 )
             })?;
         let destination = SessionId::generate();
-        rune_session::fork::fork(paths, &self.store.id(), &destination, before.seq)?;
+        rune_session::fork::fork_at_rest(paths, &self.store.id(), &destination, before.seq)?;
         Ok(destination)
     }
 

@@ -6080,10 +6080,37 @@ fn converse(live: Live) -> Result<Ended> {
                                 Ok(None) => choose_rewind(reader, &host, &sink.stream, &messages)?,
                             },
                         };
+                        let fork = |index: usize| {
+                            lock_value(&recorder)
+                                .fork_before(&config.paths, index)
+                                .map_err(|err| error_note(&err))
+                        };
+                        // Made before any file goes back, so that the files stay
+                        // when the conversation cannot follow them.
+                        let mut forked = None;
                         if let Some(choice) = &chosen
                             && let Some(turn) = choice.files_turn
-                            && !restore_for_rewind(reader, &host, &sink.stream, turn, choice.asked)?
+                            && !restore_for_rewind(
+                                reader,
+                                &host,
+                                &sink.stream,
+                                turn,
+                                choice.asked,
+                                &mut || {
+                                    forked = choice.conversation.map(|_| fork(choice.index));
+                                    !matches!(forked, Some(Err(_)))
+                                },
+                            )?
                         {
+                            match forked {
+                                Some(Err(err)) => {
+                                    host.commit_lines(&[format!("could not rewind: {err}")]);
+                                }
+                                Some(Ok(id)) => {
+                                    let _ = std::fs::remove_dir_all(config.paths.session_dir(&id));
+                                }
+                                None => {}
+                            }
                             return Ok(Step::Continue);
                         }
                         if chosen.is_some() {
@@ -6098,9 +6125,8 @@ fn converse(live: Live) -> Result<Ended> {
                         }) = chosen
                         {
                             let original = host.session_id_name();
-                            let forked = lock_value(&recorder)
-                                .fork_before(&config.paths, index)
-                                .map_err(|err| error_note(&err))
+                            let forked = forked
+                                .unwrap_or_else(|| fork(index))
                                 .and_then(|id| open_saved(&config.paths, id.as_str()));
                             match forked {
                                 Err(err) => note(format!("could not rewind: {err}")),
@@ -14313,14 +14339,16 @@ fn choose_rewind(
 }
 
 /// Restores the files to before `turn`. From the menu it first shows what that
-/// would change, files changed outside the session named, and asks. Returns
-/// whether the rewind goes ahead.
+/// would change, files changed outside the session named, and asks. `ready` runs
+/// right before a file changes and can still stop it. Returns whether the rewind
+/// goes ahead.
 fn restore_for_rewind(
     reader: &mut rune_term::input::KeyReader,
     host: &SessionHost,
     out: &LiveSink,
     turn: u64,
     asked: RestoreAsked,
+    ready: &mut dyn FnMut() -> bool,
 ) -> Result<bool> {
     use crate::checkpoint::{FileChange, RestoreReport};
     let refused = |lines: &[String]| {
@@ -14360,6 +14388,9 @@ fn restore_for_rewind(
         )? {
             return Ok(false);
         }
+    }
+    if !ready() {
+        return Ok(false);
     }
     match host.restore_before_turn(turn, false, force) {
         Ok(RestoreReport::Done(changes)) => {

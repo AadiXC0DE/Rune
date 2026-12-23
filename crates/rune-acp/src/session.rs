@@ -438,7 +438,7 @@ impl Sessions {
         let mcp = session.mcp.clone();
         let source = session.store.id();
         let destination = SessionId::generate();
-        rune_session::fork::fork(&self.paths, &source, &destination, last)?;
+        rune_session::fork::fork_at_rest(&self.paths, &source, &destination, last)?;
         let name = destination.to_string();
         self.open(defaults, &name, roots)?;
         if let Some(forked) = self.entries.get_mut(&name) {
