@@ -60,6 +60,11 @@ const MAX_LEFTOVERS: usize = 16;
 const BACKGROUND_NOTICE: &str =
     "[processes started by this command are still running in the background]";
 
+/// Line added in the same place on Windows, where such processes end with the
+/// command that started them.
+const ENDED_NOTICE: &str = "[processes this command left running were ended when it exited; to \
+     keep one, run it as a command of its own, without `&`, and follow it with interact]";
+
 /// Bounds on the time an `interact` waits for a session to take its input.
 ///
 /// The wait follows the call's own window, so a caller that asked to return at
@@ -560,6 +565,9 @@ impl Shell {
                 Some(&self.runs),
             );
             tell_refused(&mut text, exit.is_success(), &process, context);
+            if process.ended_leftovers() && !process.timed_out() {
+                push_line(&mut text, ENDED_NOTICE);
+            }
             self.keep_leftovers(Leftover::Run(process), &mut text);
             if !exit.is_success()
                 && let Some(note) = dialect_note(rune_exec::command::shell().1, &text)
@@ -765,6 +773,9 @@ impl Shell {
             // A session that has ended is observed once more and then dropped,
             // so a later call cannot report output that was already returned.
             let _ = lock(&self.state).sessions.remove(&id);
+            if session.process.ended_leftovers() && !session.process.timed_out() {
+                push_line(&mut text, ENDED_NOTICE);
+            }
             self.keep_leftovers(Leftover::Session(Arc::clone(&held)), &mut text);
             let exit = session.judged_exit(exit);
             tell_refused(&mut text, exit.is_success(), &session.process, context);
@@ -4141,6 +4152,28 @@ mod tests {
         );
         assert!(!second.text.contains("frame 4"), "{}", second.text);
         assert!(second.full_text.expect("full log").contains("frame 4"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_command_whose_background_processes_were_ended_says_so() {
+        let tool = shell(4, TEST_CAP);
+        let (_dir, context) = workspace();
+        let run = |command: &str| {
+            let arguments = serde_json::json!({"action": "run", "command": command});
+            text(&tool, &context, &arguments)
+        };
+        // PowerShell and `cmd.exe` have no `&` that means this.
+        if rune_exec::command::shell().1 != rune_exec::command::ShellKind::Bash {
+            return;
+        }
+        let left = run("sleep 30 & echo hi");
+        assert!(left.contains("hi"), "{left}");
+        assert!(left.contains(ENDED_NOTICE), "{left}");
+        for quiet in ["echo hi", "sleep 0.1 & wait; echo hi", "echo hi | cat"] {
+            let output = run(quiet);
+            assert!(!output.contains(ENDED_NOTICE), "{output}");
+        }
     }
 
     #[test]

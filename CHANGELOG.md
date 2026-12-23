@@ -696,6 +696,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
   `nul`, `com1.txt`, `a:b` or one that ends in a dot, and say why.
 - On Windows, closing an MCP server took about two seconds.
 - `rune workspace add` writes and shows a Windows path without its `\\?\` prefix.
+- When a command leaves processes running, such as `npm run dev &`, its result says that they
+  were ended with it and how to keep one. The model was told only that the command went well.
 
 #### Linux and macOS
 

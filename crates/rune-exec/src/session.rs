@@ -377,11 +377,24 @@ struct Inner {
     leftovers: Leftovers,
     /// Set when `kill_after` ended the process at its deadline.
     timed_out: AtomicBool,
+    /// Set when an owner that wanted to keep the group had to lose it.
+    ended_leftovers: AtomicBool,
     #[cfg(target_os = "linux")]
     terminal: Option<std::fs::File>,
     /// The job holding the child's tree, when one could be created and joined.
     #[cfg(windows)]
     job: Option<crate::job::Job>,
+}
+
+#[cfg(windows)]
+impl Inner {
+    /// Whether the job has processes besides the child.
+    fn holds_more_than_the_child(&self) -> bool {
+        self.job
+            .as_ref()
+            .and_then(|job| job.process_ids().ok())
+            .is_some_and(|ids| ids.iter().any(|id| *id != self.group))
+    }
 }
 
 impl Process {
@@ -548,6 +561,7 @@ impl Process {
             group,
             leftovers: options.leftovers,
             timed_out: AtomicBool::new(false),
+            ended_leftovers: AtomicBool::new(false),
             #[cfg(target_os = "linux")]
             terminal,
             #[cfg(windows)]
@@ -829,6 +843,13 @@ impl Process {
     #[must_use]
     pub fn group_alive(&self) -> bool {
         group_alive(self.inner.group)
+    }
+
+    /// Whether processes the child left running were ended with it although the
+    /// group was to be kept, which is the case on Windows. Known once it exited.
+    #[must_use]
+    pub fn ended_leftovers(&self) -> bool {
+        self.inner.ended_leftovers.load(Ordering::Acquire)
     }
 
     /// Ends what is left of the group, if anything is.
@@ -1134,6 +1155,10 @@ fn spawn_waiter(inner: Arc<Inner>) -> io::Result<()> {
             // and a process id stays taken while its handle is open, which is
             // why the child is released only afterwards. An owner that keeps
             // the group ends it later, where the platform has groups to keep.
+            #[cfg(windows)]
+            if inner.leftovers == Leftovers::Keep && inner.holds_more_than_the_child() {
+                inner.ended_leftovers.store(true, Ordering::Release);
+            }
             if inner.leftovers == Leftovers::End || cfg!(not(unix)) {
                 force_group(&inner);
             }

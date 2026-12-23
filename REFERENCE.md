@@ -2025,7 +2025,9 @@ files changed outside the session are only replaced with `confirm` at the end. I
 session that reads whole lines, `/rewind` prints the numbered list.
 
 A call you interrupt tells the model that you stopped it and what it had printed
-by then. A command left running as a session keeps running.
+by then. A command left running as a session keeps running. What a command starts with `&`
+keeps running after it on Linux and macOS; on Windows it ends with the command. The result
+says so either way.
 
 Run `rune help` for everything, or see [COMMANDS.md](COMMANDS.md) for the full
 reference.
