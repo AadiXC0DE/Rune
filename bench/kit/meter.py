@@ -8,7 +8,7 @@ It never guesses. A model without a price is refused before it costs anything. A
 usage is missing, cut off or priced in a way the table does not know gets no cost and says why
 in `usage_problem`, never $0. With `--token` it holds the provider's key itself: the program
 behind it gets the token, which opens nothing but this meter, and may send only what a run
-needs, for one model at no more than one effort.
+needs, for the models of that run at no more than one effort.
 """
 
 import argparse
@@ -402,6 +402,7 @@ class State:
         self.canary = getattr(args, "canary", None) or ""
         self.key, self.token = args.key_value, args.token
         self.model, self.effort = args.model, args.effort
+        self.models = {args.model, *(getattr(args, "also_model", None) or [])}
         # What each request still open would be logged as, by its number.
         self.open = {}
         self.lock = threading.Lock()
@@ -427,7 +428,7 @@ class State:
                 return 404, "path", "the meter does not pass on %s %s" % (method, path.split("?", 1)[0])
         if not paid:
             return None
-        if self.model is not None and model != self.model:
+        if self.model is not None and model not in self.models:
             return 403, "model", "this run may use %s only, not %s" % (self.model, model)
         if lookup_model(self.prices, model) is None:
             return 403, "price", "there is no price for the model %s" % model
@@ -786,6 +787,8 @@ def build_parser():
     parser.add_argument("--token", help="what the program sends instead of the key; the meter then "
                                         "sends the key itself and refuses every other caller")
     parser.add_argument("--model", help="the only model a request may name")
+    parser.add_argument("--also-model", action="append", default=[],
+                        help="with --model: another one, for a run whose subagents have their own. Repeatable")
     parser.add_argument("--effort", choices=EFFORTS, help="the highest reasoning effort a request may ask for")
     parser.add_argument("--drain-s", type=float, default=180.0,
                         help="how long to wait for open requests when stopped")

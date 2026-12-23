@@ -147,7 +147,7 @@ class Runner:
             self.promised += min(limits)
             return min(limits)
 
-    def start_meter(self, logdir, harness, task, trial, tmp, canary, allowed, token):
+    def start_meter(self, logdir, harness, task, trial, tmp, canary, allowed, token, also=()):
         a = self.args
         argv = [
             sys.executable, str(HERE / "meter.py"), "--token", token, "--key-stdin", "--model", a.model,
@@ -160,6 +160,8 @@ class Runner:
             argv += ["--upstream-anthropic", a.upstream_anthropic]
         if a.effort:
             argv += ["--effort", a.effort]
+        for model in also:
+            argv += ["--also-model", model]
         if canary:
             argv += ["--canary", canary]
         if a.session_header:
@@ -263,7 +265,8 @@ class Runner:
             (info / "exclude").write_text("\n".join(kit.EXCLUDES) + "\n")
 
             before = {p: kit.tree_files(workspace / p) for p in task.protected}
-            metering, port = self.start_meter(logdir, harness, task.name, trial, tmp, task.canary, allowed, token)
+            metering, port = self.start_meter(logdir, harness, task.name, trial, tmp, task.canary, allowed, token,
+                                              getattr(module, "ALSO_MODELS", ()))
             ctx = {
                 "bin": prefix[0] if prefix else None, "cmd": prefix, "home": home, "workspace": workspace,
                 "task_dir": task.dir, "proxy_url": "http://127.0.0.1:%d" % port,
@@ -762,12 +765,14 @@ def run_suite(args, modules, adapters, fail):
             print("run.py: %s holds a round already; go on with it with --resume, or name another folder"
                   % args.out, file=sys.stderr)
             return 2, args.out
-        price = meter.lookup_model(meter.load_prices(args.prices), args.model)
-        if price is None:
-            fail("there is no price for %s in %s; add it from the vendor's page, with its address and "
-                 "the day" % (args.model, args.prices))
-        print("prices for %s read on %s at %s" % (
-            args.model, price.get("fetched", "an unknown day"), price.get("source", "an unknown place")), flush=True)
+        also = {model for module in modules for model in getattr(module, "ALSO_MODELS", ())}
+        for model in [args.model, *sorted(also - {args.model})]:
+            price = meter.lookup_model(meter.load_prices(args.prices), model)
+            if price is None:
+                fail("there is no price for %s in %s; add it from the vendor's page, with its address and "
+                     "the day" % (model, args.prices))
+            print("prices for %s read on %s at %s" % (
+                model, price.get("fetched", "an unknown day"), price.get("source", "an unknown place")), flush=True)
         if args.out is None:
             args.out = str(ROOT / "bench" / "results" / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
         args.served = set(split_names(args.upstream_dialects)) or {

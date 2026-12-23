@@ -33,7 +33,7 @@ import stats  # noqa: E402
 VARIANTS = HERE / "variants"
 RERUN = run.RERUN
 AB_SCHEMA = "rune-kit-ab/1"
-VARIANT_KEYS = {"description", "env", "flags", "files"}
+VARIANT_KEYS = {"description", "env", "flags", "files", "models"}
 LOG_HEADER = (
     "| date (UTC) | control | candidate | split | trials | model | pass@1 c -> k | CI "
     "| input change | cost change | decision |\n"
@@ -67,7 +67,10 @@ def load_variant(name, directory=VARIANTS):
         raise VariantError("error: variant %s: flags must be a list of strings" % name)
     if not (isinstance(files, dict) and all(isinstance(v, str) for v in files.values())):
         raise VariantError("error: variant %s: files must map paths to strings" % name)
-    return {"description": data.get("description", ""), "env": env, "flags": flags, "files": files}
+    models = data.get("models", [])
+    if not (isinstance(models, list) and all(isinstance(m, str) for m in models)):
+        raise VariantError("error: variant %s: models must be a list of strings" % name)
+    return {"description": data.get("description", ""), "env": env, "flags": flags, "files": files, "models": models}
 
 
 def merge(prepared, variant, home):
@@ -105,6 +108,7 @@ def variant_adapter(name, variant, base, rune_bin):
         SETS_EFFORT=base.SETS_EFFORT,
         WALL=base.WALL,
         VERIFIED=getattr(base, "VERIFIED", True),
+        ALSO_MODELS=variant.get("models", []),
     )
     binary = os.path.abspath(rune_bin)
 

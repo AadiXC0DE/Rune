@@ -376,6 +376,13 @@ class HoldsTheKey(MeterCase):
         self.assertEqual(self.ask(ASK, **{"x-api-key": "another"})[0], 401)
         self.assertEqual(self.last(), before, "nothing refused was sent on")
 
+    def test_a_run_whose_subagents_have_a_model_may_use_that_one_too(self):
+        self.begin("--model", "claude-sonnet-5-6", "--also-model", "claude-haiku-5-5")
+        for model, status in (("claude-sonnet-5-6", 200), ("claude-haiku-5-5", 200), ("claude-opus-5-6", 403)):
+            self.assertEqual(self.ask(dict(ASK, model=model))[0], status, model)
+        costs = [row["cost_usd"] for row in self.rows()[:2]]
+        self.assertGreater(costs[0], costs[1], "each at its own price")
+
     def test_the_key_can_come_over_stdin(self):
         url = "http://127.0.0.1:%d" % self.fake_port
         self.proc = subprocess.Popen(

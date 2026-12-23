@@ -149,7 +149,8 @@ The first variant is the control. Each variant is a file `bench/kit/variants/<na
 `env` overrides the Rune adapter's variables, `flags` are extra global flags placed before `ask`,
 and `files` are written under the run's home (the runner sets `XDG_CONFIG_HOME` to
 `<home>/.config`, so `.config/rune/SYSTEM.md` replaces the system prompt). `{home}` in an `env`
-value or a `files` key is the run's home. Unknown keys are refused. Each variant runs as its own
+value or a `files` key is the run's home. `models` lists the models its requests may name beside
+the one of the round, for subagents on a model of their own. Unknown keys are refused. Each variant runs as its own
 harness row, `rune@<name>`, interleaved with the others by trial and task.
 
 After the run `ab.py` writes the usual `report.md` and `report.json` and prints, and appends to

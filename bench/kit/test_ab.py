@@ -12,6 +12,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import ab  # noqa: E402
+import adapters.rune as rune_adapter  # noqa: E402
 import wall  # noqa: E402
 
 RUNE = Path(os.environ.get("RUNE_BINARY") or HERE.parent.parent / "target" / "release" / "rune")
@@ -54,6 +55,12 @@ class VariantCase(unittest.TestCase):
         self.assertEqual(merged["env"]["RUNE_TOOL_TEXT"], "/tmp/home/text.json")
         self.assertEqual(merged["files"], {"text.json": "{}"})
         self.assertEqual(prepared["env"]["RUNE_MODEL"], "m", "the input is not changed")
+
+    def test_a_variant_names_the_models_of_its_subagents(self):
+        variant = ab.load_variant("readers-haiku")
+        self.assertEqual(variant["models"], [variant["env"]["RUNE_CHILD_MODEL"]])
+        self.assertEqual(ab.variant_adapter("r", variant, rune_adapter, "rune").ALSO_MODELS, variant["models"])
+        self.assertEqual(ab.load_variant("control")["models"], [])
 
     def test_unknown_variant_key_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
