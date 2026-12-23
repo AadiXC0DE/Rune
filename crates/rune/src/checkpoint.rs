@@ -833,8 +833,12 @@ impl Checkpoints {
             .first_not_held(&tree, files)
             .map_err(|error| failed(&error))?
         {
-            return Err(if skipped.contains(&file) {
-                format!("`{file}` is too large for a checkpoint")
+            // A repository without a commit is listed as a folder.
+            let left_out = |skipped: &String| {
+                *skipped == file || (skipped.ends_with('/') && file.starts_with(skipped))
+            };
+            return Err(if skipped.iter().any(left_out) {
+                format!("`{file}` is too large for a checkpoint or cannot be read for one")
             } else if shadow.leaves_out(&file) {
                 format!("`{file}` is a private file, which no checkpoint holds")
             } else if listed {

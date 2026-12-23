@@ -1970,7 +1970,9 @@ a whole drive gets no checkpoints, since that would copy everything in it.
 A checkpoint holds files byte for byte, whatever `.gitattributes` says about line
 endings, encodings or filters. A checkpoint an earlier version took holds what git made
 of some of them. Going back to one gives a file the line endings or the encoding it has
-now, or those git gives it on a checkout when the file is gone.
+now, or those git gives it on a checkout when the file is gone. A file that cannot be
+read, because another program holds it, and a repository in the project that has no
+commit yet are left out of a checkpoint, and undo leaves them as they are.
 
 ### When a provider refuses or a limit is reached
 

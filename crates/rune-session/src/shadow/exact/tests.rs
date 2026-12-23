@@ -203,3 +203,78 @@ fn a_pointer_as_large_as_its_file_is_not_taken_for_it() {
     let taken = shadow.snapshot("s1", "first").expect("snapshot");
     holds_everything(&shadow, &work, &taken.tree);
 }
+
+/// Keeps every other program from reading a file until it is dropped.
+struct Locked {
+    #[cfg(windows)]
+    _file: std::fs::File,
+    #[cfg(not(windows))]
+    path: Utf8PathBuf,
+}
+
+impl Locked {
+    fn new(path: Utf8PathBuf) -> Self {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            let mut options = std::fs::OpenOptions::new();
+            let file = options.read(true).share_mode(0).open(path);
+            Self {
+                _file: file.expect("locked"),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).expect("mode");
+            Self { path }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for Locked {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::Permissions::from_mode(0o644);
+        std::fs::set_permissions(&self.path, mode).expect("mode");
+    }
+}
+
+#[test]
+fn what_git_cannot_add_is_left_out_and_left_alone() {
+    let fixture = Fixture::new(&[]);
+    let work = fixture.work();
+    write(&fixture, "index.db", b"first\n");
+    fixture.commit(&[]);
+    let shadow = fixture.open(&work);
+    shadow.snapshot("s1", "earlier").expect("snapshot");
+    std::fs::create_dir(work.join("demo")).expect("folder");
+    git(&work.join("demo"), &[], &["init", "-q"]);
+    write(&fixture, "demo/inside.txt", b"inside\n");
+    write(&fixture, "index.db", b"second one\n");
+    write(&fixture, "other.db", b"other\n");
+    let locked = [
+        Locked::new(work.join("index.db")),
+        Locked::new(work.join("other.db")),
+    ];
+    if std::fs::read(work.join("other.db")).is_ok() {
+        eprintln!("skipped: this user can read every file");
+        return;
+    }
+    let start = shadow.snapshot("s1", "start").expect("the rest is stored");
+    assert_eq!(start.skipped, ["demo/", "other.db", "index.db"]);
+    drop(locked);
+    write(&fixture, "src/0/f0.txt", b"changed\n");
+    let end = shadow.snapshot("s1", "end").expect("snapshot");
+    assert_eq!(end.skipped, ["demo/"]);
+    assert_eq!(paths(&shadow, &start.tree, &end.tree), ["src/0/f0.txt"]);
+    assert_eq!(paths(&shadow, &end.tree, &start.tree), ["src/0/f0.txt"]);
+    shadow.restore(&end.tree, &start.tree).expect("restore");
+    let read = |path: &str| std::fs::read_to_string(work.join(path)).expect("file");
+    assert_eq!(read("src/0/f0.txt"), "0\n");
+    // What they held at the start is not known, so nothing is written over.
+    assert_eq!(read("index.db"), "second one\n");
+    assert_eq!(read("other.db"), "other\n");
+    assert_eq!(read("demo/inside.txt"), "inside\n");
+}

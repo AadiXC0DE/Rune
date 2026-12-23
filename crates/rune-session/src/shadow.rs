@@ -333,12 +333,39 @@ impl Shadow {
             self.write_excludes(&base, &[private, skipped.clone()].concat())?;
         }
         self.import(&unknown)?;
-        self.snapshot_git(&["add", "-A", "--", "."], WRITE_DEADLINE)?;
+        let add = ["add", "-A", "--ignore-errors", "--", "."];
+        let unread = match self.snapshot_git(&add, WRITE_DEADLINE) {
+            Ok(_) => Vec::new(),
+            // It took in the rest. One file must not leave a turn without a
+            // snapshot, and every turn after it.
+            Err(failure) if failure.exit == Some(1) => self.unread()?,
+            Err(failure) => return Err(failure.error),
+        };
         #[cfg(unix)]
         self.record_modes();
         let tree = trimmed(&self.snapshot_git(&["write-tree"], WRITE_DEADLINE)?);
-        self.note_tree(&tree, &[])?;
+        self.note_tree(&tree, &unread)?;
+        skipped.extend(unread);
         Ok((tree, skipped))
+    }
+
+    /// The files `git add` could not take in: another program holds one, or a
+    /// repository inside this one has no commit yet.
+    fn unread(&self) -> Result<Vec<String>> {
+        let mut unread = Vec::new();
+        for args in [
+            &["ls-files", "-z", "--others", "--exclude-standard"][..],
+            &["diff-files", "-z", "--name-only", "--ignore-submodules"],
+        ] {
+            let listed = self.snapshot_git(args, WRITE_DEADLINE)?;
+            unread.extend(
+                listed
+                    .split(|byte| *byte == 0)
+                    .filter(|path| !path.is_empty())
+                    .map(|path| String::from_utf8_lossy(path).into_owned()),
+            );
+        }
+        Ok(unread)
     }
 
     /// Waits for whoever else changes this store's index or packs. None on a file

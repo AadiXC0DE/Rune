@@ -293,6 +293,38 @@ fn a_file_git_would_store_changed_is_removed_and_comes_back_as_it_was() {
     );
 }
 
+#[test]
+fn a_repository_without_a_commit_does_not_end_undo() {
+    let project = Project::new();
+    let inside = project.path("demo");
+    std::fs::create_dir(&inside).expect("folder");
+    git(&inside, &["init", "-q"]);
+    std::fs::write(inside.join("draft.txt"), "a draft\n").expect("file");
+    let write = r#"{"path":"new.txt","content":"new\n"}"#;
+    let run = project.run(
+        vec![
+            Turn::call("write", "write_file", write),
+            Turn::text("done"),
+            Turn::text("nothing checks it"),
+        ],
+        &["--accessible"],
+        "Write it.\n/undo\n/quit\n",
+    );
+    let shown = String::from_utf8_lossy(&run.output.stdout);
+    assert!(shown.contains("deleted new.txt"), "{shown}");
+    assert!(!shown.contains("checkpoint failed"), "{shown}");
+    assert_eq!(project.read("new.txt"), None, "{shown}");
+    // No checkpoint holds what is in there, so a command may not remove it.
+    let run = project.ask(&["rm demo/draft.txt"], &[]);
+    assert!(project.read("demo/draft.txt").is_some());
+    assert!(
+        run.result("c0")
+            .contains("`demo/draft.txt` is too large for a checkpoint or cannot be read for one"),
+        "{}",
+        run.result("c0")
+    );
+}
+
 /// The name of a file, what it holds and what a command turns it into.
 type Edited = (&'static str, Vec<u8>, Vec<u8>);
 
