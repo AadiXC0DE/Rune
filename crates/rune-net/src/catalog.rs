@@ -426,21 +426,26 @@ pub fn from_endpoint_listing(provider: &str, body: &str) -> Option<Catalog> {
         // a large model so badly that a million-token model reported as nearly
         // full before anything had been said.
         // A server of the user's own may load a model with a smaller window than
-        // the model was trained for, and that is the one that counts. The trained
-        // length is not read: it would let a conversation outgrow what is loaded.
-        let loaded = || number(entry.get("meta")?, &["n_ctx"]);
-        model.context_window = number(
-            entry,
-            &[
-                "loaded_context_length",
-                "context_window",
-                "context_length",
-                "context",
-                "max_input_tokens",
-                "max_model_len",
-            ],
-        )
-        .or_else(loaded);
+        // the model was trained for, and that is the one that counts, so what says
+        // it by name comes first: a llama.cpp router gave the trained length as
+        // `context_length` beside it. A field for the trained length alone is not
+        // read: it would let a conversation outgrow what is loaded.
+        model.context_window = entry
+            .get("meta")
+            .and_then(|meta| number(meta, &["n_ctx"]))
+            .or_else(|| {
+                number(
+                    entry,
+                    &[
+                        "loaded_context_length",
+                        "context_window",
+                        "context_length",
+                        "context",
+                        "max_input_tokens",
+                        "max_model_len",
+                    ],
+                )
+            });
         model.max_output_tokens =
             number(entry, &["max_output_tokens", "max_tokens", "output_tokens"]);
         model.display_name = entry
@@ -554,6 +559,10 @@ mod tests {
                 Some(8_192),
             ),
             (r#"{"id":"m","meta":{"n_ctx_train":131072}}"#, None),
+            (
+                r#"{"id":"m","context_length":131072,"meta":{"n_ctx":8192,"n_ctx_train":131072}}"#,
+                Some(8192),
+            ),
             (r#"{"id":"m","meta":null}"#, None),
             (
                 r#"{"id":"m","loaded_context_length":4096,"max_context_length":131072}"#,

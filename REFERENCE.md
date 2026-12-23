@@ -447,7 +447,8 @@ what it loaded and keep every request inside that:
 | Ollama | `/api/ps`, after loading the model with an empty `/api/chat` | cut silently |
 | LM Studio | `/api/v1/models`, after a one-token request if the model is not loaded | may be cut silently |
 | llama.cpp | `/props`, the size of one slot | refused |
-| vLLM and any other endpoint without a published catalog | `/v1/models` | refused |
+| vLLM, SGLang and any other endpoint without a published catalog | `/v1/models` | refused |
+| Text Generation Inference | `/info` | refused |
 
 A server on this machine connected as `chat_completions` is recognised by its
 answers. The questions are answered from memory in milliseconds and given up after

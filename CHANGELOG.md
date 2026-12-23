@@ -558,6 +558,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
   open the answer, in `final_output` too.
 - The context window a vLLM or llama.cpp server states in its model list is used
   by sessions that read the list. It was ignored.
+- A model list that states both the window a model was loaded with and the longer one it was
+  trained for, as a llama.cpp router did, is read for the one it was loaded with. A Text
+  Generation Inference server on this machine or network is asked for its limit.
 - A failed tool result carried a field, `is_error`, that is not part of the Chat
   Completions protocol and that strict servers refuse. The text now says the call
   failed. A server that reads the field gets it with `tool_result_is_error = true`
