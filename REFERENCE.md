@@ -2374,14 +2374,48 @@ Both fields are required. Role instructions are appended to the parent's
 instructions, followed by the call's optional `instructions` brief. Tool names
 intersect the parent's advertised tools, the tools captured at admission, and
 the registered read-only tools. A role cannot grant permissions, expand roots,
-enable shell commands, or bypass parent policy or hooks; `tools: []` permits no
-tools. Each call starts a separate synchronous child, so a role can be reused. Up to four
-run at once, each for at most 64 model steps.
-A child compacts its own conversation as a session does, and checks the run's or
-the session's spending limit before each request; what it spends counts toward
-it at the price of the model it runs on. A child stopped by a limit or a failure
-returns what it has said so far and the calls it made, with the reason.
-Child messages and nested delegation are unavailable.
+or bypass parent policy or hooks; `tools: []` permits no tools. Each call starts
+a separate child of at most 64 model steps, so a role can be reused. A child compacts its own conversation
+as a session does, and checks the run's or the session's spending limit before
+each request; what it spends counts toward it at the price of the model it runs
+on. A child stopped by a limit or a failure returns what it has said so far and
+the calls it made, with the reason. Child messages and nested delegation are
+unavailable. The terminal, `rune ask` and editor sessions can start children; the
+SDK, the C library and the browser build do not offer the tool.
+
+#### Children that change files
+
+A child reads and searches. With `"write": true` in the call it is also offered
+the edit tools and `shell`, and works in a private copy of the project:
+
+- The copy is made with git under Rune's data folder (`copies/`), never inside the
+  project. It holds every file git tracks or would track, as it is on disk now,
+  uncommitted and untracked work included. Files git ignores are left out, so
+  installed packages and build output are not there. Its history is the project's,
+  but its commits, stashes and branches stay in the copy. Making it changes nothing
+  in the project or its repository. It needs a repository with at least one commit,
+  and at most 200,000 files and 2 GiB that git does not ignore.
+- Every call is decided by the session's mode, rules, reviewer and prompts, as the
+  agent's own calls are. A rule about a project path covers the same path in the
+  copy. The child can read folders added to the session but change only its copy, its
+  commands are held by the same sandbox, and hooks run in the copy. Tools of MCP
+  servers and custom tools that change things are not offered to it.
+- When the child is done, its changes are brought back at once, as one change: they
+  are shown under the call, counted in the changed files and the verification of the
+  turn, and taken back by undo. `rune ask` takes a checkpoint first and prints how to
+  go back to it.
+- If one of these files changed in the project meanwhile, or a rule refuses to write
+  one, nothing is brought back and no file is touched. The result names the files and
+  the folder of the copy, which is kept. A child that failed, was stopped or reached
+  its step limit brings nothing back either and says where its changes are.
+- A copy is removed once its changes are in the project or when there are none. One
+  that a crash left behind is removed when the next copy is made, unless it holds
+  changes that were not brought back; delete such a folder yourself when you no longer
+  need it.
+
+Up to four children of one reply run at the same time. Two that change the same file
+conflict: the first to finish wins, and the other is kept. A plan-mode session cannot
+start children.
 
 Role names use 1 to 64 ASCII letters, digits, hyphens, or underscores. Definitions
 must be regular UTF-8 JSON files under real `.rune/agents` directories; symbolic

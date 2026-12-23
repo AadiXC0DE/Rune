@@ -87,6 +87,7 @@ const FIELDS: &[&str] = &[
     "instructions",
     "model",
     "effort",
+    "write",
 ];
 
 /// A decoded subagent invocation.
@@ -110,6 +111,8 @@ pub struct SubagentRequest {
     pub model: Option<String>,
     /// Reasoning effort for a new child.
     pub effort: Option<Effort>,
+    /// Whether the child may change files, in a working copy of its own.
+    pub write: Option<bool>,
 }
 
 impl SubagentRequest {
@@ -146,6 +149,7 @@ impl SubagentRequest {
         let instructions = text(object, "instructions")?;
         let model = text(object, "model")?;
         let effort = optional_effort(object)?;
+        let write = flag(object, "write")?;
 
         match action {
             SubagentAction::Run => {
@@ -169,10 +173,14 @@ impl SubagentRequest {
                     instructions,
                     model,
                     effort,
+                    write,
                 })
             }
             SubagentAction::Message => {
-                reject(object, &["task", "instructions", "model", "effort"])?;
+                reject(
+                    object,
+                    &["task", "instructions", "model", "effort", "write"],
+                )?;
                 let agent = agent.ok_or_else(|| RuneError::missing_field("agent"))?;
                 let message = message.ok_or_else(|| RuneError::missing_field("message"))?;
                 check_non_empty("agent", &agent)?;
@@ -185,6 +193,7 @@ impl SubagentRequest {
                     instructions: None,
                     model: None,
                     effort: None,
+                    write: None,
                 })
             }
         }
@@ -215,6 +224,15 @@ fn text(object: &serde_json::Map<String, Value>, key: &'static str) -> Result<Op
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(value)) => Ok(Some(value.clone())),
         Some(_) => Err(RuneError::invalid_field(key, "must be a string")),
+    }
+}
+
+/// Reads an optional yes or no.
+fn flag(object: &serde_json::Map<String, Value>, key: &'static str) -> Result<Option<bool>> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(RuneError::invalid_field(key, "must be true or false")),
     }
 }
 

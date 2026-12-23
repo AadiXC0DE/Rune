@@ -1000,7 +1000,8 @@ impl Host for SessionHost {
 
     #[cfg(not(target_family = "wasm"))]
     fn concurrent_tool_host(&self, name: &str) -> Option<&(dyn Host + Sync)> {
-        // Children are read-only, so leading `subagent` calls run together too.
+        // Children read, or change files in a copy of their own, so leading
+        // `subagent` calls run together too.
         (name == "subagent" || self.registry.get(name)?.is_read_only()).then_some(self)
     }
 
@@ -1585,17 +1586,12 @@ impl Host for SessionHost {
         if name == "subagent"
             && let Some(subagent) = &self.subagent
         {
-            return subagent.call(self, &self.registry, arguments, &context);
+            return subagent.call(self, self, &self.registry, arguments, &context);
         }
         self.wait_for_checkpoint(name);
         if name == "shell" {
             self.note_command_without_repository();
-            if let Some(paths) = &self.usage_paths
-                && let Some(notice) =
-                    crate::sandbox::windows_notice(&self.permission_settings, &paths.state_root)
-            {
-                self.checkpoint_notice(notice.to_owned());
-            }
+            self.note_unsandboxed();
         }
         // Captured before the call so the bytes that were there can be put
         // back. A capture failure is not fatal: the call still runs, and `/undo`
@@ -1689,11 +1685,12 @@ impl Host for SessionHost {
         command: Option<&str>,
         arguments: &serde_json::Value,
     ) -> (Outcome, String) {
+        let _one = self.subagent.as_ref().map(|bridge| bridge.one_decision());
         *lock_value(&self.approval_cwd) = Some(
             arguments
                 .get("cwd")
                 .and_then(serde_json::Value::as_str)
-                .map_or_else(|| self.workspace.clone(), str::to_owned),
+                .map_or_else(|| self.shown_workspace(), str::to_owned),
         );
         let decision = self.request_approval_with(
             rune_tools::shell::OUTSIDE_SANDBOX,
@@ -1707,6 +1704,9 @@ impl Host for SessionHost {
     }
 
     fn decide_quietly(&self, name: &str, target: Option<&str>) -> Outcome {
+        if self.refused_by_plan(name) {
+            return Outcome::Deny;
+        }
         crate::mcp::decide_call(
             &lock_rules(&self.rules),
             self.mode(),
@@ -1727,10 +1727,12 @@ impl Host for SessionHost {
         target: Option<&str>,
         arguments: &serde_json::Value,
     ) -> (Outcome, String) {
+        let _one = self.subagent.as_ref().map(|bridge| bridge.one_decision());
+        let workspace = rune_agent::acting::workspace(self.context.workspace());
         let preview = approval_preview(
             name,
             arguments,
-            self.context.workspace(),
+            &workspace,
             usize::from(self.width()),
             self.ascii,
         );
@@ -1741,7 +1743,7 @@ impl Host for SessionHost {
             arguments
                 .get("cwd")
                 .and_then(serde_json::Value::as_str)
-                .map_or_else(|| self.workspace.clone(), str::to_owned)
+                .map_or_else(|| self.shown_workspace(), str::to_owned)
         });
         let decision = self.settle(name, target, arguments);
         if let Ok(mut slot) = self.approval_preview.lock() {
@@ -1801,7 +1803,70 @@ impl crate::auto_review::Keeper for SessionHost {
     }
 }
 
+impl crate::subagent::Home for SessionHost {
+    fn run_in_copy(
+        &self,
+        tools: &Registry,
+        name: &str,
+        arguments: &serde_json::Value,
+        context: &ExecutionContext,
+    ) -> Result<ToolOutput> {
+        if name == "shell" {
+            self.note_unsandboxed();
+        }
+        let call = |context: &ExecutionContext| {
+            let confined = self.review.confine(name, arguments, context);
+            tools.call(name, arguments, confined.as_ref().unwrap_or(context))
+        };
+        let output = call(context)?;
+        if name == "shell" && self.allow_network_after(&output) {
+            return call(&context.fork().with_network(true));
+        }
+        Ok(output)
+    }
+
+    fn before_changes(&self, by: &str, existing: &[String], files: &[String]) {
+        use crate::auto_review::Keeper as _;
+        self.wait_for_checkpoint("subagent");
+        if self.checkpoints.is_some()
+            && !existing.is_empty()
+            && let Err(why) = self.keep(existing, &format!("the changes of {by}"))
+        {
+            self.checkpoint_notice(format!("undo may not take back all {by} changed: {why}"));
+        }
+        for file in files {
+            self.remember(Utf8Path::new(file));
+            self.touch(file);
+        }
+    }
+}
+
 impl SessionHost {
+    /// Whether plan mode refuses a tool, whatever the rules say of it.
+    fn refused_by_plan(&self, name: &str) -> bool {
+        self.planning.load(std::sync::atomic::Ordering::Relaxed)
+            && name != "update_plan"
+            && !self
+                .registry
+                .get(name)
+                .is_some_and(rune_tools::Tool::is_read_only)
+    }
+
+    /// Where the call being decided works, as an approval shows it.
+    fn shown_workspace(&self) -> String {
+        rune_agent::acting::workspace(Utf8Path::new(&self.workspace)).into_string()
+    }
+
+    /// Says once that commands run without a sandbox on Windows.
+    fn note_unsandboxed(&self) {
+        if let Some(paths) = &self.usage_paths
+            && let Some(notice) =
+                crate::sandbox::windows_notice(&self.permission_settings, &paths.state_root)
+        {
+            self.checkpoint_notice(notice.to_owned());
+        }
+    }
+
     /// Settles a call by plan mode, the rules, the review of `auto` mode and the
     /// user, in that order.
     fn settle(
@@ -1812,13 +1877,7 @@ impl SessionHost {
     ) -> (Outcome, String) {
         // Plan mode is enforced here, before any rule or mode, so no rule, mode
         // or approval can let a change through while the session is planning.
-        if self.planning.load(std::sync::atomic::Ordering::Relaxed)
-            && name != "update_plan"
-            && !self
-                .registry
-                .get(name)
-                .is_some_and(rune_tools::Tool::is_read_only)
-        {
+        if self.refused_by_plan(name) {
             let decision = rune_policy::decision::Decision::matched(
                 Outcome::Deny,
                 rune_policy::decision::Layer::Session,
@@ -1847,7 +1906,9 @@ impl SessionHost {
         // to the user, who can see more than a reviewer can.
         let rules = lock_rules(&self.rules).clone();
         // As the call would run, with the network the session has by now.
-        let context = self.context();
+        let copy = rune_agent::acting::context();
+        let in_copy = copy.is_some();
+        let context = copy.unwrap_or_else(|| self.context());
         let call = OpenCall {
             tool: name,
             target,
@@ -1863,6 +1924,8 @@ impl SessionHost {
                 .load(std::sync::atomic::Ordering::Relaxed)
             {
                 Err("undo covers what the agent does, not a command you type")
+            } else if in_copy && self.checkpoints.is_some() {
+                Ok(&crate::subagent::InCopy)
             } else {
                 Ok(self)
             },
@@ -2239,7 +2302,7 @@ impl SessionHost {
         };
         // A subagent decides through this session's policy on its own thread,
         // so the prompt names it and its row reads as waiting meanwhile.
-        let child = crate::subagent::acting_child().and_then(|seq| {
+        let child = rune_agent::acting::seq().and_then(|seq| {
             let board = self.agent_board()?;
             Some((Arc::clone(board), seq, board.name(seq)?))
         });
@@ -2278,7 +2341,7 @@ impl SessionHost {
             );
         }
         loop {
-            if self.cancellation.is_cancelled() {
+            if self.cancellation.is_cancelled() || rune_agent::acting::stopped() {
                 return (Outcome::Deny, format!("{reason}; approval was cancelled"));
             }
             let received = response.recv_timeout(rune_term::shell::POLL_INTERVAL);
@@ -3118,11 +3181,12 @@ impl SessionHost {
         let warn = |message: &str| self.draw_notice(&format!("warning: {message}"));
         let check = || self.context.check_cancelled();
         let limits = Host::limits(self);
+        let workspace = rune_agent::acting::workspace(self.context.workspace());
         body(&crate::hooks::ToolHooks {
             hooks: &self.hooks,
             envelope: crate::hooks::Envelope {
                 session_id: &session_id,
-                cwd: self.context.workspace(),
+                cwd: &workspace,
                 turn,
             },
             cancellation: &self.cancellation,
@@ -16268,6 +16332,15 @@ fn result_summary(name: &str, output: &ToolOutput, ascii: bool) -> String {
                         .unwrap_or_else(|| detail.to_owned())
                 },
             ),
+        // What a child changed comes before what it says.
+        "subagent" if output.changes.is_some() => {
+            let files = output.changes.as_ref().map_or(0, |done| done.files.len());
+            format!(
+                "{} changed, {}",
+                plural(files, "file"),
+                shorten(headline, 48, ascii)
+            )
+        }
         _ => shorten(headline, 64, ascii),
     }
 }
@@ -28717,7 +28790,7 @@ mod tests {
         *host.approval_requests.lock().expect("lock") = Some(requests);
         std::thread::scope(|scope| {
             let asked = scope.spawn(|| {
-                crate::subagent::with_acting_child(4, || {
+                rune_agent::acting::as_child(4, || {
                     host.request_approval("read_file", "/etc/hosts", "outside".to_owned())
                 })
             });

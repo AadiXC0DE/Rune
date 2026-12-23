@@ -1,10 +1,13 @@
-//! Synchronous, read-only delegation through the live interactive host.
+//! Delegation through the live host: a child reads the project, or changes
+//! files in a working copy of its own.
 
-use std::cell::Cell;
+mod copy;
+
 use std::fmt::Write as _;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use rune_agent::acting::{Acting, Actor};
 use rune_agent::subagent_role::SubagentRole;
 use rune_agent::subagent_tool::{ChildOutcome, Delegate};
 use rune_agent::turn::{self, Event, Host, StopReason};
@@ -23,6 +26,9 @@ use rune_term::transcript::{Entry, Speaker};
 use rune_tools::{Activity, ExecutionContext, Registry, Tool, ToolOutput};
 
 use crate::agent_board::{AgentState, Board};
+
+pub use copy::InCopy;
+use copy::{ChildCopy, Settled, WRITERS};
 
 /// Settings and paths a child resolves its limits from when it runs another model.
 pub type LimitInputs = (rune_core::config::Settings, rune_core::paths::Paths);
@@ -59,40 +65,24 @@ pub fn register(
     Ok(bridge)
 }
 
-thread_local! {
-    /// The child whose decision this thread is making, while it makes one.
-    ///
-    /// A child decides its calls on the thread that runs it, through the
-    /// parent's own policy, so the parent can name the child in an approval
-    /// it raises without the policy interface knowing children exist.
-    static ACTING: Cell<Option<u64>> = const { Cell::new(None) };
-}
-
-/// The child deciding a call on this thread, if any.
-pub fn acting_child() -> Option<u64> {
-    ACTING.with(Cell::get)
-}
-
-/// Runs `work` as though a child with this ordinal were deciding a call.
-#[cfg(test)]
-pub fn with_acting_child<R>(seq: u64, work: impl FnOnce() -> R) -> R {
-    let _acting = Acting::enter(Some(seq));
-    work()
-}
-
-/// Marks this thread as deciding for a child until dropped.
-struct Acting(Option<u64>);
-
-impl Acting {
-    fn enter(seq: Option<u64>) -> Self {
-        Self(ACTING.with(|slot| slot.replace(seq)))
+/// What a host adds so that its children can change files.
+pub trait Home: Sync {
+    /// Runs one allowed call of a child in its working copy, which `context`
+    /// describes, with the tools given.
+    fn run_in_copy(
+        &self,
+        tools: &Registry,
+        name: &str,
+        arguments: &serde_json::Value,
+        context: &ExecutionContext,
+    ) -> Result<ToolOutput> {
+        tools.call(name, arguments, context)
     }
-}
 
-impl Drop for Acting {
-    fn drop(&mut self) {
-        ACTING.with(|slot| slot.set(self.0));
-    }
+    /// Called right before the changes of the child called `by` are written to
+    /// the project, so undo can take them back. `files` are all of them,
+    /// `existing` those that are there now and would be lost.
+    fn before_changes(&self, _by: &str, _existing: &[String], _files: &[String]) {}
 }
 
 /// Shared tool state. Execution borrows the live host rather than caching policy.
@@ -101,6 +91,11 @@ pub struct Bridge {
     children: AtomicU64,
     limit_inputs: Option<LimitInputs>,
     board: Arc<Board>,
+    /// Held while one call is decided. A host keeps what an approval shows in
+    /// one place, which children deciding at once would write over.
+    deciding: Mutex<()>,
+    /// Held while changes come back, so two children never do at once.
+    returning: Mutex<()>,
 }
 
 impl Bridge {
@@ -112,7 +107,14 @@ impl Bridge {
             children: AtomicU64::new(0),
             limit_inputs,
             board: Arc::new(Board::default()),
+            deciding: Mutex::new(()),
+            returning: Mutex::new(()),
         })
+    }
+
+    /// Waits for the call another child or the parent is deciding.
+    pub fn one_decision(&self) -> MutexGuard<'_, ()> {
+        self.deciding.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The children of the current turn, for the terminal.
@@ -127,6 +129,7 @@ impl Bridge {
     pub fn call(
         &self,
         parent: &(dyn Host + Sync),
+        home: &dyn Home,
         registry: &Registry,
         arguments: &serde_json::Value,
         context: &ExecutionContext,
@@ -136,10 +139,12 @@ impl Bridge {
             context,
             &Runner {
                 parent,
+                home,
                 registry,
                 children: &self.children,
                 limit_inputs: self.limit_inputs.as_ref(),
                 board: &self.board,
+                returning: &self.returning,
             },
         )
     }
@@ -152,8 +157,8 @@ impl Tool for Registered {
         "subagent"
     }
     fn description(&self) -> &'static str {
-        "Run a read-only child task and return its result. agent names an agent profile \
-         or role."
+        "Run a child task and return its result. It only reads, unless write is true. agent \
+         names an agent profile or role."
     }
     fn input_schema(&self) -> serde_json::Value {
         let mut schema = self.0.tool.input_schema();
@@ -181,10 +186,12 @@ impl Tool for Registered {
 
 struct Runner<'a> {
     parent: &'a (dyn Host + Sync),
+    home: &'a dyn Home,
     registry: &'a Registry,
     children: &'a AtomicU64,
     limit_inputs: Option<&'a LimitInputs>,
     board: &'a Board,
+    returning: &'a Mutex<()>,
 }
 
 /// Returns the context window and output ceiling a child runs `model` with.
@@ -277,7 +284,7 @@ pub fn load_role(
 }
 
 impl Runner<'_> {
-    fn tools(&self, admission: &Admission, role: Option<&Role>) -> Vec<ToolSpec> {
+    fn tools(&self, admission: &Admission, role: Option<&Role>, writes: bool) -> Vec<ToolSpec> {
         self.parent
             .tools()
             .into_iter()
@@ -286,12 +293,52 @@ impl Runner<'_> {
                     && role
                         .and_then(|role| role.tools.as_ref())
                         .is_none_or(|tools| tools.contains(&spec.name))
-                    && self
-                        .registry
-                        .get(&spec.name)
-                        .is_some_and(Tool::is_read_only)
+                    && self.registry.get(&spec.name).is_some_and(|tool| {
+                        tool.is_read_only() || (writes && WRITERS.contains(&spec.name.as_str()))
+                    })
             })
             .collect()
+    }
+
+    /// Makes the working copy of a child that asked for one.
+    fn copy(&self, name: &str, tools: &[ToolSpec]) -> Result<ChildCopy> {
+        if !tools
+            .iter()
+            .any(|spec| WRITERS.contains(&spec.name.as_str()))
+        {
+            return Err(RuneError::new(
+                ErrorCode::PermissionDenied,
+                "no tool that changes files is offered here, so a child cannot have one",
+            ));
+        }
+        let (_, paths) = self.limit_inputs.ok_or_else(|| {
+            RuneError::new(
+                ErrorCode::Unsupported,
+                "children cannot change files in this run",
+            )
+        })?;
+        let cancellation = self.parent.cancellation();
+        ChildCopy::make(paths, self.parent, name, &|| cancellation.check())
+    }
+
+    /// Puts what a child changed into the project, or says why not.
+    fn settle(&self, copy: Option<ChildCopy>, name: &str, completed: bool) -> Settled {
+        let Some(copy) = copy else {
+            return Settled::default();
+        };
+        let _one = self
+            .returning
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (settled, kept) = copy.settle(self.parent, self.home, name, completed);
+        if kept.is_some() {
+            // Told to the person as well: the turn may end before the model
+            // says a word about it.
+            self.parent.emit(Event::Notice {
+                text: format!("agent {name}: {}", settled.note),
+            });
+        }
+        settled
     }
 }
 
@@ -338,10 +385,18 @@ impl Delegate for Runner<'_> {
             Budget::Bounded(steps),
             Layer::CommandLine,
         )?;
-        let tools = self.tools(admission, role.as_ref());
-        let brief = request.instructions.as_deref().unwrap_or(
-            "Complete the delegated read task and report a concise result to the parent.",
-        );
+        let name = request
+            .agent
+            .as_deref()
+            .map_or_else(|| format!("child-{seq}"), |role| format!("{role}-{seq}"));
+        let writes = request.write == Some(true);
+        let tools = self.tools(admission, role.as_ref(), writes);
+        let copy = writes.then(|| self.copy(&name, &tools)).transpose()?;
+        let brief = request.instructions.as_deref().unwrap_or(if writes {
+            "Complete the delegated task and report a concise result to the parent."
+        } else {
+            "Complete the delegated read task and report a concise result to the parent."
+        });
         let mut instructions = self.parent.instructions();
         if let Some(role) = role.as_ref().filter(|role| !role.instructions.is_empty()) {
             instructions.push_str("\n\n");
@@ -349,6 +404,10 @@ impl Delegate for Runner<'_> {
         }
         instructions.push_str("\n\n");
         instructions.push_str(brief);
+        if let Some(copy) = &copy {
+            instructions.push_str("\n\n");
+            instructions.push_str(&copy.brief());
+        }
         let model = request
             .model
             .clone()
@@ -359,10 +418,6 @@ impl Delegate for Runner<'_> {
             .task
             .clone()
             .ok_or_else(|| RuneError::missing_field("task"))?;
-        let name = request
-            .agent
-            .as_deref()
-            .map_or_else(|| format!("child-{seq}"), |role| format!("{role}-{seq}"));
         let cancellation = self.parent.cancellation().child();
         let steering = Arc::new(SteeringQueue::from_limits(&limits));
         self.board.start(
@@ -379,6 +434,9 @@ impl Delegate for Runner<'_> {
         }
         let child = ChildHost {
             parent: self.parent,
+            home: self.home,
+            registry: self.registry,
+            copy: copy.as_ref(),
             tools,
             model,
             context_window,
@@ -389,7 +447,7 @@ impl Delegate for Runner<'_> {
                 .or_else(|| role.as_ref().and_then(|role| role.effort))
                 .unwrap_or_else(|| self.parent.effort()),
             instructions,
-            context: self.parent.context(),
+            context: self.parent.context().also_cancelled_by(cancellation.flag()),
             steering,
             cancellation: cancellation.clone(),
             board: Some((self.board, seq)),
@@ -399,8 +457,13 @@ impl Delegate for Runner<'_> {
         let mut history = History::new();
         history.push_user(task);
         let finished = run_child_turn(&mut history, &child);
+        let stopped =
+            cancellation.is_cancelled_here() && !self.parent.cancellation().is_cancelled();
+        // A limit or a failure ends a child in the middle of its work.
+        let completed = !stopped && matches!(finished, Ok((_, None)));
+        let settled = self.settle(copy, &name, completed);
         let state = match &finished {
-            Ok((_, None | Some(Stop::Steps))) => AgentState::Done,
+            Ok((_, None | Some(Stop::Steps))) if !settled.failed => AgentState::Done,
             _ => AgentState::Failed,
         };
         let row = self.board.finish(seq, state);
@@ -413,13 +476,26 @@ impl Delegate for Runner<'_> {
         }
         // Stopping one child is the user's choice, not a failure of the work:
         // the parent hears that it was stopped, and its own turn goes on.
-        if cancellation.is_cancelled_here() && !self.parent.cancellation().is_cancelled() {
+        if stopped {
             return Err(RuneError::new(
                 ErrorCode::Cancelled,
-                format!("the user stopped {name}"),
+                joined(&format!("the user stopped {name}"), ". ", &settled.note),
             ));
         }
-        let (outcome, stopped) = finished?;
+        let (outcome, short) = finished.map_err(|error| {
+            if settled.note.is_empty() {
+                error
+            } else {
+                RuneError::new(error.code(), joined(error.message(), ". ", &settled.note))
+            }
+        })?;
+        let summary = match short {
+            None => outcome.answer,
+            Some(Stop::Steps) => partial_findings("at its step limit", &outcome.answer),
+            Some(Stop::Early(why)) => {
+                partial_findings(&format!("early: {why}"), &work_so_far(&outcome))
+            }
+        };
         let id = rune_agent::ChildId {
             session: SessionId::generate(),
             seq,
@@ -429,14 +505,20 @@ impl Delegate for Runner<'_> {
             label: format!("child-{seq}"),
             // A role is reusable; it is not the name of a persistent child.
             name: None,
-            summary: match stopped {
-                None => outcome.answer,
-                Some(Stop::Steps) => partial_findings("at its step limit", &outcome.answer),
-                Some(Stop::Early(why)) => {
-                    partial_findings(&format!("early: {why}"), &work_so_far(&outcome))
-                }
-            },
+            summary: joined(&summary, "\n\n", &settled.note),
+            changes: settled.changes,
+            diff: settled.diff,
+            failed: settled.failed,
         })
+    }
+}
+
+/// A text with a note after it, when there is one.
+fn joined(text: &str, between: &str, note: &str) -> String {
+    if note.is_empty() {
+        text.to_owned()
+    } else {
+        format!("{}{between}{note}", text.trim_end())
     }
 }
 
@@ -528,6 +610,10 @@ fn work_so_far(outcome: &turn::TurnOutcome) -> String {
 
 struct ChildHost<'a> {
     parent: &'a (dyn Host + Sync),
+    home: &'a dyn Home,
+    registry: &'a Registry,
+    /// Where it changes files; none for a child that only reads.
+    copy: Option<&'a ChildCopy>,
     tools: Vec<ToolSpec>,
     model: String,
     context_window: Option<u64>,
@@ -552,6 +638,19 @@ impl ChildHost<'_> {
     fn allowed(&self, name: &str) -> bool {
         self.tools.iter().any(|spec| spec.name == name)
             && self.parent.tools().iter().any(|spec| spec.name == name)
+    }
+
+    /// Marks this thread as acting for the child until dropped.
+    fn acting(&self) -> Acting {
+        Acting::enter(Actor {
+            name: self
+                .board
+                .and_then(|(board, seq)| board.name(seq))
+                .unwrap_or_default(),
+            seq: self.seq(),
+            context: self.copy.map(|_| self.context()),
+            cancellation: self.cancellation.clone(),
+        })
     }
 
     /// The child's ordinal on the board.
@@ -734,7 +833,7 @@ impl Host for ChildHost<'_> {
         self.parent.stopped_by()
     }
     fn concurrent_tool_host(&self, name: &str) -> Option<&(dyn Host + Sync)> {
-        // Every tool of a child reads; the parent knows which may run together.
+        // The parent knows which of a child's tools read and may run together.
         (self.allowed(name) && self.parent.concurrent_tool_host(name).is_some()).then_some(self)
     }
     fn accepts_images(&self) -> bool {
@@ -765,7 +864,7 @@ impl Host for ChildHost<'_> {
                 crate::context_watch::scoped_rules(
                     history,
                     results,
-                    self.context.workspace(),
+                    self.context().workspace(),
                     &self.limits,
                 )
             })
@@ -829,7 +928,10 @@ impl Host for ChildHost<'_> {
                 "tool is outside the child's inherited allowlist".to_owned(),
             );
         }
-        let _acting = Acting::enter(self.seq());
+        if self.copy.is_some() {
+            return self.decide_with_arguments(name, target, &serde_json::Value::Null);
+        }
+        let _acting = self.acting();
         self.parent.decide(name, target)
     }
     fn decide_with_arguments(
@@ -838,17 +940,50 @@ impl Host for ChildHost<'_> {
         target: Option<&str>,
         arguments: &serde_json::Value,
     ) -> (Outcome, String) {
-        if !self.allowed(name) {
+        // A patch is decided as the edits it makes, whichever of them is offered.
+        let patch = self.copy.is_some()
+            && matches!(name, "write_file" | "edit_file")
+            && self.allowed("apply_patch");
+        if !self.allowed(name) && !patch {
             return self.decide(name, target);
         }
-        let _acting = Acting::enter(self.seq());
-        self.parent.decide_with_arguments(name, target, arguments)
+        let _acting = self.acting();
+        let decide = |target: Option<&str>, arguments: &serde_json::Value| {
+            self.parent.decide_with_arguments(name, target, arguments)
+        };
+        match self.copy {
+            Some(copy) => copy.decide(self.parent, name, target, arguments, decide),
+            None => decide(target, arguments),
+        }
+    }
+    fn decide_quietly(&self, name: &str, target: Option<&str>) -> Outcome {
+        let Some(copy) = self.copy else {
+            return Outcome::Ask;
+        };
+        copy.decide(
+            self.parent,
+            name,
+            target,
+            &serde_json::Value::Null,
+            |target, _| (self.parent.decide_quietly(name, target), String::new()),
+        )
+        .0
+    }
+    fn decide_outside_sandbox(
+        &self,
+        command: Option<&str>,
+        arguments: &serde_json::Value,
+    ) -> (Outcome, String) {
+        let _acting = self.acting();
+        self.parent.decide_outside_sandbox(command, arguments)
     }
     fn pre_tool_outcome(&self, call: &turn::PreparedCall) -> Result<turn::PreToolOutcome> {
+        let _acting = self.acting();
         self.parent.pre_tool_outcome(call)
     }
 
     fn post_tool_effect(&self, result: &turn::CallResult) -> Option<turn::PostToolEffect> {
+        let _acting = self.acting();
         self.parent.post_tool_effect(result)
     }
 
@@ -869,10 +1004,21 @@ impl Host for ChildHost<'_> {
         }
         self.cancellation.check()?;
         context.check_cancelled()?;
-        self.parent.execute_with_context(name, arguments, context)
+        match self.copy {
+            Some(copy) => {
+                let _acting = self.acting();
+                copy.run(self.home, self.registry, name, arguments, context)
+            }
+            None => self.parent.execute_with_context(name, arguments, context),
+        }
     }
     fn context(&self) -> ExecutionContext {
-        self.context.fork()
+        match self.copy {
+            // Asked again each time, so a network the user allowed meanwhile
+            // is there for the child's next command as for the parent's.
+            Some(copy) => copy.context(self.parent.context(), self.cancellation.flag()),
+            None => self.context.fork(),
+        }
     }
     fn objective_tokens_remaining(&self) -> Option<u64> {
         self.parent.objective_tokens_remaining()
@@ -897,7 +1043,8 @@ mod tests {
     use camino::Utf8PathBuf;
     use rune_core::config::PermissionMode;
     use rune_policy::RuleSet;
-    use std::sync::Mutex;
+
+    impl Home for Parent {}
 
     struct Parent {
         endpoint: Endpoint,
@@ -1059,10 +1206,12 @@ mod tests {
         let children = AtomicU64::new(0);
         let runner = Runner {
             parent: &parent,
+            home: &parent,
             registry: &registry,
             children: &children,
             limit_inputs: None,
             board: &Board::default(),
+            returning: &Mutex::new(()),
         };
         let request = SubagentRequest::decode(&serde_json::json!({
             "action": "run",
@@ -1106,13 +1255,15 @@ mod tests {
         let children = AtomicU64::new(0);
         let runner = Runner {
             parent: &parent,
+            home: &parent,
             registry: &registry,
             children: &children,
             limit_inputs: None,
             board: &Board::default(),
+            returning: &Mutex::new(()),
         };
         let names: Vec<String> = runner
-            .tools(&Admission::capture(&authority), None)
+            .tools(&Admission::capture(&authority), None, false)
             .into_iter()
             .map(|spec| spec.name)
             .collect();
@@ -1151,6 +1302,9 @@ mod tests {
         *parent.objective_remaining.lock().expect("budget") = Some(15);
         let child = ChildHost {
             parent: &parent,
+            home: &parent,
+            registry: &Registry::new(),
+            copy: None,
             tools: parent.tools(),
             model: parent.model(),
             context_window: None,
@@ -1191,6 +1345,9 @@ mod tests {
         let parent = parent();
         let child = ChildHost {
             parent: &parent,
+            home: &parent,
+            registry: &Registry::new(),
+            copy: None,
             tools: parent.tools(),
             model: parent.model(),
             context_window: None,
@@ -1259,13 +1416,15 @@ mod tests {
         let children = AtomicU64::new(0);
         let runner = Runner {
             parent: &parent,
+            home: &parent,
             registry: &registry,
             children: &children,
             limit_inputs: None,
             board: &Board::default(),
+            returning: &Mutex::new(()),
         };
         *parent.tools.lock().expect("tools") = registry.all_schemas();
-        let offered = runner.tools(&Admission::capture(&authority), None);
+        let offered = runner.tools(&Admission::capture(&authority), None, false);
         assert_eq!(
             offered
                 .iter()
@@ -1276,7 +1435,7 @@ mod tests {
         authority.tools.retain(|name| name != "read_file");
         assert!(
             runner
-                .tools(&Admission::capture(&authority), None)
+                .tools(&Admission::capture(&authority), None, false)
                 .is_empty()
         );
         authority.tools.push("read_file".to_owned());
@@ -1287,7 +1446,7 @@ mod tests {
             .retain(|spec| spec.name != "read_file");
         assert!(
             runner
-                .tools(&Admission::capture(&authority), None)
+                .tools(&Admission::capture(&authority), None, false)
                 .is_empty()
         );
     }
@@ -1328,13 +1487,15 @@ mod tests {
         let children = AtomicU64::new(0);
         let runner = Runner {
             parent: &parent,
+            home: &parent,
             registry: &registry,
             children: &children,
             limit_inputs: None,
             board: &Board::default(),
+            returning: &Mutex::new(()),
         };
         let admission = Admission::capture(&authority);
-        let tools = runner.tools(&admission, Some(&role));
+        let tools = runner.tools(&admission, Some(&role), false);
         assert_eq!(
             tools
                 .iter()
@@ -1344,6 +1505,9 @@ mod tests {
         );
         let child = ChildHost {
             parent: &parent,
+            home: &parent,
+            registry: &Registry::new(),
+            copy: None,
             tools,
             model: parent.model(),
             context_window: None,
@@ -1381,7 +1545,11 @@ mod tests {
             instructions: "Think only".to_owned(),
             tools: Vec::new(),
         });
-        assert!(runner.tools(&admission, Some(&empty_role)).is_empty());
+        assert!(
+            runner
+                .tools(&admission, Some(&empty_role), false)
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1409,14 +1577,26 @@ mod tests {
         );
         let arguments = serde_json::json!({"action": "run", "task": "read"});
         let output = bridge
-            .call(&parent, &Registry::new(), &arguments, &parent.context)
+            .call(
+                &parent,
+                &parent,
+                &Registry::new(),
+                &arguments,
+                &parent.context,
+            )
             .expect("tool failure");
         assert!(output.is_error);
         assert!(output.text.contains("child limit"), "{}", output.text);
         assert_eq!(bridge.children.load(Ordering::Relaxed), 0);
         parent.cancellation.cancel();
         let output = bridge
-            .call(&parent, &Registry::new(), &arguments, &parent.context)
+            .call(
+                &parent,
+                &parent,
+                &Registry::new(),
+                &arguments,
+                &parent.context,
+            )
             .expect("tool failure");
         assert!(output.is_error);
         assert!(output.text.contains("cancelled"), "{}", output.text);

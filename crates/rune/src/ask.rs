@@ -1266,7 +1266,63 @@ impl crate::auto_review::Keeper for AskHost<'_> {
     }
 }
 
+impl crate::subagent::Home for AskHost<'_> {
+    fn run_in_copy(
+        &self,
+        tools: &Registry,
+        name: &str,
+        arguments: &serde_json::Value,
+        context: &ExecutionContext,
+    ) -> Result<ToolOutput> {
+        if name == "shell" {
+            self.note_unsandboxed();
+        }
+        let confined = self
+            .review
+            .as_ref()
+            .and_then(|review| review.confine(name, arguments, context));
+        tools.call(name, arguments, confined.as_ref().unwrap_or(context))
+    }
+
+    fn before_changes(&self, by: &str, existing: &[String], _files: &[String]) {
+        use crate::auto_review::Keeper as _;
+        if !existing.is_empty()
+            && let Err(why) = self.keep(existing, &format!("the changes of {by}"))
+        {
+            self.emit(Event::Notice {
+                text: format!("undo does not cover what {by} changed: {why}"),
+            });
+        }
+        self.wait_for_checkpoint();
+        self.changed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 impl AskHost<'_> {
+    /// Says once that commands run without a sandbox on Windows.
+    fn note_unsandboxed(&self) {
+        if let Some(notice) = crate::sandbox::windows_notice(self.settings, &self.paths.state_root)
+        {
+            let _ = writeln!(std::io::stderr(), "{notice}");
+        }
+    }
+
+    /// Waits once for the snapshot the turn started with, before a change.
+    fn wait_for_checkpoint(&self) {
+        if let Some(checkpoints) = self.checkpoints()
+            && !self
+                .checkpoint_waited
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+            && !checkpoints.wait_for_start(CHECKPOINT_WAIT)
+        {
+            let _ = writeln!(
+                std::io::stderr(),
+                "warning: checkpoint for turn 1 was not ready; restoring this turn may be incomplete"
+            );
+        }
+    }
+
     /// The run's checkpoints, once there are any.
     fn checkpoints(&self) -> Option<&crate::checkpoint::Checkpoints> {
         self.checkpoints.get()?.as_ref()
@@ -1386,11 +1442,12 @@ impl AskHost<'_> {
             let _ = writeln!(std::io::stderr(), "warning: {message}");
         };
         let check = || self.context.check_cancelled();
+        let workspace = rune_agent::acting::workspace(self.context.workspace());
         body(&crate::hooks::ToolHooks {
             hooks: &self.settings.hooks,
             envelope: crate::hooks::Envelope {
                 session_id: &session_id,
-                cwd: self.context.workspace(),
+                cwd: &workspace,
                 turn: self.turn(),
             },
             cancellation: &self.cancellation,
@@ -1721,7 +1778,7 @@ impl Host for AskHost<'_> {
     #[cfg(not(target_family = "wasm"))]
     fn concurrent_tool_host(&self, name: &str) -> Option<&(dyn Host + Sync)> {
         // Independent reads in one reply run together, as in the session, and
-        // so do read-only children.
+        // so do children, who change files only in copies of their own.
         ((name == "subagent" && self.subagent.is_some()) || self.registry.get(name)?.is_read_only())
             .then_some(self)
     }
@@ -2107,28 +2164,17 @@ impl Host for AskHost<'_> {
         if name == "subagent"
             && let Some(subagent) = &self.subagent
         {
-            return subagent.call(self, &self.registry, arguments, context);
+            return subagent.call(self, self, &self.registry, arguments, context);
         }
-        if let Some(checkpoints) = self.checkpoints()
-            && self
-                .registry
-                .get(name)
-                .is_some_and(|tool| !tool.is_read_only())
-            && !self
-                .checkpoint_waited
-                .swap(true, std::sync::atomic::Ordering::SeqCst)
-            && !checkpoints.wait_for_start(CHECKPOINT_WAIT)
+        if self
+            .registry
+            .get(name)
+            .is_some_and(|tool| !tool.is_read_only())
         {
-            let _ = writeln!(
-                std::io::stderr(),
-                "warning: checkpoint for turn 1 was not ready; restoring this turn may be incomplete"
-            );
+            self.wait_for_checkpoint();
         }
-        if name == "shell"
-            && let Some(notice) =
-                crate::sandbox::windows_notice(self.settings, &self.paths.state_root)
-        {
-            let _ = writeln!(std::io::stderr(), "{notice}");
+        if name == "shell" {
+            self.note_unsandboxed();
         }
         let confined = self
             .review
@@ -2152,15 +2198,20 @@ impl Host for AskHost<'_> {
         let Some(review) = self.review.as_ref().filter(|_| outcome == Outcome::Ask) else {
             return (outcome, reason);
         };
+        let copy = rune_agent::acting::context();
         let call = OpenCall {
             tool: name,
             target,
             arguments,
             rules: &self.rules,
             registry: &self.registry,
-            context: &self.context,
+            context: copy.as_ref().unwrap_or(&self.context),
             paths: Some(self.paths),
-            keeper: Ok(self),
+            keeper: if copy.is_some() && self.log.is_some() {
+                Ok(&crate::subagent::InCopy)
+            } else {
+                Ok(self)
+            },
         };
         let action = call.label();
         match review.settle(&call) {

@@ -340,7 +340,70 @@ impl Keeper for Kept<'_> {
     }
 }
 
+/// What a turn of an editor session gives a child that changes files.
+struct ChildHome<'a> {
+    session: &'a EditorSession,
+    turn: &'a TurnScope<'a>,
+}
+
+impl crate::subagent::Home for ChildHome<'_> {
+    fn run_in_copy(
+        &self,
+        tools: &rune_tools::Registry,
+        name: &str,
+        arguments: &Value,
+        context: &ExecutionContext,
+    ) -> Result<ToolOutput> {
+        if name == "shell" {
+            self.session.note_unsandboxed(self.turn.host);
+        }
+        let confined = self.session.review.confine(name, arguments, context);
+        tools.call(name, arguments, confined.as_ref().unwrap_or(context))
+    }
+
+    fn before_changes(&self, by: &str, existing: &[String], _files: &[String]) {
+        let Some(checkpoints) = self.session.checkpoints() else {
+            return;
+        };
+        self.session
+            .wait_for_checkpoint(&checkpoints, self.turn.host);
+        let kept = Kept {
+            checkpoints: Some(checkpoints),
+            turn: self.turn,
+        };
+        if !existing.is_empty()
+            && let Err(why) = kept.keep(existing, &format!("the changes of {by}"))
+        {
+            self.turn.host.emit(Event::Notice {
+                text: format!("undo may not take back all {by} changed: {why}"),
+            });
+        }
+    }
+}
+
 impl EditorSession {
+    /// Waits once in a turn for the snapshot it started with, before a change.
+    fn wait_for_checkpoint(&self, checkpoints: &Checkpoints, host: &dyn Host) {
+        if self.waited.swap(checkpoints.turn(), Ordering::SeqCst) != checkpoints.turn()
+            && !checkpoints.wait_for_start(CHECKPOINT_WAIT)
+        {
+            host.emit(Event::Notice {
+                text: "the checkpoint of this turn was not ready; undoing it may be incomplete"
+                    .to_owned(),
+            });
+        }
+    }
+
+    /// Says once that commands run without a sandbox on Windows.
+    fn note_unsandboxed(&self, host: &dyn Host) {
+        if let Some(notice) = crate::sandbox::windows_notice(&self.settings, &self.paths.state_root)
+        {
+            host.emit(Event::Notice {
+                text: notice.to_owned(),
+            });
+        }
+    }
+
     fn checkpoints(&self) -> Option<Arc<Checkpoints>> {
         lock(&self.checkpoints).clone()
     }
@@ -374,9 +437,13 @@ impl EditorSession {
         body: impl FnOnce(&ToolHooks<'_>) -> T,
     ) -> T {
         let context = turn.host.context();
+        let workspace = rune_agent::acting::workspace(&self.workspace);
         body(&ToolHooks {
             hooks: &self.hooks,
-            envelope: self.envelope(turn),
+            envelope: Envelope {
+                cwd: &workspace,
+                ..self.envelope(turn)
+            },
             cancellation: &turn.host.cancellation(),
             check: &|| context.check_cancelled(),
             warn: &|message| warn(turn, message),
@@ -662,7 +729,14 @@ impl Extras for EditorSession {
             checkpoints: self.checkpoints(),
             turn,
         };
-        let context = turn.host.context();
+        let copy = rune_agent::acting::context();
+        let keeper: std::result::Result<&dyn Keeper, &str> =
+            if copy.is_some() && keeper.checkpoints.is_some() {
+                Ok(&crate::subagent::InCopy)
+            } else {
+                Ok(&keeper)
+            };
+        let context = copy.unwrap_or_else(|| turn.host.context());
         let open = OpenCall {
             tool: call.name,
             target: call.target,
@@ -671,7 +745,7 @@ impl Extras for EditorSession {
             registry: &setup.registry,
             context: &context,
             paths: Some(&self.paths),
-            keeper: Ok(&keeper),
+            keeper,
         };
         let tell = |text: &str| {
             turn.host.emit(Event::Notice {
@@ -748,12 +822,13 @@ impl Extras for EditorSession {
 
     fn execute(
         &self,
-        host: &(dyn Host + Sync),
+        turn: &TurnScope<'_>,
         setup: &ServerConfig,
         name: &str,
         arguments: &Value,
         context: &ExecutionContext,
     ) -> Option<Result<ToolOutput>> {
+        let host = turn.host;
         if let Some(client) = &self.direct
             && client.tools().iter().any(|tool| tool.name == name)
         {
@@ -767,9 +842,13 @@ impl Extras for EditorSession {
             ));
         }
         if name == "subagent" {
+            let home = ChildHome {
+                session: self,
+                turn,
+            };
             return Some(
                 self.subagent
-                    .call(host, &setup.registry, arguments, context),
+                    .call(host, &home, &setup.registry, arguments, context),
             );
         }
         if let Some(checkpoints) = self.checkpoints()
@@ -777,21 +856,11 @@ impl Extras for EditorSession {
                 .registry
                 .get(name)
                 .is_some_and(|tool| !tool.is_read_only())
-            && self.waited.swap(checkpoints.turn(), Ordering::SeqCst) != checkpoints.turn()
-            && !checkpoints.wait_for_start(CHECKPOINT_WAIT)
         {
-            host.emit(Event::Notice {
-                text: "the checkpoint of this turn was not ready; undoing it may be incomplete"
-                    .to_owned(),
-            });
+            self.wait_for_checkpoint(&checkpoints, host);
         }
-        if name == "shell"
-            && let Some(notice) =
-                crate::sandbox::windows_notice(&self.settings, &self.paths.state_root)
-        {
-            host.emit(Event::Notice {
-                text: notice.to_owned(),
-            });
+        if name == "shell" {
+            self.note_unsandboxed(host);
         }
         let confined = self.review.confine(name, arguments, context)?;
         Some(setup.registry.call(name, arguments, &confined))

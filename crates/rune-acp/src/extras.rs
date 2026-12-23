@@ -223,7 +223,7 @@ pub trait Extras: Send + Sync {
     /// leaves it to the registry.
     fn execute(
         &self,
-        host: &(dyn Host + Sync),
+        turn: &TurnScope<'_>,
         setup: &ServerConfig,
         name: &str,
         arguments: &Value,

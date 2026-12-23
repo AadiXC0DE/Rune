@@ -27,6 +27,13 @@ Notable changes, newest first. Each entry describes what a user can observe.
   the list: its earlier models are shown and it is named. Anthropic's models are listed, in
   `rune models` too, and listings that come in pages, from Anthropic and Gemini, are read to
   the end.
+- Subagents that change files. With `write: true` a child works in a private copy of
+  the project, uncommitted work included, so several can work at once without
+  disturbing each other or you. Its changes come back together when it is done, count
+  like any other edit and are taken back by undo. If the project changed the same
+  files meanwhile, nothing is brought back and the result names the files and where the
+  child's version is. Without `write` a child still only reads. It needs a git
+  repository with a commit.
 - When a plan or usage limit is reached or credit is gone, the terminal says when the
   limit resets, if the provider did, opens the model list on your other connected
   providers and asks before it sends the same request there. `rune ask` names the command

@@ -1165,6 +1165,7 @@ pub fn sandbox_policy(context: &ExecutionContext) -> rune_exec::SandboxPolicy {
         (context.external_access || context.network) && !context.offline,
     )
     .with_cache_roots(context.cache_roots.clone())
+    .with_read_roots(context.read_roots.clone())
 }
 
 /// The sandbox that would hold a `run` call with these arguments: it confines

@@ -150,6 +150,8 @@ impl Ledger {
                 }
             }
             "shell" => self.record_shell(&arguments, result),
+            // A child that changed files says which.
+            "subagent" => self.record_changes(result),
             _ => {}
         }
     }

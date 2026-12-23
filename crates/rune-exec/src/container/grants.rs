@@ -134,7 +134,18 @@ pub fn paths(
             push_new(&mut writable, cache);
         }
     }
-    let readable = readable(environment, programs, home.as_deref(), &writable);
+    let mut readable = readable(environment, programs, home.as_deref(), &writable);
+    for root in &policy.read_roots {
+        // One that is gone is not a reason to refuse the command.
+        if let Ok(root) = real(root, "a readable folder")
+            && !writable
+                .iter()
+                .chain(&readable)
+                .any(|given| root.starts_with(given))
+        {
+            readable.push(root);
+        }
+    }
     let mut credentials: Vec<Utf8PathBuf> = Vec::new();
     for path in crate::sandbox::credential_paths_on_windows(
         &policy.workspace,
@@ -495,6 +506,20 @@ mod tests {
             let error = paths(&BTreeMap::new(), &[], &policy).expect_err("refused");
             assert_eq!(error.code(), ErrorCode::UnsafePath, "{whole}: {error}");
         }
+    }
+
+    #[test]
+    fn a_folder_given_for_reading_is_readable_and_not_writable() {
+        let (_guard, root) = folder();
+        let (project, history) = (root.join("project"), root.join("main/.git/objects"));
+        std::fs::create_dir_all(&project).expect("project");
+        std::fs::create_dir_all(&history).expect("objects");
+        let policy = SandboxPolicy::new(project, Vec::new(), false)
+            .with_read_roots(vec![history.clone(), root.join("gone")]);
+        let paths = paths(&BTreeMap::new(), &[], &policy).expect("paths");
+        assert!(paths.readable_roots.contains(&history), "{paths:?}");
+        assert!(!paths.writable_roots.contains(&history), "{paths:?}");
+        assert!(!paths.readable_roots.contains(&root.join("gone")));
     }
 
     #[test]

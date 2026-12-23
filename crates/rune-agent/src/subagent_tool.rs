@@ -26,6 +26,13 @@ pub struct ChildOutcome {
     pub name: Option<String>,
     /// What it reported back.
     pub summary: String,
+    /// The files it changed in the workspace.
+    pub changes: Option<Box<rune_tools::changes::Changes>>,
+    /// Those changes as `- ` and `+ ` lines, for a person to see.
+    pub diff: Option<String>,
+    /// Whether what it was asked to do did not come about, such as changes that
+    /// could not be brought back.
+    pub failed: bool,
 }
 
 /// Runs a child agent.
@@ -185,17 +192,25 @@ impl Subagent {
                     .name
                     .as_deref()
                     .map_or(String::new(), |name| format!(" ({name})"));
-                Ok(ToolOutput::success(format!(
+                let mut output = ToolOutput::success(format!(
                     "child {}{name}: {}",
                     outcome.label, outcome.summary
-                )))
+                ));
+                output.is_error = outcome.failed;
+                output.changes = outcome.changes;
+                output.diff = outcome.diff;
+                Ok(output)
             }
             // A delegation that could not run is a tool failure rather than an
             // abort, so the parent can decide what to do next.
-            Err(err) => Ok(ToolOutput::failure(format!(
-                "delegation failed: {}",
-                err.message()
-            ))),
+            Err(err) => {
+                let mut text = format!("delegation failed: {}", err.message());
+                if let Some(hint) = err.hint() {
+                    text.push_str("; ");
+                    text.push_str(hint);
+                }
+                Ok(ToolOutput::failure(text))
+            }
         }
     }
 
@@ -261,6 +276,10 @@ impl Tool for Subagent {
                 },
                 "effort": {
                     "type": "string"
+                },
+                "write": {
+                    "type": "boolean",
+                    "description": "Edits files in its own copy; its changes return when done."
                 }
             },
             "required": ["action"],
@@ -323,6 +342,9 @@ mod tests {
                     ChildKind::OneOff => None,
                 }),
                 summary: "did the work".to_owned(),
+                changes: None,
+                diff: None,
+                failed: false,
             })
         }
 
@@ -336,6 +358,9 @@ mod tests {
                 label: "child-1".to_owned(),
                 name: Some(name.to_owned()),
                 summary: "delivered".to_owned(),
+                changes: None,
+                diff: None,
+                failed: false,
             })
         }
     }

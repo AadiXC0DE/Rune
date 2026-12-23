@@ -287,6 +287,11 @@ pub struct ExecutionContext {
     live_plan: Arc<std::sync::Mutex<crate::update_plan::PlanUpdate>>,
     /// Composite cancellation flag, checked between steps of long work.
     cancelled: Arc<AtomicBool>,
+    /// Another flag that also cancels, for work that can be stopped on its own.
+    also_cancelled: Option<Arc<AtomicBool>>,
+    /// Folders outside every root that commands may read, where the sandbox
+    /// grants reading folder by folder.
+    pub read_roots: Vec<Utf8PathBuf>,
     /// The conversation the calls belong to, where one tool serves several.
     owner: Option<Arc<str>>,
     /// What shell commands receive beyond the minimal environment.
@@ -330,6 +335,8 @@ impl ExecutionContext {
             result_store: None,
             live_plan: Arc::default(),
             cancelled: Arc::new(AtomicBool::new(false)),
+            also_cancelled: None,
+            read_roots: Vec::new(),
             owner: None,
             environment: Arc::default(),
             network: false,
@@ -543,6 +550,8 @@ impl ExecutionContext {
             result_store: self.result_store.clone(),
             live_plan: Arc::clone(&self.live_plan),
             cancelled: Arc::clone(&self.cancelled),
+            also_cancelled: self.also_cancelled.clone(),
+            read_roots: self.read_roots.clone(),
             owner: self.owner.clone(),
             environment: Arc::clone(&self.environment),
             network: self.network,
@@ -567,6 +576,14 @@ impl ExecutionContext {
         }
     }
 
+    /// Has calls stop when `flag` is set as well, for a part of a turn that can
+    /// be stopped while the rest goes on.
+    #[must_use]
+    pub fn also_cancelled_by(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.also_cancelled = Some(flag);
+        self
+    }
+
     /// Returns a cancellation handle for this context.
     #[must_use]
     pub fn cancellation(&self) -> Cancellation {
@@ -579,6 +596,10 @@ impl ExecutionContext {
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Relaxed)
+            || self
+                .also_cancelled
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Relaxed))
     }
 
     /// Returns every root a tool may reach, with the primary root first.
@@ -1158,6 +1179,19 @@ mod tests {
         handle.cancel();
         assert!(context.is_cancelled());
         assert!(handle.is_cancelled());
+    }
+
+    #[test]
+    fn a_part_of_a_turn_can_be_cancelled_alone() {
+        let turn = ExecutionContext::new(Utf8PathBuf::from("/w"));
+        let flag = Arc::new(AtomicBool::new(false));
+        let part = turn.fork().also_cancelled_by(Arc::clone(&flag));
+        flag.store(true, Ordering::Relaxed);
+        assert!(part.fork().is_cancelled());
+        assert!(!turn.is_cancelled());
+        flag.store(false, Ordering::Relaxed);
+        turn.cancellation().cancel();
+        assert!(part.is_cancelled());
     }
 
     #[test]

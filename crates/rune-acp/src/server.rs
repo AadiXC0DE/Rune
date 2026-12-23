@@ -1627,6 +1627,7 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
         permission_timeout: OnceLock::new(),
         proposed: Mutex::default(),
         deciding: Mutex::default(),
+        asking: Mutex::default(),
         saved: Mutex::default(),
         used: Mutex::default(),
         spent: snapshot.spent,
@@ -2091,6 +2092,9 @@ struct TurnHost<W: Write + Send + 'static> {
     proposed: Mutex<Vec<rune_tools::preview::ProposedChange>>,
     /// The call being decided, which a permission request is about.
     deciding: Mutex<Option<String>>,
+    /// Held while a call is decided: what a request shows is kept above, which
+    /// children deciding at once would write over.
+    asking: Mutex<()>,
     /// What this turn has written to the session's log.
     saved: Mutex<SavedTurn>,
     /// What the turn's requests used so far, and how many there were.
@@ -2126,21 +2130,25 @@ impl<W: Write + Send + 'static> TurnHost<W> {
         rules
     }
 
+    /// Whether plan mode refuses a tool, whatever the rules say of it.
+    fn refused_by_plan(&self, name: &str) -> bool {
+        self.config.planning
+            && name != "update_plan"
+            && !self.host_tool(name).is_some_and(|tool| tool.read_only)
+            && !self
+                .setup
+                .registry
+                .get(name)
+                .is_some_and(rune_tools::Tool::is_read_only)
+    }
+
     /// Settles a call by plan mode, the client's own word on its tools, the rules
     /// and, where those leave it open, the user.
     fn settle(&self, name: &str, target: Option<&str>, arguments: &Value) -> (Outcome, String) {
         // Plan mode is enforced before any rule or mode, so no rule, mode or
         // approval lets a change through while the session is planning.
         let host_tool = self.host_tool(name);
-        if self.config.planning
-            && name != "update_plan"
-            && !host_tool.is_some_and(|tool| tool.read_only)
-            && !self
-                .setup
-                .registry
-                .get(name)
-                .is_some_and(rune_tools::Tool::is_read_only)
-        {
+        if self.refused_by_plan(name) {
             let decision = rune_policy::decision::Decision::matched(
                 Outcome::Deny,
                 rune_policy::decision::Layer::Session,
@@ -2181,6 +2189,14 @@ impl<W: Write + Send + 'static> TurnHost<W> {
             resolved => (resolved, reason),
         }
     }
+
+    /// Waits for the call another child or the turn itself is deciding.
+    fn one_decision(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.asking
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// This turn, as the session's own parts see it.
     fn scope(&self) -> TurnScope<'_> {
         TurnScope {
@@ -2430,7 +2446,8 @@ impl<W: Write + Send + 'static> TurnHost<W> {
             return Ok(output);
         }
         if let Some(extras) = &self.setup.extras
-            && let Some(output) = extras.execute(self, &self.setup, name, arguments, context)
+            && let Some(output) =
+                extras.execute(&self.scope(), &self.setup, name, arguments, context)
         {
             return output;
         }
@@ -2469,16 +2486,19 @@ impl<W: Write + Send + 'static> TurnHost<W> {
     ) -> std::result::Result<String, String> {
         // The client matches the request to the call it will be told about, so
         // both carry the call's own identifier.
+        let child = rune_agent::acting::name();
         let call = self
             .deciding
             .lock()
             .ok()
             .and_then(|call| call.clone())
+            // A child's call is one the client has not been told of.
+            .filter(|_| child.is_none())
             .unwrap_or_else(|| {
                 let reference = self.server.next_request.fetch_add(1, Ordering::SeqCst);
                 format!("call-{reference}")
             });
-        let workspace = self.context.workspace();
+        let workspace = rune_agent::acting::workspace(self.context.workspace());
         let mut content: Vec<Value> = self
             .proposed
             .lock()
@@ -2499,7 +2519,10 @@ impl<W: Write + Send + 'static> TurnHost<W> {
         }
         let mut tool_call = json!({
             "toolCallId": call,
-            "title": tool_title(name, target),
+            "title": match child {
+                Some(child) => format!("Agent {child}: {}", tool_title(name, target)),
+                None => tool_title(name, target),
+            },
             "name": name,
             "kind": kind_for_name(name),
             "status": "pending",
@@ -2698,7 +2721,7 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
         if let Some(tool) = self.host_tool(name) {
             return tool.read_only.then_some(self);
         }
-        // Children only read, so several of them run together.
+        // Children read, or change files in copies of their own.
         if name == "subagent" && self.setup.extras.is_some() {
             return Some(self);
         }
@@ -2898,6 +2921,7 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
         command: Option<&str>,
         _arguments: &Value,
     ) -> (Outcome, String) {
+        let _one = self.one_decision();
         self.request_permission_for(
             "shell",
             command,
@@ -3064,8 +3088,9 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
         target: Option<&str>,
         arguments: &Value,
     ) -> (Outcome, String) {
-        let proposed =
-            rune_tools::preview::proposed_changes(name, arguments, self.context.workspace());
+        let _one = self.one_decision();
+        let workspace = rune_agent::acting::workspace(self.context.workspace());
+        let proposed = rune_tools::preview::proposed_changes(name, arguments, &workspace);
         if let Ok(mut slot) = self.proposed.lock() {
             *slot = proposed;
         }
@@ -3081,6 +3106,9 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
     }
 
     fn decide_quietly(&self, name: &str, target: Option<&str>) -> Outcome {
+        if self.refused_by_plan(name) {
+            return Outcome::Deny;
+        }
         turn::decide_call_in_workspace(
             &self.rules_now(),
             self.config.mode,

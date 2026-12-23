@@ -137,8 +137,9 @@ pub struct AutoReview {
     earlier: Mutex<Vec<String>>,
     /// Calls the reviewer held this turn.
     held: AtomicUsize,
-    /// The arguments of the last command let through because the sandbox holds it.
-    contained: Mutex<Option<serde_json::Value>>,
+    /// The arguments of the commands let through because the sandbox holds them.
+    /// More than one, because children decide and run theirs beside each other.
+    contained: Mutex<Vec<serde_json::Value>>,
 }
 
 impl AutoReview {
@@ -150,7 +151,7 @@ impl AutoReview {
             messages: Mutex::new(Vec::new()),
             earlier: Mutex::new(Vec::new()),
             held: AtomicUsize::new(0),
-            contained: Mutex::new(None),
+            contained: Mutex::default(),
         }
     }
 
@@ -172,6 +173,7 @@ impl AutoReview {
         earlier.drain(..old);
         drop(earlier);
         self.held.store(0, Ordering::Relaxed);
+        lock(&self.contained).clear();
     }
 
     /// Forgets what the user wrote so far: another conversation begins.
@@ -196,7 +198,9 @@ impl AutoReview {
                 rune_tools::shell::holding_sandbox(call.arguments, call.context)
             }) {
                 Line::Runs { why, contained } => {
-                    *lock(&self.contained) = contained.then(|| call.arguments.clone());
+                    let mut held = lock(&self.contained);
+                    held.retain(|arguments| arguments != call.arguments);
+                    held.extend(contained.then(|| call.arguments.clone()));
                     return Verdict::Routine(why);
                 }
                 // A model never clears a command that destroys data or
@@ -216,7 +220,7 @@ impl AutoReview {
         )
         .with_user_messages(&lock(&self.messages))
         .with_earlier_messages(&lock(&self.earlier));
-        request.from_subagent = crate::subagent::acting_child().is_some();
+        request.from_subagent = rune_agent::acting::seq().is_some();
         match lock(&self.session).review(reviewer.as_ref(), &request) {
             ReviewOutcome::Clear { .. } => Verdict::Cleared,
             ReviewOutcome::Caution { reason } => Verdict::Held(reason),
@@ -270,7 +274,7 @@ impl AutoReview {
         arguments: &serde_json::Value,
         context: &ExecutionContext,
     ) -> Option<ExecutionContext> {
-        let contained = tool == "shell" && lock(&self.contained).as_ref() == Some(arguments);
+        let contained = tool == "shell" && lock(&self.contained).contains(arguments);
         contained.then(|| context.clone().with_allow_unsandboxed(false))
     }
 
@@ -291,8 +295,8 @@ impl AutoReview {
             // The tool finds a skill only in the catalog Rune discovered, and
             // reads only files inside that skill's folder.
             "skill" => "it reads a skill Rune discovered",
-            // A child has only read-only tools, and each of its calls is
-            // decided by this host like the agent's own.
+            // Each of a child's calls is decided by this host like the agent's
+            // own, whether it reads or works in a copy.
             "subagent" => "each action of a subagent is decided on its own",
             "shell"
                 if text("action") == Some("stop")
@@ -594,6 +598,8 @@ fn judge_line(call: &OpenCall<'_>, dialect: Dialect) -> Option<Vec<Judged>> {
                 .map(|real| undoable::without_verbatim(&real));
             std::iter::once(root.clone()).chain(real)
         })
+        // A child's working copy lies in one of them and is its own to change.
+        .filter(|root| !workspace.starts_with(root))
         .collect();
     undoable::judge(
         call.label(),

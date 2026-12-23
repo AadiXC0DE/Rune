@@ -2718,6 +2718,14 @@ fn execute_batch(
     #[cfg(target_family = "wasm")]
     let parallel_prefix = 0;
 
+    // A child may bring changes back, which are not the last command's.
+    #[cfg(not(target_family = "wasm"))]
+    if calls[..parallel_prefix]
+        .iter()
+        .any(|call| call.name == "subagent")
+    {
+        watcher.settle();
+    }
     #[cfg(not(target_family = "wasm"))]
     for group in parallel_groups(&calls[..parallel_prefix], width) {
         let group_results = std::thread::scope(|scope| {
@@ -2805,6 +2813,7 @@ fn execute_batch(
                 .collect::<Vec<_>>()
         });
         for result in group_results {
+            note_brought_back(watcher, host, &result.output);
             retain_result(
                 result,
                 host,
@@ -4129,6 +4138,9 @@ fn execute_call(
                 .map(|raw| resolved_path(host, raw))
                 .collect();
             watcher.touched(&paths);
+            if let Ok(output) = &execution {
+                note_brought_back(watcher, host, output);
+            }
         }
         Writes::Anything => watcher.end(&call.id),
     }
@@ -4164,7 +4176,7 @@ fn panicked(name: &str, payload: &(dyn std::any::Any + Send)) -> RuneError {
 enum Writes {
     /// None: it reads, asks or fetches.
     Nothing,
-    /// The ones it names.
+    /// The ones it names, or that its result does.
     Named,
     /// Any, so they have to be compared.
     Anything,
@@ -4178,6 +4190,10 @@ impl Writes {
         let activity = host
             .tool_activity(&call.name)
             .unwrap_or_else(|| infer_activity(&call.name));
+        // A child says itself what it changed.
+        if activity == Activity::Delegate {
+            return Self::Named;
+        }
         let reads = call.name == "shell"
             && shell_run_command(&call.arguments)
                 .is_some_and(|command| rune_policy::checks::reads_only(&command));
@@ -4186,6 +4202,19 @@ impl Writes {
         } else {
             Self::Nothing
         }
+    }
+}
+
+/// Takes the files a child changed in the project as they are now, so the next
+/// command is not taken to have changed them.
+fn note_brought_back(watcher: &mut Watcher, host: &dyn Host, output: &ToolOutput) {
+    if let Some(changes) = &output.changes {
+        let paths: Vec<Utf8PathBuf> = changes
+            .files
+            .iter()
+            .map(|raw| resolved_path(host, raw))
+            .collect();
+        watcher.touched(&paths);
     }
 }
 

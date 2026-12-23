@@ -151,6 +151,10 @@ pub struct SandboxPolicy {
     /// them, but not searched for nested repositories: a cache is not a
     /// source tree, and walking one before every command would be slow.
     pub cache_roots: Vec<Utf8PathBuf>,
+    /// Directories elsewhere that commands may read, for the backend that
+    /// allows reading folder by folder. The others allow it everywhere but in
+    /// the credential locations.
+    pub read_roots: Vec<Utf8PathBuf>,
 }
 
 impl SandboxPolicy {
@@ -163,6 +167,7 @@ impl SandboxPolicy {
             network,
             gate: None,
             cache_roots: Vec::new(),
+            read_roots: Vec::new(),
         }
     }
 
@@ -170,6 +175,13 @@ impl SandboxPolicy {
     #[must_use]
     pub fn with_gate(mut self, gate: Way) -> Self {
         self.gate = Some(gate);
+        self
+    }
+
+    /// Adds directories commands may read but not write.
+    #[must_use]
+    pub fn with_read_roots(mut self, roots: Vec<Utf8PathBuf>) -> Self {
+        self.read_roots = roots;
         self
     }
 
