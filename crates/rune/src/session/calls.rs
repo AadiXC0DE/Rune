@@ -11,7 +11,8 @@ use rune_tools::contract::ToolOutput;
 
 use super::screen::RowKind;
 use super::text::{error_line, format_elapsed, plural, shorten, shorten_middle};
-use super::{SessionHost, lock_value, retry_row};
+use super::turn_report::retry_row;
+use super::{SessionHost, lock_value};
 
 /// The tool calls whose rows can still change.
 pub(super) struct Calls {
@@ -924,8 +925,8 @@ mod tests {
     use rune_tools::contract::ExecutionContext;
 
     use super::*;
-    use crate::session::report_turn;
     use crate::session::test_support::{SharedSink, capture_output, test_host};
+    use crate::session::turn_report::report_turn;
 
     #[test]
     fn the_spinner_has_ten_frames_at_eight_per_second() {

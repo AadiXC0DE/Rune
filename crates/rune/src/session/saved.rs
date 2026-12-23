@@ -13,8 +13,9 @@ use rune_term::transcript::{self, Display, Entry};
 
 use super::costs::Totals;
 use super::text::error_note;
+use super::turn_report::Recovery;
 use super::undo::load_preimages;
-use super::{Recovery, SessionHost, lock_value};
+use super::{SessionHost, lock_value};
 use crate::session_log::{self, Recorder};
 
 impl SessionHost {

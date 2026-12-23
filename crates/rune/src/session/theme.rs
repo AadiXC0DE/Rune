@@ -266,9 +266,9 @@ mod tests {
     use rune_tools::contract::ToolOutput;
 
     use super::*;
-    use crate::session::report_failed_turn;
     use crate::session::saved::render_entries;
     use crate::session::test_support::{SharedSink, test_host};
+    use crate::session::turn_report::report_failed_turn;
 
     #[test]
     fn a_colorless_terminal_cannot_be_forced_into_color() {

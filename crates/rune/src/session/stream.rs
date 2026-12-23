@@ -634,10 +634,11 @@ mod tests {
     use rune_term::theme::{ColorDepth, Theme};
 
     use super::*;
+    use crate::session::close_turn;
     use crate::session::saved::render_entries;
     use crate::session::screen::LockedSink;
     use crate::session::test_support::{SharedSink, test_host, written};
-    use crate::session::{close_turn, report_turn};
+    use crate::session::turn_report::report_turn;
     use crate::session_log::Recorder;
 
     #[test]

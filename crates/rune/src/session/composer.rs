@@ -27,8 +27,9 @@ use super::permissions::cycle_mode;
 use super::prompt_search::{RecordedPrompts, search_prompt_history};
 use super::screen::{LiveSink, RowKind, sync_layout};
 use super::text::{RESET, styled};
+use super::turn_report::{Recovery, retry_on_enter};
 use super::viewer::{TranscriptScreen, view_transcript};
-use super::{Queued, Recovery, SessionHost, lock_value, retry_on_enter, setup};
+use super::{Queued, SessionHost, lock_value, setup};
 
 /// What is typed at the idle prompt and not sent yet.
 #[derive(Default)]
