@@ -2117,7 +2117,7 @@ printf '%s' '{"decision":"veto","reason":"protected fixture"}'
     let result: Value = serde_json::from_slice(&output.stdout).expect("ask JSON");
     assert_eq!(
         result["tool_calls"],
-        json!([{"name":"write_file", "status":"error"}])
+        json!([{"name":"write_file", "status":"error", "id":"call-fixture", "target":"protected.txt"}])
     );
     let session_dir = dir
         .path()
