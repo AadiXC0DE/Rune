@@ -414,6 +414,8 @@ class RunnerCase(KitCase):
         )
         self.assertEqual(proc.returncode, 2)
         self.assertIn("--resume needs the same model as the recorded run (fake)", proc.stderr)
+        proc, _, _ = self.do_run("oracle", extra=["--resume", "--order-seed", "5"])
+        self.assertIn("--resume needs the same order seed as the recorded run", proc.stderr)
 
     def test_a_run_whose_usage_is_missing_is_invalid_not_free(self):
         proc, rows, out = self.do_run("ping", extra=["--only", "value-file"],
@@ -487,6 +489,14 @@ class RunnerCase(KitCase):
         proc, _, _ = self.do_run("ping", extra=["--jobs", "2", "--max-cost", "1"])
         self.assertEqual(proc.returncode, 2)
         self.assertIn("needs --max-run-cost", proc.stderr)
+
+    def test_money_that_ends_inside_a_block_ends_the_round_and_is_said(self):
+        # One request costs 107 millionths and more: the first run spends the cap, the second
+        # starts in the same block and finds nothing left.
+        proc, rows, _ = self.do_run("ping", extra=["--control", "--trials", "3", "--max-cost", "0.00001"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual([r["status"] for r in rows], ["fail", "invalid"], rows)
+        self.assertIn("reached in the middle of a block", proc.stdout)
 
     def test_a_round_stops_when_an_arm_cannot_be_measured(self):
         proc, rows, _ = self.do_run("ping", extra=["--trials", "5"],

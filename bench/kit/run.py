@@ -101,6 +101,8 @@ class Runner:
         self.done = set()
         # Runs made so far, spoiled ones included, which is also the number of the last one.
         self.sequence = 0
+        # Set when a run was cut off because the money of the round was gone.
+        self.money_gone = False
         # What the runs under way may still spend.
         self.promised = 0.0
 
@@ -112,12 +114,19 @@ class Runner:
         if not found:
             return "unknown"
         prefix, note = found
+        argv = list(prefix) + list(module.VERSION_CMD)
         try:
-            done = subprocess.run(
-                list(prefix) + list(module.VERSION_CMD),
-                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                timeout=30,
-            )
+            with tempfile.TemporaryDirectory(prefix="work-") as home:
+                env = kit.minimal_env(home, home)
+                if self.walled and wall_of(module) != "never":
+                    # Asking for a version runs the program too.
+                    needed = wall.program_paths(prefix) + getattr(module, "wall_paths", list)()
+                    place = wall.Wall(home, [home], needed)
+                    argv, env = place.command(argv, home), place.environment(env)
+                done = subprocess.run(
+                    argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    timeout=30, env=env,
+                )
             lines = done.stdout.decode("utf-8", "replace").splitlines()
             if not lines or not lines[0].strip():
                 return "unknown"
@@ -400,6 +409,7 @@ class Runner:
                 row["error"] = row["error"] or "reached the limit of $%.2f a run" % allowed
             else:
                 spoiled = "the spend cap of the round was reached in the middle of this run"
+                self.money_gone = True
         if spoiled:
             row["_invalid"] = True
             row["error"] = row["error"] or spoiled
@@ -497,7 +507,7 @@ class Runner:
             while True:
                 with turn:
                     while True:
-                        if broken:
+                        if broken or self.money_gone:
                             return
                         block, wait = schedule.take(time.time())
                         if block is not None:
@@ -531,6 +541,9 @@ class Runner:
             print("run.py: stopped, %d runs in a row could not be measured: %s; see %s"
                   % (SPOILED_LIMIT, broken[0], self.out / "logs"), file=sys.stderr)
             return 4
+        if self.money_gone:
+            print("spend cap reached in the middle of a block, which is now incomplete; --resume with a higher "
+                  "--max-cost goes on with it", flush=True)
         return 0
 
 
@@ -733,15 +746,14 @@ def run_suite(args, modules, adapters, fail):
                 print("run.py: --resume needs --out to name an existing directory", file=sys.stderr)
                 return 2, args.out
             try:
-                recorded = json.loads((Path(args.out) / "run.json").read_text(encoding="utf-8"))["model"]
-            except (OSError, ValueError, KeyError):
-                recorded = args.model
-            if recorded != args.model:
-                print(
-                    "run.py: --resume needs the same model as the recorded run (%s)" % recorded,
-                    file=sys.stderr,
-                )
-                return 2, args.out
+                recorded = json.loads((Path(args.out) / "run.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                recorded = {}
+            for name, word in (("model", "model"), ("effort", "effort"), ("order_seed", "order seed")):
+                if recorded.get(name, getattr(args, name)) != getattr(args, name):
+                    print("run.py: --resume needs the same %s as the recorded run (%s)" % (word, recorded[name]),
+                          file=sys.stderr)
+                    return 2, args.out
         price = meter.lookup_model(meter.load_prices(args.prices), args.model)
         if price is None:
             fail("there is no price for %s in %s; add it from the vendor's page, with its address and "
@@ -907,7 +919,7 @@ def cmd_check(argv):
             print("%-14s missing  %s" % (module.NAME, where))
             continue
         exe = " ".join(found[0])
-        version = Runner.version_of(argparse.Namespace(command=lambda m: found), module)
+        version = Runner.version_of(argparse.Namespace(command=lambda m: found, walled=wall.problem() is None), module)
         help_text = ""
         commands = [list(getattr(module, "HELP_CMD", ["--help"]))]
         commands += [list(c) for c in getattr(module, "HELP_EXTRA_CMDS", [])]
