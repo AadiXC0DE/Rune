@@ -921,15 +921,17 @@ mod console {
         assert!(!home.path("state/chatgpt.json").exists());
 
         choose(&mut console);
+        see(&mut console, "esc stops waiting");
         let screen = see(&mut console, "http://127.0.0.1:");
-        assert!(screen.contains("esc stops waiting"), "{screen}");
         service.browser(&address(&screen));
-        let screen = see(&mut console, "Hello from the plan.");
-        assert!(
-            screen.contains("signed in to ChatGPT as ada@example.com"),
-            "{screen}"
-        );
-        assert!(screen.contains("ChatGPT plan"), "{screen}");
+        // Each is waited for: a slow console draws them one after the other.
+        for shown in [
+            "Hello from the plan.",
+            "signed in to ChatGPT as ada@example.com",
+            "ChatGPT plan",
+        ] {
+            see(&mut console, shown);
+        }
         let sent = service.bodies();
         assert!(
             sent[0]["input"].to_string().contains("what is new"),
