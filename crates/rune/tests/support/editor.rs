@@ -43,12 +43,23 @@ impl Editor {
         user_config: &str,
         variables: &[(&str, &str)],
     ) -> Self {
+        Self::start_args(root, provider, user_config, variables, &["acp"])
+    }
+
+    /// Starts the server with these arguments.
+    pub fn start_args(
+        root: &Path,
+        provider: &ScriptedProvider,
+        user_config: &str,
+        variables: &[(&str, &str)],
+        args: &[&str],
+    ) -> Self {
         let config = root.join("config.toml");
         std::fs::write(&config, user_config).expect("user configuration");
         let mut child = rune(root, &provider.base_url())
             .envs(variables.iter().copied())
             .current_dir(root)
-            .arg("acp")
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())

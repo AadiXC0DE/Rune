@@ -43,6 +43,7 @@ mod hooks;
 mod html_export;
 mod install;
 mod keys_file;
+mod live_prompt;
 mod mcp;
 mod mcp_edit;
 mod mcp_oauth;
@@ -194,7 +195,7 @@ fn apply_project_rule_approval(
 const fn takes_agent(command: Command) -> bool {
     matches!(
         command,
-        Command::Interactive | Command::Resume | Command::Ask | Command::Run
+        Command::Interactive | Command::Resume | Command::Ask | Command::Run | Command::Acp
     )
 }
 
@@ -354,7 +355,7 @@ fn run(launch: &Launch) -> Result<ExitCode> {
         json: launch.json || launch.has_flag("--json"),
     };
 
-    if takes_agent(launch.command) || matches!(launch.command, Command::Acp | Command::Review) {
+    if takes_agent(launch.command) || launch.command == Command::Review {
         warn_about_configuration(&settings);
     }
 

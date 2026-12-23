@@ -7,12 +7,17 @@ use std::sync::Arc;
 use camino::Utf8Path;
 use rune_acp::ServerConfig;
 use rune_acp::extras::Extras;
-use rune_agent::turn::Host;
+use rune_agent::History;
+use rune_agent::turn::{Appendix, CallResult, Host};
 use rune_core::config::Settings;
 use rune_core::error::Result;
 use rune_core::paths::Paths;
+use rune_net::message::ToolSpec;
 use rune_tools::contract::{ExecutionContext, ToolOutput};
 use serde_json::Value;
+
+use crate::live_prompt::LivePrompt;
+use crate::provider_setup::CompatSource;
 
 /// Builds what a session in `workspace` runs with, from settings loaded there.
 pub fn configure(settings: &Settings, paths: &Paths, workspace: &Utf8Path) -> Result<ServerConfig> {
@@ -41,6 +46,29 @@ pub fn configure(settings: &Settings, paths: &Paths, workspace: &Utf8Path) -> Re
     let mut notices = command_tools.notices();
     notices.extend(crate::session::unapproved_project_rules(&settings));
     let mode_settings = settings.clone();
+    let compat = CompatSource::from_settings(&settings);
+    let mut tools = rune_tools::inventory::advertisement(&registry);
+    let prompt = LivePrompt::new(
+        &settings,
+        paths,
+        workspace,
+        &settings.limits,
+        tools.iter().map(|tool| tool.name.clone()).collect(),
+        compat.resolve(&settings.model).1.prompt_overlay,
+    );
+    let profile = settings.agent.as_ref();
+    crate::agent_profiles::filter_tools(
+        &mut tools,
+        profile.and_then(|profile| profile.tools.as_deref()),
+    );
+    let session = EditorSession {
+        prompt,
+        tools,
+        compat,
+        subagent,
+        notices,
+        profile: profile.and_then(crate::agent_profiles::instructions_block),
+    };
 
     Ok(ServerConfig {
         paths: paths.clone(),
@@ -49,21 +77,7 @@ pub fn configure(settings: &Settings, paths: &Paths, workspace: &Utf8Path) -> Re
         dialect,
         model: settings.model.clone(),
         instructions: String::new(),
-        instruction_loader: Some(if settings.context {
-            rune_context::prompt::instructions_for
-        } else {
-            |workspace, config_root, limits| {
-                rune_context::prompt::instructions_with(
-                    workspace,
-                    config_root,
-                    limits,
-                    &rune_context::prompt::PromptOptions {
-                        without_instruction_files: true,
-                        ..rune_context::prompt::PromptOptions::default()
-                    },
-                )
-            }
-        }),
+        instruction_loader: None,
         registry,
         rules: Arc::new(move |mode| {
             let mut settings = mode_settings.clone();
@@ -94,7 +108,7 @@ pub fn configure(settings: &Settings, paths: &Paths, workspace: &Utf8Path) -> Re
         allow_unsandboxed: settings.allow_unsandboxed,
         cache_roots: crate::sandbox::cache_paths(&settings),
         session_setup: None,
-        extras: Some(Arc::new(EditorSession { subagent, notices })),
+        extras: Some(Arc::new(session)),
     })
 }
 
@@ -104,11 +118,52 @@ struct EditorSession {
     subagent: Arc<crate::subagent::Bridge>,
     /// What is said when the session opens.
     notices: Vec<String>,
+    /// What every request opens with.
+    prompt: LivePrompt,
+    tools: Vec<ToolSpec>,
+    compat: CompatSource,
+    /// The text of the agent profile the server was started with.
+    profile: Option<String>,
 }
 
 impl Extras for EditorSession {
     fn notices(&self) -> Vec<String> {
         self.notices.clone()
+    }
+
+    fn tools(&self) -> Vec<ToolSpec> {
+        self.tools.clone()
+    }
+
+    fn turn_begins(&self, model: &str) {
+        self.prompt
+            .write_for(self.compat.resolve(model).1.prompt_overlay);
+    }
+
+    fn instructions(&self) -> String {
+        let mut instructions = self.prompt.instructions();
+        if let Some(profile) = &self.profile {
+            instructions.push_str("\n\n");
+            instructions.push_str(profile);
+        }
+        instructions
+    }
+
+    fn stable_instructions_len(&self) -> usize {
+        self.prompt.stable_len()
+    }
+
+    fn news(&self) -> Vec<String> {
+        self.prompt.news()
+    }
+
+    fn step_appendix(&self, history: &History, results: &[CallResult]) -> Option<Appendix> {
+        self.prompt
+            .appendix(history, results, &self.prompt.file_changes())
+    }
+
+    fn context_replaced(&self) {
+        self.prompt.rebuild();
     }
 
     fn execute(

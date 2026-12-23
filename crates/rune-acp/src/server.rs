@@ -1388,11 +1388,29 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
     // reads, so a loaded session continues from the same conversation.
     let expanded = expand_command(server, snapshot.context.workspace(), &queued.prompt.text);
     let shown = queued.prompt.text.clone();
-    let text = if snapshot.config.planning {
-        format!("{PLAN_MODE_NOTE}\n\n{expanded}")
-    } else {
-        expanded.clone()
-    };
+    if let Some(extras) = &setup.extras {
+        extras.turn_begins(&snapshot.config.model);
+    }
+    // What the harness adds is saved apart from the user's words, so a reopened
+    // session rebuilds this exact message.
+    let mut notes: Vec<(turn::NotePlacement, String)> = Vec::new();
+    let news = setup.extras.as_ref().map(|extras| extras.news());
+    if let Some(news) = news.filter(|news| !news.is_empty()) {
+        notes.push((
+            turn::NotePlacement::PromptSuffix,
+            turn::context_update(&news),
+        ));
+    }
+    if snapshot.config.planning {
+        notes.push((turn::NotePlacement::PromptPrefix, PLAN_MODE_NOTE.to_owned()));
+    }
+    let text = notes.iter().fold(
+        expanded.clone(),
+        |text, (placement, note)| match placement {
+            turn::NotePlacement::PromptPrefix => format!("{note}\n\n{text}"),
+            _ => format!("{text}\n\n{note}"),
+        },
+    );
     // The prompt's images join the session here, so a prompt that would hold
     // too many is refused before the turn starts or anything is recorded.
     let parts = match snapshot
@@ -1433,6 +1451,15 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
             text: expanded.clone(),
         },
     );
+    let at = u64::try_from(snapshot.history.len()).unwrap_or(u64::MAX);
+    for (placement, text) in notes {
+        let note = turn::JournalEntry::Note {
+            at,
+            placement,
+            text,
+        };
+        server.record(&session, rune_session::conversation::journal_event(&note));
+    }
     let saved = SavedTurn {
         turn: server.begin_turn(&session),
         ..SavedTurn::default()
@@ -1443,7 +1470,10 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
         &shown,
     )));
 
-    let mut tools = rune_tools::inventory::advertisement(&setup.registry);
+    let mut tools = match &setup.extras {
+        Some(extras) => extras.tools(),
+        None => rune_tools::inventory::advertisement(&setup.registry),
+    };
     if let Some(client) = &snapshot.mcp {
         tools.extend(client.tools().into_iter().map(|tool| ToolSpec {
             name: tool.name,
@@ -1468,7 +1498,7 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
         session: session.clone(),
         context_window: AtomicU64::new(setup.context_window(&snapshot.config.model)),
         profile: setup.profile(&snapshot.config.model),
-        cache_key: OnceLock::new(),
+        cache_key: snapshot.cache_key,
         config: snapshot.config.clone(),
         rules: Mutex::new(snapshot.rules),
         context: snapshot
@@ -1759,8 +1789,8 @@ struct TurnHost<W: Write + Send + 'static> {
     context_window: AtomicU64,
     /// How requests to this turn's model are shaped.
     profile: ModelProfile,
-    /// The key that routes this turn's requests to the same cache.
-    cache_key: OnceLock<String>,
+    /// The key that routes the session's requests to the same cache.
+    cache_key: Arc<OnceLock<String>>,
     rules: Mutex<RuleSet>,
     context: ExecutionContext,
     cancellation: Cancellation,
@@ -2082,6 +2112,9 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
 
     fn instructions(&self) -> String {
         let config = &self.setup;
+        if let Some(extras) = &config.extras {
+            return extras.instructions();
+        }
         let mut instructions = config.instructions.clone();
         if let Some(loader) = config.instruction_loader {
             instructions.push_str("\n\n");
@@ -2095,6 +2128,21 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
         instructions.push_str(self.context.workspace().as_str());
         instructions.push('.');
         instructions
+    }
+
+    fn stable_instructions_len(&self) -> usize {
+        self.setup
+            .extras
+            .as_ref()
+            .map_or(0, |extras| extras.stable_instructions_len())
+    }
+
+    fn step_appendix(
+        &self,
+        history: &History,
+        results: &[turn::CallResult],
+    ) -> Option<turn::Appendix> {
+        self.setup.extras.as_ref()?.step_appendix(history, results)
     }
 
     fn tools(&self) -> Vec<ToolSpec> {
@@ -2204,6 +2252,9 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
     }
 
     fn context_replaced(&self, report: &rune_agent::compaction::CompactionReport) {
+        if let Some(extras) = &self.setup.extras {
+            extras.context_replaced();
+        }
         self.count(HelperKind::Compaction, &self.config.model, &report.usage);
     }
 

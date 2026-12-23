@@ -178,3 +178,75 @@ fn every_host_lists_the_sessions_of_the_others() {
     let answer = editor.call(5, "session/list", &json!({}));
     assert_eq!(answer["sessions"], json!([]));
 }
+
+/// The messages of the newest request.
+fn conversation(provider: &ScriptedProvider) -> Vec<Value> {
+    let requests = provider.requests();
+    let body: Value =
+        serde_json::from_str(&requests.last().expect("a request").body).expect("request body");
+    body["messages"].as_array().expect("messages").clone()
+}
+
+#[test]
+fn instruction_files_reach_an_editor_session_once_and_as_they_change() {
+    let fixture = Fixture::new();
+    fixture.write("project/AGENTS.md", "ROOT RULE one\n");
+    fixture.write("project/sub/AGENTS.md", "FOLDER RULE\n");
+    fixture.write("project/sub/a.txt", "text\n");
+    let provider = ScriptedProvider::start(vec![
+        Turn::call("read", "read_file", r#"{"path":"sub/a.txt"}"#),
+        Turn::text("read it"),
+        Turn::text("noted"),
+        Turn::text("again"),
+    ]);
+    let mut editor = Editor::start(fixture.root(), &provider, "");
+    let session = editor.open(&fixture.project());
+    editor.say(3, &session, "read the file");
+    assert!(last_result(&provider).contains("FOLDER RULE"));
+    fixture.write("project/AGENTS.md", "ROOT RULE two, longer\n");
+    editor.say(4, &session, "go on");
+    // What the provider has cached stays as it was; the change rides on the
+    // new message.
+    assert_eq!(provider.prefix_rewrites(), Vec::new());
+    let live = conversation(&provider);
+    assert!(live[0]["content"].to_string().contains("ROOT RULE one"));
+    let asked = live.last().expect("the prompt")["content"].to_string();
+    assert!(
+        asked.contains("go on") && asked.contains("ROOT RULE two"),
+        "{asked}"
+    );
+    drop(editor);
+
+    // Opened again, the session sends the same conversation.
+    let mut editor = Editor::start(fixture.root(), &provider, "");
+    editor.load(&session, &fixture.project());
+    editor.say(3, &session, "and again");
+    let reopened = conversation(&provider);
+    assert_eq!(reopened[1..live.len()], live[1..]);
+}
+
+#[test]
+fn an_editor_can_be_started_with_an_agent_profile() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "config/rune/agents/reader.md",
+        "---\nname: reader\ndescription: Reads.\ntools: [read_file]\n---\nPROFILE TEXT\n",
+    );
+    let provider = ScriptedProvider::start(vec![Turn::text("done")]);
+    let mut editor = Editor::start_args(
+        fixture.root(),
+        &provider,
+        "",
+        &[],
+        &["--agent", "reader", "acp"],
+    );
+    let session = editor.open(&fixture.project());
+    editor.prompt(3, &session);
+    let sent = body(&provider, 0);
+    assert_eq!(tool_names(&sent), ["read_file"]);
+    assert!(
+        sent["messages"][0]["content"]
+            .to_string()
+            .contains("PROFILE TEXT")
+    );
+}

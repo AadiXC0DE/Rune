@@ -1167,48 +1167,6 @@ fn with_piped(prompt: &str, piped: Option<&str>) -> String {
 }
 
 /// Noninteractive composition of the shared agent loop and built-in tools.
-/// The instructions a run's requests open with, as built from disk.
-struct AskPrefix {
-    instructions: String,
-    /// Leading bytes of the instructions that are the same in every workspace.
-    stable_len: usize,
-    /// Bytes of each section of `instructions`, without the map.
-    sizes: rune_agent::tokens::InstructionSizes,
-}
-
-impl AskPrefix {
-    /// Builds the instructions from the files on disk now.
-    fn build(
-        workspace: &camino::Utf8Path,
-        paths: &Paths,
-        settings: &Settings,
-        tools: &[String],
-        overlay: &'static str,
-    ) -> Self {
-        let tools: Vec<&str> = tools.iter().map(String::as_str).collect();
-        let refusals = crate::permissions::refusals(settings);
-        let base = rune_context::prompt::base_prompt_with(
-            workspace,
-            &paths.config_root,
-            &settings.limits,
-            &rune_context::prompt::PromptOptions {
-                variant: settings.experiments.prompt,
-                tools: &tools,
-                overlay: Some(overlay),
-                overlay_switch: settings.experiments.overlay,
-                without_instruction_files: !settings.context,
-                refusals: refusals.as_deref(),
-            },
-        );
-        let sizes = instruction_sizes(&base);
-        Self {
-            instructions: base.instructions,
-            stable_len: base.stable_len,
-            sizes,
-        }
-    }
-}
-
 struct AskHost<'a> {
     /// The reasoning effort sent, after the model's default and clamping.
     effort: rune_core::config::Effort,
@@ -1222,17 +1180,10 @@ struct AskHost<'a> {
     paths: &'a Paths,
     /// The instructions as last built from disk: at the start of the run, and
     /// again after each compaction.
-    prefix: std::sync::Mutex<AskPrefix>,
-    /// What builds the instructions again.
-    prompt_tools: Vec<String>,
-    prompt_overlay: &'static str,
-    /// The instruction files the prompt was built from, to notice edits.
-    watched: std::sync::Mutex<crate::context_watch::Watched>,
+    prompt: crate::live_prompt::LivePrompt,
     /// The tools of the run, fixed so the prefix never moves; an agent profile
     /// leaves some of them out of the requests.
     tools: Vec<ToolSpec>,
-    /// The instructions with the repository map, fixed for the run.
-    mapped: rune_context::prompt::MappedInstructions,
     /// The last request `prepare_request` finished, kept for `--context-report`.
     last_plan: std::sync::Mutex<Option<rune_net::provider::RequestPlan>>,
     /// Whether the run reports its context, so `last_plan` is kept.
@@ -1405,37 +1356,15 @@ impl AskHost<'_> {
         let Some(log) = self.log.as_ref().filter(|_| !self.read_only) else {
             return;
         };
-        let (base, stable_len) = {
-            let prefix = lock(&self.prefix);
-            (prefix.instructions.clone(), prefix.stable_len)
-        };
-        let mapped = self.mapped_instructions(&base);
-        let map = mapped.get(base.len()..).unwrap_or_default().to_owned();
-        let watched = lock(&self.watched);
-        let saved = crate::session_prefix::SavedPrefix::new(
+        let saved = self.prompt.saved(
             self.settings.provider.as_str(),
             &self.settings.model,
-            base,
-            stable_len,
-            map,
             self.tools.clone(),
-            watched.file_records(),
-            watched.skill_names(),
-            watched.test_command(),
         );
         // A failure only costs a later run the cache.
         if let Err(err) = crate::session_prefix::save(self.paths, &log.id, &saved) {
             warn_on_stderr(&format!("the session prefix was not saved: {err}"));
         }
-    }
-
-    /// The instructions with the repository map after them.
-    fn mapped_instructions(&self, base: &str) -> String {
-        self.mapped.get(
-            base,
-            self.context.workspace(),
-            &map_limits(&self.limits, self.settings.experiments),
-        )
     }
 
     /// The record of one call for the JSON result.
@@ -1664,8 +1593,7 @@ impl Host for AskHost<'_> {
     }
 
     fn instructions(&self) -> String {
-        let base = lock(&self.prefix).instructions.clone();
-        let mut instructions = self.mapped_instructions(&base);
+        let mut instructions = self.prompt.instructions();
         // After everything fixed for the run, so a profile leaves the cached
         // front of the prompt as it was.
         if let Some(block) = self
@@ -1711,7 +1639,7 @@ impl Host for AskHost<'_> {
     }
 
     fn stable_instructions_len(&self) -> usize {
-        lock(&self.prefix).stable_len
+        self.prompt.stable_len()
     }
 
     fn step_appendix(
@@ -1719,48 +1647,16 @@ impl Host for AskHost<'_> {
         history: &History,
         results: &[turn::CallResult],
     ) -> Option<turn::Appendix> {
-        let workspace = self.context.workspace();
-        let lines: Vec<String> = lock(&self.watched)
-            .file_changes(workspace)
-            .into_iter()
-            .map(|(_, line)| line)
-            .collect();
-        let mut appendix = self
-            .settings
-            .context
-            .then(|| {
-                crate::context_watch::scoped_rules(
-                    history,
-                    results,
-                    workspace,
-                    &self.settings.limits,
-                )
-            })
-            .flatten()
-            .unwrap_or_default();
-        if !lines.is_empty() {
+        let changed = self.prompt.file_changes();
+        if !changed.is_empty() {
             // Told now, so a run that resumes this session does not repeat it.
             self.save_prefix();
-            let update = turn::context_update(&lines);
-            appendix.text = if appendix.text.is_empty() {
-                update
-            } else {
-                format!("{update}\n{}", appendix.text)
-            };
         }
-        (!appendix.text.is_empty()).then_some(appendix)
+        self.prompt.appendix(history, results, &changed)
     }
 
     fn instruction_sizes(&self) -> rune_agent::tokens::InstructionSizes {
-        let prefix = lock(&self.prefix);
-        let base = &prefix.instructions;
-        let mapped = self.mapped_instructions(base);
-        // The map follows the base after a blank line.
-        let map = mapped.len().saturating_sub(base.len().saturating_add(2));
-        rune_agent::tokens::InstructionSizes {
-            map,
-            ..prefix.sizes
-        }
+        self.prompt.sizes()
     }
 
     fn tool_activity(&self, name: &str) -> Option<rune_tools::Activity> {
@@ -1945,23 +1841,7 @@ impl Host for AskHost<'_> {
     }
 
     fn context_replaced(&self, report: &rune_agent::compaction::CompactionReport) {
-        // The conversation's prefix changed, so the cache is already lost:
-        // this is where instructions read again from disk cost nothing extra,
-        // and the lines that said a file changed went with the old turns.
-        self.mapped.refresh();
-        let workspace = self.context.workspace();
-        *lock(&self.prefix) = AskPrefix::build(
-            workspace,
-            self.paths,
-            self.settings,
-            &self.prompt_tools,
-            self.prompt_overlay,
-        );
-        *lock(&self.watched) = crate::context_watch::Watched::of(
-            workspace,
-            &self.paths.config_root,
-            self.settings.context,
-        );
+        self.prompt.rebuild();
         self.save_prefix();
         self.helper_usage.record(
             rune_session::usage::HelperKind::Compaction,
@@ -2642,23 +2522,17 @@ pub fn run(
         })
         .collect();
     let prompt_tools: Vec<String> = offered.iter().map(|name| (*name).to_owned()).collect();
-    let prompt_overlay = compat.resolve(&settings.model).1.prompt_overlay;
-    let mut prefix = AskPrefix::build(
-        context.workspace(),
-        paths,
+    let mut opening = crate::live_prompt::LivePrompt::new(
         settings,
-        &prompt_tools,
-        prompt_overlay,
+        paths,
+        context.workspace(),
+        &settings.limits,
+        prompt_tools,
+        compat.resolve(&settings.model).1.prompt_overlay,
     );
     if let Some(client) = &mcp {
         crate::mcp::append_tools(&mut tools, client)?;
     }
-    let mut mapped = rune_context::prompt::MappedInstructions::default();
-    let mut watched = crate::context_watch::Watched::of(
-        context.workspace(),
-        &paths.config_root,
-        settings.context,
-    );
     // The same provider and model go on with the bytes the session was started
     // with; what changed on disk since is told in the new message instead.
     let saved_prefix = resumed
@@ -2671,18 +2545,7 @@ pub fn run(
         });
     let mut save_prefix = saved_prefix.is_none();
     if let Some(saved) = saved_prefix {
-        mapped = rune_context::prompt::MappedInstructions::built(format!(
-            "{}{}",
-            saved.instructions, saved.map
-        ));
-        watched = crate::context_watch::Watched::seeded(
-            &saved.instruction_files,
-            saved.skills,
-            saved.test_command,
-        );
-        prefix.instructions = saved.instructions;
-        prefix.stable_len = saved.stable_len;
-        tools = saved.tools;
+        tools = opening.go_on_with(saved);
     }
     // The prompt of the turn that runs, which is what the user asked for.
     let asked = match &resumed {
@@ -2714,20 +2577,12 @@ pub fn run(
     // from them so a later resume rebuilds the same message.
     let mut notes: Vec<String> = hook_context.into_iter().collect();
     if resumed.is_some() && unfinished.is_none() {
-        let workspace = context.workspace();
         let mut updates: Vec<String> = new_objective
             .iter()
             .map(|goal| objective_update(goal))
             .collect();
         let told = updates.len();
-        updates.extend(
-            watched
-                .file_changes(workspace)
-                .into_iter()
-                .map(|(_, line)| line),
-        );
-        updates.extend(watched.skill_changes(workspace, &paths.config_root));
-        updates.extend(watched.test_command_change(workspace));
+        updates.extend(opening.news());
         save_prefix |= updates.len() > told;
         if !updates.is_empty() {
             notes.push(turn::context_update(&updates));
@@ -2802,12 +2657,8 @@ pub fn run(
         conversation,
         settings,
         paths,
-        prefix: std::sync::Mutex::new(prefix),
-        prompt_tools,
-        prompt_overlay,
-        watched: std::sync::Mutex::new(watched),
+        prompt: opening,
         tools,
-        mapped,
         last_plan: std::sync::Mutex::new(None),
         context_report: options.context_report,
         dialect,

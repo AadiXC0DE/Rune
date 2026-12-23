@@ -10,7 +10,7 @@
 //! for older stored sessions that have no recorded workspace.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use rune_agent::history::History;
@@ -138,6 +138,8 @@ pub struct Session {
     spent: Arc<Mutex<Tally>>,
     /// Whether it was reopened: its log does not say what came before cost.
     reopened: bool,
+    /// Taken from the first request, and kept while the conversation goes on.
+    cache_key: Arc<OnceLock<String>>,
     store: SessionStore,
 }
 
@@ -223,6 +225,8 @@ pub struct Snapshot {
     pub(crate) images: Arc<SessionImages>,
     /// What the session has cost, shared with the turn.
     pub(crate) spent: Arc<Mutex<Tally>>,
+    /// The key that routes the session's requests to the same cache.
+    pub(crate) cache_key: Arc<OnceLock<String>>,
 }
 
 /// What a session starts from before the client changes anything.
@@ -345,6 +349,7 @@ impl Sessions {
                             turn: 0,
                             spent: Arc::default(),
                             reopened: false,
+                            cache_key: Arc::default(),
                             store,
                         },
                     );
@@ -521,6 +526,7 @@ impl Sessions {
                 turn: latest_turn(&state.events),
                 spent: Arc::default(),
                 reopened: latest_turn(&state.events) > 0,
+                cache_key: Arc::default(),
                 store,
             },
         );
@@ -691,6 +697,7 @@ impl Sessions {
             host_tools: Arc::clone(&session.host_tools),
             images: Arc::clone(&session.images),
             spent: Arc::clone(&session.spent),
+            cache_key: Arc::clone(&session.cache_key),
         })
     }
 

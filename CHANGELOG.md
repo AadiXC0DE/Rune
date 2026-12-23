@@ -203,6 +203,11 @@ Notable changes, newest first. Each entry describes what a user can observe.
   delivers them together, so rewinding and interrupting no longer need another try.
 - An editor session uses the settings, permission rules and command tools of its own
   folder. It used those of the folder the editor had started Rune in.
+- An editor session follows the `AGENTS.md` files of the folders it works in, and an
+  edit to an instruction file reaches the model as a note instead of rewriting the
+  start of the conversation, which cost the provider's cache.
+- `rune acp --agent NAME` starts an editor's sessions with an agent profile. The flag
+  was accepted and ignored.
 - An editor session can load the skills it is told about, and start subagents.
 - `rune sessions` and `rune resume` find editor sessions on Windows, and an editor lists
   the sessions of the terminal and `rune ask` for the folder it names.
