@@ -21,8 +21,9 @@ use rune_net::transport::Endpoint;
 use rune_session::usage::HelperKind;
 use rune_term::transcript::{self, Entry};
 
+use super::screen::RowKind;
 use super::text::error_note;
-use super::{RowKind, SessionHost, lock_value, request_estimate};
+use super::{SessionHost, lock_value, request_estimate};
 
 /// Room for an answer of a few sentences, and for a model that thinks first.
 const ANSWER_TOKENS: u64 = 4_096;
@@ -220,7 +221,7 @@ impl SessionHost {
         }
         if landed {
             // Sets it apart from what the turn says next.
-            *lock_value(&self.last_kind) = RowKind::Notice;
+            *lock_value(&self.screen.last_kind) = RowKind::Notice;
         }
         landed
     }

@@ -14,10 +14,11 @@ use rune_core::paths::Paths;
 use rune_net::catalog::ModelMetadata;
 use rune_tools::contract::ExecutionContext;
 
+use super::screen::{LockedSink, flush_lines};
 use super::text::error_note;
 use super::{
-    Live, LockedSink, SessionConfig, SessionHost, Standing, assemble, connection, flush_lines,
-    known_vision, lock_model, lock_value,
+    Live, SessionConfig, SessionHost, Standing, assemble, connection, known_vision, lock_model,
+    lock_value,
 };
 use crate::parts::{self, Parts};
 use crate::provider_setup::{self, Selection};

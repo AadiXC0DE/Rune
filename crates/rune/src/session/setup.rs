@@ -23,9 +23,10 @@ use rune_term::theme::Slot;
 use rune_term::transcript;
 
 use super::reconnect::{After, move_to};
+use super::screen::LiveSink;
 use super::text::{RESET, error_note, styled};
 use super::{
-    CONNECTION_UNCHANGED, LiveSink, SessionConfig, SessionHost, Standing, assemble, draft_images,
+    CONNECTION_UNCHANGED, SessionConfig, SessionHost, Standing, assemble, draft_images,
     draw_prompt, lock_value, menu_window, next_key, plan_sign_in, prompt_marker, run_picker,
     suspend_session, take_submission,
 };

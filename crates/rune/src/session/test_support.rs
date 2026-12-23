@@ -23,9 +23,10 @@ use rune_tools::ask_user::Question;
 use rune_tools::contract::ExecutionContext;
 use rune_tools::registry::Registry;
 
+use super::screen::{LiveSink, Screen};
 use super::{
-    FrozenObjective, LiveSink, ReasoningMode, RowKind, SessionHost, SessionInfo, StreamingText,
-    TerminalQuestions, Totals, request_estimate, setup,
+    FrozenObjective, ReasoningMode, SessionHost, SessionInfo, StreamingText, TerminalQuestions,
+    Totals, request_estimate, setup,
 };
 use crate::auto_review::AutoReview;
 use crate::context_watch;
@@ -42,7 +43,7 @@ pub(super) struct SharedSink(pub(super) Arc<Mutex<Vec<u8>>>);
 /// Lets the next stream frame draw at once, as though the frame interval
 /// had passed since the last one.
 pub(super) fn end_frame_interval(host: &SessionHost) {
-    *host.last_frame.lock().expect("last frame") = None;
+    *host.screen.last_frame.lock().expect("last frame") = None;
 }
 
 impl std::io::Write for SharedSink {
@@ -232,7 +233,7 @@ pub(super) fn test_info_with(totals: Totals) -> SessionInfo<'static> {
 pub(super) fn capture_output(host: &SessionHost) -> Arc<Mutex<Vec<u8>>> {
     let bytes = Arc::new(Mutex::new(Vec::new()));
     let out: LiveSink = Arc::new(Mutex::new(SharedSink(Arc::clone(&bytes))));
-    *host.live_out.lock().expect("output lock") = Some(out);
+    *host.screen.live_out.lock().expect("output lock") = Some(out);
     bytes
 }
 
@@ -315,24 +316,12 @@ pub(super) fn test_host() -> SessionHost {
         workspace: "/tmp".to_owned(),
         caps: rune_term::probe::TerminalCaps::default(),
         reduced_motion: false,
-        progress_supported: false,
-        title_enabled: false,
-        window_title: Mutex::new(String::new()),
-        pending_escapes: Mutex::new(Vec::new()),
+        screen: Screen::pinned(80, 24),
         depth: ColorDepth::Ansi256,
-        width: std::sync::atomic::AtomicU16::new(80),
-        height: std::sync::atomic::AtomicU16::new(24),
-        pinned_size: Some((80, 24)),
-        applied_size: Mutex::new((0, 0)),
-        pending_size: Mutex::new(None),
-        inline: Mutex::new(rune_term::inline::Inline::new(80)),
-        frame: Mutex::new(()),
         transcript: Mutex::new(Vec::new()),
         results: Mutex::new(None),
         transcript_history_len: std::sync::atomic::AtomicUsize::new(0),
-        transcript_open: std::sync::atomic::AtomicBool::new(false),
         viewer_cache: transcript::SharedBodies::default(),
-        withheld: Mutex::new(Vec::new()),
         hints: Mutex::new(crate::hints::Hints::load(Utf8Path::new(
             "/nonexistent/rune-test-state",
         ))),
@@ -354,14 +343,10 @@ pub(super) fn test_host() -> SessionHost {
         hyperlinks: false,
         notify_channel: Channel::None,
         last_tick: Mutex::new(None),
-        frame_dirty: std::sync::atomic::AtomicBool::new(false),
-        last_frame: Mutex::new(None),
         turn_started: Mutex::new(None),
-        live_out: Arc::new(Mutex::new(None)),
         reasoning: Mutex::new("\u{1b}[2m".to_owned()),
         reasoning_mode: Mutex::new(ReasoningMode::Full),
         reasoning_started: Mutex::new(None),
-        last_kind: Mutex::new(RowKind::Start),
         review: AutoReview::new(None, &BudgetSet::new()),
         helper_usage: crate::helper_usage::HelperUsage::default(),
         main_usage: crate::helper_usage::MainUsage::default(),

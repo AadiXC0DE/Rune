@@ -44,6 +44,10 @@ use crate::checkpoint::{OUTSIDE_CHANGES, RestoreAsk, error_lines, outside_change
 use crate::context_watch;
 use crate::parts::{self, Parts, Place};
 use crate::session_log::{self, Recorder};
+use screen::{
+    LiveSink, LockedSink, RowKind, Screen, flush_lines, supports_progress, sync_layout,
+    terminal_height, terminal_width, write_sequence,
+};
 use text::{
     RESET, error_line, error_note, escape_controls, first_line_cut, format_elapsed, output_lines,
     plural, shorten, shorten_middle, styled,
@@ -55,6 +59,7 @@ mod hosts;
 mod model_picker;
 mod plan_sign_in;
 mod reconnect;
+mod screen;
 mod setup;
 mod spending;
 #[cfg(test)]
@@ -96,33 +101,6 @@ pub struct SessionConfig {
     /// How to load the settings for another connection; without it they are
     /// read from the files and the environment.
     pub reload: Option<Reload>,
-}
-
-/// A writer that locks the shared stream for the length of one write.
-///
-/// Holding the lock across a turn would deadlock: the turn draws streamed text
-/// through the same stream, so it would wait on a lock its own caller holds.
-/// Locking per write keeps the bytes ordered without ever holding it that long.
-struct LockedSink {
-    stream: LiveSink,
-}
-
-impl std::io::Write for LockedSink {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let mut stream = self
-            .stream
-            .lock()
-            .map_err(|_| std::io::Error::other("the output lock was poisoned"))?;
-        stream.write(buf)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        let mut stream = self
-            .stream
-            .lock()
-            .map_err(|_| std::io::Error::other("the output lock was poisoned"))?;
-        stream.flush()
-    }
 }
 
 /// Text that has streamed in but is not yet a finished line.
@@ -294,14 +272,6 @@ fn rows_for(lazy: &mut LazyRows, text: &str, width: usize) -> Vec<String> {
     rows
 }
 
-/// The stream a session draws on.
-///
-/// Shared rather than borrowed because the host draws from inside a turn, where
-/// the caller holds no lock. Every write takes the lock for its own duration
-/// only, so a delta arriving mid-turn can never wait on the turn that is
-/// producing it.
-type LiveSink = Arc<Mutex<dyn std::io::Write + Send>>;
-
 /// One call waiting for the input thread's answer.
 struct ApprovalRequest {
     tool: String,
@@ -405,48 +375,6 @@ impl Answerer for TerminalQuestions {
                     return Unavailable.ask(questions, context);
                 }
             }
-        }
-    }
-}
-
-/// What a block of committed rows is, for the spacing between blocks.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum RowKind {
-    /// Nothing but the opening banner yet.
-    Start,
-    User,
-    Reasoning,
-    Assistant,
-    Tool,
-    Notice,
-    /// The dim line that closes a finished turn.
-    Summary,
-}
-
-impl RowKind {
-    /// The kind of rows an entry renders to.
-    fn of(entry: &Entry) -> Self {
-        match entry.speaker {
-            transcript::Speaker::User => Self::User,
-            transcript::Speaker::Reasoning => Self::Reasoning,
-            transcript::Speaker::Assistant => Self::Assistant,
-            transcript::Speaker::Tool => Self::Tool,
-            transcript::Speaker::Notice => Self::Notice,
-        }
-    }
-
-    /// Whether one blank row separates rows of this kind from `next` below.
-    fn gap_before(self, next: Self) -> bool {
-        use RowKind::{Assistant, Notice, Reasoning, Start, Summary, Tool, User};
-        match (self, next) {
-            (_, Summary | Start) => false,
-            (_, User) => true,
-            (Start, _) => false,
-            (User | Summary, _) => true,
-            (Reasoning, next) => next == Tool,
-            (Assistant, next) => matches!(next, Tool | Notice),
-            (Tool, next) => matches!(next, Reasoning | Assistant),
-            (Notice, next) => matches!(next, Assistant | Tool),
         }
     }
 }
@@ -596,49 +524,9 @@ struct SessionHost {
     caps: rune_term::probe::TerminalCaps,
     /// Whether the spinner is replaced by a static glyph and ticks slowly.
     reduced_motion: bool,
-    /// Whether the terminal shows a progress indicator for the escape sent to it.
-    progress_supported: bool,
-    /// Whether the window title shows the session and its state.
-    title_enabled: bool,
-    /// The window title last written.
-    window_title: Mutex<String>,
-    /// Escape sequences to send with the next frame, in one write with it.
-    pending_escapes: Mutex<Vec<u8>>,
+    screen: Screen,
     /// How many colors the terminal renders.
     depth: ColorDepth,
-    /// Terminal width the live region is drawn for.
-    ///
-    /// Held behind an atomic because a resize is noticed while the region is
-    /// being drawn, and the width the status line was measured against has to
-    /// move with it.
-    width: std::sync::atomic::AtomicU16,
-    /// Terminal height, kept for the layout the status line is solved in.
-    height: std::sync::atomic::AtomicU16,
-    /// Terminal size a test draws for, when it pins one.
-    ///
-    /// A real session leaves this `None` and reads the size from the terminal on
-    /// every frame. A test pins it, because the terminal that runs the test
-    /// reports a size that has nothing to do with the fixed grid the test
-    /// replays the frame into.
-    pinned_size: Option<(u16, u16)>,
-    /// The size the live region was last laid out for; zero until the first.
-    applied_size: Mutex<(u16, u16)>,
-    /// A size the terminal reports that is not applied yet, and when it was
-    /// last seen to change.
-    ///
-    /// A window dragged to a new size reports many sizes in a row. Each one
-    /// applied would repaint the region whole, so a size is applied once it
-    /// has held for [`RESIZE_SETTLE`].
-    pending_size: Mutex<Option<((u16, u16), std::time::Instant)>>,
-    /// Draws the live region and owns every write to the terminal.
-    inline: Mutex<rune_term::inline::Inline>,
-    /// Held across a whole frame, paint and write together.
-    ///
-    /// Two threads draw once a turn runs on its own thread: the turn draws the
-    /// text arriving, and the loop draws the line being typed. Without one lock
-    /// covering both steps, one frame's bytes can land inside another's and the
-    /// screen shows a mix of two.
-    frame: Mutex<()>,
     /// Complete recorded conversation, retained even when model context compacts.
     transcript: Mutex<Vec<Entry>>,
     /// The conversation's stored tool results as of the last finished turn,
@@ -646,13 +534,8 @@ struct SessionHost {
     results: Mutex<Option<rune_tools::result_store::Store>>,
     /// History turns already captured, adjusted whenever compaction renumbers it.
     transcript_history_len: std::sync::atomic::AtomicUsize,
-    /// Prevents streaming frames from painting over the transcript or editor.
-    transcript_open: std::sync::atomic::AtomicBool,
     /// Viewer rows of collapsed entries, kept between openings.
     viewer_cache: transcript::SharedBodies,
-    /// Rows committed while the transcript or editor held the screen, put in
-    /// scrollback once it is given back.
-    withheld: Mutex<Vec<String>>,
     /// The one-time hints used and shown.
     hints: Mutex<crate::hints::Hints>,
     /// What the next submitted prompt is echoed as, when not its own text.
@@ -687,8 +570,6 @@ struct SessionHost {
     reasoning_mode: Mutex<ReasoningMode>,
     /// When the current step's reasoning began, until it is summarised.
     reasoning_started: Mutex<Option<std::time::Instant>>,
-    /// What the last rows committed to scrollback were.
-    last_kind: Mutex<RowKind>,
     /// Text streamed so far in the current step, drawn below the input.
     ///
     /// Shared and mutable because a delta arrives on the turn's own thread
@@ -710,17 +591,8 @@ struct SessionHost {
     notify_channel: Channel,
     /// When the live region was last redrawn by the turn's idle tick.
     last_tick: Mutex<Option<std::time::Instant>>,
-    /// Whether the stream changed since the last frame was written.
-    frame_dirty: std::sync::atomic::AtomicBool,
-    /// When the last stream frame was written.
-    last_frame: Mutex<Option<std::time::Instant>>,
     /// When the turn now running sent its first request.
     turn_started: Mutex<Option<std::time::Instant>>,
-    /// Where the live region is written, so a delta can be shown as it lands.
-    ///
-    /// Absent until a session attaches one, which keeps every other caller of
-    /// this host, including the tests, free of a terminal.
-    live_out: Arc<Mutex<Option<LiveSink>>>,
     /// Settles actions no rule decides, in `auto` mode.
     review: AutoReview,
     /// Requests made outside the main loop, waiting to be counted.
@@ -2044,18 +1916,6 @@ impl SessionHost {
         )
     }
 
-    /// Puts one notice in scrollback, after what the model has said so far.
-    fn commit_notice(&self, text: &str) {
-        // A child may speak while the model's own reply is still arriving,
-        // which must not be cut where it happens to be.
-        if rune_agent::acting::seq().is_some() {
-            return self.draw_notice(text);
-        }
-        let mut lines = self.narration_rows();
-        lines.extend(self.entry_rows(&[Entry::notice(text)]));
-        self.commit_lines(&lines);
-    }
-
     /// A context for one tool call of the current turn.
     fn turn_context(&self) -> ExecutionContext {
         lock_value(&self.turn_context).fork()
@@ -2729,7 +2589,7 @@ impl SessionHost {
     fn set_theme(&self, theme: Theme) {
         *lock_value(&self.reasoning) = theme.sgr(Slot::Dim, self.depth);
         *lock_value(&self.theme) = theme;
-        if let Ok(mut inline) = self.inline.lock() {
+        if let Ok(mut inline) = self.screen.inline.lock() {
             inline.invalidate();
         }
     }
@@ -3603,7 +3463,9 @@ impl SessionHost {
         let layout = footer::solve(
             (
                 u16::try_from(width).unwrap_or(80),
-                self.height.load(std::sync::atomic::Ordering::Relaxed),
+                self.screen
+                    .height
+                    .load(std::sync::atomic::Ordering::Relaxed),
             ),
             1,
             false,
@@ -3623,234 +3485,6 @@ impl SessionHost {
             StopReason::Cancelled => Some(String::from("interrupted")),
             _ => None,
         }
-    }
-
-    /// Returns the current terminal width.
-    fn width(&self) -> u16 {
-        self.width.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// Takes the terminal's current size, keeping the last known one when the
-    /// terminal cannot report it.
-    ///
-    /// Read every frame rather than once, because a resized window would
-    /// otherwise keep a layout measured for the old width. A changed size is
-    /// applied once it has held for [`RESIZE_SETTLE`].
-    fn refresh_size(&self) {
-        self.take_size(false);
-    }
-
-    /// Reads the terminal's size and applies it when it has settled, or at
-    /// once when `now` is set. Returns whether a size is still waiting.
-    fn take_size(&self, now: bool) -> bool {
-        let Some((cols, rows)) = self.pinned_size.or_else(rune_term::shell::terminal_size) else {
-            return lock_value(&self.pending_size).is_some();
-        };
-        if cols == 0 || rows == 0 {
-            return lock_value(&self.pending_size).is_some();
-        }
-        let mut applied = lock_value(&self.applied_size);
-        let mut pending = lock_value(&self.pending_size);
-        if *applied == (cols, rows) {
-            // Back to the size already laid out before the new one settled.
-            *pending = None;
-            return false;
-        }
-        let settled = match *pending {
-            Some((size, since)) if size == (cols, rows) => since.elapsed() >= RESIZE_SETTLE,
-            _ => {
-                *pending = Some(((cols, rows), std::time::Instant::now()));
-                false
-            }
-        };
-        if !(now || settled || *applied == (0, 0)) {
-            return true;
-        }
-        *applied = (cols, rows);
-        *pending = None;
-        drop(pending);
-        drop(applied);
-        self.width.store(cols, std::sync::atomic::Ordering::Relaxed);
-        self.height
-            .store(rows, std::sync::atomic::Ordering::Relaxed);
-        if let Ok(mut inline) = self.inline.lock() {
-            inline.set_width(cols);
-            // Two rows of slack: a region that fills the screen still has
-            // somewhere to move the caret and never writes into the terminal's
-            // last row, which is what makes it scroll, and the rows above it
-            // keep showing what reached scrollback last.
-            inline.set_max_rows(rows.saturating_sub(2));
-        }
-        false
-    }
-
-    /// Returns how long until a size that is waiting settles, or `None` when
-    /// no size is waiting.
-    fn resize_wait(&self) -> Option<std::time::Duration> {
-        lock_value(&self.pending_size)
-            .map(|(_, since)| RESIZE_SETTLE.saturating_sub(since.elapsed()))
-    }
-
-    /// Draws the live region and returns the bytes the terminal must receive.
-    ///
-    /// This is the only method that produces output for the interactive path. A
-    /// line printed beside it would move the rows the region is drawn at, so
-    /// there is exactly one writer: finished lines are handed here and printed
-    /// once, and everything after them is redrawn in place.
-    fn paint(
-        &self,
-        settled: &[String],
-        activity: Option<&str>,
-        prompt: &[String],
-        arriving: &[String],
-        caret: (u16, u16),
-    ) -> Result<Vec<u8>> {
-        self.paint_in(None, settled, activity, prompt, arriving, &[], caret, false)
-    }
-
-    /// Draws the live region with a list opened under the input.
-    ///
-    /// Separate from [`SessionHost::paint`] so the many callers that draw no
-    /// menu do not have to pass an empty slice for one. A `paced` frame that
-    /// would change nothing on screen returns no bytes.
-    #[allow(clippy::too_many_arguments)]
-    fn paint_with_menu(
-        &self,
-        settled: &[String],
-        activity: Option<&str>,
-        prompt: &[String],
-        arriving: &[String],
-        menu: &[String],
-        caret: (u16, u16),
-        paced: bool,
-    ) -> Result<Vec<u8>> {
-        self.paint_in(
-            None, settled, activity, prompt, arriving, menu, caret, paced,
-        )
-    }
-
-    /// Draws the live region with the footer hints of `ui`, when a menu, picker
-    /// or approval decides them.
-    #[allow(clippy::too_many_arguments)]
-    fn paint_in(
-        &self,
-        ui: Option<UiState>,
-        settled: &[String],
-        activity: Option<&str>,
-        prompt: &[String],
-        arriving: &[String],
-        menu: &[String],
-        caret: (u16, u16),
-        paced: bool,
-    ) -> Result<Vec<u8>> {
-        if self.accessible {
-            let mut lines: Vec<String> = settled
-                .iter()
-                .map(|line| transcript::sanitize(line))
-                .collect();
-            if let Some(activity) = activity {
-                lines.extend(transcript::accessible_lines(&[Entry::notice(activity)]));
-            }
-            return Ok(transcript::append_lines(&lines));
-        }
-        // Settled lines are never held back, so a frame with some takes a
-        // waiting size at once. Any other frame waits for the size to settle
-        // and is drawn then.
-        if self.take_size(!settled.is_empty()) {
-            self.frame_dirty
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-            return Ok(Vec::new());
-        }
-        let footer_rows = self.status_rows(ui);
-        let overflow_style = self.theme().sgr(Slot::Dim, self.depth);
-        let mut inline = self
-            .inline
-            .lock()
-            .map_err(|_| RuneError::new(ErrorCode::Internal, "the renderer lock was poisoned"))?;
-        let frame = rune_term::inline::Frame {
-            settled,
-            arriving,
-            activity,
-            footer: &footer_rows,
-            prompt,
-            menu,
-            caret,
-            overflow_style: &overflow_style,
-        };
-        let painted = if paced {
-            inline.frame_if_changed(&frame)
-        } else {
-            inline.frame(&frame)
-        };
-        // Waiting escapes ride inside the next frame, after its begin mark, so
-        // they share its write and its synchronized update.
-        if painted.is_empty() {
-            return Ok(painted);
-        }
-        let pending = std::mem::take(&mut *lock_value(&self.pending_escapes));
-        if pending.is_empty() {
-            return Ok(painted);
-        }
-        let begin = rune_term::inline::BEGIN_SYNC.as_bytes();
-        let at = if painted.starts_with(begin) {
-            begin.len()
-        } else {
-            0
-        };
-        let mut bytes = Vec::with_capacity(painted.len().saturating_add(pending.len()));
-        bytes.extend_from_slice(&painted[..at]);
-        bytes.extend(pending);
-        bytes.extend_from_slice(&painted[at..]);
-        Ok(bytes)
-    }
-
-    /// Sets the terminal's progress indicator, where the terminal has one:
-    /// 3 working, 0 done, 2 failed, 4 paused (shown while the user is needed,
-    /// which Windows Terminal marks in the tab and on the taskbar).
-    fn set_progress(&self, state: u8) {
-        if !self.progress_supported {
-            return;
-        }
-        lock_value(&self.pending_escapes)
-            .extend_from_slice(format!("\u{1b}]9;4;{state};0\u{7}").as_bytes());
-        rune_term::modes::mark(|modes| modes.progress_sent = true);
-    }
-
-    /// Names the session and its state in the window title, when it changed.
-    fn set_title_state(&self, state: &str) {
-        if !self.title_enabled {
-            return;
-        }
-        let session = self
-            .recorder
-            .as_ref()
-            .and_then(|recorder| lock_value(recorder).title())
-            .unwrap_or_else(|| {
-                Utf8Path::new(&self.workspace)
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_owned()
-            });
-        let title = window_title(&session, state, self.ascii);
-        let mut last = lock_value(&self.window_title);
-        if *last == title {
-            return;
-        }
-        lock_value(&self.pending_escapes)
-            .extend_from_slice(format!("\u{1b}]2;{title}\u{1b}\\").as_bytes());
-        *last = title;
-    }
-
-    /// Removes the live region, for a clean exit.
-    fn clear_region(&self) -> Result<Vec<u8>> {
-        if self.accessible {
-            return Ok(Vec::new());
-        }
-        let mut inline = self
-            .inline
-            .lock()
-            .map_err(|_| RuneError::new(ErrorCode::Internal, "the renderer lock was poisoned"))?;
-        Ok(inline.clear())
     }
 
     /// Returns the footer rows for the current state, then the messages
@@ -4020,155 +3654,6 @@ impl SessionHost {
         *lock_value(&self.branch) = git_branch(Utf8Path::new(&self.workspace));
     }
 
-    /// Rows left below the one-line prompt, including menu headings and hints.
-    fn menu_room(&self) -> usize {
-        self.refresh_size();
-        usize::from(self.height.load(std::sync::atomic::Ordering::Relaxed))
-            .saturating_sub(2)
-            .saturating_sub(self.status_rows(None).len())
-            .saturating_sub(1)
-    }
-
-    /// Writes bytes to the session's stream.
-    ///
-    /// Silently ignores a failure. Presentation must never be able to end a
-    /// turn, and a closed stream is not a reason to lose a conversation.
-    fn show(&self, bytes: &[u8]) {
-        if bytes.is_empty() {
-            return;
-        }
-        let Ok(slot) = self.live_out.lock() else {
-            return;
-        };
-        let Some(sink) = slot.as_ref() else {
-            return;
-        };
-        if let Ok(mut sink) = sink.lock() {
-            let _ = sink.write_all(bytes);
-            let _ = sink.flush();
-        }
-    }
-
-    /// Returns the line being typed and the caret's column within it.
-    fn typed_line(&self) -> (String, usize) {
-        self.typed
-            .lock()
-            .map_or_else(|_| (String::new(), 0), |typed| typed.clone())
-    }
-
-    /// Draws one frame: the arriving text, a notice, and the line being typed.
-    ///
-    /// Every writer funnels through here so the line being typed is recorded
-    /// once, in one place. Two threads draw during a turn, and a frame drawn
-    /// without the current line would put an empty prompt over the correction
-    /// the user is halfway through typing.
-    ///
-    /// `notice` is drawn as the activity line, above the input. A `paced`
-    /// frame writes nothing when nothing on screen would change.
-    fn draw_frame(&self, notice: Option<&str>, line: &str, column: usize, paced: bool) {
-        if self.accessible {
-            if let Some(notice) = notice {
-                let _frame = self
-                    .frame
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                self.show(&transcript::append_lines(&transcript::accessible_lines(&[
-                    Entry::notice(notice),
-                ])));
-            }
-            return;
-        }
-        if let Ok(mut typed) = self.typed.lock() {
-            line.clone_into(&mut typed.0);
-            typed.1 = column;
-        }
-        // A size that settled is applied before any row is wrapped for it.
-        self.refresh_size();
-        // Cleared before the rows are read, so a delta that lands while this
-        // frame is painted marks the next one dirty.
-        self.frame_dirty
-            .store(false, std::sync::atomic::Ordering::Relaxed);
-        if let Ok(mut last) = self.last_frame.lock() {
-            *last = Some(std::time::Instant::now());
-        }
-        let mut rows = self.streaming_rows();
-        rows.extend(self.live_rows());
-        // One lock across painting and writing, so a frame from one thread
-        // cannot land inside a frame from the other.
-        let Ok(_frame) = self.frame.lock() else {
-            return;
-        };
-        if self
-            .transcript_open
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            return;
-        }
-        // Even a frame with nothing in it is painted, because the one before it
-        // may have shown a line or a notice that has to be taken off the screen.
-        // A frame that changes nothing costs only a caret move.
-        let marker = &prompt_marker(self);
-        let width = usize::from(self.width());
-        let (prompt_rows, caret) = transcript::render_draft_at(marker, line, column, width);
-        let Ok(painted) = self.paint_with_menu(&[], notice, &prompt_rows, &rows, &[], caret, paced)
-        else {
-            return;
-        };
-        self.show(&painted);
-    }
-
-    /// Draws the arriving text with the line being typed.
-    fn draw_stream_with(&self, line: &str, column: usize) {
-        self.draw_frame(None, line, column, false);
-    }
-
-    /// Draws the arriving text with the line the user has typed so far.
-    fn draw_stream(&self) {
-        let (line, column) = self.typed_line();
-        self.draw_frame(None, &line, column, false);
-    }
-
-    /// Draws the stream frame, at most once per [`FRAME_INTERVAL`].
-    ///
-    /// A request inside the interval only marks the frame dirty; the input
-    /// loop's next idle poll draws it through [`SessionHost::flush_frame`].
-    fn request_frame(&self) {
-        if self.accessible {
-            return;
-        }
-        if !self.claim_frame() {
-            self.frame_dirty
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-            return;
-        }
-        let (line, column) = self.typed_line();
-        self.draw_frame(None, &line, column, true);
-    }
-
-    /// Draws a frame left pending by [`SessionHost::request_frame`], once the
-    /// interval has passed.
-    fn flush_frame(&self) {
-        if self.frame_dirty.load(std::sync::atomic::Ordering::Relaxed) && self.claim_frame() {
-            let (line, column) = self.typed_line();
-            self.draw_frame(None, &line, column, true);
-        }
-    }
-
-    /// Takes the right to write a stream frame now, once per [`FRAME_INTERVAL`].
-    ///
-    /// The check and the claim are one step under the lock. The provider thread
-    /// and the input loop both ask, and two separate steps would let both pass
-    /// and draw the same interval twice.
-    fn claim_frame(&self) -> bool {
-        self.last_frame.lock().map_or(true, |mut last| {
-            let free = last.is_none_or(|last| last.elapsed() >= FRAME_INTERVAL);
-            if free {
-                *last = Some(std::time::Instant::now());
-            }
-            free
-        })
-    }
-
     /// Waits, once per turn, for the start snapshot before a tool that can change files.
     fn wait_for_checkpoint(&self, name: &str) {
         let Some(checkpoints) = &self.checkpoints else {
@@ -4213,28 +3698,6 @@ impl SessionHost {
         let mut lines = self.narration_rows();
         lines.extend(self.entry_rows(&[Entry::notice(line)]));
         self.commit_lines(&lines);
-    }
-
-    /// Draws one notice above the input, keeping the line being typed.
-    fn draw_notice(&self, notice: &str) {
-        let (line, column) = self.typed_line();
-        self.draw_frame(Some(notice), &line, column, false);
-    }
-
-    /// Draws one notice, with the line being typed given explicitly.
-    fn draw_notice_with(&self, notice: &str, line: &str, column: usize) {
-        self.draw_frame(Some(notice), line, column, false);
-    }
-
-    /// Returns the empty input row, with the caret at its start.
-    ///
-    /// Every frame draws this, so the region is the same shape whether text is
-    /// arriving or not and the caret always has a row of its own.
-    fn idle_prompt(&self) -> (Vec<String>, (u16, u16)) {
-        let marker = &prompt_marker(self);
-        let row = transcript::render_prompt(marker, "", usize::from(self.width()));
-        let caret = rune_term::width::str_width(marker);
-        (vec![row], (0, u16::try_from(caret).unwrap_or(u16::MAX)))
     }
 
     /// Returns the escape that opens the reasoning lane.
@@ -4376,7 +3839,11 @@ impl SessionHost {
         }
         let width = usize::from(self.width()).saturating_sub(2).max(1);
         let ascii = self.ascii;
-        let half = usize::from(self.height.load(std::sync::atomic::Ordering::Relaxed)) / 2;
+        let half = usize::from(
+            self.screen
+                .height
+                .load(std::sync::atomic::Ordering::Relaxed),
+        ) / 2;
         let markdown = self.markdown_style();
         let StreamingText {
             answer,
@@ -4522,93 +3989,6 @@ impl SessionHost {
         self.draw_notice(&format!("reasoning display: {}", mode.name()));
     }
 
-    /// Prints finished entries into scrollback above the live region.
-    ///
-    /// A turn's tool calls are written as they finish rather than when the
-    /// turn ends, so the scrollback reads in the order things happened and a
-    /// long turn shows its progress while it runs.
-    fn commit(&self, entries: &[Entry]) {
-        if entries.is_empty() {
-            self.draw_stream();
-            return;
-        }
-        self.commit_lines(&self.entry_rows(entries));
-    }
-
-    /// Prints rows of one kind into scrollback, after a blank row when the
-    /// rows above are of a kind that calls for one.
-    fn commit_as(&self, kind: RowKind, lines: &[String]) {
-        self.commit_lines(&self.spaced(kind, lines));
-    }
-
-    /// Returns `lines` with the blank row the previous block calls for, and
-    /// records `kind` as the last block. Accessible output has no spacing.
-    fn spaced(&self, kind: RowKind, lines: &[String]) -> Vec<String> {
-        if lines.is_empty() || self.accessible {
-            return lines.to_vec();
-        }
-        let mut last = lock_value(&self.last_kind);
-        let mut out = Vec::with_capacity(lines.len().saturating_add(1));
-        if last.gap_before(kind) {
-            out.push(String::new());
-        }
-        out.extend_from_slice(lines);
-        *last = kind;
-        out
-    }
-
-    /// Returns the rows that keep a submitted message in scrollback: all of
-    /// it, under the user's rail.
-    fn echo_rows(&self, text: &str) -> Vec<String> {
-        self.spaced(RowKind::User, &render_entries(&[Entry::user(text)], self))
-    }
-
-    /// Renders entries one by one, each spaced from what is above it.
-    fn entry_rows(&self, entries: &[Entry]) -> Vec<String> {
-        entries
-            .iter()
-            .flat_map(|entry| {
-                self.spaced(
-                    RowKind::of(entry),
-                    &render_entries(std::slice::from_ref(entry), self),
-                )
-            })
-            .collect()
-    }
-
-    /// Prints finished lines into scrollback above the live region.
-    fn commit_lines(&self, lines: &[String]) {
-        if self.accessible {
-            let _frame = self
-                .frame
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.show(&transcript::append_lines(lines));
-            return;
-        }
-        let (line, column) = self.typed_line();
-        let mut rows = self.streaming_rows();
-        rows.extend(self.live_rows());
-        let Ok(_frame) = self.frame.lock() else {
-            return;
-        };
-        if self
-            .transcript_open
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            // Kept, not dropped: these rows belong in scrollback once the
-            // screen is back.
-            lock_value(&self.withheld).extend(lines.iter().cloned());
-            return;
-        }
-        let marker = &prompt_marker(self);
-        let width = usize::from(self.width());
-        let (prompt_rows, caret) = transcript::render_draft_at(marker, &line, column, width);
-        if let Ok(painted) = self.paint(lines, None, &prompt_rows, &rows, caret) {
-            self.show(&painted);
-        }
-    }
-
     /// Shows a one-time hint as a dim committed row, at most one per turn.
     fn offer_hint(&self, hint: crate::hints::Hint) {
         use std::sync::atomic::Ordering;
@@ -4654,14 +4034,6 @@ impl SessionHost {
     /// Records that a hinted feature was used, so its hint stops.
     fn hint_used(&self, hint: crate::hints::Hint) {
         lock_value(&self.hints).used(hint);
-    }
-
-    /// Commits the rows held while the screen was handed over.
-    fn release_withheld(&self) {
-        let rows = std::mem::take(&mut *lock_value(&self.withheld));
-        if !rows.is_empty() {
-            self.commit_lines(&rows);
-        }
     }
 
     /// Draws a finished call's row: the status glyph in the success or error
@@ -5028,6 +4400,7 @@ impl SessionHost {
         drop(last);
         self.request_frame();
     }
+
     /// Returns the scrollback row for a call that has finished.
     fn finished_row(
         &self,
@@ -5429,32 +4802,22 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         ),
         workspace: config.workspace.to_string(),
         reduced_motion: settings.motion == "reduced",
-        progress_supported: keyed
-            && !config.accessible
-            && supports_progress(|key| std::env::var(key).ok()),
-        title_enabled: keyed
-            && !config.accessible
-            && settings.terminal_title
-            && probe.caps.env.term.as_deref() != Some("dumb"),
-        window_title: Mutex::new(String::new()),
-        pending_escapes: Mutex::new(Vec::new()),
-        caps: probe.caps,
-        depth,
         // Seeded from the terminal and refreshed on every frame, so a window
         // resized while the session runs is picked up.
-        width: std::sync::atomic::AtomicU16::new(terminal_width()),
-        height: std::sync::atomic::AtomicU16::new(terminal_height()),
-        pinned_size: None,
-        applied_size: Mutex::new((0, 0)),
-        pending_size: Mutex::new(None),
-        inline: Mutex::new(rune_term::inline::Inline::new(terminal_width())),
-        frame: Mutex::new(()),
+        screen: Screen::new(
+            (terminal_width(), terminal_height()),
+            keyed && !config.accessible && supports_progress(|key| std::env::var(key).ok()),
+            keyed
+                && !config.accessible
+                && settings.terminal_title
+                && probe.caps.env.term.as_deref() != Some("dumb"),
+        ),
+        caps: probe.caps,
+        depth,
         transcript: Mutex::new(transcript),
         results: Mutex::new(Some(history.result_store().clone())),
         transcript_history_len: std::sync::atomic::AtomicUsize::new(history.len()),
-        transcript_open: std::sync::atomic::AtomicBool::new(false),
         viewer_cache: transcript::SharedBodies::default(),
-        withheld: Mutex::new(Vec::new()),
         hints: Mutex::new(crate::hints::Hints::load(&config.paths.state_root)),
         hint_shown: std::sync::atomic::AtomicBool::new(false),
         echo_as: Mutex::new(None),
@@ -5474,14 +4837,10 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         hyperlinks,
         notify_channel,
         last_tick: Mutex::new(None),
-        frame_dirty: std::sync::atomic::AtomicBool::new(false),
-        last_frame: Mutex::new(None),
         turn_started: Mutex::new(None),
-        live_out: Arc::new(Mutex::new(None)),
         reasoning: Mutex::new(reasoning_escape),
         reasoning_mode: Mutex::new(ReasoningMode::from_setting(&settings.reasoning)),
         reasoning_started: Mutex::new(None),
-        last_kind: Mutex::new(RowKind::Start),
         review,
         helper_usage,
         main_usage: crate::helper_usage::MainUsage::default(),
@@ -5534,7 +4893,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     if let Some(board) = host.agent_board() {
         board.set_announce(host.accessible);
     }
-    if let Ok(mut inline) = host.inline.lock() {
+    if let Ok(mut inline) = host.screen.inline.lock() {
         inline.set_synchronized(host.caps.env.term.as_deref() != Some("dumb"));
     }
     if context_source.is_none() {
@@ -5545,7 +4904,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     // while a turn is running so streamed text appears as it arrives. Sharing
     // one lock rather than nesting two is what keeps those writes ordered.
     let out: LiveSink = Arc::new(Mutex::new(output));
-    if let Ok(mut slot) = host.live_out.lock() {
+    if let Ok(mut slot) = host.screen.live_out.lock() {
         *slot = Some(Arc::clone(&out));
     }
 
@@ -5640,8 +4999,8 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                 usize::from(host.width()),
             )
         };
-        if host.title_enabled {
-            lock_value(&host.pending_escapes).extend_from_slice(b"\x1b[22;2t");
+        if host.screen.title_enabled {
+            lock_value(&host.screen.pending_escapes).extend_from_slice(b"\x1b[22;2t");
             rune_term::modes::mark(|modes| modes.title_pushed = true);
             host.set_title_state("idle");
         }
@@ -8229,10 +7588,12 @@ struct ScreenHold<'a>(&'a SessionHost);
 impl<'a> ScreenHold<'a> {
     fn take(host: &'a SessionHost) -> Self {
         let _frame = host
+            .screen
             .frame
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        host.transcript_open
+        host.screen
+            .transcript_open
             .store(true, std::sync::atomic::Ordering::Relaxed);
         Self(host)
     }
@@ -8242,10 +7603,12 @@ impl<'a> ScreenHold<'a> {
     fn retake(&self) {
         let _frame = self
             .0
+            .screen
             .frame
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.0
+            .screen
             .transcript_open
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
@@ -8256,10 +7619,12 @@ impl Drop for ScreenHold<'_> {
         {
             let _frame = self
                 .0
+                .screen
                 .frame
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             self.0
+                .screen
                 .transcript_open
                 .store(false, std::sync::atomic::Ordering::Relaxed);
         }
@@ -8686,10 +8051,12 @@ fn approval_comment(host: &SessionHost, reader: &mut rune_term::input::KeyReader
 /// Draws a one-line field under an activity line, like [`draw_choice`].
 fn draw_field(host: &SessionHost, title: &str, rows: &[String], caret: (u16, u16)) -> Result<()> {
     let _frame = host
+        .screen
         .frame
         .lock()
         .map_err(|_| RuneError::new(ErrorCode::Internal, "the frame lock was poisoned"))?;
     let out = host
+        .screen
         .live_out
         .lock()
         .ok()
@@ -9159,10 +8526,12 @@ fn draw_choice(
     paced: bool,
 ) -> Result<()> {
     let _frame = host
+        .screen
         .frame
         .lock()
         .map_err(|_| RuneError::new(ErrorCode::Internal, "the frame lock was poisoned"))?;
     let out = host
+        .screen
         .live_out
         .lock()
         .ok()
@@ -9428,10 +8797,12 @@ struct TranscriptScreen<'a>(&'a SessionHost);
 fn edit_draft(reader: &mut rune_term::input::KeyReader, host: &SessionHost) {
     let screen = {
         let _frame = host
+            .screen
             .frame
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        host.transcript_open
+        host.screen
+            .transcript_open
             .store(true, std::sync::atomic::Ordering::Relaxed);
         let screen = TranscriptScreen(host);
         host.show(b"\x1b[?1049h\x1b[0m\x1b[2J\x1b[H\x1b[?25h");
@@ -9445,6 +8816,7 @@ fn edit_draft(reader: &mut rune_term::input::KeyReader, host: &SessionHost) {
     drop(screen);
     if let Err(error) = result {
         let _frame = host
+            .screen
             .frame
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -9467,12 +8839,14 @@ impl Drop for TranscriptScreen<'_> {
         {
             let _frame = self
                 .0
+                .screen
                 .frame
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             self.0.show(b"\x1b[0m\x1b[?1049l\x1b[?25h");
             rune_term::modes::mark(|modes| modes.alternate_screen = false);
             self.0
+                .screen
                 .transcript_open
                 .store(false, std::sync::atomic::Ordering::Relaxed);
         }
@@ -9767,7 +9141,9 @@ fn view_with(
     host.refresh_size();
     let mut size = (
         host.width(),
-        host.height.load(std::sync::atomic::Ordering::Relaxed),
+        host.screen
+            .height
+            .load(std::sync::atomic::Ordering::Relaxed),
     );
     let mut signature = source.signature(host);
     let live = !matches!(source, ViewerSource::Fixed(_));
@@ -9805,10 +9181,12 @@ fn view_with(
     let mut surface = rune_term::frame::FrameSurface::new(size.0, size.1)?;
     let _screen = {
         let _frame = host
+            .screen
             .frame
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        host.transcript_open
+        host.screen
+            .transcript_open
             .store(true, std::sync::atomic::Ordering::Relaxed);
         let screen = TranscriptScreen(host);
         host.show(b"\x1b[?1049h\x1b[0m\x1b[2J\x1b[H\x1b[?25l");
@@ -9832,7 +9210,9 @@ fn view_with(
         host.refresh_size();
         let next_size = (
             host.width(),
-            host.height.load(std::sync::atomic::Ordering::Relaxed),
+            host.screen
+                .height
+                .load(std::sync::atomic::Ordering::Relaxed),
         );
         let resized = next_size != size;
         let next_signature = if live {
@@ -11159,23 +10539,6 @@ fn suspend_session(host: &SessionHost, out: &LiveSink) -> Result<()> {
     rune_term::modes::suspend();
     crate::program_resume::repeat();
     Ok(())
-}
-
-/// Writes a sequence that draws nothing.
-fn write_sequence(out: &LiveSink, sequence: Option<String>) {
-    if let Some(sequence) = sequence
-        && let Ok(mut sink) = out.lock()
-    {
-        let _ = sink.write_all(sequence.as_bytes());
-        let _ = sink.flush();
-    }
-}
-
-/// Tells the reader how the draft is drawn, so the arrows move by drawn rows.
-fn sync_layout(reader: &mut rune_term::input::KeyReader, host: &SessionHost, marker: &str) {
-    let width = usize::from(host.width());
-    let prompt_width = rune_term::width::str_width(marker).min(width.saturating_sub(1));
-    reader.set_layout(prompt_width, width);
 }
 
 /// Asks a yes or no question under the input row.
@@ -12588,42 +11951,6 @@ fn slash_word(line: &str) -> Option<&str> {
     Some(rest)
 }
 
-/// Wraps finished command output and leaves the prompt under it.
-///
-/// Every writer must go through the renderer: text written straight to the
-/// stream lands at the caret, which is inside the region the session repaints,
-/// and the two then disagree about what is on screen. Lines committed here
-/// become part of the terminal's own scrollback.
-fn flush_lines(host: &SessionHost, sink: &mut LockedSink, lines: &[String]) -> Result<()> {
-    if lines.is_empty() {
-        return Ok(());
-    }
-    let rendered;
-    let lines = if host.accessible {
-        rendered = transcript::accessible_lines(&[Entry::notice(lines.join("\n"))]);
-        &rendered
-    } else {
-        // Inline expects display rows and clips anything wider. Captured
-        // command output still holds logical lines, so wrap at the terminal's
-        // current width before committing it to scrollback.
-        host.refresh_size();
-        let width = usize::from(host.width()).max(1);
-        let wrapped = lines
-            .iter()
-            .flat_map(|line| rune_term::width::wrap(line, width))
-            .collect::<Vec<_>>();
-        rendered = host.spaced(RowKind::Notice, &wrapped);
-        &rendered
-    };
-    let (prompt_row, caret) = host.idle_prompt();
-    let painted = host.paint(lines, None, &prompt_row, &[], caret)?;
-    if !painted.is_empty() {
-        sink.write_all(&painted)?;
-        sink.flush()?;
-    }
-    Ok(())
-}
-
 /// Reports a model choice through the renderer.
 ///
 /// The picker runs with the terminal in raw mode, where a line written straight
@@ -13141,10 +12468,12 @@ fn mcp_login(
     let result = {
         let _screen = {
             let _frame = host
+                .screen
                 .frame
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            host.transcript_open
+            host.screen
+                .transcript_open
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             let screen = TranscriptScreen(host);
             host.show(b"\x1b[?1049h\x1b[0m\x1b[2J\x1b[H");
@@ -14642,23 +13971,6 @@ fn set_theme_named(host: &SessionHost, paths: &Paths, name: &str) -> String {
         }
         Err(err) => format!("theme {name}: {}", err.message()),
     }
-}
-
-/// Returns the terminal width to compose for.
-///
-/// Read from the terminal rather than assumed. A width that disagrees with the
-/// real one makes every row either wrap onto a row the renderer did not count,
-/// or leave a gap, and both put later content in the wrong place.
-fn terminal_width() -> u16 {
-    rune_term::shell::terminal_size().map_or(80, |size| size.0)
-}
-
-/// Returns the terminal height to compose for.
-///
-/// A terminal that does not report a size gets a conventional height rather than
-/// zero, which would compose a frame with no room for anything.
-fn terminal_height() -> u16 {
-    rune_term::shell::terminal_size().map_or(24, |size| size.1)
 }
 
 /// Adds a finished turn to the usage ledger.
@@ -16262,21 +15574,6 @@ fn spinner_frame(elapsed: std::time::Duration, ascii: bool, reduced: bool) -> &'
     frames.get(index).copied().unwrap_or_default()
 }
 
-/// Returns true for a terminal known to show the progress escape, and never
-/// inside tmux, which would pass it to whatever terminal is attached.
-fn supports_progress(lookup: impl Fn(&str) -> Option<String>) -> bool {
-    if lookup("TMUX").is_some() {
-        return false;
-    }
-    let program = lookup("TERM_PROGRAM").unwrap_or_default();
-    lookup("WT_SESSION").is_some()
-        || program == "ghostty"
-        || program == "vscode"
-        || lookup("ConEmuANSI").as_deref() == Some("ON")
-        || (program == "iTerm.app"
-            && lookup("TERM_FEATURES").is_some_and(|features| features.contains('P')))
-}
-
 /// How long a turn runs before an unknown focus counts as looking away.
 const NOTIFY_AFTER: std::time::Duration = std::time::Duration::from_secs(20);
 
@@ -16289,24 +15586,6 @@ fn should_notify(focus: Tri, ran: std::time::Duration) -> bool {
         Tri::Yes => false,
     }
 }
-
-/// Returns the window title for a session in a state, without control
-/// characters and at most 80 characters long.
-fn window_title(session: &str, state: &str, ascii: bool) -> String {
-    let dot = if ascii { "-" } else { "\u{b7}" };
-    format!("rune {dot} {session} {dot} {state}")
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(80)
-        .collect()
-}
-
-/// Shortest time between two stream frames, about sixty a second.
-const FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
-
-/// How long a new terminal size must hold before the live region is laid out
-/// for it.
-const RESIZE_SETTLE: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// Changed lines drawn under an edit's tool row before the rest is counted.
 const EDIT_PREVIEW_LINES: usize = 12;
@@ -17405,106 +16684,6 @@ mod tests {
     }
 
     #[test]
-    fn progress_is_sent_only_to_supporting_terminals() {
-        let with = |pairs: &'static [(&'static str, &'static str)]| {
-            move |key: &str| {
-                pairs
-                    .iter()
-                    .find(|(name, _)| *name == key)
-                    .map(|(_, value)| (*value).to_owned())
-            }
-        };
-        assert!(supports_progress(with(&[("WT_SESSION", "1")])));
-        assert!(supports_progress(with(&[("TERM_PROGRAM", "ghostty")])));
-        assert!(supports_progress(with(&[("TERM_PROGRAM", "vscode")])));
-        assert!(supports_progress(with(&[("ConEmuANSI", "ON")])));
-        assert!(supports_progress(with(&[
-            ("TERM_PROGRAM", "iTerm.app"),
-            ("TERM_FEATURES", "T3LrMSc7UUw9Ts3BFGsSyHNoSxF:P"),
-        ])));
-        assert!(!supports_progress(with(&[("TERM_PROGRAM", "iTerm.app")])));
-        assert!(!supports_progress(with(&[
-            ("WT_SESSION", "1"),
-            ("TMUX", "/tmp/t")
-        ])));
-        assert!(!supports_progress(with(&[])));
-    }
-
-    #[test]
-    fn a_failed_turn_sets_the_error_state() {
-        let mut host = test_host();
-        host.progress_supported = true;
-        host.set_progress(3);
-        host.set_progress(2);
-        let sent = String::from_utf8(std::mem::take(&mut *lock_value(&host.pending_escapes)))
-            .expect("utf8");
-        assert_eq!(sent, "\u{1b}]9;4;3;0\u{7}\u{1b}]9;4;2;0\u{7}");
-        host.progress_supported = false;
-        host.set_progress(3);
-        assert!(lock_value(&host.pending_escapes).is_empty());
-    }
-
-    #[test]
-    fn a_wait_for_the_user_pauses_the_progress_indicator() {
-        let mut host = test_host();
-        host.progress_supported = true;
-        host.cancellation.cancel();
-        let (answer, _response) = mpsc::sync_channel(1);
-        let request = ApprovalRequest {
-            tool: "shell".to_owned(),
-            target: "touch file".to_owned(),
-            reason: "no rule allows it".to_owned(),
-            rememberable: true,
-            project_pattern: None,
-            preview: Vec::new(),
-            header: None,
-            cwd: None,
-            answer,
-        };
-        let mut reader = rune_term::input::KeyReader::line_mode();
-        let _ = collect_approval(&request, &host, &mut reader);
-        let _ = collect_questions(&[fixture_question()], &host, &mut reader);
-        let sent = String::from_utf8(std::mem::take(&mut *lock_value(&host.pending_escapes)))
-            .expect("utf8");
-        let paused = "\u{1b}]9;4;4;0\u{7}";
-        let working = "\u{1b}]9;4;3;0\u{7}";
-        assert_eq!(sent, [paused, working, paused, working].concat());
-    }
-
-    #[test]
-    fn the_title_names_the_session_and_its_state() {
-        let mut host = test_host();
-        host.title_enabled = true;
-        host.workspace = "/w/project".to_owned();
-        host.set_title_state("working");
-        let sent = String::from_utf8(std::mem::take(&mut *lock_value(&host.pending_escapes)))
-            .expect("utf8");
-        assert_eq!(sent, "\u{1b}]2;rune \u{b7} project \u{b7} working\u{1b}\\");
-        let long = format!("a\u{7}b{}", "x".repeat(200));
-        let title = window_title(&long, "idle", false);
-        assert_eq!(window_title("s", "idle", true), "rune - s - idle");
-        assert_eq!(title.chars().count(), 80);
-        assert!(!title.contains('\u{7}'), "{title:?}");
-        assert!(title.starts_with("rune \u{b7} ab"), "{title}");
-    }
-
-    #[test]
-    fn the_title_is_written_only_when_it_changes() {
-        let mut host = test_host();
-        host.title_enabled = true;
-        host.set_title_state("idle");
-        host.set_title_state("idle");
-        host.set_title_state("working");
-        host.set_title_state("working");
-        let sent = String::from_utf8(std::mem::take(&mut *lock_value(&host.pending_escapes)))
-            .expect("utf8");
-        assert_eq!(sent.matches("\u{1b}]2;").count(), 2, "{sent:?}");
-        host.title_enabled = false;
-        host.set_title_state("idle");
-        assert!(lock_value(&host.pending_escapes).is_empty());
-    }
-
-    #[test]
     fn setting_a_goal_leaves_the_instructions_unchanged() {
         let root = tempfile::tempdir().expect("tempdir");
         let base = Utf8PathBuf::from_path_buf(root.path().to_owned()).expect("utf8");
@@ -18051,7 +17230,7 @@ mod tests {
         // happened while the turn was still running.
         let sink: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
         let host = test_host();
-        if let Ok(mut slot) = host.live_out.lock() {
+        if let Ok(mut slot) = host.screen.live_out.lock() {
             *slot = Some(Arc::new(Mutex::new(SharedSink(Arc::clone(&sink)))));
         }
 
@@ -18070,9 +17249,10 @@ mod tests {
     fn transcript_ownership_suppresses_streaming_frames_and_restores_after_drop() {
         let bytes = Arc::new(Mutex::new(Vec::new()));
         let host = test_host();
-        *host.live_out.lock().expect("lock") =
+        *host.screen.live_out.lock().expect("lock") =
             Some(Arc::new(Mutex::new(SharedSink(Arc::clone(&bytes)))));
-        host.transcript_open
+        host.screen
+            .transcript_open
             .store(true, std::sync::atomic::Ordering::Relaxed);
         let screen = TranscriptScreen(&host);
         host.emit(Event::TextDelta {
@@ -18086,6 +17266,7 @@ mod tests {
         drop(screen);
         assert!(
             !host
+                .screen
                 .transcript_open
                 .load(std::sync::atomic::Ordering::Relaxed)
         );
@@ -18154,171 +17335,6 @@ mod tests {
         assert!(view.visible(8).iter().any(|row| row.contains("TOOL-10")));
         view.jump(usize::MAX, 8);
         assert!(view.visible(8).iter().any(|row| row.contains("REPLY-END")));
-    }
-
-    /// Returns the one-based column of the last caret move in a frame.
-    fn last_caret_column(bytes: &[u8]) -> Option<usize> {
-        let text = String::from_utf8_lossy(bytes);
-        let end = text.rfind('G')?;
-        let start = text.get(..end)?.rfind("\u{1b}[")?.saturating_add(2);
-        text.get(start..end)?.parse().ok()
-    }
-
-    /// Moves a waiting size's last change back by the settle time, as if that
-    /// much time had passed.
-    fn let_size_settle(host: &SessionHost) {
-        if let Some((_, since)) = host.pending_size.lock().expect("pending size").as_mut() {
-            *since = since
-                .checked_sub(RESIZE_SETTLE)
-                .expect("an earlier instant");
-        }
-    }
-
-    #[test]
-    fn resize_events_inside_the_settle_time_repaint_once() {
-        let mut host = test_host();
-        let prompt = vec![String::from("> ")];
-        let first = host
-            .paint(&[], None, &prompt, &[], (2, 0))
-            .expect("first frame");
-        assert!(!first.is_empty());
-        for size in [(60, 24), (50, 20), (40, 24)] {
-            host.pinned_size = Some(size);
-            let bytes = host
-                .paint(&[], None, &prompt, &[], (2, 0))
-                .expect("waiting frame");
-            assert!(bytes.is_empty(), "drawn before the size settled: {size:?}");
-            assert!(host.frame_dirty.load(std::sync::atomic::Ordering::Relaxed));
-        }
-        assert!(host.resize_wait().is_some());
-        assert_eq!(host.width(), 80);
-        let_size_settle(&host);
-        let settled = String::from_utf8(
-            host.paint(&[], None, &prompt, &[], (2, 0))
-                .expect("settled frame"),
-        )
-        .expect("utf-8");
-        assert_eq!(
-            settled.matches(rune_term::inline::SHOW_CURSOR).count(),
-            1,
-            "{settled:?}"
-        );
-        assert!(settled.contains("\u{1b}[J"), "{settled:?}");
-        assert_eq!(host.width(), 40);
-        assert_eq!(host.resize_wait(), None);
-        let again = String::from_utf8(
-            host.paint(&[], None, &prompt, &[], (2, 0))
-                .expect("next frame"),
-        )
-        .expect("utf-8");
-        assert!(!again.contains("\u{1b}[J"), "{again:?}");
-    }
-
-    #[test]
-    fn a_frame_with_settled_lines_takes_a_waiting_size_at_once() {
-        let mut host = test_host();
-        let prompt = vec![String::from("> ")];
-        let _ = host
-            .paint(&[], None, &prompt, &[], (2, 0))
-            .expect("first frame");
-        host.pinned_size = Some((40, 24));
-        assert!(
-            host.paint(&[], None, &prompt, &[], (2, 0))
-                .expect("waiting frame")
-                .is_empty()
-        );
-        let bytes = host
-            .paint(&[String::from("DONE")], None, &prompt, &[], (2, 0))
-            .expect("settled lines");
-        assert!(String::from_utf8_lossy(&bytes).contains("DONE"));
-        assert_eq!(host.width(), 40);
-        assert_eq!(host.resize_wait(), None);
-    }
-
-    #[test]
-    fn threads_racing_for_one_frame_interval_draw_it_once() {
-        const RACERS: usize = 4;
-        const ROUNDS: usize = 5_000;
-        let host = test_host();
-        let ready = std::sync::Barrier::new(RACERS);
-        let claims = std::sync::atomic::AtomicUsize::new(0);
-        let began = std::time::Instant::now();
-        std::thread::scope(|scope| {
-            for _ in 0..RACERS {
-                scope.spawn(|| {
-                    for _ in 0..ROUNDS {
-                        // One racer opens the interval while the rest wait.
-                        if ready.wait().is_leader() {
-                            end_frame_interval(&host);
-                        }
-                        ready.wait();
-                        if host.claim_frame() {
-                            claims.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        }
-                    }
-                });
-            }
-        });
-        // An interval that passes while a racer is held back may be claimed too.
-        let passed = began.elapsed().as_millis() / FRAME_INTERVAL.as_millis();
-        let allowed = ROUNDS.saturating_add(usize::try_from(passed).expect("few intervals"));
-        let claims = claims.into_inner();
-        assert!(
-            (ROUNDS..=allowed).contains(&claims),
-            "{claims} of {allowed}"
-        );
-    }
-
-    #[test]
-    fn deltas_inside_the_frame_interval_mark_the_frame_dirty() {
-        let host = test_host();
-        let bytes = Arc::new(Mutex::new(Vec::new()));
-        let out: LiveSink = Arc::new(Mutex::new(SharedSink(Arc::clone(&bytes))));
-        *host.live_out.lock().expect("output lock") = Some(out);
-        let written = || {
-            String::from_utf8_lossy(&std::mem::take(&mut *bytes.lock().expect("bytes")))
-                .into_owned()
-        };
-        let set_last = |at: Option<std::time::Instant>| {
-            *host.last_frame.lock().expect("last frame") = at;
-        };
-        host.emit(Event::TextDelta {
-            delta: "first".to_owned(),
-        });
-        let first = written();
-        assert!(first.contains("first"), "{first:?}");
-        assert!(
-            first.starts_with(rune_term::inline::BEGIN_SYNC),
-            "{first:?}"
-        );
-        // Holds the interval open however slowly this test runs.
-        set_last(std::time::Instant::now().checked_add(std::time::Duration::from_secs(60)));
-        host.emit(Event::TextDelta {
-            delta: " second".to_owned(),
-        });
-        assert_eq!(written(), "");
-        assert!(host.frame_dirty.load(std::sync::atomic::Ordering::Relaxed));
-        host.flush_frame();
-        assert_eq!(written(), "");
-        set_last(std::time::Instant::now().checked_sub(FRAME_INTERVAL));
-        host.flush_frame();
-        let flushed = written();
-        assert!(flushed.contains("first second"), "{flushed:?}");
-        assert_eq!(flushed.matches(rune_term::inline::BEGIN_SYNC).count(), 1);
-        assert!(!host.frame_dirty.load(std::sync::atomic::Ordering::Relaxed));
-        set_last(std::time::Instant::now().checked_sub(FRAME_INTERVAL));
-        host.flush_frame();
-        assert_eq!(written(), "");
-        // A key draws at once, inside the interval, and clears a pending frame.
-        set_last(std::time::Instant::now().checked_add(std::time::Duration::from_secs(60)));
-        host.emit(Event::TextDelta {
-            delta: " third".to_owned(),
-        });
-        host.draw_stream_with("Z", 1);
-        let keyed = written();
-        assert!(keyed.contains("first second third"), "{keyed:?}");
-        assert!(keyed.contains("> Z"), "{keyed:?}");
-        assert!(!host.frame_dirty.load(std::sync::atomic::Ordering::Relaxed));
     }
 
     #[test]
@@ -18629,244 +17645,21 @@ mod tests {
         let host = test_host();
         let bytes = Arc::new(Mutex::new(Vec::new()));
         let out: LiveSink = Arc::new(Mutex::new(SharedSink(Arc::clone(&bytes))));
-        *host.live_out.lock().expect("output lock") = Some(out);
+        *host.screen.live_out.lock().expect("output lock") = Some(out);
         let written = || {
             String::from_utf8_lossy(&std::mem::take(&mut *bytes.lock().expect("bytes")))
                 .into_owned()
         };
         let screen = TranscriptScreen(&host);
-        host.transcript_open
+        host.screen
+            .transcript_open
             .store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = written();
         host.commit_lines(&["SEALED-WHILE-VIEWING".to_owned()]);
         assert!(!written().contains("SEALED-WHILE-VIEWING"));
         drop(screen);
         assert!(written().contains("SEALED-WHILE-VIEWING"));
-        assert!(lock_value(&host.withheld).is_empty());
-    }
-
-    #[test]
-    fn an_idle_choice_redraw_that_changes_nothing_writes_nothing() {
-        let host = test_host();
-        let bytes = Arc::new(Mutex::new(Vec::new()));
-        let out: LiveSink = Arc::new(Mutex::new(SharedSink(Arc::clone(&bytes))));
-        *host.live_out.lock().expect("output lock") = Some(out);
-        let written = || std::mem::take(&mut *bytes.lock().expect("bytes"));
-        let mut picker = rune_term::picker::Picker::new(
-            "permission required",
-            vec!["run once".to_owned(), "deny".to_owned()],
-            2,
-        );
-        draw_choice(
-            &host,
-            picker.title(),
-            &picker.rows(&host.theme(), host.depth),
-            &["shell ls".to_owned()],
-            false,
-        )
-        .expect("drawn");
-        assert!(String::from_utf8_lossy(&written()).contains("permission required"));
-        // The settled lines scrolled the region, so the first redraw repaints it.
-        draw_choice(
-            &host,
-            picker.title(),
-            &picker.rows(&host.theme(), host.depth),
-            &[],
-            true,
-        )
-        .expect("drawn");
-        assert!(!written().is_empty());
-        for _ in 0..3 {
-            draw_choice(
-                &host,
-                picker.title(),
-                &picker.rows(&host.theme(), host.depth),
-                &[],
-                true,
-            )
-            .expect("drawn");
-            assert!(written().is_empty());
-        }
-        assert!(picker.to(1));
-        draw_choice(
-            &host,
-            picker.title(),
-            &picker.rows(&host.theme(), host.depth),
-            &[],
-            true,
-        )
-        .expect("drawn");
-        assert!(!written().is_empty());
-    }
-
-    #[test]
-    fn accessible_frames_append_settled_lines_and_ignore_live_regions() {
-        let mut host = test_host();
-        host.accessible = true;
-        let bytes = Arc::new(Mutex::new(Vec::new()));
-        let out: LiveSink = Arc::new(Mutex::new(SharedSink(Arc::clone(&bytes))));
-        *host.live_out.lock().expect("output lock") = Some(out);
-        let rows = vec!["live answer".to_owned()];
-        for _ in 0..10 {
-            host.emit(Event::TextDelta {
-                delta: "streamed ".to_owned(),
-            });
-            assert!(
-                host.paint_with_menu(&[], None, &rows, &rows, &rows, (2, 5), false)
-                    .expect("paint")
-                    .is_empty()
-            );
-        }
-        assert!(bytes.lock().expect("bytes").is_empty());
-        let lines = render_entries(&[Entry::assistant("finished\nnext line")], &host);
-        assert_eq!(
-            host.paint(&lines, None, &[], &[], (0, 0)).expect("paint"),
-            b"Assistant: finished\nAssistant: next line\n"
-        );
-        assert!(host.clear_region().expect("clear").is_empty());
-        assert!(!rune_term::input::KeyReader::line_mode().is_active());
-    }
-
-    #[test]
-    fn a_long_draft_stays_visible_as_a_turn_streams_and_closes() {
-        let bytes = Arc::new(Mutex::new(Vec::new()));
-        let out: LiveSink = Arc::new(Mutex::new(SharedSink(Arc::clone(&bytes))));
-        let host = test_host();
-        *host.live_out.lock().expect("lock") = Some(Arc::clone(&out));
-        let mut reader = rune_term::input::KeyReader::new();
-        reader.replace(&("a".repeat(160) + "TAIL-END"));
-        let mut grid = rune_term::Grid::new(80, 24).expect("grid");
-        let check = |grid: &mut rune_term::Grid| {
-            let drawn = std::mem::take(&mut *bytes.lock().expect("lock"));
-            assert!(last_caret_column(&drawn).expect("caret") <= 80);
-            grid.feed(&drawn).expect("feed");
-            assert!(grid.text().contains("  aaaaTAIL-END"), "{}", grid.text());
-            // 168 characters wrap to 78 + 78 + 12 columns after the prompt.
-            assert_eq!(grid.cursor().col, 14);
-        };
-        host.draw_stream_with(reader.line(), reader.column());
-        check(&mut grid);
-        end_frame_interval(&host);
-        host.emit(Event::TextDelta {
-            delta: "answer".to_owned(),
-        });
-        check(&mut grid);
-        host.draw_notice("still working");
-        check(&mut grid);
-        let mut sink = LockedSink { stream: out };
-        close_turn(
-            &host,
-            &mut sink,
-            &mut reader,
-            &["answer".to_owned()],
-            None,
-            &[],
-            false,
-        )
-        .expect("closed");
-        check(&mut grid);
-        assert_eq!(reader.line(), "a".repeat(160) + "TAIL-END");
-    }
-
-    #[test]
-    fn multiline_caret_survives_streaming_notices_and_turn_close() {
-        let bytes = Arc::new(Mutex::new(Vec::new()));
-        let out: LiveSink = Arc::new(Mutex::new(SharedSink(Arc::clone(&bytes))));
-        let host = test_host();
-        *host.live_out.lock().expect("lock") = Some(Arc::clone(&out));
-        let mut reader = rune_term::input::KeyReader::new();
-        reader.paste("first 界\nsecond e\u{301}\nthird 👩‍💻");
-        let mut grid = rune_term::Grid::new(80, 24).expect("grid");
-        let check = |grid: &mut rune_term::Grid, edited_row: u16| {
-            let drawn = std::mem::take(&mut *bytes.lock().expect("lock"));
-            grid.feed(&drawn).expect("feed");
-            let caret = grid.cursor();
-            let first = caret.row.saturating_sub(edited_row);
-            assert_eq!(grid.row_text(first), "> first 界");
-            assert_eq!(grid.row_text(first + 1), "  second e\u{301}");
-            assert_eq!(grid.row_text(first + 2), "  third 👩‍💻");
-            assert_eq!(caret.col, 10);
-        };
-        let column =
-            rune_term::width::str_width(&rune_term::editor::displayed("first 界\nsecond e\u{301}"));
-        host.draw_stream_with(reader.line(), column);
-        check(&mut grid, 1);
-        host.emit(Event::TextDelta {
-            delta: "answer".to_owned(),
-        });
-        check(&mut grid, 1);
-        host.draw_notice("still working");
-        check(&mut grid, 1);
-        let mut sink = LockedSink { stream: out };
-        close_turn(
-            &host,
-            &mut sink,
-            &mut reader,
-            &["answer".to_owned()],
-            None,
-            &[],
-            false,
-        )
-        .expect("closed");
-        check(&mut grid, 2);
-        draw_prompt(&mut reader, &host, &sink.stream, &[], "> ", None).expect("idle prompt");
-        check(&mut grid, 2);
-        reader.clear();
-        draw_prompt(&mut reader, &host, &sink.stream, &[], "> ", None).expect("cleared");
-        grid.feed(&std::mem::take(&mut *bytes.lock().expect("lock")))
-            .expect("feed");
-        assert!(!grid.text().contains("second"), "{}", grid.text());
-        assert!(!grid.text().contains("third"), "{}", grid.text());
-    }
-
-    #[test]
-    fn a_delta_keeps_the_caret_where_the_reader_left_it() {
-        // The caret is placed at the reader's display column. The character
-        // count of the line is wrong for a caret moved back into the line or
-        // after a wide character, and the caret would jump on every token.
-        let sink: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
-        let host = test_host();
-        if let Ok(mut slot) = host.live_out.lock() {
-            *slot = Some(Arc::new(Mutex::new(SharedSink(Arc::clone(&sink)))));
-        }
-        let marker = rune_term::width::str_width(rune_term::shell::prompt());
-
-        for (line, column) in [("abcd", 1), ("書書", 4)] {
-            host.draw_stream_with(line, column);
-            sink.lock().expect("lock").clear();
-            end_frame_interval(&host);
-            host.emit(Event::TextDelta {
-                delta: "token ".to_owned(),
-            });
-            let drawn = sink.lock().expect("lock").clone();
-            assert_eq!(
-                last_caret_column(&drawn),
-                Some(marker + column + 1),
-                "the caret moved for {line:?}: {:?}",
-                String::from_utf8_lossy(&drawn)
-            );
-        }
-    }
-
-    #[test]
-    fn clearing_the_line_before_anything_streams_takes_it_off_the_screen() {
-        // With nothing streamed yet and no notice, the frame for an emptied
-        // line still has to be painted, or the cleared text stays on screen.
-        let sink: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
-        let host = test_host();
-        if let Ok(mut slot) = host.live_out.lock() {
-            *slot = Some(Arc::new(Mutex::new(SharedSink(Arc::clone(&sink)))));
-        }
-        host.draw_stream_with("half a correction", 17);
-        host.draw_stream_with("", 0);
-
-        let mut grid = rune_term::Grid::new(80, 24).expect("grid");
-        grid.feed(&sink.lock().expect("lock")).expect("feed");
-        let screen = grid.text();
-        assert!(
-            !screen.contains("half a correction"),
-            "the cleared line is still on screen:\n{screen}"
-        );
+        assert!(lock_value(&host.screen.withheld).is_empty());
     }
 
     #[test]
@@ -18889,7 +17682,7 @@ mod tests {
     fn retry_frames_replace_one_status_row_and_preserve_the_draft() {
         let bytes = Arc::new(Mutex::new(Vec::new()));
         let host = test_host();
-        *host.live_out.lock().expect("output") =
+        *host.screen.live_out.lock().expect("output") =
             Some(Arc::new(Mutex::new(SharedSink(Arc::clone(&bytes)))));
         host.draw_stream_with("saved draft", 5);
         let mut grid = rune_term::Grid::new(80, 24).expect("grid");
@@ -18980,7 +17773,7 @@ mod tests {
     fn streaming_host() -> (SessionHost, Arc<Mutex<Vec<u8>>>) {
         let sink: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
         let host = test_host();
-        *host.live_out.lock().expect("lock") =
+        *host.screen.live_out.lock().expect("lock") =
             Some(Arc::new(Mutex::new(SharedSink(Arc::clone(&sink)))));
         (host, sink)
     }
@@ -18993,7 +17786,7 @@ mod tests {
 
     /// Keeps paced frames from drawing, so only commits write.
     fn hold_frames(host: &SessionHost) {
-        *host.last_frame.lock().expect("last frame") =
+        *host.screen.last_frame.lock().expect("last frame") =
             std::time::Instant::now().checked_add(std::time::Duration::from_secs(60));
     }
 
@@ -19220,7 +18013,7 @@ mod tests {
         let host = test_host();
         *host.reasoning_mode.lock().expect("mode") = mode;
         *host.turn_started.lock().expect("started") = Some(std::time::Instant::now());
-        *host.live_out.lock().expect("lock") =
+        *host.screen.live_out.lock().expect("lock") =
             Some(Arc::new(Mutex::new(SharedSink(Arc::clone(&sink)))));
         (host, sink)
     }
@@ -19387,7 +18180,7 @@ mod tests {
         // including a sequence whose introducer arrives in an earlier delta.
         let sink: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
         let host = test_host();
-        if let Ok(mut slot) = host.live_out.lock() {
+        if let Ok(mut slot) = host.screen.live_out.lock() {
             *slot = Some(Arc::new(Mutex::new(SharedSink(Arc::clone(&sink)))));
         }
 
@@ -19958,7 +18751,7 @@ mod tests {
         let bytes = Arc::new(Mutex::new(Vec::new()));
         let out: LiveSink = Arc::new(Mutex::new(SharedSink(Arc::clone(&bytes))));
         let host = test_host();
-        *host.live_out.lock().expect("output") = Some(Arc::clone(&out));
+        *host.screen.live_out.lock().expect("output") = Some(Arc::clone(&out));
         let mut reader = rune_term::input::KeyReader::new();
         reader.replace("draft after panic");
         host.draw_stream_with(reader.line(), reader.column());
@@ -20519,54 +19312,6 @@ mod tests {
     }
 
     #[test]
-    fn the_prompt_and_its_cursor_are_drawn_where_the_caret_is() {
-        // This is the whole point of the composer: the caret sits inside what
-        // was typed, rather than wherever the terminal would have left it.
-        let host = test_host();
-        let row = vec!["> hel".to_owned()];
-        let bytes = host.paint(&[], None, &row, &[], (0, 5)).expect("painted");
-        let text = String::from_utf8_lossy(&bytes).into_owned();
-        assert!(text.contains("> hel"), "{text:?}");
-        // A one-based column, so a caret after five columns is column six.
-        assert!(
-            text.contains("\u{1b}[6G"),
-            "the caret was not placed at the end of the line: {text:?}"
-        );
-    }
-
-    #[test]
-    fn every_frame_hides_the_cursor_while_it_writes() {
-        // A cursor visible mid-frame is seen jumping between rows.
-        let host = test_host();
-        let bytes = host.paint(&[], None, &[], &[], (0, 0)).expect("painted");
-        let text = String::from_utf8_lossy(&bytes).into_owned();
-        assert!(text.contains(rune_term::inline::HIDE_CURSOR), "{text:?}");
-        assert!(text.contains(rune_term::inline::SHOW_CURSOR), "{text:?}");
-    }
-
-    #[test]
-    fn leaving_removes_the_live_region() {
-        let host = test_host();
-        host.paint(&[], None, &[], &[], (0, 0)).expect("painted");
-        let cleared = host.clear_region().expect("cleared");
-        assert!(!cleared.is_empty(), "the region was left on the screen");
-    }
-
-    #[test]
-    fn the_width_comes_from_the_terminal_rather_than_a_constant() {
-        // A width that disagrees with the real one makes every row wrap or
-        // leave a gap, and both put later content in the wrong place.
-        let host = test_host();
-        let before = host.width();
-        host.width.store(132, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(host.width(), 132);
-        assert_ne!(before, 132, "the test did not change the width");
-        // The status line is measured against the width it now reports.
-        let line = host.status_line(usize::from(host.width()));
-        assert!(!line.is_empty());
-    }
-
-    #[test]
     fn a_prompt_override_replaces_the_built_in_text() {
         let dir = tempfile::tempdir().expect("temp");
         let root = Utf8Path::from_path(dir.path()).expect("utf8");
@@ -20824,7 +19569,7 @@ mod tests {
         let host = host_with_reviewer(ReviewOutcome::Unavailable {
             reason: "the reviewer could not be reached".to_owned(),
         });
-        *host.live_out.lock().expect("lock") = Some(out);
+        *host.screen.live_out.lock().expect("lock") = Some(out);
         let (answers, requests) = mpsc::channel::<ApprovalRequest>();
         *host.approval_requests.lock().expect("approvals") = Some(answers);
         let user = std::thread::spawn(move || {
@@ -22026,7 +20771,9 @@ mod tests {
     #[test]
     fn streamed_fenced_code_matches_the_finished_transcript_across_resize() {
         let host = test_host();
-        host.width.store(20, std::sync::atomic::Ordering::Relaxed);
+        host.screen
+            .width
+            .store(20, std::sync::atomic::Ordering::Relaxed);
         // A live row wider than the answer is cut to end in an ellipsis; the
         // finished row is written whole.
         let live = |rows: Vec<String>, width: usize| -> Vec<String> {
@@ -22057,7 +20804,8 @@ mod tests {
                 .any(|row| row.contains("    call(\"alpha  beta\",  gamma);"))
         );
         for width in [12, 40, 20] {
-            host.width
+            host.screen
+                .width
                 .store(width, std::sync::atomic::Ordering::Relaxed);
             assert_eq!(
                 host.streaming_rows(),
@@ -22658,7 +21406,7 @@ mod tests {
         let mut host = test_host();
         host.theme = Mutex::new(theme.clone());
         host.depth = depth;
-        *host.live_out.lock().expect("lock") =
+        *host.screen.live_out.lock().expect("lock") =
             Some(Arc::new(Mutex::new(SharedSink(Arc::clone(&bytes)))));
         host.emit(Event::ToolFinished {
             call: turn::PreparedCall {
@@ -26106,7 +24854,7 @@ mod tests {
     fn a_finished_write_shows_the_preview_the_tool_sent() {
         let bytes = Arc::new(Mutex::new(Vec::new()));
         let host = test_host();
-        *host.live_out.lock().expect("lock") =
+        *host.screen.live_out.lock().expect("lock") =
             Some(Arc::new(Mutex::new(SharedSink(Arc::clone(&bytes)))));
         let mut output = ToolOutput::success("wrote notes.txt (+2 -1, lines 1-2)");
         output.diff = Some("- before\n+ after\n+ more\n...".to_owned());
@@ -26130,7 +24878,7 @@ mod tests {
     fn a_finished_edit_shows_the_lines_it_changed_under_its_row() {
         let bytes = Arc::new(Mutex::new(Vec::new()));
         let host = test_host();
-        *host.live_out.lock().expect("lock") =
+        *host.screen.live_out.lock().expect("lock") =
             Some(Arc::new(Mutex::new(SharedSink(Arc::clone(&bytes)))));
         host.emit(Event::ToolFinished {
             call: turn::PreparedCall {
@@ -26186,7 +24934,7 @@ mod tests {
     fn reporting_a_denied_call_names_the_tool() {
         let bytes = Arc::new(Mutex::new(Vec::new()));
         let host = test_host();
-        *host.live_out.lock().expect("lock") =
+        *host.screen.live_out.lock().expect("lock") =
             Some(Arc::new(Mutex::new(SharedSink(Arc::clone(&bytes)))));
         host.emit(Event::ToolDenied {
             call: turn::PreparedCall {
@@ -26225,7 +24973,7 @@ mod tests {
     fn narration_and_finished_calls_reach_scrollback_in_order() {
         let bytes = Arc::new(Mutex::new(Vec::new()));
         let host = test_host();
-        *host.live_out.lock().expect("lock") =
+        *host.screen.live_out.lock().expect("lock") =
             Some(Arc::new(Mutex::new(SharedSink(Arc::clone(&bytes)))));
         let call = turn::PreparedCall {
             id: "c1".to_owned(),
@@ -27520,7 +26268,9 @@ mod tests {
             crate::cli::parse(vec![std::ffi::OsString::from("--ascii")], false).expect("parse");
         crate::cli::apply_to_settings(&launch, &mut settings);
         host.ascii = settings.ascii;
-        host.width.store(12, std::sync::atomic::Ordering::Relaxed);
+        host.screen
+            .width
+            .store(12, std::sync::atomic::Ordering::Relaxed);
         let text = "```rust\n    abcdefghijklmnop\n```";
         host.streaming.lock().expect("streaming").answer = text.to_owned();
         assert!(host.status_line(100).is_ascii());
@@ -27639,42 +26389,6 @@ mod tests {
             delta: "Answering.".to_owned(),
         });
         assert!(host.live_rows().is_empty(), "streamed text replaces it");
-    }
-
-    #[test]
-    fn turns_are_separated_by_one_blank_row() {
-        let host = test_host();
-        let bytes = Arc::new(Mutex::new(Vec::new()));
-        let out: LiveSink = Arc::new(Mutex::new(SharedSink(Arc::clone(&bytes))));
-        *host.live_out.lock().expect("output lock") = Some(out);
-        host.commit(&[Entry::user("first question")]);
-        host.commit(&[Entry::assistant("looking")]);
-        host.commit_as(RowKind::Tool, &["  tool one".to_owned()]);
-        host.commit_as(RowKind::Tool, &["  tool two".to_owned()]);
-        host.commit(&[Entry::assistant("the answer")]);
-        host.commit_as(RowKind::Summary, &["  summary".to_owned()]);
-        host.commit(&[Entry::user("second question")]);
-        let mut grid = rune_term::Grid::new(80, 40).expect("grid");
-        grid.feed(&bytes.lock().expect("bytes")).expect("replay");
-        let rows: Vec<String> = (0..12).map(|row| grid.row_text(row)).collect();
-        assert_eq!(
-            rows,
-            [
-                "",
-                "\u{258c} first question",
-                "",
-                "looking",
-                "",
-                "  tool one",
-                "  tool two",
-                "",
-                "the answer",
-                "  summary",
-                "",
-                "\u{258c} second question",
-            ],
-            "{rows:#?}"
-        );
     }
 
     /// Returns the screen rows the bytes draw on an 80 by 40 grid.
@@ -28280,41 +26994,6 @@ mod tests {
     }
 
     #[test]
-    fn a_long_prompt_is_echoed_in_full() {
-        let host = test_host();
-        let first = "word ".repeat(50);
-        let second = "tail ".repeat(10);
-        let text = format!("{}\n{}END", first.trim_end(), second);
-        assert!(text.len() >= 300);
-        let rows = host.echo_rows(&text);
-        assert_eq!(rows.first().map(String::as_str), Some(""), "{rows:#?}");
-        let body = &rows[1..];
-        assert!((4..=5).contains(&body.len()), "{rows:#?}");
-        assert!(body[0].starts_with("\u{258c} word"), "{rows:#?}");
-        assert!(
-            body[1..].iter().all(|row| row.starts_with("  ")),
-            "{rows:#?}"
-        );
-        assert!(
-            body.last().is_some_and(|row| row.ends_with("END")),
-            "{rows:#?}"
-        );
-        let words: Vec<&str> = body
-            .iter()
-            .flat_map(|row| row.split_whitespace())
-            .skip(1)
-            .collect();
-        assert_eq!(words, text.split_whitespace().collect::<Vec<_>>());
-        assert!(
-            body.iter()
-                .all(|row| rune_term::width::str_width(row) <= 80)
-        );
-        // Each message is set apart from the one above by one blank row.
-        let again = host.echo_rows("next");
-        assert_eq!(again, ["", "\u{258c} next"]);
-    }
-
-    #[test]
     fn mention_needs_a_word_start() {
         assert_eq!(mention_at("@mai", 4), Some((0..4, "mai")));
         assert_eq!(mention_at("look at @mai", 12), Some((8..12, "mai")));
@@ -28786,7 +27465,7 @@ mod tests {
         host.accessible = true;
         host.agent_board().expect("board").set_announce(true);
         let bytes = Arc::new(Mutex::new(Vec::new()));
-        *host.live_out.lock().expect("lock") =
+        *host.screen.live_out.lock().expect("lock") =
             Some(Arc::new(Mutex::new(SharedSink(Arc::clone(&bytes)))));
         let mut history = History::new();
         history.push_user("look");

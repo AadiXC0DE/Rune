@@ -9,8 +9,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use rune_core::config::Settings;
 use rune_core::error::{Result, RuneError};
 
+use super::screen::LiveSink;
 use super::setup::{Asked, ask_provider, meanwhile};
-use super::{LiveSink, SessionHost, Standing};
+use super::{SessionHost, Standing};
 use crate::chatgpt::{account, sign_in};
 use crate::provider_setup::Answer;
 
