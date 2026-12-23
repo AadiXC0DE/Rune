@@ -842,12 +842,11 @@ mod tests {
     use rune_agent::turn::Event;
 
     use super::*;
+    use crate::session::questions::collect_questions;
     use crate::session::test_support::{
         SharedSink, end_frame_interval, fixture_question, test_host,
     };
-    use crate::session::{
-        ApprovalRequest, close_turn, collect_approval, collect_questions, draw_choice, draw_prompt,
-    };
+    use crate::session::{ApprovalRequest, close_turn, collect_approval, draw_choice, draw_prompt};
 
     #[test]
     fn progress_is_sent_only_to_supporting_terminals() {

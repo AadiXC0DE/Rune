@@ -26,12 +26,13 @@ use super::context_meter::Meter;
 use super::costs::{Costs, Totals};
 use super::plan_block::PlanBlock;
 use super::prefix::Prefix;
+use super::questions::TerminalQuestions;
 use super::screen::{LiveSink, Screen};
 use super::status::SessionInfo;
 use super::stream::{ReasoningMode, Stream};
 use super::undo::Undo;
 use super::warming::Warming;
-use super::{SessionHost, TerminalQuestions, request_estimate, setup};
+use super::{SessionHost, request_estimate, setup};
 use crate::auto_review::AutoReview;
 
 pub(super) fn appendix_text(host: &SessionHost) -> Option<String> {
