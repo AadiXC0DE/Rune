@@ -112,7 +112,7 @@ impl Project {
 
     fn rune(&self, provider: &str, args: &[&str], input: &str) -> Output {
         let root = self.dir.path();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_rune"))
+        let child = Command::new(env!("CARGO_BIN_EXE_rune"))
             .isolated_env()
             .with_external_programs()
             .env("HOME", root)
@@ -132,12 +132,7 @@ impl Project {
             .stderr(Stdio::piped())
             .spawn()
             .expect("rune");
-        std::io::Write::write_all(
-            &mut child.stdin.take().expect("standard input"),
-            input.as_bytes(),
-        )
-        .expect("input");
-        child.wait_with_output().expect("output")
+        support::answered(child, input)
     }
 
     fn run(&self, turns: Vec<Turn>, args: &[&str], input: &str) -> Run {

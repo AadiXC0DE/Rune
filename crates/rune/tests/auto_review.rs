@@ -90,7 +90,7 @@ fn run(turns: Vec<Turn>, files: &[(&str, &str)], config: &str, args: &[&str], in
     let state = dir.path().join("state");
     std::fs::create_dir(&state).expect("state");
     private(&state, 0o700);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_rune"))
+    let child = Command::new(env!("CARGO_BIN_EXE_rune"))
         .isolated_env()
         .with_external_programs()
         .env("HOME", dir.path())
@@ -111,12 +111,7 @@ fn run(turns: Vec<Turn>, files: &[(&str, &str)], config: &str, args: &[&str], in
         .stderr(Stdio::piped())
         .spawn()
         .expect("rune");
-    std::io::Write::write_all(
-        &mut child.stdin.take().expect("standard input"),
-        input.as_bytes(),
-    )
-    .expect("input");
-    let output = child.wait_with_output().expect("output");
+    let output = support::answered(child, input);
     let requests = provider
         .requests()
         .iter()

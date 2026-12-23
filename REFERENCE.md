@@ -1159,7 +1159,9 @@ Enter submits one line, and `/exit` or end of input quits. Replies are printed
 once after each turn, with explicit User, Assistant, Reasoning, Tool, and Notice
 labels. Output is append-only, without cursor controls, colours, live status
 rows, or menus. At a permission prompt `y` runs the action once, `a` allows it for the
-session where that is offered, and any other answer denies it. Questions accept a numbered option or `/cancel`. `/model` lists models and
+session where that is offered, and any other answer denies it. Questions accept a numbered option or `/cancel`.
+Only a line entered after the question is shown answers it: one entered before, piped
+input included, is the next prompt. `/model` lists models and
 `/model <id>` changes to one; `/copy` points to terminal scrollback. Composer shortcuts and steering
 while a turn runs belong to the default interactive mode.
 

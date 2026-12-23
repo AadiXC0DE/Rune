@@ -117,3 +117,175 @@ fn an_accessible_turn_prints_plan_diff_and_summary_as_plain_lines() {
         assert!(labelled, "unlabelled line {line:?} in {stdout}");
     }
 }
+
+/// A session of lines that is typed to while it runs, in a folder of its own.
+struct Typed {
+    child: std::process::Child,
+    input: Option<std::process::ChildStdin>,
+    lines: std::sync::mpsc::Receiver<String>,
+    /// Everything printed so far.
+    shown: String,
+    root: tempfile::TempDir,
+}
+
+impl Typed {
+    fn start(provider: &ScriptedProvider, arguments: &[&str]) -> Self {
+        let root = tempfile::tempdir().expect("workspace");
+        let base = root.path();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rune"))
+            .isolated_env()
+            .with_external_programs()
+            .env("HOME", base)
+            .env("RUNE_HOME", base.join("state"))
+            .env("XDG_CONFIG_HOME", base.join("config"))
+            .env("XDG_DATA_HOME", base.join("data"))
+            .env("RUNE_CONFIG", base.join("fixture.toml"))
+            .env("RUNE_PROVIDER", "chat_completions")
+            .env("RUNE_BASE_URL", provider.base_url())
+            .env("RUNE_MODEL", "fixture-model")
+            .env("RUNE_API_KEY_ENV", "RUNE_FIXTURE_KEY")
+            .env("RUNE_FIXTURE_KEY", "fixture-key")
+            .current_dir(base)
+            .args(["--accessible", "--allow-unsandboxed", "--permission-mode"])
+            .args(arguments)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("CLI");
+        let output = std::io::BufReader::new(child.stdout.take().expect("stdout"));
+        let (sender, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufRead::lines(output).map_while(Result::ok) {
+                if sender.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            input: child.stdin.take(),
+            child,
+            lines,
+            shown: String::new(),
+            root,
+        }
+    }
+
+    fn write(&mut self, text: &str) {
+        let input = self.input.as_mut().expect("still open");
+        input.write_all(text.as_bytes()).expect("typed");
+        input.flush().expect("typed");
+    }
+
+    /// Reads on until a line that holds `text`.
+    fn wait_for(&mut self, text: &str) {
+        loop {
+            let line = self
+                .lines
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .unwrap_or_else(|_| panic!("no {text:?} in\n{}", self.shown));
+            self.shown.push_str(&line);
+            self.shown.push('\n');
+            if line.contains(text) {
+                return;
+            }
+        }
+    }
+
+    /// Types the last line and waits for the end.
+    fn quit(mut self) -> String {
+        self.write("/quit\n");
+        drop(self.input.take());
+        while let Ok(line) = self.lines.recv_timeout(std::time::Duration::from_secs(30)) {
+            self.shown.push_str(&line);
+            self.shown.push('\n');
+        }
+        let status = self.child.wait().expect("ended");
+        assert!(status.success(), "{}", self.shown);
+        std::mem::take(&mut self.shown)
+    }
+}
+
+impl Drop for Typed {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The user's messages in the last request, oldest first.
+fn prompts(provider: &ScriptedProvider) -> Vec<String> {
+    let requests = provider.requests();
+    let body = &requests.last().expect("a request").body;
+    let body: serde_json::Value = serde_json::from_str(body).expect("JSON");
+    body["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .filter_map(|message| message["content"].as_str())
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn a_line_typed_before_an_approval_does_not_answer_it() {
+    let provider = ScriptedProvider::start(vec![
+        Turn::call(
+            "run",
+            "shell",
+            r#"{"action":"run","command":"echo ran > ran.txt"}"#,
+        ),
+        Turn::text("The command was not run."),
+        Turn::text("Answered."),
+    ]);
+    let mut session = Typed::start(&provider, &["ask"]);
+    // The second line is there long before the call is asked about.
+    session.write("go\nyes\n");
+    session.wait_for("type y to run once");
+    assert!(!session.root.path().join("ran.txt").exists());
+    session.write("no\n");
+    session.wait_for("The command was not run.");
+    session.wait_for("Answered.");
+    assert!(!session.root.path().join("ran.txt").exists());
+    let shown = session.quit();
+    assert_eq!(
+        prompts(&provider).last().map(String::as_str),
+        Some("yes"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn a_line_typed_before_a_question_does_not_answer_it() {
+    let question = |text: &str| {
+        serde_json::json!({
+            "question": text,
+            "options": [{"label": "Alpha"}, {"label": "Beta"}],
+        })
+    };
+    let asked = serde_json::json!({"questions": [question("First?"), question("Second?")]});
+    let provider = ScriptedProvider::start(vec![
+        Turn::call("ask", "ask_user_question", &asked.to_string()),
+        Turn::text("Noted."),
+        Turn::text("Answered."),
+    ]);
+    let mut session = Typed::start(&provider, &["full-access"]);
+    session.write("go\n1\n");
+    session.wait_for("Question: First?");
+    session.wait_for("Answer: enter an option number");
+    session.write("2\n");
+    session.wait_for("Question: Second?");
+    session.wait_for("Answer: enter an option number");
+    session.write("2\n");
+    session.wait_for("Noted.");
+    session.wait_for("Answered.");
+    let shown = session.quit();
+    let requests = provider.requests();
+    let body: serde_json::Value = serde_json::from_str(&requests[1].body).expect("JSON");
+    let messages = body["messages"].as_array().expect("messages");
+    let result = messages.last().expect("the result")["content"].to_string();
+    assert!(!result.contains("Alpha"), "{result}\n{shown}");
+    assert_eq!(result.matches("Beta").count(), 2, "{result}\n{shown}");
+    assert_eq!(prompts(&provider).last().map(String::as_str), Some("1"));
+}

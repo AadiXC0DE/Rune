@@ -223,6 +223,13 @@ pub trait InputSource {
     /// Returns the next line, or `None` at end of input.
     fn next_line(&mut self) -> Result<Option<String>>;
 
+    /// Returns the answer to a question that was just shown: the next line to
+    /// arrive. Lines put back were typed before it, so they answer nothing and
+    /// stay for [`Self::next_line`].
+    fn next_answer(&mut self) -> Result<Option<String>> {
+        self.next_line()
+    }
+
     /// Returns a line if one arrives within `timeout`, without waiting longer.
     ///
     /// A source that can only block reports `Nothing` after sleeping, so a
@@ -315,9 +322,13 @@ impl LineChannel {
 
 impl InputSource for LineChannel {
     fn next_line(&mut self) -> Result<Option<String>> {
-        if let Some(line) = self.held.pop_front() {
-            return Ok(Some(line));
+        match self.held.pop_front() {
+            Some(line) => Ok(Some(line)),
+            None => self.next_answer(),
         }
+    }
+
+    fn next_answer(&mut self) -> Result<Option<String>> {
         if self.ended {
             return Ok(None);
         }

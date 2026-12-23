@@ -218,7 +218,8 @@ def run_fixture(scenario, terminal=False):
                 assert drain_wait(child, master, 30, transcript) == 0, transcript
                 stdout, stderr = bytes(transcript), b""
             else:
-                prompt = b"echo through HTTP MCP\n" + (b"no\n" if scenario == "policy" else b"")
+                # Where the policy asks, the end of the input is the no.
+                prompt = b"echo through HTTP MCP\n"
                 output = command(*args, "--accessible",
                                  input=(b"" if scenario == "offline" else prompt) + b"/quit\n")
                 stdout, stderr = output.stdout, output.stderr

@@ -310,7 +310,8 @@ def run_fixture(scenario, terminal=False):
                 assert output.returncode == 0, (stdout, stderr, errors)
                 assert json.loads(stdout)["final_output"] == "MCP_FIXTURE_PASSED", (stdout, stderr)
             else:
-                prompt = b"echo through MCP\n" + (b"no\n" if scenario == "policy" else b"")
+                # Where the policy asks, the end of the input is the no.
+                prompt = b"echo through MCP\n"
                 output = command(*args, "--accessible",
                                  input=(b"" if scenario == "offline" else prompt) + b"/quit\n")
                 stdout, stderr = output.stdout, output.stderr

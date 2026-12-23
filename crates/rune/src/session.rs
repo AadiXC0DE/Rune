@@ -2431,7 +2431,9 @@ impl SessionHost {
             (child, question) => child.or_else(|| question.map(str::to_owned)),
         };
         let _waiting = AgentWaiting::begin(child.map(|(board, seq, _)| (board, seq)));
-        let _asking = self.asking(&rune_session::live::approval_question(tool, target));
+        // A session of lines shows as waiting once it takes the answer.
+        let _asking = (!self.accessible)
+            .then(|| self.asking(&rune_session::live::approval_question(tool, target)));
         self.notify("approval_needed", &format!("approve {tool}: {target}"));
         let (answer, response) = mpsc::sync_channel(1);
         let rememberable = rememberable(tool, target);
@@ -7561,6 +7563,14 @@ fn run_accessible<T: Send>(
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(questions);
     let (outcome, diagnostic) = run_on_worker(history, work, || {
         if let Ok(request) = pending.try_recv() {
+            if !set_typed_aside(host, input) {
+                let _ = request.answer.send(ApprovalOutcome::Deny.into());
+                return;
+            }
+            let _asking = host.asking(&rune_session::live::approval_question(
+                &request.tool,
+                &request.target,
+            ));
             let mut lines = approval_lines(&request, usize::MAX);
             lines.push(if request.rememberable {
                 "type y to run once, a to allow for this session, or anything else to deny"
@@ -7571,7 +7581,7 @@ fn run_accessible<T: Send>(
             host.show(&transcript::append_lines(&transcript::accessible_lines(&[
                 Entry::notice(lines.join("\n")),
             ])));
-            let answer = match input.next_line() {
+            let answer = match input.next_answer() {
                 Ok(Some(line))
                     if matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") =>
                 {
@@ -7587,23 +7597,15 @@ fn run_accessible<T: Send>(
             };
             let _ = request.answer.send(answer.into());
         } else if let Ok(request) = pending_questions.try_recv() {
-            let _asking = host.asking(&questions_line(&request.questions));
-            let answer = collect_accessible_questions(&request.questions, host, input);
-            let _ = request.answer.send(answer);
-        } else if let Ok(rune_term::shell::Polled::Line(line)) =
-            input.poll_line(rune_term::shell::POLL_INTERVAL)
-        {
-            if line.trim() == "/cancel" {
-                host.interrupt();
-                host.show(&transcript::append_lines(&transcript::accessible_lines(&[
-                    Entry::notice("cancelling the turn"),
-                ])));
+            let answer = if set_typed_aside(host, input) {
+                let _asking = host.asking(&questions_line(&request.questions));
+                collect_accessible_questions(&request.questions, host, input)
             } else {
-                // Anything else typed during a turn waits for the turn to end,
-                // as it did before lines were read while a turn ran: a prompt
-                // typed ahead stays the next prompt.
-                input.put_back(line);
-            }
+                Ok(Answer::Cancelled)
+            };
+            let _ = request.answer.send(answer);
+        } else {
+            take_typed(host, input, rune_term::shell::POLL_INTERVAL);
         }
     });
     *host
@@ -7616,6 +7618,34 @@ fn run_accessible<T: Send>(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     Steered::alone(outcome, diagnostic)
+}
+
+/// Takes in a line typed while a turn runs, if one arrives within `wait`.
+///
+/// Anything but `/cancel` waits for the turn to end: a prompt typed ahead stays
+/// the next prompt.
+fn take_typed(host: &SessionHost, input: &mut dyn InputSource, wait: std::time::Duration) -> bool {
+    let Ok(rune_term::shell::Polled::Line(line)) = input.poll_line(wait) else {
+        return false;
+    };
+    if line.trim() == "/cancel" {
+        host.interrupt();
+        host.show(&transcript::append_lines(&transcript::accessible_lines(&[
+            Entry::notice("cancelling the turn"),
+        ])));
+    } else {
+        input.put_back(line);
+    }
+    true
+}
+
+/// Sets aside what was typed before a question is shown, so that none of it
+/// answers the question. Returns false when that included `/cancel`.
+fn set_typed_aside(host: &SessionHost, input: &mut dyn InputSource) -> bool {
+    /// How long a line that was typed can take to be read.
+    const READ_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+    while take_typed(host, input, READ_WAIT) {}
+    !host.cancellation.is_cancelled()
 }
 
 /// The questions put to the user, one after the other.
@@ -7634,6 +7664,9 @@ fn collect_accessible_questions(
 ) -> Result<Answer> {
     let mut answers = Vec::new();
     for question in questions {
+        if !answers.is_empty() && !set_typed_aside(host, input) {
+            return Ok(Answer::Cancelled);
+        }
         let mut lines = vec![format!("Question: {}", question.text)];
         for (index, option) in question.options.iter().enumerate() {
             lines.push(format!(
@@ -7648,7 +7681,7 @@ fn collect_accessible_questions(
         lines.push("Answer: enter an option number, or /cancel".to_owned());
         host.show(&transcript::append_lines(&lines));
         loop {
-            let Some(line) = input.next_line()? else {
+            let Some(line) = input.next_answer()? else {
                 host.interrupt();
                 return Ok(Answer::Cancelled);
             };
