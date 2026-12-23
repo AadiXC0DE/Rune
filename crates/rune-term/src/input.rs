@@ -831,7 +831,7 @@ impl KeyReader {
                 return KeyAction::Ignored;
             }
         };
-        let Ok(event) = crossterm::event::read() else {
+        let Ok(event) = read_event() else {
             return KeyAction::Ignored;
         };
         let event = self.split_escapes(event, pair);
@@ -868,7 +868,7 @@ impl KeyReader {
             }
             return None;
         };
-        let Ok(event) = crossterm::event::read() else {
+        let Ok(event) = read_event() else {
             return None;
         };
         let event = self.split_escapes(event, two_bytes);
@@ -912,7 +912,7 @@ impl KeyReader {
         if !self.active || !crossterm::event::poll(timeout).unwrap_or(false) {
             return None;
         }
-        let event = crossterm::event::read().ok()?;
+        let event = read_event().ok()?;
         self.choice_event(event)
     }
 
@@ -956,7 +956,7 @@ impl KeyReader {
         }
         self.escape_owed = false;
         while crossterm::event::poll(Duration::ZERO).unwrap_or(false) {
-            match crossterm::event::read() {
+            match read_event() {
                 Ok(event) => self.note_focus(&event),
                 Err(_) => break,
             }
@@ -969,7 +969,7 @@ impl KeyReader {
         if !self.active || !crossterm::event::poll(timeout).unwrap_or(false) {
             return None;
         }
-        let event = crossterm::event::read().ok()?;
+        let event = read_event().ok()?;
         self.note_focus(&event);
         Some(if typing {
             search_event(&self.keymap, &event)
@@ -1440,6 +1440,32 @@ pub enum SecretStep {
     Interrupt,
 }
 
+/// Reads the next terminal event, as the keyboard layout means it.
+fn read_event() -> std::io::Result<Event> {
+    crossterm::event::read().map(|event| as_typed(event, cfg!(windows)))
+}
+
+/// A character typed with `AltGr`, without the modifiers that made it.
+///
+/// The Windows console reports `AltGr` as Control with Alt, beside the character
+/// the layout gives: `@` on a German keyboard, a letter with a tail on a Polish
+/// one. Both would make it a key binding. A plain letter or digit with the two is
+/// a binding, since no layout needs `AltGr` for those.
+fn as_typed(event: Event, windows: bool) -> Event {
+    let both = KeyModifiers::CONTROL | KeyModifiers::ALT;
+    match event {
+        Event::Key(mut key)
+            if windows
+                && key.modifiers.contains(both)
+                && matches!(key.code, KeyCode::Char(c) if !c.is_ascii_alphanumeric()) =>
+        {
+            key.modifiers.remove(both);
+            Event::Key(key)
+        }
+        other => other,
+    }
+}
+
 /// Applies one terminal event to a secret being read.
 ///
 /// A paste is taken whole with its line breaks dropped, because a key copied
@@ -1511,7 +1537,7 @@ pub fn read_secret(prompt: &str) -> std::io::Result<Option<String>> {
     }
     let mut secret = String::new();
     loop {
-        match secret_event(&mut secret, crossterm::event::read()?) {
+        match secret_event(&mut secret, read_event()?) {
             SecretStep::Continue => {}
             SecretStep::Submit => return Ok(Some(secret)),
             SecretStep::End => return Ok(None),
@@ -1590,6 +1616,34 @@ mod tests {
 
     fn control(c: char) -> KeyEvent {
         KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+    }
+
+    /// `AltGr` with a key, as the Windows console reports it.
+    #[test]
+    fn what_a_layout_needs_altgr_for_is_typed() {
+        let altgr = |c| {
+            let modifiers = KeyModifiers::CONTROL | KeyModifiers::ALT;
+            Event::Key(KeyEvent::new(KeyCode::Char(c), modifiers))
+        };
+        let mut reader = KeyReader::new();
+        let mut secret = String::new();
+        let typed = "@{[\\|~\u{20ac}\u{105}\u{15b}";
+        for c in typed.chars() {
+            reader.handle(as_typed(altgr(c), true));
+            secret_event(&mut secret, as_typed(altgr(c), true));
+            assert_eq!(
+                reader.choice_event(as_typed(altgr(c), true)),
+                Some(ChoiceKey::Char(c))
+            );
+        }
+        assert_eq!(reader.line(), typed);
+        assert_eq!(secret, typed);
+        // A letter is a binding, or nothing, and elsewhere the two keys are what
+        // they are.
+        assert_eq!(as_typed(altgr('w'), true), altgr('w'));
+        assert_eq!(as_typed(altgr('@'), false), altgr('@'));
+        let control = Event::Key(KeyEvent::new(KeyCode::Char('_'), KeyModifiers::CONTROL));
+        assert_eq!(as_typed(control.clone(), true), control);
     }
 
     #[test]
