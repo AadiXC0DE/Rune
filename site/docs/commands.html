@@ -73,6 +73,7 @@
 <tr><td><code>--jsonl</code></td><td>Stream bounded JSONL events (takes precedence over --json); the records are listed in REFERENCE.md under Headless runs.</td></tr>
 <tr><td><code>--output-schema &lt;file&gt;</code></td><td>Make the final answer JSON that matches this JSON Schema. The provider enforces it where it can and Rune checks it either way, asking once more if it does not match. An answer that still does not match exits 4.</td></tr>
 <tr><td><code>--output-file &lt;path&gt;</code></td><td>Also write the final answer to this file.</td></tr>
+<tr><td><code>--background</code></td><td>Start the run as a process of its own and return at once. <code>rune sessions</code> shows how it goes; closing the terminal does not end it.</td></tr>
 <tr><td><code>--no-save</code></td><td>Do not create a session.</td></tr>
 <tr><td><code>--resume &lt;id&gt;</code></td><td>Send the prompt to this saved session as its next message. <code>last</code> is the latest session in this workspace; a session open elsewhere is refused.</td></tr>
 <tr><td><code>--continue</code></td><td>Same as <code>--resume last</code>. Also -c.</td></tr>
@@ -103,6 +104,7 @@
 <tr><td><code>--jsonl</code></td><td>Stream bounded JSONL events (takes precedence over --json); the records are listed in REFERENCE.md under Headless runs.</td></tr>
 <tr><td><code>--output-schema &lt;file&gt;</code></td><td>Make the final answer JSON that matches this JSON Schema. The provider enforces it where it can and Rune checks it either way, asking once more if it does not match. An answer that still does not match exits 4.</td></tr>
 <tr><td><code>--output-file &lt;path&gt;</code></td><td>Also write the final answer to this file.</td></tr>
+<tr><td><code>--background</code></td><td>Start the run as a process of its own and return at once. <code>rune sessions</code> shows how it goes; closing the terminal does not end it.</td></tr>
 <tr><td><code>--no-save</code></td><td>Do not create a session.</td></tr>
 <tr><td><code>--resume &lt;id&gt;</code></td><td>Send the prompt to this saved session as its next message. <code>last</code> is the latest session in this workspace; a session open elsewhere is refused.</td></tr>
 <tr><td><code>--continue</code></td><td>Same as <code>--resume last</code>. Also -c.</td></tr>
@@ -180,8 +182,8 @@
 </tbody>
 </table></div>
 <h2>Sessions and local records</h2>
-<h3><code>rune sessions [--all] [--search &lt;text&gt;] [--limit &lt;n&gt;] [--cursor &lt;c&gt;] | rune sessions prune --older-than &lt;days&gt; [--keep &lt;n&gt;] [--dry-run] [--json]</code></h3>
-<p>List sessions</p>
+<h3><code>rune sessions [--all] [--search &lt;text&gt;] [--limit &lt;n&gt;] [--cursor &lt;c&gt;] | rune sessions stop &lt;id&gt; | rune sessions prune --older-than &lt;days&gt; [--keep &lt;n&gt;] [--dry-run] [--json]</code></h3>
+<p>List sessions and what each is doing</p>
 <div class="table"><table>
 <thead><tr><th>Flag</th><th>Description</th></tr></thead>
 <tbody>
@@ -195,7 +197,7 @@
 <tr><td><code>--json</code></td><td>Emit JSON.</td></tr>
 </tbody>
 </table></div>
-<h3><code>rune session &lt;last|id&gt; [--search &lt;text&gt; | --record &lt;id|all&gt;] [--json] | rune session --id &lt;id&gt; [--search &lt;text&gt; | --record &lt;id|all&gt;] [--json] | rune session export &lt;last|id&gt; [--html [path]] | rune session export --id &lt;id&gt; [--html [path]] | rune session fork &lt;last|id&gt; --at &lt;seq&gt; [--json] | rune session fork --id &lt;id&gt; --at &lt;seq&gt; [--json] | rune session migrate &lt;id&gt; | rune session recover &lt;id&gt; | rune session restore &lt;last|id&gt; (--turn &lt;n&gt; | --checkpoint &lt;id&gt;) [--dry-run] [--force] [--json] | rune session delete &lt;id&gt; [--dry-run] [--json]</code></h3>
+<h3><code>rune session &lt;last|id&gt; [--search &lt;text&gt; | --record &lt;id|all&gt;] [--json] | rune session output &lt;last|id&gt; [--json] | rune session --id &lt;id&gt; [--search &lt;text&gt; | --record &lt;id|all&gt;] [--json] | rune session export &lt;last|id&gt; [--html [path]] | rune session export --id &lt;id&gt; [--html [path]] | rune session fork &lt;last|id&gt; --at &lt;seq&gt; [--json] | rune session fork --id &lt;id&gt; --at &lt;seq&gt; [--json] | rune session migrate &lt;id&gt; | rune session recover &lt;id&gt; | rune session restore &lt;last|id&gt; (--turn &lt;n&gt; | --checkpoint &lt;id&gt;) [--dry-run] [--force] [--json] | rune session delete &lt;id&gt; [--dry-run] [--json]</code></h3>
 <p>Inspect, search, export, fork, migrate, recover, or delete one session</p>
 <div class="table"><table>
 <thead><tr><th>Flag</th><th>Description</th></tr></thead>
