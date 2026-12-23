@@ -2430,6 +2430,7 @@ project changed since is taken over, a file both sides changed stays as the chil
 it, and the project's version of that file is put under `.git/rune-project/` in the
 copy for the child to work in. Its changes then come back like any others. The last
 eight children are kept, for as long as the process runs and the session is open.
+When the session moves to another provider they go along, on the model it moved to.
 
 #### Children in the background
 

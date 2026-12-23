@@ -59,6 +59,12 @@ impl Background {
         Ok(())
     }
 
+    /// Takes over what the next turn is to be told.
+    pub fn go_on_from(&self, before: &Self) {
+        let left = std::mem::take(&mut before.lock().left);
+        self.lock().left = left;
+    }
+
     /// Drops what the next turn would be told.
     pub fn forget(&self) {
         self.lock().left.clear();

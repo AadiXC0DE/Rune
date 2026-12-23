@@ -149,7 +149,9 @@ struct Child {
     seq: u64,
     name: String,
     role: Option<Role>,
-    model: String,
+    /// The model it runs on. None after its session moved to another provider,
+    /// which may not have it: it then goes on with its parent's.
+    model: Option<String>,
     effort: Effort,
     /// Its instructions, without what is said of its copy.
     instructions: String,
@@ -202,6 +204,19 @@ impl Bridge {
     pub fn forget(&self) {
         self.known().kept.clear();
         self.background.forget();
+    }
+
+    /// Takes over the children of the bridge the same session had before it moved
+    /// to another provider.
+    pub fn go_on_from(&self, before: &Self) {
+        self.children
+            .fetch_max(before.children.load(Ordering::Relaxed), Ordering::Relaxed);
+        let mut kept = std::mem::take(&mut before.known().kept);
+        for child in &mut kept {
+            child.model = None;
+        }
+        self.known().kept = kept;
+        self.background.go_on_from(&before.background);
     }
 
     fn known(&self) -> MutexGuard<'_, Known> {
@@ -498,7 +513,7 @@ impl Runner<'_> {
                 .model
                 .clone()
                 .or_else(|| role.as_ref().and_then(|role| role.model.clone()))
-                .unwrap_or_else(|| self.parent.model()),
+                .or_else(|| Some(self.parent.model())),
             effort: request
                 .effort
                 .or_else(|| role.as_ref().and_then(|role| role.effort))
@@ -634,7 +649,11 @@ impl Runner<'_> {
         } = job;
         let bridge = self.bridge;
         let limit_inputs = bridge.limit_inputs.as_ref();
-        let (context_window, max_output) = child_limits(self.parent, &child.model, limit_inputs);
+        let model = child
+            .model
+            .get_or_insert_with(|| self.parent.model())
+            .clone();
+        let (context_window, max_output) = child_limits(self.parent, &model, limit_inputs);
         let copy = child.copy.as_ref().filter(|_| child.writes);
         let instructions = match copy {
             Some(copy) => joined(&child.instructions, "\n\n", &copy.brief()),
@@ -646,7 +665,7 @@ impl Runner<'_> {
             registry: self.registry,
             copy,
             tools,
-            model: child.model.clone(),
+            model,
             context_window,
             max_output,
             limit_inputs,

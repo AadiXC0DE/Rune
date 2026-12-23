@@ -394,3 +394,67 @@ fn an_answer_on_the_side_counts_where_it_was_given() {
         expected.map(|(a, b, c)| (a.to_owned(), b.to_owned(), c.to_owned()))
     );
 }
+
+#[test]
+fn a_child_goes_on_with_the_model_its_session_moved_to() {
+    // Each provider starts a child when asked to `begin` and to `go on`.
+    let provider = |name: &'static str| {
+        RouteServer::start(move |asked| {
+            let usage = json!({"prompt_tokens": 100, "completion_tokens": 5});
+            if !asked.path.ends_with("/chat/completions") {
+                return Reply::chat(&[], &usage);
+            }
+            let body: Value = serde_json::from_str(&asked.body).expect("body");
+            let messages = body["messages"].as_array().expect("messages");
+            let last = messages.last().expect("message");
+            let said = last["content"].to_string();
+            let start = |arguments: Value| {
+                let call = json!({
+                    "index": 0, "id": "call", "type": "function",
+                    "function": {"name": "subagent", "arguments": arguments.to_string()},
+                });
+                let choice = |delta: Value, finish: Value| json!({"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
+                Reply::events(&[
+                    choice(json!({"tool_calls": [call]}), Value::Null),
+                    choice(json!({}), json!("tool_calls")),
+                    json!({"choices": [], "usage": usage}),
+                ])
+            };
+            if last["role"] == "user" && said.contains("begin") {
+                start(json!({"action": "run", "task": "CHILD look"}))
+            } else if last["role"] == "user" && said.contains("go on") {
+                start(json!({"action": "run", "task": "CHILD more", "continue": "child-1"}))
+            } else {
+                Reply::chat(&[&format!("ANSWER-OF-{name}")], &usage)
+            }
+        })
+    };
+    let (first, second) = (provider("FIRST"), provider("SECOND"));
+    let home = Home::new(&first, &second, "");
+    let project = home.root.path().join("project");
+    let of_child = |server: &RouteServer| -> Vec<Asked> {
+        chats(server)
+            .into_iter()
+            .filter(|asked| asked.body.contains(":\"CHILD"))
+            .collect()
+    };
+    let check = |from: usize| {
+        let there = of_child(&second);
+        assert_eq!(there.len(), from + 1);
+        let asked = &there[from];
+        assert_eq!(model(asked), "small");
+        assert!(asked.body.contains("CHILD look"), "{}", asked.body);
+        assert!(asked.body.contains("ANSWER-OF-FIRST"), "{}", asked.body);
+    };
+
+    let mut command = home.command();
+    command.arg("acp");
+    let mut editor = Editor::over(command);
+    let session = editor.open(&project);
+    editor.say(3, &session, "begin");
+    assert_eq!(model(&of_child(&first)[0]), "large");
+    let choice = json!({"sessionId": session, "configId": "model", "value": "second::small"});
+    editor.call(4, "session/set_config_option", &choice);
+    editor.say(5, &session, "go on");
+    check(0);
+}

@@ -198,6 +198,10 @@ pub fn configure(
     if !matches!(start, Start::Connection) {
         crate::connections::remember(paths, &settings);
     }
+    // Last, since nothing below fails and leaves the session where it was.
+    if let Start::Moved(from) = start {
+        subagent.go_on_from(&from.subagent);
+    }
     let session = EditorSession {
         load,
         prompt,

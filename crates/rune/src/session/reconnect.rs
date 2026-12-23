@@ -182,6 +182,9 @@ pub(super) fn arrive(live: &mut Live, to: Destination) -> Result<()> {
     host.registry = registry;
     host.mcp = mcp;
     host.tools = tools;
+    if let (Some(before), Some(after)) = (&host.subagent, &next.subagent) {
+        after.go_on_from(before);
+    }
     host.subagent = next.subagent;
     if let Some(board) = host.agent_board() {
         board.set_announce(host.accessible);
