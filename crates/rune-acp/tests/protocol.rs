@@ -1137,7 +1137,7 @@ fn invalid_or_failed_mcp_setup_does_not_create_a_session_or_leak_children() {
 }
 
 #[test]
-fn session_methods_require_compatible_initialization_before_any_work() {
+fn session_methods_require_initialization_before_any_work() {
     let methods = [
         "session/new",
         "session/load",
@@ -1149,55 +1149,68 @@ fn session_methods_require_compatible_initialization_before_any_work() {
         "session/cancel",
         "session/prompt",
     ];
-    for version in [None, Some(0), Some(2)] {
-        let mut harness = Harness::start(vec![], PermissionMode::Auto);
-        if let Some(version) = version {
-            let response =
-                harness
-                    .client()
-                    .call(1, "initialize", &json!({"protocolVersion": version}));
-            assert_eq!(response["result"]["protocolVersion"], PROTOCOL_VERSION);
-            assert!(response.get("error").is_none(), "{response}");
-        }
-        // Valid creation params include an MCP fixture, so a missing guard
-        // would create a persisted session and launch a child process.
-        let log = harness.root.path().join("uninitialized-mcp");
-        let workspace = harness.root.path().join("workspace");
-        let params = json!({
-            "cwd": workspace,
-            "mcpServers": [stdio_server(&log, "must not start")],
-            "sessionId": "aaaaaaaaaaaa",
-            "configId": "model",
-            "value": "test/model",
-            "modeId": "default",
-            "prompt": [{"type": "text", "text": "must not run"}],
-        });
-        for (id, method) in (10..).zip(methods) {
-            let response = harness.client().call(id, method, &params);
-            assert_eq!(response["error"]["code"], -32600, "{method}: {response}");
-            assert_eq!(response["error"]["data"]["code"], "not_initialized");
-            assert_eq!(
-                response["error"]["data"]["protocolVersion"],
-                PROTOCOL_VERSION
-            );
-        }
-        harness.client().notify("session/new", &params);
-        harness.client().notify("session/prompt", &params);
-        let response = harness.client().call(
-            3,
-            "initialize",
-            &json!({"protocolVersion": PROTOCOL_VERSION}),
+    let mut harness = Harness::start(vec![], PermissionMode::Auto);
+    // Valid creation params include an MCP fixture, so a missing guard
+    // would create a persisted session and launch a child process.
+    let log = harness.root.path().join("uninitialized-mcp");
+    let workspace = harness.root.path().join("workspace");
+    let params = json!({
+        "cwd": workspace,
+        "mcpServers": [stdio_server(&log, "must not start")],
+        "sessionId": "aaaaaaaaaaaa",
+        "configId": "model",
+        "value": "test/model",
+        "modeId": "default",
+        "prompt": [{"type": "text", "text": "must not run"}],
+    });
+    for (id, method) in (10..).zip(methods) {
+        let response = harness.client().call(id, method, &params);
+        assert_eq!(response["error"]["code"], -32600, "{method}: {response}");
+        assert_eq!(response["error"]["data"]["code"], "not_initialized");
+        assert_eq!(
+            response["error"]["data"]["protocolVersion"],
+            PROTOCOL_VERSION
         );
-        assert_eq!(response["result"]["protocolVersion"], PROTOCOL_VERSION);
-        let listed = harness.client().call(4, "session/list", &json!({}));
-        assert_eq!(listed["result"]["sessions"], json!([]));
-        assert!(!log.exists(), "MCP started before initialization");
-        assert!(!harness.root.path().join("state/sessions").exists());
-        assert_eq!(harness.mock.request_count(), 0);
+    }
+    harness.client().notify("session/new", &params);
+    harness.client().notify("session/prompt", &params);
+    harness.initialize(3);
+    let listed = harness.client().call(4, "session/list", &json!({}));
+    assert_eq!(listed["result"]["sessions"], json!([]));
+    assert!(!log.exists(), "MCP started before initialization");
+    assert!(!harness.root.path().join("state/sessions").exists());
+    assert_eq!(harness.mock.request_count(), 0);
+    let response = harness
+        .client()
+        .call(5, "session/new", &json!({"cwd": workspace}));
+    assert!(response["result"]["sessionId"].is_string(), "{response}");
+}
+
+/// A client that knows a later version names that one, is answered with ours and
+/// goes on with it, without asking again.
+#[test]
+fn a_client_of_any_version_goes_on_with_the_one_it_is_answered() {
+    for version in [0, 1, 2, 99] {
+        let mut harness = Harness::start(vec![Script::text("hello")], PermissionMode::Auto);
         let response = harness
             .client()
-            .call(5, "session/new", &json!({"cwd": workspace}));
-        assert!(response["result"]["sessionId"].is_string(), "{response}");
+            .call(1, "initialize", &json!({"protocolVersion": version}));
+        assert_eq!(response["result"]["protocolVersion"], PROTOCOL_VERSION);
+        let workspace = harness.root.path().join("workspace");
+        let created = harness.client().call(
+            2,
+            "session/new",
+            &json!({"cwd": workspace, "mcpServers": []}),
+        );
+        let session = created["result"]["sessionId"]
+            .as_str()
+            .unwrap_or_else(|| panic!("version {version}: {created}"))
+            .to_owned();
+        let answered = harness
+            .client()
+            .call(3, "session/prompt", &prompt(&session, "hi"));
+        assert_eq!(answered["result"]["stopReason"], "end_turn", "{version}");
+        assert_eq!(harness.mock.request_count(), 1);
     }
 }
 

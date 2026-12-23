@@ -448,7 +448,7 @@ pub struct Server<W: Write + Send + 'static> {
     writer: Mutex<Writer<W>>,
     /// A failed frame makes this connection unusable for any further work.
     output_failed: AtomicBool,
-    /// True only after an initialize request agreed on our protocol version.
+    /// True once an initialize request was answered with our protocol version.
     initialized: AtomicBool,
     sessions: Mutex<Sessions>,
     /// Requests this server issued, by identifier, awaiting a client answer.
@@ -728,13 +728,13 @@ impl<W: Write + Send + 'static> Server<W> {
             | "_rune/session/fork"
                 if !self.initialized.load(Ordering::SeqCst) =>
             {
-                Err(RpcError::invalid_request(
-                    "initialize with a compatible protocolVersion before calling session methods",
+                Err(
+                    RpcError::invalid_request("send initialize before calling session methods")
+                        .with_data(json!({
+                            "code": "not_initialized",
+                            "protocolVersion": PROTOCOL_VERSION,
+                        })),
                 )
-                .with_data(json!({
-                    "code": "not_initialized",
-                    "protocolVersion": PROTOCOL_VERSION,
-                })))
             }
             "session/new" => self.new_session(params).map(Some),
             "session/load" => self.load_session(params).map(Some),
@@ -752,10 +752,11 @@ impl<W: Write + Send + 'static> Server<W> {
         }
     }
 
-    /// Answers `initialize`, establishing compatibility only on a version match.
+    /// Answers `initialize` with the version this server speaks.
     ///
-    /// ACP requires returning our latest version even on a mismatch. The client
-    /// can close the connection or retry with that version if it supports it.
+    /// A client names the latest version it knows. The answer to one we do not
+    /// speak is the latest we do, and with it the connection speaks ours: a client
+    /// that cannot closes it, and any other goes on without a second handshake.
     fn initialize(&self, params: &Value) -> std::result::Result<Value, RpcError> {
         if self.initialized.load(Ordering::SeqCst) {
             return Err(
@@ -763,17 +764,17 @@ impl<W: Write + Send + 'static> Server<W> {
                     .with_data(json!({"code": "already_initialized"})),
             );
         }
-        let version = params
+        if params
             .get("protocolVersion")
             .and_then(Value::as_u64)
-            .ok_or_else(|| {
+            .is_none()
+        {
+            return Err(
                 RpcError::invalid_params("protocolVersion must be a nonnegative integer")
-                    .with_data(json!({"code": "invalid_field", "field": "protocolVersion"}))
-            })?;
-        self.initialized.store(
-            Some(version) == u64::try_from(PROTOCOL_VERSION).ok(),
-            Ordering::SeqCst,
-        );
+                    .with_data(json!({"code": "invalid_field", "field": "protocolVersion"})),
+            );
+        }
+        self.initialized.store(true, Ordering::SeqCst);
         let client = params
             .get("clientInfo")
             .and_then(|info| info.get("name"))

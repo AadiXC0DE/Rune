@@ -3330,16 +3330,14 @@ Omitted client capabilities are treated as unsupported; Rune uses its own
 filesystem and shell tools.
 
 Following [ACP version negotiation](https://agentclientprotocol.com/protocol/v1/initialization),
-an unsupported client version still receives Rune's version 1 result. Session
-methods remain blocked until an `initialize` request explicitly selects version
-1. A client that supports it can retry with version 1; otherwise it should close
-the connection. Before compatibility is established, all implemented `session/*`
-requests return JSON-RPC `-32600` with `data.code: "not_initialized"` and
-`data.protocolVersion: 1`; session notifications are ignored and logged.
-Missing or malformed versions return `-32602` naming `protocolVersion`.
-An `initialize` notification cannot initialize the connection. After successful
-initialization, further initialization requests return `-32600` with
-`data.code: "already_initialized"`, leaving the established connection usable.
+a client that names another version, usually a later one, is answered with version 1 and
+the connection goes on with it. A client that cannot use version 1 should close the
+connection. Before `initialize`, all implemented `session/*` requests return JSON-RPC
+`-32600` with `data.code: "not_initialized"` and `data.protocolVersion: 1`; session
+notifications are ignored and logged. Missing or malformed versions return `-32602`
+naming `protocolVersion`. An `initialize` notification cannot initialize the connection.
+Further initialization requests return `-32600` with `data.code: "already_initialized"`,
+leaving the established connection usable.
 
 ACP session creation, loading, and resuming connect the client's requested
 `mcpServers`: a stdio server by its absolute `command`, `args`, and `env`

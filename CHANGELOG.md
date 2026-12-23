@@ -651,6 +651,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 #### Editor sessions
 
+- An application that knows a later version of the Agent Client Protocol can open a
+  session. Rune answered with the version it speaks, as the protocol says, and then
+  refused every session. T3 Code asks this way.
 - MCP servers of an editor session run in the project it has open, and are told of it.
   They ran where the editor had started Rune, so `./tools/server.js` was not found or a
   file server showed another folder.
