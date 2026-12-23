@@ -180,6 +180,41 @@ as a file on Node 22 and fails before any test runs.
 `python3 bench/kit/run.py` runs any set of harnesses over these tasks behind a metering proxy and
 judges them with hidden tests. See `bench/kit/README.md` for the commands and the result format.
 
+## Numbers without a model
+
+```sh
+python3 bench/nomodel.py                     # the `rune` on PATH
+python3 bench/nomodel.py target/release/rune # a build of your own
+python3 bench/nomodel.py --archive rune-VERSION-TARGET.tar.gz   # a released archive
+```
+
+One command, one table, and every single measurement as JSON beside it. It needs Python 3.8,
+git and the program, no key and no network: a server inside the script plays the model from a
+fixed script. It works on Linux, macOS and Windows; its macOS readings have not been checked on
+a Mac yet. The table names the version, the system and the processor. The full run makes 20,000
+files, which takes about a minute on Windows and a few seconds on Linux.
+
+| | Number | How | What it does not say |
+|---|---|---|---|
+| A1 | Download and installed size | Bytes of the released archive and of the program in it | Nothing about a build of your own, whose size depends on how it was built |
+| A2 | Start to first request, small project | From starting the process to the first request at the server, 20 runs | The first start after a boot, which reads the disk |
+| A3 | The same with 20,000 files | As A2; the runs of A2 and A3 take turns | |
+| A4 | Memory of an open, idle session | Resident memory of `rune acp` after 3 seconds, 3 runs | The memory of the terminal screen |
+| A5 | Peak memory over 500 steps | Scripted file reads with at least one summary on the way, 3 runs | That there is no small leak; `soak.py` is the long version |
+| A6 | First request | Bytes of the body, twice | Tokens. The body holds the path of the folder, so it differs by a few bytes between machines |
+| A7 | Ten small file reads | Bytes of all 11 bodies, and whether each begins with the whole one before | |
+| A8 | Taking back a command that rewrote 1,000 files | A hash over the tree before and after, 5 runs. It fails when the command changed nothing | |
+
+Read times as a size, not as a score: they vary with the machine, and a difference under 30%
+between two runs of the script means nothing. Before and after each group of timed runs the
+script looks at how much of the processor is in use and how evenly equal work runs, and says
+in the table's heading when the machine was too busy for the times to be used.
+
+`--agent NAME[=PATH]` adds another agent to A1, A2, A3 and A6, started by its adapter in
+`bench/kit/adapters`, unmodified. The other four numbers need to know a program's own tools and
+commands, so they exist for Rune only. `--only A6,A7` measures some of them;
+`python3 bench/nomodel.py --help` lists the rest.
+
 ## Time between steps
 
 `python3 bench/overhead/overhead.py` runs `rune ask --jsonl` against a scripted endpoint that holds

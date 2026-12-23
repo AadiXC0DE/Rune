@@ -70,6 +70,9 @@ if [[ "${1:-}" != "--quick" ]]; then
     step "harness overhead between steps (against the debug binary)"
     "$python" -m unittest discover -s bench/overhead -p 'test_*.py'
 
+    step "sizes and restore without a model (against the debug binary)"
+    "$python" -m unittest discover -s bench -p 'test_nomodel.py'
+
     if command -v node >/dev/null 2>&1; then
         step "node session tests (against the same debug binary)"
         node --test bindings/node/session.test.mjs
