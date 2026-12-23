@@ -7,10 +7,11 @@ use rune_agent::turn::Host;
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_term::shell::InputSource;
 
+use super::commands::{Step, report};
 use super::screen::{LockedSink, flush_lines};
 use super::text::{error_note, output_lines};
 use super::turns::{close_turn, run_accessible, run_steerable};
-use super::{SessionHost, Step, lock_value, report};
+use super::{SessionHost, lock_value};
 use crate::session_log::Recorder;
 
 /// Reports the manual compaction plan without changing the conversation.
@@ -181,12 +182,12 @@ mod tests {
     use rune_tools::inventory;
 
     use super::*;
+    use crate::session::commands::{Handled, handle_command};
     use crate::session::saved::history_entries;
     use crate::session::test_support::{
         SharedBuffer, SummaryFixture, compaction_fixture, empty_commands, test_host, test_info,
     };
     use crate::session::turn_report::retain_partial_answer;
-    use crate::session::{Handled, handle_command};
 
     #[test]
     fn compaction_charges_the_objective_and_refuses_an_exhausted_budget() {

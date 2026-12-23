@@ -725,8 +725,8 @@ mod tests {
     use rune_tools::contract::ExecutionContext;
 
     use super::*;
+    use crate::session::commands::{Handled, handle_command};
     use crate::session::test_support::{SharedBuffer, empty_commands, test_host, test_info};
-    use crate::session::{Handled, handle_command};
 
     #[test]
     fn diff_lists_created_and_edited_files() {

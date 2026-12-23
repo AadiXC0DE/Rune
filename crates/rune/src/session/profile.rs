@@ -111,8 +111,8 @@ mod tests {
     use rune_tools::contract::ExecutionContext;
 
     use super::*;
+    use crate::session::commands::{Handled, handle_command};
     use crate::session::test_support::{appendix_text, empty_commands, test_host, test_info};
-    use crate::session::{Handled, handle_command};
 
     /// A host in a fresh workspace with three tools and a fixed prefix, and
     /// the paths its profiles are read under.

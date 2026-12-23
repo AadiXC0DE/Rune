@@ -20,16 +20,17 @@ use rune_tools::contract::ExecutionContext;
 
 use super::approval::{ApprovalRequest, approval_lines, collect_approval, denial_row};
 use super::background::choose_agent;
+use super::commands::{
+    TurnCommandKind, TurnCommands, turn_command, turn_command_kind, turn_command_later,
+    turn_quit_queued,
+};
 use super::composer::{edit_draft, prompt_marker, put_in_draft};
 use super::questions::{collect_accessible_questions, collect_questions, questions_line};
 use super::screen::{LockedSink, sync_layout};
 use super::text::styled;
 use super::undo::diff_entries;
 use super::viewer::{view_text, view_transcript};
-use super::{
-    SessionHost, TurnCommandKind, TurnCommands, lock_value, turn_command, turn_command_kind,
-    turn_command_later, turn_quit_queued,
-};
+use super::{SessionHost, lock_value};
 
 /// Messages typed while a turn runs, not yet part of it.
 #[derive(Default)]

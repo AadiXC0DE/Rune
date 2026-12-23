@@ -4,7 +4,8 @@ use std::sync::{Arc, Mutex};
 
 use rune_agent::turn::Host;
 
-use super::{Handled, SessionHost, lock_value};
+use super::commands::Handled;
+use super::{SessionHost, lock_value};
 
 /// The request to repeat, and the thread that repeats it.
 pub(super) struct Warming {

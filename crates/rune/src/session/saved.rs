@@ -355,8 +355,8 @@ mod tests {
     use camino::Utf8Path;
 
     use super::*;
+    use crate::session::commands::{Handled, handle_command};
     use crate::session::test_support::{empty_commands, test_host, test_info};
-    use crate::session::{Handled, handle_command};
 
     #[test]
     fn a_bare_rename_asks_for_a_title() {
