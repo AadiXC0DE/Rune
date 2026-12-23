@@ -13,6 +13,7 @@ use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::Paths;
 use rune_net::auth::{self, CredentialSource};
 use rune_net::catalog::{Catalog, CatalogSource, ModelMetadata};
+use rune_net::compat::DataPolicy;
 use rune_net::error::{FailureKind, NetError, NetResult};
 use rune_net::providers;
 pub use rune_net::providers::{dialect_for, endpoint};
@@ -464,6 +465,15 @@ pub fn render_connection(settings: &Settings, paths: &Paths) -> String {
             let _ = writeln!(out, "endpoint  not set");
         }
     }
+    match compat_for(settings, &settings.model).map(|it| it.endpoint.data_policy) {
+        Ok(DataPolicy::Any) => {}
+        Ok(policy) => {
+            let _ = writeln!(out, "data      {}", policy.as_str());
+        }
+        Err(error) => {
+            let _ = writeln!(out, "warning   {error}");
+        }
+    }
 
     let credential = credential_text(settings, paths);
     let _ = writeln!(out, "credential {credential}");
@@ -530,7 +540,7 @@ pub fn validate_controls(settings: &Settings) -> Result<()> {
     if plan.model.trim().is_empty() {
         "unselected".clone_into(&mut plan.model);
     }
-    compat_for(settings, &plan.model)?;
+    plan.compat = compat_for(settings, &plan.model)?.endpoint;
     dialect_for(&settings.provider).validate(&plan)
 }
 
@@ -544,6 +554,13 @@ pub fn compat_for(settings: &Settings, model: &str) -> Result<rune_net::compat::
     let canonical = rune_net::compat::canonical_preset(provider);
     if let Some((name, entry)) = settings.provider_settings(&canonical) {
         rune_net::compat::apply_overrides(&mut resolution, name, &entry.compat)?;
+        if let Some(written) = &entry.data_policy {
+            let field = || format!("providers.{name}.data_policy");
+            resolution.endpoint.data_policy = DataPolicy::parse(written).ok_or_else(|| {
+                RuneError::invalid_field(field(), format!("`{written}` is not a data policy"))
+                    .with_hint("use one of: any, no-training, no-retention")
+            })?;
+        }
     }
     Ok(resolution)
 }
@@ -556,6 +573,7 @@ pub struct CompatSource {
     base_url: Option<String>,
     name: String,
     overrides: BTreeMap<String, String>,
+    data_policy: Option<String>,
 }
 
 impl CompatSource {
@@ -564,15 +582,22 @@ impl CompatSource {
     pub fn from_settings(settings: &Settings) -> Self {
         let provider = settings.provider.as_str().to_owned();
         let canonical = rune_net::compat::canonical_preset(&provider);
-        let (name, overrides) = settings
+        let (name, overrides, data_policy) = settings
             .provider_settings(&canonical)
-            .map(|(name, entry)| (name.to_owned(), entry.compat.clone()))
+            .map(|(name, entry)| {
+                (
+                    name.to_owned(),
+                    entry.compat.clone(),
+                    entry.data_policy.clone(),
+                )
+            })
             .unwrap_or_default();
         Self {
             provider,
             base_url: configured_base_url(settings),
             name,
             overrides,
+            data_policy,
         }
     }
 
@@ -591,11 +616,17 @@ impl CompatSource {
     ) {
         let resolution = rune_net::compat::explain(&self.provider, self.base_url.as_deref(), model);
         let mut adjusted = resolution.clone();
-        let chosen =
+        let mut chosen =
             match rune_net::compat::apply_overrides(&mut adjusted, &self.name, &self.overrides) {
                 Ok(()) => adjusted,
                 Err(_) => resolution,
             };
+        // A word that is not known asks for something, so it is not taken for
+        // permission.
+        if let Some(written) = &self.data_policy {
+            chosen.endpoint.data_policy =
+                DataPolicy::parse(written).unwrap_or(DataPolicy::NoRetention);
+        }
         (chosen.endpoint, chosen.model)
     }
 }

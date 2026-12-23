@@ -285,6 +285,10 @@ pub struct EndpointCompat {
     /// Whether an answer's schema is sent as `response_format`. Many servers
     /// cannot enforce one beside tools: they refuse it, or never call a tool.
     pub output_schema: bool,
+    /// Which upstream providers the user allows, by what they do with a request.
+    pub data_policy: DataPolicy,
+    /// How the endpoint is told so.
+    pub data_switch: DataSwitch,
 }
 
 impl Default for EndpointCompat {
@@ -312,8 +316,37 @@ impl Default for EndpointCompat {
             gateway_caching: GatewayCaching::None,
             billed_cost: false,
             output_schema: false,
+            data_policy: DataPolicy::Any,
+            data_switch: DataSwitch::None,
         }
     }
+}
+
+named_enum! {
+    /// What a gateway is asked to keep a request away from: upstream providers
+    /// that do more with it than answer.
+    DataPolicy {
+        /// Any upstream the gateway would choose.
+        Any => "any",
+        /// None that may train on it.
+        NoTraining => "no-training",
+        /// None that keeps it, nor any that may train on it.
+        NoRetention => "no-retention",
+    }
+}
+
+/// How a gateway is told a [`DataPolicy`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DataSwitch {
+    /// There is no way to tell it, or nobody behind it to choose from.
+    None,
+    /// In OpenRouter's `provider` object
+    /// (<https://openrouter.ai/docs/guides/routing/provider-selection>).
+    OpenRouter,
+    /// In Vercel's gateway options
+    /// (<https://vercel.com/docs/ai-gateway/security-and-compliance/zdr>).
+    Vercel,
 }
 
 /// The names of the endpoint settings, in declaration order.
@@ -607,6 +640,7 @@ fn openrouter(compat: &mut EndpointCompat) {
     compat.prompt_cache_key = true;
     compat.billed_cost = true;
     compat.output_schema = true;
+    compat.data_switch = DataSwitch::OpenRouter;
 }
 
 fn opencode(compat: &mut EndpointCompat) {
@@ -618,6 +652,7 @@ fn opencode(compat: &mut EndpointCompat) {
 fn vercel(compat: &mut EndpointCompat) {
     compat.gateway_caching = GatewayCaching::Vercel;
     compat.output_schema = true;
+    compat.data_switch = DataSwitch::Vercel;
 }
 
 fn anthropic_markers(compat: &mut EndpointCompat) {

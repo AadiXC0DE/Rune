@@ -1018,6 +1018,10 @@ pub struct ProviderEntry {
     /// key and the code travel unencrypted. No other address is meant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plain_http: Option<String>,
+    /// What the providers behind a gateway may do with a request: `any`,
+    /// `no-training` or `no-retention`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_policy: Option<String>,
 }
 
 /// The resolved settings of one provider.
@@ -1031,6 +1035,8 @@ pub struct ProviderSettings {
     pub headers: Vec<(String, String)>,
     /// The private address that may be reached over plain HTTP.
     pub plain_http: Option<String>,
+    /// What the providers behind a gateway may do with a request, as written.
+    pub data_policy: Option<String>,
 }
 
 /// A diagnostic produced while loading configuration.
@@ -3359,6 +3365,13 @@ fn apply_providers(
                 .entry(name.clone())
                 .or_default()
                 .plain_http = Some(address.trim().to_ascii_lowercase());
+        }
+        if let Some(policy) = &entry.data_policy {
+            settings
+                .providers
+                .entry(name.clone())
+                .or_default()
+                .data_policy = Some(policy.trim().to_owned());
         }
         if let Some(headers) = &entry.headers {
             apply_provider_headers(settings, name, headers, layer);

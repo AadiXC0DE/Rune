@@ -18,7 +18,7 @@ use rune_core::budget::BudgetSet;
 use rune_core::config::{Effort, Settings};
 use rune_core::error::Result;
 use rune_core::paths::Paths;
-use rune_net::compat::ModelTraits;
+use rune_net::compat::{EndpointCompat, ModelTraits};
 use rune_net::error::FailureKind;
 use rune_net::error::NetError;
 use rune_net::message::Message;
@@ -746,13 +746,14 @@ fn configure(
 
     let dialect = crate::provider_setup::dialect_for(&settings.provider);
     // The reviewer's own model decides, which may not be the session's.
-    let (_, traits) =
-        rune_net::compat::resolve(settings.provider.as_str(), Some(&base_url), kind.model());
+    let (compat, traits) =
+        crate::provider_setup::CompatSource::from_settings(settings).resolve(kind.model());
     let effort = rune_agent::compaction::lowest_effort(traits.efforts, dialect.as_ref());
 
     Ok(Some(ModelReviewer {
         model: kind.model().to_owned(),
         effort,
+        compat,
         traits,
         usage,
         dialect,
@@ -788,6 +789,8 @@ fn vendor_review_model(provider: &str, base_url: &str) -> Option<&'static str> {
 struct ModelReviewer {
     model: String,
     effort: Effort,
+    /// How requests to the endpoint are shaped.
+    compat: EndpointCompat,
     /// How the reviewing model takes its effort setting.
     traits: ModelTraits,
     /// Where each request's usage is left for the session to count.
@@ -872,6 +875,7 @@ impl ModelReviewer {
         plan.messages = vec![Message::user(render_request(request))];
         plan.max_output_tokens = Some(200);
         plan.effort = self.effort;
+        plan.compat = self.compat;
         plan.traits = self.traits;
         plan.cache_markers = MarkerPolicy::None;
 
@@ -1753,6 +1757,7 @@ arguments: {"action":"run","command":"rm -rf build"}
         let reviewer = ModelReviewer {
             model: "review/test".to_owned(),
             effort: Effort::Auto,
+            compat: EndpointCompat::default(),
             traits: ModelTraits::default(),
             usage: usage.clone(),
             dialect: Box::new(rune_net::anthropic::Anthropic),
@@ -1809,6 +1814,7 @@ arguments: {"action":"run","command":"rm -rf build"}
         let reviewer = |base: &str| ModelReviewer {
             model: "review/test".to_owned(),
             effort: Effort::Auto,
+            compat: EndpointCompat::default(),
             traits: ModelTraits::default(),
             usage: HelperUsage::default(),
             dialect: Box::new(rune_net::chat_completions::ChatCompletions),
@@ -1843,6 +1849,7 @@ arguments: {"action":"run","command":"rm -rf build"}
         let reviewer = ModelReviewer {
             model: "review/test".to_owned(),
             effort: Effort::Auto,
+            compat: EndpointCompat::default(),
             traits: ModelTraits::default(),
             usage: HelperUsage::default(),
             dialect: Box::new(rune_net::chat_completions::ChatCompletions),
@@ -1868,6 +1875,7 @@ arguments: {"action":"run","command":"rm -rf build"}
         let reviewer = ModelReviewer {
             model: "review/test".to_owned(),
             effort: Effort::Auto,
+            compat: EndpointCompat::default(),
             traits: ModelTraits::default(),
             usage: HelperUsage::default(),
             dialect: Box::new(rune_net::chat_completions::ChatCompletions),

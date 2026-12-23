@@ -8,6 +8,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 #### Providers and models
 
+- `data_policy = "no-retention"` or `"no-training"` under `[providers.openrouter]` or
+  `[providers.vercel]` keeps every request, those of reviews, summaries and subagents too,
+  with providers behind the gateway that do not keep it or do not train on it. Where nobody
+  can be asked for that, it is refused rather than ignored.
 - Continue with ChatGPT: with a Plus or Pro plan you can use Rune without an API key.
   Choose `chatgpt` in the list, sign in in the browser, and the session goes on. It works
   over SSH too, with the command that forwards the port. The plan covers the requests, so
@@ -507,6 +511,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 #### Connecting
 
+- The safety reviewer of `auto` mode and the image model were asked in the plain request
+  format, whatever the endpoint takes and whatever `[providers.<name>.compat]` says. At an
+  endpoint that refuses it no command could be reviewed, so all of them were held.
 - `rune auth` lists every connection, not only the one in use, and `rune auth logout NAME`
   removes the key of any of them. `--json` has the others in `also_connected`.
 - `rune --provider openai ask "..."` without a model named said that none is selected. It

@@ -56,6 +56,10 @@ hosts (`open.bigmodel.cn`, `api.moonshot.cn`, `dashscope.aliyuncs.com`,
 `dashscope-intl.aliyuncs.com`) to adjust the request format when you set one as `base_url`; it never
 contacts them otherwise.
 
+Behind `openrouter` and `vercel` stand many providers. `data_policy = "no-retention"` or
+`"no-training"` under `[providers.openrouter]` or `[providers.vercel]` asks the gateway to use only
+those that do not keep, or do not train on, what they are sent.
+
 What the provider receives: the system prompt, the conversation, every tool result the model reads
 (file contents, command output, fetched pages), images you attach or ask the `vision` tool to read,
 and your key in a request header. The active key, and the credential variables withheld from

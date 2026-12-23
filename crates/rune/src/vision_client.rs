@@ -6,7 +6,7 @@ use std::sync::Arc;
 use rune_core::config::{Effort, Provider as ProviderKind, Settings};
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::Paths;
-use rune_net::compat::ModelTraits;
+use rune_net::compat::{EndpointCompat, ModelTraits};
 use rune_net::message::Message;
 use rune_net::provider::{MarkerPolicy, Provider, RequestPlan, ToolChoice};
 use rune_net::stream::{FinishReason, StreamReducer, Usage};
@@ -27,6 +27,8 @@ struct NetworkVision {
     endpoint: Endpoint,
     model: String,
     effort: Effort,
+    /// How requests to the endpoint are shaped.
+    compat: EndpointCompat,
     /// How the image model takes its effort setting.
     traits: ModelTraits,
     /// Where each request's usage is left, when the host counts it.
@@ -55,15 +57,15 @@ pub fn backend(
         ));
     }
     let endpoint = crate::provider_setup::configured_endpoint(settings, paths)?;
-    let base_url = crate::provider_setup::configured_base_url(settings);
-    let (_, traits) =
-        rune_net::compat::resolve(settings.provider.as_str(), base_url.as_deref(), model);
+    let (compat, traits) =
+        crate::provider_setup::CompatSource::from_settings(settings).resolve(model);
     let dialect = crate::provider_setup::dialect_for(&settings.provider);
     Ok(Some(Arc::new(NetworkVision {
         kind: settings.provider.clone(),
         endpoint,
         model: model.to_owned(),
         effort: rune_agent::compaction::lowest_effort(traits.efforts, dialect.as_ref()),
+        compat,
         traits,
         usage,
         timeouts: RequestTimeouts::from_settings(
@@ -117,6 +119,7 @@ impl VisionBackend for NetworkVision {
             plan.provider_order.clone_from(&self.provider_order);
             plan.provider_strict = self.provider_strict;
             plan.effort = self.effort;
+            plan.compat = self.compat;
             plan.traits = self.traits;
             plan.max_output_tokens = Some(IMAGE_OUTPUT_TOKENS);
             plan.cache_markers = MarkerPolicy::None;

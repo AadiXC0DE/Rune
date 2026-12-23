@@ -1416,6 +1416,28 @@ set there replaces a header the provider requires under the same name:
 "X-Title" = "my-tool"
 ```
 
+Behind OpenRouter and the Vercel AI Gateway stand many providers, and some of them keep what
+they are sent or train on it. `data_policy` limits every request of Rune to those that do
+not, including the ones for reviews, summaries, images and subagents:
+
+```toml
+[providers.openrouter]
+data_policy = "no-retention"
+```
+
+| Value | OpenRouter is sent | Vercel is sent |
+| --- | --- | --- |
+| `any` (default) | nothing | nothing |
+| `no-training` | `data_collection: "deny"` | `disallowPromptTraining` |
+| `no-retention` | that and `zdr: true` | that and `zeroDataRetention` |
+
+Rune asks; the gateway decides who qualifies, by what the providers told it. OpenRouter still
+counts providers that keep requests only to look for abuse, unless its own privacy settings
+say "ZDR only". Vercel wants a paid account for `no-retention`, and your own provider keys
+stored there follow your own contracts. A model that no such provider serves fails with the gateway's
+message. At a provider that serves its own models there is nothing to choose: its terms
+apply, and `data_policy` in its table is refused rather than ignored.
+
 Model requests go through the proxy in `HTTPS_PROXY`, `ALL_PROXY` or
 `HTTP_PROXY` (first set wins), except for hosts in `NO_PROXY`, loopback addresses
 and a private address reached over plain HTTP. `SSL_CERT_FILE` names extra certificate authorities, trusted for
