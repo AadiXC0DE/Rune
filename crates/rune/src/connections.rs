@@ -183,35 +183,38 @@ impl Connections {
         names
             .into_iter()
             .filter(|name| *name != current)
-            .filter_map(|name| {
-                let known = self
-                    .providers
-                    .get(&name)
-                    .filter(|known| !known.for_one_run)
-                    .cloned()
-                    .unwrap_or_default();
-                let base_url = known
-                    .base_url
-                    .or_else(|| rune_net::providers::base_url(&name).map(str::to_owned))?;
-                let mut target = crate::connect_flow::target_settings(settings, &name, &base_url);
-                target.api_key_env = known.api_key_env;
-                target.anonymous |= known.anonymous;
-                target.model = rune_core::config::configured_model(
-                    &target.configured_models,
-                    &target.provider,
-                )
+            .filter_map(|name| self.usable(settings, paths, &name))
+            .collect()
+    }
+
+    /// The settings of another provider, when its address is known and its key,
+    /// or the sign-in it takes instead, is there.
+    #[must_use]
+    pub fn usable(&self, settings: &Settings, paths: &Paths, name: &str) -> Option<Settings> {
+        let known = self
+            .providers
+            .get(name)
+            .filter(|known| !known.for_one_run)
+            .cloned()
+            .unwrap_or_default();
+        let base_url = known
+            .base_url
+            .or_else(|| rune_net::providers::base_url(name).map(str::to_owned))?;
+        let mut target = crate::connect_flow::target_settings(settings, name, &base_url);
+        target.api_key_env = known.api_key_env;
+        target.anonymous |= known.anonymous;
+        target.model =
+            rune_core::config::configured_model(&target.configured_models, &target.provider)
                 .map(|model| model.id().to_owned())
                 .unwrap_or_default();
-                target.context_window = None;
-                if crate::chatgpt::signs_in(&name) {
-                    return crate::chatgpt::account::is_signed_in(paths).then_some(target);
-                }
-                let usable = target.anonymous
-                    || rune_net::auth::resolve(paths, &name, target.api_key_env.as_deref())
-                        .is_ok_and(|credential| credential.is_some());
-                usable.then_some(target)
-            })
-            .collect()
+        target.context_window = None;
+        if crate::chatgpt::signs_in(name) {
+            return crate::chatgpt::account::is_signed_in(paths).then_some(target);
+        }
+        let usable = target.anonymous
+            || rune_net::auth::resolve(paths, name, target.api_key_env.as_deref())
+                .is_ok_and(|credential| credential.is_some());
+        usable.then_some(target)
     }
 }
 

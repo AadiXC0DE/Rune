@@ -52,6 +52,7 @@ mod mcp;
 mod mcp_edit;
 mod mcp_oauth;
 mod model_limits;
+mod other_provider;
 mod output_schema;
 mod overview;
 mod parts;

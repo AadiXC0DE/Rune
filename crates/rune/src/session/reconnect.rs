@@ -12,14 +12,17 @@ use rune_core::config::{Effort, Settings};
 use rune_core::error::Result;
 use rune_core::paths::Paths;
 use rune_net::catalog::ModelMetadata;
+use rune_net::provider::Provider;
 use rune_tools::contract::ExecutionContext;
 
-use super::models::{known_vision, lock_model};
+use super::models::lock_model;
 use super::screen::{LockedSink, flush_lines};
 use super::text::error_note;
-use super::{Live, SessionConfig, SessionHost, Standing, assemble, connection, lock_value};
+use super::{Live, SessionConfig, SessionHost, Standing, assemble, lock_value};
+use crate::model_limits::ModelLimits;
+use crate::other_provider::Connection;
 use crate::parts::{self, Parts};
-use crate::provider_setup::{self, Selection};
+use crate::provider_setup::Selection;
 
 /// Where a request to connect led.
 pub(super) enum After {
@@ -34,8 +37,10 @@ pub(super) enum After {
 /// A connection a session can move to.
 pub(super) struct Destination {
     config: SessionConfig,
-    /// The model as the provider listed it.
-    listed: Option<ModelMetadata>,
+    dialect: Box<dyn Provider>,
+    limits: ModelLimits,
+    /// Whether the model takes images, when the provider said.
+    vision: Option<bool>,
     /// What to say on arrival.
     lines: Vec<String>,
 }
@@ -62,7 +67,7 @@ pub(super) fn move_to(
     host: &SessionHost,
     config: &Standing,
     chosen: &Selection,
-    listed: Option<ModelMetadata>,
+    listed: Option<&ModelMetadata>,
     effort: Option<Effort>,
     lines: Vec<String>,
 ) -> After {
@@ -78,7 +83,7 @@ pub(super) fn destination(
     host: &SessionHost,
     config: &Standing,
     chosen: &Selection,
-    listed: Option<ModelMetadata>,
+    listed: Option<&ModelMetadata>,
     effort: Option<Effort>,
     lines: Vec<String>,
 ) -> Result<Destination> {
@@ -110,7 +115,13 @@ pub(super) fn destination(
         hooks: host.hooks.clone(),
         client: lock_value(&host.mcp_panel).client(),
     };
-    let endpoint = connection(&settings, &config.paths)?;
+    let Connection {
+        settings,
+        endpoint,
+        dialect,
+        limits,
+        vision,
+    } = Connection::open(settings, &config.paths, listed)?;
     let mut next = assemble(
         &settings,
         &config.paths,
@@ -121,7 +132,9 @@ pub(super) fn destination(
     lines.append(&mut next.parts.notices);
     Ok(Destination {
         config: next,
-        listed,
+        dialect,
+        limits,
+        vision,
         lines,
     })
 }
@@ -157,7 +170,9 @@ pub(super) fn arrive(live: &mut Live, to: Destination) -> Result<()> {
 
     let Destination {
         config: next,
-        listed,
+        dialect,
+        limits,
+        vision,
         lines,
     } = to;
     let host = &mut live.host;
@@ -200,7 +215,7 @@ pub(super) fn arrive(live: &mut Live, to: Destination) -> Result<()> {
     let left = std::mem::replace(&mut *lock_value(&host.endpoint), endpoint);
     rune_net::redact::remember_secret(&left.credential);
     host.dialect = Box::new(crate::attachments::SharedImages {
-        dialect: provider_setup::dialect_for(&settings.provider),
+        dialect,
         data: Arc::clone(&host.images),
     });
     host.compat = compat;
@@ -223,19 +238,13 @@ pub(super) fn arrive(live: &mut Live, to: Destination) -> Result<()> {
 
     let model = settings.model.clone();
     let paths = &live.config.paths;
-    let limits = crate::model_limits::resolve(&settings, paths, &model, listed.as_ref());
     host.meter
         .limit
         .store(limits.context_window.unwrap_or_default(), Ordering::Relaxed);
     host.output_limit
         .store(limits.max_output.unwrap_or_default(), Ordering::Relaxed);
-    *lock_value(&host.model_vision) = known_vision(listed.as_ref());
-    host.vision.store(
-        listed
-            .as_ref()
-            .is_some_and(|listed| listed.capabilities.vision),
-        Ordering::Relaxed,
-    );
+    *lock_value(&host.model_vision) = vision;
+    host.vision.store(vision == Some(true), Ordering::Relaxed);
     model.clone_into(&mut lock_model(&host.model));
     // The model key steps through models this provider serves.
     *lock_value(&host.recent_models) = vec![model];

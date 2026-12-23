@@ -842,23 +842,10 @@ pub fn prepare(
     workspace: &Utf8Path,
     resume: Option<SessionId>,
 ) -> Result<SessionConfig> {
-    let endpoint = connection(settings, paths)?;
+    let endpoint = crate::other_provider::endpoint(settings, paths)?;
     let mut config = assemble(settings, paths, workspace, endpoint, None)?;
     config.resume = resume;
     Ok(config)
-}
-
-/// Finds the endpoint of the settings, which a session with a terminal can do
-/// without a model.
-///
-/// It can ask for one before its first turn, which is what makes `rune` alone
-/// work on a connection that was made without naming a model. The refusal still
-/// happens for a caller that cannot be asked, because a turn sent with an
-/// empty identifier fails at the endpoint with nothing to act on.
-fn connection(settings: &Settings, paths: &Paths) -> Result<Endpoint> {
-    settings.require_provider()?;
-    crate::provider_setup::validate_controls(settings)?;
-    crate::provider_setup::configured_endpoint(settings, paths)
 }
 
 /// Builds a session around an endpoint: a new one, or one that `moved` there.

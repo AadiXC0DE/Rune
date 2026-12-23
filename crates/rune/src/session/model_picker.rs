@@ -507,7 +507,7 @@ pub(super) fn choose(
         config,
         &target.settings,
         &id,
-        entry,
+        entry.as_ref(),
         chosen.effort,
     )))
 }
@@ -786,7 +786,7 @@ fn go_elsewhere(
     config: &Standing,
     target: &Settings,
     id: &str,
-    entry: Option<ModelMetadata>,
+    entry: Option<&ModelMetadata>,
     effort: Option<Effort>,
 ) -> After {
     let selection = crate::connect_flow::selection(target, Some(id.to_owned()));
@@ -856,7 +856,7 @@ pub(super) fn named_elsewhere(host: &SessionHost, config: &Standing, model: &str
         config,
         &target,
         model,
-        Some(entry),
+        Some(&entry),
         None,
     ))
 }

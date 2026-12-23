@@ -878,7 +878,7 @@ pub(super) fn connect(
         lines.extend(crate::chatgpt::in_use_lines(&config.paths));
     }
     let chosen = connect_flow::selection(&target, Some(model));
-    Ok(move_to(host, config, &chosen, listed, None, lines))
+    Ok(move_to(host, config, &chosen, listed.as_ref(), None, lines))
 }
 
 /// A key and what the provider said to it, or why to go back to the card.
@@ -1091,7 +1091,7 @@ pub(super) fn connect_by_number(
         connected.model.as_deref().unwrap_or(NO_MODEL)
     );
     let chosen = connect_flow::selection(&target, connected.model);
-    move_to(host, config, &chosen, listed, None, vec![line])
+    move_to(host, config, &chosen, listed.as_ref(), None, vec![line])
 }
 
 /// What a session that reads lines says when no provider was connected.

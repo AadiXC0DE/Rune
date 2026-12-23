@@ -10,6 +10,7 @@ use rune_core::paths::Paths;
 
 use super::screen::{LockedSink, flush_lines};
 use super::{SessionHost, lock_value, setup};
+pub(super) use crate::other_provider::known_vision;
 
 /// Runs one turn on a model other than the session's, restoring it on drop.
 ///
@@ -398,15 +399,6 @@ const RECENT_MODELS: usize = 3;
 ///
 /// Shorter than the command line's wait, because a user is watching the list.
 pub(super) const MODEL_PICKER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// Whether a model takes images, when its catalog entry says: an entry that
-/// only names the model leaves every capability at its unknown default.
-pub(super) fn known_vision(model: Option<&rune_net::catalog::ModelMetadata>) -> Option<bool> {
-    model
-        .map(|model| model.capabilities)
-        .filter(|capabilities| *capabilities != rune_net::catalog::Capabilities::unknown())
-        .map(|capabilities| capabilities.vision)
-}
 
 #[cfg(test)]
 mod tests {
