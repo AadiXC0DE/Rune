@@ -754,6 +754,14 @@ def run_suite(args, modules, adapters, fail):
                     print("run.py: --resume needs the same %s as the recorded run (%s)" % (word, recorded[name]),
                           file=sys.stderr)
                     return 2, args.out
+            if recorded.get("dry_run", args.dry_run) != args.dry_run:
+                print("run.py: a dry run and a paid one do not go into the same folder", file=sys.stderr)
+                return 2, args.out
+        elif args.out and (Path(args.out) / "results.jsonl").exists():
+            # Its rows would be counted with the ones already there.
+            print("run.py: %s holds a round already; go on with it with --resume, or name another folder"
+                  % args.out, file=sys.stderr)
+            return 2, args.out
         price = meter.lookup_model(meter.load_prices(args.prices), args.model)
         if price is None:
             fail("there is no price for %s in %s; add it from the vendor's page, with its address and "

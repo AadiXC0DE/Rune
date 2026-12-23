@@ -403,6 +403,18 @@ class RunnerCase(KitCase):
         self.assertEqual(rows[-1]["trial"], 2)
         self.assertEqual(len([l for l in proc.stdout.splitlines() if l.startswith("oracle ")]), 1)
 
+    def test_a_round_does_not_mix_with_one_already_in_the_folder(self):
+        _, rows, _ = self.do_run("oracle", extra=["--only", "value-file"])
+        self.assertEqual(len(rows), 1)
+        proc, rows, _ = self.do_run("oracle", extra=["--only", "value-file"])
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("holds a round already", proc.stderr)
+        self.assertEqual(len(rows), 1)
+        proc, rows, _ = self.do_run("oracle", extra=["--only", "value-file", "--resume", "--dry-run"])
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("do not go into the same folder", proc.stderr)
+        self.assertEqual(len(rows), 1)
+
     def test_resume_with_another_model_is_refused(self):
         self.do_run("oracle", extra=["--only", "value-file"])
         out = self.dir / "out"
