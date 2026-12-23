@@ -295,7 +295,11 @@ all of them:
   own key.
 - When a conversation has started, the list says that another model has to read all of
   it again, and how large it is. A model of another provider continues the same
-  conversation there. Reasoning the earlier model wrote is not sent to it.
+  conversation there. Reasoning the earlier model wrote is not sent to it. When the
+  conversation is longer than the new model can read, the earlier model summarizes it
+  first, with your next message.
+- `review_model`, `compaction_model` and `vision_model` are used where the provider is
+  known to serve them. After a move, one it did not list is set aside and named.
 - The choice applies at once and is saved, per provider, for the next session.
 - The last row adds a provider.
 

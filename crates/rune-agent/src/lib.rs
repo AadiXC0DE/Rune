@@ -4,6 +4,7 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used, clippy::panic))]
 
 pub mod compaction;
+pub mod earlier;
 pub mod history;
 pub mod ledger;
 pub mod prune;

@@ -1,0 +1,225 @@
+//! A conversation goes on when another model is chosen, of another provider
+//! too, and fits what that model can read.
+
+#![allow(clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+
+mod support;
+use support::CommandExt as _;
+
+use std::io::Write as _;
+use std::process::{Command, Stdio};
+
+use rune_testkit::routes::{Asked, Reply, RouteServer};
+use serde_json::{Value, json};
+
+/// Bytes a request to the small model may have: its window is 20,000 tokens.
+const SMALL_BYTES: usize = 80_000;
+
+const SUMMARY: &str = "## Goal\n- read the files\n## Constraints\n- none\n## Decisions\n- none\n## State\n### Done\n- read six files\n### In progress\n- none\n### Blocked\n- none\n## Next steps\n- answer\n## Files that matter\n- f1.txt\n## Facts to keep\n- SUMMARY OF THE LARGE MODEL";
+
+fn is_summary(asked: &Asked) -> bool {
+    asked
+        .body
+        .contains("Reply with text only and call no tools")
+}
+
+/// A server that reads `files` files one after the other in the first turn and
+/// answers every other prompt at once.
+fn server(files: usize) -> RouteServer {
+    RouteServer::start(move |asked| {
+        let usage = json!({});
+        if asked.path != "/v1/chat/completions" {
+            return Reply::missing();
+        }
+        if is_summary(asked) {
+            return Reply::chat(&[SUMMARY], &usage);
+        }
+        let read = asked.body.matches("\"role\":\"tool\"").count();
+        if read >= files || asked.body.contains("conversation-checkpoint") {
+            return Reply::chat(&["Answered."], &usage);
+        }
+        Reply::events(&[
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+                "index":0,"id":format!("c{read}"),"type":"function",
+                "function":{"name":"read_file","arguments":format!(r#"{{"path":"f{read}.txt"}}"#)}
+            }]}}]}),
+            json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+        ])
+    })
+}
+
+fn chats(server: &RouteServer) -> Vec<Asked> {
+    server
+        .asked()
+        .into_iter()
+        .filter(|asked| asked.path == "/v1/chat/completions")
+        .collect()
+}
+
+/// A profile connected to two providers: `first`, in use, with the model
+/// `large`, and `second` with `small`.
+struct Home {
+    root: tempfile::TempDir,
+}
+
+impl Home {
+    fn new(first: &RouteServer, second: &RouteServer, more: &str) -> Self {
+        let root = tempfile::tempdir().expect("temporary directory");
+        let state = camino::Utf8PathBuf::from_path_buf(root.path().join("state")).expect("utf8");
+        std::fs::create_dir(root.path().join("project")).expect("project");
+        for index in 0..6 {
+            std::fs::write(
+                root.path().join(format!("project/f{index}.txt")),
+                format!("some words of file {index} to read\n").repeat(500),
+            )
+            .expect("file");
+        }
+        let provider = |server: &RouteServer, model: &str, window: u64| {
+            json!({
+                "base_url": format!("{}/v1", server.address()),
+                "anonymous": true,
+                "models": [{"id": model, "context_window": window}],
+            })
+        };
+        let known = json!({"version": 1, "providers": {
+            "first": provider(first, "large", 200_000),
+            "second": provider(second, "small", 20_000),
+        }});
+        rune_core::paths::create_dir_private(&state).expect("state");
+        rune_core::paths::write_private(&state.join("connections.json"), &known.to_string())
+            .expect("connections");
+        std::fs::write(
+            root.path().join("config.toml"),
+            format!(
+                "provider = 'first'\nbase_url = '{}/v1'\nanonymous = true\n{more}\n\
+                 [models.first]\nid = 'large'\ncontext_window = 200000\n\
+                 [models.second]\nid = 'small'\ncontext_window = 20000\n",
+                first.address()
+            ),
+        )
+        .expect("configuration");
+        Self { root }
+    }
+
+    fn command(&self) -> Command {
+        let root = self.root.path();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rune"));
+        command
+            .isolated_env()
+            .with_external_programs()
+            .env("HOME", root)
+            .env("RUNE_HOME", root.join("state"))
+            .env("RUNE_CONFIG", root.join("config.toml"))
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("RUNE_ALLOW_UNSANDBOXED", "1")
+            .current_dir(root.join("project"));
+        command
+    }
+
+    /// Types these lines into a session and returns what it showed.
+    fn session(&self, lines: &str) -> String {
+        let mut child = self
+            .command()
+            .arg("--accessible")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("rune");
+        child
+            .stdin
+            .take()
+            .expect("input")
+            .write_all(lines.as_bytes())
+            .expect("typed");
+        let output = child.wait_with_output().expect("output");
+        [output.stdout, output.stderr]
+            .map(|shown| String::from_utf8_lossy(&shown).into_owned())
+            .concat()
+    }
+}
+
+fn model(asked: &Asked) -> Value {
+    asked.json()["model"].clone()
+}
+
+#[test]
+fn a_session_shortens_the_conversation_before_a_smaller_model_reads_it() {
+    let (first, second) = (server(6), server(6));
+    let home = Home::new(&first, &second, "");
+    let shown = home.session("read the files\n/model small\ngo on\n/quit\n");
+    let summaries: Vec<Asked> = chats(&first).into_iter().filter(is_summary).collect();
+    assert_eq!(summaries.len(), 1, "{shown}");
+    assert_eq!(model(&summaries[0]), "large");
+    let there = chats(&second);
+    assert_eq!(there.len(), 1, "{shown}");
+    assert_eq!(model(&there[0]), "small");
+    assert!(there[0].body.len() < SMALL_BYTES, "{}", there[0].body.len());
+    assert!(
+        there[0].body.contains("SUMMARY OF THE LARGE MODEL"),
+        "{}",
+        there[0].body
+    );
+}
+
+#[test]
+fn a_conversation_that_fits_moves_as_it_is() {
+    let (first, second) = (server(1), server(1));
+    let home = Home::new(&first, &second, "");
+    let shown = home.session("read the file\n/model small\ngo on\n/quit\n");
+    assert!(!chats(&first).iter().any(is_summary), "{shown}");
+    let there = chats(&second);
+    assert_eq!(there.len(), 1, "{shown}");
+    assert!(there[0].body.contains("some words of file 0"));
+}
+
+#[test]
+fn helper_models_of_the_provider_left_behind_are_not_asked_of_the_next() {
+    let first = server(0);
+    let second = RouteServer::start(|asked| {
+        let reply = |text: &str| Reply::chat(&[text], &json!({}));
+        if asked.path != "/v1/chat/completions" {
+            return Reply::missing();
+        }
+        if !asked.body.contains("\"tools\"") {
+            return reply("clear");
+        }
+        if asked.body.contains("\"role\":\"tool\"") {
+            return reply("Done.");
+        }
+        Reply::events(&[
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+                "index":0,"id":"c","type":"function",
+                "function":{"name":"shell","arguments":r#"{"action":"run","command":"echo x >> f0.txt"}"#}
+            }]}}]}),
+            json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+        ])
+    });
+    let home = Home::new(
+        &first,
+        &second,
+        "review_model = 'large'\ncompaction_model = 'large'",
+    );
+    let shown = home.session("/model small\nadd a mark\n/quit\n");
+    assert!(
+        shown.contains("review_model large is not known to be served by second"),
+        "{shown}"
+    );
+    let asked = chats(&second);
+    assert!(
+        asked.iter().any(|asked| !asked.body.contains("\"tools\"")),
+        "nothing was reviewed: {shown}"
+    );
+    assert!(asked.iter().all(|asked| model(asked) == "small"), "{shown}");
+    // The next session starts on the second provider, and says so again.
+    let shown = home.session("add a mark\n/quit\n");
+    assert!(
+        shown.contains("review_model large is not known to be served by second"),
+        "{shown}"
+    );
+    assert!(
+        chats(&second).iter().all(|asked| model(asked) == "small"),
+        "{shown}"
+    );
+}

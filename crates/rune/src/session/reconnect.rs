@@ -74,6 +74,12 @@ pub(super) fn destination(
         Some(reload) => reload(chosen)?,
         None => reload_from_files(&config.paths, &config.workspace, chosen),
     };
+    let mut lines = lines;
+    lines.extend(crate::connections::keep_served_helpers(
+        &mut settings,
+        &config.paths,
+        true,
+    ));
     settings.permission_mode = host.mode();
     settings.shell_network = host.network.load(std::sync::atomic::Ordering::Relaxed);
     settings
@@ -161,6 +167,7 @@ pub(super) fn arrive(live: &mut Live, to: Destination) -> Result<()> {
         lines,
     } = to;
     let host = &mut live.host;
+    host.leave_model();
     let settings = next.settings;
     let mut registry = next.registry;
     // The shell holds the commands still running.

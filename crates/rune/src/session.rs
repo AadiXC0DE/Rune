@@ -785,6 +785,9 @@ struct SessionHost {
     warm_interval: std::time::Duration,
     /// Model a custom command chose for the next prompt only.
     pending_model: Mutex<Option<String>>,
+    /// The model that held the conversation until another was chosen, until the
+    /// next request: it shortens a conversation the new one cannot hold.
+    earlier: Mutex<Option<rune_agent::earlier::Earlier>>,
     /// Custom commands whose ignored directives were already reported.
     ignored_reported: Mutex<std::collections::BTreeSet<String>>,
     /// The agent profile in force; its allow list filters the advertised tools.
@@ -1137,6 +1140,9 @@ impl Host for SessionHost {
             },
             rune_agent::compaction::ServedWindow::to_fit,
         );
+        if let Some(earlier) = lock_value(&self.earlier).take() {
+            rune_agent::earlier::make_room(history, plan, self, client, window, &earlier)?;
+        }
         if let Some(done) = rune_agent::compaction::auto_compact(
             history, plan, self, client, window,
         )
@@ -2399,6 +2405,7 @@ impl SessionHost {
     /// is, and a window invented for a model nothing describes would be a guess
     /// presented as a fact.
     fn set_model(&self, model: &str, context_window: Option<u64>, output: Option<u64>) {
+        self.leave_model();
         let overlay = self.overlay_id();
         {
             let mut current = lock_model(&self.model);
@@ -2436,6 +2443,28 @@ impl SessionHost {
             output.unwrap_or_default(),
             std::sync::atomic::Ordering::Relaxed,
         );
+    }
+
+    /// Remembers the model in use, which another is about to replace. Of several
+    /// chosen in a row, the one that held the conversation is kept.
+    fn leave_model(&self) {
+        let model = self.model_name();
+        // Nothing was sent yet, so nothing has to fit.
+        if model.is_empty() || self.context_used.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            return;
+        }
+        lock_value(&self.earlier).get_or_insert_with(|| rune_agent::earlier::Earlier {
+            dialect: Box::new(crate::attachments::SharedImages {
+                dialect: crate::provider_setup::dialect_for(&self.permission_settings.provider),
+                data: Arc::clone(&self.images),
+            }),
+            endpoint: lock_value(&self.endpoint).clone(),
+            effort: self.effective_effort().1,
+            compat: self.compat.resolve(&model),
+            context_window: self.context_window().filter(|window| *window > 0),
+            max_output: self.max_output_tokens(),
+            model,
+        });
     }
 
     /// Returns the theme the interface is drawn with.
@@ -5197,6 +5226,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         warming: Arc::default(),
         warm_interval: crate::cache_warming::WARM_INTERVAL,
         pending_model: Mutex::new(None),
+        earlier: Mutex::new(None),
         ignored_reported: Mutex::new(std::collections::BTreeSet::new()),
         agent: Mutex::new(config.settings.agent.clone()),
         frozen_agent: Mutex::new(
@@ -16786,7 +16816,11 @@ pub fn prepare(
     crate::provider_setup::validate_controls(settings)?;
 
     let endpoint = crate::provider_setup::configured_endpoint(settings, paths)?;
-    assemble(settings, paths, workspace, resume, endpoint)
+    let mut settings = settings.clone();
+    let left_behind = crate::connections::keep_served_helpers(&mut settings, paths, false);
+    let mut config = assemble(&settings, paths, workspace, resume, endpoint)?;
+    config.command_tool_notices.extend(left_behind);
+    Ok(config)
 }
 
 /// Builds the tools, rules and catalog a session runs with around an endpoint.
@@ -28754,6 +28788,7 @@ mod tests {
             warming: Arc::default(),
             warm_interval: std::time::Duration::from_millis(50),
             pending_model: Mutex::new(None),
+            earlier: Mutex::new(None),
             ignored_reported: Mutex::new(std::collections::BTreeSet::new()),
             agent: Mutex::new(None),
             frozen_agent: Mutex::new(None),

@@ -131,6 +131,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
   release build uses. The size on the site is now that of the binary people download,
   written there by the build that measured it, and each release lists the size of
   every binary.
+- Choosing a model whose window is smaller than the conversation, of another provider too,
+  shortens the conversation first, with the model that held it until then. The new model
+  used to summarize what was left once it had been cut to fit.
 - A word that is not a command is answered with the nearest one, or with what does
   the job: `rune aks hi` suggests `rune ask`, and `rune undo` says how to go back.
   It is never sent to a model. A misspelled flag is answered the same way.
@@ -201,6 +204,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - Rewinding with the files works for a message whose turn changed no file, too.
 - Two quick presses of Escape are two presses again when a slow link or a busy machine
   delivers them together, so rewinding and interrupting no longer need another try.
+- After a session moved to another provider, `review_model`, `compaction_model` and
+  `vision_model` still named models of the one it left, and each request to them failed.
+  One the new provider is not known to serve is set aside, and Rune says so.
 - An editor session uses the settings, permission rules and command tools of its own
   folder. It used those of the folder the editor had started Rune in.
 - In an editor session an image a tool reads or an MCP server returns is shown to a model

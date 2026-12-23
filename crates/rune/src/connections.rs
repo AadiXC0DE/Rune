@@ -135,6 +135,53 @@ impl Connections {
     }
 }
 
+/// Takes the reviewer's, the summarizer's and the image model out of the settings
+/// when their provider does not serve them, and returns a line for each, to tell
+/// the user.
+///
+/// They are named once, for the provider in use then, and stay in the file when
+/// the user moves on: elsewhere each request to one would fail. After a move
+/// (`moved`) one goes unless the provider listed it. Otherwise it goes only when
+/// another provider listed it and this one, asked as well, did not: a model the
+/// user wrote for this provider may be missing from its list.
+pub fn keep_served_helpers(settings: &mut Settings, paths: &Paths, moved: bool) -> Vec<String> {
+    let provider = provider_key(&settings.provider);
+    let known = Connections::load(paths);
+    let lists =
+        |name: &str, model: &str| known.models(name).iter().any(|listed| listed.id == model);
+    let foreign = |model: &str| {
+        !lists(&provider, model)
+            && (moved
+                || (!known.models(&provider).is_empty()
+                    && known.providers.keys().any(|name| lists(name, model))))
+    };
+    let mut lines = Vec::new();
+    for (key, value, instead) in [
+        (
+            "review_model",
+            &mut settings.review_model,
+            "the provider's own choice reviews",
+        ),
+        (
+            "compaction_model",
+            &mut settings.compaction_model,
+            "the session's model summarizes",
+        ),
+        (
+            "vision_model",
+            &mut settings.vision_model,
+            "images are not described",
+        ),
+    ] {
+        if let Some(model) = value.take_if(|model| foreign(model)) {
+            lines.push(format!(
+                "{key} {model} is not known to be served by {provider}; {instead} here"
+            ));
+        }
+    }
+    lines
+}
+
 /// Changes what is remembered. A failure is dropped: nothing here is worth
 /// interrupting a session for.
 fn change(paths: &Paths, edit: impl FnOnce(&mut Connections)) {
