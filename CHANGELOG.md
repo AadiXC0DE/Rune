@@ -332,6 +332,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
   It names the file they read.
 - Windows 11 on ARM gets the x64 program, which Windows runs in emulation, and a line that
   says so, instead of "no release for Windows ARM64".
+- The examples of the GitHub action named a model several generations old and followed
+  `main`. They name the model Rune starts on and a release.
 
 #### Safety
 

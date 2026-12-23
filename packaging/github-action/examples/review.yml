@@ -30,11 +30,11 @@ jobs:
         with:
           persist-credentials: false
 
-      # Pin to a release tag or a commit SHA in real use.
-      - uses: AadiXC0DE/Rune/packaging/github-action@main
+      # A release tag. A commit SHA holds even if somebody moves the tag.
+      - uses: AadiXC0DE/Rune/packaging/github-action@v0.1.18
         with:
           mode: review
           provider: anthropic
-          model: claude-sonnet-4-5
+          model: claude-sonnet-5-6
           api-key: ${{ secrets.RUNE_API_KEY }}
           max-cost: "0.50"

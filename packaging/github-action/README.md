@@ -31,15 +31,16 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: AadiXC0DE/Rune/packaging/github-action@main
+      - uses: AadiXC0DE/Rune/packaging/github-action@v0.1.18
         with:
           mode: review
           provider: anthropic
-          model: claude-sonnet-4-5
+          model: claude-sonnet-5-6
           api-key: ${{ secrets.RUNE_API_KEY }}
 ```
 
-Pin `@main` to a release tag or a commit SHA. The full workflow is in
+`@v0.1.18` is the release the action comes from; a commit SHA holds even if somebody
+moves the tag. The full workflow is in
 [`examples/review.yml`](examples/review.yml).
 
 The model is asked to end its answer with a JSON block holding a `summary` and
@@ -77,11 +78,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: AadiXC0DE/Rune/packaging/github-action@main
+      - uses: AadiXC0DE/Rune/packaging/github-action@v0.1.18
         with:
           mode: issue
           provider: anthropic
-          model: claude-sonnet-4-5
+          model: claude-sonnet-5-6
           api-key: ${{ secrets.RUNE_API_KEY }}
           max-cost: "1.00"
 ```
