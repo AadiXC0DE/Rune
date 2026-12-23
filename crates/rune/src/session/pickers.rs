@@ -9,9 +9,10 @@ use rune_term::theme::{ColorDepth, Theme};
 use rune_term::transcript;
 
 use super::approval::COMMENT_HINT;
+use super::completing::menu_window;
 use super::screen::{LiveSink, LockedSink};
 use super::viewer::view_transcript;
-use super::{SessionHost, draw_prompt, lock_value, menu_window, next_key, suspend_session};
+use super::{SessionHost, draw_prompt, lock_value, next_key, suspend_session};
 
 /// Keeps streamed frames and committed rows off the screen while a menu is
 /// drawn over a running turn; rows committed meanwhile reach scrollback once
