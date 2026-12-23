@@ -6112,6 +6112,47 @@ fn a_shortened_result_names_a_handle_to_its_full_text() {
     assert_eq!(history.result_store().len(), 1);
 }
 
+/// A turn of thousands of steps held every result it had read until it ended.
+#[test]
+fn a_long_turn_holds_only_its_last_results_whole() {
+    let steps = 90;
+    let mut script: Vec<Script> = (0..steps)
+        .map(|step| {
+            Script::tool_call(
+                &format!("run-{step}"),
+                "read_file",
+                &format!(r#"{{"path":"log-{step}"}}"#),
+            )
+        })
+        .collect();
+    script.push(Script::text("done"));
+    // Cut inside a character unless care is taken.
+    let output = ToolOutput::success(format!("first line\n{}", "\u{e9}".repeat(50_000)));
+    let host = TestHost::new(MockEndpoint::start(script))
+        .with_tools(vec![read_tool()])
+        .with_tool_response(output);
+    let mut history = rune_agent::History::new();
+    history.push_user("run");
+    let outcome = run_turn(&mut history, &host).expect("turn");
+    assert_eq!(outcome.text, "done");
+    assert_eq!(outcome.calls.len(), steps);
+    let held: usize = outcome
+        .calls
+        .iter()
+        .map(|call| call.output.text.len())
+        .sum();
+    assert!(held < 1_100_000, "{held}");
+    let (first, last) = (&outcome.calls[0], &outcome.calls[steps - 1]);
+    assert!(first.output.text.starts_with("first line\n"));
+    assert!(first.output.text.len() <= 256);
+    assert!(
+        last.output.text.len() > 10_000,
+        "{}",
+        last.output.text.len()
+    );
+    history.validate().expect("the history is whole");
+}
+
 fn cut_off_empty() -> Script {
     Script::Frames(vec![
         r#"{"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}"#.to_owned(),

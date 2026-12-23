@@ -291,7 +291,14 @@ pub fn paths_in(tool: &str, arguments: &serde_json::Value) -> Vec<String> {
 /// Returns the check a call ran, once its outcome is known.
 #[must_use]
 pub fn check_record(index: usize, call: &CallResult) -> Option<CheckRecord> {
-    if !call.executed {
+    // Asked of every call of a turn again and again, so most of them have to be
+    // passed over without reading their arguments.
+    let may_check = match call.call.name.as_str() {
+        "syntax_diagnostics" => true,
+        "shell" => call.output.check.is_some(),
+        _ => false,
+    };
+    if !call.executed || !may_check {
         return None;
     }
     let arguments = serde_json::from_str::<serde_json::Value>(&call.call.arguments).ok()?;
@@ -360,6 +367,10 @@ pub fn stall_at(calls: &[CallResult], index: usize) -> Option<Stall> {
             .count();
         return (changes > 0).then_some(Stall::SameFailure { changes });
     }
+    let changed = changed_paths(call);
+    if changed.is_empty() {
+        return None;
+    }
     let latest_failed = earlier
         .iter()
         .enumerate()
@@ -369,7 +380,7 @@ pub fn stall_at(calls: &[CallResult], index: usize) -> Option<Stall> {
     if !latest_failed {
         return None;
     }
-    changed_paths(call).into_iter().find_map(|path| {
+    changed.into_iter().find_map(|path| {
         let changes = calls
             .iter()
             .take(index.saturating_add(1))

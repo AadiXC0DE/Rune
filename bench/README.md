@@ -238,8 +238,10 @@ scripted model of `nomodel.py`: each step reads a slice of a large file or runs 
 large output, and the small window makes the run compact again and again. The resident memory of
 the rune process is sampled twice a second (on Linux, macOS and Windows), and the report gives the
 peak, the growth per thousand steps over the second half, and a verdict against a 64 MiB peak and
-a 2 MiB per thousand steps slope. `--out FILE` keeps the full report with the sampled series.
+a 3 MiB per thousand steps slope. `--out FILE` keeps the full report with the sampled series.
 
-The verdict is a fail at present: over 2,000 steps memory grows by 11 to 12 MiB per thousand
-steps in a single turn, steadily, to a peak of 36 MiB on Linux (release build) and 42 MiB on Windows (development build). The tests
-run 200 steps, which show that the run still compacts and ends, and hold the peak only.
+A single turn grows by about 2 MiB per thousand steps, to a peak of 30 MiB after 4,000 steps on
+Windows (development build). That is what it keeps of each call: its name, arguments and first
+line, which the result of the run lists. It was 11 to 12 MiB when every result was kept until the
+turn ended. The tests run 200 steps, which show that the run still compacts and ends, and hold the
+peak only.

@@ -862,6 +862,11 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Everything else
 
+- A very long run no longer grows by 12 MiB for each 1,000 steps: a turn held every result
+  it had read until it ended. With a model that has no known price, such as a local one,
+  each step also looked the price up again for every step before it, and all the earlier
+  commands were read again after each step, so a run of thousands of steps became slower and
+  slower.
 - `!command` and `!!command` print what the command printed, the last 40 lines of it. Only
   its exit status was shown.
 - The row of a failed command shows the end of what it printed, where the error is, not the

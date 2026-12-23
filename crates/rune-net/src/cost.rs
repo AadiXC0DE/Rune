@@ -58,7 +58,19 @@ impl Tally {
     /// `price`, given the provider and the model, now knows one.
     pub fn settle(&mut self, price: impl Fn(&str, &str, &Usage, Timestamp) -> Option<u64>) {
         let spent = &mut self.spent;
+        // A model without a price has none for the next request either, and each
+        // step of a run asks again for all of them.
+        // One that did not say what it used has none whatever is known of its
+        // model, so those are kept apart.
+        let mut without: Vec<(String, String, bool)> = Vec::new();
         self.unpriced.retain(|request| {
+            let said =
+                request.usage.input_tokens.is_some() && request.usage.output_tokens.is_some();
+            if without.iter().any(|(provider, model, of_said)| {
+                *provider == request.provider && *model == request.model && *of_said == said
+            }) {
+                return true;
+            }
             let cost = price(
                 &request.provider,
                 &request.model,
@@ -67,6 +79,8 @@ impl Tally {
             );
             if let Some(cost) = cost {
                 *spent = Some(spent.unwrap_or(0).saturating_add(cost));
+            } else {
+                without.push((request.provider.clone(), request.model.clone(), said));
             }
             cost.is_none()
         });
@@ -212,6 +226,39 @@ mod tests {
         // A second look must not charge it again.
         tally.settle(price);
         assert_eq!(tally.cost().whole(), Some(38_000));
+    }
+
+    #[test]
+    fn a_model_without_a_price_is_looked_up_once() {
+        let counted = Usage {
+            output_tokens: Some(2),
+            ..usage(3)
+        };
+        let mut tally = Tally::default();
+        for _ in 0..50 {
+            tally.add("here", "local", &counted, None);
+            tally.add("here", "late", &counted, None);
+        }
+        let asked = std::cell::RefCell::new(Vec::new());
+        let list = |known: bool| {
+            let asked = &asked;
+            move |_: &str, model: &str, _: &Usage, _: Timestamp| {
+                asked.borrow_mut().push(model.to_owned());
+                (known && model == "late").then_some(10)
+            }
+        };
+        tally.settle(list(false));
+        assert_eq!(*asked.borrow(), ["local", "late"]);
+        // The list arrived: every request of the model it knows is priced.
+        tally.settle(list(true));
+        assert_eq!((tally.cost().known, tally.cost().unpriced), (Some(500), 50));
+        // One that did not say what it used tells nothing of the model.
+        tally.add("here", "quiet", &Usage::default(), None);
+        tally.add("here", "quiet", &counted, None);
+        tally.settle(|_, model, usage, _| {
+            (model == "quiet" && usage.input_tokens.is_some()).then_some(1)
+        });
+        assert_eq!((tally.cost().known, tally.cost().unpriced), (Some(501), 51));
     }
 
     #[test]

@@ -1041,7 +1041,9 @@ pub struct TurnOutcome {
     pub last_request: Usage,
     /// Steps taken.
     pub steps: u32,
-    /// Tool calls made, in order.
+    /// Tool calls made, in order. Of a long turn only the last results are whole,
+    /// about a megabyte of them; the older keep their beginning. The history has
+    /// what the model was given.
     pub calls: Vec<CallResult>,
     /// Calls that ran in a repaired form, in order.
     pub repairs: Vec<CallRepair>,
@@ -1458,6 +1460,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
     let mut usage = Usage::default();
     let mut last_request = Usage::default();
     let mut calls = Vec::new();
+    let mut held = HeldResults::default();
     let mut repairs: Vec<CallRepair> = Vec::new();
     // Reasoning accumulated across steps, so a multi-step turn keeps all of it.
     let mut reasoning = String::new();
@@ -2133,6 +2136,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
             history.set_settled_turn(seq);
         }
         calls.extend(results);
+        held.add(&mut calls);
 
         if last_step {
             settle!(StopReason::StepLimit);
@@ -2186,6 +2190,43 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
         // continue so the next step sees it.
         if steering_arrived && apply_steering(history, steering, Boundary::AfterFailure, host) {
             explained.clear();
+        }
+    }
+}
+
+/// Bytes of result text a turn keeps beside its history.
+const HELD_RESULTS_BYTES: usize = 1024 * 1024;
+
+/// Bytes an old result keeps: its first line, which says what it was.
+const OLD_RESULT_BYTES: usize = 256;
+
+/// Gives back the memory of results a turn is done with. They are in the history
+/// as long as the model needs them and in the session's log, and a turn of
+/// thousands of steps would hold them all once more until it ends.
+#[derive(Default)]
+struct HeldResults {
+    /// Calls counted so far.
+    counted: usize,
+    /// Calls whose result was cut.
+    cut: usize,
+    bytes: usize,
+}
+
+impl HeldResults {
+    fn add(&mut self, calls: &mut [CallResult]) {
+        for call in calls.iter().skip(self.counted) {
+            self.bytes = self.bytes.saturating_add(call.output.text.len());
+        }
+        self.counted = calls.len();
+        while self.bytes > HELD_RESULTS_BYTES
+            && let Some(call) = calls.get_mut(self.cut)
+        {
+            let text = &mut call.output.text;
+            self.bytes = self.bytes.saturating_sub(text.len());
+            text.truncate(cut_bytes(text, OLD_RESULT_BYTES).len());
+            text.shrink_to_fit();
+            call.output.image = None;
+            self.cut = self.cut.saturating_add(1);
         }
     }
 }

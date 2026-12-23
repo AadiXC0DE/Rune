@@ -35,8 +35,9 @@ import nomodel  # noqa: E402
 
 # Limits the verdict holds the run to.
 PEAK_LIMIT_MIB = 64.0
-# Growth over the second half, in MiB per thousand steps, that counts as a leak.
-SLOPE_LIMIT_MIB_PER_KSTEP = 2.0
+# Growth over the second half, in MiB per thousand steps, that counts as a leak. A turn keeps
+# about 2 KiB of each call for the result it reports at its end.
+SLOPE_LIMIT_MIB_PER_KSTEP = 3.0
 SAMPLE_INTERVAL = 0.5
 # With the default window a run of this many steps has to compact.
 MIN_STEPS = 100
