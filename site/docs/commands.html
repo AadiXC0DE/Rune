@@ -91,6 +91,7 @@
 <pre>Exit status:
   0    the model finished (stop_reason end_turn)
   1    the run failed: provider_error, refused, content_filter, stalled, or an error before the first request
+  2    a user_prompt hook blocked the prompt
   3    a limit ended the run and its output is usable: max_model_turns, max_output_tokens, time_limit, spend_limit, objective_token_budget
   4    the answer does not match --output-schema
   130  interrupted by SIGINT
@@ -238,10 +239,10 @@
 </tbody>
 </table></div>
 <h2>Account and configuration</h2>
-<h3><code>rune auth [status | logout [brave|tavily]] [--json]</code></h3>
+<h3><code>rune auth [status | logout [name]] [--json]</code></h3>
 <p>Show or manage stored credentials</p>
 <ul>
-  <li><code>logout</code>: Same as <code>rune auth</code>; without an action, shows connection status. Use <code>rune auth logout</code> to remove the stored credential.</li>
+  <li><code>logout</code>: Same as <code>rune auth</code>; without an action, shows connection status. Use <code>rune auth logout</code> to remove the stored credential of the provider in use, or name another connection.</li>
 </ul>
 <div class="table"><table>
 <thead><tr><th>Flag</th><th>Description</th></tr></thead>
