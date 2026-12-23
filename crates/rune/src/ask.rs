@@ -154,6 +154,8 @@ struct Resumed {
     unfinished: Option<crate::continue_turn::Unfinished>,
     /// The prompt of its last turn, which an implicit goal is taken from.
     prompt: String,
+    /// What of that prompt the user wrote themselves.
+    typed: String,
     /// The objective it was given last.
     objective: Option<String>,
 }
@@ -212,6 +214,7 @@ impl Resumed {
             history,
             unfinished,
             prompt: prompt.unwrap_or_default(),
+            typed: crate::session_log::asked(&state.events).unwrap_or_default(),
             objective,
         })
     }
@@ -2529,6 +2532,10 @@ pub fn run(
     // Masked before a hook, the record or anything else is given it.
     let workspace = crate::current_workspace()?;
     let mut prompt_text = rune_core::secrets::mask_message(&workspace, &options.prompt);
+    let mut typed = options.typed.as_ref().map_or_else(
+        || prompt_text.clone(),
+        |typed| rune_core::secrets::mask_message(&workspace, typed),
+    );
     // A continued turn sends no new prompt, so no prompt hook runs for it.
     let hook_context = match unfinished.as_ref().map_or_else(
         || {
@@ -2545,6 +2552,7 @@ pub fn run(
             context,
         } => {
             eprintln!("rune: hook {by} rewrote the prompt");
+            typed = turn::words_left(&typed, &prompt_text, &prompt);
             prompt_text = rune_core::secrets::mask_message(&workspace, &prompt);
             context
         }
@@ -2621,7 +2629,9 @@ pub fn run(
         Some(resumed) if unfinished.is_some() => resumed.prompt.clone(),
         _ => prompt_text.clone(),
     };
-    let reviewed = options.typed.as_ref().unwrap_or(&asked);
+    if let Some(resumed) = resumed.as_ref().filter(|_| unfinished.is_some()) {
+        typed.clone_from(&resumed.typed);
+    }
     let implicit_goal = settings.experiments.goal_judge && options.tool_loop && !options.read_only;
     let judged = match &options.goal {
         Some(goal) => options.judge.then(|| goal.clone()),
@@ -2698,12 +2708,14 @@ pub fn run(
             Some(resumed) => LiveLog::resume(
                 resumed,
                 new_objective.as_deref(),
-                unfinished.is_none().then_some(sent_text.as_str()),
+                unfinished
+                    .is_none()
+                    .then_some((sent_text.as_str(), typed.as_str())),
             )?,
             None => LiveLog::open(
                 paths,
                 session_id,
-                &sent_text,
+                (&sent_text, &typed),
                 settings.session_titles,
                 new_objective.as_deref(),
             )?,
@@ -2756,7 +2768,7 @@ pub fn run(
             let review = AutoReview::new(reviewer, &limits);
             // The prompt alone: what a hook or the harness added to the first
             // message is not something the user asked for.
-            review.begin_turn(reviewed);
+            review.begin_turn(&typed);
             if let Some(goal) = &options.goal {
                 review.add_message(goal);
             }
@@ -3274,7 +3286,7 @@ impl LiveLog {
     fn open(
         paths: &Paths,
         id: SessionId,
-        prompt: &str,
+        prompt: (&str, &str),
         titled: bool,
         objective: Option<&str>,
     ) -> Result<Self> {
@@ -3285,7 +3297,7 @@ impl LiveLog {
         }];
         if titled {
             events.push(SessionEvent::TitleSet {
-                title: crate::session_log::derive_title(prompt),
+                title: crate::session_log::derive_title(prompt.0),
             });
         }
         Self::begin(store, id, 1, events, objective, Some(prompt))
@@ -3294,26 +3306,34 @@ impl LiveLog {
     /// Goes on with a saved session: with `prompt` as its next message, or,
     /// without one, with the turn that stopped. Either is written as a turn
     /// after its last.
-    fn resume(resumed: Resumed, objective: Option<&str>, prompt: Option<&str>) -> Result<Self> {
+    fn resume(
+        resumed: Resumed,
+        objective: Option<&str>,
+        prompt: Option<(&str, &str)>,
+    ) -> Result<Self> {
         let (store, id, turn) = (resumed.store, resumed.id, resumed.turn);
         Self::begin(store, id, turn, Vec::new(), objective, prompt)
     }
 
-    /// Writes what a turn starts from, after `events`.
+    /// Writes what a turn starts from, after `events`. Of the message in `prompt`
+    /// the second part is what the user wrote.
     fn begin(
         store: SessionStore,
         id: SessionId,
         turn: u64,
         mut events: Vec<SessionEvent>,
         objective: Option<&str>,
-        prompt: Option<&str>,
+        prompt: Option<(&str, &str)>,
     ) -> Result<Self> {
         events.extend(objective.map(|objective| SessionEvent::ObjectiveSet {
             objective: objective.to_owned(),
         }));
-        events.extend(prompt.map(|text| SessionEvent::UserMessage {
-            text: text.to_owned(),
-        }));
+        if let Some((text, typed)) = prompt {
+            let (text, typed) = (text.to_owned(), typed.to_owned());
+            let whole = text == typed;
+            events.push(SessionEvent::UserMessage { text });
+            events.extend((!whole).then_some(SessionEvent::Typed { text: typed }));
+        }
         events.push(SessionEvent::TurnStarted { turn });
         store.append_unsynced(events)?;
         Ok(Self {
@@ -3566,7 +3586,7 @@ mod tests {
             is_error: false,
         }]);
         let saved = SessionId::generate();
-        let log = LiveLog::open(&paths, saved, "lookup", true, None).expect("open");
+        let log = LiveLog::open(&paths, saved, ("lookup", "lookup"), true, None).expect("open");
         for turn in history.turns().iter().skip(1) {
             log.message(turn).expect("message");
         }

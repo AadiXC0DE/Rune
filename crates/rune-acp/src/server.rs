@@ -1533,7 +1533,7 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, mut queued: Queue
     queued.prompt.mask_attached(snapshot.context.workspace());
     let own = queued
         .prompt
-        .text
+        .typed
         .strip_prefix('/')
         .and_then(|text| setup.extras.as_ref()?.command(text));
     if let Some(answer) = own {
@@ -1548,7 +1548,7 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, mut queued: Queue
 
     // A custom command is recorded as its expansion, which is what the model
     // reads, so a loaded session continues from the same conversation.
-    let expanded = expand_command(server, snapshot.context.workspace(), &queued.prompt.text);
+    let (expanded, typed) = expand_command(server, snapshot.context.workspace(), &queued.prompt);
     let shown = queued.prompt.text.clone();
     let cancellation = {
         // The tool handle is registered here, because this is the point a tool
@@ -1637,11 +1637,13 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, mut queued: Queue
 
     // From here on the prompt can be refused, and nothing was recorded yet.
     let mut prompt_text = expanded;
+    let mut typed = typed;
     let mut notes: Vec<(turn::NotePlacement, String)> = Vec::new();
     if let Some(extras) = &host.setup.extras {
         match extras.user_prompt(&host.scope(), &prompt_text) {
             Submitted::Send { prompt, context } => {
                 if let Some(prompt) = prompt {
+                    typed = turn::words_left(&typed, &prompt_text, &prompt);
                     prompt_text = prompt;
                 }
                 if let Some(context) = context {
@@ -1695,6 +1697,14 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, mut queued: Queue
             text: prompt_text.clone(),
         },
     );
+    if typed != prompt_text {
+        server.record(
+            &session,
+            SessionEvent::Typed {
+                text: typed.clone(),
+            },
+        );
+    }
     let at = u64::try_from(history.len()).unwrap_or(u64::MAX);
     for (placement, text) in notes {
         let note = turn::JournalEntry::Note {
@@ -1722,7 +1732,7 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, mut queued: Queue
     )));
 
     if let Some(extras) = &host.setup.extras {
-        extras.turn_begins(&host.scope(), &prompt_text);
+        extras.turn_begins(&host.scope(), &typed);
     }
     let mut outcome = None;
     let mut run = || outcome = Some(run_turn(&mut history, &host));
@@ -3199,23 +3209,40 @@ fn host_tools(
 
 /// Returns the text a prompt sends the model: a custom command's expansion
 /// when the prompt starts with `/name` and a command has that name, else the
-/// prompt itself.
+/// prompt itself. With it goes the part that speaks for the user: neither what a
+/// command of the project says nor an attached file does.
 fn expand_command<W: Write + Send + 'static>(
     server: &Server<W>,
     workspace: &Utf8Path,
-    text: &str,
-) -> String {
-    let Some(rest) = text.strip_prefix('/') else {
-        return text.to_owned();
+    prompt: &Prompt,
+) -> (String, String) {
+    let as_it_is = || (prompt.text.clone(), prompt.typed.clone());
+    let named = |text: &str| -> Option<(String, String)> {
+        let rest = text.strip_prefix('/')?;
+        let (name, arguments) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+        Some((name.to_owned(), arguments.to_owned()))
     };
-    let (name, arguments) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+    let (Some((name, arguments)), Some((_, own))) = (named(&prompt.text), named(&prompt.typed))
+    else {
+        return as_it_is();
+    };
     let commands = server.custom_commands(workspace);
     let Some(command) = commands.iter().find(|command| command.name == name) else {
-        return text.to_owned();
+        return as_it_is();
     };
-    rune_context::commands::split_arguments(arguments)
-        .and_then(|arguments| command.expand(&arguments))
-        .unwrap_or_else(|_| text.to_owned())
+    let expand = |arguments: &str| {
+        rune_context::commands::split_arguments(arguments)
+            .and_then(|arguments| command.expand(&arguments))
+            .ok()
+    };
+    let Some(text) = expand(&arguments) else {
+        return as_it_is();
+    };
+    let typed = match command.origin {
+        rune_context::commands::Origin::Project => None,
+        _ => expand(&own),
+    };
+    (text, typed.unwrap_or_else(|| prompt.typed.clone()))
 }
 
 /// The streamed text of one step, as the client has been sent it.

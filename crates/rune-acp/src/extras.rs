@@ -164,8 +164,9 @@ pub trait Extras: Send + Sync {
     /// `None` when `text`, a prompt without its slash, is none of them.
     fn command(&self, text: &str) -> Option<String>;
 
-    /// Called when a turn is about to run for this prompt of the user.
-    fn turn_begins(&self, turn: &TurnScope<'_>, prompt: &str);
+    /// Called when a turn is about to run. `typed` is what the user wrote of its
+    /// prompt, without what a command of the project, a file or a hook added.
+    fn turn_begins(&self, turn: &TurnScope<'_>, typed: &str);
 
     /// Called when the user's correction reached the running turn.
     fn steered(&self, text: &str);

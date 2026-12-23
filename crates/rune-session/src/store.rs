@@ -591,6 +591,7 @@ impl Drop for SessionStore {
 fn mask_typed(event: &mut SessionEvent) {
     match event {
         SessionEvent::UserMessage { text }
+        | SessionEvent::Typed { text }
         | SessionEvent::HarnessNote { text, .. }
         | SessionEvent::TitleSet { title: text }
         | SessionEvent::ObjectiveSet { objective: text }

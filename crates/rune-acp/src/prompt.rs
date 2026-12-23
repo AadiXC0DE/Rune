@@ -22,7 +22,9 @@ pub(crate) const MAX_SESSION_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 #[derive(Default)]
 pub(crate) struct Prompt {
     pub text: String,
-    /// Which parts are files the person attached, and what the client calls each.
+    /// The part of the text the person wrote, without the files they attached.
+    pub typed: String,
+    /// Which parts are such files, and what the client calls each.
     attached: Vec<(usize, String)>,
     parts: Vec<ContentPart>,
     data: BTreeMap<u64, Arc<str>>,
@@ -48,6 +50,7 @@ impl Prompt {
                         RpcError::invalid_params(format!("`prompt[{index}].text` must be a string"))
                     })?;
                     prompt.push_text(text);
+                    append(&mut prompt.typed, text);
                 }
                 Some("resource") => {
                     let field = |name: &str| block.get("resource")?.get(name)?.as_str();
@@ -137,6 +140,9 @@ impl Prompt {
                 )));
             }
             "[Image attached]".clone_into(&mut prompt.text);
+            if prompt.attached.is_empty() {
+                prompt.typed.clone_from(&prompt.text);
+            }
         }
         Ok(prompt)
     }

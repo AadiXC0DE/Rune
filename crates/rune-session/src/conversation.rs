@@ -270,7 +270,8 @@ pub fn history_from_events(frames: &[EventFrame]) -> History {
                     });
                 }
             }
-            SessionEvent::AssistantDelta { .. }
+            SessionEvent::Typed { .. }
+            | SessionEvent::AssistantDelta { .. }
             | SessionEvent::AssistantReset { .. }
             | SessionEvent::TurnStarted { .. }
             | SessionEvent::TurnFinished { .. }

@@ -972,6 +972,33 @@ pub fn context_update(lines: &[String]) -> String {
     block
 }
 
+/// What is left of a person's words in a prompt a hook changed from `before` to
+/// `after`, for whoever judges what that person asked for.
+///
+/// What the hook added is not theirs, and what it took out was not to be passed
+/// on: then it is the words up to the change and those after it.
+#[must_use]
+pub fn words_left(typed: &str, before: &str, after: &str) -> String {
+    // A hook is given the prompt masked.
+    let (typed, before) = (secrets::mask_typed(typed), secrets::mask_typed(before));
+    if !before.contains(&*typed) || after.contains(&*typed) {
+        return typed.into_owned();
+    }
+    let words =
+        |text: &str| -> Vec<String> { text.split_whitespace().map(str::to_owned).collect() };
+    let (typed, after) = (words(&typed), words(after));
+    let same = |(one, other): &(&String, &String)| one == other;
+    let head = typed.iter().zip(&after).take_while(same).count();
+    let (rest, left) = (&typed[head..], &after[head..]);
+    let tail = rest.iter().rev().zip(left.iter().rev());
+    let tail = rest.len().saturating_sub(tail.take_while(same).count());
+    format!(
+        "{} [...] {}",
+        typed[..head].join(" "),
+        rest[tail..].join(" ")
+    )
+}
+
 /// One entry of what a turn said and did, in the order it happened.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Narration {

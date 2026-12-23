@@ -89,6 +89,14 @@ pub fn user_messages(recorder: &Recorder) -> Result<Vec<UserMessage>> {
     Ok(messages)
 }
 
+/// The person's own words in the newest message of a log.
+pub fn asked(events: &[rune_session::event::EventFrame]) -> Option<String> {
+    events.iter().rev().find_map(|frame| match &frame.event {
+        SessionEvent::Typed { text } | SessionEvent::UserMessage { text } => Some(text.clone()),
+        _ => None,
+    })
+}
+
 /// One session as a listing shows it.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Summary {
@@ -392,6 +400,18 @@ impl Recorder {
             text: text.to_owned(),
         })?;
         Ok(())
+    }
+
+    /// Records what of the message just written the person wrote themselves.
+    pub fn typed(&self, text: &str) -> Result<()> {
+        self.append(SessionEvent::Typed {
+            text: text.to_owned(),
+        })
+    }
+
+    /// What the person asked for in the newest message, in their own words.
+    pub fn asked(&self) -> Option<String> {
+        asked(&self.store.read().ok()?.events)
     }
 
     /// Persists an explicit user constraint before the live history adopts it.
@@ -970,6 +990,7 @@ pub fn tree_of(state: &SessionState) -> Tree {
             | SessionEvent::ObjectiveBudgetSet { .. }
             | SessionEvent::ObjectiveTokensRecorded { .. }
             | SessionEvent::ConstraintPinned { .. }
+            | SessionEvent::Typed { .. }
             | SessionEvent::ModelSet { .. }
             | SessionEvent::WorkspaceSet { .. }
             | SessionEvent::WorkspaceCheckpoint { .. }

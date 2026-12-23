@@ -6508,11 +6508,7 @@ fn converse(live: Live) -> Result<Ended> {
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .push(notice);
                     // The turn goes on with what the user asked when it began.
-                    let asked = lock_value(&host.transcript)
-                        .iter()
-                        .rev()
-                        .find(|entry| entry.speaker == transcript::Speaker::User)
-                        .map(|entry| entry.text.clone());
+                    let asked = lock_value(&recorder).asked();
                     host.review.begin_turn(asked.as_deref().unwrap_or_default());
                     crate::continue_turn::begin(&mut history, &host, stop);
                 } else {
@@ -6549,6 +6545,7 @@ fn converse(live: Live) -> Result<Ended> {
                         );
                         let _ = history.record(entry);
                     }
+                    let mut typed = text.clone();
                     // A fresh token: the last turn's may still be cancelled.
                     let (text, hook_context) = match host
                         .with_event_hooks(&Cancellation::new(), |hooks| hooks.user_prompt(&text))
@@ -6562,6 +6559,7 @@ fn converse(live: Live) -> Result<Ended> {
                             // The model is sent the hook's text, so the user is
                             // told it differs from what they typed.
                             host.checkpoint_notice(format!("hook {by} rewrote the prompt"));
+                            typed = turn::words_left(&typed, &text, &prompt);
                             (prompt, context)
                         }
                         crate::hooks::PromptOutcome::Blocked { hook, reason } => {
@@ -6581,7 +6579,7 @@ fn converse(live: Live) -> Result<Ended> {
                     }
                     // What a hook, the harness or `!` output adds below is not
                     // the user's, so a reviewer is told only this.
-                    host.review.begin_turn(&text);
+                    host.review.begin_turn(&typed);
                     // Changes since the last request ride on this message, so
                     // the prefix the provider has cached stays as it was.
                     host.watch_before_prompt();
@@ -6590,6 +6588,9 @@ fn converse(live: Live) -> Result<Ended> {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .user_message(&text)?;
+                    if typed != text {
+                        lock_value(&recorder).typed(&typed)?;
+                    }
                     // The notes are journaled apart from the user's words, so a
                     // resumed session rebuilds this exact message.
                     let at = u64::try_from(history.len()).unwrap_or(u64::MAX);

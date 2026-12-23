@@ -74,6 +74,12 @@ pub enum SessionEvent {
         /// Message text.
         text: String,
     },
+    /// What the person wrote of the message before it, when that is not all of
+    /// it: a command of the project, a file or a hook gave the rest.
+    Typed {
+        /// The person's own words.
+        text: String,
+    },
     /// The model contributed a message.
     AssistantMessage {
         /// Turn the message belongs to.
@@ -320,6 +326,7 @@ impl SessionEvent {
             Self::TurnCancelled { .. } => "turn_cancelled",
             Self::TurnFailed { .. } => "turn_failed",
             Self::UserMessage { .. } => "user_message",
+            Self::Typed { .. } => "typed",
             Self::AssistantMessage { .. } => "assistant_message",
             Self::AssistantContent { .. } => "assistant_content",
             Self::AssistantDelta { .. } => "assistant_delta",

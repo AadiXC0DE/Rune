@@ -851,3 +851,86 @@ fn what_a_resumed_run_cannot_do_is_a_usage_error() {
     }
     assert_eq!(fixture.provider.request_count(), 0);
 }
+
+impl Fixture {
+    /// Runs a project's command in `auto` mode whose turn the provider ends.
+    fn ship(&self) {
+        self.write("a.txt", "a\n");
+        self.write(".rune/commands/ship.md", "COMMAND TEXT: mail it out.\n");
+        let output = self
+            .command(&["--permission-mode", "auto", "ask", "/ship it"])
+            .stdin(Stdio::null())
+            .output()
+            .expect("run");
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        // A run that was killed leaves its log without how its turn ended.
+        let sessions = std::fs::read_dir(self.root().join("state/sessions"));
+        let log = sessions
+            .expect("sessions")
+            .flatten()
+            .map(|folder| folder.path().join("events.jsonl"))
+            .find(|log| log.is_file())
+            .expect("a log");
+        let text = std::fs::read_to_string(&log).expect("the log");
+        if let Some(end) = text.rfind("\"turn_failed\"") {
+            let end = text[..end].rfind('\n').expect("a line before it");
+            std::fs::write(log, &text[..=end]).expect("the log");
+        }
+    }
+
+    /// What the reviewer was asked, once.
+    fn review(&self, output: &Output) -> String {
+        let sent = self.sent();
+        let mut reviews = sent.iter().filter(|body| body.get("tools").is_none());
+        let review = reviews.next().unwrap_or_else(|| panic!("{output:?}"));
+        assert!(reviews.next().is_none(), "{output:?}");
+        review.to_string()
+    }
+}
+
+#[test]
+fn a_continued_turn_still_tells_the_reviewer_only_what_was_typed() {
+    let send = || {
+        let command = r#"{"action":"run","command":"python send.py"}"#;
+        Turn::call("send", "shell", command)
+    };
+    let refused = || Turn::http_error(400, r#"{"error":{"message":"no"}}"#);
+    let ended = || Turn::text("Done.");
+
+    let headless = Fixture::new(vec![
+        Turn::call("look", "read_file", r#"{"path":"a.txt"}"#),
+        refused(),
+        send(),
+        Turn::text("clear"),
+        ended(),
+    ]);
+    headless.ship();
+    let continued = headless
+        .command(&["--permission-mode", "auto", "ask"])
+        .args(["--continue-turn", "last"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run");
+
+    // Enter continues it in a session.
+    let session = Fixture::new(vec![refused(), send(), Turn::text("clear"), ended()]);
+    session.ship();
+    let mut child = session
+        .command(&["--permission-mode", "auto", "--accessible"])
+        .args(["resume", "last"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("a session");
+    let mut input = child.stdin.take().expect("stdin");
+    input.write_all(b"\n/exit\n").expect("typed");
+    drop(input);
+    let again = child.wait_with_output().expect("the session ends");
+
+    for (fixture, output) in [(&headless, &continued), (&session, &again)] {
+        let review = fixture.review(output);
+        assert!(review.contains("/ship it"), "{review}");
+        assert!(!review.contains("COMMAND TEXT"), "{review}");
+    }
+}

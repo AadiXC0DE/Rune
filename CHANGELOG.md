@@ -345,6 +345,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 #### Costs and limits
 
+- In an editor a custom command that came with the project spoke to the safety reviewer
+  in your name, and so did a file you attached and what a `user_prompt` hook added, there
+  and elsewhere. The reviewer is now told only what you wrote, also when the turn is
+  continued later.
 - The secrets of a `.env` file in a subfolder were sent after `cd api && cat .env`, with
   `find`, in a `git diff` and from a command left running. They are masked now.
 - `rune review` sent changes to files on your `private_files` list. They are left out, in

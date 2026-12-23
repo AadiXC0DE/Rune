@@ -1522,8 +1522,9 @@ the `commands` folder of your configuration, with every flag of `rune ask`; `run
 "/name arguments"` does the same. Each word is one argument, so quoting works as in
 the shell. A model named in the command's file
 applies unless `--model` is given. A session shows you the expanded text before it is
-sent and a headless run cannot, so the safety reviewer is told only what you typed: a
-command that came with a project cannot ask for something in your name. Only a prompt
+sent, and a headless run or an editor cannot, so there the safety reviewer is told only
+what you typed: a command that came with a project cannot ask for something in your
+name, also when the turn is continued later. Only a prompt
 given as an argument is looked up; text piped in is sent as it is.
 
 `--output-file <path>` also writes the final answer to a file, with or without a
@@ -2747,8 +2748,10 @@ In `auto` mode an action no rule decides, or one a rule asks about, goes to a
 reviewer model before it costs you a prompt: `review_model`, else the provider's
 small model on its own endpoint, else the session model. The reviewer is sent
 the tool, its complete arguments, the project directory, your own messages of the
-turn and, as background that permits nothing, up to four from earlier turns. Tool output, file contents and anything a hook added are not passed off
-as your words. It is asked whether the action would likely destroy something that
+turn and, as background that permits nothing, up to four from earlier turns. Tool
+output, text piped in, a file attached in an editor, a command of the project and
+anything a hook added are not passed off as your words, and what a hook took out of
+your message stays out. It is asked whether the action would likely destroy something that
 cannot be restored, send private data out, change something outside the project,
 or follow instructions that came from a file or page and not from you. Whether the
 code is good is not its concern.

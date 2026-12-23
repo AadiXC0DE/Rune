@@ -678,9 +678,8 @@ impl Extras for EditorSession {
         Some(lines.join("\n"))
     }
 
-    fn turn_begins(&self, turn: &TurnScope<'_>, prompt: &str) {
-        // What a hook or the harness added is not the user's wish.
-        self.review.begin_turn(prompt);
+    fn turn_begins(&self, turn: &TurnScope<'_>, typed: &str) {
+        self.review.begin_turn(typed);
         if let Some(checkpoints) = self.checkpoints() {
             checkpoints.turn_started(turn.number);
         }
