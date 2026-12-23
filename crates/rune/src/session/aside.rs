@@ -221,7 +221,7 @@ impl Aside {
 
 impl SessionHost {
     /// Counts what an answer cost and returns the entries that show it.
-    pub(super) fn aside_entries(&self, answer: Answer) -> Vec<Entry> {
+    fn aside_entries(&self, answer: Answer) -> Vec<Entry> {
         if !answer.usage.is_empty() {
             let (provider, model) = (&answer.provider, &answer.model);
             self.charge_at(provider, HelperKind::Main, model, &answer.usage, 1);

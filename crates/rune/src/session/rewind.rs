@@ -14,7 +14,7 @@ use crate::checkpoint::{OUTSIDE_CHANGES, error_lines, outside_change_lines};
 use crate::session_log;
 
 /// What `/rewind` says when the session has no user message yet.
-pub(super) const NOTHING_TO_REWIND: &str = "nothing to rewind yet";
+const NOTHING_TO_REWIND: &str = "nothing to rewind yet";
 
 /// The turns after which the double Escape hint is offered.
 pub(super) const REWIND_HINT_TURNS: u64 = 2;
@@ -24,7 +24,7 @@ const REWIND_TITLE: &str = "rewind to before which message?";
 
 /// What to do at the message chosen to rewind to.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum RewindAction {
+enum RewindAction {
     /// Put the message back in the draft.
     Edit,
     /// Leave the draft empty.
@@ -48,7 +48,7 @@ const REWIND_USAGE: &str = "usage: /rewind [<n> [conversation|files|both]], wher
 
 /// How the restore of a rewind's files was asked for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum RestoreAsked {
+enum RestoreAsked {
     /// From the menu: the changes are shown and agreed to first.
     InMenu,
     /// By name, as `/undo` is, which restores at once.
@@ -59,7 +59,7 @@ pub(super) enum RestoreAsked {
 }
 
 /// What was chosen to rewind to.
-pub(super) struct RewindChoice {
+struct RewindChoice {
     /// The message's index in log order.
     pub(super) index: usize,
     /// Its text, as sent.
@@ -67,13 +67,13 @@ pub(super) struct RewindChoice {
     /// What to do with the draft, when the conversation goes back.
     pub(super) conversation: Option<RewindAction>,
     /// The turn to restore the files to before, when they go back.
-    pub(super) files_turn: Option<u64>,
+    files_turn: Option<u64>,
     pub(super) asked: RestoreAsked,
 }
 
 /// What `/rewind` was told to do.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) struct RewindAsk {
+struct RewindAsk {
     /// The message, counted back from the newest, which is 1.
     back: usize,
     conversation: bool,
@@ -206,7 +206,7 @@ impl Conversation<'_> {
 }
 
 /// Reads the arguments of `/rewind`; `None` when there are none.
-pub(super) fn parse_rewind(arguments: &str) -> std::result::Result<Option<RewindAsk>, String> {
+fn parse_rewind(arguments: &str) -> std::result::Result<Option<RewindAsk>, String> {
     let mut words: Vec<&str> = arguments.split_whitespace().collect();
     if words.is_empty() {
         return Ok(None);
@@ -272,10 +272,7 @@ fn rewind_rows(host: &SessionHost, messages: &[session_log::UserMessage]) -> Vec
 }
 
 /// The messages with the numbers `/rewind` takes, for a session without keys.
-pub(super) fn rewind_list(
-    host: &SessionHost,
-    messages: &[session_log::UserMessage],
-) -> Vec<String> {
+fn rewind_list(host: &SessionHost, messages: &[session_log::UserMessage]) -> Vec<String> {
     let rows = rewind_rows(host, messages);
     let numbered = rows
         .iter()
@@ -285,7 +282,7 @@ pub(super) fn rewind_list(
 }
 
 /// The rewind asked for by number, or `None` after saying why it cannot be.
-pub(super) fn named_rewind(
+fn named_rewind(
     host: &SessionHost,
     messages: &[session_log::UserMessage],
     asked: RewindAsk,
@@ -335,7 +332,7 @@ const fn rewind_action(picked: usize) -> (Option<RewindAction>, bool) {
 
 /// Lists the user messages newest first, then what to do at the chosen one.
 /// Escape at the actions goes back to the messages; Escape there closes.
-pub(super) fn choose_rewind(
+fn choose_rewind(
     reader: &mut rune_term::input::KeyReader,
     host: &SessionHost,
     out: &LiveSink,
@@ -391,7 +388,7 @@ pub(super) fn choose_rewind(
 /// would change, files changed outside the session named, and asks. `ready` runs
 /// right before a file changes and can still stop it. Returns whether the rewind
 /// goes ahead.
-pub(super) fn restore_for_rewind(
+fn restore_for_rewind(
     reader: &mut rune_term::input::KeyReader,
     host: &SessionHost,
     out: &LiveSink,

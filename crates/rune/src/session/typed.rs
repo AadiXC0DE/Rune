@@ -32,7 +32,7 @@ impl SessionHost {
     /// Runs a command the user typed through the same policy and tool as the
     /// model's commands, and, with `carry`, keeps what it printed for the next
     /// prompt.
-    pub(super) fn run_user_shell(&self, command: &str, carry: bool) {
+    fn run_user_shell(&self, command: &str, carry: bool) {
         let arguments = serde_json::json!({ "action": "run", "command": command });
         // The user typed this command, so that is what a reviewer is told.
         self.review
@@ -230,7 +230,7 @@ fn user_shell_block(command: &str, output: &ToolOutput) -> String {
 ///
 /// The path is resolved inside the workspace alone, so a link that leads out
 /// of it is refused rather than followed.
-pub(super) fn append_memory_note(workspace: &Utf8Path, note: &str) -> Result<Utf8PathBuf> {
+fn append_memory_note(workspace: &Utf8Path, note: &str) -> Result<Utf8PathBuf> {
     let context = ExecutionContext::new(workspace.to_owned());
     let path = rune_tools::resolve(&context, "AGENTS.md")?.path;
     let mut text = match std::fs::read_to_string(&path) {

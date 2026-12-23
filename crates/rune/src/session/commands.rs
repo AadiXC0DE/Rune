@@ -580,7 +580,7 @@ pub(super) fn report(host: &SessionHost, sink: &mut LockedSink, line: &str) -> R
 }
 
 /// The prompt `/init` sends, as a normal turn.
-pub(super) const INIT_PROMPT: &str =
+const INIT_PROMPT: &str =
     "Write an AGENTS.md file at the repository root for coding agents working here. Find out,
 by reading files and running only read-only commands, and include only what you verified:
 1. How to build, test, lint and format, as exact commands, and how to run one test.
@@ -692,8 +692,7 @@ pub(super) struct GoalRequest {
 }
 
 /// Printed for a `/goal --judge` that names no usable objective.
-pub(super) const GOAL_JUDGE_USAGE: &str =
-    "usage: /goal --judge [--budget <positive tokens>] <objective>";
+const GOAL_JUDGE_USAGE: &str = "usage: /goal --judge [--budget <positive tokens>] <objective>";
 
 /// What the input loop does after handling one line.
 pub(super) enum Step {

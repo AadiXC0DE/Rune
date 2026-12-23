@@ -405,7 +405,7 @@ pub(super) fn history_entries(turns: &[rune_agent::history::Turn]) -> Vec<Entry>
 }
 
 /// Shown when `/resume` has no terminal to draw a picker on.
-pub(super) const RESUME_USAGE: &str =
+const RESUME_USAGE: &str =
     "use /resume <id> to open one; `rune sessions --all` lists those of every folder";
 
 /// Reads a saved session for `/resume`, naming an unknown id plainly.

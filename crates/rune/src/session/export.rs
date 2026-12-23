@@ -66,7 +66,7 @@ impl Conversation<'_> {
 /// been wrapped, indented, and styled, so copying it would paste back the
 /// renderer's layout rather than what the model said.
 #[must_use]
-pub(super) fn last_reply(history: &History) -> Option<String> {
+fn last_reply(history: &History) -> Option<String> {
     history
         .turns()
         .iter()
@@ -220,7 +220,7 @@ pub(crate) fn call_subject(arguments: &str) -> String {
 /// The conversation as Markdown: `# {title}`, then a `## You` or `## Rune`
 /// section per message. Each tool call is one line under the reply that
 /// made it, with the first line of its result; reasoning is left out.
-pub(super) fn export_markdown(
+fn export_markdown(
     title: Option<&str>,
     session_id: &str,
     turns: &[rune_agent::history::Turn],
@@ -293,7 +293,7 @@ pub(super) fn export_markdown(
 
 /// What `/export` writes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum ExportFormat {
+enum ExportFormat {
     /// The conversation as Markdown.
     Markdown,
     /// The event log as JSON lines.
@@ -305,7 +305,7 @@ pub(super) enum ExportFormat {
 /// Runs `/export [html] [path] [--json | --html]`: writes the conversation as
 /// Markdown, the event log as JSON lines, or the session as one HTML page, to
 /// a new file in the workspace. A path ending in `.html` also picks HTML.
-pub(super) fn export_command(
+fn export_command(
     arguments: &str,
     workspace: &Utf8Path,
     session_id: &str,

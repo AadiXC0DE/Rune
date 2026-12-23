@@ -18,9 +18,9 @@ pub(super) struct Stream {
     /// Escape that opens a reasoning line, resolved from the theme once.
     pub(super) reasoning_style: Mutex<String>,
     /// How reasoning is shown this session; Alt+T cycles it.
-    pub(super) reasoning_mode: Mutex<ReasoningMode>,
+    reasoning_mode: Mutex<ReasoningMode>,
     /// When the current step's reasoning began, until it is summarised.
-    pub(super) reasoning_started: Mutex<Option<std::time::Instant>>,
+    reasoning_started: Mutex<Option<std::time::Instant>>,
     /// Text streamed so far in the current step, drawn below the input.
     ///
     /// Shared and mutable because a delta arrives on the turn's own thread
@@ -57,11 +57,11 @@ pub(super) struct StreamingText {
     /// answer again. Re-wrapping everything per delta is quadratic in the length
     /// of the response, which is what made a long answer stutter.
     answer_rows: transcript::AssistantRows,
-    pub(super) reasoning_rows: LazyRows,
+    reasoning_rows: LazyRows,
     /// Where the answer's finished blocks end.
     sealer: transcript::Sealer,
     /// Bytes of the answer already printed to scrollback.
-    pub(super) committed: usize,
+    committed: usize,
     /// Blank rows at the end of what was printed, held back until more of
     /// the answer follows them, as a finished answer drops its trailing ones.
     held_blanks: usize,
@@ -157,7 +157,7 @@ fn answer_chunk(rows: Vec<String>, held: &mut usize) -> Vec<String> {
 /// respects, so a line that is complete can never be wrapped differently by
 /// later text.
 #[derive(Default)]
-pub(super) struct LazyRows {
+struct LazyRows {
     /// Rows for every line that is finished, ending in a newline.
     finished: Vec<String>,
     /// Bytes of the source those rows cover.
@@ -207,6 +207,97 @@ fn rows_for(lazy: &mut LazyRows, text: &str, width: usize) -> Vec<String> {
 }
 
 impl SessionHost {
+    /// Draws answer text as it lands. Returns whether it was written to the
+    /// session log, without which it is not shown.
+    pub(super) fn text_arrived(&self, delta: &str) -> bool {
+        // Text is accumulated as it arrives and drawn straight away, which is
+        // what makes an answer appear while it is being written rather than
+        // after the whole response has been received.
+        //
+        // Each delta is sanitized on its own before it is kept. Model output can
+        // carry sequences a terminal acts on, such as a clipboard write or a
+        // screen clear, and the rows drawn from this text reach the terminal
+        // as they are. A sequence split across two deltas loses its introducer
+        // in the first, so what arrives in the second is plain text.
+        let delta = transcript::sanitize(delta);
+        if !self.journal_text(Some(&delta)) {
+            return false;
+        }
+        // The answer has begun, so collapsed reasoning becomes its one row.
+        if let Some(summary) = self.settle_reasoning() {
+            self.commit(&[summary]);
+        }
+        let mut reasoning = String::new();
+        let rows = match self.stream.text.lock() {
+            Ok(mut streaming) => {
+                streaming.answer.push_str(&delta);
+                let rows = self.sealed_answer_rows(&mut streaming);
+                // Reasoning shown in full is above the answer, so it
+                // reaches scrollback first.
+                if !rows.is_empty()
+                    && *lock_value(&self.stream.reasoning_mode) == ReasoningMode::Full
+                {
+                    reasoning = std::mem::take(&mut streaming.reasoning);
+                    streaming.reasoning_rows = LazyRows::default();
+                }
+                rows
+            }
+            Err(_) => Vec::new(),
+        };
+        if rows.is_empty() {
+            self.request_frame();
+        } else {
+            let mut lines = Vec::new();
+            if !reasoning.trim().is_empty() {
+                lines = self.entry_rows(&[Entry::reasoning(reasoning)]);
+            }
+            lines.extend(self.spaced(RowKind::Assistant, &rows));
+            self.commit_lines(&lines);
+        }
+        true
+    }
+
+    /// Draws reasoning as it lands.
+    pub(super) fn reasoning_arrived(&self, delta: &str) {
+        lock_value(&self.stream.reasoning_started).get_or_insert_with(std::time::Instant::now);
+        if let Ok(mut streaming) = self.stream.text.lock() {
+            streaming.reasoning.push_str(&transcript::sanitize(delta));
+        }
+        self.request_frame();
+    }
+
+    /// Forgets the text of an attempt that failed. Returns whether that was
+    /// written to the session log.
+    pub(super) fn step_restarted(&self) -> bool {
+        if !self.journal_text(None) {
+            return false;
+        }
+        let committed = self
+            .stream
+            .text
+            .lock()
+            .is_ok_and(|streaming| streaming.committed > 0);
+        self.clear_streaming();
+        if let Some(retry) = self
+            .provider_retry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+        {
+            retry.delay = None;
+        }
+        if committed {
+            // What reached scrollback stays there: it was shown and is
+            // true of the attempt that failed.
+            self.commit(&[Entry::notice(
+                "the response restarted; the text above is from the failed attempt",
+            )]);
+        } else {
+            self.request_frame();
+        }
+        true
+    }
+
     /// Returns the escape that opens the reasoning lane.
     ///
     /// Resolved from the theme once per call and cached on the host, because
@@ -269,7 +360,7 @@ impl SessionHost {
     }
 
     /// Saves a delta or retry reset before changing the visible answer.
-    pub(super) fn journal_text(&self, delta: Option<&str>) -> bool {
+    fn journal_text(&self, delta: Option<&str>) -> bool {
         let Some(recorder) = &self.recorder else {
             return true;
         };
@@ -340,7 +431,7 @@ impl SessionHost {
     ///
     /// An open block taller than half the screen is printed through its last
     /// complete line, so the live region never has to hold it whole.
-    pub(super) fn sealed_answer_rows(&self, streaming: &mut StreamingText) -> Vec<String> {
+    fn sealed_answer_rows(&self, streaming: &mut StreamingText) -> Vec<String> {
         use transcript::Block;
         if self.accessible {
             return Vec::new();
@@ -464,7 +555,7 @@ impl SessionHost {
     /// Ends a step's hidden reasoning: returns its one `thought for` row and
     /// drops the text from the live state. None in `full` mode, or when the
     /// step has no reasoning.
-    pub(super) fn settle_reasoning(&self) -> Option<Entry> {
+    fn settle_reasoning(&self) -> Option<Entry> {
         if *lock_value(&self.stream.reasoning_mode) == ReasoningMode::Full {
             return None;
         }

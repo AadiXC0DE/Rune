@@ -51,6 +51,54 @@ impl Calls {
 }
 
 impl SessionHost {
+    /// Shows a call as running.
+    pub(super) fn call_started(&self, call: &turn::PreparedCall, activity: rune_tools::Activity) {
+        // What the model said before calling a tool is finished, so it
+        // moves into scrollback ahead of the call it led to.
+        let lines = self.narration_rows();
+        lock_value(&self.calls.live_tail).clear();
+        if let Ok(mut running) = self.calls.running.lock() {
+            running.push(Running {
+                id: call.id.clone(),
+                label: self.running_label(call, activity),
+                started: std::time::Instant::now(),
+                tail: call.name == "shell",
+            });
+        }
+        if lines.is_empty() {
+            self.draw_stream();
+        } else {
+            self.commit_lines(&lines);
+        }
+    }
+
+    /// Shows what became of a call, or holds its row back to be told with others.
+    pub(super) fn call_finished(
+        &self,
+        call: &turn::PreparedCall,
+        output: &ToolOutput,
+        elapsed: std::time::Duration,
+    ) {
+        self.touch_tool_paths(call);
+        if let Ok(mut running) = self.calls.running.lock() {
+            running.retain(|running| running.id != call.id);
+        }
+        // A plan change is reported by its own event.
+        if call.name == "update_plan" && !output.is_error {
+            self.request_frame();
+        } else if let Some(activity) = self.held_activity(call, output) {
+            lock_value(&self.calls.held).push(HeldRow {
+                activity,
+                row: self.finished_row(call, output, elapsed),
+                elapsed,
+            });
+            // Drawn at once, as a committed row would be.
+            self.draw_stream();
+        } else {
+            self.commit_finished(call, output, elapsed);
+        }
+    }
+
     /// Draws a finished call's row: the status glyph in the success or error
     /// colour, the tool and target as text, and the details after them dimmed.
     pub(super) fn styled_tool_rows(&self, row: &ToolRow, failed: bool) -> Vec<String> {
@@ -67,7 +115,7 @@ impl SessionHost {
     /// Returns the activity a finished call is held under, or `None` when it
     /// commits at once: grouping is off, it failed, it repeated an earlier
     /// call, or it is not an exploration call.
-    pub(super) fn held_activity(
+    fn held_activity(
         &self,
         call: &turn::PreparedCall,
         output: &ToolOutput,
@@ -209,11 +257,7 @@ impl SessionHost {
     }
 
     /// Returns what a running call is doing, such as `Reading src/app.js`.
-    pub(super) fn running_label(
-        &self,
-        call: &turn::PreparedCall,
-        activity: rune_tools::Activity,
-    ) -> String {
+    fn running_label(&self, call: &turn::PreparedCall, activity: rune_tools::Activity) -> String {
         let target = self.call_target(call);
         let subject = if target.is_empty() {
             &call.name

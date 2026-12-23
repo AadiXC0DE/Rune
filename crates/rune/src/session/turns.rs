@@ -42,6 +42,30 @@ pub(super) struct Lanes {
 }
 
 impl SessionHost {
+    /// Records the corrections the turn has just taken in, oldest first.
+    pub(super) fn steering_applied(&self, count: usize) {
+        // The drain takes every pending message, oldest first.
+        // Each correction is written where it entered the conversation,
+        // so a resumed session sees it before the steps that followed it.
+        let mut pending = lock_value(&self.lanes.steered);
+        let taken = (count).min(pending.len());
+        let applied: Vec<String> = pending.drain(..taken).collect();
+        drop(pending);
+        for text in &applied {
+            self.review.add_message(text);
+        }
+        if let Some(recorder) = &self.recorder {
+            let mut recorder = recorder
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for text in &applied {
+                if let Err(error) = recorder.correction(text) {
+                    recorder.journal_failed(error);
+                }
+            }
+        }
+    }
+
     /// Runs one turn with the children it starts.
     pub(super) fn run_turn(&self, history: &mut History) -> Result<turn::TurnOutcome> {
         crate::subagent::run_turn(

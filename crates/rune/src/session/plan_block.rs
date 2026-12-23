@@ -7,6 +7,7 @@ use rune_agent::history::History;
 use rune_term::theme::Slot;
 use rune_term::transcript;
 
+use super::screen::RowKind;
 use super::text::shorten;
 use super::{SessionHost, lock_value};
 
@@ -28,6 +29,24 @@ impl PlanBlock {
 }
 
 impl SessionHost {
+    /// Shows a plan the model reported, and pins it.
+    pub(super) fn plan_changed(&self, update: &rune_tools::PlanUpdate) {
+        *lock_value(&self.plan_block.update) = Some(update.clone());
+        if self.accessible {
+            self.draw_notice(&accessible_plan(update));
+        } else {
+            let sgr = |slot| self.theme().sgr(slot, self.depth);
+            let rows = plan_rows(
+                update,
+                usize::from(self.width()),
+                &sgr(Slot::Dim),
+                &sgr(Slot::Accent),
+                self.ascii,
+            );
+            self.commit_as(RowKind::Tool, &rows);
+        }
+    }
+
     /// Returns the rows of the plan pinned above the prompt, or none when it
     /// is hidden, finished, or the session is accessible.
     pub(super) fn pinned_plan(&self, width: usize) -> Vec<String> {
@@ -64,7 +83,7 @@ impl SessionHost {
 
 /// The whole plan as one line for accessible mode: progress, then every
 /// step with its state.
-pub(super) fn accessible_plan(update: &rune_tools::PlanUpdate) -> String {
+fn accessible_plan(update: &rune_tools::PlanUpdate) -> String {
     use rune_tools::update_plan::Status;
     let completed = update
         .plan
@@ -95,7 +114,7 @@ const PLAN_ROWS: usize = 5;
 /// Returns the rows that show a plan: every step when there are five or
 /// fewer, otherwise four starting one before the step in progress (or at the
 /// first pending step) and a row counting the rest.
-pub(super) fn plan_rows(
+fn plan_rows(
     update: &rune_tools::PlanUpdate,
     width: usize,
     dim: &str,

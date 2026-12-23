@@ -13,20 +13,15 @@ use rune_net::transport::Endpoint;
 use rune_policy::decision::Outcome;
 use rune_session::usage::HelperKind;
 use rune_term::footer::{self, ProviderRetry};
-use rune_term::theme::Slot;
-use rune_term::transcript::{self, Entry};
+use rune_term::transcript::Entry;
 use rune_tools::contract::{ExecutionContext, ToolOutput};
 use rune_tools::registry::Registry;
 
 use super::approval::approval_preview;
-use super::calls::{HeldRow, Running};
 use super::compaction::request_estimate;
 use super::models::lock_model;
 use super::permissions::lock_rules;
-use super::plan_block::{accessible_plan, plan_rows};
 use super::prefix::FrozenObjective;
-use super::screen::RowKind;
-use super::stream::{LazyRows, ReasoningMode};
 use super::undo::{HOLD_WAIT, mutating_path, rename_snapshot};
 use super::{SessionHost, lock_value};
 use crate::context_watch;
@@ -498,15 +493,6 @@ impl Host for SessionHost {
     }
 
     fn emit(&self, event: Event) {
-        // Text is accumulated as it arrives and drawn straight away, which is
-        // what makes an answer appear while it is being written rather than
-        // after the whole response has been received.
-        //
-        // Each delta is sanitized on its own before it is kept. Model output can
-        // carry sequences a terminal acts on, such as a clipboard write or a
-        // screen clear, and the rows drawn from this text reach the terminal
-        // as they are. A sequence split across two deltas loses its introducer
-        // in the first, so what arrives in the second is plain text.
         if !self.keeps_hold(&event) {
             self.flush_held();
         }
@@ -556,121 +542,22 @@ impl Host for SessionHost {
                 }
             }
             Event::TextDelta { delta } => {
-                let delta = transcript::sanitize(delta);
-                if !self.journal_text(Some(&delta)) {
+                if !self.text_arrived(delta) {
                     return;
                 }
-                // The answer has begun, so collapsed reasoning becomes its one row.
-                if let Some(summary) = self.settle_reasoning() {
-                    self.commit(&[summary]);
-                }
-                let mut reasoning = String::new();
-                let rows = match self.stream.text.lock() {
-                    Ok(mut streaming) => {
-                        streaming.answer.push_str(&delta);
-                        let rows = self.sealed_answer_rows(&mut streaming);
-                        // Reasoning shown in full is above the answer, so it
-                        // reaches scrollback first.
-                        if !rows.is_empty()
-                            && *lock_value(&self.stream.reasoning_mode) == ReasoningMode::Full
-                        {
-                            reasoning = std::mem::take(&mut streaming.reasoning);
-                            streaming.reasoning_rows = LazyRows::default();
-                        }
-                        rows
-                    }
-                    Err(_) => Vec::new(),
-                };
-                if rows.is_empty() {
-                    self.request_frame();
-                } else {
-                    let mut lines = Vec::new();
-                    if !reasoning.trim().is_empty() {
-                        lines = self.entry_rows(&[Entry::reasoning(reasoning)]);
-                    }
-                    lines.extend(self.spaced(RowKind::Assistant, &rows));
-                    self.commit_lines(&lines);
-                }
             }
-            Event::ReasoningDelta { delta } => {
-                lock_value(&self.stream.reasoning_started)
-                    .get_or_insert_with(std::time::Instant::now);
-                if let Ok(mut streaming) = self.stream.text.lock() {
-                    streaming.reasoning.push_str(&transcript::sanitize(delta));
-                }
-                self.request_frame();
-            }
+            Event::ReasoningDelta { delta } => self.reasoning_arrived(delta),
             Event::StepRestarted { .. } => {
-                if !self.journal_text(None) {
+                if !self.step_restarted() {
                     return;
                 }
-                let committed = self
-                    .stream
-                    .text
-                    .lock()
-                    .is_ok_and(|streaming| streaming.committed > 0);
-                self.clear_streaming();
-                if let Some(retry) = self
-                    .provider_retry
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .as_mut()
-                {
-                    retry.delay = None;
-                }
-                if committed {
-                    // What reached scrollback stays there: it was shown and is
-                    // true of the attempt that failed.
-                    self.commit(&[Entry::notice(
-                        "the response restarted; the text above is from the failed attempt",
-                    )]);
-                } else {
-                    self.request_frame();
-                }
             }
-            Event::ToolStarted { call, activity } => {
-                // What the model said before calling a tool is finished, so it
-                // moves into scrollback ahead of the call it led to.
-                let lines = self.narration_rows();
-                lock_value(&self.calls.live_tail).clear();
-                if let Ok(mut running) = self.calls.running.lock() {
-                    running.push(Running {
-                        id: call.id.clone(),
-                        label: self.running_label(call, *activity),
-                        started: std::time::Instant::now(),
-                        tail: call.name == "shell",
-                    });
-                }
-                if lines.is_empty() {
-                    self.draw_stream();
-                } else {
-                    self.commit_lines(&lines);
-                }
-            }
+            Event::ToolStarted { call, activity } => self.call_started(call, *activity),
             Event::ToolFinished {
                 call,
                 output,
                 elapsed,
-            } => {
-                self.touch_tool_paths(call);
-                if let Ok(mut running) = self.calls.running.lock() {
-                    running.retain(|running| running.id != call.id);
-                }
-                // A plan change is reported by its own event.
-                if call.name == "update_plan" && !output.is_error {
-                    self.request_frame();
-                } else if let Some(activity) = self.held_activity(call, output) {
-                    lock_value(&self.calls.held).push(HeldRow {
-                        activity,
-                        row: self.finished_row(call, output, *elapsed),
-                        elapsed: *elapsed,
-                    });
-                    // Drawn at once, as a committed row would be.
-                    self.draw_stream();
-                } else {
-                    self.commit_finished(call, output, *elapsed);
-                }
-            }
+            } => self.call_finished(call, output, *elapsed),
             Event::ToolDenied { call, reason } => {
                 let mut lines = self.narration_rows();
                 lines.extend(
@@ -678,22 +565,7 @@ impl Host for SessionHost {
                 );
                 self.commit_lines(&lines);
             }
-            Event::PlanUpdated { update } => {
-                *lock_value(&self.plan_block.update) = Some(update.clone());
-                if self.accessible {
-                    self.draw_notice(&accessible_plan(update));
-                } else {
-                    let sgr = |slot| self.theme().sgr(slot, self.depth);
-                    let rows = plan_rows(
-                        update,
-                        usize::from(self.width()),
-                        &sgr(Slot::Dim),
-                        &sgr(Slot::Accent),
-                        self.ascii,
-                    );
-                    self.commit_as(RowKind::Tool, &rows);
-                }
-            }
+            Event::PlanUpdated { update } => self.plan_changed(update),
             Event::Notice { text } => self.draw_notice(text),
             Event::ContextPruned {
                 results,
@@ -712,28 +584,7 @@ impl Host for SessionHost {
                 if *settled { " at a settled point" } else { "" }
             )),
             // A queued message is reported once the turn ends, from the events.
-            // The drain takes every pending message, oldest first.
-            // Each correction is written where it entered the conversation,
-            // so a resumed session sees it before the steps that followed it.
-            Event::SteeringApplied { count, .. } => {
-                let mut pending = lock_value(&self.lanes.steered);
-                let taken = (*count).min(pending.len());
-                let applied: Vec<String> = pending.drain(..taken).collect();
-                drop(pending);
-                for text in &applied {
-                    self.review.add_message(text);
-                }
-                if let Some(recorder) = &self.recorder {
-                    let mut recorder = recorder
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    for text in &applied {
-                        if let Err(error) = recorder.correction(text) {
-                            recorder.journal_failed(error);
-                        }
-                    }
-                }
-            }
+            Event::SteeringApplied { count, .. } => self.steering_applied(*count),
             // The result ends with a note saying what ran.
             Event::CallRepaired { .. } | Event::ToolRewritten { .. } => {}
             // Said in scrollback, so the reader knows why the turn went on.
