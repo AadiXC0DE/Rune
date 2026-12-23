@@ -421,6 +421,26 @@ Notable changes, newest first. Each entry describes what a user can observe.
   only go back when the conversation can.
 - A message queued while the provider declined a request was sent to the same model as soon
   as the model list closed. It waits in the draft, as after any other failed turn.
+  before it had changed as well. Each conversation now undoes its own turns only.
+- `/undo`, `/redo`, `/rewind` and `rune session restore` give a file back byte for byte.
+  Where `.gitattributes` tells git to convert it, a file could come back with other line
+  endings or in UTF-8 instead of UTF-16. For the same reason `auto` mode refused to remove
+  such files, and now it can.
+- One file or folder git cannot take in no longer ends undo for the whole session: a
+  repository without a commit inside the project, or on Windows a file another program
+  holds. A checkpoint leaves it out, and undo leaves it as it is.
+- With `--accessible` a line typed before an approval or a question is shown no longer
+  answers it. A `yes` typed ahead ran the command, and any other prompt denied it and was
+  lost. The line stays the next prompt; in a script, answer once the question is printed.
+- A turn of `--accessible` no longer keeps a processor busy once its input has ended.
+- An image in a message sent while a turn runs reaches the model. Only its label was
+  sent, without a word. Such a message waits for its own turn, after Enter too.
+- `/redo confirm` brings a turn back although files changed outside the session since.
+  `/redo` advised `/undo confirm` there, which took back another turn instead.
+- `rune sessions stop` right after `rune ask --background` stops the run. The request was
+  dropped while the run still prepared its turn, and it went on.
+- `/compact` can be stopped, with the keys that stop a turn or with `/cancel`, and it is not
+  sent once the spending limit is reached.
 - A first checkpoint that took over 30 seconds failed and left a lock behind that made
   every later one fail, so nothing could be undone in that project.
 - `/undo`, `/redo` and `/rewind` put many files back at once. On Windows it took over 10 s
