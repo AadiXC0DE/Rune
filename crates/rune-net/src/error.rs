@@ -508,6 +508,8 @@ const QUOTA: &[&str] = &[
     "usage limit",
     "usage_limit",
     "spending limit",
+    "spend limit",
+    "spend_limit",
     "key limit exceeded",
     "credit balance is too low",
     "any credits",
@@ -1091,6 +1093,14 @@ mod tests {
             Some(1)
         );
 
+        for code in [
+            "organization_usage_limit_exceeded",
+            "api_key_spend_limit_exceeded",
+        ] {
+            let body = format!(r#"{{"error":{{"code":"{code}","message":"429"}}}}"#);
+            let error = NetError::classify_status(429, &body).to_rune_error();
+            assert!(is_limit(&error), "{code}");
+        }
         let slow = NetError::classify_status(429, r#"{"error":{"message":"slow down"}}"#);
         assert!(!is_limit(&slow.to_rune_error()));
     }
