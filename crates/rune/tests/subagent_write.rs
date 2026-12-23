@@ -533,6 +533,36 @@ fn a_child_stopped_at_its_step_limit_keeps_its_changes_out_and_says_where() {
     );
 }
 
+/// It is asked what is left to do, not to finish.
+#[test]
+fn a_stopped_child_that_is_continued_to_read_keeps_its_changes_out() {
+    let project = Project::new();
+    project.configure("[limits]\nmax_agent_steps = 6\n");
+    let mut turns = vec![start(&[(
+        "start",
+        json!({"task": "ALPHA change", "write": true}),
+    )])];
+    turns.push(child("ALPHA", edits("two.txt", "two", "half done")));
+    for _ in 0..3 {
+        turns.push(child("ALPHA", call("glob_files", &json!({"pattern": "*"}))));
+    }
+    turns.push(child("ALPHA", Turn::text("not finished")));
+    turns.push(start(&[(
+        "ask",
+        json!({"task": "WHAT is left", "continue": "child-1", "write": false}),
+    )]));
+    turns.push(child("WHAT", Turn::text("the other half")));
+    turns.extend(finish());
+    let run = project.ask(turns);
+    let first = run.result("start");
+    assert!(first.contains("were not brought back"), "{first}");
+    let second = run.result("ask");
+    assert!(second.contains("the other half"), "{second}");
+    assert!(!second.contains("in the project now"), "{second}");
+    assert_eq!(project.read("two.txt").as_deref(), Some("two\n"));
+    assert_eq!(project.copies().len(), 1);
+}
+
 #[test]
 fn a_path_the_rules_refuse_is_refused_in_the_copy_and_on_the_way_back() {
     let project = Project::new();

@@ -715,7 +715,13 @@ impl Runner<'_> {
         } = ran;
         // A limit or a failure ends a child in the middle of its work.
         let completed = !stopped && matches!(finished, Ok((_, None)));
-        let settled = self.settle_copy(&mut child, completed);
+        // One that was continued only to read leaves its unfinished work where
+        // it is.
+        let settled = if child.writes {
+            self.settle_copy(&mut child, completed)
+        } else {
+            Settled::default()
+        };
         let (seq, name) = (child.seq, child.name.clone());
         self.release(child);
         // Stopping one child is the user's choice, not a failure of the work:
