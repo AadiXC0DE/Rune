@@ -2726,8 +2726,10 @@ export: `[hidden by rune: value of DB_PASSWORD]`, `[hidden by rune: GitHub token
 - What a `.env` file (`.env`, `.env.local`, `prod.env`, `.envrc`; not `.env.example`) or
   Rune's own environment holds under a name such as `..._KEY`, `..._TOKEN`, `..._SECRET`
   or `..._PASSWORD`, and the password in a URL there. The files at the root of the project
-  are read when a turn starts, others when a call names them. A value that is an ordinary
-  word, such as `postgres`, is hidden only where its name stands before it.
+  are read when a turn starts, others when a call names them. When a command or its
+  output names such a file, a line `NAME=value` in the output counts as well, wherever
+  the file is. A value that is an ordinary word, such as `postgres`, is hidden only where
+  its name stands before it.
 
 The model can use a variable by name. When it edits a file that holds a secret it writes
 the mark, and `edit_file`, `write_file` and `apply_patch` put the value back, only where

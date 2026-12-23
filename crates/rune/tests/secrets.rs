@@ -321,3 +321,76 @@ fn what_is_piped_into_a_run_is_masked_too() {
     assert!(sent.contains("could not log in with [hidden by rune: value of DB_PASSWORD]"));
     assert!(!sent.contains(&password) && !project.written().contains(&password));
 }
+
+/// Each run is a process of its own, which has learned nothing before.
+#[test]
+fn a_nested_env_file_is_masked_however_it_is_reached() {
+    let run = |command: &str| json!({ "action": "run", "command": command });
+    let once = |command: &str| vec![call("last", "shell", &run(command))];
+    let background = vec![
+        call(
+            "start",
+            "shell",
+            &json!({
+                "action": "run",
+                "command": "sleep 2; cd api && cat .env.local",
+                "yield_time_ms": 250,
+            }),
+        ),
+        call(
+            "last",
+            "shell",
+            &json!({
+                "action": "interact",
+                "session_id": "$SHELL_SESSION",
+                "until_exit": true,
+                "yield_time_ms": 60_000,
+            }),
+        ),
+    ];
+    for (seed, turns, shown) in [
+        (41, once("cd api && cat .env.local"), true),
+        (43, once("find . -name .env.local -exec cat {} +"), true),
+        (47, once("git diff"), true),
+        // Without the name beside it.
+        (53, once("cd api && cut -d= -f2 .env.local"), false),
+        (59, background, true),
+    ] {
+        let secret = body(20, seed);
+        let project = Project::new(
+            &[
+                ("README", "x\n"),
+                ("api/.env.local", "API_SECRET=\nPORT=1\n"),
+            ],
+            "",
+        );
+        for arguments in [&["init", "-q"][..], &["add", "-A"]] {
+            let output = Command::new("git")
+                .args(arguments)
+                .current_dir(project.path(""))
+                .output()
+                .expect("git");
+            assert!(output.status.success(), "{output:?}");
+        }
+        std::fs::write(
+            project.path("api/.env.local"),
+            format!("API_SECRET={secret}\nPORT=3000\n"),
+        )
+        .expect("file");
+        let mut turns = turns;
+        turns.push(Turn::text("done"));
+        let provider = ScriptedProvider::start(turns);
+        project.rune(&provider.base_url(), &["ask", "Look."]);
+        let output = result(&provider, "last");
+        assert!(output.contains("3000"), "{output}");
+        assert!(!output.contains(&secret), "{output}");
+        assert!(
+            !shown || output.contains("API_SECRET=[hidden by rune: value of API_SECRET]"),
+            "{output}"
+        );
+        for request in provider.requests() {
+            assert!(!request.body.contains(&secret), "{}", request.body);
+        }
+        assert!(!project.written().contains(&secret));
+    }
+}

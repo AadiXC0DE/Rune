@@ -478,7 +478,7 @@ fn patch_counts(input: &str, diff: Option<&str>) -> Vec<(String, u64, u64)> {
 /// Sessions a shell result names, in order: true for one still running
 /// (`as session {id} (`, `session {id} running`, `session {id} survived`),
 /// false for one that ended (`session {id} ended`).
-fn session_mentions(text: &str) -> Vec<(String, bool)> {
+pub(crate) fn session_mentions(text: &str) -> Vec<(String, bool)> {
     const WORD: &str = "session ";
     let mut mentions = Vec::new();
     let mut rest = text;

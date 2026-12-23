@@ -13,6 +13,7 @@
 //!   exhausted retry/objective budget or consecutive identical failure cap stops it.
 //! - Finalization happens exactly once, so a session cannot record a turn twice.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
@@ -4405,22 +4406,46 @@ fn redact_output(mut output: ToolOutput, host: &dyn Host) -> ToolOutput {
     output
 }
 
+/// Commands left running that read a `.env` file, by the session their later
+/// output is asked for with.
+static SHOWS_SETTINGS: std::sync::Mutex<BTreeSet<String>> = std::sync::Mutex::new(BTreeSet::new());
+
 /// Learns the secrets of the files a call read, which its output may show in
 /// part or without their names.
 fn learn_secrets(call: &PreparedCall, host: &dyn Host, execution: &Result<ToolOutput>) {
-    let shown = execution.as_ref().map_or("", |output| output.text.as_str());
+    let shown = match execution {
+        Ok(output) => output.full_text.as_deref().unwrap_or(&output.text),
+        Err(error) => error.detail().observed.as_deref().unwrap_or_default(),
+    };
     let paged = call.name == "read_file" && call.arguments.contains("start_line");
-    if !paged && !call.arguments.contains(".env") && !shown.contains(".env") {
+    let continued = call.arguments.contains("session_id");
+    if !paged && !continued && !call.arguments.contains(".env") && !shown.contains(".env") {
         return;
     }
     let context = host.context();
     let arguments: serde_json::Value = serde_json::from_str(&call.arguments).unwrap_or_default();
     let text = |key: &str| arguments.get(key).and_then(serde_json::Value::as_str);
+    let mut sessions = SHOWS_SETTINGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut shows = text("session_id").is_some_and(|id| sessions.contains(id));
     let directory = context.workspace().join(text("cwd").unwrap_or_default());
-    for words in ["path", "command", "input"].into_iter().filter_map(text) {
+    for words in ["path", "command", "input", "chars"]
+        .into_iter()
+        .filter_map(text)
+    {
+        shows |= secrets::names_env_file(words);
         secrets::learn_named(&directory, words);
     }
+    if shows && call.name == "shell" {
+        let left = crate::ledger::session_mentions(shown);
+        sessions.extend(left.into_iter().filter(|(_, runs)| *runs).map(|(id, _)| id));
+    }
+    drop(sessions);
     secrets::learn_named(context.workspace(), shown);
+    if shows || secrets::names_env_file(shown) {
+        secrets::learn_shown(shown);
+    }
     if paged && let Some(path) = text("path") {
         secrets::learn_key_file(&resolved_path(host, path));
     }

@@ -21,7 +21,7 @@ use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use camino::Utf8Path;
+use camino::{Utf8Path, Utf8PathBuf};
 
 use crate::error::{ErrorCode, Result, RuneError};
 
@@ -201,37 +201,107 @@ pub fn learn_project(workspace: &Utf8Path) {
     }
 }
 
+/// Whether a character ends a word of a command line or a listing.
+fn ends_a_word(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '"' | '\'' | '`' | ';' | '|' | '&' | '<' | '>' | '(' | ')' | '=' | ':' | ','
+        )
+}
+
 /// Learns from the files a call names, before its output is masked: any `.env`
 /// file among the words of `text`, a path, a command line or a listing whose
-/// paths start in `directory`.
+/// paths start in `directory`, or in a folder the line goes to before.
 pub fn learn_named(directory: &Utf8Path, text: &str) {
-    /// Most files one text may have read.
+    /// Most files one text may have read, and folders they are looked for in.
     const MOST: usize = 32;
     if OFF.load(Ordering::Relaxed) || !text.contains(".env") {
         return;
     }
-    let ends_a_word = |ch: char| {
-        ch.is_whitespace()
-            || matches!(
-                ch,
-                '"' | '\'' | '`' | ';' | '|' | '&' | '<' | '>' | '(' | ')' | '=' | ':' | ','
-            )
-    };
-    let mut seen: Vec<&str> = Vec::new();
-    for word in text.split(ends_a_word).filter(|word| word.contains(".env")) {
-        if seen.contains(&word) {
+    let mut folders = vec![directory.to_owned()];
+    let mut seen: Vec<Utf8PathBuf> = Vec::new();
+    let mut before = "";
+    for word in text.split(ends_a_word).filter(|word| !word.is_empty()) {
+        if matches!(before, "cd" | "pushd" | "-C")
+            && folders.len() < MOST
+            && let Some(from) = folders.last()
+        {
+            folders.push(from.join(word));
+        }
+        before = word;
+        if !word.contains(".env") {
             continue;
         }
-        if seen.len() >= MOST {
-            return;
+        for folder in &folders {
+            let path = folder.join(word);
+            if seen.contains(&path) {
+                continue;
+            }
+            if seen.len() >= MOST {
+                return;
+            }
+            let name = path.file_name().unwrap_or_default();
+            if name.contains(['*', '?']) {
+                learn_env_files_in(path.parent().unwrap_or(folder));
+            } else if is_env_file(name) {
+                learn_env_file(path.as_std_path());
+            }
+            seen.push(path);
         }
-        seen.push(word);
-        let path = directory.join(word);
-        let name = path.file_name().unwrap_or_default();
-        if name.contains(['*', '?']) {
-            learn_env_files_in(path.parent().unwrap_or(directory));
-        } else if is_env_file(name) {
-            learn_env_file(path.as_std_path());
+    }
+}
+
+/// Whether a command line or an output names a `.env` file, and not only the
+/// environment, as `process.env` and a method called `env` do.
+#[must_use]
+pub fn names_env_file(text: &str) -> bool {
+    text.match_indices(".env").any(|(at, _)| {
+        let (head, tail) = text.split_at(at);
+        let head = head.rsplit(ends_a_word).next().unwrap_or_default();
+        let end = tail.find(ends_a_word).unwrap_or(tail.len());
+        let (tail, after) = tail.split_at(end);
+        let word = format!("{head}{tail}");
+        let name = word.rsplit(['/', '\\']).next().unwrap_or_default();
+        is_env_file(name.trim_end_matches(['*', '?']))
+            && !after.starts_with('(')
+            && !matches!(name, "process.env" | "import.meta.env")
+    })
+}
+
+/// Learns the values an output shows beside their names, for one that
+/// [`names_env_file`] or whose command does: wherever the file is and however it
+/// was reached, its lines are here.
+///
+/// A line is `NAME=value` as such files have it, by itself or behind what a
+/// diff, a search or a numbered listing puts before it. Code that calls for a
+/// value is not one.
+pub fn learn_shown(text: &str) {
+    if OFF.load(Ordering::Relaxed) {
+        return;
+    }
+    for line in text.lines() {
+        let Some((left, value)) = line.split_once('=') else {
+            continue;
+        };
+        let part = |ch: char| ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == '_';
+        let before = left.trim_end_matches(part);
+        let name = &left[before.len()..];
+        let before = before.trim();
+        let before = before.strip_suffix("export").unwrap_or(before).trim_end();
+        let alone = before.bytes().all(|byte| byte.is_ascii_digit())
+            || (before.ends_with(['+', '-', ':', '|', '<', '>'])
+                && !before.contains(char::is_whitespace));
+        let value = plain_value(value);
+        let calls = value.ends_with([')', ']'])
+            && value.find(['(', '[']).is_some_and(|at| {
+                at > 0
+                    && value[..at]
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.'))
+            });
+        if alone && !name.is_empty() && !calls && !value.starts_with('`') {
+            learn_value(name, value);
         }
     }
 }
@@ -273,22 +343,31 @@ fn learn_settings(text: &str) {
         let Some((name, value)) = line.split_once('=') else {
             continue;
         };
-        let value = value.trim();
-        let value = match value.chars().next() {
-            Some(quote @ ('"' | '\'')) => {
-                let inner = value.get(1..).unwrap_or_default();
-                inner.split(quote).next().unwrap_or(inner)
-            }
-            _ => value.split(" #").next().unwrap_or(value).trim_end(),
-        };
-        learn_value(name.trim(), value);
+        learn_value(name.trim(), plain_value(value));
+    }
+}
+
+/// What the right side of a line of a `.env` file stands for, without its quotes
+/// or the comment behind it.
+fn plain_value(value: &str) -> &str {
+    let value = value.trim();
+    match value.chars().next() {
+        Some(quote @ ('"' | '\'')) => {
+            let inner = value.get(1..).unwrap_or_default();
+            inner.split(quote).next().unwrap_or(inner)
+        }
+        _ => value.split(" #").next().unwrap_or(value).trim_end(),
     }
 }
 
 /// Remembers what `name` holds, when it is a secret or a URL with a password.
 fn learn_value(name: &str, value: &str) {
     let well_formed = |ch: char| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.');
-    if name.starts_with('#') || !name.chars().all(well_formed) || is_made_up(value) {
+    if name.starts_with('#')
+        || !name.chars().all(well_formed)
+        || is_made_up(value)
+        || value.contains(MARK)
+    {
         return;
     }
     if let Some(password) = password_in_url(value) {

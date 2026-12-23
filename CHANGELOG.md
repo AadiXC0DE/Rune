@@ -345,6 +345,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 #### Costs and limits
 
+- The secrets of a `.env` file in a subfolder were sent after `cd api && cat .env`, with
+  `find`, in a `git diff` and from a command left running. They are masked now.
 - `rune review` sent changes to files on your `private_files` list. They are left out, in
   a pull request too, and it says how many files that were.
 - `/undo` deleted ignored files, such as a local database or `.env`, after a turn that
