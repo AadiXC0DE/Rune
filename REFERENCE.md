@@ -1144,8 +1144,9 @@ tokens per run, cache share, and cost where the model's prices are known.
 `--only a,b` picks tasks, `--trials N` repeats each, `--jobs N` runs several at once,
 `--logs <dir>` keeps the output of every run, and `--json` prints every
 run and the summary as one object. A task may name its `split`, `dev` or `heldout`, and
-`--split` runs one of them. Runs use your configuration, so a model or
-provider given to `rune bench` applies to each of them. The exit status is 0
+`--split` runs one of them. Runs use your configuration, and every
+global option given to `rune bench`, such as `--model` or `--agent`, applies to each of them,
+except `--permission-mode`. The exit status is 0
 only when every run passed. `bench/tasks/` holds six tasks in JavaScript, Python, Go
 and Rust, each with a `solution/` that `python3 bench/kit/run.py validate` uses to prove the task
 fails as shipped and passes once solved; see `bench/README.md`.

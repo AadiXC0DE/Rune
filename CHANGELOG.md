@@ -524,6 +524,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
   `config.toml` that does not exist is said at the start of a session.
 - `session_titles = false` still named sessions.
 - `provider_order` had no effect on Vercel AI Gateway, which reads it elsewhere.
+- `rune bench` dropped `--agent`, `--network`, `--fast`, `--trace` and other global options
+  without a word. Its runs get all of them; the permission mode stays full access.
 - Skills in a project's `.rune/skills` folder are found. Its commands and agents
   already were.
 - The list of skills the model is given follows the `context_window` you declare in

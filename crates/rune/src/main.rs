@@ -3535,18 +3535,7 @@ fn run_bench(launch: &Launch, output: &OutputFlags) -> Result<ExitCode> {
         .and_then(|path| Utf8PathBuf::from_path_buf(path).ok())
         .ok_or_else(|| RuneError::new(ErrorCode::Internal, "cannot read the working directory"))?;
     // The global flags chosen for this process apply to every run.
-    let overrides = bench::overrides(
-        &bench::Forwarded {
-            model: launch.model.as_deref(),
-            provider: launch.provider.as_deref(),
-            effort: launch.effort.as_deref(),
-            limits: &launch.limit_overrides,
-            add_dirs: &launch.add_dirs,
-            allow_unsandboxed: launch.allow_unsandboxed,
-            offline: launch.offline,
-        },
-        &cwd,
-    );
+    let overrides = bench::overrides(&launch.globals, &cwd);
 
     let json = output.json;
     let runs = bench::run_all(

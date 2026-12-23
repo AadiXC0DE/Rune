@@ -841,3 +841,28 @@ fn every_host_keeps_to_the_spending_limit() {
         |_| endless(4_000),
     );
 }
+
+#[test]
+fn a_benchmark_passes_its_global_options_on() {
+    let fixture = Fixture::new("");
+    fixture.write(
+        "config/rune/agents/reader.md",
+        "---\nname: reader\ndescription: Reads.\ntools: [read_file]\n---\nPROFILE TEXT\n",
+    );
+    fixture.write("tasks/one/repo/a.txt", "a\n");
+    let task = json!({"prompt": "go", "verify": "git --version"});
+    fixture.write("tasks/one/task.json", &task.to_string());
+    let server = endless(10);
+    let output = fixture
+        .command(&server)
+        .args(["--agent", "reader", "bench"])
+        .arg(fixture.path("tasks"))
+        .output()
+        .expect("rune runs");
+    let asked = server.asked();
+    let first = asked
+        .iter()
+        .find(|asked| asked.method == "POST")
+        .unwrap_or_else(|| panic!("nothing was asked: {output:?}"));
+    assert!(first.body.contains("PROFILE TEXT"), "{}", first.body);
+}
