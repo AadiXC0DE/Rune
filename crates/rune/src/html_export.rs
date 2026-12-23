@@ -288,7 +288,7 @@ fn tool_call(
 
 /// A preformatted block, cut to [`SHOWN_CHARS`] with a note saying so.
 fn block(out: &mut String, body: &str, diff: bool) {
-    let body = rune_net::redact::redact(body);
+    let body = redact(body);
     let body = body.as_str();
     let total = body.chars().count();
     let shown = if total > SHOWN_CHARS {
@@ -358,7 +358,7 @@ fn looks_like_diff(body: &str) -> bool {
 /// Fenced blocks keep their text exactly; other lines group into paragraphs
 /// at blank lines, with backtick spans set as inline code.
 fn prose(message: &str) -> String {
-    let message = rune_net::redact::redact(message);
+    let message = redact(message);
     let mut out = String::new();
     let mut paragraph: Vec<&str> = Vec::new();
     let mut fence: Option<(String, Vec<&str>)> = None;
@@ -424,9 +424,15 @@ fn inline(line: &str) -> String {
     out
 }
 
+/// Session text without its secrets, also those a log from before they were
+/// masked holds.
+fn redact(raw: &str) -> String {
+    rune_net::redact::redact(&rune_core::secrets::mask_typed(raw))
+}
+
 /// Session text made safe for an element body: redacted, then escaped.
 fn text(raw: &str) -> String {
-    escape(&rune_net::redact::redact(raw))
+    escape(&redact(raw))
 }
 
 /// Escapes the characters that are markup in element bodies and attributes.

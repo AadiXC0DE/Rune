@@ -57,7 +57,9 @@ contacts them otherwise.
 What the provider receives: the system prompt, the conversation, every tool result the model reads
 (file contents, command output, fetched pages), images you attach or ask the `vision` tool to read,
 and your key in a request header. The active key, and the credential variables withheld from
-commands, are replaced with `[redacted credential]` in tool output before it is sent. All of these go to the same configured
+commands, are replaced with `[redacted credential]` in tool output before it is sent. Keys of a
+known shape, private keys and the secret values of your `.env` files are replaced by a mark that
+names them (`mask_secrets`, on by default). All of these go to the same configured
 endpoint:
 
 - Each turn of a session, `rune ask`, `rune rpc` and `rune acp`.

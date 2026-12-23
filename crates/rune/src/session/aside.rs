@@ -97,7 +97,8 @@ pub(super) fn prepare(
     plan.messages.push(Message::user(format!(
         "<side_question>The user asks something on the side. Answer in a few sentences from \
          what is above. Do not call tools and do not go on with the work: neither this question \
-         nor your answer stays in the conversation.\n\n{question}</side_question>"
+         nor your answer stays in the conversation.\n\n{}</side_question>",
+        rune_core::secrets::mask_typed(question)
     )));
     // The cache is read and nothing is written to it.
     plan.cache_markers = MarkerPolicy::SharedPrefix;

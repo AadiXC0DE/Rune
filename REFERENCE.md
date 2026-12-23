@@ -2115,6 +2115,31 @@ private_files = ["~/vault", "deploy/secrets", ".env"]
 A project that needs a private file at run time, such as `.env`, cannot read it from a
 sandboxed command once it is on the list.
 
+### Secrets
+
+A secret is replaced by a mark before it reaches a model, the session log, a hook or an
+export: `[hidden by rune: value of DB_PASSWORD]`, `[hidden by rune: GitHub token]`,
+`[hidden by rune: private key, line 1]`. What counts:
+
+- Tokens with the shape a known service gives them, matched by prefix, length and
+  alphabet: Anthropic, OpenAI, OpenRouter, Google, AWS, GitHub, GitLab, Slack, Stripe,
+  npm, PyPI, Hugging Face, Groq and others, and signed web tokens. One made up for a
+  manual or a test (`AKIAIOSFODNN7EXAMPLE`, `sk-test-...`) stays, and so do hashes and ids.
+- The body of a private key.
+- What a `.env` file (`.env`, `.env.local`, `prod.env`, `.envrc`; not `.env.example`) or
+  Rune's own environment holds under a name such as `..._KEY`, `..._TOKEN`, `..._SECRET`
+  or `..._PASSWORD`, and the password in a URL there. The files at the root of the project
+  are read when a turn starts, others when a call names them. A value that is an ordinary
+  word, such as `postgres`, is hidden only where its name stands before it.
+
+The model can use a variable by name. When it edits a file that holds a secret it writes
+the mark, and `edit_file`, `write_file` and `apply_patch` put the value back, only where
+that file holds it already or you typed it in this conversation. An edit that cannot tell
+which value a mark stands for is refused, and so is a command that has a mark in it.
+
+Text is masked once, as it enters the conversation, so what was sent never changes.
+`mask_secrets = false` in the user configuration turns this off.
+
 ### Safety review
 
 In `auto` mode an action no rule decides, or one a rule asks about, goes to a

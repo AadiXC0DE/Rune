@@ -474,6 +474,9 @@ Settings are read from the user configuration file, the project's file, the envi
 | `sandbox` | one of auto, windows | auto | `RUNE_SANDBOX` | Which sandbox holds commands: auto, or windows for the Windows container. |
 | `allow_unsandboxed` | boolean | false (true on Windows) | `RUNE_ALLOW_UNSANDBOXED` | Run commands unsandboxed when no sandbox works on this machine. |
 | `sandbox_cache_roots` | list of strings | default | none | Directories commands may write besides the workspace. |
+| `private_files` | list of strings | none | none | Files and folders to treat like the credential locations. |
+| `mask_secrets` | boolean | true | none | Replace secrets by a mark before text goes to a model or a log. |
+| `sandbox_expose` | list of strings | none | none | Service sockets sandboxed commands on Linux may reach. |
 | `post_tool_hook` | table | disabled | none | Command that observes each completed tool result. |
 | `pre_tool_hook` | table | disabled | none | Command that may veto a tool call before it runs. |
 | `hooks` | list of tables | none | none | Programs run at points of a session. |
@@ -1145,7 +1148,7 @@ Rune talks to the provider you chose in a session, connected with `rune connect`
 
 A `base_url` in the configuration replaces the preset's host. Rune also recognizes a few regional hosts (`open.bigmodel.cn`, `api.moonshot.cn`, `dashscope.aliyuncs.com`, `dashscope-intl.aliyuncs.com`) to adjust the request format when you set one as `base_url`; it never contacts them otherwise.
 
-What the provider receives: the system prompt, the conversation, every tool result the model reads (file contents, command output, fetched pages), images you attach or ask the `vision` tool to read, and your key in a request header. The active key, and the credential variables withheld from commands, are replaced with `[redacted credential]` in tool output before it is sent. All of these go to the same configured endpoint:
+What the provider receives: the system prompt, the conversation, every tool result the model reads (file contents, command output, fetched pages), images you attach or ask the `vision` tool to read, and your key in a request header. The active key, and the credential variables withheld from commands, are replaced with `[redacted credential]` in tool output before it is sent. Keys of a known shape, private keys and the secret values of your `.env` files are replaced by a mark that names them (`mask_secrets`, on by default). All of these go to the same configured endpoint:
 
 - Each turn of a session, `rune ask`, `rune rpc` and `rune acp`.
 - Helper requests: subagents, conversation compaction, the reviewing model in `auto` mode (`review_model`) and image analysis (`vision_model`).

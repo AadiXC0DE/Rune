@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::id::ToolCallId;
+use rune_core::secrets;
 use rune_net::message::{ContentPart, Message, Role, validate};
 use rune_net::provider::Provider;
 use rune_tools::result_store::Store;
@@ -518,13 +519,20 @@ impl History {
     ///
     /// Returns the sequence number assigned.
     pub fn push_user(&mut self, text: impl Into<String>) -> u64 {
+        let mut text = text.into();
+        secrets::mask_typed_in(&mut text);
         let seq = self.take_seq();
         self.turns.push(Turn::user(seq, text));
         seq
     }
 
     /// Adds a user turn built from parts, such as text followed by images.
-    pub fn push_user_parts(&mut self, parts: Vec<ContentPart>) -> u64 {
+    pub fn push_user_parts(&mut self, mut parts: Vec<ContentPart>) -> u64 {
+        for part in &mut parts {
+            if let ContentPart::Text { text } = part {
+                secrets::mask_typed_in(text);
+            }
+        }
         let seq = self.take_seq();
         self.turns.push(Turn::new(seq, Role::User, parts));
         seq
@@ -537,7 +545,7 @@ impl History {
     pub fn push_harness_note(&mut self, text: &str) {
         match self.turns.last_mut() {
             Some(turn) if turn.role == Role::User => turn.parts.push(ContentPart::Text {
-                text: text.to_owned(),
+                text: secrets::mask_typed(text).into_owned(),
             }),
             _ => {
                 self.push_user(text);
@@ -1035,8 +1043,9 @@ impl JournalQueue {
 
 impl History {
     /// Puts a journaled note where it entered the conversation.
-    fn apply_note(&mut self, placement: crate::turn::NotePlacement, text: String) {
+    fn apply_note(&mut self, placement: crate::turn::NotePlacement, mut text: String) {
         use crate::turn::NotePlacement;
+        secrets::mask_typed_in(&mut text);
         match placement {
             NotePlacement::UserTurn => {
                 self.push_user(text);

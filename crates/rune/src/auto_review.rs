@@ -161,7 +161,8 @@ impl AutoReview {
     /// added to the prompt would be read as the user's wish.
     pub fn begin_turn(&self, message: &str) {
         lock(&self.session).begin_turn();
-        let now = (!message.is_empty()).then(|| message.to_owned());
+        let now =
+            (!message.is_empty()).then(|| rune_core::secrets::mask_typed(message).into_owned());
         let before = std::mem::replace(&mut *lock(&self.messages), now.into_iter().collect());
         let mut earlier = lock(&self.earlier);
         earlier.extend(before);
@@ -181,7 +182,7 @@ impl AutoReview {
 
     /// Adds a correction the user sent while the turn ran.
     pub fn add_message(&self, message: &str) {
-        lock(&self.messages).push(message.to_owned());
+        lock(&self.messages).push(rune_core::secrets::mask_typed(message).into_owned());
     }
 
     /// Settles one call the rules leave open.

@@ -762,6 +762,10 @@ pub struct UserConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub private_files: Option<Vec<String>>,
 
+    /// Whether secrets are replaced by a mark in what is sent to a model and in the session log. On by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask_secrets: Option<bool>,
+
     /// Service sockets sandboxed commands on Linux may reach after all, such as /run/docker.sock.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_expose: Option<Vec<String>>,
@@ -1127,6 +1131,8 @@ pub struct Settings {
     pub sandbox_cache_roots: Option<Vec<String>>,
     /// The user's additions to the list of private files.
     pub private_files: Vec<String>,
+    /// Whether secrets are replaced by a mark before they leave.
+    pub mask_secrets: bool,
     /// Service sockets the sandbox leaves reachable.
     pub sandbox_expose: Vec<String>,
     /// Input capacity the configured model accepts, when one is declared.
@@ -1287,6 +1293,7 @@ impl Default for Settings {
             sandbox: "auto".to_owned(),
             sandbox_cache_roots: None,
             private_files: Vec::new(),
+            mask_secrets: true,
             sandbox_expose: Vec::new(),
             context_window: None,
             context_window_override: None,
@@ -1516,6 +1523,7 @@ impl Settings {
                     .map_or_else(|| "default".to_owned(), |roots| listed(roots)),
             ),
             ("private_files", listed(&self.private_files)),
+            ("mask_secrets", self.mask_secrets.to_string()),
             ("sandbox_expose", listed(&self.sandbox_expose)),
             (
                 "post_tool_hook",
@@ -1978,6 +1986,7 @@ pub const USER_KEYS: &[&str] = &[
     "sandbox",
     "sandbox_cache_roots",
     "private_files",
+    "mask_secrets",
     "sandbox_expose",
     "allow_unsandboxed",
     "models",
@@ -2029,6 +2038,7 @@ pub const SCALAR_KEYS: &[&str] = &[
     "mcp_tools",
     "shell_network",
     "sandbox",
+    "mask_secrets",
     "allow_unsandboxed",
     "base_url",
     "api_key_env",
@@ -2094,6 +2104,7 @@ pub fn scalar_kind(key: &str) -> Option<ScalarKind> {
         | "session_titles"
         | "checkpoints"
         | "context"
+        | "mask_secrets"
         | "cache_warming"
         | "model_catalog"
         | "provider_strict" => ScalarKind::Boolean,
@@ -2279,6 +2290,10 @@ pub const SETTING_HELP: &[(&str, &str)] = &[
     (
         "private_files",
         "Files and folders to treat like the credential locations.",
+    ),
+    (
+        "mask_secrets",
+        "Replace secrets by a mark before text goes to a model or a log.",
     ),
     (
         "sandbox_expose",
@@ -3024,6 +3039,11 @@ fn apply_user(settings: &mut Settings, user: &UserConfig, layer: Layer) {
             }
         }
         settings.sources.record("private_files", layer);
+    }
+    if let Some(mask) = user.mask_secrets {
+        // A repository cannot have its reader's secrets sent.
+        settings.mask_secrets = mask;
+        settings.sources.record("mask_secrets", layer);
     }
     if let Some(sockets) = &user.sandbox_expose {
         settings.sandbox_expose.clone_from(sockets);

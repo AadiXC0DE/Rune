@@ -251,6 +251,7 @@ fn load_settings(
         env,
     );
     rune_core::private_files::configure(&settings.private_files, &settings.sandbox_expose);
+    rune_core::secrets::set_enabled(settings.mask_secrets);
     // A typo in a switch ends the run before any request.
     settings.experiments =
         rune_core::experiment::Experiments::from_lookup(|key| std::env::var(key).ok())?;

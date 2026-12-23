@@ -426,7 +426,7 @@ fn read_candidate(path: &Utf8Path, root: &Utf8Path) -> Option<(String, u64)> {
     let mut handle = std::io::Read::take(file, u64::try_from(bound).unwrap_or(u64::MAX));
     std::io::Read::read_to_end(&mut handle, &mut bytes).ok()?;
     let cut = meta.len() > u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    let content = match String::from_utf8(bytes) {
+    let mut content = match String::from_utf8(bytes) {
         Ok(text) => text,
         Err(err) if cut && err.utf8_error().error_len().is_none() => {
             let valid = err.utf8_error().valid_up_to();
@@ -436,6 +436,7 @@ fn read_candidate(path: &Utf8Path, root: &Utf8Path) -> Option<(String, u64)> {
         }
         Err(_) => return None,
     };
+    rune_core::secrets::mask_typed_in(&mut content);
     Some((content, meta.len()))
 }
 

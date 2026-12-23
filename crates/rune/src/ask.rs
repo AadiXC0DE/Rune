@@ -2475,7 +2475,10 @@ pub fn run(
         }
     };
     // Kept apart from `prompt_text`, which stands for what the user asked.
-    let sent_text = with_piped(&prompt_text, options.piped.as_deref());
+    let sent_text = rune_core::secrets::mask_message(
+        &crate::current_workspace()?,
+        &with_piped(&prompt_text, options.piped.as_deref()),
+    );
     let mut context = ExecutionContext::new(crate::current_workspace()?)
         .with_offline(settings.offline)
         .with_allow_unsandboxed(settings.allow_unsandboxed)

@@ -156,11 +156,13 @@ impl SessionState {
     ///
     /// Only typed event fields are serialized, excluding metadata, credentials,
     /// and unknown transport fields. Recorded message and tool content is kept
-    /// verbatim. No export-time values or synthesized replay events are added.
+    /// as it is, except for secrets in a log from before they were masked. No
+    /// export-time values or synthesized replay events are added.
     /// A torn tail, if present, is excluded as it is when reading the session.
     pub fn export_jsonl(&self, mut writer: impl Write) -> Result<()> {
         for frame in &self.events {
-            writeln!(writer, "{}", frame.encode()?)?;
+            let line = frame.encode()?;
+            writeln!(writer, "{}", rune_core::secrets::mask_typed(&line))?;
         }
         writer.flush()?;
         Ok(())
@@ -456,7 +458,8 @@ impl SessionStore {
         let mut projection = self.projection.borrow_mut();
         let mut staged = projection.clone();
         let mut bytes = Vec::new();
-        for event in events {
+        for mut event in events {
+            mask_typed(&mut event);
             let seq = staged.last_seq.next();
             let timestamp_ms = event::now_millis().max(staged.last_ts);
             let frame = EventFrame::new(seq, timestamp_ms, event);
@@ -555,6 +558,22 @@ impl Drop for SessionStore {
         if let Some(after_unlock) = tests::AFTER_UNLOCK.with_borrow_mut(Option::take) {
             after_unlock();
         }
+    }
+}
+
+/// Replaces the secrets in what the user wrote, exactly as the conversation
+/// does, so a resumed session sends what was sent. Tool output arrives masked,
+/// and what the model wrote is kept as it wrote it.
+fn mask_typed(event: &mut SessionEvent) {
+    match event {
+        SessionEvent::UserMessage { text }
+        | SessionEvent::HarnessNote { text, .. }
+        | SessionEvent::TitleSet { title: text }
+        | SessionEvent::ObjectiveSet { objective: text }
+        | SessionEvent::ObjectiveBudgetSet {
+            objective: text, ..
+        } => rune_core::secrets::mask_typed_in(text),
+        _ => {}
     }
 }
 

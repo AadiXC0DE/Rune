@@ -30,6 +30,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - An editor's model list has the models of every connected provider, the ones used last
   first, and choosing one of another provider continues the same conversation there. A
   session opened again goes on with the provider it was on.
+- Secrets are replaced by a mark that names them before they reach a model, the session
+  log or an export: keys of known services, private keys, and the values your `.env` files
+  and environment call secret. An edit puts the value back where the file has it.
+  `mask_secrets = false` turns it off.
 - `private_files` in the user configuration adds files and folders to the private ones.
 - `sandbox_expose` leaves the socket of a host service, such as `/run/docker.sock`,
   reachable from the Linux sandbox, which now covers such sockets.

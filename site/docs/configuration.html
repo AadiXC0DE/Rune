@@ -62,6 +62,9 @@
 <tr><td><code>sandbox</code></td><td>one of auto, windows</td><td>auto</td><td><code>RUNE_SANDBOX</code></td><td>Which sandbox holds commands: auto, or windows for the Windows container.</td></tr>
 <tr><td><code>allow_unsandboxed</code></td><td>boolean</td><td>false (true on Windows)</td><td><code>RUNE_ALLOW_UNSANDBOXED</code></td><td>Run commands unsandboxed when no sandbox works on this machine.</td></tr>
 <tr><td><code>sandbox_cache_roots</code></td><td>list of strings</td><td>default</td><td>none</td><td>Directories commands may write besides the workspace.</td></tr>
+<tr><td><code>private_files</code></td><td>list of strings</td><td>none</td><td>none</td><td>Files and folders to treat like the credential locations.</td></tr>
+<tr><td><code>mask_secrets</code></td><td>boolean</td><td>true</td><td>none</td><td>Replace secrets by a mark before text goes to a model or a log.</td></tr>
+<tr><td><code>sandbox_expose</code></td><td>list of strings</td><td>none</td><td>none</td><td>Service sockets sandboxed commands on Linux may reach.</td></tr>
 <tr><td><code>post_tool_hook</code></td><td>table</td><td>disabled</td><td>none</td><td>Command that observes each completed tool result.</td></tr>
 <tr><td><code>pre_tool_hook</code></td><td>table</td><td>disabled</td><td>none</td><td>Command that may veto a tool call before it runs.</td></tr>
 <tr><td><code>hooks</code></td><td>list of tables</td><td>none</td><td>none</td><td>Programs run at points of a session.</td></tr>

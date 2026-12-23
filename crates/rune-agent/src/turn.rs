@@ -20,6 +20,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use rune_core::budget::{BudgetSet, LimitName, window_result_bytes};
 use rune_core::config::{Effort, PermissionMode};
 use rune_core::error::{ErrorCode, Result, RuneError};
+use rune_core::secrets;
 use rune_net::compat::{EndpointCompat, ModelTraits};
 use rune_net::fetch::Fetch;
 use rune_net::message::{ContentPart, Message, ToolSpec};
@@ -1302,6 +1303,8 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
     let timeouts =
         transport::RequestTimeouts::from_settings(&limits, host.provider_head_timeout_ms());
 
+    secrets::remember_credentials(&host.secrets());
+    secrets::learn_project(host.context().workspace());
     let instructions = host.instructions();
     history.set_instructions(instructions);
     crate::prune::unload_skills(history, host);
@@ -3735,6 +3738,23 @@ fn authorize(
         .tool_activity(&call.name)
         .unwrap_or_else(|| infer_activity(&call.name));
 
+    // A command or an outside tool would take a mark for the value, or write the
+    // mark where the value was.
+    if matches!(Writes::of(call, host), Writes::Anything)
+        && let Some(mark) = secrets::mark_in(&arguments)
+    {
+        let output = ToolOutput::from_error(&secrets::refusal(&mark));
+        host.emit(Event::ToolDenied {
+            call: call.clone(),
+            reason: output.text.clone(),
+        });
+        return Err(CallResult {
+            call: call.clone(),
+            output,
+            executed: false,
+        });
+    }
+
     let target = host.tool_permission_target(&call.name, &arguments);
     // A patch is decided path by path, each as the edit or write it makes.
     // One that does not parse runs, so the tool reports the parse error.
@@ -4233,22 +4253,49 @@ fn stopped_output(by: &str, printed: Option<&str>) -> ToolOutput {
 }
 
 /// Reports execution and preserves a cancellation for calls still pending.
-/// Replaces known credential values in what a tool returned.
-fn redact_output(mut output: ToolOutput, secrets: &[String]) -> ToolOutput {
-    if secrets.is_empty() {
-        return output;
-    }
+/// Replaces the credentials of this process and the project's secrets in what a
+/// tool returned, once, before anything else sees it.
+fn redact_output(mut output: ToolOutput, host: &dyn Host) -> ToolOutput {
+    let credentials = host.secrets();
     let redact = |text: &mut String| {
-        if let std::borrow::Cow::Owned(clean) = rune_net::redact::redact_credentials(text, secrets)
+        if let std::borrow::Cow::Owned(clean) =
+            rune_net::redact::redact_credentials(text, &credentials)
         {
+            *text = clean;
+        }
+        if let std::borrow::Cow::Owned(clean) = secrets::mask(text) {
             *text = clean;
         }
     };
     redact(&mut output.text);
-    if let Some(full) = output.full_text.as_mut() {
-        redact(full);
+    for text in [&mut output.full_text, &mut output.diff]
+        .into_iter()
+        .flatten()
+    {
+        redact(text);
     }
     output
+}
+
+/// Learns the secrets of the files a call read, which its output may show in
+/// part or without their names.
+fn learn_secrets(call: &PreparedCall, host: &dyn Host, execution: &Result<ToolOutput>) {
+    let shown = execution.as_ref().map_or("", |output| output.text.as_str());
+    let paged = call.name == "read_file" && call.arguments.contains("start_line");
+    if !paged && !call.arguments.contains(".env") && !shown.contains(".env") {
+        return;
+    }
+    let context = host.context();
+    let arguments: serde_json::Value = serde_json::from_str(&call.arguments).unwrap_or_default();
+    let text = |key: &str| arguments.get(key).and_then(serde_json::Value::as_str);
+    let directory = context.workspace().join(text("cwd").unwrap_or_default());
+    for words in ["path", "command", "input"].into_iter().filter_map(text) {
+        secrets::learn_named(&directory, words);
+    }
+    secrets::learn_named(context.workspace(), shown);
+    if paged && let Some(path) = text("path") {
+        secrets::learn_key_file(&resolved_path(host, path));
+    }
 }
 
 fn finish_call(
@@ -4258,21 +4305,22 @@ fn finish_call(
     elapsed: Duration,
     cancelled: &mut bool,
 ) -> CallResult {
+    learn_secrets(call, host, &execution);
     let output = match execution {
-        Ok(output) => redact_output(output, &host.secrets()),
+        Ok(output) => redact_output(output, host),
         Err(err) if matches!(err.code(), ErrorCode::Cancelled) => {
             *cancelled = true;
             return CallResult {
                 call: call.clone(),
                 output: redact_output(
                     stopped_output(host.stopped_by(), err.detail().observed.as_deref()),
-                    &host.secrets(),
+                    host,
                 ),
                 executed: false,
             };
         }
         // Preserve the diagnostic even when the host bypasses the registry.
-        Err(err) => ToolOutput::from_error(&err),
+        Err(err) => redact_output(ToolOutput::from_error(&err), host),
     };
     if !output.is_error
         && let Some(update) = &output.plan_update
@@ -4495,7 +4543,8 @@ fn apply_steering(
     if drained.is_empty() {
         return false;
     }
-    let text = crate::steering::render_steering(&drained);
+    let mut text = crate::steering::render_steering(&drained);
+    secrets::mask_typed_in(&mut text);
     history.push_user(text.clone());
     host.emit(Event::SteeringApplied {
         boundary,

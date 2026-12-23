@@ -23,6 +23,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use rune_core::error::{ErrorCode, Result, RuneError};
+use rune_core::secrets;
 use sha2::{Digest, Sha256};
 
 /// Largest postimage accepted by one mutation.
@@ -391,6 +392,8 @@ pub fn prepare(path: &Utf8Path, desired: &str) -> Result<Prepared> {
         return Err(RuneError::too_large("content", total, MAX_TOTAL_BYTES));
     }
     let before = std::str::from_utf8(bytes).map_err(|_| not_text(path))?;
+    let restored = secrets::restore(path, before, desired)?;
+    let desired = restored.as_ref();
     // A file that starts with a byte order mark keeps it.
     let kept_mark;
     let desired = if before.starts_with('\u{FEFF}') && !desired.starts_with('\u{FEFF}') {
@@ -490,8 +493,16 @@ pub fn prepare_edits_with(
     let mut replacements = 0usize;
     let mut relaxed = Vec::new();
     for (index, edit) in edits.iter().enumerate() {
-        let (next, count, tier) = replace_literal(path, &postimage, edit, before.len(), quote)
-            .map_err(|err| hunk_error(err, index, edits.len()))?;
+        let replaced = secrets::restore(path, before, edit.old).and_then(|old| {
+            let new = secrets::restore(path, before, edit.new)?;
+            let edit = LiteralEdit {
+                old: &old,
+                new: &new,
+                occurrence: edit.occurrence,
+            };
+            replace_literal(path, &postimage, &edit, before.len(), quote)
+        });
+        let (next, count, tier) = replaced.map_err(|err| hunk_error(err, index, edits.len()))?;
         postimage = next;
         replacements = replacements.saturating_add(count);
         if tier != crate::matching::Tier::Exact && !relaxed.contains(&tier) {

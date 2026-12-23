@@ -2024,7 +2024,9 @@ impl SessionHost {
     /// put before it, or `None` when there were none.
     fn take_user_shell(&self) -> Option<String> {
         let blocks = std::mem::take(&mut *lock_value(&self.user_shell));
-        (!blocks.is_empty()).then(|| blocks.join("\n\n"))
+        (!blocks.is_empty()).then(|| {
+            rune_core::secrets::mask_message(self.context.workspace(), &blocks.join("\n\n"))
+        })
     }
 
     /// Runs a command the user typed through the same policy and tool as the
