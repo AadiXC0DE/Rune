@@ -1842,7 +1842,11 @@ impl Host for AskHost<'_> {
         lock(&self.encoded_request).take()
     }
 
-    fn context_replaced(&self, report: &rune_agent::compaction::CompactionReport) {
+    fn context_replaced(
+        &self,
+        report: &rune_agent::compaction::CompactionReport,
+        _by: Option<&rune_agent::earlier::Earlier>,
+    ) {
         self.prompt.rebuild();
         self.save_prefix();
         self.helper_usage.record(
@@ -1853,7 +1857,7 @@ impl Host for AskHost<'_> {
         self.absorb_helper_usage();
     }
 
-    fn compaction_abandoned(&self, usage: &Usage) {
+    fn compaction_abandoned(&self, usage: &Usage, _by: Option<&rune_agent::earlier::Earlier>) {
         self.helper_usage.record(
             rune_session::usage::HelperKind::Compaction,
             &self.settings.model,

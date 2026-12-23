@@ -1765,7 +1765,11 @@ impl rune_agent::turn::Host for SdkHost<'_> {
         compaction::compact_now(history, self, client, target_tokens)
     }
 
-    fn context_replaced(&self, report: &compaction::CompactionReport) {
+    fn context_replaced(
+        &self,
+        report: &compaction::CompactionReport,
+        _by: Option<&rune_agent::earlier::Earlier>,
+    ) {
         // The summary request is billed like any other.
         self.context.store_usage(report.usage);
     }
@@ -1804,7 +1808,7 @@ impl rune_agent::turn::Host for SdkHost<'_> {
         self.context.auto_compact.map(|window| window.0)
     }
 
-    fn compaction_abandoned(&self, usage: &Usage) {
+    fn compaction_abandoned(&self, usage: &Usage, _by: Option<&rune_agent::earlier::Earlier>) {
         self.context.store_usage(*usage);
     }
 

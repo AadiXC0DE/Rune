@@ -39,8 +39,9 @@ pub trait Models: Send + Sync {
     fn profile(&self, model: &str) -> ModelProfile;
 
     /// Adds a finished request to what a session has cost. One nobody can price
-    /// yet is kept there, to be priced later. Never reaches the network.
-    fn charge(&self, _spent: &mut Tally, _model: &str, _usage: &Usage) {}
+    /// yet is kept there, to be priced later. `provider` names the one that served
+    /// it when that is another than the one in use. Never reaches the network.
+    fn charge(&self, _spent: &mut Tally, _provider: Option<&str>, _model: &str, _usage: &Usage) {}
 
     /// Adds the requests that were made beside the server's own, such as images
     /// described for a model that sees none, and prices the ones that had no
@@ -64,8 +65,17 @@ pub trait Models: Send + Sync {
     fn observed_overflow(&self, _model: &str, _tokens: u64) {}
 
     /// Counts what `requests` finished requests to a model used, in whatever
-    /// record of spending the program that embeds this server keeps.
-    fn used(&self, _kind: HelperKind, _model: &str, _usage: &Usage, _requests: u64) {}
+    /// record of spending the program that embeds this server keeps. `provider`
+    /// is as in [`Models::charge`].
+    fn used(
+        &self,
+        _kind: HelperKind,
+        _provider: Option<&str>,
+        _model: &str,
+        _usage: &Usage,
+        _requests: u64,
+    ) {
+    }
 }
 
 /// Settings of every request, whichever model it goes to.

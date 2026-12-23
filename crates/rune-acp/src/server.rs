@@ -1820,6 +1820,7 @@ impl Setup {
     fn earlier(&self, config: &SessionConfig, images: &Arc<SessionImages>) -> Earlier {
         let profile = self.profile(&config.model);
         Earlier {
+            provider: self.provider.clone(),
             dialect: Box::new(WithImages {
                 dialect: self.dialect.provider(),
                 images: Arc::clone(images),
@@ -2154,24 +2155,26 @@ impl<W: Write + Send + 'static> TurnHost<W> {
             .map(|mut used| std::mem::take(&mut *used))
             .unwrap_or_default();
         if let Some(models) = &self.setup.models {
-            models.used(HelperKind::Main, &self.config.model, &usage, requests);
+            models.used(HelperKind::Main, None, &self.config.model, &usage, requests);
         }
         drop(self.spent());
     }
 
-    /// Adds a finished request to what the session has cost.
-    fn charge(&self, model: &str, usage: &Usage) {
+    /// Counts a finished request that is none of the turn's own steps.
+    fn count(&self, kind: HelperKind, provider: Option<&str>, model: &str, usage: &Usage) {
         if let Some(models) = &self.setup.models {
-            models.charge(&mut self.spent(), model, usage);
+            models.charge(&mut self.spent(), provider, model, usage);
+            models.used(kind, provider, model, usage, 1);
         }
     }
 
-    /// Counts a finished request that is none of the turn's own steps.
-    fn count(&self, kind: HelperKind, model: &str, usage: &Usage) {
-        self.charge(model, usage);
-        if let Some(models) = &self.setup.models {
-            models.used(kind, model, usage, 1);
-        }
+    /// Counts a summary under the model that wrote it: the one the conversation
+    /// left, `by`, or the turn's own.
+    fn count_summary(&self, usage: &Usage, by: Option<&Earlier>) {
+        let (provider, model) = by.map_or((None, &self.config.model), |by| {
+            (by.provider.as_deref(), &by.model)
+        });
+        self.count(HelperKind::Compaction, provider, model, usage);
     }
 
     /// What the session has cost, with every request so far in it.
@@ -2381,7 +2384,7 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
     }
 
     fn record_child_usage(&self, model: &str, usage: &Usage) {
-        self.count(HelperKind::Main, model, usage);
+        self.count(HelperKind::Main, None, model, usage);
     }
 
     fn prepare_request(
@@ -2587,15 +2590,19 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
         Some(key.clone())
     }
 
-    fn context_replaced(&self, report: &rune_agent::compaction::CompactionReport) {
+    fn context_replaced(
+        &self,
+        report: &rune_agent::compaction::CompactionReport,
+        by: Option<&Earlier>,
+    ) {
         if let Some(extras) = &self.setup.extras {
             extras.context_replaced();
         }
-        self.count(HelperKind::Compaction, &self.config.model, &report.usage);
+        self.count_summary(&report.usage, by);
     }
 
-    fn compaction_abandoned(&self, usage: &Usage) {
-        self.count(HelperKind::Compaction, &self.config.model, usage);
+    fn compaction_abandoned(&self, usage: &Usage, by: Option<&Earlier>) {
+        self.count_summary(usage, by);
     }
 
     fn check_spending(&self) -> Result<()> {
@@ -2611,7 +2618,9 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
             used.0 = used.0.merge_sum(outcome.usage);
             used.1 = used.1.saturating_add(1);
         }
-        self.charge(&self.config.model, &outcome.usage);
+        if let Some(models) = &self.setup.models {
+            models.charge(&mut self.spent(), None, &self.config.model, &outcome.usage);
+        }
         let (parts, _) = turn::assistant_parts(outcome);
         if parts.is_empty() {
             return;

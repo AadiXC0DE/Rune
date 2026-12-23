@@ -20,6 +20,8 @@ use crate::turn::{Event, Host};
 /// The model that held a conversation until another was chosen, and how to
 /// reach it.
 pub struct Earlier {
+    /// The provider that serves it, when the host knows its name.
+    pub provider: Option<String>,
     /// The dialect of its endpoint.
     pub dialect: Box<dyn Provider>,
     /// Its endpoint.
@@ -179,11 +181,11 @@ impl Host for Reader<'_> {
     fn pre_compact(&self, automatic: bool) {
         self.host.pre_compact(automatic);
     }
-    fn context_replaced(&self, report: &CompactionReport) {
-        self.host.context_replaced(report);
+    fn context_replaced(&self, report: &CompactionReport, _by: Option<&Earlier>) {
+        self.host.context_replaced(report, Some(self.earlier));
     }
-    fn compaction_abandoned(&self, usage: &Usage) {
-        self.host.compaction_abandoned(usage);
+    fn compaction_abandoned(&self, usage: &Usage, _by: Option<&Earlier>) {
+        self.host.compaction_abandoned(usage, Some(self.earlier));
     }
     fn journal(&self, entry: &crate::turn::JournalEntry) {
         self.host.journal(entry);

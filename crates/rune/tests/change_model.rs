@@ -29,8 +29,12 @@ fn is_summary(asked: &Asked) -> bool {
 /// A server that reads `files` files one after the other in the first turn and
 /// answers every other prompt at once.
 fn server(files: usize) -> RouteServer {
+    server_counting(files, json!({}))
+}
+
+/// [`server`], reporting `usage` for each request.
+fn server_counting(files: usize, usage: Value) -> RouteServer {
     RouteServer::start(move |asked| {
-        let usage = json!({});
         if asked.path != "/v1/chat/completions" {
             return Reply::missing();
         }
@@ -47,6 +51,7 @@ fn server(files: usize) -> RouteServer {
                 "function":{"name":"read_file","arguments":format!(r#"{{"path":"f{read}.txt"}}"#)}
             }]}}]}),
             json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+            json!({"choices":[],"usage":usage}),
         ])
     })
 }
@@ -104,7 +109,9 @@ impl Home {
             &format!(
                 "provider = 'first'\nbase_url = '{}/v1'\nanonymous = true\n{more}\n\
                  [models.first]\nid = 'large'\ncontext_window = 200000\n\
-                 [models.second]\nid = 'small'\ncontext_window = 20000\n",
+                 prices = {{ input = 10000000, output = 10000000 }}\n\
+                 [models.second]\nid = 'small'\ncontext_window = 20000\n\
+                 prices = {{ input = 1000000, output = 1000000 }}\n",
                 first.address()
             ),
         )
@@ -347,4 +354,71 @@ fn an_editor_session_moves_to_another_provider_and_stays_there() {
         "{:?}",
         editor.updates
     );
+}
+
+/// A usage of 30,100 tokens: $0.301 at the first provider and $0.0301 at the
+/// second.
+fn each_request() -> Value {
+    json!({"prompt_tokens": 30_000, "completion_tokens": 100})
+}
+
+/// The one summary in the ledger: its provider, its model and what it cost.
+fn summary_record(home: &Home) -> (Value, Value, f64) {
+    let output = home
+        .command()
+        .args(["usage", "export"])
+        .output()
+        .expect("export");
+    let summaries: Vec<Value> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("a record"))
+        .filter(|record| record["helper"] == "compaction")
+        .collect();
+    assert_eq!(summaries.len(), 1, "{output:?}");
+    let cost = summaries[0]["total_cost"].as_str().expect("a cost");
+    (
+        summaries[0]["provider"].clone(),
+        summaries[0]["model"].clone(),
+        cost.parse().expect("dollars"),
+    )
+}
+
+#[test]
+fn a_summary_costs_what_the_provider_that_wrote_it_asks() {
+    let (first, second) = (
+        server_counting(6, each_request()),
+        server_counting(6, each_request()),
+    );
+    let home = Home::new(&first, &second, "");
+    let shown = home.session("read the files\n/model small\ngo on\n/cost\n/quit\n");
+    let (provider, model, cost) = summary_record(&home);
+    assert_eq!((provider, model), (json!("first"), json!("large")));
+    assert!((cost - 0.301).abs() < 1e-9, "{cost}");
+    // Seven steps and the summary there, one answer here.
+    assert!(shown.contains("spent $2.438100 this session"), "{shown}");
+}
+
+#[test]
+fn an_editor_prices_a_summary_at_the_provider_that_wrote_it() {
+    let (first, second) = (
+        server_counting(6, each_request()),
+        server_counting(6, each_request()),
+    );
+    let home = Home::new(&first, &second, "");
+    let project = home.root.path().join("project");
+    let mut command = home.command();
+    command.arg("acp");
+    let mut editor = Editor::over(command);
+    let opened = editor.call(2, "session/new", &json!({"cwd": project, "mcpServers": []}));
+    let session = opened["sessionId"].clone();
+    editor.say(3, &session, "read the files");
+    let choice = json!({"sessionId": session, "configId": "model", "value": "second::small"});
+    editor.call(4, "session/set_config_option", &choice);
+    editor.say(5, &session, "go on");
+    let state = editor.call(6, "_rune/session/state", &json!({"sessionId": session}));
+    assert_eq!(state["usage"]["costUsd"], "2.438100", "{state}");
+    drop(editor);
+    let (provider, model, cost) = summary_record(&home);
+    assert_eq!((provider, model), (json!("first"), json!("large")));
+    assert!((cost - 0.301).abs() < 1e-9, "{cost}");
 }

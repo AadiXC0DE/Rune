@@ -1,7 +1,7 @@
 //! What an editor session knows about the models of the configured provider.
 
 use rune_acp::models::{ModelProfile, Models};
-use rune_core::config::{Settings, provider_key};
+use rune_core::config::{Settings, parse_provider, provider_key};
 use rune_core::paths::Paths;
 use rune_net::cost::Tally;
 use rune_net::stream::Usage;
@@ -56,16 +56,16 @@ impl Models for ConfiguredModels {
         }
     }
 
-    fn charge(&self, spent: &mut Tally, model: &str, usage: &Usage) {
-        let provider = self.settings.provider.as_str();
+    fn charge(&self, spent: &mut Tally, provider: Option<&str>, model: &str, usage: &Usage) {
+        let provider = provider.unwrap_or_else(|| self.settings.provider.as_str());
         let cost = self.prices.cost_now(provider, model, usage);
         spent.add(provider, model, usage, cost);
     }
 
     fn settle(&self, spent: &mut Tally) {
         for (kind, model, usage) in self.helpers.drain() {
-            self.charge(spent, &model, &usage);
-            self.used(kind, &model, &usage, 1);
+            self.charge(spent, None, &model, &usage);
+            self.used(kind, None, &model, &usage, 1);
         }
         spent.settle(|provider, model, usage, at| self.prices.cost(provider, model, usage, at));
     }
@@ -84,12 +84,19 @@ impl Models for ConfiguredModels {
         crate::model_limits::record_observed(&self.paths, &provider, model, tokens);
     }
 
-    fn used(&self, kind: HelperKind, model: &str, usage: &Usage, requests: u64) {
-        let provider = &self.settings.provider;
+    fn used(
+        &self,
+        kind: HelperKind,
+        provider: Option<&str>,
+        model: &str,
+        usage: &Usage,
+        requests: u64,
+    ) {
+        let provider = provider.map_or_else(|| self.settings.provider.clone(), parse_provider);
         let cost = self.prices.cost_now(provider.as_str(), model, usage);
         if let Err(err) = crate::helper_usage::append_to_ledger(
             &self.paths,
-            provider,
+            &provider,
             kind,
             model,
             usage,

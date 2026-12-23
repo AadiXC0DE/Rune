@@ -244,7 +244,7 @@ fn summarize_and_apply(
         let second = match summarize(host, client, &limits, &mut request_plan, cancelled) {
             Ok(second) => second,
             Err(err) => {
-                host.compaction_abandoned(&usage);
+                host.compaction_abandoned(&usage, None);
                 return Err(err);
             }
         };
@@ -254,13 +254,13 @@ fn summarize_and_apply(
         if is_checkpoint_reply(&second) || free_form {
             second.text()
         } else if second.finish == Some(FinishReason::MaxTokens) {
-            host.compaction_abandoned(&usage);
+            host.compaction_abandoned(&usage, None);
             return Err(RuneError::new(
                 ErrorCode::InvalidState,
                 "compaction produced an incomplete summary: the summarizer reached the token limit; nothing was changed",
             ));
         } else {
-            host.compaction_abandoned(&usage);
+            host.compaction_abandoned(&usage, None);
             return Err(RuneError::new(
                 ErrorCode::InvalidState,
                 "compaction produced nothing usable: the summarizer did not return a checkpoint",
@@ -278,7 +278,7 @@ fn summarize_and_apply(
         archive
             .archive(&history.turns()[..removed])
             .map_err(|err| {
-                host.compaction_abandoned(&usage);
+                host.compaction_abandoned(&usage, None);
                 RuneError::new(
                     err.code(),
                     format!(
@@ -663,7 +663,7 @@ pub fn compact_now(
         true,
         true,
     )?;
-    host.context_replaced(&report);
+    host.context_replaced(&report, None);
     let after_tokens = size(history)?;
     host.emit(Event::ContextCompacted {
         removed_turns: report.removed_turns,
@@ -883,7 +883,7 @@ pub fn auto_compact_encoded(
         true,
     )?;
     report.pruned_results = pruned.map_or(0, |done| done.report.pruned_results);
-    host.context_replaced(&report);
+    host.context_replaced(&report, None);
     request.instructions = host.instructions();
     request.messages = history.to_messages();
     let (encoded, after) = encode_request(host.dialect(), request, window, history.anchor())?;
@@ -2576,7 +2576,7 @@ Copy file paths, symbols, commands, error messages and identifiers exactly. Leav
             self.compaction_model.clone()
         }
 
-        fn compaction_abandoned(&self, _usage: &Usage) {
+        fn compaction_abandoned(&self, _usage: &Usage, _by: Option<&crate::earlier::Earlier>) {
             let mut abandoned = self.abandoned.lock().expect("abandoned");
             *abandoned = abandoned.saturating_add(1);
         }

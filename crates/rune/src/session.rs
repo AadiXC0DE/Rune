@@ -1189,22 +1189,26 @@ impl Host for SessionHost {
         self.capture_history(history);
     }
 
-    fn context_replaced(&self, report: &rune_agent::compaction::CompactionReport) {
+    fn context_replaced(
+        &self,
+        report: &rune_agent::compaction::CompactionReport,
+        by: Option<&rune_agent::earlier::Earlier>,
+    ) {
         // The history prefix changed, so the cache is already lost; this is
         // where a fresh map and fresh instructions cost nothing extra.
         self.rebuild_prefix();
         self.forget_context();
         self.transcript_history_len
             .store(report.remaining_turns, std::sync::atomic::Ordering::Relaxed);
-        self.helper_usage
-            .record(HelperKind::Compaction, &self.model(), report.usage);
-        self.absorb_helper_usage();
+        self.charge_summary(&report.usage, by);
     }
 
-    fn compaction_abandoned(&self, usage: &rune_net::stream::Usage) {
-        self.helper_usage
-            .record(HelperKind::Compaction, &self.model(), *usage);
-        self.absorb_helper_usage();
+    fn compaction_abandoned(
+        &self,
+        usage: &rune_net::stream::Usage,
+        by: Option<&rune_agent::earlier::Earlier>,
+    ) {
+        self.charge_summary(usage, by);
     }
 
     fn record_child_usage(&self, model: &str, usage: &rune_net::stream::Usage) {
@@ -2461,6 +2465,7 @@ impl SessionHost {
             return;
         }
         lock_value(&self.earlier).get_or_insert_with(|| rune_agent::earlier::Earlier {
+            provider: Some(self.provider_name().to_owned()),
             dialect: Box::new(crate::attachments::SharedImages {
                 dialect: crate::provider_setup::dialect_for(&self.permission_settings.provider),
                 data: Arc::clone(&self.images),
@@ -2624,24 +2629,59 @@ impl SessionHost {
         usage: &rune_net::stream::Usage,
         requests: u64,
     ) -> Option<u64> {
-        let provider = self.provider_name();
-        let cost = self.prices.cost_now(provider, model, usage);
+        self.charge_at(
+            &self.permission_settings.provider,
+            kind,
+            model,
+            usage,
+            requests,
+        )
+    }
+
+    /// Counts a summary under the model that wrote it: the one the conversation
+    /// left, `by`, or the session's own.
+    fn charge_summary(
+        &self,
+        usage: &rune_net::stream::Usage,
+        by: Option<&rune_agent::earlier::Earlier>,
+    ) {
+        let left = by.and_then(|by| {
+            Some((
+                rune_core::config::parse_provider(by.provider.as_ref()?),
+                &by.model,
+            ))
+        });
+        match left {
+            Some((provider, model)) => {
+                self.charge_at(&provider, HelperKind::Compaction, model, usage, 1);
+            }
+            None => {
+                self.charge(HelperKind::Compaction, &self.model(), usage, 1);
+            }
+        }
+        self.absorb_helper_usage();
+    }
+
+    /// [`Self::charge`], for requests `provider` served.
+    fn charge_at(
+        &self,
+        provider: &rune_core::config::Provider,
+        kind: HelperKind,
+        model: &str,
+        usage: &rune_net::stream::Usage,
+        requests: u64,
+    ) -> Option<u64> {
+        let cost = self.prices.cost_now(provider.as_str(), model, usage);
         lock_value(&self.totals).record(
             crate::helper_usage::label(kind),
-            provider,
+            provider.as_str(),
             model,
             usage,
             cost,
         );
         if let Some(paths) = &self.usage_paths
             && let Err(error) = crate::helper_usage::append_to_ledger(
-                paths,
-                &self.permission_settings.provider,
-                kind,
-                model,
-                usage,
-                requests,
-                cost,
+                paths, provider, kind, model, usage, requests, cost,
             )
         {
             self.draw_notice(&format!("usage was not recorded: {error}"));
@@ -11178,7 +11218,7 @@ fn compact_session(
         .as_ref()
         .map(|archive| -> &dyn rune_agent::compaction::Archive { archive });
     let report = rune_agent::compaction::compact(history, plan, host, client, archive, &|| false)?;
-    host.context_replaced(&report);
+    host.context_replaced(&report, None);
     Ok(report)
 }
 
@@ -22731,13 +22771,16 @@ mod tests {
         host.helper_usage
             .record(HelperKind::Vision, "eyes", usage(1_500, 90));
         host.absorb_helper_usage();
-        host.context_replaced(&rune_agent::compaction::CompactionReport {
-            kind: rune_agent::compaction::CompactionKind::Checkpoint,
-            pruned_results: 0,
-            removed_turns: 1,
-            remaining_turns: 1,
-            usage: usage(2_000, 400),
-        });
+        host.context_replaced(
+            &rune_agent::compaction::CompactionReport {
+                kind: rune_agent::compaction::CompactionKind::Checkpoint,
+                pruned_results: 0,
+                removed_turns: 1,
+                remaining_turns: 1,
+                usage: usage(2_000, 400),
+            },
+            None,
+        );
         assert_eq!(
             render_cost(&host.info("p", "e")),
             "cost unknown this session (5 requests, 5.0k in, 620 out)\n  \

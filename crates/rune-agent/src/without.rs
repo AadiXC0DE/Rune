@@ -89,10 +89,20 @@ macro_rules! host_without {
         fn observed_overflow(&self, _model: &str, _tokens: u64) {}
     };
     (@ context_replaced) => {
-        fn context_replaced(&self, _report: &$crate::compaction::CompactionReport) {}
+        fn context_replaced(
+            &self,
+            _report: &$crate::compaction::CompactionReport,
+            _by: Option<&$crate::earlier::Earlier>,
+        ) {
+        }
     };
     (@ compaction_abandoned) => {
-        fn compaction_abandoned(&self, _usage: &$crate::without::Usage) {}
+        fn compaction_abandoned(
+            &self,
+            _usage: &$crate::without::Usage,
+            _by: Option<&$crate::earlier::Earlier>,
+        ) {
+        }
     };
     (@ observe_response) => {
         fn observe_response(&self, _outcome: &$crate::without::StreamOutcome) {}

@@ -505,12 +505,19 @@ pub trait Host {
     /// Called after earlier turns were replaced, before the request is rebuilt.
     ///
     /// The report carries the summary request's usage, which no other path
-    /// records, so a host that counts usage adds it here.
-    fn context_replaced(&self, report: &crate::compaction::CompactionReport);
+    /// records, so a host that counts usage adds it here. `by` is the model that
+    /// wrote the summary when the conversation was leaving that one, which
+    /// another provider may serve at another price; otherwise the host's own did.
+    fn context_replaced(
+        &self,
+        report: &crate::compaction::CompactionReport,
+        by: Option<&crate::earlier::Earlier>,
+    );
 
     /// Called with the usage of summary requests whose compaction failed, which
-    /// no report carries, so the host can still count what they cost.
-    fn compaction_abandoned(&self, usage: &Usage);
+    /// no report carries, so the host can still count what they cost. `by` is as
+    /// in [`Host::context_replaced`].
+    fn compaction_abandoned(&self, usage: &Usage, by: Option<&crate::earlier::Earlier>);
 
     /// Called once for each note the harness adds to a turn, by kind:
     /// `last_step`, `interrupted`, `output_limit`, `continue`,

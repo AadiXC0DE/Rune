@@ -297,7 +297,7 @@ all of them:
   it again, and how large it is. A model of another provider continues the same
   conversation there. Reasoning the earlier model wrote is not sent to it. When the
   conversation is longer than the new model can read, the earlier model summarizes it
-  first, with your next message.
+  first, with your next message, and that request is counted at its own price.
 - `review_model`, `compaction_model` and `vision_model` are used where the provider is
   known to serve them. After a move, one it did not list is set aside and named. So is
   one left over from an earlier provider when a session, an editor or `rune ask` starts.

@@ -641,10 +641,18 @@ impl Host for ChildHost<'_> {
     fn observe_response(&self, outcome: &rune_net::transport::StreamOutcome) {
         self.count(&outcome.usage);
     }
-    fn context_replaced(&self, report: &rune_agent::compaction::CompactionReport) {
+    fn context_replaced(
+        &self,
+        report: &rune_agent::compaction::CompactionReport,
+        _by: Option<&rune_agent::earlier::Earlier>,
+    ) {
         self.count(&report.usage);
     }
-    fn compaction_abandoned(&self, usage: &rune_net::stream::Usage) {
+    fn compaction_abandoned(
+        &self,
+        usage: &rune_net::stream::Usage,
+        _by: Option<&rune_agent::earlier::Earlier>,
+    ) {
         self.count(usage);
     }
     fn model(&self) -> String {

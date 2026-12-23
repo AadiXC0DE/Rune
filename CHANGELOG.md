@@ -138,8 +138,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
   written there by the build that measured it, and each release lists the size of
   every binary.
 - Choosing a model whose window is smaller than the conversation, of another provider too,
-  shortens the conversation first, with the model that held it until then. The new model
-  used to summarize what was left once it had been cut to fit.
+  shortens the conversation first, with the model that held it until then and at its
+  price. The new model used to summarize what was left once it had been cut to fit.
 - A word that is not a command is answered with the nearest one, or with what does
   the job: `rune aks hi` suggests `rune ask`, and `rune undo` says how to go back.
   It is never sent to a model. A misspelled flag is answered the same way.
