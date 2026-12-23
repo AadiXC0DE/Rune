@@ -1821,6 +1821,11 @@ impl Setup {
             compat: (profile.endpoint, profile.traits),
             context_window: profile.context_window,
             max_output: profile.max_output,
+            routing: (
+                self.requests.provider_order.clone(),
+                self.requests.provider_strict,
+            ),
+            head_timeout_ms: self.requests.head_timeout_ms,
             model: config.model.clone(),
         }
     }
@@ -2358,6 +2363,17 @@ impl<W: Write + Send + 'static> TurnHost<W> {
 }
 
 impl<W: Write + Send + 'static> Host for TurnHost<W> {
+    rune_agent::host_without!(answer_note, refused);
+
+    /// Someone is there to watch the retries and to stop them.
+    fn retry_policy(&self, max_attempts: usize) -> rune_agent::retry::RetryPolicy {
+        rune_agent::retry::RetryPolicy::interactive(max_attempts)
+    }
+
+    fn record_child_usage(&self, model: &str, usage: &Usage) {
+        self.count(HelperKind::Main, model, usage);
+    }
+
     fn prepare_request(
         &self,
         history: &mut History,

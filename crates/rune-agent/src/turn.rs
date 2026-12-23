@@ -323,6 +323,9 @@ update_plan and explain it. The user will leave plan mode to carry it out.</plan
 
 /// Everything the loop needs from its host.
 ///
+/// A part without a default is one a host may leave out, but not forget: it
+/// writes the part or names it in [`host_without`](crate::host_without).
+///
 /// The loop owns no product state: sessions, credentials, and presentation all
 /// arrive through this trait, which is what lets the same loop serve the command
 /// line, an editor, and a test.
@@ -392,22 +395,16 @@ pub trait Host {
     }
 
     /// Returns the reasoning effort to request.
-    fn effort(&self) -> Effort {
-        Effort::Auto
-    }
+    fn effort(&self) -> Effort;
 
     /// Returns the largest answer the model is known to produce, if known.
-    fn max_output_tokens(&self) -> Option<u64> {
-        None
-    }
+    fn max_output_tokens(&self) -> Option<u64>;
 
     /// Returns the model's context window in tokens, if known.
     ///
     /// A known window lowers the per-result cap to a share of it, so a model
     /// with a small window is not handed results that crowd out the rest.
-    fn context_window(&self) -> Option<u64> {
-        None
-    }
+    fn context_window(&self) -> Option<u64>;
 
     /// Returns the model that summarizes a conversation too large for its
     /// own model, when one is configured.
@@ -438,41 +435,31 @@ pub trait Host {
     fn fetch(&self) -> Box<dyn Fetch>;
 
     /// Returns whether fast mode is requested.
-    fn fast_mode(&self) -> bool {
-        false
-    }
+    fn fast_mode(&self) -> bool;
 
     /// Returns the upstream provider preference.
-    fn provider_order(&self) -> Vec<String> {
-        Vec::new()
-    }
+    fn provider_order(&self) -> Vec<String>;
 
     /// Returns whether requests are restricted to that preference.
-    fn provider_strict(&self) -> bool {
-        false
-    }
+    fn provider_strict(&self) -> bool;
 
     /// Returns how requests for this model are shaped.
-    fn compat(&self, _model: &str) -> (EndpointCompat, ModelTraits) {
-        (EndpointCompat::default(), ModelTraits::default())
-    }
+    fn compat(&self, model: &str) -> (EndpointCompat, ModelTraits);
 
     /// Prepares context immediately before sending a model request.
     ///
-    /// A host may compact history and update the plan's messages. The default
-    /// leaves both unchanged, so context policy remains the host's decision.
+    /// A host may compact history and update the plan's messages. Context policy
+    /// is its decision.
     fn prepare_request(
         &self,
-        _history: &mut History,
-        _plan: &mut RequestPlan,
-        _client: &dyn Fetch,
-    ) -> Result<()> {
-        Ok(())
-    }
+        history: &mut History,
+        plan: &mut RequestPlan,
+        client: &dyn Fetch,
+    ) -> Result<()>;
 
     /// Observes a completed provider response before recording or executing it.
     /// Hosts may retain finish metadata needed by their output contract.
-    fn observe_response(&self, _outcome: &StreamOutcome) {}
+    fn observe_response(&self, outcome: &StreamOutcome);
 
     /// Returns the request body `prepare_request` serialized, when it
     /// serialized the plan exactly as it left it, so the loop sends that text
@@ -489,49 +476,42 @@ pub trait Host {
     /// the rejected one did.
     fn compact_now(
         &self,
-        _history: &mut History,
-        _client: &dyn Fetch,
-        _reason: CompactReason,
-    ) -> Result<bool> {
-        Ok(false)
-    }
+        history: &mut History,
+        client: &dyn Fetch,
+        reason: CompactReason,
+    ) -> Result<bool>;
 
     /// Called when `model` rejected a request of an estimated `tokens` input
     /// tokens as too long, so a host can remember the bound for later runs.
-    fn observed_overflow(&self, _model: &str, _tokens: u64) {}
+    fn observed_overflow(&self, model: &str, tokens: u64);
 
     /// Called after a summary is accepted and before it replaces earlier turns.
     fn before_compaction(&self, _history: &History) {}
 
     /// Called before a summary request is built; `automatic` is false for a
     /// compaction the user asked for.
-    fn pre_compact(&self, _automatic: bool) {}
+    fn pre_compact(&self, automatic: bool);
 
     /// Called when a turn is about to end by itself, with its final text and
     /// how many times it was already continued. A hook name and message ask
-    /// the model to go on. The default lets the turn end.
-    fn turn_end(&self, _text: &str, _continues: u32) -> Option<(String, String)> {
-        None
-    }
+    /// the model to go on.
+    fn turn_end(&self, text: &str, continues: u32) -> Option<(String, String)>;
 
     /// Called last when a turn is about to end by itself. A note asks the
-    /// model to write its final text again. The default takes any text.
-    fn answer_note(&self, _text: &str) -> Option<String> {
-        None
-    }
+    /// model to write its final text again. A host that asks for no
+    /// particular form takes any text.
+    fn answer_note(&self, text: &str) -> Option<String>;
 
     /// Called after earlier turns were replaced, before the request is rebuilt.
     ///
     /// The report carries the summary request's usage, which no other path
     /// records, so a host that counts usage adds it here.
-    fn context_replaced(&self, _report: &crate::compaction::CompactionReport) {}
+    fn context_replaced(&self, report: &crate::compaction::CompactionReport);
 
     /// Called with the usage of summary requests whose compaction failed, which
     /// no report carries, so the host can still count what they cost.
-    fn compaction_abandoned(&self, _usage: &Usage) {}
+    fn compaction_abandoned(&self, usage: &Usage);
 
-    /// Returns what to append to this step's last tool result. Called once per step after
-    /// every result is final. The default appends nothing.
     /// Called once for each note the harness adds to a turn, by kind:
     /// `last_step`, `interrupted`, `output_limit`, `continue`,
     /// `question_nudge`, `check_failed`, `verification`, `hook_continue`,
@@ -564,50 +544,29 @@ pub trait Host {
         None
     }
 
-    fn step_appendix(&self, _history: &History, _results: &[CallResult]) -> Option<Appendix> {
-        None
-    }
+    /// Returns what to append to this step's last tool result. Called once per step after
+    /// every result is final.
+    fn step_appendix(&self, history: &History, results: &[CallResult]) -> Option<Appendix>;
 
-    /// Called as each history change a resume must repeat happens. The default
-    /// journals nothing.
-    fn journal(&self, _entry: &JournalEntry) {}
+    /// Called as each history change a resume must repeat happens.
+    fn journal(&self, entry: &JournalEntry);
 
     /// Called once per step with that step's results exactly as the history
     /// will hold them, after hooks, the appendix and the meter line, and
     /// before the next request. A host that keeps a session writes them here,
-    /// so a run killed later still has every step it completed. The default
-    /// records nothing.
-    fn step_results(&self, _results: &[CallResult]) {}
+    /// so a run killed later still has every step it completed.
+    fn step_results(&self, results: &[CallResult]);
 
     /// Records delegated provider usage without adding child conversation events.
-    fn record_child_usage(&self, _model: &str, _usage: &Usage) {}
+    fn record_child_usage(&self, model: &str, usage: &Usage);
 
     /// Refuses more spending once this host's limit is reached. A subagent asks
     /// its parent before each of its own requests; a host checks its own turns
-    /// in `prepare_request`. The default has no limit.
-    fn check_spending(&self) -> Result<()> {
-        Ok(())
-    }
+    /// in `prepare_request`.
+    fn check_spending(&self) -> Result<()>;
 
     /// Reports an event.
     fn emit(&self, event: Event);
-
-    /// Runs a user-authorized veto hook after all policy checks, before execution.
-    ///
-    /// Called once on the turn thread for each eligible call, including concurrent
-    /// reads and retained-result reads. Returning a veto or an error prevents
-    /// execution and preserves the matching error result. The default allows
-    /// the call to continue. Hosts must bound external hook execution themselves.
-    fn pre_tool(&self, _call: &PreparedCall) -> Result<Option<HookVeto>> {
-        Ok(None)
-    }
-
-    /// Observes each finalized result once on the turn thread, in request order.
-    ///
-    /// Includes refused calls, concurrent reads, and retained-result reads after
-    /// result budgets are applied. Hosts must redact data and bound external
-    /// execution. This notification cannot change the tool result.
-    fn post_tool(&self, _result: &CallResult) {}
 
     /// Credential values to replace in tool output before the model, the
     /// journal or a hook sees it: the active key and the values of the
@@ -619,18 +578,21 @@ pub trait Host {
         )
     }
 
-    /// Runs pre-tool hooks for a call; the default maps `pre_tool`.
-    fn pre_tool_outcome(&self, call: &PreparedCall) -> Result<PreToolOutcome> {
-        Ok(self
-            .pre_tool(call)?
-            .map_or(PreToolOutcome::Allow, PreToolOutcome::Veto))
-    }
+    /// Runs the user's hooks after all policy checks, before execution.
+    ///
+    /// Called once on the turn thread for each eligible call, including concurrent
+    /// reads and retained-result reads. A veto or an error prevents execution and
+    /// is what the model is told. Hosts must bound external hook execution
+    /// themselves.
+    fn pre_tool_outcome(&self, call: &PreparedCall) -> Result<PreToolOutcome>;
 
-    /// Runs post-tool hooks for a result; the default calls `post_tool` and changes nothing.
-    fn post_tool_effect(&self, result: &CallResult) -> Option<PostToolEffect> {
-        self.post_tool(result);
-        None
-    }
+    /// Runs the user's hooks on each finalized result, once on the turn thread, in
+    /// request order, and returns what they change.
+    ///
+    /// Includes refused calls, concurrent reads, and retained-result reads after
+    /// result budgets are applied. Hosts must redact data and bound external
+    /// execution.
+    fn post_tool_effect(&self, result: &CallResult) -> Option<PostToolEffect>;
 
     /// Executes a tool call, after policy has allowed it.
     fn execute(&self, name: &str, arguments: &serde_json::Value) -> Result<ToolOutput>;
@@ -732,9 +694,7 @@ pub trait Host {
     fn steering(&self) -> &SteeringQueue;
 
     /// Returns the retry policy for a step allowed `max_attempts` requests.
-    fn retry_policy(&self, max_attempts: usize) -> RetryPolicy {
-        RetryPolicy::interactive(max_attempts)
-    }
+    fn retry_policy(&self, max_attempts: usize) -> RetryPolicy;
 
     /// Returns true when a cancelled turn should end with
     /// [`StopReason::Cancelled`] and the work done so far, rather than with a
@@ -762,35 +722,24 @@ pub trait Host {
     }
 
     /// Returns parts recorded right after a call's result, such as images a
-    /// host tool produced. Called once per result, in request order. The
-    /// default has none.
-    fn tool_attachments(&self, _result: &CallResult) -> Vec<ContentPart> {
-        Vec::new()
-    }
+    /// host tool produced. Called once per result, in request order.
+    fn tool_attachments(&self, result: &CallResult) -> Vec<ContentPart>;
 
     /// Returns true when the model can see an image a tool attaches to its
-    /// result. The default is false, so tools describe images instead.
-    fn accepts_images(&self) -> bool {
-        false
-    }
+    /// result. Otherwise tools describe images instead.
+    fn accepts_images(&self) -> bool;
 
     /// The provider's own time to wait for a reply's first byte, in
-    /// milliseconds, over the `provider_head_timeout_ms` limit. None by default.
-    fn provider_head_timeout_ms(&self) -> Option<u64> {
-        None
-    }
+    /// milliseconds, over the `provider_head_timeout_ms` limit.
+    fn provider_head_timeout_ms(&self) -> Option<u64>;
 
-    /// The cache routing key every request of the session carries. None by
-    /// default, so each request derives one from its own prefix.
-    fn cache_key(&self) -> Option<String> {
-        None
-    }
+    /// The cache routing key every request of the session carries. Without one
+    /// each request derives it from its own prefix.
+    fn cache_key(&self) -> Option<String>;
 
-    /// The name a gateway that routes by conversation sees for this one. None by
-    /// default, so the process stands for it.
-    fn conversation(&self) -> Option<String> {
-        None
-    }
+    /// The name a gateway that routes by conversation sees for this one.
+    /// Without one the process stands for it.
+    fn conversation(&self) -> Option<String>;
 
     /// Whether a reply that ends on a question is told once that nobody can
     /// answer, as in a headless run. False by default.
@@ -799,10 +748,7 @@ pub trait Host {
     }
 
     /// The sampling temperature the user chose, over the model's default.
-    /// None by default.
-    fn temperature(&self) -> Option<f64> {
-        None
-    }
+    fn temperature(&self) -> Option<f64>;
 
     /// Steps this run may still take, when its step limit is bounded. None by
     /// default.
@@ -827,7 +773,7 @@ pub trait Host {
 
     /// Called when a turn ends because the provider declined on policy grounds,
     /// with the category when it named one.
-    fn refused(&self, _category: Option<&str>) {}
+    fn refused(&self, category: Option<&str>);
 }
 
 /// The lowest effort both the model and the dialect accept, or `Auto`.

@@ -34,6 +34,11 @@ pub struct Earlier {
     pub context_window: Option<u64>,
     /// Its longest answer, when known.
     pub max_output: Option<u64>,
+    /// The upstream providers to prefer behind a gateway, and whether requests
+    /// may go to no other.
+    pub routing: (Vec<String>, bool),
+    /// How long its endpoint may take to start answering, when it has its own.
+    pub head_timeout_ms: Option<u64>,
 }
 
 impl std::fmt::Debug for Earlier {
@@ -97,6 +102,29 @@ struct Reader<'a> {
 }
 
 impl Host for Reader<'_> {
+    // A summary is all it is asked for.
+    crate::host_without!(
+        fast_mode,
+        prepare_request,
+        compact_now,
+        observed_overflow,
+        observe_response,
+        turn_end,
+        answer_note,
+        refused,
+        step_appendix,
+        step_results,
+        record_child_usage,
+        check_spending,
+        pre_tool_outcome,
+        post_tool_effect,
+        retry_policy,
+        tool_attachments,
+        accepts_images,
+        cache_key,
+        temperature
+    );
+
     fn dialect(&self) -> &dyn Provider {
         self.earlier.dialect.as_ref()
     }
@@ -132,6 +160,15 @@ impl Host for Reader<'_> {
     }
     fn fetch(&self) -> Box<dyn Fetch> {
         self.host.fetch()
+    }
+    fn provider_order(&self) -> Vec<String> {
+        self.earlier.routing.0.clone()
+    }
+    fn provider_strict(&self) -> bool {
+        self.earlier.routing.1
+    }
+    fn provider_head_timeout_ms(&self) -> Option<u64> {
+        self.earlier.head_timeout_ms
     }
     fn conversation(&self) -> Option<String> {
         self.host.conversation()

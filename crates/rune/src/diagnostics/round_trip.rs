@@ -503,6 +503,35 @@ impl RoundTripHost {
 }
 
 impl Host for RoundTripHost {
+    // Two short requests with nothing around them: no conversation to keep, no
+    // hooks, no spending limit beyond the two.
+    rune_agent::host_without!(
+        fast_mode,
+        provider_order,
+        provider_strict,
+        prepare_request,
+        compact_now,
+        observed_overflow,
+        context_replaced,
+        compaction_abandoned,
+        pre_compact,
+        turn_end,
+        answer_note,
+        refused,
+        step_appendix,
+        journal,
+        step_results,
+        record_child_usage,
+        check_spending,
+        pre_tool_outcome,
+        post_tool_effect,
+        tool_attachments,
+        accepts_images,
+        cache_key,
+        conversation,
+        temperature
+    );
+
     fn dialect(&self) -> &dyn Provider {
         self.dialect.as_ref()
     }

@@ -833,8 +833,15 @@ fn lock_model(model: &Mutex<String>) -> std::sync::MutexGuard<'_, String> {
 }
 
 impl Host for SessionHost {
+    rune_agent::host_without!(answer_note);
+
     fn refused(&self, category: Option<&str>) {
         *lock_value(&self.refusal) = category.map(str::to_owned);
+    }
+
+    /// Someone is there to watch the retries and to stop them.
+    fn retry_policy(&self, max_attempts: usize) -> rune_agent::retry::RetryPolicy {
+        rune_agent::retry::RetryPolicy::interactive(max_attempts)
     }
 
     fn dialect(&self) -> &dyn Provider {
@@ -2463,6 +2470,8 @@ impl SessionHost {
             compat: self.compat.resolve(&model),
             context_window: self.context_window().filter(|window| *window > 0),
             max_output: self.max_output_tokens(),
+            routing: (self.provider_order.clone(), self.provider_strict),
+            head_timeout_ms: self.provider_head_timeout_ms(),
             model,
         });
     }

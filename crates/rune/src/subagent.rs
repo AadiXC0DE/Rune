@@ -616,6 +616,19 @@ impl ChildHost<'_> {
 }
 
 impl Host for ChildHost<'_> {
+    // The parent records the result, runs the hooks that look at a turn, and
+    // starts the only children.
+    rune_agent::host_without!(
+        pre_compact,
+        turn_end,
+        answer_note,
+        refused,
+        journal,
+        step_results,
+        record_child_usage,
+        check_spending
+    );
+
     fn dialect(&self) -> &dyn Provider {
         self.parent.dialect()
     }
@@ -879,6 +892,38 @@ mod tests {
     }
 
     impl Host for Parent {
+        rune_agent::host_without!(
+            effort,
+            fast_mode,
+            provider_order,
+            provider_strict,
+            compat,
+            prepare_request,
+            compact_now,
+            observed_overflow,
+            context_replaced,
+            compaction_abandoned,
+            observe_response,
+            pre_compact,
+            turn_end,
+            answer_note,
+            refused,
+            step_appendix,
+            journal,
+            step_results,
+            record_child_usage,
+            check_spending,
+            pre_tool_outcome,
+            post_tool_effect,
+            retry_policy,
+            tool_attachments,
+            accepts_images,
+            provider_head_timeout_ms,
+            cache_key,
+            conversation,
+            temperature
+        );
+
         fn dialect(&self) -> &dyn Provider {
             &rune_net::chat_completions::ChatCompletions
         }

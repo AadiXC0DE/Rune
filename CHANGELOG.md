@@ -210,6 +210,7 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - After a session moved to another provider, `review_model`, `compaction_model` and
   `vision_model` still named models of the one it left, and each request to them failed.
   One the new provider is not known to serve is set aside, and Rune says so.
+- In the Rust SDK `usage()` counts the summary requests of a compaction that failed.
 - An editor session uses the settings, permission rules and command tools of its own
   folder. It used those of the folder the editor had started Rune in.
 - In an editor session an image a tool reads or an MCP server returns is shown to a model

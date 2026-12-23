@@ -262,6 +262,25 @@ impl TestHost {
 }
 
 impl Host for TestHost {
+    rune_agent::host_without!(
+        fast_mode,
+        provider_order,
+        provider_strict,
+        observed_overflow,
+        context_replaced,
+        compaction_abandoned,
+        observe_response,
+        pre_compact,
+        answer_note,
+        refused,
+        journal,
+        step_results,
+        record_child_usage,
+        check_spending,
+        provider_head_timeout_ms,
+        conversation
+    );
+
     fn dialect(&self) -> &dyn Provider {
         self.dialect.as_ref()
     }
@@ -464,22 +483,15 @@ impl Host for TestHost {
         self.events.lock().expect("lock").push(event);
     }
 
-    fn pre_tool(
-        &self,
-        call: &rune_agent::turn::PreparedCall,
-    ) -> Result<Option<rune_agent::turn::HookVeto>> {
-        self.hook_calls
-            .lock()
-            .expect("hook calls")
-            .push(call.id.clone());
-        Ok(self.hook_veto.clone())
-    }
-
     fn pre_tool_outcome(
         &self,
         call: &rune_agent::turn::PreparedCall,
     ) -> Result<rune_agent::turn::PreToolOutcome> {
-        let veto = self.pre_tool(call)?;
+        self.hook_calls
+            .lock()
+            .expect("hook calls")
+            .push(call.id.clone());
+        let veto = self.hook_veto.clone();
         if let Some((_, arguments)) = self
             .hook_rewrites
             .iter()
@@ -500,7 +512,10 @@ impl Host for TestHost {
         &self,
         result: &rune_agent::turn::CallResult,
     ) -> Option<rune_agent::turn::PostToolEffect> {
-        self.post_tool(result);
+        self.post_results
+            .lock()
+            .expect("post results")
+            .push((result.clone(), std::thread::current().id()));
         self.post_effects.lock().expect("effects").pop_front()
     }
 
@@ -519,13 +534,6 @@ impl Host for TestHost {
             .push(continues);
         self.turn_end_continues
             .then(|| ("keep going".to_owned(), "the tests are not run".to_owned()))
-    }
-
-    fn post_tool(&self, result: &rune_agent::turn::CallResult) {
-        self.post_results
-            .lock()
-            .expect("post results")
-            .push((result.clone(), std::thread::current().id()));
     }
 
     fn execute(&self, name: &str, arguments: &serde_json::Value) -> Result<ToolOutput> {

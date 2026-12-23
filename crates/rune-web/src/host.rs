@@ -305,6 +305,42 @@ fn rules() -> RuleSet {
 }
 
 impl Host for Session {
+    // The page has no files, settings or hooks of its own, and keeps the
+    // conversation in memory.
+    rune_agent::host_without!(
+        effort,
+        max_output_tokens,
+        context_window,
+        fast_mode,
+        provider_order,
+        provider_strict,
+        compat,
+        prepare_request,
+        compact_now,
+        observed_overflow,
+        context_replaced,
+        compaction_abandoned,
+        observe_response,
+        pre_compact,
+        turn_end,
+        answer_note,
+        refused,
+        step_appendix,
+        journal,
+        step_results,
+        record_child_usage,
+        check_spending,
+        pre_tool_outcome,
+        post_tool_effect,
+        retry_policy,
+        tool_attachments,
+        accepts_images,
+        provider_head_timeout_ms,
+        cache_key,
+        conversation,
+        temperature
+    );
+
     fn dialect(&self) -> &dyn Provider {
         self.dialect.as_ref()
     }

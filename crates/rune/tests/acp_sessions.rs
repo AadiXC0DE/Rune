@@ -393,3 +393,53 @@ fn an_editor_session_stops_at_the_spending_limit() {
     editor.answer_to(5, "session/prompt", &params);
     assert!(sent() > 10);
 }
+
+#[test]
+fn a_subagent_of_an_editor_session_counts_toward_its_limit() {
+    let usage = json!({"prompt_tokens": 100, "completion_tokens": 5});
+    let server = RouteServer::start(move |asked| {
+        let read = asked.body.matches("\"role\":\"tool\"").count();
+        let child = asked
+            .body
+            .contains("\"role\":\"user\",\"content\":\"CHILD TASK\"");
+        let (name, arguments) = if child {
+            ("read_file", format!(r#"{{"path":"f{read}.txt"}}"#))
+        } else {
+            (
+                "subagent",
+                r#"{"action":"run","task":"CHILD TASK"}"#.to_owned(),
+            )
+        };
+        Reply::events(&[
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+                "index":0,"id":format!("c{read}"),"type":"function",
+                "function":{"name":name,"arguments":arguments}
+            }]}}]}),
+            json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+            json!({"choices":[],"usage":usage}),
+        ])
+    });
+    let root = tempfile::tempdir().expect("temporary directory");
+    for index in 0..30 {
+        std::fs::write(root.path().join(format!("f{index}.txt")), "text\n").expect("file");
+    }
+    let unused = ScriptedProvider::start(Vec::new());
+    let mut editor = Editor::start_with(
+        root.path(),
+        &unused,
+        "limits = { session_spend_cents = 1 }\n[models.chat_completions]\n\
+         id = 'fixture-model'\nprices = { input = 10000000, output = 10000000 }\n",
+        &[("RUNE_BASE_URL", &format!("{}/v1", server.address()))],
+    );
+    let session = editor.open(root.path());
+    let params = json!({"sessionId": session, "prompt": [{"type": "text", "text": "go"}]});
+    let answer = editor.answer_to(3, "session/prompt", &params);
+    let error = answer["error"]["message"].as_str().unwrap_or_default();
+    assert!(error.contains("this session has spent"), "{answer}");
+    let sent = server
+        .lines()
+        .iter()
+        .filter(|line| line.starts_with("POST /v1/chat"))
+        .count();
+    assert_eq!(sent, 10);
+}

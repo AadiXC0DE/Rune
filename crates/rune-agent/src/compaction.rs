@@ -2501,6 +2501,37 @@ Copy file paths, symbols, commands, error messages and identifiers exactly. Leav
     }
 
     impl Host for SummaryHost {
+        crate::host_without!(
+            effort,
+            max_output_tokens,
+            fast_mode,
+            provider_order,
+            provider_strict,
+            compat,
+            prepare_request,
+            compact_now,
+            observed_overflow,
+            context_replaced,
+            observe_response,
+            turn_end,
+            answer_note,
+            refused,
+            step_appendix,
+            journal,
+            step_results,
+            record_child_usage,
+            check_spending,
+            pre_tool_outcome,
+            post_tool_effect,
+            retry_policy,
+            tool_attachments,
+            accepts_images,
+            provider_head_timeout_ms,
+            cache_key,
+            conversation,
+            temperature
+        );
+
         fn pre_compact(&self, automatic: bool) {
             self.pre_compact
                 .lock()

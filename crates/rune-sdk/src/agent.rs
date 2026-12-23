@@ -1610,6 +1610,33 @@ impl<'a> SdkHost<'a> {
 }
 
 impl rune_agent::turn::Host for SdkHost<'_> {
+    // The program that embeds this keeps its own record and limits, and has not
+    // been given a way to say these.
+    rune_agent::host_without!(
+        effort,
+        max_output_tokens,
+        context_window,
+        fast_mode,
+        provider_order,
+        provider_strict,
+        compat,
+        observed_overflow,
+        pre_compact,
+        answer_note,
+        refused,
+        step_appendix,
+        journal,
+        step_results,
+        record_child_usage,
+        check_spending,
+        retry_policy,
+        accepts_images,
+        provider_head_timeout_ms,
+        cache_key,
+        conversation,
+        temperature
+    );
+
     fn dialect(&self) -> &dyn Provider {
         self.provider.as_ref()
     }
@@ -1710,6 +1737,10 @@ impl rune_agent::turn::Host for SdkHost<'_> {
     fn context_replaced(&self, report: &compaction::CompactionReport) {
         // The summary request is billed like any other.
         self.context.store_usage(report.usage);
+    }
+
+    fn compaction_abandoned(&self, usage: &Usage) {
+        self.context.store_usage(*usage);
     }
 
     fn emit(&self, event: Event) {
