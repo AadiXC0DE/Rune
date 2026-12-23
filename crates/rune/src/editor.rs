@@ -2,7 +2,7 @@
 //! would have in the same folder, and the parts of a session the protocol
 //! server knows nothing about.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use rune_acp::ServerConfig;
@@ -11,6 +11,7 @@ use rune_agent::History;
 use rune_agent::turn::{
     Appendix, CallResult, Event, Host, PostToolEffect, PreToolOutcome, PreparedCall,
 };
+use rune_context::mcp::Client;
 use rune_core::budget::LimitName;
 use rune_core::config::{Hook, HookEvent, Settings};
 use rune_core::error::Result;
@@ -24,7 +25,15 @@ use crate::live_prompt::LivePrompt;
 use crate::provider_setup::CompatSource;
 
 /// Builds what a session in `workspace` runs with, from settings loaded there.
-pub fn configure(settings: &Settings, paths: &Paths, workspace: &Utf8Path) -> Result<ServerConfig> {
+///
+/// Without `starts_servers` no MCP server is started: the connection itself
+/// needs a configuration too, and calls nothing.
+pub fn configure(
+    settings: &Settings,
+    paths: &Paths,
+    workspace: &Utf8Path,
+    starts_servers: bool,
+) -> Result<ServerConfig> {
     let endpoint = crate::provider_setup::configured_endpoint(settings, paths)?;
     let dialect = match settings.provider.dialect() {
         "anthropic" => rune_acp::Dialect::Anthropic,
@@ -38,7 +47,7 @@ pub fn configure(settings: &Settings, paths: &Paths, workspace: &Utf8Path) -> Re
     settings.read_only_tools = command_tools.read_only_names();
     // Checked here, so a bad rule stops the session from opening, not a turn.
     let rules = crate::permissions::validated(&settings)?;
-    let (registry, subagent, _) = crate::session::session_registry(
+    let (mut registry, subagent, catalog) = crate::session::session_registry(
         &settings,
         paths,
         workspace,
@@ -56,7 +65,36 @@ pub fn configure(settings: &Settings, paths: &Paths, workspace: &Utf8Path) -> Re
     hooks.extend(project_hooks.hooks);
     let mode_settings = settings.clone();
     let compat = CompatSource::from_settings(&settings);
+    // A server that fails once the session runs is told of at the next turn.
+    let late: Arc<Mutex<Vec<String>>> = Arc::default();
+    let connection = if starts_servers {
+        let late = Arc::clone(&late);
+        crate::mcp::connect_interactive(
+            &settings,
+            paths,
+            workspace,
+            Box::new(move |warning| lock(&late).push(warning)),
+        )?
+    } else {
+        None
+    };
+    let mut servers = None;
+    let mut direct = None;
+    if let Some(connection) = connection {
+        notices.extend(connection.warnings);
+        servers = Some(Arc::clone(&connection.client));
+        direct = crate::mcp::attach(
+            connection.client,
+            &settings,
+            &mut registry,
+            catalog,
+            rune_agent::Cancellation::new(),
+        )?;
+    }
     let mut tools = rune_tools::inventory::advertisement(&registry);
+    if let Some(client) = &direct {
+        crate::mcp::append_tools(&mut tools, client)?;
+    }
     let prompt = LivePrompt::new(
         &settings,
         paths,
@@ -79,6 +117,9 @@ pub fn configure(settings: &Settings, paths: &Paths, workspace: &Utf8Path) -> Re
         workspace: workspace.to_owned(),
         max_result_bytes: settings.limits.get_usize(LimitName::MaxToolResultBytes),
         subagent,
+        servers,
+        direct,
+        late,
         notices,
         profile: profile.and_then(crate::agent_profiles::instructions_block),
     };
@@ -129,6 +170,12 @@ pub fn configure(settings: &Settings, paths: &Paths, workspace: &Utf8Path) -> Re
 struct EditorSession {
     /// Runs `subagent` calls.
     subagent: Arc<crate::subagent::Bridge>,
+    /// The configured MCP servers of the session.
+    servers: Option<Arc<Client>>,
+    /// The same, when their tools are offered one by one.
+    direct: Option<Arc<Client>>,
+    /// What went wrong meanwhile and was not said yet.
+    late: Arc<Mutex<Vec<String>>>,
     /// What is said when the session opens.
     notices: Vec<String>,
     /// What every request opens with.
@@ -200,6 +247,10 @@ impl EditorSession {
     }
 }
 
+fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
+    value.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn warn(turn: &TurnScope<'_>, message: &str) {
     turn.host.emit(Event::Notice {
         text: format!("warning: {message}"),
@@ -234,6 +285,9 @@ impl Extras for EditorSession {
             &hooks::payload("reason", "exit"),
             &warn_on_stderr,
         );
+        if let Some(client) = &self.servers {
+            client.shutdown();
+        }
     }
 
     fn user_prompt(&self, turn: &TurnScope<'_>, prompt: &str) -> Submitted {
@@ -262,6 +316,9 @@ impl Extras for EditorSession {
     }
 
     fn turn_begins(&self, turn: &TurnScope<'_>, _prompt: &str) {
+        for text in std::mem::take(&mut *lock(&self.late)) {
+            turn.host.emit(Event::Notice { text });
+        }
         let model = turn.host.model();
         self.prompt
             .write_for(self.compat.resolve(&model).1.prompt_overlay);
@@ -332,6 +389,18 @@ impl Extras for EditorSession {
         arguments: &Value,
         context: &ExecutionContext,
     ) -> Option<Result<ToolOutput>> {
+        if let Some(client) = &self.direct
+            && client.tools().iter().any(|tool| tool.name == name)
+        {
+            let cancellation = host.cancellation();
+            return Some(crate::mcp::call_tool(
+                client,
+                name,
+                arguments,
+                &cancellation,
+                context,
+            ));
+        }
         (name == "subagent").then(|| {
             self.subagent
                 .call(host, &setup.registry, arguments, context)

@@ -3075,7 +3075,7 @@ fn run_acp(
         return Ok(ExitCode::from(EXIT_OK));
     }
 
-    let mut config = editor::configure(settings, paths, workspace)?;
+    let mut config = editor::configure(settings, paths, workspace, false)?;
     config.log_file = launch.flag("--log-file").map(Utf8PathBuf::from);
     // Each session has the settings of its own folder, flags included, which
     // need not be the folder the editor started this process in.
@@ -3086,7 +3086,7 @@ fn run_acp(
                 load_settings(&paths, workspace, &EnvironmentOverrides::from_process())?;
             apply_flags(&launch, &paths, workspace, &mut settings)?;
             settings.require_valid_user_config()?;
-            editor::configure(&settings, &paths, workspace)
+            editor::configure(&settings, &paths, workspace, true)
         })
     });
 

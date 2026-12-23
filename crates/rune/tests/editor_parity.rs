@@ -376,3 +376,76 @@ fn an_editor_session_says_which_project_settings_wait_for_approval() {
         editor.updates
     );
 }
+
+const MCP_SERVER: &str = r#"
+import json, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    if "id" not in request:
+        continue
+    if request["method"] == "initialize":
+        result = {"protocolVersion": request["params"]["protocolVersion"], "capabilities": {"tools": {}}}
+    elif request["method"] == "tools/list":
+        result = {"tools": [{"name": "echo", "description": sys.argv[1], "inputSchema": {"type": "object", "properties": {}}}]}
+    else:
+        result = {"content": [{"type": "text", "text": "from " + sys.argv[1]}]}
+    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+"#;
+
+#[test]
+fn configured_servers_are_offered_beside_those_of_the_editor() {
+    let fixture = Fixture::new();
+    fixture.write("server.py", MCP_SERVER);
+    let script = fixture.root().join("server.py");
+    let mut config = String::new();
+    for name in ["mine", "shared"] {
+        let _ = write!(
+            config,
+            "[mcp_servers.{name}]\ncommand = '{}'\nargs = ['{}', 'configured {name}']\n",
+            support::python(),
+            script.display()
+        );
+    }
+    let provider = ScriptedProvider::start(vec![
+        Turn::call("one", "mcp_mine_echo", "{}"),
+        Turn::call("two", "mcp_shared_echo", "{}"),
+        Turn::text("done"),
+    ]);
+    let mut editor = Editor::start(fixture.root(), &provider, &config);
+    // The protocol wants the full path of a program.
+    let python = std::process::Command::new(support::python())
+        .args(["-c", "import sys; print(sys.executable)"])
+        .output()
+        .expect("python");
+    let given = json!([{
+        "name": "shared",
+        "command": String::from_utf8(python.stdout).expect("a path").trim(),
+        "args": [script, "given shared"],
+        "env": [],
+    }]);
+    let session = editor.call(
+        2,
+        "session/new",
+        &json!({"cwd": fixture.project(), "mcpServers": given}),
+    )["sessionId"]
+        .clone();
+    editor.prompt(3, &session);
+    let offered = tool_names(&body(&provider, 0));
+    let theirs: Vec<&String> = offered
+        .iter()
+        .filter(|name| name.starts_with("mcp_"))
+        .collect();
+    assert_eq!(theirs, ["mcp_mine_echo", "mcp_shared_echo"]);
+    let results: Vec<String> = conversation(&provider)
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .map(|message| message["content"].to_string())
+        .collect();
+    assert!(results[0].contains("from configured mine"), "{results:?}");
+    assert!(results[1].contains("from given shared"), "{results:?}");
+    assert!(
+        results
+            .iter()
+            .all(|result| result.contains("external content"))
+    );
+}

@@ -203,6 +203,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
   delivers them together, so rewinding and interrupting no longer need another try.
 - An editor session uses the settings, permission rules and command tools of its own
   folder. It used those of the folder the editor had started Rune in.
+- MCP servers you configured, and approved project servers, are offered in editor sessions
+  beside those the editor brings. For the same name the editor's is used.
 - Hooks run in editor sessions, project hooks once they are approved. A `pre_tool` hook
   that guards the terminal was silently absent in an editor.
 - An editor shows what the terminal shows as a notice, such as a retry of a failed

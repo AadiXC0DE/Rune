@@ -1444,7 +1444,11 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
         None => rune_tools::inventory::advertisement(&setup.registry),
     };
     if let Some(client) = &snapshot.mcp {
-        tools.extend(client.tools().into_iter().map(|tool| ToolSpec {
+        let given = client.tools();
+        // A server the client gave this session goes before a configured one
+        // of the same name.
+        tools.retain(|tool| !given.iter().any(|given| given.name == tool.name));
+        tools.extend(given.into_iter().map(|tool| ToolSpec {
             name: tool.name,
             description: tool.description,
             input_schema: tool.input_schema,

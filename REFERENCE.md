@@ -2272,7 +2272,8 @@ would make in each permission request, and the modes `ask`, `auto`,
 
 Each session has what a session in the terminal has in the same folder: the
 settings of that folder and the flags `rune acp` was started with, the tools,
-skills and subagents, the permission rules, and the instruction files, those of a
+skills, subagents and MCP servers beside those the editor brings (one the editor brings
+replaces a configured one of the same name), the permission rules, and the instruction files, those of a
 folder once a tool works in it. `session/list` takes a `cwd` and
 lists the sessions of every way of running Rune there. The one tool missing is
 `ask_user_question`, because the protocol has no question to the user. Hooks run as
