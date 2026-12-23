@@ -1079,7 +1079,9 @@ fn pending_changes(workspace: &Utf8Path, left_out: &mut usize) -> Result<String>
 /// there is nothing to review.
 fn run_git(workspace: &Utf8Path, arguments: &[&str]) -> Result<String> {
     let output = std::process::Command::new("git")
+        .args(rune_tools::git_programs::switched_off(workspace)?)
         .args(arguments)
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .current_dir(workspace)
         .output()
         .map_err(|err| {

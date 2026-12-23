@@ -17,6 +17,7 @@ use crate::command::{does_more_than_read, is_reader, program_name};
 use crate::command_line::{self, Command};
 use crate::decision::{ConsideredRule, Decision, Layer, Outcome};
 use crate::effects::{Dialect, reads_alike};
+use crate::git_use::{self, StartedBy};
 use crate::reach::Reach;
 
 /// One permission rule.
@@ -461,6 +462,8 @@ pub struct RuleSet {
     other_shell: Option<Dialect>,
     /// What a shipped rule does not let a command read.
     reach: Option<Reach>,
+    /// Finds what a repository makes git start.
+    started_by: Option<StartedBy>,
 }
 
 impl RuleSet {
@@ -488,6 +491,35 @@ impl RuleSet {
     pub fn within(mut self, reach: Reach) -> Self {
         self.reach = Some(reach);
         self
+    }
+
+    /// Leaves git commands that would start a program their repository names to
+    /// whoever judges what no rule covers. A rule someone wrote still allows them.
+    #[must_use]
+    pub fn asking_what_git_starts(mut self, started_by: StartedBy) -> Self {
+        self.started_by = Some(started_by);
+        self
+    }
+
+    /// Says what a git command of `line` would start that its repository names,
+    /// when no shipped rule may let that pass.
+    #[must_use]
+    pub fn started_by_git(&self, line: &str, workspace: &Utf8Path) -> Option<String> {
+        let started_by = self.started_by?;
+        let commands = self.as_paths(line);
+        let directories = git_use::directories(&commands, workspace);
+        commands
+            .iter()
+            .find_map(|command| git_use::starts(command, directories.as_deref(), started_by))
+    }
+
+    /// The commands of a line with its paths readable: a backslash, which the
+    /// POSIX reading drops, separates folders in the other shells.
+    fn as_paths(&self, line: &str) -> Vec<Command> {
+        match self.other_shell {
+            Some(_) => command_line::split(&line.replace('\\', "/")),
+            None => command_line::split(line),
+        }
     }
 
     /// Returns true when no rules are configured.
@@ -589,12 +621,15 @@ impl RuleSet {
         workspace: Option<&Utf8Path>,
     ) -> Decision {
         let exact = line.trim();
-        // A rule that names the whole line was written about exactly this line,
-        // so the line is judged as written.
-        let named = self
-            .rules
-            .iter()
-            .any(|rule| rule.covers_tool(tool) && !rule.is_pattern() && rule.pattern == exact);
+        // A rule someone wrote that names the whole line is about exactly this
+        // line, so the line is judged as written. A shipped one says what its
+        // program usually does.
+        let named = self.rules.iter().any(|rule| {
+            rule.layer != Layer::Default
+                && rule.covers_tool(tool)
+                && !rule.is_pattern()
+                && rule.pattern == exact
+        });
         let commands = command_line::split(line);
         if named || commands.is_empty() {
             let (best, considered) = self.best(tool, |rule| rule.matches(line));
@@ -617,12 +652,13 @@ impl RuleSet {
         {
             unmatched = Some("this shell may read the line another way than the rules do".into());
         }
-        // A backslash, which this reading drops, separates folders in the other
-        // shells.
         let as_paths = self
             .other_shell
-            .map(|_| command_line::split(&line.replace('\\', "/")))
+            .map(|_| self.as_paths(line))
             .filter(|same| same.len() == commands.len());
+        let directories = self.started_by.zip(workspace).map(|(_, workspace)| {
+            git_use::directories(as_paths.as_ref().unwrap_or(&commands), workspace)
+        });
         for (at, command) in commands.iter().enumerate() {
             let spelled = Spellings::of(command);
             let (best, seen) = self.best(tool, |rule| rule.matches_command(&spelled, line));
@@ -653,10 +689,19 @@ impl RuleSet {
                             .is_some_and(|(reach, workspace)| {
                                 shipped && reach.may_enter_home(paths, workspace)
                             });
+                    let started = self
+                        .started_by
+                        .zip(directories.as_ref())
+                        .filter(|_| shipped && !strays)
+                        .and_then(|(started_by, directories)| {
+                            git_use::starts(paths, directories.as_deref(), started_by)
+                        });
                     if strays {
                         unmatched.get_or_insert_with(|| {
                             format!("`{}` may read files in your home directory", command.raw)
                         });
+                    } else if let Some(why) = started {
+                        unmatched.get_or_insert_with(|| format!("`{}`: {why}", command.raw));
                     } else {
                         allowed.push(rule);
                     }

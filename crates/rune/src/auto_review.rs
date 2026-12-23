@@ -221,6 +221,10 @@ impl AutoReview {
         .with_user_messages(&lock(&self.messages))
         .with_earlier_messages(&lock(&self.earlier));
         request.from_subagent = rune_agent::acting::seq().is_some();
+        if call.tool == "shell" {
+            let workspace = call.context.workspace();
+            request.starts = call.rules.started_by_git(call.label(), workspace);
+        }
         match lock(&self.session).review(reviewer.as_ref(), &request) {
             ReviewOutcome::Clear { .. } => Verdict::Cleared,
             ReviewOutcome::Caution { reason } => Verdict::Held(reason),
@@ -592,7 +596,8 @@ pub fn foresee(
 }
 
 /// Judges the commands of a `run` call, or returns `None` for a line that is
-/// judged as a whole: one that cannot be followed, or that a rule asks about.
+/// judged as a whole: one that cannot be followed, that a rule asks about, or
+/// that starts more than it names.
 fn judge_line(call: &OpenCall<'_>, dialect: Dialect) -> Option<Vec<Judged>> {
     let text = |key: &str| call.arguments.get(key).and_then(serde_json::Value::as_str);
     if text("action") != Some("run") || text("command") != Some(call.label()) {
@@ -602,7 +607,8 @@ fn judge_line(call: &OpenCall<'_>, dialect: Dialect) -> Option<Vec<Judged>> {
     let decided = call
         .rules
         .evaluate_in_workspace("shell", call.label(), Outcome::Ask, workspace);
-    if decided.from_rule {
+    // What git would start does not show in the commands taken one by one.
+    if decided.from_rule || call.rules.started_by_git(call.label(), workspace).is_some() {
         return None;
     }
     let own: Vec<Utf8PathBuf> = call
@@ -986,6 +992,9 @@ fn render_request(request: &ReviewRequest) -> String {
     );
     if request.names_private_file {
         out.push_str("it names a file the user keeps private, such as a key or a password\n");
+    }
+    if let Some(starts) = &request.starts {
+        let _ = writeln!(out, "about its git command: {}", json_string(starts));
     }
     if request.from_subagent {
         out.push_str("called by: a subagent the agent started\n");

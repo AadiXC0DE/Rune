@@ -4076,6 +4076,10 @@ fn authorize(
     } else if call.name == "apply_patch" {
         (Outcome::Allow, String::new())
     } else {
+        let directory = arguments.get("cwd").and_then(serde_json::Value::as_str);
+        let _starting = rune_policy::git_use::Starting::in_directory(
+            directory.filter(|_| call.name == "shell"),
+        );
         host.decide_with_arguments(&call.name, target.as_deref(), &arguments)
     };
 

@@ -319,6 +319,12 @@ Notable changes, newest first. Each entry describes what a user can observe.
   match the model, and only when the answer ends with them. One in a code block, followed
   by anything, or repeated from what the model was given to read stays part of the answer,
   which you see whole. Where it could be either, the model is asked which it was.
+- Without a sandbox, `git status`, `git diff`, `git log` and `git show` in `auto` mode
+  started programs that the settings of the repository itself name, such as a file monitor,
+  another diff program, a filter or a hook, and so did `rune review`. A folder that was
+  unpacked or shared can bring such settings along. These commands now go to the safety
+  reviewer, which is told what would start, and `rune review` starts none. What you set for
+  yourself, and what Git LFS writes into a repository, changes nothing.
 - In an editor a custom command that came with the project spoke to the safety reviewer
   in your name, and so did a file you attached and what a `user_prompt` hook added, there
   and elsewhere. The reviewer is now told only what you wrote, also when the turn is

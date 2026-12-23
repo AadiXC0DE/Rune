@@ -165,7 +165,9 @@ pub fn rules_for(settings: &Settings, extra: &RuleSet) -> RuleSet {
     }
     let rules = rules.for_shell(&rune_exec::shell().0);
     match readable(settings) {
-        Some(reach) => rules.within(reach),
+        Some(reach) => rules
+            .within(reach)
+            .asking_what_git_starts(rune_tools::git_programs::started_by),
         None => rules,
     }
 }

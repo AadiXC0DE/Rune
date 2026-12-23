@@ -36,7 +36,10 @@ pub fn render(workspace: &Utf8Path) -> Option<String> {
             }
         });
     let status = branch.as_ref().and_then(|_| {
-        git(&["status", "--short", "--untracked-files=normal"]).map(|output| {
+        // Git would look into other repositories within this one by their own
+        // settings.
+        let options = ["--untracked-files=normal", "--ignore-submodules=dirty"];
+        git(&["status", "--short", options[0], options[1]]).map(|output| {
             output
                 .lines()
                 .filter(|line| !line.trim().is_empty())

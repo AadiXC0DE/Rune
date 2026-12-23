@@ -2786,6 +2786,28 @@ before Rune recorded its tools and profiles needs one more approval, which they 
 `rune projects reset` does the same and forgets the decision. A session that is open keeps
 what it started with. Approvals are kept in your state directory, so a clone carries none.
 
+### Programs a repository names
+
+Git starts programs that its settings name, for commands that only read as well: a file
+monitor, another diff program, a text converter, a filter, a signature check, a hook that
+runs when the index is refreshed. Settings in the repository itself come along with a
+folder that was unpacked, copied or shared. A clone brings none for itself, but a git
+directory can lie among its files.
+
+- Without a sandbox, no built-in rule covers a git command that would start such a program.
+  In `auto` mode it goes to the safety reviewer, which is told the setting and its value. It
+  counts wherever the command runs: after `cd`, in another folder of the project, and with
+  submodules. A rule you wrote yourself still allows it.
+- `rune review`, the `git_diff` tool and the other git commands of Rune itself start none of
+  them. A file that only such a filter can read shows up as it is on disk.
+- Your own settings (`~/.gitconfig`) and those of the machine count as yours. So do
+  `core.fsmonitor = true`, which is part of git, and the filters `git lfs install --local`
+  writes. A program for the network, such as `core.sshCommand`, counts only for a command that
+  uses it: `git ls-remote`, or any that looks at files in a partial clone.
+
+`rune permissions --explain shell:'git status'` says whether the repository you are in has
+one. Rune reads these settings and never writes them.
+
 ### Private files
 
 One list says what is private, and every part of Rune keeps to it: under the home

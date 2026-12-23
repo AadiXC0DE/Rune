@@ -13,7 +13,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::command_line::Command;
+use crate::command_line::{Command, Word};
 use crate::text_tools;
 
 /// What a command can do to the machine.
@@ -897,6 +897,40 @@ fn git_branch_verdict(arguments: &[String]) -> Result<Classification, &'static s
         CommandKind::ReadOnly,
         REASON_READ_ONLY_GIT,
     ))
+}
+
+/// A git command taken apart.
+pub(crate) struct GitWords {
+    /// The directories it is told to go to first, one after the other.
+    pub(crate) enters: Vec<Word>,
+    pub(crate) subcommand: String,
+    /// What follows the subcommand.
+    pub(crate) rest: Vec<Word>,
+}
+
+/// Takes the words after `git` apart, or returns `None` without a subcommand.
+/// A git directory named by an option counts as one it goes to.
+pub(crate) fn git_words(words: &[Word]) -> Option<GitWords> {
+    let texts: Vec<String> = words.iter().map(|word| word.text.clone()).collect();
+    let (subcommand, rest) = git_subcommand(&texts)?;
+    let rest = words.get(words.len().saturating_sub(rest.len())..)?;
+    let options = words.get(..words.len().saturating_sub(rest.len()))?;
+    let mut enters = Vec::new();
+    for (at, word) in options.iter().enumerate() {
+        if word.text == "-C" || word.text == "--git-dir" {
+            enters.push(options.get(at.saturating_add(1))?.clone());
+        } else if let Some(path) = word.text.strip_prefix("--git-dir=") {
+            enters.push(Word {
+                text: path.to_owned(),
+                shape: word.shape,
+            });
+        }
+    }
+    Some(GitWords {
+        enters,
+        subcommand: subcommand.to_owned(),
+        rest: rest.to_vec(),
+    })
 }
 
 /// Returns the git subcommand and the arguments after it.

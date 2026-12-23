@@ -13,6 +13,7 @@ mod edit_check;
 pub mod edit_file;
 mod encoding;
 pub mod git_diff;
+pub mod git_programs;
 pub mod glob_files;
 pub mod grep_files;
 pub mod hosts;
