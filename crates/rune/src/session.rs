@@ -13,7 +13,7 @@ use rune_agent::steering::{Cancellation, SteeringQueue};
 use rune_agent::turn::{self, Event};
 use rune_context::mcp::Client as McpClient;
 use rune_core::budget::BudgetSet;
-use rune_core::config::{AutoUpgrade, Effort, PermissionMode, Settings};
+use rune_core::config::{Effort, PermissionMode, Settings};
 use rune_core::error::Result;
 use rune_core::id::SessionId;
 use rune_core::paths::Paths;
@@ -24,7 +24,7 @@ use rune_policy::rules::RuleSet;
 use rune_term::footer::{ProviderRetry, StatusField};
 use rune_term::notify::Channel;
 use rune_term::shell::{Action, ExitReason, Input, InputSource, Shell};
-use rune_term::theme::{ColorDepth, Slot, Theme};
+use rune_term::theme::{ColorDepth, Theme};
 use rune_term::transcript::{self, Entry};
 use rune_tools::ask_user::Answerer;
 use rune_tools::contract::{ExecutionContext, ToolOutput};
@@ -43,6 +43,7 @@ use context_meter::Meter;
 use costs::Costs;
 use hooks::SessionEnd;
 use line::{Conversation, Keys};
+use opening::NewerRelease;
 use pickers::confirm_choice;
 use plan_block::PlanBlock;
 use prefix::Prefix;
@@ -50,7 +51,6 @@ use prompt_search::{RecordedPrompts, all_prompts, recorded_prompts};
 use questions::TerminalQuestions;
 use screen::{LiveSink, LockedSink, RowKind, Screen, flush_lines, write_sequence};
 use stream::Stream;
-use text::styled;
 use theme::{THEME_USAGE, choose_theme};
 use turn_report::Recovery;
 use turns::Lanes;
@@ -467,20 +467,10 @@ fn converse(live: Live) -> Result<Ended> {
         endpoint_url,
     };
 
-    // A newer release is named once, from the last check or from the one
-    // started now in the background; a terminal session only, never offline.
-    let looks_for_upgrades = looks_for_upgrades
-        && keyed
-        && !config.settings.offline
-        && config.settings.auto_upgrade != AutoUpgrade::Off;
-    let mut upgrade_check = looks_for_upgrades
-        .then(|| crate::upgrade::start_check(&config.paths))
-        .flatten();
-    let mut upgrade_notice = looks_for_upgrades
-        .then(|| crate::upgrade::recorded_latest(&config.paths))
-        .flatten()
-        .and_then(|latest| crate::upgrade::notice(&latest));
-    let mut upgrade_named = false;
+    let mut newer = NewerRelease::look(
+        &config,
+        looks_for_upgrades && keyed && !config.settings.offline,
+    );
 
     // Set when the session goes on with another connection instead of ending.
     let mut moving: Option<Box<reconnect::Destination>> = None;
@@ -491,23 +481,7 @@ fn converse(live: Live) -> Result<Ended> {
         let mut reason = ExitReason::EndOfInput;
         loop {
             write_sequence(&out, crate::program_resume::report(&host.session_id_name()));
-            if !upgrade_named {
-                if upgrade_notice.is_none()
-                    && upgrade_check
-                        .as_ref()
-                        .is_some_and(std::thread::JoinHandle::is_finished)
-                {
-                    upgrade_notice = upgrade_check
-                        .take()
-                        .and_then(|check| check.join().ok().flatten())
-                        .and_then(|latest| crate::upgrade::notice(&latest));
-                }
-                if let Some(text) = upgrade_notice.take() {
-                    upgrade_named = true;
-                    let dim = host.theme().sgr(Slot::Dim, host.depth);
-                    host.commit_lines(&[styled(&dim, &text)]);
-                }
-            }
+            newer.name_once(&host);
             // A message queued during the last turn starts the next one by
             // itself. A turn that failed or was interrupted has already put
             // the queue back in the draft, so nothing is left here then.
@@ -721,7 +695,15 @@ fn converse(live: Live) -> Result<Ended> {
             let mut sink = LockedSink {
                 stream: Arc::clone(&out),
             };
-            match talk.handle(input, &mut sink, &mut Keys { reader: &mut reader, gesture: &mut cancellation_gesture, lines: None })? {
+            match talk.handle(
+                input,
+                &mut sink,
+                &mut Keys {
+                    reader: &mut reader,
+                    gesture: &mut cancellation_gesture,
+                    lines: None,
+                },
+            )? {
                 Step::Exit => Ok(Action::Exit),
                 Step::AnotherModel { .. } | Step::Continue => Ok(Action::Continue),
                 Step::Restore(ask) => {
@@ -746,7 +728,15 @@ fn converse(live: Live) -> Result<Ended> {
                     Ok(Action::Continue)
                 }
                 Step::Retry(text) => {
-                    match talk.handle(Input::Prompt(text), &mut sink, &mut Keys { reader: &mut reader, gesture: &mut cancellation_gesture, lines: None })? {
+                    match talk.handle(
+                        Input::Prompt(text),
+                        &mut sink,
+                        &mut Keys {
+                            reader: &mut reader,
+                            gesture: &mut cancellation_gesture,
+                            lines: None,
+                        },
+                    )? {
                         Step::Exit => Ok(Action::Exit),
                         _ => Ok(Action::Continue),
                     }

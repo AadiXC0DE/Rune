@@ -9,6 +9,7 @@ use camino::Utf8Path;
 use rune_agent::history::History;
 use rune_agent::steering::{Cancellation, SteeringQueue};
 use rune_context::prompt;
+use rune_core::config::AutoUpgrade;
 use rune_core::error::Result;
 use rune_core::id::SessionId;
 use rune_core::paths::Paths;
@@ -699,6 +700,54 @@ fn next_tip(state_root: &Utf8Path) -> &'static str {
 /// What a Windows console without terminal sequences is told at the start.
 #[cfg(windows)]
 const CONSOLE_WITHOUT_SEQUENCES: &str = "this console does not support terminal sequences; using line mode (Windows Terminal gives the full interface)";
+
+/// A newer release, named once: from the last check, or from the one started
+/// now in the background.
+#[derive(Default)]
+pub(super) struct NewerRelease {
+    check: Option<std::thread::JoinHandle<Option<String>>>,
+    notice: Option<String>,
+    named: bool,
+}
+
+impl NewerRelease {
+    /// Looks for one, where the session `may` and the settings allow it.
+    pub(super) fn look(config: &Standing, may: bool) -> Self {
+        if !may || config.settings.auto_upgrade == AutoUpgrade::Off {
+            return Self::default();
+        }
+        Self {
+            check: crate::upgrade::start_check(&config.paths),
+            notice: crate::upgrade::recorded_latest(&config.paths)
+                .and_then(|latest| crate::upgrade::notice(&latest)),
+            named: false,
+        }
+    }
+
+    /// Says so between two turns, the first time it is known.
+    pub(super) fn name_once(&mut self, host: &SessionHost) {
+        if self.named {
+            return;
+        }
+        if self.notice.is_none()
+            && self
+                .check
+                .as_ref()
+                .is_some_and(std::thread::JoinHandle::is_finished)
+        {
+            self.notice = self
+                .check
+                .take()
+                .and_then(|check| check.join().ok().flatten())
+                .and_then(|latest| crate::upgrade::notice(&latest));
+        }
+        if let Some(text) = self.notice.take() {
+            self.named = true;
+            let dim = host.theme().sgr(Slot::Dim, host.depth);
+            host.commit_lines(&[styled(&dim, &text)]);
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
