@@ -119,6 +119,33 @@ class ReportCase(unittest.TestCase):
 
 @unittest.skipIf(os.name == "nt" or not RUNE.is_file(), "needs Linux or macOS and a build of rune")
 class DryRunCase(unittest.TestCase):
+    def test_the_paid_command_with_dry_run_added_goes_over_anthropics_api(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp, "out")
+            done = subprocess.run(
+                [sys.executable, str(HERE / "ab.py"), "--variants", "control", "--control", "--tasks", str(TASKS),
+                 "--split", "all", "--trials", "2", "--model", "claude-haiku-5-5", "--effort", "medium",
+                 "--upstream-anthropic", "https://api.anthropic.com", "--key-env", "NO_SUCH_KEY",
+                 "--max-cost", "1", "--rune-bin", str(RUNE), "--out", str(out), "--dry-run"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600)
+            self.assertEqual(done.returncode, 0, done.stderr.decode() + done.stdout.decode())
+            self.assertIn("the fake provider's bill agree", done.stdout.decode())
+            rows = [json.loads(line) for line in (out / "results.jsonl").read_text().splitlines()]
+            self.assertEqual(len(rows), 8)
+            for row in rows:
+                # The fake asks for three commands, which solve the task, and then answers; Rune
+                # may ask once more whether it checked its change.
+                self.assertEqual(row["status"], "pass", row)
+                self.assertGreaterEqual(row["requests"], 4)
+                self.assertEqual(row["efforts"], {"medium": row["requests"]})
+                self.assertGreater(row["cached_tokens"], 0)
+                self.assertGreater(row["cache_write_tokens"], 0)
+                self.assertGreaterEqual(row["cost_cold_usd"], row["cost_usd"])
+            sent = [json.loads(line) for line in next(
+                (out / "logs" / "rune@control").glob("*/requests.jsonl")).read_text().splitlines()]
+            self.assertIn("/anthropic/v1/messages", {r["path"] for r in sent})
+            self.assertIn("Noise floor, rune@control.rerun against rune@control: 0 of 4", (out / "ab.md").read_text())
+
     def test_dry_run_two_variants_writes_rows_and_a_decision(self):
         with tempfile.TemporaryDirectory() as tmp:
             variants = Path(tmp, "variants")

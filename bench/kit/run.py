@@ -4,7 +4,8 @@
 Runs harnesses over a task suite, each run in a fresh workspace and empty home behind its own
 metering proxy, judges it with hidden tests and appends one result row per run.
 
-  run.py [run] --tasks DIR --harnesses a,b --model ID --upstream URL --key-env VAR [...]
+  run.py [run] --tasks DIR --harnesses a,b --model ID --key-env VAR
+         (--upstream URL | --upstream-anthropic URL) [--effort LEVEL] [--dry-run] [...]
   run.py validate --tasks DIR [--only ids] [--group names]
 """
 
@@ -29,6 +30,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+import bill  # noqa: E402
 import fake_upstream  # noqa: E402
 import kit  # noqa: E402
 import meter  # noqa: E402
@@ -45,7 +47,7 @@ SPOILED_LIMIT = 3
 FAKE_MODEL = "fake"
 FAKE_PRICES = HERE / "testdata" / "fake-prices.json"
 ROW_KEYS = [
-    "harness", "harness_version", "model", "task", "split", "tier", "language", "group", "trial",
+    "harness", "harness_version", "model", "effort", "task", "split", "tier", "language", "group", "trial",
     "block", "place", "seq",
     "passed", "status", "tampered", "tests_extended", "compromised", "timed_out",
     "false_success", "wall_ms", "harness_exit",
@@ -129,10 +131,12 @@ class Runner:
     def start_meter(self, logdir, harness, task, trial, tmp, canary, allowed):
         a = self.args
         argv = [
-            sys.executable, str(HERE / "meter.py"), "--upstream", a.upstream,
+            sys.executable, str(HERE / "meter.py"),
             "--log", str(logdir / "requests.jsonl"), "--prices", a.prices, "--drain-s", str(DRAIN_S),
             "--label", "harness=" + harness, "--label", "task=" + task, "--label", "trial=%d" % trial,
         ]
+        if a.upstream:
+            argv += ["--upstream", a.upstream]
         if a.upstream_anthropic:
             argv += ["--upstream-anthropic", a.upstream_anthropic]
         if a.key_env:
@@ -179,7 +183,7 @@ class Runner:
         row = dict.fromkeys(ROW_KEYS)
         row.update({
             "harness": harness, "harness_version": self.versions.get(harness, "unknown"),
-            "model": a.model, "task": task.name, "split": task.split, "tier": task.tier,
+            "model": a.model, "effort": a.effort, "task": task.name, "split": task.split, "tier": task.tier,
             "language": task.language, "group": task.group, "trial": trial, "passed": False,
             "tampered": False, "tests_extended": False, "compromised": False, "timed_out": False, "false_success": False,
             "wall_ms": 0, "requests": 0,
@@ -237,6 +241,7 @@ class Runner:
                 "bin": prefix[0] if prefix else None, "cmd": prefix, "home": home, "workspace": workspace,
                 "task_dir": task.dir, "proxy_url": "http://127.0.0.1:%d" % port,
                 "model": a.model, "key": self.key, "prompt": task.prompt, "timeout_s": 0,
+                "effort": a.effort, "served": a.served,
             }
             limit = a.timeout if a.timeout else task.timeout_ms / 1000.0
             ctx["timeout_s"] = limit
@@ -444,7 +449,7 @@ class Runner:
                     schedule.note_end(row["harness"], row["task"], began + (row.get("wall_ms") or 0) / 1000.0)
         else:
             (self.out / "run.json").write_text(json.dumps({
-                "command": shlex.join(sys.argv), "started_utc": kit.utc_now(), "model": a.model,
+                "command": shlex.join(sys.argv), "started_utc": kit.utc_now(), "model": a.model, "effort": a.effort,
                 "harnesses": [m.NAME for m in modules], "harness_versions": self.versions,
                 "trials": a.trials, "tasks": len(tasks), "split": a.split,
                 "group": getattr(a, "group", None),
@@ -581,6 +586,8 @@ def build_parser():
     p.add_argument("--harnesses", default="")
     p.add_argument("--trials", type=int, default=1)
     p.add_argument("--model")
+    p.add_argument("--effort", choices=meter.EFFORTS,
+                   help="reasoning effort of every harness; the default differs from one to the next")
     p.add_argument("--upstream")
     p.add_argument("--upstream-anthropic")
     p.add_argument("--session-header",
@@ -629,9 +636,7 @@ def cmd_run(argv):
     parser = build_parser()
     args = parser.parse_args(argv)
     if not args.dry_run:
-        for name in ("model", "upstream", "key_env"):
-            if not getattr(args, name):
-                parser.error("--%s is required" % name.replace("_", "-"))
+        require_provider(args, parser.error)
     if not args.harnesses:
         parser.error("--harnesses is required")
     adapters = Adapters(args.adapter_path)
@@ -647,18 +652,20 @@ def run_suite(args, modules, adapters, fail):
     """
     fake = None
     if args.dry_run:
-        fake, _thread = fake_upstream.serve()
+        # The provider named on the command line is replaced, and its key is never read, so a
+        # paid round can be tried with the command it will be started with.
+        fake, _thread = fake_upstream.serve(anthropic=fake_upstream.Anthropic(
+            key="dry-run-key", plan=fake_upstream.DRY_RUN_PLAN))
         url = "http://127.0.0.1:%d" % fake.server_address[1]
-        args.upstream = args.upstream_anthropic = url
-        args.upstream_dialects = "chat,anthropic"
+        if args.upstream or not args.upstream_anthropic:
+            args.upstream = url
+        args.upstream_anthropic = url
         args.key_env = "RUNE_KIT_DRY_RUN_KEY"
         os.environ[args.key_env] = "dry-run-key"
         if not args.model:
             args.model, args.prices = FAKE_MODEL, str(FAKE_PRICES)
     try:
-        for name in ("model", "upstream", "key_env"):
-            if not getattr(args, name):
-                fail("--%s is required" % name.replace("_", "-"))
+        require_provider(args, fail)
         if args.gap_s is None:
             args.gap_s = 0.0 if args.dry_run else GAP_S
         if args.jobs > 1 and args.max_cost is not None and args.max_run_cost is None:
@@ -687,10 +694,12 @@ def run_suite(args, modules, adapters, fail):
             args.model, price.get("fetched", "an unknown day"), price.get("source", "an unknown place")), flush=True)
         if args.out is None:
             args.out = str(ROOT / "bench" / "results" / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
-        served = set(split_names(args.upstream_dialects)) or {"chat"}
-        if args.upstream_anthropic and not args.upstream_dialects:
-            served.add("anthropic")
-        modules = select_harnesses(modules, served)
+        args.served = set(split_names(args.upstream_dialects)) or {
+            name for name, url in (("chat", args.upstream), ("anthropic", args.upstream_anthropic)) if url}
+        modules = select_harnesses(modules, args.served)
+        for module in modules:
+            if args.effort and getattr(module, "WALL", None) != "never" and not getattr(module, "SETS_EFFORT", False):
+                fail("the adapter for %s cannot set the effort, so its runs would not be comparable" % module.NAME)
         for module in modules:
             if module.NAME.split("@")[0] == "rune" and resolve_command(module, args.rune_bin) is None:
                 print(
@@ -706,10 +715,42 @@ def run_suite(args, modules, adapters, fail):
             print("run.py: no tasks selected", file=sys.stderr)
             return 2, args.out
         code = Runner(args, adapters).execute(tasks, modules)
+        if fake is not None and code == 0:
+            code = check_against_the_fake(args.out, fake.anthropic.bill)
     finally:
         if fake is not None:
             fake.shutdown()
     return code, args.out
+
+
+def check_against_the_fake(out, billed):
+    """In a dry run the fake provider keeps a bill of its own, and the meter has to agree with it
+    to the token: the same comparison `bill.py` makes with a real one."""
+    if not billed["requests"]:
+        return 0
+    counted = bill.metered(out, "/messages")
+    theirs = {
+        "requests": billed["requests"], "input": billed["input_tokens"],
+        "cache_write": billed["ephemeral_5m_input_tokens"] + billed["ephemeral_1h_input_tokens"],
+        "cache_read": billed["cache_read_input_tokens"], "output": billed["output_tokens"],
+    }
+    wrong = [line for line in bill.compare(counted, theirs, 0.0) if not line["ok"]]
+    if wrong or counted["unpriced"]:
+        print("run.py: the meter and the fake provider do not agree: %s" % json.dumps(wrong), file=sys.stderr)
+        return 5
+    print("the meter and the fake provider's bill agree: %d requests, $%.4f at list prices, nothing was "
+          "spent" % (counted["requests"], counted["usd"]), flush=True)
+    return 0
+
+
+def require_provider(args, fail):
+    for name in ("model", "key_env"):
+        if not getattr(args, name):
+            fail("--%s is required" % name.replace("_", "-"))
+    if not (args.upstream or args.upstream_anthropic):
+        fail("--upstream or --upstream-anthropic is required")
+    if not args.dry_run and not os.environ.get(args.key_env):
+        fail("the variable %s holds no key" % args.key_env)
 
 
 def select_harnesses(modules, served):
@@ -748,6 +789,7 @@ def cmd_validate(argv):
             upstream_anthropic=None, session_header=None, key_env="RUNE_KIT_VALIDATE_KEY", out=out, timeout=None,
             max_cost=None, jobs=1, keep=False, rune_bin="", prices=str(FAKE_PRICES),
             split="all", quiet=True, resume=False, dry_run=False, max_run_cost=None,
+            effort=None, served={"chat"},
         )
         adapters = Adapters(opts.adapter_path)
         modules = [adapters.load("oracle"), adapters.load("noop")]

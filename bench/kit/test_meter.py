@@ -191,6 +191,13 @@ class MeterTests(MeterCase):
         status, body = self.via_meter("POST", "/anthropic/v1/messages", {"model": "claude-sonnet-5-5"})
         self.assertEqual(status, 502)
         self.assertIn("no Anthropic upstream", body.decode())
+        self.proc.terminate()
+        self.proc.wait(timeout=10)
+        self.proc.stdout.close()
+        self.log.unlink()
+        self.proc = subprocess.Popen([sys.executable, METER, "--log", str(self.log)], stdout=subprocess.PIPE, text=True)
+        self.port = json.loads(self.proc.stdout.readline())["port"]
+        self.assertIn("no chat upstream", self.via_meter("POST", "/v1/chat/completions", CHAT)[1].decode())
         self.assertEqual(self.rows()[0]["status"], 502)
 
     def test_upstream_errors_pass_through_with_the_error_recorded(self):

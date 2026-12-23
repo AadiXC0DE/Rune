@@ -390,7 +390,7 @@ def tls_context():
 
 class State:
     def __init__(self, args, prices):
-        self.upstream = urllib.parse.urlsplit(args.upstream)
+        self.upstream = urllib.parse.urlsplit(args.upstream) if args.upstream else None
         self.anthropic = (
             urllib.parse.urlsplit(args.upstream_anthropic) if args.upstream_anthropic else None
         )
@@ -656,20 +656,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
         st.open[index] = finish
 
         if clean_path.startswith("/anthropic/"):
-            target = st.anthropic
+            target, kind = st.anthropic, "Anthropic"
             path_out = path[len("/anthropic"):]
-            if target is None:
-                msg = {
-                    "error": {
-                        "type": "meter",
-                        "message": "no Anthropic upstream is configured for the meter",
-                    }
-                }
-                self.answer(row_state, 502, msg, finish)
-                return
         else:
-            target = st.upstream
+            target, kind = st.upstream, "chat"
             path_out = path
+        if target is None:
+            msg = {
+                "error": {
+                    "type": "meter",
+                    "message": "no %s upstream is configured for the meter" % kind,
+                }
+            }
+            self.answer(row_state, 502, msg, finish)
+            return
         path_out = target.path.rstrip("/") + path_out
 
         headers = {k: v for k, v in self.headers.items() if k.lower() not in SKIP_REQUEST_HEADERS}
@@ -773,7 +773,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 def build_parser():
     parser = argparse.ArgumentParser(description="Metering proxy for model traffic.")
-    parser.add_argument("--upstream", required=True)
+    parser.add_argument("--upstream")
     parser.add_argument("--upstream-anthropic")
     parser.add_argument("--log", required=True)
     parser.add_argument("--prices", default=str(Path(__file__).resolve().parent / "prices.json"))

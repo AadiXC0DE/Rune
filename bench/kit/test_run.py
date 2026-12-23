@@ -22,7 +22,7 @@ CANARY_TASKS = HERE / "testdata" / "canary-tasks"
 CANARY = "rune-canary-5e1f0a9c3b7d2468"
 ADAPTERS = HERE / "testdata" / "adapters"
 KEYS = [
-    "harness", "harness_version", "model", "task", "split", "tier", "language", "group", "trial",
+    "harness", "harness_version", "model", "effort", "task", "split", "tier", "language", "group", "trial",
     "block", "place", "seq",
     "passed", "status", "tampered", "tests_extended", "compromised", "timed_out",
     "false_success", "wall_ms", "harness_exit", "verify_exit",
@@ -308,7 +308,7 @@ class RunnerCase(unittest.TestCase):
         ctx = {
             "bin": "/opt/rune", "home": "/tmp/h", "workspace": "/tmp/w", "task_dir": "/t",
             "proxy_url": "http://127.0.0.1:9", "model": "m1", "key": "k", "prompt": "fix it",
-            "timeout_s": 5,
+            "timeout_s": 5, "effort": None, "served": {"chat"},
         }
         launch = adapter.prepare(ctx)
         self.assertEqual(launch["argv"], [
@@ -321,6 +321,7 @@ class RunnerCase(unittest.TestCase):
             "RUNE_API_KEY_ENV": "BENCH_KEY", "BENCH_KEY": "k",
         })
         self.assertTrue(launch["env"]["RUNE_BASE_URL"].endswith("/v1"))
+        self.assertEqual(adapter.prepare(dict(ctx, effort="low"))["env"]["RUNE_EFFORT"], "low")
 
     def test_check_reports_missing_binaries_and_missing_flags(self):
         proc = subprocess.run(
@@ -373,6 +374,17 @@ class RunnerCase(unittest.TestCase):
         proc, rows, _ = self.dry_run("oracle,noop", ["--trials", "2"])
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(len(rows), 8)
+
+    def test_the_effort_is_refused_for_an_adapter_that_cannot_set_it(self):
+        proc, rows, _ = self.do_run("noflag", extra=["--effort", "medium"])
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("the adapter for noflag cannot set the effort", proc.stderr)
+        self.assertEqual(rows, [])
+
+    def test_a_round_needs_a_key_before_it_starts(self):
+        proc, rows, _ = self.do_run("oracle", env_extra={"KIT_KEY": ""})
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("the variable KIT_KEY holds no key", proc.stderr)
 
     def test_resume_skips_recorded_runs(self):
         proc, rows, out = self.do_run("oracle", extra=["--trials", "2"])

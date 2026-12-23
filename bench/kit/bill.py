@@ -24,15 +24,15 @@ sys.path.insert(0, str(HERE))
 import kit  # noqa: E402
 
 
-def metered(results):
-    """The totals of every request the meters of a round logged."""
+def metered(results, path=""):
+    """The totals of every request the meters of a round logged, or of those to one path."""
     total = {"requests": 0, "unpriced": 0, "usd": 0.0, "input": 0, "cache_write": 0, "cache_read": 0, "output": 0}
     logs = sorted((Path(results) / "logs").rglob("requests.jsonl"))
     if not logs:
         raise SystemExit("bill.py: no request logs under %s" % results)
     for log in logs:
         for row in kit.read_rows(log):
-            if not row.get("paid"):
+            if not row.get("paid") or not row["path"].split("?", 1)[0].endswith(path):
                 continue
             total["requests"] += 1
             total["unpriced"] += bool(row.get("usage_problem"))

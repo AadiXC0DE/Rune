@@ -12,6 +12,7 @@ HELP_FLAGS = [
     "--json", "--ephemeral", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox",
 ]
 DIALECTS = ["responses"]
+SETS_EFFORT = True
 VERIFIED = False
 
 
@@ -24,7 +25,9 @@ def prepare(ctx):
         "argv": [
             ctx["bin"], "exec", "--json", "--ephemeral", "--skip-git-repo-check",
             "--dangerously-bypass-approvals-and-sandbox", "-c", "model_provider=bench",
-            "-c", provider, "-m", ctx["model"], "--", ctx["prompt"],
+            "-c", provider,
+            *(["-c", 'model_reasoning_effort="%s"' % ctx["effort"]] if ctx["effort"] else []),
+            "-m", ctx["model"], "--", ctx["prompt"],
         ],
         "env": {"CODEX_HOME": str(ctx["home"]) + "/.codex", "BENCH_KEY": ctx["key"]},
         # Codex refuses to start when CODEX_HOME does not exist; an empty

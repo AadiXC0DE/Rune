@@ -9,6 +9,7 @@ BIN = sys.executable
 VERSION_CMD = ["--version"]
 HELP_FLAGS = []
 VERIFIED = True
+WALL = "never"
 
 CODE = """
 import json, sys, urllib.request

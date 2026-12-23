@@ -2,6 +2,7 @@
 """Compare Rune variants on the suite and decide whether each candidate is adopted.
 
   ab.py --variants control,CANDIDATE [--control] ... --out DIR
+  ab.py --variants control --control ... --out DIR     (only how much equal runs differ)
   ab.py report RESULTS... [--baseline ARM] [--rerun ARM] [--margin PTS] [--json [PATH]]
 
 Each variant is a file in variants/: environment, extra global flags and files
@@ -101,6 +102,7 @@ def variant_adapter(name, variant, base, rune_bin):
         HELP_EXTRA_CMDS=getattr(base, "HELP_EXTRA_CMDS", []),
         HELP_FLAGS=base.HELP_FLAGS,
         DIALECTS=base.DIALECTS,
+        SETS_EFFORT=base.SETS_EFFORT,
         VERIFIED=getattr(base, "VERIFIED", True),
     )
     binary = os.path.abspath(rune_bin)
@@ -454,7 +456,9 @@ def build_parser():
     p.add_argument("--group", help="comma-separated task groups: %s" % ", ".join(kit.GROUPS))
     p.add_argument("--trials", type=int, default=1)
     p.add_argument("--model")
+    p.add_argument("--effort", choices=run.meter.EFFORTS)
     p.add_argument("--upstream")
+    p.add_argument("--upstream-anthropic")
     p.add_argument("--key-env")
     p.add_argument("--session-header")
     p.add_argument("--out")
@@ -483,8 +487,8 @@ def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
     names = run.split_names(args.variants)
-    if len(names) < 2:
-        print("ab.py: give at least two variants, the control first", file=sys.stderr)
+    if len(names) + args.control < 2:
+        print("ab.py: give at least two variants, the control first, or one with --control", file=sys.stderr)
         return 2
     if len(set(names)) != len(names):
         print("ab.py: variant names must be unique", file=sys.stderr)
@@ -504,7 +508,8 @@ def main(argv=None):
         return 2
 
     run_args = run.build_parser().parse_args(["--tasks", args.tasks])
-    for key in ("split", "group", "trials", "model", "upstream", "key_env", "session_header", "out",
+    for key in ("split", "group", "trials", "model", "effort", "upstream", "upstream_anthropic", "key_env",
+                "session_header", "out",
                 "only", "max_cost", "max_run_cost", "jobs", "order_seed", "gap_s", "rune_bin", "resume",
                 "dry_run"):
         setattr(run_args, key, getattr(args, key))

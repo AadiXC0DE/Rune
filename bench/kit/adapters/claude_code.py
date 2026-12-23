@@ -10,9 +10,10 @@ VERSION_CMD = ["--version"]
 HELP_CMD = ["--help"]
 HELP_FLAGS = [
     "--print", "--dangerously-skip-permissions", "--output-format",
-    "--no-session-persistence", "--strict-mcp-config",
+    "--no-session-persistence", "--strict-mcp-config", "--effort",
 ]
 DIALECTS = ["anthropic"]
+SETS_EFFORT = True
 VERIFIED = False
 
 
@@ -21,7 +22,8 @@ def prepare(ctx):
     return {
         "argv": [
             ctx["bin"], "--print", "--dangerously-skip-permissions", "--output-format", "json",
-            "--model", m, "--no-session-persistence", "--strict-mcp-config", ctx["prompt"],
+            "--model", m, *(["--effort", ctx["effort"]] if ctx["effort"] else []),
+            "--no-session-persistence", "--strict-mcp-config", ctx["prompt"],
         ],
         "env": {
             "CLAUDE_CONFIG_DIR": str(ctx["home"]) + "/.claude",
