@@ -3358,28 +3358,14 @@ fn sessions_prune_requires_older_than() {
     );
 }
 
-#[test]
-fn sessions_prune_dry_run_lists_old_sessions() {
-    use camino::Utf8PathBuf;
-    use rune_core::{id::SessionId, paths::Paths};
+/// Saves a session under each name, last used at the time beside it, or now.
+fn save_sessions(paths: &rune_core::paths::Paths, sessions: &[(&str, Option<u64>)]) {
+    use rune_core::id::SessionId;
     use rune_session::{SessionEvent, SessionStore};
 
-    let dir = tempfile::TempDir::new().expect("tempdir");
-    let root = Utf8PathBuf::from_path_buf(dir.path().canonicalize().expect("canonical tempdir"))
-        .expect("utf-8 path");
-    let paths = Paths {
-        state_root: root.join("state"),
-        config_root: root.join("config/rune"),
-        data_root: root.join("data/rune"),
-    };
-    // One recent session and two from long ago, the older one older still.
-    for (raw, age) in [
-        ("prunenew0001", None),
-        ("pruneold0001", Some(2_000)),
-        ("pruneold0002", Some(1_000)),
-    ] {
+    for (raw, age) in sessions {
         let id: SessionId = raw.parse().expect("session id");
-        let store = SessionStore::create(&paths, &id).expect("create session");
+        let store = SessionStore::create(paths, &id).expect("create session");
         store
             .append(SessionEvent::UserMessage {
                 text: format!("prompt {raw}"),
@@ -3399,6 +3385,78 @@ fn sessions_prune_dry_run_lists_old_sessions() {
             std::fs::write(&log, rewritten).expect("rewrite");
         }
     }
+}
+
+/// A file another program has open cannot be removed there.
+#[cfg(windows)]
+#[test]
+fn a_session_that_cannot_be_removed_does_not_keep_the_others() {
+    use camino::Utf8PathBuf;
+    use rune_core::paths::Paths;
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let root = Utf8PathBuf::from_path_buf(dir.path().to_owned()).expect("utf-8 path");
+    let paths = Paths {
+        state_root: root.join("state"),
+        config_root: root.join("config/rune"),
+        data_root: root.join("data/rune"),
+    };
+    save_sessions(
+        &paths,
+        &[
+            ("pruneold0001", Some(3_000)),
+            ("pruneheld001", Some(2_000)),
+            ("pruneold0002", Some(1_000)),
+        ],
+    );
+    let held = paths.session_dir(&"pruneheld001".parse().expect("id"));
+    let notes = held.join("notes.txt");
+    std::fs::write(&notes, "open elsewhere").expect("file");
+    let _open = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&notes)
+        .expect("held open");
+    let out = Command::new(binary())
+        .args(["sessions", "prune", "--older-than", "30"])
+        .env("RUNE_HOME", &paths.state_root)
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("XDG_DATA_HOME", root.join("data"))
+        .output()
+        .expect("run binary");
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    for line in [
+        "removed pruneold0001",
+        "could not remove pruneheld001: ",
+        "removed pruneold0002",
+        "2 sessions, ",
+    ] {
+        assert!(said.contains(line), "{line}: {out:?}");
+    }
+}
+
+#[test]
+fn sessions_prune_dry_run_lists_old_sessions() {
+    use camino::Utf8PathBuf;
+    use rune_core::{id::SessionId, paths::Paths};
+
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let root = Utf8PathBuf::from_path_buf(dir.path().canonicalize().expect("canonical tempdir"))
+        .expect("utf-8 path");
+    let paths = Paths {
+        state_root: root.join("state"),
+        config_root: root.join("config/rune"),
+        data_root: root.join("data/rune"),
+    };
+    // One recent session and two from long ago, the older one older still.
+    let sessions = [
+        ("prunenew0001", None),
+        ("pruneold0001", Some(2_000)),
+        ("pruneold0002", Some(1_000)),
+    ];
+    save_sessions(&paths, &sessions);
     let prune = |args: &[&str]| {
         let out = Command::new(binary())
             .args(["sessions", "prune"])

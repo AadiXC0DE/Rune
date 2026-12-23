@@ -3130,6 +3130,7 @@ fn run_prune(paths: &Paths, launch: &Launch, output: &OutputFlags) -> Result<Exi
     let mut removed = Vec::new();
     let mut bytes = 0_u64;
     let mut lines = Vec::new();
+    let mut failed = Vec::new();
     for summary in &sessions {
         if summary.updated_at_ms() >= cutoff
             || kept.contains(&summary.id)
@@ -3145,14 +3146,37 @@ fn run_prune(paths: &Paths, launch: &Launch, output: &OutputFlags) -> Result<Exi
             Ok(store) => drop(store),
             Err(_) => continue,
         }
-        bytes = bytes.saturating_add(remove_session(paths, summary, dry_run)?);
-        lines.push(removal_line(summary, dry_run));
-        removed.push(summary.id.clone());
+        match remove_session(paths, summary, dry_run) {
+            Ok(size) => {
+                bytes = bytes.saturating_add(size);
+                lines.push(removal_line(summary, dry_run));
+                removed.push(summary.id.clone());
+            }
+            // One that will not go does not keep the others.
+            Err(err) => {
+                lines.push(format!(
+                    "could not remove {}: {}",
+                    summary.id,
+                    err.message()
+                ));
+                failed.push(serde_json::json!({ "id": summary.id, "error": err.message() }));
+            }
+        }
     }
+    let status = if failed.is_empty() {
+        EXIT_OK
+    } else {
+        EXIT_FAILURE
+    };
     if output.json {
         println!(
             "{}",
-            serde_json::json!({ "removed": removed, "bytes": bytes, "dry_run": dry_run })
+            serde_json::json!({
+                "removed": removed,
+                "failed": failed,
+                "bytes": bytes,
+                "dry_run": dry_run,
+            })
         );
     } else {
         for line in &lines {
@@ -3160,7 +3184,7 @@ fn run_prune(paths: &Paths, launch: &Launch, output: &OutputFlags) -> Result<Exi
         }
         println!("{} sessions, {}", removed.len(), readable_size(bytes));
     }
-    Ok(ExitCode::from(EXIT_OK))
+    Ok(ExitCode::from(status))
 }
 
 /// The bytes the files under `dir` take.

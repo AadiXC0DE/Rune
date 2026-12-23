@@ -494,6 +494,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - After `/rewind` or `/fork`, and in a session made with `rune session fork`, the model can
   still read the rest of a long output. It was told that there is none and ran the command
   again.
+- `rune sessions prune` goes on when one session cannot be removed, for example because
+  another program has a file of it open. It names that one and ends with status 1.
 
 #### Connecting
 

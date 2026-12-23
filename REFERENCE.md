@@ -1701,8 +1701,9 @@ continuing with a cursor.
 
 `rune tree [last|id]` shows the branch structure of a session. `rune session delete <id>`
 removes one session, and `rune sessions prune --older-than <days>` the old ones, where
-`--keep <n>` spares the newest; `--dry-run` only lists them. Nothing is removed by
-itself. `rune session migrate <id>` brings a log of an earlier version up to date, and
+`--keep <n>` spares the newest; `--dry-run` only lists them. One that cannot be removed is
+named, in `failed` with `--json`, the others still go, and the exit status is 1. Nothing is
+removed by itself. `rune session migrate <id>` brings a log of an earlier version up to date, and
 `rune session recover <id>` saves what can be read of a damaged one as a new session.
 
 `rune session <last|id> --search "symbol"` searches the saved conversation,
