@@ -110,7 +110,11 @@ impl SessionHost {
                 } else {
                     vec!["@ files", "shift-tab mode", self.caps.newline_hint()]
                 };
-                if self.on_chip.load(std::sync::atomic::Ordering::Relaxed) {
+                if self
+                    .drafts
+                    .on_chip
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
                     hints.insert(0, "ctrl-o expands the paste");
                 }
                 hints

@@ -6,10 +6,11 @@ use rune_core::paths::Paths;
 use rune_term::input::KeyAction;
 use rune_term::theme::{ColorDepth, Slot, Theme};
 
+use super::composer::{draw_prompt, next_key, suspend_session};
 use super::pickers::picker_menu;
 use super::screen::LiveSink;
 use super::viewer::view_transcript;
-use super::{SessionHost, draw_prompt, lock_value, next_key, suspend_session};
+use super::{SessionHost, lock_value};
 
 impl SessionHost {
     /// Returns the theme the interface is drawn with.

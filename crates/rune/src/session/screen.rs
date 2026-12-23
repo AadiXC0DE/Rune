@@ -13,8 +13,9 @@ use rune_term::footer::UiState;
 use rune_term::theme::Slot;
 use rune_term::transcript::{self, Entry};
 
+use super::composer::prompt_marker;
 use super::saved::render_entries;
-use super::{SessionHost, lock_value, prompt_marker};
+use super::{SessionHost, lock_value};
 
 /// What is on the terminal, and what is still to be put there.
 pub(super) struct Screen {
@@ -843,11 +844,12 @@ mod tests {
 
     use super::*;
     use crate::session::approval::{ApprovalRequest, collect_approval, draw_choice};
+    use crate::session::close_turn;
+    use crate::session::composer::draw_prompt;
     use crate::session::questions::collect_questions;
     use crate::session::test_support::{
         SharedSink, end_frame_interval, fixture_question, test_host,
     };
-    use crate::session::{close_turn, draw_prompt};
 
     #[test]
     fn progress_is_sent_only_to_supporting_terminals() {

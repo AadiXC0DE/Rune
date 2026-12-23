@@ -6,10 +6,11 @@ use rune_term::input::KeyAction;
 use rune_term::theme::{ColorDepth, Slot, Theme};
 use rune_term::transcript;
 
+use super::SessionHost;
+use super::composer::{draw_prompt, suspend_session};
 use super::pickers::picker_menu;
 use super::screen::LiveSink;
 use super::text::styled;
-use super::{SessionHost, draw_prompt, suspend_session};
 
 /// Flattens history for a menu without changing the selected prompt.
 pub(super) fn history_preview(row: &str, ascii: bool) -> String {

@@ -22,6 +22,7 @@ use rune_tools::registry::Registry;
 
 use super::approval::Approvals;
 use super::calls::Calls;
+use super::composer::Drafts;
 use super::context_meter::Meter;
 use super::costs::{Costs, Totals};
 use super::plan_block::PlanBlock;
@@ -286,9 +287,7 @@ pub(super) fn test_host() -> SessionHost {
         plan_block: PlanBlock::new(true),
         files: crate::file_index::SharedIndex::default(),
         touched: Mutex::new(std::collections::BTreeSet::new()),
-        cleared: Mutex::new(std::collections::VecDeque::new()),
-        escape_armed: Mutex::new(None),
-        on_chip: std::sync::atomic::AtomicBool::new(false),
+        drafts: Drafts::default(),
         pending_steer: Mutex::new(Vec::new()),
         events: Arc::new(Mutex::new(Vec::new())),
         goal_judge: std::sync::atomic::AtomicBool::new(false),
@@ -320,12 +319,9 @@ pub(super) fn test_host() -> SessionHost {
             "/nonexistent/rune-test-state",
         ))),
         hint_shown: std::sync::atomic::AtomicBool::new(false),
-        echo_as: Mutex::new(None),
-        autosave: Mutex::new(None),
         images: crate::attachments::SessionImages::default(),
         next_image: std::sync::atomic::AtomicU64::new(1),
         model_vision: Mutex::new(None),
-        pending_images: Mutex::new(Vec::new()),
         typed: Mutex::new((String::new(), 0)),
         provider_order: Vec::new(),
         provider_strict: false,

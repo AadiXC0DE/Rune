@@ -20,6 +20,7 @@ use rune_term::picker::Picker;
 use rune_term::theme::Slot;
 use rune_term::{footer, transcript};
 
+use super::composer::{draw_prompt, next_key, suspend_session};
 use super::models::{MODEL_PICKER_TIMEOUT, known_vision, report_model_choice, set_effort};
 use super::pickers::picker_menu;
 use super::reconnect::{After, move_to};
@@ -27,7 +28,7 @@ use super::screen::{LiveSink, LockedSink, flush_lines};
 use super::setup::fitted;
 use super::text::styled;
 use super::viewer::view_transcript;
-use super::{SessionHost, Standing, draw_prompt, lock_value, next_key, suspend_session};
+use super::{SessionHost, Standing, lock_value};
 use crate::connections::{Connections, Used};
 use crate::provider_setup::{self, CompatSource};
 

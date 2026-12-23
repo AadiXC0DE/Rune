@@ -23,14 +23,15 @@ use rune_term::theme::Slot;
 use rune_term::transcript;
 
 use super::completing::menu_window;
+use super::composer::{
+    draft_images, draw_prompt, next_key, prompt_marker, suspend_session, take_submission,
+};
 use super::pickers::run_picker;
 use super::reconnect::{After, move_to};
 use super::screen::LiveSink;
 use super::text::{RESET, error_note, styled};
 use super::{
-    CONNECTION_UNCHANGED, SessionConfig, SessionHost, Standing, assemble, draft_images,
-    draw_prompt, lock_value, next_key, plan_sign_in, prompt_marker, suspend_session,
-    take_submission,
+    CONNECTION_UNCHANGED, SessionConfig, SessionHost, Standing, assemble, lock_value, plan_sign_in,
 };
 use crate::connect_flow::{self, Choice, Picked};
 use crate::provider_setup::{self, Answer, Ready};
