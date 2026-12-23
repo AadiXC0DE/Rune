@@ -236,8 +236,6 @@ pub struct ProviderRetry {
     pub retry_at: Option<std::time::SystemTime>,
     /// What failed, as the failure kind's wire name, such as `rate_limited`.
     pub kind: &'static str,
-    /// When the endpoint was first found unreachable in this step.
-    pub unreachable_since: Option<std::time::Instant>,
 }
 
 impl FooterState {
@@ -803,7 +801,6 @@ mod tests {
             delay: Some(Duration::from_millis(250)),
             retry_at: None,
             kind: "rate_limited",
-            unreachable_since: None,
         });
         for height in [4, 24] {
             let layout = solve((80, height), 1, false, DEFAULT_MINIMUM_ROWS);
@@ -1174,7 +1171,6 @@ mod tests {
             delay: None,
             retry_at: None,
             kind: "unavailable",
-            unreachable_since: None,
         });
         assert_eq!(
             status_of(&retried, 40),

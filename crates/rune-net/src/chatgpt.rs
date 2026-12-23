@@ -134,7 +134,7 @@ pub(crate) fn meaning(code: &str) -> Option<(FailureKind, &'static str)> {
     })
 }
 
-const SIGN_IN_AGAIN: &str =
+pub(crate) const SIGN_IN_AGAIN: &str =
     "OpenAI did not accept the sign-in; run `rune connect chatgpt` to sign in again";
 
 /// Says what helps after a refusal. One with a code has its words, and names the

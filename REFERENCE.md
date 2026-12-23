@@ -1437,6 +1437,8 @@ configuration replaces the first, for example for a slow local model.
 A stream that has started and then sends nothing, not even a keep-alive line,
 for `provider_idle_timeout_ms` is treated as cut: what arrived is kept and the
 attempt is retried, instead of waiting for the total deadline.
+While the network is down or the host name is not found, `rune ask` tries for up to 2
+minutes and a session for up to 10, whatever `provider_max_attempts` says.
 The same table takes headers added to every request to that provider; a value
 set there replaces a header the provider requires under the same name:
 

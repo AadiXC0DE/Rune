@@ -388,7 +388,7 @@ pub(super) fn report_failed_turn(
     } else {
         after.push(Entry::error(
             err.message().to_owned(),
-            err.hint().map(str::to_owned),
+            err.hint().and_then(rune_net::error::hint_in_session),
         ));
         let recovery = go_on::recovery_here(host, err, provider);
         // A line-mode session has no empty prompt for Enter to retry from.
@@ -478,18 +478,22 @@ pub(super) fn recovery(err: &RuneError, provider: &str) -> Recovery {
 /// The row under a failure that names its recovery.
 fn recovery_row(recovery: &Recovery, model: &str) -> Option<String> {
     match recovery {
-        Recovery::Retry => Some("enter retries   esc dismisses".to_owned()),
+        Recovery::Retry => Some("enter retries".to_owned()),
         Recovery::Connect(provider) if crate::chatgpt::signs_in(provider) => {
             Some("/connect chatgpt signs in again; enter sends the message again".to_owned())
         }
         Recovery::Account(provider) if crate::chatgpt::signs_in(provider) => {
             Some("/model picks a model of another provider; /connect adds one".to_owned())
         }
+        Recovery::Connect(provider) if rune_net::providers::lookup(provider).is_some() => Some(
+            format!("{provider} refused the key; /connect {provider} takes another one"),
+        ),
+        // `/connect` knows the providers it lists and no others.
         Recovery::Connect(provider) => Some(format!(
-            "{provider} refused the credential; /connect stores a new key"
+            "{provider} refused the key; `rune connect {provider}` in a shell takes another one"
         )),
         Recovery::Account(provider) => Some(format!(
-            "{provider} did not allow this; /connect uses another key"
+            "{provider} did not allow this; /connect adds another provider"
         )),
         Recovery::Model => Some(format!(
             "the endpoint does not serve {model}; /model picks another"
@@ -507,8 +511,12 @@ fn recovery_row(recovery: &Recovery, model: &str) -> Option<String> {
 }
 
 /// The activity row while a provider retry waits: a countdown in whole
-/// seconds, or how long the endpoint has been unreachable.
-pub(super) fn retry_row(retry: &ProviderRetry, now: std::time::SystemTime) -> String {
+/// seconds, with the host by name while it cannot be reached.
+pub(super) fn retry_row(
+    retry: &ProviderRetry,
+    base_url: &str,
+    now: std::time::SystemTime,
+) -> String {
     let seconds = retry
         .retry_at
         .and_then(|at| at.duration_since(now).ok())
@@ -519,12 +527,8 @@ pub(super) fn retry_row(retry: &ProviderRetry, now: std::time::SystemTime) -> St
             format!("rate limited, retrying in {seconds}s (attempt {attempt} of {max})")
         }
         "unreachable" => format!(
-            "offline, retrying ({})",
-            format_elapsed(
-                retry
-                    .unreachable_since
-                    .map_or_else(Default::default, |since| since.elapsed())
-            )
+            "cannot reach {}, trying again in {seconds}s; esc stops",
+            rune_net::transport::authority(base_url)
         ),
         _ => format!("provider error, retrying in {seconds}s (attempt {attempt} of {max})"),
     }

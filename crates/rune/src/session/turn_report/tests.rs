@@ -138,11 +138,11 @@ fn recovery_follows_the_error_code() {
     );
     assert_eq!(
         recovery_row(&Recovery::Retry, "m").as_deref(),
-        Some("enter retries   esc dismisses")
+        Some("enter retries")
     );
     assert_eq!(
         recovery_row(&Recovery::Connect("openai".to_owned()), "m").as_deref(),
-        Some("openai refused the credential; /connect stores a new key")
+        Some("openai refused the key; /connect openai takes another one")
     );
     assert_eq!(
         recovery_row(&Recovery::Model, "gpt-x").as_deref(),
@@ -157,6 +157,7 @@ fn recovery_follows_the_error_code() {
 
 #[test]
 fn retry_row_text_counts_down() {
+    const URL: &str = "https://api.example.com/v1";
     let now = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1000);
     let mut retry = ProviderRetry {
         attempt: 2,
@@ -164,31 +165,28 @@ fn retry_row_text_counts_down() {
         delay: Some(std::time::Duration::from_secs(3)),
         retry_at: Some(now + std::time::Duration::from_millis(2500)),
         kind: "rate_limited",
-        unreachable_since: None,
     };
     assert_eq!(
-        retry_row(&retry, now),
+        retry_row(&retry, URL, now),
         "rate limited, retrying in 3s (attempt 2 of 3)"
     );
     assert_eq!(
-        retry_row(&retry, now + std::time::Duration::from_millis(1600)),
+        retry_row(&retry, URL, now + std::time::Duration::from_millis(1600)),
         "rate limited, retrying in 1s (attempt 2 of 3)"
     );
     assert_eq!(
-        retry_row(&retry, now + std::time::Duration::from_secs(9)),
+        retry_row(&retry, URL, now + std::time::Duration::from_secs(9)),
         "rate limited, retrying in 0s (attempt 2 of 3)"
     );
     retry.kind = "unavailable";
     assert_eq!(
-        retry_row(&retry, now),
+        retry_row(&retry, URL, now),
         "provider error, retrying in 3s (attempt 2 of 3)"
     );
     retry.kind = "unreachable";
-    retry.unreachable_since = Some(std::time::Instant::now());
-    assert!(
-        retry_row(&retry, now).starts_with("offline, retrying ("),
-        "{}",
-        retry_row(&retry, now)
+    assert_eq!(
+        retry_row(&retry, URL, now),
+        "cannot reach api.example.com, trying again in 3s; esc stops"
     );
 }
 

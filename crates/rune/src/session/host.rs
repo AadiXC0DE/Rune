@@ -478,18 +478,12 @@ impl Host for SessionHost {
                     .provider_retry
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                // The offline time counts from the first unreachable retry.
-                let unreachable_since = (*kind == "unreachable").then(|| {
-                    slot.and_then(|retry| retry.unreachable_since)
-                        .unwrap_or_else(std::time::Instant::now)
-                });
                 *slot = Some(ProviderRetry {
                     attempt: *next_attempt,
                     max_attempts: *max_attempts,
                     delay: Some(*delay),
                     retry_at: Some(*retry_at),
                     kind,
-                    unreachable_since,
                 });
                 drop(slot);
                 self.request_frame();

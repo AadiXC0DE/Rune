@@ -2783,7 +2783,7 @@ fn stream_with_retry(
                     max_attempts,
                     delay,
                     retry_at: now.checked_add(delay).unwrap_or(now),
-                    kind: err.kind().as_str(),
+                    kind: err.retry_name(),
                 });
                 retry::wait(delay, cancellation)?;
             }

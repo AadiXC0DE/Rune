@@ -3272,11 +3272,19 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
                 delay,
                 kind,
                 ..
-            } => self.tell(&format!(
-                "The provider request failed ({}); trying again in {:.1} s (attempt {next_attempt} of {max_attempts}).",
-                kind.replace('_', " "),
-                delay.as_secs_f64()
-            )),
+            } => {
+                let why = rune_net::error::retry_words(
+                    kind,
+                    &self.setup.endpoint.base_url,
+                    "trying again",
+                    delay,
+                    (next_attempt, max_attempts),
+                );
+                self.tell(&match why.strip_prefix("cannot ") {
+                    Some(rest) => format!("Cannot {rest}."),
+                    None => format!("The {why}."),
+                });
+            }
         }
     }
 

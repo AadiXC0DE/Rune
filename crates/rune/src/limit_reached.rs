@@ -1,4 +1,5 @@
-//! What a run with nobody to ask says when its provider's limit is reached.
+//! What a run with nobody to ask says when its provider's limit is reached or
+//! its key was refused.
 //!
 //! Going on at another provider spends the user's money there, so the run ends
 //! and names the command that does it.
@@ -13,8 +14,9 @@ use crate::connections::{Other, elsewhere};
 /// Most commands named.
 const NAMED: usize = 3;
 
-/// Adds to a run that failed at such a limit how to go on. `session` is the
-/// saved session, if there is one.
+/// Adds to a run that failed at such a limit how to go on, and to one whose key
+/// was refused which connection needs another. `session` is the saved session,
+/// if there is one.
 pub fn explain(
     outcome: Result<rune_agent::turn::TurnOutcome>,
     settings: &Settings,
@@ -25,7 +27,7 @@ pub fn explain(
         if rune_net::error::is_limit(&error) {
             advise(error, &elsewhere(settings, paths), session)
         } else {
-            error
+            name_connection(error, settings.provider.as_str())
         }
     };
     match outcome {
@@ -34,6 +36,20 @@ pub fn explain(
             Ok(outcome)
         }
         Err(error) => Err(explained(error)),
+    }
+}
+
+/// Names the provider in the command that gives it another key: without a name
+/// the command asks for one, and lists only the providers it comes with.
+fn name_connection(error: RuneError, provider: &str) -> RuneError {
+    const COMMAND: &str = "run `rune connect` and give another one";
+    match (error.hint(), plain(provider)) {
+        (Some(hint), Some(provider)) if hint.contains(COMMAND) => {
+            let named = format!("run `rune connect {provider}` in a terminal and give another one");
+            let hint = hint.replace(COMMAND, &named);
+            error.with_hint(hint)
+        }
+        _ => error,
     }
 }
 

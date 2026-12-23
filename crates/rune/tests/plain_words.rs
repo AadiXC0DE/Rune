@@ -302,9 +302,9 @@ fn each_account_problem_names_its_own_next_step() {
         let result: serde_json::Value = serde_json::from_str(&out.stdout).expect("json");
         assert_eq!(result["error_code"], *code, "{result}");
         assert!(out.stderr.contains(hint), "{body}: {}", out.stderr);
-        // Only a wrong key is answered with storing another first.
+        // Only a wrong key is answered with giving another first.
         assert_eq!(
-            out.stderr.contains("or fix the exported key"),
+            out.stderr.contains("or correct the variable it comes from"),
             *status == 401,
             "{}",
             out.stderr

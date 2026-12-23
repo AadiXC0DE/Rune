@@ -305,7 +305,11 @@ impl SessionHost {
                 .and_then(|started| *started)
                 .unwrap_or_else(std::time::Instant::now);
             let frame = spinner_frame(since.elapsed(), self.ascii, self.calls.reduced_motion);
-            let text = retry_row(&retry, std::time::SystemTime::now());
+            let text = retry_row(
+                &retry,
+                &lock_value(&self.endpoint).base_url,
+                std::time::SystemTime::now(),
+            );
             rows.push(format!("{dim}  {frame} {text}{reset}"));
         } else if rows.is_empty() {
             rows.extend(self.thinking_rows(&row, width, &dim));

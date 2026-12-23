@@ -77,7 +77,7 @@ fn in_the_browser(
 }
 
 fn words(err: &RuneError) -> String {
-    match err.hint() {
+    match err.hint().and_then(rune_net::error::hint_in_session) {
         Some(hint) => format!("{}; {hint}", err.message()),
         None => err.message().to_owned(),
     }

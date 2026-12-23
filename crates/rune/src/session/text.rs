@@ -68,7 +68,7 @@ pub(super) fn first_line_cut(text: &str, limit: usize) -> String {
 
 /// Formats an error as a note: its message, then its hint.
 pub(super) fn error_note(err: &RuneError) -> String {
-    match err.hint() {
+    match err.hint().and_then(rune_net::error::hint_in_session) {
         Some(hint) => format!("{}\n{hint}", err.message()),
         None => err.message().to_owned(),
     }

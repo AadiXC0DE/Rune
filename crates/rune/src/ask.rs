@@ -2084,9 +2084,14 @@ impl Host for AskHost<'_> {
             && !self.jsonl
         {
             eprintln!(
-                "rune: provider request failed ({}); retrying in {:.1} s (attempt {next_attempt} of {max_attempts})",
-                kind.replace('_', " "),
-                delay.as_secs_f64()
+                "rune: {}",
+                rune_net::error::retry_words(
+                    kind,
+                    &self.endpoint.base_url,
+                    "retrying",
+                    *delay,
+                    (*next_attempt, *max_attempts),
+                )
             );
         }
         if let Event::ToolFinished { call, elapsed, .. } = &event {

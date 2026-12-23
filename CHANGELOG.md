@@ -581,6 +581,13 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Connecting
 
+- Without a network the session said `provider error` for a while and then `io: No such host
+  is known. (os error 11001)`. From the first retry on it now says `cannot reach
+  api.example.com`, in `rune ask` and editors too. A host name that is not found counts as a
+  lost network and is tried for up to 2 minutes in a run and 10 in a session. A model server
+  that is off is named the same way: `nothing is listening at 127.0.0.1:11434`.
+- An error inside a session no longer names `rune connect`, `rune models` or `--model`, only
+  commands that work there.
 - The safety reviewer of `auto` mode and the image model were asked in the plain request
   format, whatever the endpoint takes and whatever `[providers.<name>.compat]` says. At an
   endpoint that refuses it no command could be reviewed, so all of them were held.

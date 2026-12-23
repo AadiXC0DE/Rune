@@ -82,9 +82,9 @@ class Provider(http.server.BaseHTTPRequestHandler):
             prompts.append(request["messages"][-1]["content"])
             if scenario == "failure":
                 body = json.dumps({"error": {
-                    "message": "invalid api key", "type": "invalid_request_error",
+                    "message": "Insufficient Balance", "type": "invalid_request_error",
                 }}).encode()
-                self.send_response(401)
+                self.send_response(402)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
