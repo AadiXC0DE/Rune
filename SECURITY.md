@@ -35,7 +35,9 @@ Everywhere:
   and a changed or added one needs approval again, command tools and agent profiles
   included.
 - A model's request running without the permission mode or a rule allowing it. The
-  mode `full-access` allows everything: in it no rule holds, not even a `deny` of yours.
+  mode `full-access` allows everything but what a `deny` rule of yours or of the project
+  names. Such a rule goes by the text of a command and the path of a file, so it stops a
+  mistake and not a program that takes another way.
   Text in a file, a page or a tool result cannot add a rule or change the mode.
 
 Commands also receive a minimal environment: the active provider's credential

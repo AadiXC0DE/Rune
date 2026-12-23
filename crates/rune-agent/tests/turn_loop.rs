@@ -2242,24 +2242,29 @@ fn a_file_denial_blocks_equivalent_paths_but_allows_an_unrelated_read() {
 }
 
 #[test]
-fn full_access_overrides_a_deny_rule() {
-    let endpoint = MockEndpoint::start(vec![
-        Script::tool_call("call_1", "read_file", "{\"path\":\"/etc/passwd\"}"),
-        Script::text("done"),
-    ]);
-    let mut rules = RuleSet::new();
-    rules.push(Rule::deny("*", "*", Layer::User));
-    let host = TestHost::new(endpoint)
-        .with_tools(vec![read_tool()])
-        .with_rules(rules)
-        .with_mode(PermissionMode::FullAccess);
+fn full_access_holds_to_a_written_deny_and_passes_over_a_shipped_one() {
+    for (layer, runs) in [(Layer::User, false), (Layer::Default, true)] {
+        let endpoint = MockEndpoint::start(vec![
+            Script::tool_call("call_1", "read_file", "{\"path\":\"/etc/passwd\"}"),
+            Script::text("done"),
+        ]);
+        let mut rules = RuleSet::new();
+        rules.push(Rule::deny("*", "*", layer));
+        let host = TestHost::new(endpoint)
+            .with_tools(vec![read_tool()])
+            .with_rules(rules)
+            .with_mode(PermissionMode::FullAccess);
 
-    let mut history = rune_agent::History::new();
-    history.push_user("read it");
+        let mut history = rune_agent::History::new();
+        history.push_user("read it");
 
-    let outcome = run_turn(&mut history, &host).expect("turn");
-    assert!(outcome.calls[0].executed);
-    assert_eq!(host.executed_calls().len(), 1);
+        let outcome = run_turn(&mut history, &host).expect("turn");
+        assert_eq!(
+            outcome.calls[0].executed, runs,
+            "a deny at the {layer} layer"
+        );
+        assert_eq!(host.executed_calls().len(), usize::from(runs));
+    }
 }
 
 #[test]

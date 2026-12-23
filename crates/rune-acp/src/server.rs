@@ -2175,12 +2175,18 @@ impl<W: Write + Send + 'static> TurnHost<W> {
             );
             return (decision.outcome, decision.explain());
         }
-        // The client defined the tool and runs it, so its definition is its
-        // approval unless it asked to approve each call.
-        if host_tool.is_some_and(|tool| !tool.requires_approval) {
-            return (Outcome::Allow, "a tool the client defined".to_owned());
-        }
         let rules = self.rules_now();
+        // The client defined the tool and runs it, so its definition is its
+        // approval unless it asked to approve each call. A refusal the user
+        // wrote still holds.
+        if host_tool.is_some_and(|tool| !tool.requires_approval) {
+            let decision = rules.evaluate(name, target.unwrap_or(""), Outcome::Allow);
+            return if decision.is_written_refusal() {
+                (Outcome::Deny, decision.explain())
+            } else {
+                (Outcome::Allow, "a tool the client defined".to_owned())
+            };
+        }
         if let Some(extras) = &self.setup.extras {
             let call = AskedCall {
                 name,

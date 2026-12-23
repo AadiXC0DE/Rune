@@ -2070,7 +2070,7 @@ and reading one says so.
   `""` for tools without a target. The simulator reports every outcome, deciding
   rule and layer without running tools, prompting, reviewing, or writing
   approvals or session state. `--json` includes the considered rules and both
-  the policy decision and effective outcome, including full-access overrides.
+  the policy decision and effective outcome, which differ where `full-access` does not ask.
   Calls use the current workspace, mode and rules; earlier calls create no
   grants. This previews permission policy only, not sandbox enforcement or tool
   argument validation. Recordings must be regular JSON files of at most 1 MiB.
@@ -2600,15 +2600,16 @@ The permission mode says what happens to an action no rule decides:
 | `auto`, the default | runs | known reading, test and build commands run; the rest is [reviewed](#safety-review) by a model, and only what that does not clear asks you | reviewed likewise |
 | `full-access` | runs | runs | runs |
 
-**In `full-access` nothing is asked and no permission rule holds, a `deny` you wrote
-included.** What stays is the sandbox, the approval of what a project brings, and the
-separate questions about your own network, about a host that is not in `network_hosts` and
-about leaving the Windows sandbox. It is
+**In `full-access` nothing is asked and no built-in rule holds.** A `deny` rule that you or
+a project wrote still refuses what it names, for every tool and in subagents, editor
+sessions and `!` commands too; an `ask` rule does not ask. What also stays is the sandbox,
+the approval of what a project brings, and the separate questions about your own network,
+about a host that is not in `network_hosts` and about leaving the Windows sandbox. It is
 meant for a machine or a container that holds nothing you would miss.
 
 Set the mode with `permission_mode` in the user configuration, `--permission-mode`,
 `/permissions` or Shift-Tab. In the other two modes, rules in `[[permission.rules]]`
-decide first. `tool` names a tool, `shell` for
+decide first, and in `full-access` those that say `deny`. `tool` names a tool, `shell` for
 commands or `*` for any; `match` is a command pattern for `shell` and a path glob
 for file tools; `decision` is `allow`, `ask` or `deny`:
 

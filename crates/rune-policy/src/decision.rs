@@ -171,6 +171,13 @@ impl Decision {
         matches!(self.outcome, Outcome::Deny)
     }
 
+    /// Returns true for a refusal someone wrote, which holds in every mode. One
+    /// that ships with the harness is a default of the modes that ask.
+    #[must_use]
+    pub fn is_written_refusal(&self) -> bool {
+        self.is_denied() && self.from_rule && self.layer != Layer::Default
+    }
+
     /// Returns the single-line explanation used by `--explain`.
     #[must_use]
     pub fn explain(&self) -> String {
@@ -191,8 +198,8 @@ impl Decision {
 
 /// Returns the outcome a mode implies for an otherwise unresolved action.
 ///
-/// Full access resolves everything to allow, because the mode exists precisely
-/// to remove the checks. The other two modes resolve to asking, which is what
+/// Full access resolves it to allow, because the mode exists precisely to remove
+/// the checks. The other two modes resolve to asking, which is what
 /// an unresolved sensitive action means.
 #[must_use]
 pub const fn mode_default(mode: PermissionMode) -> Outcome {

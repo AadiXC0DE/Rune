@@ -118,7 +118,7 @@ fn simulate(
         );
         results.push(SimulatedCall {
             index,
-            outcome: rune_agent::turn::effective_outcome(mode, decision.outcome),
+            outcome: rune_agent::turn::effective_outcome(mode, &decision),
             from_rule: decision.from_rule,
             call,
             decision,
@@ -279,14 +279,12 @@ const STATED_PATTERN: usize = 120;
 /// States the configured `deny` rules for the model, so that it neither spends
 /// a call on one nor looks for another way to the same end.
 ///
-/// `None` without such rules, and in full access, which overrides them. The
-/// built-in rules are left out: their refusals say what to do instead. The
-/// patterns come from files, so each is held to one short quoted line.
+/// `None` without such rules. They hold in every mode, so they are stated in
+/// every mode. The built-in rules are left out: their refusals say what to do
+/// instead. The patterns come from files, so each is held to one short quoted
+/// line.
 #[must_use]
 pub fn refusals(settings: &Settings) -> Option<String> {
-    if settings.permission_mode == PermissionMode::FullAccess {
-        return None;
-    }
     let rules = configured(settings);
     let mut lines = Vec::<String>::new();
     for Configured { rule, .. } in &rules {
@@ -698,7 +696,7 @@ pub fn explain(
 ) -> String {
     let fallback = rune_policy::decision::mode_default(mode);
     let decision = as_run(rules, settings, tool, target, fallback);
-    let outcome = rune_agent::turn::effective_outcome(mode, decision.outcome);
+    let outcome = rune_agent::turn::effective_outcome(mode, &decision);
     let source = source_text(source_of(&configured(settings), &decision));
     match outcome {
         Outcome::Allow => format!(
@@ -728,7 +726,7 @@ pub fn explain_json(
 ) -> serde_json::Value {
     let fallback = rune_policy::decision::mode_default(mode);
     let decision = as_run(rules, settings, tool, target, fallback);
-    let outcome = rune_agent::turn::effective_outcome(mode, decision.outcome);
+    let outcome = rune_agent::turn::effective_outcome(mode, &decision);
     let (source, source_path) = match source_of(&configured(settings), &decision) {
         Some(RuleSource::UserFile(path)) => ("user", Some(path.to_string())),
         Some(RuleSource::SavedFromPrompt(_)) => (
@@ -864,23 +862,26 @@ mod tests {
 
     #[test]
     fn simulation_reports_policy_denials_and_full_access_overrides_separately() {
-        let mut rules = RuleSet::new();
-        rules.push(Rule::deny("write_file", "*", Layer::User));
-        let report = simulate(
-            &rules,
-            PermissionMode::FullAccess,
-            vec![RecordedCall {
-                tool: "write_file".into(),
-                target: "result.txt".into(),
-            }],
-            Utf8Path::new("/workspace"),
-        )
-        .expect("simulate");
-        let json = serde_json::to_value(&report).expect("report");
-        assert_eq!(json["mode"], "full_access");
-        assert_eq!(json["calls"][0]["outcome"], "allow");
-        assert_eq!(json["calls"][0]["decision"]["outcome"], "deny");
-        assert_eq!(json["calls"][0]["decision"]["rule"], "write_file *");
+        // A refusal someone wrote holds in full access; a shipped one does not.
+        for (layer, outcome) in [(Layer::Default, "allow"), (Layer::User, "deny")] {
+            let mut rules = RuleSet::new();
+            rules.push(Rule::deny("write_file", "*", layer));
+            let report = simulate(
+                &rules,
+                PermissionMode::FullAccess,
+                vec![RecordedCall {
+                    tool: "write_file".into(),
+                    target: "result.txt".into(),
+                }],
+                Utf8Path::new("/workspace"),
+            )
+            .expect("simulate");
+            let json = serde_json::to_value(&report).expect("report");
+            assert_eq!(json["mode"], "full_access");
+            assert_eq!(json["calls"][0]["outcome"], outcome);
+            assert_eq!(json["calls"][0]["decision"]["outcome"], "deny");
+            assert_eq!(json["calls"][0]["decision"]["rule"], "write_file *");
+        }
     }
 
     fn default_settings() -> Settings {
@@ -973,7 +974,7 @@ mod tests {
         );
 
         settings.permission_mode = PermissionMode::FullAccess;
-        assert_eq!(refusals(&settings), None, "full access overrides them");
+        assert_eq!(refusals(&settings), Some(text), "they hold there too");
     }
 
     #[test]

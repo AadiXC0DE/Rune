@@ -4736,13 +4736,18 @@ fn apply_steering(
 
 /// Returns the effective outcome for a call given the permission mode.
 ///
-/// Full access resolves everything to allow. The other modes leave the rule
-/// evaluation alone, because the rules are the user's expression of intent.
+/// Full access asks nothing and holds to none of the shipped rules, but a
+/// refusal someone wrote is what they want in every mode. The other modes leave
+/// the rule evaluation alone, because the rules are the user's expression of
+/// intent.
 #[must_use]
-pub fn effective_outcome(mode: PermissionMode, decided: Outcome) -> Outcome {
+pub fn effective_outcome(
+    mode: PermissionMode,
+    decision: &rune_policy::decision::Decision,
+) -> Outcome {
     match mode {
-        PermissionMode::FullAccess => Outcome::Allow,
-        _ => decided,
+        PermissionMode::FullAccess if !decision.is_written_refusal() => Outcome::Allow,
+        _ => decision.outcome,
     }
 }
 
@@ -4800,7 +4805,7 @@ pub fn decide_call(
     let fallback = rune_policy::decision::mode_default(mode);
     let target = target.unwrap_or("");
     let decision = rules.evaluate(name, target, fallback);
-    let outcome = effective_outcome(mode, decision.outcome);
+    let outcome = effective_outcome(mode, &decision);
     (outcome, decision.explain())
 }
 
@@ -4819,7 +4824,7 @@ pub fn decide_call_in_workspace(
     let copy = (name == "shell").then(|| crate::acting::workspace(workspace));
     let workspace = copy.as_deref().unwrap_or(workspace);
     let decision = rules.evaluate_in_workspace(name, target.unwrap_or(""), fallback, workspace);
-    let outcome = effective_outcome(mode, decision.outcome);
+    let outcome = effective_outcome(mode, &decision);
     (outcome, decision.explain())
 }
 
@@ -5095,22 +5100,25 @@ mod tests {
     }
 
     #[test]
-    fn full_access_resolves_every_outcome_to_allow() {
-        assert_eq!(
-            effective_outcome(PermissionMode::FullAccess, Outcome::Deny),
-            Outcome::Allow
-        );
-        assert_eq!(
-            effective_outcome(PermissionMode::FullAccess, Outcome::Ask),
-            Outcome::Allow
-        );
-    }
-
-    #[test]
-    fn other_modes_leave_the_rule_outcome_alone() {
-        for mode in [PermissionMode::Ask, PermissionMode::Auto] {
-            assert_eq!(effective_outcome(mode, Outcome::Deny), Outcome::Deny);
-            assert_eq!(effective_outcome(mode, Outcome::Allow), Outcome::Allow);
+    fn full_access_holds_to_a_written_refusal_and_to_nothing_else() {
+        use rune_policy::decision::Layer;
+        for (outcome, layer, expected) in [
+            (Outcome::Deny, Layer::User, Outcome::Deny),
+            (Outcome::Deny, Layer::Project, Outcome::Deny),
+            (Outcome::Deny, Layer::Session, Outcome::Deny),
+            (Outcome::Deny, Layer::Default, Outcome::Allow),
+            (Outcome::Ask, Layer::User, Outcome::Allow),
+            (Outcome::Ask, Layer::Default, Outcome::Allow),
+        ] {
+            let decision = rune_policy::decision::Decision::matched(outcome, layer, "rule");
+            assert_eq!(
+                effective_outcome(PermissionMode::FullAccess, &decision),
+                expected,
+                "{outcome} at the {layer} layer"
+            );
+            for mode in [PermissionMode::Ask, PermissionMode::Auto] {
+                assert_eq!(effective_outcome(mode, &decision), outcome);
+            }
         }
     }
 
@@ -5142,15 +5150,22 @@ mod tests {
     }
 
     #[test]
-    fn full_access_overrides_a_deny_rule() {
+    fn a_written_deny_holds_in_full_access_for_the_calls_it_names() {
         let mut rules = RuleSet::new();
         rules.push(rune_policy::rules::Rule::deny(
             "*",
-            "*",
+            "git push*",
             rune_policy::decision::Layer::User,
         ));
-        let (outcome, _) = decide_call(&rules, PermissionMode::FullAccess, "shell", Some("ls"));
-        assert_eq!(outcome, Outcome::Allow);
+        for (command, expected) in [
+            ("git push origin", Outcome::Deny),
+            ("cd work && git push", Outcome::Deny),
+            ("git status", Outcome::Allow),
+        ] {
+            let (outcome, reason) =
+                decide_call(&rules, PermissionMode::FullAccess, "shell", Some(command));
+            assert_eq!(outcome, expected, "{command}: {reason}");
+        }
     }
 
     #[test]
