@@ -48,8 +48,15 @@ COUNTERS = (
 )
 
 
+UTC_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+
+
 def utc_now():
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.now(timezone.utc).strftime(UTC_FORMAT)
+
+
+def parse_utc(text):
+    return datetime.strptime(text, UTC_FORMAT).replace(tzinfo=timezone.utc)
 
 
 class Task:
@@ -286,15 +293,25 @@ def read_rows(path):
     return [row for row in rows if isinstance(row, dict)]
 
 
+def meter_words(error):
+    """The message inside an error the meter answered with."""
+    try:
+        return json.loads(error)["error"]["message"]
+    except (TypeError, ValueError, KeyError):
+        return error or ""
+
+
 def sum_meter_log(path):
     """What one run used. `cost_usd` is None as soon as one request could not be priced;
     `cost_known_usd` then still holds the rest, for the spending cap."""
     totals = dict.fromkeys(COUNTERS, 0)
     totals.update(requests=0, peak_requests=0, cost_usd=0.0, cost_cold_usd=0.0, cost_known_usd=0.0,
-                  first_cached_tokens=0, efforts={}, problems=[], refused=[])
+                  first_cached_tokens=0, efforts={}, problems=[], refused=[], capped=False)
     for row in read_rows(path):
-        if row.get("refused"):
-            totals["refused"].append("%s: %s" % (row["refused"], row.get("error") or ""))
+        if row.get("refused") == "cap":
+            totals["capped"] = True
+        elif row.get("refused") in ("model", "effort", "price", "provider tool"):
+            totals["refused"].append(meter_words(row.get("error")))
         # Listing models and counting tokens are no steps and cost nothing.
         if not row.get("paid"):
             continue
@@ -330,6 +347,9 @@ def spoiled_by_the_provider(totals):
     about the agent, whichever it is."""
     if totals["problems"]:
         return "a request has no price: %s" % totals["problems"][0]
+    if totals["refused"]:
+        # The agent went on without something it had asked for, so it was not measured as it is.
+        return "the meter refused a request: %s" % totals["refused"][0]
     status, error = totals.get("last_status"), totals.get("last_error") or ""
     if status in (401, 402, 403) or "credit balance" in error:
         return "the provider refused the key or the account: %s" % error[:120]

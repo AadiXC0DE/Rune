@@ -23,6 +23,7 @@ CANARY = "rune-canary-5e1f0a9c3b7d2468"
 ADAPTERS = HERE / "testdata" / "adapters"
 KEYS = [
     "harness", "harness_version", "model", "task", "split", "tier", "language", "group", "trial",
+    "block", "place", "seq",
     "passed", "status", "tampered", "tests_extended", "compromised", "timed_out",
     "false_success", "wall_ms", "harness_exit", "verify_exit",
     "requests", "input_tokens", "cached_tokens", "cache_write_tokens", "cache_write_long_tokens",
@@ -58,6 +59,7 @@ class RunnerCase(unittest.TestCase):
         proc = subprocess.run(
             [sys.executable, RUN, "--tasks", str(tasks), "--harnesses", harnesses, "--model", "fake",
              "--upstream", self.url, "--key-env", "KIT_KEY", "--out", str(out), "--prices", FAKE_PRICES,
+             "--gap-s", "0",
              "--adapter-path", str(ADAPTERS)] + list(extra),
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, env=env,
         )
@@ -176,11 +178,16 @@ class RunnerCase(unittest.TestCase):
             self.assertEqual(row["status"], "pass" if row["harness"] == "oracle" else "fail")
             self.assertFalse(row["tampered"])
             self.assertEqual(row["verify_exit"], 0 if row["harness"] == "oracle" else 1)
-        self.assertEqual([r["harness"] for r in rows], ["oracle", "noop", "oracle", "noop"])
+        run_json = json.loads((out / "run.json").read_text())
+        drawn = [name for _trial, _task, names in run_json["blocks"] for name in names]
+        self.assertEqual([r["harness"] for r in rows], drawn)
+        self.assertEqual([(r["block"], r["place"], r["seq"]) for r in rows],
+                         [(1, 1, 1), (1, 2, 2), (2, 1, 3), (2, 2, 4)])
+        self.assertEqual({names[0] for _trial, _task, names in run_json["blocks"]}, {"oracle", "noop"})
+        self.assertEqual(run_json["order_seed"], run.ORDER_SEED)
         oracle = [r for r in rows if r["harness"] == "oracle"][0]
         self.assertEqual(oracle["files_changed"], 1)
         self.assertEqual((oracle["lines_added"], oracle["lines_removed"]), (1, 1))
-        run_json = json.loads((out / "run.json").read_text())
         self.assertEqual(run_json["tasks"], 2)
         for name in ("stdout.txt", "stderr.txt", "verify.txt", "requests.jsonl", "diff.patch"):
             self.assertTrue((out / "logs" / "oracle" / "hidden-check-t1" / name).exists(), name)
@@ -450,6 +457,20 @@ class RunnerCase(unittest.TestCase):
         self.assertIn("spend cap reached:", proc.stdout)
         self.assertIn("no new runs start", proc.stdout)
 
+    def test_a_limit_for_each_run_fails_it_like_a_limit_on_time(self):
+        proc, rows, _ = self.do_run("ping", extra=["--only", "value-file", "--max-run-cost", "0"])
+        self.assertEqual((rows[0]["status"], rows[0]["error"]), ("fail", "reached the limit of $0.00 a run"))
+        proc, _, _ = self.do_run("ping", extra=["--jobs", "2", "--max-cost", "1"])
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("needs --max-run-cost", proc.stderr)
+
+    def test_a_round_stops_when_an_arm_cannot_be_measured(self):
+        proc, rows, _ = self.do_run("ping", extra=["--trials", "5"],
+                                    env_extra={"KIT_HEADERS": '{"x-fake-status": "401"}'})
+        self.assertEqual(proc.returncode, 4)
+        self.assertEqual(len(rows), run.SPOILED_LIMIT)
+        self.assertIn("could not be measured: ping: the provider refused the key", proc.stderr)
+
     def test_jobs_never_overlap_harnesses_on_one_task(self):
         events = self.dir / "events.txt"
         proc, rows, _ = self.do_run(
@@ -464,8 +485,10 @@ class RunnerCase(unittest.TestCase):
         for task in ("value-file", "hidden-check"):
             a, b = spans[("events_a", task)], spans[("events_b", task)]
             self.assertTrue(a["end"] <= b["start"] or b["end"] <= a["start"], task)
-        first, second = spans[("events_a", "value-file")], spans[("events_a", "hidden-check")]
-        self.assertLess(max(first["start"], second["start"]), min(first["end"], second["end"]))
+        # The tasks themselves went on at the same time, whichever harness led in each.
+        whole = [[f(spans[(h, task)][kind] for h in ("events_a", "events_b"))
+                  for f, kind in ((min, "start"), (max, "end"))] for task in ("value-file", "hidden-check")]
+        self.assertLess(max(start for start, _ in whole), min(end for _, end in whole))
 
 
 class Groups(unittest.TestCase):

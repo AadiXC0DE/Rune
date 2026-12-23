@@ -13,13 +13,14 @@ import json
 import math
 import random
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 from decimal import ROUND_HALF_UP, Context
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+import kit  # noqa: E402
 from run import ROW_KEYS  # noqa: E402
 
 SCHEMA = "rune-kit-report/1"
@@ -193,13 +194,9 @@ def paired(base_rows, other_rows, other_name, baseline, seed, resamples):
     }
 
 
-def parse_utc(text):
-    return datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-
-
 def build_header(rows, run_infos):
-    starts = [parse_utc(r["started_utc"]) for r in rows]
-    ends = [parse_utc(r["started_utc"]) + timedelta(milliseconds=r["wall_ms"]) for r in rows]
+    starts = [kit.parse_utc(r["started_utc"]) for r in rows]
+    ends = [kit.parse_utc(r["started_utc"]) + timedelta(milliseconds=r["wall_ms"]) for r in rows]
     peak = sum(r["peak_requests"] for r in rows)
     versions = {}
     for r in rows:

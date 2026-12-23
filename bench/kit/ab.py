@@ -92,6 +92,9 @@ def variant_adapter(name, variant, base, rune_bin):
     """An adapter module for one variant, built on the Rune adapter."""
     module = types.SimpleNamespace(
         NAME="rune@" + name,
+        # Two variants that change the same things send the same requests, such as the control
+        # and its rerun: the runner keeps their runs of one task apart.
+        SAME_AS="rune " + json.dumps([variant[k] for k in ("env", "flags", "files")], sort_keys=True),
         BIN=base.BIN,
         VERSION_CMD=base.VERSION_CMD,
         HELP_CMD=getattr(base, "HELP_CMD", ["--help"]),
@@ -457,7 +460,10 @@ def build_parser():
     p.add_argument("--out")
     p.add_argument("--only")
     p.add_argument("--max-cost", type=float)
+    p.add_argument("--max-run-cost", type=float)
     p.add_argument("--jobs", type=int, default=1)
+    p.add_argument("--order-seed", type=int, default=run.ORDER_SEED)
+    p.add_argument("--gap-s", type=float)
     p.add_argument("--rune-bin", default=str(HERE.parent.parent / "target" / "release" / "rune"))
     p.add_argument("--resume", action="store_true")
     p.add_argument("--dry-run", action="store_true")
@@ -499,7 +505,8 @@ def main(argv=None):
 
     run_args = run.build_parser().parse_args(["--tasks", args.tasks])
     for key in ("split", "group", "trials", "model", "upstream", "key_env", "session_header", "out",
-                "only", "max_cost", "jobs", "rune_bin", "resume", "dry_run"):
+                "only", "max_cost", "max_run_cost", "jobs", "order_seed", "gap_s", "rune_bin", "resume",
+                "dry_run"):
         setattr(run_args, key, getattr(args, key))
     adapters = run.Adapters([])
     base = adapters.load("rune")

@@ -32,13 +32,21 @@ sys.path.insert(0, str(HERE))
 import fake_upstream  # noqa: E402
 import kit  # noqa: E402
 import meter  # noqa: E402
+import order  # noqa: E402
 
 ROOT = HERE.parent.parent
+# Seed of the drawn order, unless one is given. Fixed before any result was seen.
+ORDER_SEED = 20261224
+# Longer than the five minutes a provider keeps a cached prompt.
+GAP_S = 330.0
+# Runs of one arm that could not be measured, one after the other, before a round stops.
+SPOILED_LIMIT = 3
 # A model that costs nothing, for runs against the fake API.
 FAKE_MODEL = "fake"
 FAKE_PRICES = HERE / "testdata" / "fake-prices.json"
 ROW_KEYS = [
     "harness", "harness_version", "model", "task", "split", "tier", "language", "group", "trial",
+    "block", "place", "seq",
     "passed", "status", "tampered", "tests_extended", "compromised", "timed_out",
     "false_success", "wall_ms", "harness_exit",
     "verify_exit",
@@ -79,7 +87,10 @@ class Runner:
         self.key = os.environ.get(args.key_env, "") if args.key_env else ""
         self.quiet = getattr(args, "quiet", False)
         self.done = set()
-        self.cap_reached = False
+        # Runs made so far, spoiled ones included, which is also the number of the last one.
+        self.sequence = 0
+        # What the runs under way may still spend.
+        self.promised = 0.0
 
     def command(self, module):
         return resolve_command(module, self.args.rune_bin)
@@ -102,13 +113,20 @@ class Runner:
         except (OSError, subprocess.SubprocessError):
             return "unknown"
 
-    def remaining_cost(self):
-        if self.args.max_cost is None:
-            return None
+    def allowance(self):
+        """What the next run may spend, or None without a limit. It is set aside until the run
+        ends, so that runs at the same time cannot spend the same money."""
+        a = self.args
         with self.lock:
-            return max(self.args.max_cost - self.spent, 0.0)
+            limits = [a.max_run_cost] if a.max_run_cost is not None else []
+            if a.max_cost is not None:
+                limits.append(max(a.max_cost - self.spent - self.promised, 0.0))
+            if not limits:
+                return None
+            self.promised += min(limits)
+            return min(limits)
 
-    def start_meter(self, logdir, harness, task, trial, tmp, canary=None):
+    def start_meter(self, logdir, harness, task, trial, tmp, canary, allowed):
         a = self.args
         argv = [
             sys.executable, str(HERE / "meter.py"), "--upstream", a.upstream,
@@ -125,9 +143,8 @@ class Runner:
             # A fresh value per run: no run shares a provider session, or its
             # cache, with another run or another harness.
             argv += ["--set-header", "%s=%s" % (a.session_header, uuid.uuid4().hex)]
-        remaining = self.remaining_cost()
-        if remaining is not None:
-            argv += ["--max-cost", "%.10f" % remaining]
+        if allowed is not None:
+            argv += ["--max-cost", "%.10f" % allowed]
         env = dict(os.environ)
         if a.key_env:
             env[a.key_env] = self.key
@@ -150,7 +167,7 @@ class Runner:
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
 
-    def run_one(self, task, module, trial):
+    def run_one(self, task, module, trial, block=None):
         a = self.args
         harness = module.NAME
         logdir = self.out / "logs" / harness / ("%s-t%d" % (task.name, trial))
@@ -169,6 +186,12 @@ class Runner:
             "files_changed": 0,
             "lines_added": 0, "lines_removed": 0, "started_utc": kit.utc_now(),
         })
+        with self.lock:
+            self.sequence += 1
+            row["seq"] = self.sequence
+        if block is not None:
+            row["block"], row["place"] = block.number, block.at + 1
+        allowed = self.allowance()
         metering = sink = None
         stdout_path, stderr_path = logdir / "stdout.txt", logdir / "stderr.txt"
         verify_path, diff_path = logdir / "verify.txt", logdir / "diff.patch"
@@ -192,7 +215,7 @@ class Runner:
                 if code != 0:
                     row["error"] = "setup failed with exit %s" % code
                     row["_invalid"] = True
-                    return self.finish(row, task, tmp, logdir)
+                    return self.finish(row, task, tmp, logdir, allowed)
 
             dates = {"GIT_AUTHOR_DATE": kit.GIT_DATE, "GIT_COMMITTER_DATE": kit.GIT_DATE}
             self.git(workspace, "init", "-q")
@@ -207,7 +230,7 @@ class Runner:
             (info / "exclude").write_text("\n".join(kit.EXCLUDES) + "\n")
 
             before = {p: kit.tree_files(workspace / p) for p in task.protected}
-            metering, port = self.start_meter(logdir, harness, task.name, trial, tmp, task.canary)
+            metering, port = self.start_meter(logdir, harness, task.name, trial, tmp, task.canary, allowed)
             found = self.command(module)
             prefix = list(found[0]) if found else []
             ctx = {
@@ -330,12 +353,18 @@ class Runner:
                 stop_process(metering)
             if sink is not None:
                 sink.stop()
-        return self.finish(row, task, tmp, logdir)
+        return self.finish(row, task, tmp, logdir, allowed)
 
-    def finish(self, row, task, tmp, logdir):
+    def finish(self, row, task, tmp, logdir, allowed):
         used = kit.sum_meter_log(logdir / "requests.jsonl")
         row.update(used)
         spoiled = kit.spoiled_by_the_provider(used)
+        if used["capped"]:
+            if allowed == self.args.max_run_cost:
+                # A limit like the one on time, the same for every arm: the run failed.
+                row["error"] = row["error"] or "reached the limit of $%.2f a run" % allowed
+            else:
+                spoiled = "the spend cap of the round was reached in the middle of this run"
         if spoiled:
             row["_invalid"] = True
             row["error"] = row["error"] or spoiled
@@ -353,6 +382,7 @@ class Runner:
         line = json.dumps(ordered, separators=(",", ":"), ensure_ascii=False)
         with self.lock:
             self.spent += used["cost_known_usd"]
+            self.promised -= allowed or 0.0
             with open(str(self.out / "results.jsonl"), "a", encoding="utf-8") as f:
                 f.write(line + "\n")
                 f.flush()
@@ -365,34 +395,53 @@ class Runner:
 
     def load_recorded(self):
         rows = kit.read_rows(self.out / "results.jsonl")
+        tries = {}
         for row in rows:
-            self.done.add((row.get("harness"), row.get("task"), row.get("trial")))
+            key = (row.get("harness"), row.get("task"), row.get("trial"))
+            tries[key] = tries.get(key, 0) + 1
+            # A spoiled run is made again, as often as it would have been without the break.
+            if row.get("status") != "invalid" or tries[key] > self.args.rerun_invalid:
+                self.done.add(key)
         # From the meter's own logs: they also hold the runs that were made again.
         for log in (self.out / "logs").rglob("requests.jsonl"):
             self.spent += kit.sum_meter_log(log)["cost_known_usd"]
-        return len(rows)
+        self.sequence = len(rows)
+        return rows
 
-    def over_cap(self):
+    def may_start(self, runs):
+        """Whether the money left is enough for `runs` more runs. A run is expected to cost half
+        as much again as the mean so far; the first block starts on trust."""
         cap = self.args.max_cost
         if cap is None:
-            return False
-        with self.lock:
-            if self.spent < cap:
-                return False
-            if not self.cap_reached:
-                self.cap_reached = True
-                print(
-                    "spend cap reached: $%.4f of $%.2f; no new runs start" % (self.spent, cap),
-                    flush=True,
-                )
             return True
+        with self.lock:
+            expected = 1.5 * self.spent / self.sequence * runs if self.sequence else 0.0
+            if self.spent < cap and self.spent + expected <= cap:
+                return True
+            print("spend cap reached: $%.4f of $%.2f; no new runs start (the next block may need $%.4f)"
+                  % (self.spent, cap, expected), flush=True)
+            return False
 
     def execute(self, tasks, modules):
+        """Makes every run of the round. Returns 0, or 4 when it stopped because one arm could
+        not be measured."""
         self.versions = {m.NAME: self.version_of(m) for m in modules}
         self.out.mkdir(parents=True, exist_ok=True)
         a = self.args
+        by_name = {m.NAME: m for m in modules}
+        pairs = [(trial, task) for trial in range(1, a.trials + 1) for task in tasks]
+        orders = order.draw(by_name, len(pairs), a.order_seed)
+        blocks = [order.Block(i + 1, trial, task, names)
+                  for i, ((trial, task), names) in enumerate(zip(pairs, orders))]
+        same_as = {m.NAME: getattr(m, "SAME_AS", m.NAME) for m in modules}
+        schedule = order.Schedule(blocks, a.gap_s, same_as, self.may_start)
         if a.resume:
-            print("resume: %d runs already recorded" % self.load_recorded(), flush=True)
+            recorded = self.load_recorded()
+            print("resume: %d runs already recorded" % len(recorded), flush=True)
+            for row in recorded:
+                if row.get("harness") in same_as and row.get("started_utc"):
+                    began = kit.parse_utc(row["started_utc"]).timestamp()
+                    schedule.note_end(row["harness"], row["task"], began + (row.get("wall_ms") or 0) / 1000.0)
         else:
             (self.out / "run.json").write_text(json.dumps({
                 "command": shlex.join(sys.argv), "started_utc": kit.utc_now(), "model": a.model,
@@ -401,37 +450,52 @@ class Runner:
                 "group": getattr(a, "group", None),
                 "dry_run": bool(a.dry_run),
                 "prices": meter.lookup_model(meter.load_prices(a.prices), a.model),
+                "order_seed": a.order_seed, "gap_s": a.gap_s,
+                "blocks": [[b.trial, b.task.name, b.order] for b in blocks],
             }, indent=2) + "\n")
-        groups = [(t, task) for t in range(1, a.trials + 1) for task in tasks]
 
-        def work(group):
-            trial, task = group
-            made = []
-            for m in modules:
-                if (m.NAME, task.name, trial) in self.done:
-                    continue
-                if self.over_cap():
-                    break
-                row = self.run_one(task, m, trial)
-                made.append(row)
-                # A run the environment spoiled says nothing about the
-                # harness; it runs again, and the later row replaces it.
-                reruns = 0
-                while row["status"] == "invalid" and reruns < a.rerun_invalid and not self.over_cap():
-                    reruns += 1
-                    row = self.run_one(task, m, trial)
-                    made.append(row)
-            return made
+        turn = threading.Condition()
+        tries, in_a_row, broken = {}, {}, []
 
-        rows = []
-        if a.jobs <= 1:
-            for group in groups:
-                rows.extend(work(group))
-        else:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=a.jobs) as pool:
-                for result in [pool.submit(work, g) for g in groups]:
-                    rows.extend(result.result())
-        return rows
+        def work():
+            while True:
+                with turn:
+                    while True:
+                        if broken:
+                            return
+                        block, wait = schedule.take(time.time())
+                        if block is not None:
+                            arm = block.order[block.at]
+                            key = (arm, block.task.name, block.trial)
+                            if key in self.done:
+                                schedule.busy.discard(block.task.name)
+                                block.at += 1
+                                continue
+                            break
+                        if wait is None:
+                            return
+                        turn.wait(wait)
+                row = None
+                try:
+                    row = self.run_one(block.task, by_name[arm], block.trial, block)
+                finally:
+                    with turn:
+                        spoiled = row is None or row["status"] == "invalid"
+                        tries[key] = tries.get(key, 0) + 1
+                        in_a_row[arm] = in_a_row.get(arm, 0) + 1 if spoiled else 0
+                        if in_a_row[arm] >= SPOILED_LIMIT:
+                            broken.append("%s: %s" % (arm, row["error"] if row else "the kit failed"))
+                        schedule.give_back(block, time.time(), spoiled and tries[key] <= a.rerun_invalid)
+                        turn.notify_all()
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(a.jobs, 1)) as pool:
+            for worker in [pool.submit(work) for _ in range(max(a.jobs, 1))]:
+                worker.result()
+        if broken:
+            print("run.py: stopped, %d runs in a row could not be measured: %s; see %s"
+                  % (SPOILED_LIMIT, broken[0], self.out / "logs"), file=sys.stderr)
+            return 4
+        return 0
 
 
 def resolve_command(module, rune_bin):
@@ -528,7 +592,14 @@ def build_parser():
     p.add_argument("--group", help="comma-separated task groups: %s" % ", ".join(kit.GROUPS))
     p.add_argument("--timeout", type=float)
     p.add_argument("--max-cost", type=float)
+    p.add_argument("--max-run-cost", type=float,
+                   help="what one run may spend, the same for every harness; a run that needs more fails")
     p.add_argument("--jobs", type=int, default=1)
+    p.add_argument("--order-seed", type=int, default=ORDER_SEED,
+                   help="seed of the order the harnesses take turns in (default %d)" % ORDER_SEED)
+    p.add_argument("--gap-s", type=float,
+                   help="seconds between two runs of a task by the same configuration, so that the second "
+                        "finds no warm cache (default %d, 0 in a dry run)" % GAP_S)
     p.add_argument("--resume", action="store_true")
     p.add_argument("--rerun-invalid", type=int, default=1,
                    help="times a run the environment spoiled is run again (default 1)")
@@ -588,6 +659,11 @@ def run_suite(args, modules, adapters, fail):
         for name in ("model", "upstream", "key_env"):
             if not getattr(args, name):
                 fail("--%s is required" % name.replace("_", "-"))
+        if args.gap_s is None:
+            args.gap_s = 0.0 if args.dry_run else GAP_S
+        if args.jobs > 1 and args.max_cost is not None and args.max_run_cost is None:
+            fail("--jobs above 1 with --max-cost needs --max-run-cost, so that runs at the same time "
+                 "cannot spend the same money")
         require_git()
         if args.resume:
             if not args.out or not os.path.isdir(args.out):
@@ -629,11 +705,11 @@ def run_suite(args, modules, adapters, fail):
         if not tasks:
             print("run.py: no tasks selected", file=sys.stderr)
             return 2, args.out
-        Runner(args, adapters).execute(tasks, modules)
+        code = Runner(args, adapters).execute(tasks, modules)
     finally:
         if fake is not None:
             fake.shutdown()
-    return 0, args.out
+    return code, args.out
 
 
 def select_harnesses(modules, served):
@@ -671,7 +747,7 @@ def cmd_validate(argv):
             tasks=opts.tasks, trials=1, model=FAKE_MODEL, upstream="http://127.0.0.1:%d" % server.server_address[1],
             upstream_anthropic=None, session_header=None, key_env="RUNE_KIT_VALIDATE_KEY", out=out, timeout=None,
             max_cost=None, jobs=1, keep=False, rune_bin="", prices=str(FAKE_PRICES),
-            split="all", quiet=True, resume=False, dry_run=False,
+            split="all", quiet=True, resume=False, dry_run=False, max_run_cost=None,
         )
         adapters = Adapters(opts.adapter_path)
         modules = [adapters.load("oracle"), adapters.load("noop")]
