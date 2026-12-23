@@ -129,12 +129,14 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(updates[-1]["status"], "failed")
 
     def test_approval_is_asked_of_the_callback_and_refused_without_one(self) -> None:
-        # The shipped rules let a read run, and ask before a workflow is written.
+        # The shipped rules let a read run, and ask before a workflow is written. In
+        # `auto` the reviewer is asked first, and what it holds goes to the user.
         workflow = ".github/workflows/ci.yml"
         arguments = {"path": workflow, "content": "on: push\n"}
         turns = [
             {"tool_calls": [{"id": "c1", "name": "read_file", "arguments": {"path": "notes.txt"}}]},
             {"tool_calls": [{"id": "c2", "name": "write_file", "arguments": arguments}]},
+            {"text": "caution: the workflow would run on its own"},
             {"text": "done"},
         ]
         fixture = self.fixture(turns + turns)
