@@ -113,6 +113,39 @@ test("a prompt resolves with the answer and streams it", async (t) => {
   assert.equal(state.running, false);
 });
 
+test("leaving a stream stops its turn and the next prompt gets its own answer", async (t) => {
+  const { rune, provider, workspace } = await fixture(t, [
+    { toolCalls: [{ id: "c1", name: "slow", arguments: {} }] },
+    { text: "an answer" },
+  ]);
+  let release;
+  const released = new Promise((done) => {
+    release = done;
+  });
+  // Only so that a turn that is not stopped ends as well.
+  const timer = setTimeout(release, 20_000);
+  t.after(() => {
+    clearTimeout(timer);
+    release();
+  });
+  const slow = tool({
+    name: "slow",
+    description: "Wait for the test to release it.",
+    readOnly: true,
+    execute: () => released.then(() => "released"),
+  });
+  const session = await rune.session({ cwd: workspace, tools: [slow] });
+  for await (const event of session.stream("a long task")) {
+    if (event.kind === "tool_call") break;
+  }
+  const result = await session.prompt("what is 2+2?");
+  assert.equal(result.stopReason, "end_turn");
+  assert.equal(result.text, "an answer");
+  // The first turn asked for nothing more, and this was the second's request.
+  assert.equal(provider.requests.length, 2);
+  assert.match(JSON.stringify(provider.requests[1].messages.at(-1)), /2\+2/);
+});
+
 test("a JavaScript function is a tool the model can call", async (t) => {
   const { rune, provider, workspace } = await fixture(t, [
     { toolCalls: [{ id: "c1", name: "lookupTicket", arguments: { id: "T-7" } }] },

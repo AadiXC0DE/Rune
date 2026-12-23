@@ -732,6 +732,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
   turn goes on.
 - Python: leaving `session.stream()` before the end stops the turn. The next prompt returned
   the rest of the old answer, and the old turn was paid for to its end.
+- Node: leaving `session.stream()` before the end stops the turn, where it waited until the
+  turn had ended by itself.
 
 #### Everything else
 

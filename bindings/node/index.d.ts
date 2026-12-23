@@ -377,7 +377,10 @@ export interface SessionState {
 export interface Session {
   readonly id: string;
   prompt(text: string, options?: { onEvent?: (event: SessionEvent) => void }): Promise<TurnResult>;
-  /** Yields each event, then the TurnResult. One turn runs at a time. */
+  /**
+   * Yields each event, then the TurnResult. One turn runs at a time. Leaving the
+   * loop before the result stops the turn.
+   */
   stream(text: string): AsyncGenerator<SessionEvent | TurnResult, void, unknown>;
   /** Rejects with `data.code` `no_turn` when no turn is running. */
   steer(text: string): Promise<Record<string, never>>;
