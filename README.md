@@ -145,11 +145,8 @@ the command line and configuration may still change between releases.
 
 ## Contributing
 
-Issues and pull requests are welcome. Before opening a pull request, run:
-
-```sh
-cargo xtask gate    # format, lint, size and startup budgets, and tests
-```
+Issues and pull requests are welcome; [CONTRIBUTING.md](CONTRIBUTING.md) says what helps
+and what to run first.
 
 ## License
 

@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security problem, in private
+    url: https://github.com/AadiXC0DE/Rune/security/policy
+    about: How to report something that lets somebody get at files, keys or commands.

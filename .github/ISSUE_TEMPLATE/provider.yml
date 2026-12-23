@@ -1,0 +1,40 @@
+name: A provider or model does not work
+description: A request is refused, an answer is cut off, or a model is missing or behaves in its own way.
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: What `rune --version` prints.
+    validations:
+      required: true
+  - type: input
+    id: address
+    attributes:
+      label: Provider, or the address of the server
+      description: Without the key.
+      placeholder: openrouter, or http://127.0.0.1:8000/v1
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model id
+    validations:
+      required: true
+  - type: textarea
+    id: error
+    attributes:
+      label: The error, or what went wrong
+      description: The exact text. `rune doctor --provider NAME` sends one short tool call and says which step fails.
+      render: text
+    validations:
+      required: true
+  - type: dropdown
+    id: elsewhere
+    attributes:
+      label: Does the same key work with curl or another program?
+      options:
+        - "Yes"
+        - "No"
+        - I have not tried

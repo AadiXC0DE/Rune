@@ -1,0 +1,50 @@
+name: Something is wrong
+description: Rune did something it should not, or did not do what it says.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Read what you paste: a path, a name or a key may be in it. A problem that lets somebody get at files, keys or commands belongs in [Security](https://github.com/AadiXC0DE/Rune/security/policy), not here.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: What `rune --version` prints.
+      placeholder: rune 0.1.18 (stable, f8d44ebc1326)
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System
+      placeholder: Windows 11, macOS 15 on Apple silicon, Ubuntu 24.04
+    validations:
+      required: true
+  - type: input
+    id: terminal
+    attributes:
+      label: Terminal or editor
+      placeholder: Windows Terminal, iTerm2, Zed, a script
+  - type: input
+    id: model
+    attributes:
+      label: Provider and model
+      placeholder: anthropic, claude-sonnet-5-6
+  - type: textarea
+    id: typed
+    attributes:
+      label: What did you type?
+    validations:
+      required: true
+  - type: textarea
+    id: seen
+    attributes:
+      label: What did you see?
+      description: The exact text helps most. `rune doctor` checks the setup; paste what it says when it names a problem.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?

@@ -3409,7 +3409,8 @@ defend against, what they do not, and how to report a problem.
 
 ## Contributing
 
-Issues and pull requests are welcome. Before opening a pull request:
+Issues and pull requests are welcome; [CONTRIBUTING.md](CONTRIBUTING.md) says what helps.
+Before opening a pull request:
 
 ```sh
 cargo xtask check      # format, lint, and test
