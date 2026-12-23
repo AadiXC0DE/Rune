@@ -860,3 +860,25 @@ fn a_benchmark_passes_its_global_options_on() {
         .unwrap_or_else(|| panic!("nothing was asked: {output:?}"));
     assert!(first.body.contains("PROFILE TEXT"), "{}", first.body);
 }
+
+#[test]
+fn the_instructions_that_are_shown_are_those_that_are_sent() {
+    let fixture = Fixture::new("");
+    let server = endless(10);
+    in_the_terminal(&fixture, &server);
+    let output = fixture
+        .command(&server)
+        .args(["prompt", "--show"])
+        .output()
+        .expect("rune prompt");
+    let shown = String::from_utf8(output.stdout).expect("text");
+    let first = server
+        .asked()
+        .into_iter()
+        .find(|asked| asked.method == "POST");
+    let sent = first.expect("a request").json();
+    let sent = sent["messages"][0]["content"]
+        .as_str()
+        .expect("instructions");
+    assert_eq!(shown.trim_end(), sent.trim_end());
+}

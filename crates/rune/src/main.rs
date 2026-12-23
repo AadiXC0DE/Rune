@@ -3581,32 +3581,24 @@ fn run_prompt(settings: &Settings, launch: &Launch, output: &OutputFlags) -> Res
         .ok()
         .filter(|text| !text.trim().is_empty());
 
+    let workspace = current_workspace()?;
+    let (settings, tools) = session::advertised(settings, &paths, &workspace)?;
+    let settings = &settings;
+
     // `--show` prints the assembled instructions, which is what the model is
     // actually given: the system text plus the skill catalog and the project
     // files, with a marker wherever something was cut. Printing only the system
     // text would hide every omission, which is the thing a reader needs to see.
     if launch.has_flag("--show") {
-        let workspace = current_workspace()?;
-        let tools = session::advertised_tools(settings, &paths, &workspace)?;
-        let refusals = permissions::refusals(settings);
-        let text = rune_context::prompt::instructions_with(
+        let compat = provider_setup::CompatSource::from_settings(settings);
+        let text = live_prompt::LivePrompt::new(
+            settings,
+            &paths,
             &workspace,
-            &paths.config_root,
-            &settings.limits,
-            &rune_context::prompt::PromptOptions {
-                variant: settings.experiments.prompt,
-                tools: &session::tool_names(&tools),
-                overlay: Some(
-                    provider_setup::CompatSource::from_settings(settings)
-                        .resolve(&settings.model)
-                        .1
-                        .prompt_overlay,
-                ),
-                overlay_switch: settings.experiments.overlay,
-                without_instruction_files: !settings.context,
-                refusals: refusals.as_deref(),
-            },
-        );
+            tools.iter().map(|tool| tool.name.clone()).collect(),
+            compat.resolve(&settings.model).1.prompt_overlay,
+        )
+        .instructions();
         print!("{text}");
         if !text.ends_with('\n') {
             println!();
@@ -3614,8 +3606,6 @@ fn run_prompt(settings: &Settings, launch: &Launch, output: &OutputFlags) -> Res
         return Ok(ExitCode::from(EXIT_OK));
     }
 
-    let workspace = current_workspace()?;
-    let tools = session::advertised_tools(settings, &paths, &workspace)?;
     let tool_bytes = advertised_tool_bytes(&tools);
     let builtin_prompt = rune_context::prompt::system_prompt(settings.experiments.prompt);
 

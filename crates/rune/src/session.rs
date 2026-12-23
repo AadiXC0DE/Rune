@@ -17332,16 +17332,17 @@ fn assemble(
 }
 
 /// Returns the names of advertised tools, in order.
-pub fn tool_names(tools: &[ToolSpec]) -> Vec<&str> {
+fn tool_names(tools: &[ToolSpec]) -> Vec<&str> {
     tools.iter().map(|tool| tool.name.as_str()).collect()
 }
 
-/// Returns the tool schemas an interactive session in `workspace` advertises.
-pub fn advertised_tools(
+/// Returns the settings an interactive session in `workspace` runs with, and the
+/// tools it offers before any server is started.
+pub fn advertised(
     settings: &Settings,
     paths: &Paths,
     workspace: &Utf8Path,
-) -> Result<Vec<ToolSpec>> {
+) -> Result<(Settings, Vec<ToolSpec>)> {
     let place = Place {
         host: &crate::hosts::TERMINAL,
         paths,

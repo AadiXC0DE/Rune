@@ -270,11 +270,13 @@ impl Tools {
     }
 }
 
-/// The tools a session of `place` offers before any server is started, for
-/// `rune prompt`, which measures what is sent.
-pub fn advertised(place: &Place<'_>, settings: &Settings) -> Result<Vec<ToolSpec>> {
-    let tools = Tools::load(place, &mut settings.clone(), &HelperUsage::default())?;
-    Ok(inventory::advertisement(&tools.registry))
+/// The settings a session of `place` runs with and the tools it offers before any
+/// server is started, for `rune prompt`, which shows what is sent.
+pub fn advertised(place: &Place<'_>, settings: &Settings) -> Result<(Settings, Vec<ToolSpec>)> {
+    let mut settings = settings.clone();
+    size_skill_list(&mut settings);
+    let tools = Tools::load(place, &mut settings, &HelperUsage::default())?;
+    Ok((settings, inventory::advertisement(&tools.registry)))
 }
 
 /// The notice for project `allow` rules that do not apply until approved.
