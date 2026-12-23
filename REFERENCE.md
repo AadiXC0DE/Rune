@@ -3118,9 +3118,11 @@ in the terminal; `notification` hooks run when a request waits for approval and 
 a turn ends, and a prompt that a hook blocks ends with the stop reason `refusal`. So
 does one the provider refuses on policy grounds, after a message that says so and names
 the category if the provider did.
-Notices during a turn arrive as `agent_thought_chunk`, apart from the answer. What the
-session has to say when it opens, such as project rules that are not approved,
-arrives as a first message. Sessions of one connection run their turns at the same
+A client that knows notices (`session.notices`) gets what is no part of the answer as
+`notice` updates. For any other, notices during a turn arrive as `agent_thought_chunk`,
+and what the session has to say when it opens, such as project rules that are not
+approved, as a first message. The first prompt names the session, which the client is
+told with `session_info_update`. Sessions of one connection run their turns at the same
 time; prompts of one session wait for each other.
 
 The `model` option lists the models of every connected provider as they were last

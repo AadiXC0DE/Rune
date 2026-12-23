@@ -15,6 +15,32 @@ use serde_json::Value;
 
 use crate::server::ServerConfig;
 
+/// What a client said it can show beyond what every client can.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Abilities {
+    /// Notices to the user that are no part of the conversation.
+    pub notices: bool,
+    /// A form with questions of the model.
+    pub questions: bool,
+}
+
+impl Abilities {
+    /// Reads them from the parameters of `initialize`.
+    #[must_use]
+    pub fn of(handshake: &Value) -> Self {
+        let has = |name: &str| {
+            handshake
+                .get("clientCapabilities")
+                .and_then(|said| said.pointer(name))
+                .is_some_and(|said| !said.is_null())
+        };
+        Self {
+            notices: has("/session/notices"),
+            questions: has("/elicitation/form"),
+        }
+    }
+}
+
 /// Builds what a session in this folder runs with: the settings, rules and
 /// tools of that folder rather than of the one the server was started in. The
 /// second argument is the provider a stored session was on, if it says.

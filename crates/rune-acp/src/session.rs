@@ -943,6 +943,40 @@ pub fn tool_title(name: &str, target: Option<&str>) -> String {
     }
 }
 
+/// Builds a notice to the user. Its first line stands alone as the title.
+#[must_use]
+pub fn notice(session: &str, text: &str) -> Notification {
+    let (severity, text) = match text.trim().strip_prefix("warning: ") {
+        Some(rest) => ("warning", rest),
+        None => ("info", text.trim()),
+    };
+    let (title, rest) = text.split_once('\n').unwrap_or((text, ""));
+    let mut update = json!({
+        "sessionUpdate": "notice",
+        "severity": severity,
+        "title": title.trim_end(),
+    });
+    if !rest.trim().is_empty() {
+        update["description"] = rest.trim().into();
+    }
+    Notification::new(
+        "session/update",
+        json!({ "sessionId": session, "update": update }),
+    )
+}
+
+/// Builds the update that names a session.
+#[must_use]
+pub fn title_update(session: &str, title: &str) -> Notification {
+    Notification::new(
+        "session/update",
+        json!({
+            "sessionId": session,
+            "update": { "sessionUpdate": "session_info_update", "title": title },
+        }),
+    )
+}
+
 /// Returns the files a call is about, as the protocol wants them: absolute, so
 /// that a client can open them, follow the work, and decide by the folder they are
 /// in. A change names every file it touches.

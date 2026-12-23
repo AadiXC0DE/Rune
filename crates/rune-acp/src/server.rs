@@ -52,7 +52,7 @@ use rune_tools::workspace::FileLimits;
 use serde_json::{Value, json};
 
 use crate::extras::{
-    AskedCall, Extras, ModelChoice, Record, SessionSetup, Settled, Submitted, TurnScope,
+    Abilities, AskedCall, Extras, ModelChoice, Record, SessionSetup, Settled, Submitted, TurnScope,
 };
 use crate::jsonrpc::{FrameError, Id, Message, Notification, Request, Response, RpcError, Writer};
 use crate::models::{ModelProfile, Models, RequestSettings};
@@ -60,7 +60,8 @@ use crate::prompt::{Prompt, SessionImages};
 use crate::session::{
     Defaults, HostTool, SessionConfig, Sessions, available_commands_update, config_option_update,
     config_options, content_chunk, current_mode_update, kind_for_name, message_chunk, modes,
-    plan_update, split_model, text_block, tool_call, tool_call_update, tool_title, usage_update,
+    notice, plan_update, split_model, text_block, title_update, tool_call, tool_call_update,
+    tool_title, usage_update,
 };
 
 /// Protocol version this server speaks.
@@ -461,8 +462,8 @@ pub struct Server<W: Write + Send + 'static> {
     writer: Mutex<Writer<W>>,
     /// A failed frame makes this connection unusable for any further work.
     output_failed: AtomicBool,
-    /// True once an initialize request was answered with our protocol version.
-    initialized: AtomicBool,
+    /// What the client can show, once an initialize request was answered.
+    client: OnceLock<Abilities>,
     sessions: Mutex<Sessions>,
     /// Requests this server issued, by identifier, awaiting a client answer.
     pending: Mutex<BTreeMap<i64, std::sync::mpsc::Sender<Response>>>,
@@ -511,7 +512,7 @@ impl<W: Write + Send + 'static> Server<W> {
             setups: Mutex::default(),
             writer: Mutex::new(Writer::new(output)),
             output_failed: AtomicBool::new(false),
-            initialized: AtomicBool::new(false),
+            client: OnceLock::new(),
             sessions: Mutex::new(sessions),
             pending: Mutex::new(BTreeMap::new()),
             next_request: AtomicI64::new(1),
@@ -732,7 +733,7 @@ impl<W: Write + Send + 'static> Server<W> {
             | "_rune/session/steer"
             | "_rune/session/state"
             | "_rune/session/fork"
-                if !self.initialized.load(Ordering::SeqCst) =>
+                if self.client.get().is_none() =>
             {
                 Err(
                     RpcError::invalid_request("send initialize before calling session methods")
@@ -764,7 +765,7 @@ impl<W: Write + Send + 'static> Server<W> {
     /// speak is the latest we do, and with it the connection speaks ours: a client
     /// that cannot closes it, and any other goes on without a second handshake.
     fn initialize(&self, params: &Value) -> std::result::Result<Value, RpcError> {
-        if self.initialized.load(Ordering::SeqCst) {
+        if self.client.get().is_some() {
             return Err(
                 RpcError::invalid_request("connection is already initialized")
                     .with_data(json!({"code": "already_initialized"})),
@@ -780,7 +781,7 @@ impl<W: Write + Send + 'static> Server<W> {
                     .with_data(json!({"code": "invalid_field", "field": "protocolVersion"})),
             );
         }
-        self.initialized.store(true, Ordering::SeqCst);
+        let _ = self.client.set(Abilities::of(params));
         let client = params
             .get("clientInfo")
             .and_then(|info| info.get("name"))
@@ -1248,12 +1249,24 @@ impl<W: Write + Send + 'static> Server<W> {
         };
         for notice in extras.notices() {
             self.note(format_args!("warning: {notice}"));
-            self.send(&Message::Notification(message_chunk(
-                session,
-                "agent_message_chunk",
-                &format!("{notice}\n\n"),
-            )));
+            self.tell(session, "agent_message_chunk", &notice);
         }
+    }
+
+    /// What the client said it can show.
+    fn abilities(&self) -> Abilities {
+        self.client.get().copied().unwrap_or_default()
+    }
+
+    /// Tells the user something that is no part of the answer: as a notice where
+    /// the client knows them, else among the chunks of this kind. A program that
+    /// reads the answer as it stands is one that knows them.
+    fn tell(&self, session: &str, kind: &str, text: &str) {
+        self.send(&Message::Notification(if self.abilities().notices {
+            notice(session, text)
+        } else {
+            message_chunk(session, kind, &format!("{text}\n\n"))
+        }));
     }
 
     /// Stops the active turn.
@@ -1739,6 +1752,7 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, mut queued: Queue
         .filter(|_| history.is_empty())
         .and_then(|extras| extras.title(&prompt_text));
     if let Some(title) = title {
+        server.send(&Message::Notification(title_update(&session, &title)));
         server.record(&session, SessionEvent::TitleSet { title });
     }
     history.push_user_parts(parts);
@@ -2255,11 +2269,7 @@ impl<W: Write + Send + 'static> TurnHost<W> {
 
     /// Tells the user something that is no part of the answer.
     fn tell(&self, text: &str) {
-        self.server.send(&Message::Notification(message_chunk(
-            &self.session,
-            "agent_thought_chunk",
-            &format!("{text}\n\n"),
-        )));
+        self.server.tell(&self.session, "agent_thought_chunk", text);
     }
 
     /// Tells the user something the turn ends on, apart from what the model said.

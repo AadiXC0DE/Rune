@@ -659,6 +659,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 #### Editor sessions
 
+- What Rune has to say beside the answer, such as project rules that are not approved,
+  reaches an application that knows notices as a notice. As a message it became part of the
+  titles and commit messages an application lets the agent write.
+- An editor is told the title of a session with its first prompt.
 - An application that knows a later version of the Agent Client Protocol can open a
   session. Rune answered with the version it speaks, as the protocol says, and then
   refused every session. T3 Code asks this way.

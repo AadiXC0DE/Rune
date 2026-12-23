@@ -274,3 +274,112 @@ fn a_change_names_every_file_it_touches_and_shows_what_it_did() {
     assert_eq!(calls[1]["content"][0]["newText"], "two");
     assert_eq!(calls[1]["content"][1]["type"], "content");
 }
+
+/// How a desktop application that drives many agents introduces itself when it
+/// starts a conversation: with the latest version it knows, in the words of that
+/// one and of the first.
+fn introduction() -> Value {
+    let elicitation = json!({"form": {}, "url": {}});
+    json!({
+        "protocolVersion": 2,
+        "info": {"name": "t3-code", "version": "0.0.0"},
+        "capabilities": {"elicitation": elicitation},
+        "clientCapabilities": {
+            "fs": {"readTextFile": false, "writeTextFile": false},
+            "terminal": false,
+            "session": {"notices": {}, "compaction": {}},
+            "plan": {},
+            "elicitation": elicitation,
+        },
+        "clientInfo": {"name": "t3-code", "version": "0.0.0"},
+    })
+}
+
+/// Starts `rune acp` as such an application does.
+fn application(root: &Path, provider: &ScriptedProvider) -> Editor {
+    let mut command = rune(root, &provider.base_url());
+    command.current_dir(root).arg("acp");
+    let editor = Editor::introduced(command, &introduction());
+    // It goes on in the words of the version it is answered.
+    assert_eq!(editor.welcome["protocolVersion"], 1);
+    assert!(editor.welcome.get("agentInfo").is_some());
+    assert!(editor.welcome.get("info").is_none());
+    editor
+}
+
+/// Names a file or folder as the server was told it.
+fn native(path: &Path) -> String {
+    path.to_str().expect("text").to_owned()
+}
+
+/// An application has an agent write titles and commit messages, in an empty
+/// folder, and reads the whole answer as the text.
+#[test]
+fn what_an_application_has_written_for_it_is_the_answer_alone() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let folder = root.path().join("empty");
+    std::fs::create_dir_all(folder.join(".rune")).expect("folder");
+    // Something there is a notice about when the session opens.
+    std::fs::write(
+        folder.join(".rune/hooks.toml"),
+        "[[hooks]]\nevent = 'turn_end'\nname = 'h'\nargv = ['nothing-by-this-name']\n",
+    )
+    .expect("hooks");
+    let provider = ScriptedProvider::start(vec![Turn::text(r#"{"title":"Fix the parser"}"#)]);
+    let mut app = application(root.path(), &provider);
+    let session = app.open(&folder);
+    let ended = app.say(3, &session, "Name this conversation.");
+    assert_eq!(ended["stopReason"], "end_turn");
+    assert_eq!(
+        app.text("agent_message_chunk"),
+        r#"{"title":"Fix the parser"}"#
+    );
+    let notice = last(&app, "notice");
+    let title = notice["title"].as_str().expect("a title");
+    assert!(title.contains("are not approved"), "{notice}");
+    assert_eq!(notice["severity"], "info");
+}
+
+/// Another application shows the history the server sends it, names the message it
+/// sends, and closes the session before it ends the process.
+#[test]
+fn a_loaded_conversation_names_what_was_read_and_run() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    std::fs::write(
+        root.path().join("a.txt"),
+        "text
+",
+    )
+    .expect("file");
+    let provider = ScriptedProvider::start(vec![
+        Turn::call("read", "read_file", r#"{"path":"a.txt","start_line":1}"#),
+        Turn::call("run", "shell", r#"{"action":"run","command":"echo hi"}"#),
+        Turn::text("done"),
+    ]);
+    let config = "permission_mode = 'full-access'
+";
+    let mut app = Editor::start(root.path(), &provider, config);
+    let session = app.open(root.path());
+    let params = json!({
+        "sessionId": session,
+        "messageId": "5b0fcd6a-6b0e-4d7f-8e0a-0a4b8f6f2a11",
+        "prompt": [{"type": "text", "text": "Read it."}],
+    });
+    app.call(3, "session/prompt", &params);
+    app.call(4, "session/close", &json!({"sessionId": session}));
+    drop(app);
+
+    let mut app = Editor::start(root.path(), &provider, config);
+    app.load(&session, root.path());
+    let shown: Vec<&Value> = app
+        .updates
+        .iter()
+        .filter(|update| update["sessionUpdate"] == "tool_call")
+        .collect();
+    assert_eq!(shown[0]["title"], "Reading a.txt");
+    let file = native(&root.path().join("a.txt"));
+    assert_eq!(shown[0]["locations"], json!([{"path": file, "line": 1}]));
+    assert_eq!(shown[1]["title"], "Running echo hi");
+    assert_eq!(app.text("user_message_chunk"), "Read it.");
+    assert_eq!(app.text("agent_message_chunk"), "done");
+}
