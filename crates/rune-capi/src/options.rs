@@ -4,7 +4,7 @@ use camino::Utf8PathBuf;
 use rune_acp::{Dialect, ServerConfig};
 use rune_core::config::{Effort, PermissionMode};
 use rune_core::paths::Paths;
-use rune_net::transport::Endpoint;
+use rune_net::transport::{AuthStyle, Endpoint};
 use serde::Deserialize;
 
 /// Provider and workspace settings for one handle.
@@ -84,7 +84,12 @@ impl Options {
             },
             None => Paths::from_process(),
         };
-        let endpoint = Endpoint::new(self.base_url, self.api_key);
+        let auth = match dialect {
+            Dialect::Anthropic => AuthStyle::ApiKeyHeader,
+            Dialect::Gemini => AuthStyle::GoogleApiKeyHeader,
+            Dialect::ChatCompletions | Dialect::Responses => AuthStyle::Bearer,
+        };
+        let endpoint = Endpoint::new(self.base_url, self.api_key).with_auth(auth);
         let mut config = ServerConfig::new(paths, self.workspace, endpoint, self.model)
             .map_err(|err| format!("could not build the tool set: {err}"))?
             .with_dialect(dialect)
@@ -143,6 +148,28 @@ mod tests {
             config.paths.state_root,
             Utf8PathBuf::from(&path).join("state")
         );
+    }
+
+    #[test]
+    fn the_key_goes_in_the_header_its_dialect_reads() {
+        let (_dir, path) = workspace();
+        for (dialect, auth) in [
+            (None, AuthStyle::Bearer),
+            (Some("responses"), AuthStyle::Bearer),
+            (Some("anthropic"), AuthStyle::ApiKeyHeader),
+            (Some("gemini"), AuthStyle::GoogleApiKeyHeader),
+        ] {
+            let json = serde_json::json!({
+                "baseUrl": "http://127.0.0.1:9/v1",
+                "model": "m",
+                "workspace": path,
+                "dialect": dialect,
+            });
+            let config = Options::parse(&json.to_string())
+                .and_then(Options::into_config)
+                .unwrap();
+            assert_eq!(config.endpoint.auth, auth, "{dialect:?}");
+        }
     }
 
     #[test]
