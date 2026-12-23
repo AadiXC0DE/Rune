@@ -9,7 +9,8 @@
 // it can say so where it is written. Child limits and a controlling tty are set
 // between fork and exec, which is `CommandExt::pre_exec`, and that is
 // unsafe by its own contract. Windows file moves and job objects have separate
-// documented FFI boundaries in rename.rs and job.rs. Everywhere else the
+// documented FFI boundaries in rename.rs, job.rs and
+// container/system.rs. Everywhere else the
 // denial applies.
 #![deny(unsafe_code)]
 // Tests assert by panicking. The guards that forbid panicking apply to the
@@ -22,11 +23,21 @@ mod keeper;
 mod pty;
 
 #[cfg(windows)]
+mod container;
+#[cfg(windows)]
 mod job;
 #[cfg(windows)]
 mod rename;
 #[cfg(windows)]
 pub use rename::rename_no_replace;
+
+/// Runs this process as a step of the Windows container and ends it, when its
+/// arguments say it is one. The program passed to
+/// [`sandbox::choose_windows_container`] calls this before anything else.
+pub fn run_container_step() {
+    #[cfg(windows)]
+    container::run_step();
+}
 
 pub mod command;
 pub mod disk;

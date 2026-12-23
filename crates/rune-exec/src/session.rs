@@ -825,7 +825,7 @@ impl Inner {
 /// passed unescaped inside one pair of quotes, and `/S` tells the shell to
 /// strip exactly that pair, which leaves the string the caller reviewed.
 #[cfg(windows)]
-fn add_arguments(spec: &mut Command, program: &str, arguments: &[String]) {
+pub(crate) fn add_arguments(spec: &mut Command, program: &str, arguments: &[String]) {
     use std::os::windows::process::CommandExt as _;
 
     let name = Path::new(program)

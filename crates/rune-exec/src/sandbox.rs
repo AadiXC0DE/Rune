@@ -23,11 +23,11 @@
 //! - Linux builds a mount and network namespace through the `bwrap` helper. The
 //!   helper restricts the process tree as a whole, which is the every-thread
 //!   guarantee an in-process restriction would have to ask for explicitly.
-//! - Windows has no backend. A Seatbelt profile cannot name a Windows path, and
-//!   `bwrap` is a Linux helper, so [`detect`] returns [`NullSandbox`], which
-//!   refuses a command unless `allow_unsandboxed` is passed. The refusal names
-//!   the operating system rather than inventing a restriction, because there is
-//!   no Windows sandbox to fall back to.
+//! - Windows has a process container, which the user has to choose
+//!   ([`choose_windows_container`]) because it needs a recent Windows and some
+//!   tools do not work in it yet. Once chosen it is the only way a command
+//!   runs. Until then [`detect`] returns [`NullSandbox`], which refuses a
+//!   command unless `allow_unsandboxed` is passed.
 
 use std::fmt::Write as _;
 use std::process::{Command, Output, Stdio};
@@ -92,6 +92,19 @@ pub const CREDENTIAL_PATHS: [&str; 12] = [
 /// the next time anyone used git in that repository.
 pub const PROTECTED_REPOSITORY_PATHS: [&str; 2] = [".git/config", ".git/hooks"];
 
+/// What the Windows container leaves open, one statement each. Everything that
+/// reports that sandbox says these.
+pub const NOT_PROTECTED: [&str; 8] = [
+    "everything in the project, uncommitted work included, can be changed and deleted",
+    "so can every folder you add, package caches included",
+    "most of your registry settings can be read, with every variable saved in Windows (an API key saved with setx too)",
+    "the clipboard can be read and changed",
+    "installed programs, the tool folders on PATH and your git configuration can be read",
+    "with the network on, every host can be reached, with the databases and servers on this machine",
+    "what a command leaves in the project, such as a build script, has your full rights once you run it",
+    "Rune's own file tools, hooks and MCP servers run outside it",
+];
+
 /// Profile the macOS probe runs: it denies every write and nothing else.
 const PROBE_PROFILE: &str = "(version 1)(allow default)(deny file-write*)";
 
@@ -106,8 +119,10 @@ const PROBE_NAMESPACE_PROGRAM: &str = "/bin/true";
 pub enum Support {
     /// The backend restricts every process the command starts.
     Full,
-    /// The backend runs, but part of the process tree would stay unrestricted.
-    /// A caller has to fail closed: a partial restriction is a false promise.
+    /// The backend runs, but part of the process tree would stay unrestricted,
+    /// or it leaves more open than the others do. Nothing may rely on it as a
+    /// sandbox, and a backend that cannot hold a command fails closed; one that
+    /// can says so with [`Sandbox::holds_commands`].
     Partial {
         /// What cannot be restricted.
         reason: String,
@@ -207,6 +222,7 @@ impl SandboxPolicy {
             protected_paths,
             credential_paths: masked_paths(credentials, &writable_roots),
             writable_roots,
+            readable_roots: Vec::new(),
         })
     }
 
@@ -246,6 +262,9 @@ pub struct PolicyPaths {
     pub protected_paths: Vec<Utf8PathBuf>,
     /// Existing credential locations masked by the backend.
     pub credential_paths: Vec<Utf8PathBuf>,
+    /// The only other places a command can read, for a backend that hides
+    /// everything it does not name. Empty where reading is open.
+    pub readable_roots: Vec<Utf8PathBuf>,
 }
 
 /// A way to restrict what a command can reach.
@@ -259,6 +278,17 @@ pub trait Sandbox {
 
     /// Reports what this host can enforce.
     fn support(&self) -> Support;
+
+    /// Whether a command this backend wraps runs under its restriction. A
+    /// partial backend may hold one too, and says what it leaves open.
+    fn holds_commands(&self) -> bool {
+        self.support().is_full()
+    }
+
+    /// Returns what this command could reach under the policy.
+    fn paths(&self, _prepared: &PreparedCommand, policy: &SandboxPolicy) -> Result<PolicyPaths> {
+        policy.resolved_paths()
+    }
 
     /// Returns writable scratch directories added by this backend.
     /// These are separate from host workspace grants.
@@ -307,7 +337,50 @@ pub fn detect() -> Box<dyn Sandbox> {
     if cfg!(target_os = "linux") {
         return Box::new(LinuxSandbox::detect());
     }
+    #[cfg(windows)]
+    if windows_container_chosen() {
+        return Box::new(crate::container::WindowsContainer);
+    }
     Box::new(NullSandbox)
+}
+
+/// Runs every command of this process in the Windows container from now on.
+///
+/// `helper` is this program, which holds each command as a second process, and
+/// `folder` the one contained commands keep temporary files and packages in.
+/// Other systems have their own sandbox and ignore the choice.
+pub fn choose_windows_container(helper: Utf8PathBuf, folder: Utf8PathBuf) {
+    #[cfg(windows)]
+    crate::container::choose(helper, folder);
+    #[cfg(not(windows))]
+    let _ = (helper, folder);
+}
+
+/// Whether commands run in the Windows container or not at all.
+#[must_use]
+pub fn windows_container_chosen() -> bool {
+    #[cfg(windows)]
+    {
+        crate::container::chosen()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// What to tell the user about the shell of the Windows container, when it is
+/// not the one commands would run in without it.
+#[must_use]
+pub fn windows_container_shell_note() -> Option<&'static str> {
+    #[cfg(windows)]
+    {
+        crate::container::shell_note()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
 }
 
 /// Cache directories under the home directory that build tools write.
@@ -486,6 +559,11 @@ pub fn guidance(support: &Support) -> Option<String> {
     if support.is_full() {
         return None;
     }
+    #[cfg(windows)]
+    if windows_container_chosen() {
+        return matches!(support, Support::Unsupported { .. })
+            .then(|| crate::container::UNAVAILABLE_HINT.to_owned());
+    }
     let linux = cfg!(target_os = "linux");
     let os_release = if linux {
         std::fs::read_to_string("/etc/os-release").unwrap_or_default()
@@ -521,7 +599,7 @@ fn guidance_with(
                 .to_owned(),
         ),
         ("windows", _) => Some(
-            "Windows has no command sandbox in this version; commands run under the permission mode only, with --allow-unsandboxed or allow_unsandboxed = true (the Windows default)"
+            "no sandbox was chosen; commands run under the permission mode only, with --allow-unsandboxed or allow_unsandboxed = true (the Windows default). Set sandbox = \"windows\" to run them in the Windows container"
                 .to_owned(),
         ),
         ("linux", Support::Unsupported { .. }) => Some(format!(
@@ -695,6 +773,25 @@ fn existing_credential_paths() -> Vec<Utf8PathBuf> {
     paths
 }
 
+/// [`existing_credential_paths`] for the Windows container: `home` is found by
+/// the variables Windows sets, and `more` are places only Windows has.
+#[cfg(windows)]
+pub(crate) fn credential_paths_on_windows(
+    home: Option<&Utf8Path>,
+    more: &[&str],
+) -> Vec<Utf8PathBuf> {
+    let mut paths = existing_credential_paths();
+    if let Some(home) = home {
+        paths.extend(credential_paths_under(home));
+        paths.extend(
+            more.iter()
+                .map(|relative| home.join(relative))
+                .filter(|path| path.exists()),
+        );
+    }
+    paths
+}
+
 /// Returns the credential paths a command under a policy has hidden.
 ///
 /// A location that contains a writable root is left out, because covering it
@@ -702,7 +799,10 @@ fn existing_credential_paths() -> Vec<Utf8PathBuf> {
 /// entry for the same secret still applies. A location inside another masked
 /// directory is left out too, since the directory already hides it and a
 /// second mount inside an emptied directory has nothing to cover.
-fn masked_paths(credentials: &[Utf8PathBuf], writable: &[Utf8PathBuf]) -> Vec<Utf8PathBuf> {
+pub(crate) fn masked_paths(
+    credentials: &[Utf8PathBuf],
+    writable: &[Utf8PathBuf],
+) -> Vec<Utf8PathBuf> {
     let reachable: Vec<&Utf8PathBuf> = credentials
         .iter()
         .filter(|credential| !writable.iter().any(|root| root.starts_with(credential)))
@@ -729,7 +829,7 @@ fn masked_paths(credentials: &[Utf8PathBuf], writable: &[Utf8PathBuf]) -> Vec<Ut
 /// exist, but leaves source files writable and creates no host directories.
 /// Discovery includes nested repositories and fails closed if a source
 /// directory cannot be inspected. Symlinks and Git metadata are not traversed.
-fn protected_paths(writable: &[Utf8PathBuf]) -> Result<Vec<Utf8PathBuf>> {
+pub(crate) fn protected_paths(writable: &[Utf8PathBuf]) -> Result<Vec<Utf8PathBuf>> {
     let mut paths = Vec::new();
     let mut pending = writable.to_vec();
     let mut visited = std::collections::BTreeSet::new();
@@ -1251,7 +1351,8 @@ impl Sandbox for LinuxSandbox {
     }
 }
 
-/// Looks the sandbox helper up, refusing any copy a repository could supply.
+/// Looks a program up, such as the sandbox helper, refusing any copy a
+/// repository could supply.
 ///
 /// The helper runs outside the sandbox it builds, so a program named `bwrap`
 /// in the workspace would run with the user's full authority the moment a
@@ -1259,7 +1360,7 @@ impl Sandbox for LinuxSandbox {
 /// directory are searched: a relative entry such as `.` names whatever
 /// directory Rune runs in. The rest of `PATH` is the user's own, so it
 /// decides as it does in their shell.
-fn find_on_path(program: &str) -> Option<Utf8PathBuf> {
+pub(crate) fn find_on_path(program: &str) -> Option<Utf8PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let cwd = std::env::current_dir().ok();
     let home = rune_core::paths::home_directory();
@@ -1698,7 +1799,7 @@ mod tests {
         let guidance = guidance_with("windows", &support, "", None, false).expect("guidance");
         assert_eq!(
             guidance,
-            "Windows has no command sandbox in this version; commands run under the permission mode only, with --allow-unsandboxed or allow_unsandboxed = true (the Windows default)"
+            "no sandbox was chosen; commands run under the permission mode only, with --allow-unsandboxed or allow_unsandboxed = true (the Windows default). Set sandbox = \"windows\" to run them in the Windows container"
         );
         #[cfg(windows)]
         {

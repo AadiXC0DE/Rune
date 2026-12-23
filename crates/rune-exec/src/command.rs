@@ -171,22 +171,31 @@ pub fn prefer_shell(preference: ShellPreference) -> bool {
 /// Models write POSIX shell, so a bash that is installed is the better host
 /// for their commands. A Unix host always has `/bin/sh`. The answer is
 /// computed once, so every command in a run goes to the shell the prompt
-/// names.
+/// names. In the Windows container it is the first of these that works there.
 #[must_use]
 pub fn shell() -> (String, ShellKind) {
     static SHELL: std::sync::OnceLock<(String, ShellKind)> = std::sync::OnceLock::new();
     SHELL
         .get_or_init(|| {
-            // Whatever was not recorded by now can no longer change the answer.
-            let preference = PREFERENCE.get_or_init(|| ShellPreference::Auto);
-            detect_shell(preference)
+            // The Windows container may not start the shell found here.
+            #[cfg(windows)]
+            if let Some(shell) = crate::container::shell() {
+                return shell;
+            }
+            host_shell()
         })
         .clone()
 }
 
+/// The shell this host has, whatever a sandbox makes of it.
+pub(crate) fn host_shell() -> (String, ShellKind) {
+    // Whatever was not recorded by now can no longer change the answer.
+    detect_shell(PREFERENCE.get_or_init(|| ShellPreference::Auto))
+}
+
 /// Looks for this host's shell.
 #[cfg(windows)]
-fn detect_shell(preference: &ShellPreference) -> (String, ShellKind) {
+pub(crate) fn detect_shell(preference: &ShellPreference) -> (String, ShellKind) {
     let variable = std::env::var("SHELL").ok();
     let directories: Vec<String> = std::env::var_os("PATH")
         .map(|path| {
