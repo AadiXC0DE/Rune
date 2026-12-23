@@ -763,6 +763,7 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - A file that a patch moves stays executable and keeps its encoding.
 - When a subagent commits in its copy of the project, the agent that started it is told that
   the commit is gone and only the changed files came back.
+- The terminal on the website shows the version it runs. It said 0.1.16.
 
 ## 0.1.18
 

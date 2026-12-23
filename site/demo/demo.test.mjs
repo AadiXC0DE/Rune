@@ -91,6 +91,10 @@ async function fixture() {
   };
   const context = vm.createContext({
     document, URL, performance, setTimeout, clearTimeout,
+    fetch: async (url) => {
+      assert.match(String(url), /\/packaging\/wasm\/package\.json$/);
+      return { json: async () => ({ version: '9.8.7' }) };
+    },
     window: { getSelection: () => '', matchMedia: () => ({ matches: true }) },
   });
   const exports = {
@@ -145,10 +149,15 @@ async function fixture() {
     assert.equal(prompts.length, 1);
   }
   const buttons = () => created.find((element) => element.className === 'choices' && element.parentNode).children;
-  return { input, document, key, start, buttons, answers, steered, prompts };
+  const shown = () => created.map((element) => element.textContent);
+  return { input, document, key, start, buttons, answers, steered, prompts, shown };
 }
 
 const settled = () => new Promise((resolve) => setImmediate(resolve));
+
+test('the page says the version of the package its module is built with', async () => {
+  assert.ok((await fixture()).shown().includes('9.8.7'));
+});
 
 for (const [key, allowed] of [['y', true], ['n', false]]) {
   for (const focus of ['composer', 'page']) {

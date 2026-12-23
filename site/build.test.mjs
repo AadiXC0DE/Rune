@@ -39,7 +39,7 @@ test('the assembled site serves the demo and every module it imports', async () 
     await assemble(out);
     const loaded = await graph('/demo/demo.js', (path) => join(out, path));
     for (const name of PACKAGE_MODULES) assert.ok(loaded.has(`/packaging/wasm/${name}`), name);
-    for (const file of ['index.html', 'demo/rune.wasm', 'fonts', 'docs/index.html']) {
+    for (const file of ['index.html', 'demo/rune.wasm', 'fonts', 'docs/index.html', 'packaging/wasm/package.json']) {
       await access(join(out, file));
     }
   } finally {
