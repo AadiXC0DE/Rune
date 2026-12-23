@@ -128,8 +128,9 @@ pub struct Session {
     config: SessionConfig,
     workspace: Utf8PathBuf,
     history: History,
-    /// Rules granted by an approval for this session only.
-    grants: RuleSet,
+    /// Rules granted by an approval for this session only, shared with the turn
+    /// that runs.
+    grants: Arc<Mutex<RuleSet>>,
     /// Additional roots this session's tools may reach.
     additional_roots: Vec<Utf8PathBuf>,
     /// Connections owned by this session, retained by an in-flight turn.
@@ -219,8 +220,8 @@ pub struct Snapshot {
     pub history: History,
     /// Configuration in force at the start of the turn.
     pub config: SessionConfig,
-    /// Rules, including approvals granted earlier in the session.
-    pub rules: RuleSet,
+    /// What was approved for the session, shared with it.
+    pub rules: Arc<Mutex<RuleSet>>,
     /// Execution context for the turn's tool calls.
     pub context: ExecutionContext,
     /// Steering queue for the turn, shared so a request can reach it while
@@ -371,7 +372,7 @@ impl Sessions {
                             config: defaults.config.clone(),
                             workspace,
                             history: History::new(),
-                            grants: RuleSet::new(),
+                            grants: Arc::default(),
                             additional_roots,
                             mcp: None,
                             host_tools: Arc::default(),
@@ -563,7 +564,7 @@ impl Sessions {
                     |stored| spelled_as(&defaults.workspace, &stored),
                 ),
                 history,
-                grants: RuleSet::new(),
+                grants: Arc::default(),
                 additional_roots,
                 mcp: None,
                 host_tools: Arc::default(),
@@ -726,10 +727,12 @@ impl Sessions {
         }
     }
 
-    /// Changes the permission mode, or turns planning on with `plan`.
+    /// Changes the permission mode, or turns planning on with `plan`. A turn
+    /// that runs is held to it from its next call.
     ///
     /// Planning keeps the permission mode, so leaving it for a permission
-    /// mode both ends planning and sets that mode.
+    /// mode both ends planning and sets that mode. A mode that allows less
+    /// forgets what was approved for the session, as in the terminal.
     pub fn set_mode(&mut self, id: &str, mode: &str) -> Result<()> {
         let session = self
             .entries
@@ -743,6 +746,11 @@ impl Sessions {
             RuneError::invalid_field("modeId", format!("`{mode}` is not a permission mode"))
                 .with_hint("use ask, auto, full_access, or plan")
         })?;
+        if mode < session.config.mode
+            && let Ok(mut grants) = session.grants.lock()
+        {
+            *grants = RuleSet::new();
+        }
         session.config.mode = mode;
         session.config.planning = false;
         Ok(())
@@ -767,7 +775,7 @@ impl Sessions {
         Ok(Snapshot {
             history: session.history.clone(),
             config: session.config.clone(),
-            rules: session.grants.clone(),
+            rules: Arc::clone(&session.grants),
             context,
             steering: Arc::new(SteeringQueue::from_limits(&self.limits)),
             mcp: session.mcp.clone(),
@@ -799,15 +807,14 @@ impl Sessions {
         Ok(())
     }
 
-    /// Replaces a session's conversation and approvals with what a turn produced.
-    pub fn absorb(&mut self, id: &str, history: History, rules: RuleSet) -> Result<()> {
+    /// Replaces a session's conversation with what a turn produced.
+    pub fn absorb(&mut self, id: &str, history: History) -> Result<()> {
         let key = Self::key(id)?;
         let session = self
             .entries
             .get_mut(&key)
             .ok_or_else(|| unknown_session(id))?;
         session.history = history;
-        session.grants = rules;
         Ok(())
     }
 

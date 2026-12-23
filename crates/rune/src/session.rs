@@ -13280,11 +13280,6 @@ fn set_permissions(host: &SessionHost, requested: Option<&str>) -> String {
         Ok(rules) => rules,
         Err(err) => return format!("permissions unchanged: {err}"),
     };
-    let rank = |mode: PermissionMode| match mode {
-        PermissionMode::Ask => 0,
-        PermissionMode::Auto => 1,
-        PermissionMode::FullAccess => 2,
-    };
     *lock_rules(&host.rules) = rules;
     *host
         .mode
@@ -13296,7 +13291,7 @@ fn set_permissions(host: &SessionHost, requested: Option<&str>) -> String {
         PermissionMode::FullAccess => "full-access",
     };
     host.queue_update(format!("Permission mode is now {name}."));
-    if rank(mode) < rank(current)
+    if mode < current
         && let Ok(mut grants) = host.grants.lock()
     {
         grants.clear();

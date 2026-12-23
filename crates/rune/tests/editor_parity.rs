@@ -551,6 +551,140 @@ fn what_undo_can_take_back_runs_in_an_editor_and_undo_takes_it_back() {
     assert!(kept.exists());
 }
 
+fn edit(id: &str, old: &str, new: &str) -> Turn {
+    let arguments = json!({"path": "a.txt", "old_string": old, "new_string": new});
+    Turn::call(id, "edit_file", &arguments.to_string())
+}
+
+/// A command that is asked about in `ask` mode and leaves `ran.txt`.
+fn mark(id: &str) -> Turn {
+    shell(id, "echo ran > ran.txt")
+}
+
+fn set_mode(editor: &mut Editor, id: u64, session: &Value, mode: &str) {
+    let params = json!({"sessionId": session, "modeId": mode});
+    editor.call(id, "session/set_mode", &params);
+}
+
+fn send_prompt(editor: &mut Editor, id: u64, session: &Value) {
+    let params = json!({"sessionId": session, "prompt": [{"type": "text", "text": "go"}]});
+    editor.send(&json!({
+        "jsonrpc": "2.0", "id": id, "method": "session/prompt", "params": params,
+    }));
+}
+
+#[test]
+fn a_mode_set_during_a_turn_holds_from_the_next_call() {
+    for (before, after, asked, ran) in [
+        ("full_access", "ask", 1, true),
+        ("full_access", "plan", 0, false),
+        ("ask", "full_access", 0, true),
+        ("plan", "full_access", 0, true),
+    ] {
+        let fixture = Fixture::new();
+        let provider = ScriptedProvider::start(vec![
+            Turn::call("first", "hold", "{}"),
+            mark("second"),
+            Turn::text("done"),
+            Turn::text("nothing checks it"),
+        ]);
+        let mut editor = Editor::start(fixture.root(), &provider, "");
+        // A tool of the client, which keeps the turn waiting for its answer.
+        let tools = json!([{"name": "hold", "description": "Waits.", "readOnly": true}]);
+        let params = json!({
+            "cwd": fixture.project(), "mcpServers": [], "_meta": {"rune": {"tools": tools}},
+        });
+        let session = editor.call(2, "session/new", &params)["sessionId"].clone();
+        set_mode(&mut editor, 3, &session, before);
+        send_prompt(&mut editor, 4, &session);
+        let held = loop {
+            let frame = editor
+                .frames
+                .recv_timeout(editor::TIMEOUT)
+                .expect("a frame");
+            if frame["method"] == "_rune/tool/call" {
+                break frame["id"].clone();
+            }
+        };
+        set_mode(&mut editor, 5, &session, after);
+        let text = json!({"content": [{"type": "text", "text": "go on"}]});
+        editor.send(&json!({"jsonrpc": "2.0", "id": held, "result": text}));
+        let answer = editor.answer_of(4);
+        assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
+        let last = last_result(&provider);
+        assert_eq!(editor.asked.len(), asked, "{before} to {after}: {last}");
+        let there = fixture.project().join("ran.txt").exists();
+        assert_eq!(there, ran, "{before} to {after}: {last}");
+        assert_eq!(last.contains("plan mode"), after == "plan", "{last}");
+    }
+}
+
+#[test]
+fn a_mode_set_during_a_turn_holds_for_its_children() {
+    let fixture = Fixture::new();
+    fixture.write("project/a.txt", "one\n");
+    git(&fixture.project(), &["init", "-q"]);
+    git(&fixture.project(), &["add", "-A"]);
+    git(&fixture.project(), &["commit", "-qm", "init"]);
+    let child = |turn: Turn| Turn {
+        match_text: Some(":\"ALPHA".to_owned()),
+        ..turn
+    };
+    let task = json!({"action": "run", "task": "ALPHA change it", "write": true});
+    let provider = ScriptedProvider::start(vec![
+        Turn::call("start", "subagent", &task.to_string()),
+        child(edit("first", "one", "two")),
+        child(mark("second")),
+        child(Turn::text("changed")),
+        child(Turn::text("nothing checks it")),
+        Turn::text("done"),
+        Turn::text("nothing checks it"),
+    ]);
+    // An edit in the project is not asked about by itself.
+    let rule = "[[permission.rules]]\ntool = \"edit_file\"\nmatch = \"a.txt\"\n\
+                decision = \"ask\"\n";
+    let mut editor = Editor::start(fixture.root(), &provider, rule);
+    let session = editor.open(&fixture.project());
+    set_mode(&mut editor, 3, &session, "ask");
+    send_prompt(&mut editor, 4, &session);
+    // Until the child's first call is what waits.
+    loop {
+        editor.holds = true;
+        editor.wait_until_asked();
+        if editor.asked.iter().any(|title| title.contains("a.txt")) {
+            break;
+        }
+        editor.answer_held();
+    }
+    let asked = editor.asked.len();
+    set_mode(&mut editor, 5, &session, "full_access");
+    editor.answer_held();
+    let answer = editor.answer_of(4);
+    assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
+    assert_eq!(editor.asked.len(), asked, "{:?}", editor.asked);
+    assert!(fixture.project().join("ran.txt").exists());
+}
+
+#[test]
+fn a_mode_that_allows_less_forgets_what_was_allowed_for_the_session() {
+    let fixture = Fixture::new();
+    // Asked about in this mode, and changes nothing that needs a check.
+    let turn = |id: &str| [shell(id, "make release"), Turn::text("done")];
+    let turns = [turn("one"), turn("two"), turn("three")].concat();
+    let provider = ScriptedProvider::start(turns);
+    let mut editor = Editor::start(fixture.root(), &provider, "");
+    let session = editor.open(&fixture.project());
+    set_mode(&mut editor, 3, &session, "ask");
+    editor.answer = "allow_always";
+    editor.say(4, &session, "go");
+    editor.say(5, &session, "go");
+    assert_eq!(editor.asked.len(), 1, "{:?}", editor.asked);
+    set_mode(&mut editor, 6, &session, "auto");
+    set_mode(&mut editor, 7, &session, "ask");
+    editor.say(8, &session, "go");
+    assert_eq!(editor.asked.len(), 2, "{:?}", editor.asked);
+}
+
 #[test]
 fn an_editor_session_offers_undo_only_where_there_is_something_to_undo_with() {
     let fixture = Fixture::new();

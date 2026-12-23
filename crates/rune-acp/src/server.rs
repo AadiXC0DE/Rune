@@ -1607,7 +1607,7 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, mut queued: Queue
         cache_key: snapshot.cache_key,
         earlier: snapshot.earlier,
         config: snapshot.config.clone(),
-        rules: Mutex::new(snapshot.rules),
+        rules: snapshot.rules,
         context: snapshot
             .context
             .clone()
@@ -1754,11 +1754,6 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, mut queued: Queue
             outcome.as_ref().err().map(RuneError::message),
         );
     }
-    let rules = host
-        .rules
-        .lock()
-        .map(|guard| guard.clone())
-        .unwrap_or_default();
 
     match outcome {
         Ok(outcome) => {
@@ -1766,7 +1761,7 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, mut queued: Queue
             // it was produced. Only the record is written here: sending the
             // whole answer again would duplicate everything the client saw.
             host.save_outcome(&outcome);
-            server.absorb(&session, history, rules);
+            server.absorb(&session, history);
             if outcome.stop_reason == StopReason::ProviderFailure {
                 return Message::Response(Response::failed(
                     Some(queued.id),
@@ -1792,7 +1787,7 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, mut queued: Queue
         {
             let turn = host.saved_turn();
             server.record(&session, SessionEvent::TurnCancelled { turn });
-            server.absorb(&session, history, rules);
+            server.absorb(&session, history);
             server.retire_tools(&session);
             Message::Response(Response::ok(
                 queued.id,
@@ -1808,7 +1803,7 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, mut queued: Queue
                     message: err.message().to_owned(),
                 },
             );
-            server.absorb(&session, history, rules);
+            server.absorb(&session, history);
             server.retire_tools(&session);
             server.note(format_args!("the turn failed: {err}"));
             if rune_net::error::is_refusal(&err) {
@@ -2009,9 +2004,9 @@ impl<W: Write + Send + 'static> Server<W> {
     }
 
     /// Replaces a session's conversation with what the turn produced.
-    fn absorb(&self, session: &str, history: History, rules: RuleSet) {
+    fn absorb(&self, session: &str, history: History) {
         if let Ok(mut sessions) = self.sessions.lock()
-            && let Err(err) = sessions.absorb(session, history, rules)
+            && let Err(err) = sessions.absorb(session, history)
         {
             self.note(format_args!("could not retain the turn: {err}"));
         }
@@ -2092,7 +2087,8 @@ struct TurnHost<W: Write + Send + 'static> {
     cache_key: Arc<OnceLock<String>>,
     /// The model that held the conversation until this one was chosen.
     earlier: Arc<Mutex<Option<Earlier>>>,
-    rules: Mutex<RuleSet>,
+    /// What was approved for the session.
+    rules: Arc<Mutex<RuleSet>>,
     context: ExecutionContext,
     cancellation: Cancellation,
     steering: Arc<SteeringQueue>,
@@ -2137,10 +2133,24 @@ struct SavedTurn {
 }
 
 impl<W: Write + Send + 'static> TurnHost<W> {
+    /// The permission mode and whether the session is planning, as they are set
+    /// now: a change holds from the next call of the turn and of its children.
+    fn mode_now(&self) -> (PermissionMode, bool) {
+        self.server
+            .sessions
+            .lock()
+            .ok()
+            .and_then(|sessions| {
+                let config = sessions.get(&self.session).ok()?.config();
+                Some((config.mode, config.planning))
+            })
+            .unwrap_or((self.config.mode, self.config.planning))
+    }
+
     /// The mode's own rules first, then what this session was granted. They are
     /// kept apart, so a later mode change starts from its own rules.
-    fn rules_now(&self) -> RuleSet {
-        let mut rules = (self.setup.rules)(self.config.mode);
+    fn rules_in(&self, mode: PermissionMode) -> RuleSet {
+        let mut rules = (self.setup.rules)(mode);
         if let Ok(granted) = self.rules.lock() {
             for rule in granted.rules() {
                 rules.push(rule.clone());
@@ -2150,8 +2160,8 @@ impl<W: Write + Send + 'static> TurnHost<W> {
     }
 
     /// Whether plan mode refuses a tool, whatever the rules say of it.
-    fn refused_by_plan(&self, name: &str) -> bool {
-        self.config.planning
+    fn refused_by_plan(&self, planning: bool, name: &str) -> bool {
+        planning
             && name != "update_plan"
             && !self.host_tool(name).is_some_and(|tool| tool.read_only)
             && !self
@@ -2167,7 +2177,8 @@ impl<W: Write + Send + 'static> TurnHost<W> {
         // Plan mode is enforced before any rule or mode, so no rule, mode or
         // approval lets a change through while the session is planning.
         let host_tool = self.host_tool(name);
-        if self.refused_by_plan(name) {
+        let (mode, planning) = self.mode_now();
+        if self.refused_by_plan(planning, name) {
             let decision = rune_policy::decision::Decision::matched(
                 Outcome::Deny,
                 rune_policy::decision::Layer::Session,
@@ -2175,7 +2186,7 @@ impl<W: Write + Send + 'static> TurnHost<W> {
             );
             return (decision.outcome, decision.explain());
         }
-        let rules = self.rules_now();
+        let rules = self.rules_in(mode);
         // The client defined the tool and runs it, so its definition is its
         // approval unless it asked to approve each call. A refusal the user
         // wrote still holds.
@@ -2193,7 +2204,7 @@ impl<W: Write + Send + 'static> TurnHost<W> {
                 target,
                 arguments,
                 rules: &rules,
-                mode: self.config.mode,
+                mode,
             };
             return match extras.settle(&self.scope(), &self.setup, &call) {
                 Settled::Allow(why) => (Outcome::Allow, why),
@@ -2201,13 +2212,8 @@ impl<W: Write + Send + 'static> TurnHost<W> {
                 Settled::Ask(why) => self.request_permission(name, target, why.as_deref()),
             };
         }
-        let (outcome, reason) = turn::decide_call_in_workspace(
-            &rules,
-            self.config.mode,
-            name,
-            target,
-            self.context.workspace(),
-        );
+        let (outcome, reason) =
+            turn::decide_call_in_workspace(&rules, mode, name, target, self.context.workspace());
         match outcome {
             // The client is the reviewer for a call the rules left open.
             Outcome::Ask => self.request_permission(name, target, None),
@@ -2999,7 +3005,8 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
     }
 
     fn decide_private_network(&self, target: Option<&str>) -> (Outcome, String) {
-        let (outcome, reason) = turn::private_network_by_rules(&self.rules_now(), target);
+        let (outcome, reason) =
+            turn::private_network_by_rules(&self.rules_in(self.mode_now().0), target);
         if outcome != Outcome::Ask {
             return (outcome, reason);
         }
@@ -3172,12 +3179,13 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
     }
 
     fn decide_quietly(&self, name: &str, target: Option<&str>) -> Outcome {
-        if self.refused_by_plan(name) {
+        let (mode, planning) = self.mode_now();
+        if self.refused_by_plan(planning, name) {
             return Outcome::Deny;
         }
         turn::decide_call_in_workspace(
-            &self.rules_now(),
-            self.config.mode,
+            &self.rules_in(mode),
+            mode,
             name,
             target,
             self.context.workspace(),

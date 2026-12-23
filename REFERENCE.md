@@ -2983,7 +2983,9 @@ with the file it is defined in.
 An editor that speaks it sees the session's plan as it changes, the custom
 commands a prompt can start with (`/name`), the change an edit, write or patch
 would make in each permission request, and the modes `ask`, `auto`,
-`full_access` and `plan`; in `plan` only reads and plan updates run.
+`full_access` and `plan`; in `plan` only reads and plan updates run. A mode chosen while
+a turn runs holds from its next call, for its subagents too, and one that allows less
+forgets what was allowed for the session, as `/permissions` does in the terminal.
 
 Each session has what a session in the terminal has in the same folder: the
 settings of that folder and the flags `rune acp` was started with, the tools,

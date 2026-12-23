@@ -599,6 +599,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
   editor. The two parts ran together.
 - An editor that changed to a model of another provider right after an answer could be
   told that a turn was still running.
+- The mode chosen in an editor holds from the next call of the turn that runs, and of its
+  subagents. A turn in `full_access` went on without asking after a switch to `ask`.
 - An editor session opened again under another name of its folder, such as a link or the
   short form of a long name on Windows, sent a changed opening, which cost the provider's
   cache of the whole conversation.

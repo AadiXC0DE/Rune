@@ -63,8 +63,9 @@ impl fmt::Display for Layer {
     }
 }
 
-/// Effective permission mode.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+/// Effective permission mode, from the one that allows least to the one that
+/// allows most.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionMode {
     /// Prompt before unresolved sensitive calls.
