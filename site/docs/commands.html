@@ -120,7 +120,7 @@
 <tr><td><code>--json</code></td><td>Print one JSON object with every run and the summary.</td></tr>
 </tbody>
 </table></div>
-<h3><code>rune connect [&lt;name&gt; | brave | tavily] [--json]</code></h3>
+<h3><code>rune connect [&lt;name&gt; | brave | tavily] [--url &lt;url&gt;] [--plain-http] [--json]</code></h3>
 <p>Connect a model provider, choosing from a list</p>
 <ul>
   <li><code>login</code>: Same as <code>rune connect</code>; connects a provider, choosing from a list when no name is given.</li>
@@ -130,6 +130,8 @@
 <div class="table"><table>
 <thead><tr><th>Flag</th><th>Description</th></tr></thead>
 <tbody>
+<tr><td><code>--url &lt;url&gt;</code></td><td>Address of the server, with its version path, as in http://127.0.0.1:8000/v1.</td></tr>
+<tr><td><code>--plain-http</code></td><td>Accept an http:// address on your own network. Your key and your code are then sent unencrypted.</td></tr>
 <tr><td><code>--json</code></td><td>Emit JSON.</td></tr>
 </tbody>
 </table></div>
@@ -149,7 +151,7 @@
 <tr><td><code>--json</code></td><td>Emit JSON.</td></tr>
 </tbody>
 </table></div>
-<h3><code>rune session &lt;last|id&gt; [--search &lt;text&gt; | --record &lt;id|all&gt;] [--json] | rune session --id &lt;id&gt; [--search &lt;text&gt; | --record &lt;id|all&gt;] [--json] | rune session export &lt;last|id&gt; [--html [path]] | rune session export --id &lt;id&gt; [--html [path]] | rune session fork &lt;last|id&gt; --at &lt;seq&gt; [--json] | rune session fork --id &lt;id&gt; --at &lt;seq&gt; [--json] | rune session migrate &lt;id&gt; | rune session recover &lt;id&gt; | rune session restore &lt;last|id&gt; --turn &lt;n&gt; [--dry-run] [--force] [--json] | rune session delete &lt;id&gt; [--dry-run] [--json]</code></h3>
+<h3><code>rune session &lt;last|id&gt; [--search &lt;text&gt; | --record &lt;id|all&gt;] [--json] | rune session --id &lt;id&gt; [--search &lt;text&gt; | --record &lt;id|all&gt;] [--json] | rune session export &lt;last|id&gt; [--html [path]] | rune session export --id &lt;id&gt; [--html [path]] | rune session fork &lt;last|id&gt; --at &lt;seq&gt; [--json] | rune session fork --id &lt;id&gt; --at &lt;seq&gt; [--json] | rune session migrate &lt;id&gt; | rune session recover &lt;id&gt; | rune session restore &lt;last|id&gt; (--turn &lt;n&gt; | --checkpoint &lt;id&gt;) [--dry-run] [--force] [--json] | rune session delete &lt;id&gt; [--dry-run] [--json]</code></h3>
 <p>Inspect, search, export, fork, migrate, recover, or delete one session</p>
 <div class="table"><table>
 <thead><tr><th>Flag</th><th>Description</th></tr></thead>
@@ -159,6 +161,7 @@
 <tr><td><code>--search &lt;text&gt;</code></td><td>Search saved message, tool, and summary records, including compacted context, by a case-insensitive literal fragment. Return original records and sequence positions.</td></tr>
 <tr><td><code>--allow-large</code></td><td>Permit migrating an oversized session.</td></tr>
 <tr><td><code>--turn &lt;n&gt;</code></td><td>Restore the workspace to its state before this turn.</td></tr>
+<tr><td><code>--checkpoint &lt;id&gt;</code></td><td>Restore the workspace to this checkpoint, by the id a run printed when it took it.</td></tr>
 <tr><td><code>--dry-run</code></td><td>List the files a restore would change, or the session a delete would remove, and change nothing.</td></tr>
 <tr><td><code>--force</code></td><td>Restore even when files changed outside the session since its last checkpoint.</td></tr>
 <tr><td><code>--record &lt;id|all&gt;</code></td><td>Retrieve exact original messages archived by manual compaction. IDs are stable within the session; all lists every archived record.</td></tr>
