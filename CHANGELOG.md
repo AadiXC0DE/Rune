@@ -621,6 +621,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - `rune permissions --explain` and `rune mcp check --json` show Windows paths without the
   `\\?\` prefix, and the hint for a session of another folder names no `&&`, which Windows
   PowerShell does not have.
+- A test file that the model names with backslashes, such as `tests\parser.rs`, counts as
+  one in the result of a turn and in the notice about rewritten tests.
 - The Windows install script adds its directory to the user's `PATH` and to
   the PowerShell session that ran it, so `rune` works straight away; it used to
   print a command for you to run. `RUNE_NO_MODIFY_PATH=1` keeps the old

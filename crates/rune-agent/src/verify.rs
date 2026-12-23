@@ -224,8 +224,20 @@ pub fn changed_paths(call: &CallResult) -> Vec<String> {
     named_paths(&call.call)
 }
 
-/// The paths a call to an edit tool names.
+/// The paths a call to an edit tool names, with `/` between their parts, as the
+/// comparison after a command has them. Elsewhere than on Windows `\` is a
+/// letter of a name like any other.
 pub(crate) fn named_paths(call: &PreparedCall) -> Vec<String> {
+    let mut paths = paths_as_named(call);
+    if cfg!(windows) {
+        for path in &mut paths {
+            *path = path.replace('\\', "/");
+        }
+    }
+    paths
+}
+
+fn paths_as_named(call: &PreparedCall) -> Vec<String> {
     let Ok(arguments) = serde_json::from_str::<serde_json::Value>(&call.arguments) else {
         return Vec::new();
     };
@@ -881,6 +893,21 @@ mod tests {
         let calls = [edit("tests/test_parse.py")];
         assert!(summarize(&calls, false).tests_modified);
         assert!(!summarize(&[edit("src/latest.rs")], false).tests_modified);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_path_with_backslashes_is_the_same_file() {
+        let summary = summarize(&[edit(r"tests\parser.rs"), edit("tests/parser.rs")], false);
+        assert_eq!(summary.changed_files, ["tests/parser.rs"]);
+        assert!(summary.tests_modified);
+        assert!(summarize(&[edit(r"C:\work\tests\parser.rs")], false).tests_modified);
+        let rewrite = call(
+            "edit_file",
+            &serde_json::json!({"path": r"tests\parser.rs", "old_string": "a", "new_string": "b"}),
+            ToolOutput::success("edited"),
+        );
+        assert_eq!(rewritten_tests(&[rewrite]), ["tests/parser.rs"]);
     }
 
     #[test]
