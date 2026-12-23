@@ -12,7 +12,7 @@ service. Everything below happens because you configured it or because a model t
 | `lite.duckduckgo.com` | The model calls `web_search` and there is no search key | The search query | `web_tools = false`, `RUNE_WEB_TOOLS=false`, or offline |
 | `api.search.brave.com` or `api.tavily.com` | The model calls `web_search` and you gave a key for that service; `rune connect brave` or `rune connect tavily` | The search query, the domains to keep or leave out, your key | `rune auth logout brave` or `tavily`, unset its variable, or as above |
 | The URL the model names | The model calls `web_fetch`, after you approve its domain | A GET request for that URL | `web_tools = false`, `RUNE_WEB_TOOLS=false`, or offline |
-| `api.github.com`, `github.com` | Interactive sessions, at most once a day; `rune upgrade` | A GET request with Rune's version in the user agent | `auto_upgrade = "off"`, `RUNE_AUTO_UPGRADE=off`, or offline |
+| `api.github.com`, `github.com` | Interactive sessions, at most once a day; `rune upgrade`; `rune doctor` | A GET request with Rune's version in the user agent | `auto_upgrade = "off"` or `RUNE_AUTO_UPGRADE=off` for the daily check; offline for all of them |
 | `models.dev` | No cached catalog, or the cache is a day old | A GET request for the public catalog | `model_catalog = false`, offline, or a provider the catalog does not describe |
 | MCP servers you configured | Starting, checking or calling an approved server | Tool calls and their arguments, and the server's credentials | Disable or remove the server; offline skips remote servers |
 | GitHub, through its own `gh` tool | You run `rune review --pr <number>` | What `gh pr view` and `gh pr diff` ask for, with the account `gh` is signed in to | Review a branch with `--branch`; refused offline |
@@ -67,7 +67,8 @@ endpoint:
 - Each turn of a session, `rune ask`, `rune rpc` and `rune acp`.
 - Helper requests: subagents, conversation compaction, the reviewing model in `auto` mode
   (`review_model`) and image analysis (`vision_model`).
-- `rune models`, `rune connect` and the first start, which ask the endpoint for its model list.
+- `rune models`, `rune connect`, `rune doctor` and the first start, which ask the endpoint for its
+  model list.
   No provider is contacted before you pick it. To know which local model servers are running, the
   first start opens a connection to their usual loopback ports and closes it without sending
   anything.
@@ -111,11 +112,10 @@ in sessions started within a day of it.
 With a key for Brave Search or Tavily, from `rune connect brave`, `rune connect tavily`,
 `BRAVE_API_KEY` or `TAVILY_API_KEY`, the query goes to that service instead and the search page is
 not contacted. The key is sent in a request header. Connecting makes one search to check the key.
-`rune review --pr` names `cli.github.com` as the page to install `gh` from when it is missing. Rune does
-not open it.
 
 `rune connect` names `api-dashboard.search.brave.com` and `app.tavily.com` as the pages where you make
-a key; Rune never contacts them.
+a key, and `rune review --pr` names `cli.github.com` as the page to install `gh` from. Rune opens
+none of them.
 
 A project file cannot turn the web tools on or off; only your user configuration can.
 
@@ -141,10 +141,11 @@ release is named once. With `auto_upgrade = "install"`, the session downloads it
 when it ends (GitHub serves the files from its download hosts under `githubusercontent.com`),
 checks it against the release's `SHA256SUMS`, and replaces the binary.
 
-`rune upgrade` and `rune upgrade --check` make the same requests when you run them. `rune ask`,
+`rune upgrade`, `rune upgrade --check` and `rune doctor` ask for the latest release when you run
+them, whatever `auto_upgrade` says; `rune --offline doctor` does not. `rune ask`,
 `rune rpc`, `rune acp` and the libraries never check.
 
-Turn it off with `auto_upgrade = "off"` (or `false`) in the user configuration,
+Turn the daily check off with `auto_upgrade = "off"` (or `false`) in the user configuration,
 `RUNE_AUTO_UPGRADE=off`, or offline mode. Offline, `rune upgrade` refuses to download a
 release.
 
@@ -168,8 +169,8 @@ fetches the catalog. Offline mode skips every catalog download and uses only the
 
 ## MCP servers
 
-Rune connects only to the MCP servers declared in your configuration or in a project's `.mcp.json`,
-and a project's servers only after you approve the project. A disabled server is never contacted.
+Rune connects only to the MCP servers declared in your configuration, in a project's `.mcp.json` or
+by the editor that runs it, and to a project's servers only after you approve the project. A disabled server is never contacted.
 
 - A local server (stdio) is a program Rune starts on this machine. What it contacts is up to that
   program.
@@ -225,7 +226,7 @@ restriction.
 
 ## Commands the model runs
 
-Sandboxed commands (macOS and Linux) have no network access unless you allow it with `--network`,
+Sandboxed commands have no network access unless you allow it with `--network`,
 `RUNE_NETWORK=1`, `shell_network = true` or `/network on`. Permission modes never grant it. When
 network access is allowed, or a command runs without a sandbox, it can reach whatever it chooses;
 those connections are the command's, not Rune's.
