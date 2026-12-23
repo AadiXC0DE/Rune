@@ -115,6 +115,14 @@ jobs:
           "$python" -m unittest discover -s bench -p 'test_nomodel.py'
           "$python" -m unittest discover -s bench/soak -p 'test_*.py'
 
+      # The wall around an agent under test is what keeps a key from it, so a
+      # runner that has no wall fails here instead of skipping its tests.
+      - name: Test the benchmark kit and its wall
+        env:
+          RUNE_BENCH_REQUIRED: '1'
+          RUNE_BINARY: target/debug/rune
+        run: python3 -m unittest discover -s bench/kit -p 'test_*.py'
+
       # A pull request reads this one; what it would save itself nobody reads.
       - name: Save the build cache
         if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
