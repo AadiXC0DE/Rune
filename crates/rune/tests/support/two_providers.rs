@@ -103,3 +103,58 @@ impl Home {
             .concat()
     }
 }
+
+/// A session of such a profile in a console, for what needs keys.
+#[cfg(windows)]
+pub struct Keys(crate::support::conpty::ConPty);
+
+#[cfg(windows)]
+impl Keys {
+    /// Starts it and waits for the prompt.
+    pub fn start(home: &Home) -> Self {
+        let command = home.command();
+        let mut variables: Vec<(String, String)> = command
+            .get_envs()
+            .filter_map(|(name, value)| {
+                Some((name.to_str()?.to_owned(), value?.to_str()?.to_owned()))
+            })
+            .collect();
+        for name in ["SystemRoot", "PATH"] {
+            variables.push((name.to_owned(), std::env::var(name).unwrap_or_default()));
+        }
+        let variables: Vec<(&str, &str)> = variables
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        let console = crate::support::conpty::ConPty::spawn(
+            &[env!("CARGO_BIN_EXE_rune")],
+            &variables,
+            &home.root.path().join("project"),
+            110,
+            36,
+        )
+        .expect("the console starts");
+        let mut keys = Self(console);
+        keys.see("session ");
+        keys
+    }
+
+    /// Waits until the screen shows this.
+    pub fn see(&mut self, what: &str) {
+        self.0
+            .wait_for(what, std::time::Duration::from_secs(30))
+            .unwrap_or_else(|message| panic!("{message}"));
+    }
+
+    pub fn press(&mut self, keys: &str) {
+        self.0.write(keys.as_bytes()).expect("typed");
+    }
+
+    /// Types a line, then Enter once the keys no longer look like a paste.
+    pub fn submit(&mut self, line: &str) {
+        self.press(line);
+        self.see(&format!("> {line}"));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        self.press("\r");
+    }
+}

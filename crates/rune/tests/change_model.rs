@@ -327,3 +327,60 @@ fn an_editor_prices_a_summary_at_the_provider_that_wrote_it() {
     assert_eq!((provider, model), (json!("first"), json!("large")));
     assert!((cost - 0.301).abs() < 1e-9, "{cost}");
 }
+
+/// Asking while the session goes on needs keys.
+#[cfg(windows)]
+#[test]
+fn an_answer_on_the_side_counts_where_it_was_given() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let usage = || json!({"prompt_tokens": 1_000, "completion_tokens": 0});
+    let moved = Arc::new(AtomicBool::new(false));
+    let there = Arc::clone(&moved);
+    let first = RouteServer::start(move |asked| {
+        // Answered only once the other provider had a message.
+        while asked.body.contains("<side_question>") && !there.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Reply::chat(&["FROM THE FIRST"], &usage())
+    });
+    let second = RouteServer::start(move |asked| {
+        if asked.path == "/v1/chat/completions" {
+            moved.store(true, Ordering::SeqCst);
+        }
+        Reply::chat(&["FROM THE SECOND"], &usage())
+    });
+    let home = Home::new(&first, &second, "auto_upgrade = false");
+    let mut console = two_providers::Keys::start(&home);
+    console.submit("/btw what is this?");
+    console.see("asking on the side");
+    console.submit("/model small");
+    console.see("model set to small on second");
+    console.submit("go on");
+    console.see("FROM THE SECOND");
+    console.see("FROM THE FIRST");
+    let output = home
+        .command()
+        .args(["usage", "export"])
+        .output()
+        .expect("usage");
+    let mut counted: Vec<(String, String, String)> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("record"))
+        .map(|record| {
+            let text = |name: &str| record[name].as_str().unwrap_or_default().to_owned();
+            (text("provider"), text("model"), text("total_cost"))
+        })
+        .collect();
+    counted.sort();
+    // A thousand tokens at ten dollars a million, and at one.
+    let expected = [
+        ("first", "large", "0.010000"),
+        ("second", "small", "0.001000"),
+    ];
+    assert_eq!(
+        counted,
+        expected.map(|(a, b, c)| (a.to_owned(), b.to_owned(), c.to_owned()))
+    );
+}

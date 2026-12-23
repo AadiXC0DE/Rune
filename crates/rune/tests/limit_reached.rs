@@ -267,50 +267,17 @@ fn an_editor_is_pointed_at_its_model_list() {
 #[cfg(windows)]
 #[test]
 fn the_list_opens_on_the_other_provider_and_only_a_yes_sends() {
-    use std::time::Duration;
-    use support::conpty::ConPty;
-
-    const WAIT: Duration = Duration::from_secs(20);
     let (first, second) = (limited(), answering());
     let home = Home::new(&first, &second, "auto_upgrade = false");
-    let command = home.command();
-    let variables: Vec<(String, String)> = command
-        .get_envs()
-        .filter_map(|(name, value)| Some((name.to_str()?.to_owned(), value?.to_str()?.to_owned())))
-        .chain(
-            ["SystemRoot", "PATH"]
-                .map(|name| (name.to_owned(), std::env::var(name).unwrap_or_default())),
-        )
-        .collect();
-    let variables: Vec<(&str, &str)> = variables
-        .iter()
-        .map(|(name, value)| (name.as_str(), value.as_str()))
-        .collect();
-    let mut console = ConPty::spawn(
-        &[env!("CARGO_BIN_EXE_rune")],
-        &variables,
-        &home.root.path().join("project"),
-        110,
-        36,
-    )
-    .expect("the console starts");
-    let see = |console: &mut ConPty, what: &str| {
-        console
-            .wait_for(what, WAIT)
-            .unwrap_or_else(|message| panic!("{message}"))
-    };
-    see(&mut console, "session ");
-    console.write(b"read the file").expect("type");
-    see(&mut console, "> read the file");
-    std::thread::sleep(Duration::from_millis(300));
-    console.write(b"\r").expect("enter");
+    let mut console = two_providers::Keys::start(&home);
+    console.submit("read the file");
     // The model of the other provider is under the highlight, not the current.
-    see(&mut console, "> small");
-    console.write(b"\r").expect("enter");
-    see(&mut console, "send the same message to small on second?");
+    console.see("> small");
+    console.press("\r");
+    console.see("send the same message to small on second?");
     assert!(chats(&second).is_empty(), "sent before the answer");
-    console.write(b"y").expect("yes");
-    see(&mut console, "FROM THE SECOND");
+    console.press("y");
+    console.see("FROM THE SECOND");
     let (refused, there) = (chats(&first), chats(&second));
     assert_eq!((refused.len(), there.len()), (2, 1));
     assert_eq!(conversation(&refused[1]), conversation(&there[0]));

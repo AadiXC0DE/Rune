@@ -55,6 +55,8 @@ impl Asides {
 /// What came of a question.
 pub(super) struct Answer {
     question: String,
+    /// The provider that was asked: the session may have moved on since.
+    provider: rune_core::config::Provider,
     model: String,
     usage: Usage,
     text: Result<String>,
@@ -63,6 +65,7 @@ pub(super) struct Answer {
 /// A question ready to be sent, holding nothing of the session.
 pub(super) struct Aside {
     question: String,
+    provider: rune_core::config::Provider,
     plan: RequestPlan,
     endpoint: Endpoint,
     dialect: Box<dyn Provider>,
@@ -126,6 +129,7 @@ pub(super) fn prepare(
     }
     Ok(Aside {
         question: question.to_owned(),
+        provider: host.permission_settings.provider.clone(),
         plan,
         endpoint: lock_value(&host.endpoint).clone(),
         dialect: Box::new(crate::attachments::SharedImages {
@@ -162,6 +166,7 @@ impl Aside {
         };
         Answer {
             question: self.question,
+            provider: self.provider,
             model: self.plan.model,
             usage: outcome.map_or(reported, |outcome| outcome.usage),
             text,
@@ -185,7 +190,8 @@ impl SessionHost {
     /// Counts what an answer cost and returns the entries that show it.
     pub(super) fn aside_entries(&self, answer: Answer) -> Vec<Entry> {
         if !answer.usage.is_empty() {
-            self.charge(HelperKind::Main, &answer.model, &answer.usage, 1);
+            let (provider, model) = (&answer.provider, &answer.model);
+            self.charge_at(provider, HelperKind::Main, model, &answer.usage, 1);
         }
         let shown = match answer.text {
             Ok(text) => Entry::assistant(transcript::sanitize(&text)),
