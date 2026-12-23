@@ -79,11 +79,11 @@ mod targets {
     /// more raises them and says here what the bytes are for.
     pub const SESSIONS: &[Session] = &[
         // Includes the 836 bytes of the web tools, offered by default, in each
-        // of the four requests.
+        // of the four requests, and 75 for what a subagent can be asked.
         Session {
             name: "fix_one_file",
-            first_bytes: 9_636,
-            total_bytes: 40_485,
+            first_bytes: 9_711,
+            total_bytes: 40_785,
             requests: 4,
             prefix_breaks: 0,
         },
@@ -91,8 +91,8 @@ mod targets {
         // what an ordinary small task sends.
         Session {
             name: "ten_steps",
-            first_bytes: 9_673,
-            total_bytes: 114_120,
+            first_bytes: 9_748,
+            total_bytes: 114_870,
             requests: 10,
             prefix_breaks: 0,
         },

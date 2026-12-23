@@ -249,19 +249,24 @@ impl Tool for Registered {
     fn name(&self) -> &'static str {
         "subagent"
     }
+    /// Says what the fields mean as well: once here takes less of the first
+    /// request than a description beside each.
     fn description(&self) -> &'static str {
-        "Run a child task and return its result. It only reads unless write is true."
+        "Run a child task and return its result. It only reads; write: edit files in a copy, \
+         brought back when done. continue: earlier child, e.g. child-1. background: return now, \
+         the result follows. agent: profile or role."
     }
     fn input_schema(&self) -> serde_json::Value {
         let mut schema = self.0.tool.input_schema();
         schema["properties"]["action"]["enum"] = serde_json::json!(["run"]);
-        if let Some(action) = schema["properties"]["action"].as_object_mut() {
-            action.remove("description");
-        }
         if let Some(properties) = schema["properties"].as_object_mut() {
             properties.remove("message");
-            properties["agent"]["description"] = serde_json::json!("Agent profile or role.");
-            properties["task"]["description"] = serde_json::json!("What the child should do.");
+            for property in properties
+                .values_mut()
+                .filter_map(|value| value.as_object_mut())
+            {
+                property.remove("description");
+            }
         }
         schema
     }
