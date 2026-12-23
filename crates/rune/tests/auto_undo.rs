@@ -400,3 +400,79 @@ fn a_checkpoint_id_that_names_none_is_refused() {
     }
     assert_eq!(project.read("tracked.bin"), None);
 }
+
+#[test]
+fn undo_keeps_what_git_ignores_after_a_turn_that_changed_the_rules() {
+    let project = Project::new();
+    std::fs::write(project.path(".gitignore"), "secret.env\ndata/\n").expect("file");
+    std::fs::create_dir_all(project.path("data/deep")).expect("folder");
+    std::fs::write(project.path("data/deep/app.db"), "rows\n").expect("file");
+    let run = project.ask(
+        &["echo target/ > .gitignore && echo made > made.txt"],
+        &["--checkpoints"],
+    );
+    assert_eq!(
+        project.read(".gitignore").as_deref(),
+        Some(
+            &b"target/
+"[..]
+        ),
+        "{}",
+        run.result("c0")
+    );
+
+    let kept = |shown: &str, verb: &str| {
+        for name in ["secret.env", "data/deep/app.db"] {
+            let line = format!("{verb} {name} as it is, since git ignores it there");
+            assert!(shown.contains(&line), "{shown}");
+        }
+    };
+    let preview = project.restore(&["--turn", "1", "--dry-run"]);
+    kept(&preview, "keep");
+    let shown = project.restore(&["--turn", "1"]);
+    kept(&shown, "kept");
+    assert!(shown.contains("deleted made.txt"), "{shown}");
+    assert_eq!(project.read("made.txt"), None);
+    assert_eq!(project.read("secret.env").as_deref(), Some(&b"KEY=1\n"[..]));
+    let data = "data/deep/app.db";
+    assert_eq!(project.read(data).as_deref(), Some(&b"rows\n"[..]));
+    let rules = project.read(".gitignore").expect("the rules");
+    assert_eq!(rules, b"secret.env\ndata/\n");
+}
+
+#[test]
+fn undo_and_redo_leave_an_ignored_file_that_changed_in_between() {
+    let project = Project::new();
+    let rules = r#"{"action":"run","command":"echo target/ > .gitignore"}"#;
+    let turns = vec![
+        Turn::call("rules", "shell", rules),
+        Turn::text("done"),
+        Turn::text("nothing checks it"),
+    ];
+    let run = project.run(
+        turns,
+        &["--accessible"],
+        "drop the rules
+/undo
+",
+    );
+    let shown = String::from_utf8_lossy(&run.output.stdout).into_owned();
+    assert!(shown.contains("restored .gitignore"), "{shown}");
+    assert!(shown.contains("kept secret.env as it is"), "{shown}");
+    let secret = project.path("secret.env");
+    assert_eq!(project.read("secret.env").as_deref(), Some(&b"KEY=1\n"[..]));
+    // Undone, it is ignored again, so no checkpoint has what is written now.
+    std::fs::write(&secret, "KEY=2\n").expect("file");
+    let resume = ["--accessible", "resume", "last"];
+    let run = project.run(Vec::new(), &resume, "/redo\n");
+    let shown = String::from_utf8_lossy(&run.output.stdout).into_owned();
+    let rules = project.read(".gitignore").expect("the rules");
+    assert_eq!(
+        rules,
+        b"target/
+",
+        "{shown}"
+    );
+    assert_eq!(project.read("secret.env").as_deref(), Some(&b"KEY=2\n"[..]));
+    assert!(shown.contains("kept secret.env as it is"), "{shown}");
+}

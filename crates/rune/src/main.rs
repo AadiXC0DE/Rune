@@ -2133,6 +2133,7 @@ fn run_session_restore(
                 let action = match change.kind {
                     ChangeKind::Added => "delete",
                     ChangeKind::Modified | ChangeKind::Deleted => "restore",
+                    ChangeKind::Kept => "keep",
                 };
                 let mut listed = serde_json::json!({
                     "path": change.path,
@@ -2140,6 +2141,7 @@ fn run_session_restore(
                         ChangeKind::Added => "added",
                         ChangeKind::Modified => "modified",
                         ChangeKind::Deleted => "deleted",
+                        ChangeKind::Kept => "ignored",
                     },
                     "added": change.added,
                     "removed": change.removed,

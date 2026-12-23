@@ -3,7 +3,7 @@
 //! The shadow directory lives under the state root and has its own index, so
 //! the workspace's repository, index, refs and hooks are never read or written.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
@@ -63,6 +63,8 @@ pub enum ChangeKind {
     Added,
     Modified,
     Deleted,
+    /// Left as it is by a restore, since no checkpoint could bring it back.
+    Kept,
 }
 
 impl FileChange {
@@ -75,6 +77,7 @@ impl FileChange {
                 ChangeKind::Added => ChangeKind::Deleted,
                 ChangeKind::Modified => ChangeKind::Modified,
                 ChangeKind::Deleted => ChangeKind::Added,
+                ChangeKind::Kept => ChangeKind::Kept,
             },
             added: self.removed,
             removed: self.added,
@@ -87,6 +90,7 @@ impl FileChange {
             ChangeKind::Added => 'A',
             ChangeKind::Modified => 'M',
             ChangeKind::Deleted => 'D',
+            ChangeKind::Kept => return self.undo_line(true),
         };
         match (self.kind, self.added, self.removed) {
             (ChangeKind::Deleted, _, _) | (_, None, _) | (_, _, None) => {
@@ -102,11 +106,16 @@ impl FileChange {
 impl FileChange {
     /// What undoing this change does to the file, or did when `done`:
     /// `delete {path}` for one the change created, `restore {path}` with the
-    /// lines that come back and go for any other.
+    /// lines that come back and go for any other. One that stays says why.
     #[must_use]
     pub fn undo_line(&self, done: bool) -> String {
         let past = if done { "d" } else { "" };
         match (self.kind, self.added, self.removed) {
+            (ChangeKind::Kept, _, _) => format!(
+                "{} {} as it is, since git ignores it there",
+                if done { "kept" } else { "keep" },
+                self.path
+            ),
             (ChangeKind::Added, _, _) => format!("delete{past} {}", self.path),
             (_, Some(added), Some(removed)) => {
                 format!("restore{past} {} +{removed} -{added}", self.path)
@@ -416,13 +425,110 @@ impl Shadow {
         Ok(changes)
     }
 
+    /// What making the working tree match `target` does to each file that differs
+    /// from `current`, the tree it has now.
+    ///
+    /// A file git ignores is in a tree only while the rules said otherwise, and
+    /// none has what it holds now. So one the rules of `target` ignore is not
+    /// deleted, and one that is there although `current` lacks it is not written
+    /// over: both are [`ChangeKind::Kept`].
+    pub fn restoring(&self, current: &str, target: &str) -> Result<Vec<FileChange>> {
+        let mut changes = self.diff(current, target)?;
+        let gone = |changes: &[FileChange]| -> Vec<String> {
+            changes
+                .iter()
+                .filter(|change| change.kind == ChangeKind::Deleted)
+                .map(|change| change.path.clone())
+                .collect()
+        };
+        let ignored = self.ignored_by(target, &gone(&changes))?;
+        let keep = |change: &mut FileChange| {
+            (change.kind, change.added, change.removed) = (ChangeKind::Kept, None, None);
+        };
+        for change in &mut changes {
+            if change.kind == ChangeKind::Deleted && ignored.contains(&change.path) {
+                keep(change);
+            }
+        }
+        // A name that only changes its case is there until the old one is deleted.
+        let gone: HashSet<String> = gone(&changes)
+            .iter()
+            .map(|path| path.to_lowercase())
+            .collect();
+        for change in &mut changes {
+            if change.kind == ChangeKind::Added
+                && !gone.contains(&change.path.to_lowercase())
+                && std::fs::symlink_metadata(self.workspace.join(&change.path))
+                    .is_ok_and(|meta| !meta.is_dir())
+            {
+                keep(change);
+            }
+        }
+        Ok(changes)
+    }
+
+    /// Which of `paths` the ignore rules of a tree cover. Nothing in the workspace
+    /// is read or written: the rules are laid out in a folder of the store.
+    fn ignored_by(&self, tree: &str, paths: &[String]) -> Result<HashSet<String>> {
+        if paths.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let folder = self
+            .git_dir
+            .join(format!("rune-rules-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        paths::create_dir_private(&folder)?;
+        let ignored = self.ignored_under(&folder, tree, paths);
+        let _ = std::fs::remove_dir_all(&folder);
+        ignored
+    }
+
+    fn ignored_under(
+        &self,
+        folder: &Utf8Path,
+        tree: &str,
+        paths: &[String],
+    ) -> Result<HashSet<String>> {
+        let listed = self.list(tree)?;
+        let rules = stored(&listed)
+            .filter(|(path, stored)| {
+                stored.mode.starts_with("100")
+                    && Utf8Path::new(path).file_name() == Some(".gitignore")
+                    && self.check_safe(path).is_ok()
+            })
+            .collect();
+        self.read_files(rules, &mut |path, _, content| {
+            let path = folder.join(path);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            Ok(std::fs::write(path, content)?)
+        })?;
+        let work_tree = format!("--work-tree={folder}");
+        let answer = self.snapshot_git_with(
+            &[&work_tree, "check-ignore", "--no-index", "-z", "--stdin"],
+            None,
+            Some(&|process| Ok(process.write(&separated(paths), DEFAULT_DEADLINE)?)),
+            DEFAULT_DEADLINE,
+        );
+        match answer {
+            Ok(ignored) => Ok(ignored
+                .split(|byte| *byte == 0)
+                .map(|path| String::from_utf8_lossy(path).into_owned())
+                .collect()),
+            // How it says that there are none.
+            Err(failure) if failure.exit == Some(1) => Ok(HashSet::new()),
+            Err(failure) => Err(failure.error),
+        }
+    }
+
     /// Makes the working tree match `target`, touching only paths that differ from
-    /// `current`. Returns the changes applied.
+    /// `current`. Returns the changes applied, and what was [kept](Self::restoring).
     ///
     /// Every path is checked before anything is written, so an unsafe entry
     /// leaves the workspace as it was.
     pub fn restore(&self, current: &str, target: &str) -> Result<Vec<FileChange>> {
-        let changes = self.diff(current, target)?;
+        let changes = self.restoring(current, target)?;
         for change in &changes {
             self.check_safe(&change.path)?;
         }
@@ -436,10 +542,26 @@ impl Shadow {
         }
         let written: Vec<&str> = changes
             .iter()
-            .filter(|change| change.kind != ChangeKind::Deleted)
+            .filter(|change| matches!(change.kind, ChangeKind::Added | ChangeKind::Modified))
             .map(|change| change.path.as_str())
             .collect();
         self.write_paths(target, &written)?;
+        let kept: Vec<String> = changes
+            .iter()
+            .filter(|change| change.kind == ChangeKind::Kept)
+            .map(|change| change.path.clone())
+            .collect();
+        if !kept.is_empty() {
+            // The index would carry them into every later snapshot, ignored or not.
+            let _lock = self.lock();
+            self.snapshot_git_with(
+                &["update-index", "--force-remove", "-z", "--stdin"],
+                None,
+                Some(&|process| Ok(process.write(&separated(&kept), DEFAULT_DEADLINE)?)),
+                DEFAULT_DEADLINE,
+            )
+            .map_err(|failure| failure.error)?;
+        }
         Ok(changes)
     }
 
@@ -464,7 +586,7 @@ impl Shadow {
         if files.is_empty() {
             return Ok(None);
         }
-        let wanted: std::collections::HashSet<&str> = files.iter().map(String::as_str).collect();
+        let wanted: HashSet<&str> = files.iter().map(String::as_str).collect();
         let listed = self.git(
             &["ls-tree", "-r", "-z", "--full-tree", tree],
             DEFAULT_DEADLINE,
@@ -548,30 +670,11 @@ impl Shadow {
         if paths.is_empty() {
             return Ok(());
         }
-        let listed = self.git(
-            &["ls-tree", "-r", "-l", "-z", "--full-tree", target],
-            DEFAULT_DEADLINE,
-        )?;
-        let mut held: BTreeMap<&str, Stored<'_>> = BTreeMap::new();
-        for entry in listed.split(|byte| *byte == 0) {
-            // `<mode> <type> <id> <size>\t<path>`, the size padded with spaces.
-            let Some((meta, path)) = std::str::from_utf8(entry)
-                .ok()
-                .and_then(|entry| entry.split_once('\t'))
-            else {
-                continue;
-            };
-            let mut fields = meta.split_ascii_whitespace();
-            if let (Some(mode), Some(_), Some(object), Some(size)) =
-                (fields.next(), fields.next(), fields.next(), fields.next())
-            {
-                let size = size.parse().unwrap_or_default();
-                held.insert(path, Stored { mode, object, size });
-            }
-        }
+        let listed = self.list(target)?;
+        let held: BTreeMap<&str, Stored<'_>> = stored(&listed).collect();
         let mut wanted = Vec::with_capacity(paths.len());
         for path in paths {
-            let stored = held.get(path).ok_or_else(|| {
+            let stored = *held.get(path).ok_or_else(|| {
                 RuneError::new(
                     ErrorCode::Internal,
                     format!("checkpoint has no entry for {path}"),
@@ -582,6 +685,22 @@ impl Shadow {
                 wanted.push((*path, stored));
             }
         }
+        self.read_files(wanted, &mut |path, stored, content| {
+            self.write_path(path, stored.mode, content)
+        })
+    }
+
+    /// Lists every file of a tree, for [`stored`] to read.
+    fn list(&self, tree: &str) -> Result<Vec<u8>> {
+        self.git(
+            &["ls-tree", "-r", "-l", "-z", "--full-tree", tree],
+            DEFAULT_DEADLINE,
+        )
+    }
+
+    /// Hands the content of these files to `each`, with as few gits as their size
+    /// allows.
+    fn read_files(&self, mut wanted: Vec<(&str, Stored<'_>)>, each: &mut Reader<'_>) -> Result<()> {
         while !wanted.is_empty() {
             let mut bytes = 0_usize;
             let fits = wanted
@@ -593,14 +712,14 @@ impl Shadow {
                 .count();
             // One that is too large on its own is still read, by itself.
             let rest = wanted.split_off(fits.clamp(1, wanted.len()));
-            self.write_batch(&wanted)?;
+            self.read_batch(&wanted, each)?;
             wanted = rest;
         }
         Ok(())
     }
 
-    /// Reads these files from the store with one git and writes them.
-    fn write_batch(&self, files: &[(&str, &Stored<'_>)]) -> Result<()> {
+    /// Reads these files from the store with one git.
+    fn read_batch(&self, files: &[(&str, Stored<'_>)], each: &mut Reader<'_>) -> Result<()> {
         let ids: String = files
             .iter()
             .flat_map(|(_, stored)| [stored.object, "\n"])
@@ -638,7 +757,7 @@ impl Shadow {
                         format!("the checkpoint store does not hold {path}"),
                     )
                 })?;
-            self.write_path(path, stored.mode, content)?;
+            each(path, *stored, content)?;
         }
         Ok(())
     }
@@ -916,10 +1035,37 @@ impl Shadow {
 }
 
 /// A file as a snapshot holds it.
+#[derive(Clone, Copy)]
 struct Stored<'a> {
     mode: &'a str,
     object: &'a str,
     size: usize,
+}
+
+/// Is given the path, the entry and the content of each file read from the store.
+type Reader<'a> = dyn FnMut(&str, Stored<'_>, &[u8]) -> Result<()> + 'a;
+
+/// The files in what [`Shadow::list`] returned.
+fn stored(listed: &[u8]) -> impl Iterator<Item = (&str, Stored<'_>)> {
+    listed.split(|byte| *byte == 0).filter_map(|entry| {
+        // `<mode> <type> <id> <size>\t<path>`, the size padded with spaces.
+        let (meta, path) = std::str::from_utf8(entry).ok()?.split_once('\t')?;
+        let mut fields = meta.split_ascii_whitespace();
+        let (mode, _, object, size) = (
+            fields.next()?,
+            fields.next()?,
+            fields.next()?,
+            fields.next()?,
+        );
+        let size = size.parse().unwrap_or_default();
+        Some((path, Stored { mode, object, size }))
+    })
+}
+
+/// Paths as git reads them from its input, a zero byte after each.
+fn separated(paths: &[String]) -> Vec<u8> {
+    let bytes = paths.iter().flat_map(|path| [path.as_bytes(), b"\0"]);
+    bytes.flatten().copied().collect()
 }
 
 /// Most bytes of files read from the store with one git.

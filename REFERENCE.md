@@ -1938,7 +1938,9 @@ changed or deleted. Outside one, what commands change is not tracked.
 `rune session restore --dry-run` says the same, and with
 `--json` gives it as each change's `action`. It goes back to before a turn with
 `--turn <n>`, or to one checkpoint with `--checkpoint <id>`, the id Rune prints when
-it takes one in the middle of a turn.
+it takes one in the middle of a turn. A file git ignores is in no checkpoint. When a
+turn changed the ignore rules, going back keeps what the older rules cover, and the
+list says `keep` for each such file.
 
 A session starts its first checkpoint as it opens. What git tracks is taken over from
 the project's own repository, which is only read: the objects the checkpoint needs are

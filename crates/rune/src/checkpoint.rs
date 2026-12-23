@@ -335,7 +335,7 @@ pub fn restore_to(
     };
     if dry_run {
         return Ok(RestoreReport::Done(as_turn(
-            shadow.diff(&before, &request.target)?,
+            shadow.restoring(&before, &request.target)?,
         )));
     }
     let saved = shadow.commit(session, "before restore", before.clone(), skipped)?;
