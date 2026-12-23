@@ -529,8 +529,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
   made by hand with the usual permissions. That folder is now closed to others
   instead, unless others could write to it. Folders that hold credentials are
   still refused when they are open to anyone else.
-- The state folder is private whoever makes it first. The very first session refused to
-  start when an MCP server was configured, `rune ask --no-save` as the very first command had
+- The state folder is private whoever makes it first. It could be left open to others, and
+  what came next was refused for it. The very first session refused to start when an MCP
+  server was configured, since its cached tools were saved first, `rune ask --no-save` as the very first command had
   the next saved run refused, and of two sessions started at the same moment in a new home
   one could be refused.
 
