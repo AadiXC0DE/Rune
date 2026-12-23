@@ -1946,7 +1946,9 @@ files that cannot be read show a per-file error.
 In a git repository undo goes through the session's checkpoints, which hold what
 commands changed too, and lists each file with what happens to it: `delete` for a
 file the turn created, `restore` with the lines that come back and go for one it
-changed or deleted. Outside one, what commands change is not tracked.
+changed or deleted. Outside one, what commands change is not tracked, and a session
+that `/fork` or `/rewind` starts has nothing to undo yet: `/resume` the earlier one to
+take back what was done there.
 `rune session restore --dry-run` says the same, and with
 `--json` gives it as each change's `action`. It goes back to before a turn with
 `--turn <n>`, or to one checkpoint with `--checkpoint <id>`, the id Rune prints when

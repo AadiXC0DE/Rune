@@ -397,7 +397,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - Undo gave a file only you could read to everyone on the machine, and took a group's
   right to write away. A file comes back with the permissions it had.
 - After `/new`, `/resume` or a rewind, `/undo` could take back what the conversation
-  before it had changed as well. Each conversation now undoes its own turns only.
+  before it had changed as well. Each conversation now undoes its own turns only, in a
+  folder without a git repository too.
 - A conversation opened again, or taken back with `/rewind`, sent the hidden reasoning of
   one provider to the next one you chose, which refused every message. Reasoning now goes
   back to the provider that wrote it and to no other, also from sessions of earlier versions.

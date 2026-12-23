@@ -32,6 +32,12 @@ impl Fixture {
         self.root.path().join("work").join(name)
     }
 
+    fn write(&self, name: &str, text: &str) {
+        let path = self.file(name);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("folder");
+        std::fs::write(path, text).expect("file");
+    }
+
     fn read(&self, name: &str) -> Option<String> {
         std::fs::read_to_string(self.file(name)).ok()
     }
@@ -130,6 +136,68 @@ fn writes(name: &str, text: &str) -> Vec<Turn> {
         Turn::text(&format!("Wrote {name}.")),
         Turn::text("Nothing to run."),
     ]
+}
+
+/// The same for a file that is there already, which takes the call twice.
+fn replaces(name: &str, text: &str) -> Vec<Turn> {
+    let first = writes(name, text)[0].clone();
+    [vec![first], writes(name, text)].concat()
+}
+
+#[test]
+fn undo_leaves_the_files_of_the_conversation_before() {
+    for leave in ["/new", "/fork", "/rewind 1 conversation"] {
+        let fixture = Fixture::new();
+        fixture.write("kept.txt", "zero\n");
+        let turns = [
+            writes("x.txt", "x\n"),
+            replaces("kept.txt", "one\n"),
+            writes("y.txt", "y\n"),
+            replaces("kept.txt", "two\n"),
+        ]
+        .concat();
+        let (shown, _) = fixture.run(
+            &[],
+            turns,
+            &[
+                "make x",
+                "edit",
+                leave,
+                "make y",
+                "edit again",
+                "/undo",
+                "/undo",
+            ],
+        );
+        assert_eq!(fixture.read("y.txt"), None, "{leave}: {shown}");
+        assert_eq!(
+            fixture.read("x.txt").as_deref(),
+            Some("x\n"),
+            "{leave}: {shown}"
+        );
+        assert_eq!(
+            fixture.read("kept.txt").as_deref(),
+            Some("one\n"),
+            "{leave}: {shown}"
+        );
+        assert!(shown.contains("nothing to undo"), "{leave}: {shown}");
+    }
+}
+
+#[test]
+fn undo_in_a_session_opened_again_takes_back_its_own_files() {
+    let fixture = Fixture::new();
+    fixture.run(&[], writes("x.txt", "x\n"), &["make x"]);
+    let first = fixture.sessions()[0].clone();
+    let resume = format!("/resume {first}");
+    // From another session, and what it changes from then on is saved with it.
+    let turns = [writes("y.txt", "y\n"), writes("z.txt", "z\n")].concat();
+    let (shown, _) = fixture.run(&[], turns, &["make y", &resume, "/undo", "make z"]);
+    assert_eq!(fixture.read("x.txt"), None, "{shown}");
+    assert_eq!(fixture.read("y.txt").as_deref(), Some("y\n"), "{shown}");
+    let (shown, _) = fixture.run(&["resume", &first], Vec::new(), &["/undo"]);
+    assert_eq!(fixture.read("z.txt"), None, "{shown}");
+    assert_eq!(fixture.read("y.txt").as_deref(), Some("y\n"), "{shown}");
 }
 
 fn user(text: &str) -> SessionEvent {

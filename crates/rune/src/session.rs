@@ -748,7 +748,7 @@ struct SessionHost {
     checkpoint_notices: Arc<Mutex<Vec<String>>>,
     /// Where edit pre-images are kept on disk when checkpoints are on but the
     /// workspace has no git repository.
-    preimage_dir: Option<Utf8PathBuf>,
+    preimage_dir: Mutex<Option<Utf8PathBuf>>,
     /// Pre-images written to `preimage_dir` so far.
     preimage_count: std::sync::atomic::AtomicUsize,
     /// Whether the session said command changes cannot be undone here.
@@ -2948,7 +2948,7 @@ impl SessionHost {
         // a creation removes the file and an unreadable file is not silently
         // reported as restored.
         let before = std::fs::read(path).ok();
-        if let Some(dir) = &self.preimage_dir {
+        if let Some(dir) = lock_value(&self.preimage_dir).as_deref() {
             let number = self
                 .preimage_count
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
@@ -2967,7 +2967,7 @@ impl SessionHost {
     /// cannot be undone in a session without a repository. Returns whether it
     /// was said now.
     fn note_command_without_repository(&self) -> bool {
-        if self.preimage_dir.is_none()
+        if lock_value(&self.preimage_dir).is_none()
             || self
                 .command_notice_shown
                 .swap(true, std::sync::atomic::Ordering::SeqCst)
@@ -3007,7 +3007,22 @@ impl SessionHost {
             // Its turns are counted anew, so the next one is waited for again.
             self.checkpoint_waited
                 .store(0, std::sync::atomic::Ordering::SeqCst);
+            return;
         }
+        // What the session left behind changed is no longer this one's to undo.
+        let loaded = lock_value(&self.preimage_dir)
+            .as_mut()
+            .map(|dir| {
+                *dir = paths.session_dir(id).join("preimages");
+                load_preimages(dir)
+            })
+            .unwrap_or_default();
+        for notice in loaded.notices {
+            self.checkpoint_notice(notice);
+        }
+        *lock_value(&self.undo) = loaded.undo;
+        self.preimage_count
+            .store(loaded.count, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Restores the workspace to its state before `turn`, or lists what that would change.
@@ -3136,7 +3151,7 @@ impl SessionHost {
             undo.remove(&path);
         }
         // Everything recorded was put back, so the saved pre-images are spent.
-        if let Some(dir) = &self.preimage_dir {
+        if let Some(dir) = lock_value(&self.preimage_dir).as_deref() {
             let _ = std::fs::remove_dir_all(dir);
             self.preimage_count
                 .store(0, std::sync::atomic::Ordering::SeqCst);
@@ -5469,7 +5484,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         checkpoints,
         checkpoint_waited: std::sync::atomic::AtomicU64::new(0),
         checkpoint_notices,
-        preimage_dir,
+        preimage_dir: Mutex::new(preimage_dir),
         preimage_count: std::sync::atomic::AtomicUsize::new(preimage_count),
         command_notice_shown: std::sync::atomic::AtomicBool::new(false),
         hook_notices: Arc::default(),
@@ -24224,7 +24239,7 @@ mod tests {
         std::fs::write(&lost, "gone\n").expect("write");
 
         let mut first = test_host();
-        first.preimage_dir = Some(store.clone());
+        first.preimage_dir = Mutex::new(Some(store.clone()));
         first.remember(&kept);
         first.remember(&created);
         first.remember(&lost);
@@ -24242,7 +24257,7 @@ mod tests {
             vec![format!("undo record for {lost} is missing")]
         );
         let mut second = test_host();
-        second.preimage_dir = Some(store.clone());
+        second.preimage_dir = Mutex::new(Some(store.clone()));
         second.preimage_count = std::sync::atomic::AtomicUsize::new(loaded.count);
         second.undo = Mutex::new(loaded.undo);
         second.remember(&kept);
@@ -24260,7 +24275,7 @@ mod tests {
         assert!(!with_repository.note_command_without_repository());
 
         let mut host = test_host();
-        host.preimage_dir = Some(root.join("preimages"));
+        host.preimage_dir = Mutex::new(Some(root.join("preimages")));
         assert!(host.note_command_without_repository());
         assert!(!host.note_command_without_repository());
     }
@@ -29213,7 +29228,7 @@ mod tests {
             checkpoints: None,
             checkpoint_waited: std::sync::atomic::AtomicU64::new(0),
             checkpoint_notices: Arc::default(),
-            preimage_dir: None,
+            preimage_dir: Mutex::new(None),
             preimage_count: std::sync::atomic::AtomicUsize::new(0),
             command_notice_shown: std::sync::atomic::AtomicBool::new(false),
             hook_notices: Arc::default(),
