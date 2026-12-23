@@ -764,7 +764,7 @@ fn a_long_prompt_turn_compacts() {
     assert!(body.contains("<conversation-checkpoint>"), "{body}");
     // The first prompt is carried into the checkpoint, cut, never whole.
     assert!(body.contains("<user-messages>"), "{body}");
-    assert!(body.contains("more characters]"), "{body}");
+    assert!(body.contains("characters left out; "), "{body}");
     assert!(!body.contains(padding.as_str()), "{body}");
     assert!(body.contains("third padding"), "{body}");
     // The image belongs to the prompt that survived the cut, at its new position.

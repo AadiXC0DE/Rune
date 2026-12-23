@@ -652,7 +652,7 @@ pub fn compact_now(
         .get(LimitName::CompactionKeepTokens)
         .effective(u64::MAX)
         .min(target_tokens / 4);
-    let Some(compaction_plan) = plan_keeping(history, keep, host.dialect()) else {
+    let Some(compaction_plan) = plan_keeping(history, keep, target_tokens, host.dialect()) else {
         return Ok(pruned);
     };
     let before_tokens = size(history)?;
@@ -746,7 +746,7 @@ fn summary_regardless_of_prune(
     if projected <= ceiling.saturating_mul(3) / 5 {
         return Ok(false);
     }
-    let Some(cut) = plan_keeping(history, keep, host.dialect()) else {
+    let Some(cut) = plan_keeping(history, keep, ceiling, host.dialect()) else {
         return Ok(false);
     };
     let mut retained_plan = request.clone();
@@ -849,7 +849,7 @@ pub fn auto_compact_encoded(
             pruned = Some(done);
         }
     }
-    let compaction_plan = plan_keeping(history, keep, host.dialect());
+    let compaction_plan = plan_keeping(history, keep, ceiling, host.dialect());
     if required {
         let retained_estimate = if let Some(cut) = &compaction_plan {
             let mut retained_plan = request.clone();
@@ -1062,20 +1062,17 @@ fn plan_with_tail(history: &History, keep: u64) -> Option<Plan> {
         kept_turns: history.len().saturating_sub(removed_turns),
         removed_bytes,
         signed: false,
-        carried_bytes: carried_bytes(keep),
+        carried_bytes: CARRIED_MESSAGES_BYTES,
     })
 }
 
-/// Bytes of the user's own messages kept beside a verbatim tail of `keep` tokens.
-/// A small window has a small tail, and both have to fit it.
-fn carried_bytes(keep: u64) -> usize {
-    // No tail was asked for, which says nothing of the window.
-    if keep == 0 {
-        return CARRIED_MESSAGES_BYTES;
-    }
-    usize::try_from(keep.saturating_mul(3))
+/// Bytes of the user's own messages kept in requests that have `room` tokens: at
+/// four bytes for a token a quarter of it, so that a small window has space for
+/// the summary, the tail and work as well.
+fn carried_bytes(room: u64) -> usize {
+    usize::try_from(room)
         .unwrap_or(usize::MAX)
-        .clamp(CARRIED_MESSAGES_BYTES / 4, CARRIED_MESSAGES_BYTES)
+        .min(CARRIED_MESSAGES_BYTES)
 }
 
 /// Largest share of the ceiling, in percent, the verbatim tail keeps after an
@@ -1101,9 +1098,11 @@ pub fn plan_for(history: &History, limits: &BudgetSet, dialect: &dyn Provider) -
     Some(plan)
 }
 
-/// [`plan_for`] with a verbatim tail of about `keep` tokens.
-fn plan_keeping(history: &History, keep: u64, dialect: &dyn Provider) -> Option<Plan> {
+/// [`plan_for`] with a verbatim tail of about `keep` tokens, for requests that
+/// have `room` tokens.
+fn plan_keeping(history: &History, keep: u64, room: u64, dialect: &dyn Provider) -> Option<Plan> {
     let mut plan = plan_with_tail(history, keep)?;
+    plan.carried_bytes = carried_bytes(room);
     plan.signed = history.is_signed(dialect);
     Some(plan)
 }
@@ -3153,9 +3152,8 @@ Copy file paths, symbols, commands, error messages and identifiers exactly. Leav
 
     #[test]
     fn a_small_window_carries_less() {
-        assert_eq!(carried_bytes(20_000), CARRIED_MESSAGES_BYTES);
-        assert_eq!(carried_bytes(2_400), 7_200);
-        assert_eq!(carried_bytes(100), CARRIED_MESSAGES_BYTES / 4);
+        assert_eq!(carried_bytes(160_000), CARRIED_MESSAGES_BYTES);
+        assert_eq!(carried_bytes(4_400), 4_400);
     }
 
     #[test]
