@@ -8,6 +8,7 @@ service. Everything below happens because you configured it or because a model t
 | Destination | When | What is sent | Turn it off |
 |---|---|---|---|
 | The model provider you configured | Each model request | Prompts, the conversation, the files and command output the model reads, your key | `offline = true` (a loopback endpoint still works) |
+| `auth.openai.com`, `api.openai.com` | You continue with ChatGPT: signing in, renewing the sign-in about once an hour while it is used, signing out | What the sign-in needs (see below), a random number that stands for this installation, the sign-in's own tokens | Do not connect `chatgpt`; `rune auth logout chatgpt`; offline |
 | `lite.duckduckgo.com` | The model calls `web_search` and there is no search key | The search query | `web_tools = false`, `RUNE_WEB_TOOLS=false`, or offline |
 | `api.search.brave.com` or `api.tavily.com` | The model calls `web_search` and you gave a key for that service; `rune connect brave` or `rune connect tavily` | The search query, the domains to keep or leave out, your key | `rune auth logout brave` or `tavily`, unset its variable, or as above |
 | The URL the model names | The model calls `web_fetch`, after you approve its domain | A GET request for that URL | `web_tools = false`, `RUNE_WEB_TOOLS=false`, or offline |
@@ -35,6 +36,7 @@ hosts:
 |---|---|
 | `anthropic` | `api.anthropic.com` |
 | `openai` | `api.openai.com` |
+| `chatgpt` | `api.openai.com`, and `auth.openai.com` for the sign-in |
 | `gemini` | `generativelanguage.googleapis.com` |
 | `deepseek` | `api.deepseek.com` |
 | `zai` | `api.z.ai` |
@@ -77,6 +79,26 @@ endpoint:
 To stop all provider traffic, set `offline = true`, pass `--offline` or set `RUNE_OFFLINE=true`.
 A provider at a loopback address (`127.0.0.1`, `localhost` or `::1`) is still reached offline, so a
 local model keeps working.
+
+## Signing in with ChatGPT
+
+Nothing here happens until you choose `chatgpt`. `rune connect chatgpt`, or the same in a session,
+then does this:
+
+1. Rune opens a one-time listener on `127.0.0.1`, for at most 10 minutes, and your browser on it. The
+   listener sends the browser on to `auth.openai.com` with Rune's name, a random number made once for
+   this installation, and one-time values that tie the answer to this sign-in. What you type there
+   Rune never sees.
+2. The browser comes back to the listener with a one-time code. Rune sends the code to
+   `auth.openai.com` and receives the tokens, and reads the public keys there to check them.
+3. Rune asks `api.openai.com` for the models of your plan.
+
+Model requests then go to `api.openai.com` with the access token in place of a key. The token lasts an
+hour: before a request that needs a new one, Rune sends the refresh token to `auth.openai.com`.
+`rune auth logout chatgpt` asks `auth.openai.com` where to end a sign-in and ends it there.
+
+Rune names `chatgpt.com/settings/usage` as the page that shows what is used of your plan. It never
+contacts `chatgpt.com`.
 
 ## Web search
 

@@ -6,6 +6,11 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Added
 
+- Continue with ChatGPT: with a Plus or Pro plan you can use Rune without an API key.
+  Choose `chatgpt` in the list, sign in in the browser, and the session goes on. It works
+  over SSH too, with the command that forwards the port. The plan covers the requests, so
+  they show no price, and `--max-cost` says that it does not apply. An OpenAI API key can
+  stay connected beside it.
 - When a plan or usage limit is reached or credit is gone, the terminal says when the
   limit resets, if the provider did, opens the model list on your other connected
   providers and asks before it sends the same request there. `rune ask` names the command

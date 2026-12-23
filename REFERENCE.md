@@ -223,7 +223,7 @@ without one and shows a list of providers under the prompt:
   alone takes the first. To build the list Rune looks for the variables and opens a
   loopback connection to each local port; nothing is sent, and no provider is
   contacted before you pick it.
-- Then come six common providers, and `more` for the rest. Choosing one asks for its
+- Then come seven common providers, and `more` for the rest. Choosing one asks for its
   key under the prompt, without showing it, and lists its models to check the key.
 - What you type meanwhile goes into the draft. A message you send before there is a
   provider is kept there and is sent once you are connected. Commands such as `/help`
@@ -256,6 +256,7 @@ rune connect gemini         # native Google Gemini API
 rune connect opencode-go    # a subscription over the OpenAI-compatible route
 rune connect chat_completions
 rune connect openai --model <id>   # start on this model
+rune connect chatgpt        # sign in with a ChatGPT plan, without a key
 ```
 
 A connection always ends with a model, and says which. It is the first of these
@@ -276,6 +277,46 @@ name that is not a preset is refused with the closest ones suggested; use
 `chat_completions` for any other OpenAI-compatible service. With `--json` the
 report also carries `checked` (whether the endpoint answered) and, when there is
 something to say about the choice, `note`.
+
+#### Continue with ChatGPT
+
+With a ChatGPT Plus or Pro plan you can use Rune without an API key. Choose `chatgpt`
+in the list, or run `rune connect chatgpt` or `/connect chatgpt`:
+
+1. Your browser opens on ChatGPT. Rune also prints an address on this machine that
+   leads there, for when no browser opens.
+2. Sign in there and allow Rune to use your plan. The first time ChatGPT registers
+   Rune for you, under a name you can change.
+3. The browser says that you are signed in. The session, or the command, goes on by
+   itself. Escape, or Ctrl+C for the command, stops waiting; after 10 minutes it stops
+   by itself.
+
+Over SSH the browser is on another machine and has to reach Rune's port. Rune prints
+the command that forwards it, such as `ssh -N -L 54321:127.0.0.1:54321 you@server`: run
+that on your own computer, leave it running and open the address there.
+
+- Requests count toward your plan and are not billed to an API account. ChatGPT's
+  settings, under [Usage](https://chatgpt.com/settings/usage), show what is used and
+  limit how much of the plan Rune may use.
+- They have no price. The status row, `/cost` and `rune usage` say that the plan covers
+  them, `rune ask --json` counts them in `plan_requests`, and prices you declare do not
+  apply. `--max-cost` is refused, and `session_spend_cents` and `/budget` do not hold
+  these requests back; Rune says so.
+- When the plan's limit is reached, Rune offers the models of your other connected
+  providers, as with any limit. It does not say when the limit resets, because it is not
+  told.
+- `openai` with an API key is another provider, and both can be connected. `/model`
+  lists the models of both. The hidden reasoning of one is not sent to the other.
+- Requests go to OpenAI's own address, whatever `base_url` says. Fast mode is refused.
+- You stay signed in for as long as you use Rune at least once in 30 days. `rune auth`
+  shows the account. `rune auth logout chatgpt` ends the sign-in at OpenAI and removes it
+  here. It says so when OpenAI could not be told; Rune can then be disconnected in
+  ChatGPT's settings.
+- One account at a time. Signing in as somebody else is refused, so that a wrong click
+  in the browser changes nothing; `rune connect chatgpt --new-account` replaces the
+  account.
+- `rune connect chatgpt --json`, `rune ask`, `rune doctor` and editors use the stored
+  sign-in and never open a browser. An editor's login command does.
 
 `rune connect` and `rune workspace add` change only the lines of `config.toml` that
 hold the values they set: comments, order and spacing stay. Connecting a different
@@ -716,7 +757,8 @@ either stops it with the steps, usage and answer so far, and an error naming the
 limit; `--max-cost` checks the spend before each request, so the request that
 crosses the limit is the last. It needs prices, or a gateway that reports what it
 charged: when no price is known on this machine it downloads the catalog first, and
-fails before the first request if that does not have the model either.
+fails before the first request if that does not have the model either. It is refused
+for `chatgpt`, whose requests have no price.
 
 The providers that ship in the table are:
 
@@ -724,6 +766,7 @@ The providers that ship in the table are:
 |---|---|
 | `anthropic` | Anthropic, over its Messages API |
 | `openai` | OpenAI, over its Responses API |
+| `chatgpt` | The same API on a ChatGPT Plus or Pro plan, by signing in |
 | `gemini` | Google Gemini, over its native Generate Content API |
 | `opencode` | OpenCode Zen, pay-per-use |
 | `opencode-go` | OpenCode Go, a subscription |
@@ -1514,7 +1557,8 @@ and editor sessions show the same estimated cost. A request whose price is not
 known is never counted as free: the status row and `/cost` say `cost unknown`, or
 `at least` when only a part of it is known, and the request is priced as soon as
 the catalog arrives. In JSON the amount is left out and `unpriced_requests` counts
-them. `/budget <dollars>` sets a
+them. What a ChatGPT plan covers is said to be covered, and `plan_requests` counts it.
+`/budget <dollars>` sets a
 spend limit for the session, and `session_spend_cents` in `[limits]` sets one
 for every session: once the turns run so far reach it, the next request is
 refused with `limit_exceeded` until the limit is raised, removed with
@@ -2154,8 +2198,8 @@ One list says what is private, and every part of Rune keeps to it: under the hom
 directory `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.azure`, `~/.kube`, `~/.config/gcloud`,
 `~/.config/gh`, `~/.password-store`, `~/.netrc`, `~/.git-credentials`, `~/.npmrc`,
 `~/.pypirc`, `~/.docker/config.json`, `~/.cargo/credentials`,
-`~/.cargo/credentials.toml` and `~/.vault-token`; and Rune's own stored keys, MCP
-sign-ins and user configuration. Add your own in the user configuration, as paths
+`~/.cargo/credentials.toml` and `~/.vault-token`; and Rune's own stored keys, sign-ins
+(MCP servers and ChatGPT) and user configuration. Add your own in the user configuration, as paths
 under `~`, absolute, or in the project. A folder covers what is in it:
 
 ```toml

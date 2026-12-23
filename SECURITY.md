@@ -72,7 +72,8 @@ and a result returned by an MCP server begin with
 
 Rune has no telemetry, no analytics and no account. What leaves the machine:
 
-- Requests to the model provider you configured, with your key.
+- Requests to the model provider you configured, with your key or, for `chatgpt`,
+  the token of your sign-in, which is also renewed and ended there.
 - The published model catalog from models.dev, read for context windows and
   prices.
 - Web searches (the query) and the pages the model fetches after you approve
@@ -88,6 +89,11 @@ and the setting that turns it off.
 Credentials are read from the variable you configure, the provider's usual
 variable, the platform keychain, or `credentials.json` in the state directory.
 MCP login tokens are kept in the macOS keychain, or in private files elsewhere.
+A sign-in to ChatGPT is kept in `chatgpt.json` in the state directory, on every
+platform. It holds the tokens, your email address and the account's identifier, and
+never your password. Its tokens are replaced in tool output, hooks and traces like a
+key, and no command is given them. `rune auth logout chatgpt` ends the sign-in at
+OpenAI and removes the tokens.
 Session files hold your prompts, the model's answers and the tool results, after
 redaction. Every file Rune writes under its state directory is readable by you
 alone (mode 0600 in directories at 0700), the checkpoint store included.

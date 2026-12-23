@@ -55,8 +55,9 @@ rune ask "why does the build fail?"   # one request, then exit
 `rune` is the only command to learn. The first time, the session opens with a short
 list of model providers under the prompt. A key exported in your shell, or a local
 model server that is running, comes first and Enter takes it; otherwise choose what
-you have and paste its key. A question you type before that is kept and is answered
-once you are connected. Escape puts the list away.
+you have and paste its key, or continue with ChatGPT and sign in in the browser. A
+question you type before that is kept and is answered once you are connected. Escape
+puts the list away.
 
 `/model` lists the models of every provider you have connected, and its last row
 adds another one. Nothing needs a restart.
@@ -66,6 +67,7 @@ A script names the provider instead:
 ```sh
 rune connect anthropic                # reads ANTHROPIC_API_KEY
 rune connect openai --model <id>      # start on a model of your choice
+rune connect chatgpt                  # sign in with a ChatGPT Plus or Pro plan
 ```
 
 `rune doctor` checks the setup, including what the sandbox enforces on your
