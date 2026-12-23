@@ -284,6 +284,20 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 #### Safety
 
+- No built-in rule lets a command read around in your home directory any more where no
+  sandbox hides your keys: `grep -r key ~`, `cat ~/.*/credentials` or `cat ../other/.env`
+  asks, or is reviewed in `auto` mode. The same goes for `git diff`, `git show` and
+  `git log -p` when `private_files` names something in the project.
+- In PowerShell and `cmd.exe` a built-in rule covers only lines the shell splits as Rune
+  does. A quote after a backslash could hide a second command from the rules.
+- `fd -x`, `sort -uo`, `rg --hostname-bin`, `git ls-remote --upload-pack` and shortened
+  options such as `git diff --outp` no longer count as reading, a variable Rune does not
+  know in front of a command is no longer passed over, and `prettier` is reviewed, since
+  its configuration can be a program.
+- A key is not sent on when an endpoint answers with a redirect. The request fails and
+  says to set `base_url` to the address the provider documents.
+- An address given with `RUNE_BASE_URL` is used for that run alone. It was remembered, so
+  a later run could send the provider's stored key there.
 - One permission rule that could not be read, such as a misspelled `decision`,
   dropped the whole configuration file, so a command denied by another rule in it
   was allowed. Rules are now read one at a time, and a mistake never loosens
