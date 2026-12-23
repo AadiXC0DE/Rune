@@ -575,6 +575,7 @@ fn show_key_overlay(
     host: &SessionHost,
     out: &LiveSink,
 ) -> Result<()> {
+    let opened = reader.typed_at();
     reader.with_temporary_line(|overlay| {
         loop {
             let theme = host.theme();
@@ -595,7 +596,8 @@ fn show_key_overlay(
                 rows.push(styled(&dim, "type ? after other text to insert it"));
             }
             draw_prompt(overlay, host, out, &rows, &prompt_marker(host), None)?;
-            if next_key(overlay, host).is_some() {
+            // A new window size or a change of focus wakes it as well.
+            if next_key(overlay, host).is_some() && overlay.typed_at() != opened {
                 return Ok(());
             }
         }

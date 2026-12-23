@@ -757,6 +757,11 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 #### Windows
 
+- A paste of 200 lines took 22 seconds and more, during which the lines ran over the screen,
+  and could end up in several pieces. It takes about two now and is one. The path of an
+  image that is pasted or dropped becomes an attachment, as on other systems.
+- The list of keys that `?` opens stays until a key is pressed. It closed when the `?` key
+  was let go.
 - Characters that need AltGr can be typed: `@`, `{`, `[`, `\`, `|`, `~` and the euro sign on
   German, French, Spanish and similar keyboards, and the Polish letters. Nothing appeared.
 - An MCP server, a hook or a project tool named by a script, such as `npx`, starts. It said

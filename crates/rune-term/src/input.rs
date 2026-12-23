@@ -42,6 +42,10 @@ const BURST_IDLE: Duration = Duration::from_millis(60);
 #[cfg(not(windows))]
 const BURST_IDLE: Duration = Duration::from_millis(8);
 
+/// How long a paste that arrives as keystrokes is read before it is drawn. To
+/// draw after each key makes a long one take half a minute.
+const BURST_DRAWN: Duration = Duration::from_millis(100);
+
 /// Tracks keys that arrive faster than anyone types, which is how a paste
 /// looks on a terminal that does not bracket it.
 #[derive(Clone, Copy, Debug, Default)]
@@ -491,6 +495,8 @@ pub struct KeyReader {
     escape_owed: bool,
     /// When something was last typed or pasted into the draft.
     typed_at: Option<Instant>,
+    /// What a key at the end of a paste asked for, which the next read reports.
+    owed: Option<KeyAction>,
     /// The character behind the last key a one-key answer was read from.
     answered_with: Option<char>,
 }
@@ -551,6 +557,7 @@ impl KeyReader {
             burst: Burst::default(),
             escape_owed: false,
             typed_at: None,
+            owed: None,
             answered_with: None,
         }
     }
@@ -575,6 +582,7 @@ impl KeyReader {
             burst: Burst::default(),
             escape_owed: false,
             typed_at: None,
+            owed: None,
             answered_with: None,
         }
     }
@@ -817,34 +825,67 @@ impl KeyReader {
         if std::mem::take(&mut self.escape_owed) {
             return self.apply(KeyCode::Esc.into());
         }
+        if let Some(owed) = self.owed.take() {
+            return owed;
+        }
         // Polled rather than blocking, so a resumed process redraws without
         // waiting for a key.
-        let queued = self.queued();
-        let pair = loop {
-            if crate::modes::redraw_pending() {
-                return KeyAction::Ignored;
-            }
-            let wait = if self.burst.active() {
-                BURST_IDLE
-            } else {
-                REDRAW_POLL
+        loop {
+            let queued = self.queued();
+            let pair = loop {
+                if crate::modes::redraw_pending() {
+                    return KeyAction::Ignored;
+                }
+                let wait = if self.burst.active() {
+                    BURST_IDLE
+                } else {
+                    REDRAW_POLL
+                };
+                match poll_event(wait) {
+                    Ok(Polled::Nothing) => {}
+                    Ok(Polled::Event { two_bytes }) => break two_bytes,
+                    Err(_) => break false,
+                }
+                if self.burst.active() {
+                    self.end_burst();
+                    return KeyAction::Ignored;
+                }
             };
-            match poll_event(wait) {
-                Ok(Polled::Nothing) => {}
-                Ok(Polled::Event { two_bytes }) => break two_bytes,
-                Err(_) => break false,
-            }
-            if self.burst.active() {
-                self.end_burst();
+            let Ok(event) = read_event() else {
                 return KeyAction::Ignored;
+            };
+            // Letting go of a key, which a Windows console reports, is none.
+            if matches!(&event, Event::Key(key) if key.kind == KeyEventKind::Release) {
+                continue;
             }
-        };
-        let Ok(event) = read_event() else {
-            return KeyAction::Ignored;
-        };
-        let event = self.split_escapes(event, pair);
-        self.handle_at(event, Instant::now(), queued)
-            .unwrap_or(KeyAction::Ignored)
+            let event = self.split_escapes(event, pair);
+            let action = self
+                .handle_at(event, Instant::now(), queued)
+                .unwrap_or(KeyAction::Ignored);
+            if action == KeyAction::Ignored {
+                self.read_burst();
+            }
+            return action;
+        }
+    }
+
+    /// Reads on while a paste arrives as keystrokes, for at most
+    /// [`BURST_DRAWN`]. A key that is no text ends it and is owed.
+    fn read_burst(&mut self) {
+        let begun = Instant::now();
+        while self.burst.active()
+            && self.owed.is_none()
+            && begun.elapsed() < BURST_DRAWN
+            && crossterm::event::poll(BURST_GAP).unwrap_or(false)
+        {
+            let Ok(event) = read_event() else {
+                return;
+            };
+            let event = self.split_escapes(event, false);
+            self.owed = self
+                .handle_at(event, Instant::now(), true)
+                .filter(|action| *action != KeyAction::Ignored);
+        }
     }
 
     /// Returns the next key if one is already waiting, without blocking.
@@ -858,6 +899,9 @@ impl KeyReader {
         }
         if std::mem::take(&mut self.escape_owed) {
             return Some(self.apply(KeyCode::Esc.into()));
+        }
+        if let Some(owed) = self.owed.take() {
+            return Some(owed);
         }
         let queued = self.queued();
         let wait = if self.burst.active() {
@@ -880,7 +924,11 @@ impl KeyReader {
             return None;
         };
         let event = self.split_escapes(event, two_bytes);
-        self.handle_at(event, Instant::now(), queued)
+        let action = self.handle_at(event, Instant::now(), queued);
+        if action == Some(KeyAction::Ignored) {
+            self.read_burst();
+        }
+        action
     }
 
     /// Makes two presses of an Escape that stands for two: the second is
@@ -1179,8 +1227,9 @@ impl KeyReader {
         }
     }
 
-    /// Ends a burst of pasted keys, turning its text into a chip when it is
-    /// as large as a bracketed paste that would become one.
+    /// Ends a burst of pasted keys, which is then what a bracketed paste of the
+    /// same text would be: a chip when it is large, an attachment when it names
+    /// an image file.
     fn end_burst(&mut self) {
         if self.burst.active() {
             let start = self.burst.start_char;
@@ -1194,6 +1243,12 @@ impl KeyReader {
                 .collect();
             if end > start && crate::editor::exceeds_chip_thresholds(&pasted) {
                 self.composer.collapse_into_chip(start, end);
+            } else if end > start && image_paths(&pasted).is_some() {
+                let text = self.composer.text();
+                let byte = |chars| text.char_indices().nth(chars).map_or(text.len(), |at| at.0);
+                let range = byte(start)..byte(end);
+                self.composer.replace_range(range, "");
+                self.paste(&pasted);
             }
         }
         self.burst.run = 0;
@@ -2003,6 +2058,7 @@ mod tests {
             burst: Burst::default(),
             escape_owed: false,
             typed_at: None,
+            owed: None,
             answered_with: None,
         }
     }
