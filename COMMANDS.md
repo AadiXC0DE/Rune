@@ -158,7 +158,7 @@ Aliases:
 
 ### `rune sessions [--all] [--search <text>] [--limit <n>] [--cursor <c>] | rune sessions prune --older-than <days> [--keep <n>] [--dry-run] [--json]`
 
-List sessions
+List sessions and what each is doing
 
 | Flag | Description |
 |---|---|

@@ -50,6 +50,7 @@ mod mcp_edit;
 mod mcp_oauth;
 mod model_limits;
 mod output_schema;
+mod overview;
 mod path_completion;
 mod permissions;
 mod program_resume;
@@ -366,6 +367,16 @@ fn run(launch: &Launch) -> Result<ExitCode> {
 
     if takes_agent(launch.command) || launch.command == Command::Review {
         warn_about_configuration(&settings);
+    }
+
+    if let Some(place) = match launch.command {
+        Command::Interactive | Command::Resume => Some("terminal"),
+        Command::Ask | Command::Run => Some("ask"),
+        Command::Review => Some("review"),
+        Command::Acp => Some("editor"),
+        _ => None,
+    } {
+        rune_session::live::set_place(place);
     }
 
     // Before anything asks which shell commands run in, so the prompt, the
@@ -3002,18 +3013,7 @@ fn run_sessions(
     };
     let hits = query.map(|query| session_log::search_hits(&page.rows, query));
     let rows = &page.rows;
-    let entries: Vec<serde_json::Value> = rows
-        .iter()
-        .map(|row| {
-            serde_json::json!({
-                "id": row.id,
-                "turns": row.turns,
-                "events": row.events,
-                "updated_at": row.updated_at,
-                "title": row.title,
-            })
-        })
-        .collect();
+    let entries: Vec<serde_json::Value> = rows.iter().map(overview::json).collect();
     if output.json {
         let mut value = serde_json::json!({ "sessions": entries, "next": page.next });
         if let Some((hits, _)) = &hits {
@@ -3037,9 +3037,20 @@ fn run_sessions(
             println!("\nmore sessions: run again with --cursor {next}");
         }
     } else {
-        println!("{}", session_log::render_listing(rows));
+        let width = rune_term::shell::terminal_size()
+            .filter(|_| std::io::IsTerminal::is_terminal(&std::io::stdout()))
+            .map(|(cols, _)| usize::from(cols));
+        println!(
+            "{}",
+            overview::render(rows, scope.is_none(), width, overview::now_ms())
+        );
         if let Some(next) = &page.next {
             println!("\nmore sessions: run again with --cursor {next}");
+        }
+        if let Some(line) = scope
+            .and_then(|here| overview::elsewhere_line(overview::waiting_elsewhere(paths, here)))
+        {
+            println!("\n{line}: rune sessions --all");
         }
     }
     Ok(ExitCode::from(EXIT_OK))

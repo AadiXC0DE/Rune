@@ -25,6 +25,7 @@ use rune_core::paths::{self, Paths};
 use serde::{Deserialize, Serialize};
 
 use crate::event::{self, EventFrame, SessionEvent};
+use crate::live::{Activity, Record, Turn};
 
 /// Name of the authoritative event log.
 pub const EVENTS_FILE: &str = "events.jsonl";
@@ -38,6 +39,7 @@ pub const LOCK_FILE: &str = "session.lock";
 /// Beside the lock file rather than inside it. A lock is held on the file it
 /// names, and on a platform where that lock is mandatory the holder's own record
 /// would be unreadable exactly when a refused writer needs to name the holder.
+/// It also says what the holder does; see [`crate::live`].
 pub const HOLDER_FILE: &str = "session.holder";
 
 /// Schema version of the metadata projection.
@@ -225,6 +227,7 @@ pub struct SessionStore {
     lock: File,
     /// The holder a clean exit would have cleared, when one was left behind.
     took_over: Option<LockHolder>,
+    activity: Activity,
     projection: std::cell::RefCell<Projection>,
 }
 
@@ -276,7 +279,7 @@ impl SessionStore {
     /// line into a log that can no longer be read at all.
     pub fn open_with_deadline(dir: &Utf8Path, deadline_ms: u64) -> Result<Self> {
         let id = id_from_dir(dir)?;
-        let (lock, took_over) = acquire_lock(dir, &id, deadline_ms)?;
+        let (lock, took_over, activity) = acquire_lock(dir, &id, deadline_ms)?;
 
         let log_path = dir.join(EVENTS_FILE);
         if !log_path.exists() {
@@ -300,6 +303,7 @@ impl SessionStore {
             log,
             lock,
             took_over,
+            activity,
             projection: std::cell::RefCell::new(Projection {
                 frames: u64::try_from(state.events.len()).unwrap_or(u64::MAX),
                 bytes,
@@ -328,6 +332,14 @@ impl SessionStore {
     #[must_use]
     pub const fn took_over(&self) -> Option<&LockHolder> {
         self.took_over.as_ref()
+    }
+
+    /// Returns the handle that says what this process does with the session.
+    ///
+    /// The turns written to the log are followed without it.
+    #[must_use]
+    pub fn activity(&self) -> Activity {
+        self.activity.clone()
     }
 
     /// Returns the session directory.
@@ -458,7 +470,9 @@ impl SessionStore {
         let mut projection = self.projection.borrow_mut();
         let mut staged = projection.clone();
         let mut bytes = Vec::new();
+        let mut boundary = None;
         for mut event in events {
+            boundary = Turn::of(&event).or(boundary);
             mask_typed(&mut event);
             let seq = staged.last_seq.next();
             let timestamp_ms = event::now_millis().max(staged.last_ts);
@@ -495,8 +509,16 @@ impl SessionStore {
             });
         }
 
+        // Said before a turn is in the log and after it has ended there, so a
+        // reader never finds an open turn that nobody claims.
+        if boundary == Some(Turn::Begins) {
+            self.activity.follow(Turn::Begins);
+        }
         let file = &self.log;
         (&*file).write_all(&bytes)?;
+        if boundary == Some(Turn::Ended) {
+            self.activity.follow(Turn::Ended);
+        }
         if !durable {
             *projection = staged;
             return Ok(AppendReport {
@@ -552,7 +574,9 @@ impl Drop for SessionStore {
         // Clear diagnostics while we still own the lock. After unlock, another
         // writer can acquire it and record its identity, which must survive our
         // drop. Closing the handle also releases the lock if unlock fails.
-        let _ = paths::write_private(&self.dir.join(HOLDER_FILE), "");
+        if !self.activity.close() {
+            let _ = paths::write_private(&self.dir.join(HOLDER_FILE), "");
+        }
         let _ = self.lock.unlock();
         #[cfg(test)]
         if let Some(after_unlock) = tests::AFTER_UNLOCK.with_borrow_mut(Option::take) {
@@ -663,7 +687,7 @@ fn acquire_lock(
     dir: &Utf8Path,
     id: &SessionId,
     deadline_ms: u64,
-) -> Result<(File, Option<LockHolder>)> {
+) -> Result<(File, Option<LockHolder>, Activity)> {
     ensure_lock_file(dir)?;
     let path = dir.join(LOCK_FILE);
 
@@ -694,10 +718,12 @@ fn acquire_lock(
                 // clear names a writer that died holding the lock.
                 let left = std::fs::read_to_string(dir.join(HOLDER_FILE))
                     .ok()
-                    .and_then(|text| serde_json::from_str::<LockHolder>(&text).ok())
+                    .and_then(|text| serde_json::from_str::<Record>(&text).ok())
+                    .filter(|record| !record.is_last_word())
+                    .map(|record| record.holder)
                     .filter(|holder| holder.pid != std::process::id());
-                record_holder(dir)?;
-                return Ok((file, left));
+                let activity = record_holder(dir)?;
+                return Ok((file, left, activity));
             }
             Err(TryLockError::WouldBlock) => {
                 let elapsed = started.elapsed();
@@ -719,16 +745,17 @@ fn acquire_lock(
 /// time. Both recording and clearing happen with the lock held, so an old
 /// writer cannot erase its successor's record. Readers can briefly observe an
 /// empty record during acquisition or release.
-fn record_holder(dir: &Utf8Path) -> Result<()> {
-    let holder = LockHolder {
+fn record_holder(dir: &Utf8Path) -> Result<Activity> {
+    let record = Record::new(LockHolder {
         pid: std::process::id(),
         host: std::env::var("HOSTNAME")
             .ok()
             .or_else(|| std::env::var("HOST").ok())
             .filter(|value| !value.is_empty()),
         since_ms: event::now_millis(),
-    };
-    paths::write_private(&dir.join(HOLDER_FILE), &serde_json::to_string(&holder)?)
+    });
+    paths::write_private(&dir.join(HOLDER_FILE), &record.encode().unwrap_or_default())?;
+    Ok(Activity::open(dir, record))
 }
 
 /// Builds the error reported when the writer lock cannot be taken.

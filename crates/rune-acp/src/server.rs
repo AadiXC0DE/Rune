@@ -2399,6 +2399,16 @@ impl<W: Write + Send + 'static> TurnHost<W> {
                 &format!("approve {name}: {}", target.unwrap_or(name)),
             );
         }
+        let activity = self
+            .server
+            .sessions
+            .lock()
+            .ok()
+            .and_then(|sessions| sessions.activity(&self.session));
+        let _asking = activity.map(|activity| {
+            let question = rune_session::live::approval_question(name, target.unwrap_or_default());
+            activity.waiting(&question, &self.secrets())
+        });
         let answer = match self
             .server
             .ask("session/request_permission", params, &self.cancellation)

@@ -685,3 +685,47 @@ fn two_escapes_that_arrive_together_open_the_rewind_list() {
     console.write(b"\x1b\x1b").expect("escape twice");
     expect_screen(&mut console, "rewind to before which message?");
 }
+
+/// A child process that is ended with the test, however the test ends.
+struct Ended(std::process::Child);
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn an_open_session_list_follows_what_the_sessions_do() {
+    let fixture = Fixture::new(vec![Turn {
+        delay_ms: 120_000,
+        ..Turn::text("too late")
+    }]);
+    let mut run = Ended(
+        std::process::Command::new(env!("CARGO_BIN_EXE_rune"))
+            .args(["ask", "count the files"])
+            .env_clear()
+            .envs(fixture.environment())
+            .current_dir(fixture.root.path())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("run"),
+    );
+    // Opened perhaps before the run has a session: it shows once it has.
+    let mut console = fixture.spawn(&["-r"], 44, 20);
+    let shown = expect_screen(&mut console, "working  count the files");
+    assert!(!shown.contains("turns"), "no room for them: {shown}");
+    console.write(b"\r").expect("enter");
+    expect_screen(&mut console, "open in `rune ask`: still working");
+
+    run.0.kill().expect("kill");
+    run.0.wait().expect("wait");
+    // No key is pressed: the list notices by itself.
+    expect_screen(&mut console, "stopped  count the files");
+    expect_screen(&mut console, "Rune was closed before it finished");
+    console.write(b"\x03").expect("leave");
+    assert_eq!(console.wait_exit(WAIT), Some(0));
+}

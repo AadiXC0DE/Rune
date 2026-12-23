@@ -434,7 +434,7 @@ pub const SESSIONS: &[CommandSpec] = &[
     CommandSpec {
         name: "sessions",
         aliases: &[],
-        summary: "List sessions",
+        summary: "List sessions and what each is doing",
         usage: "rune sessions [--all] [--search <text>] [--limit <n>] [--cursor <c>] | rune sessions prune --older-than <days> [--keep <n>] [--dry-run] [--json]",
         flags: &[
             flag("--all", "Include sessions from every workspace."),

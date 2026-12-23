@@ -1344,6 +1344,35 @@ Provider failures retain the redacted `provider_code` and numeric
 `retry_after_ms` from a supported `Retry-After` header, when reported, alongside
 the existing HTTP status in `observed` and repair `hint`.
 
+`rune sessions` lists the sessions of this folder and what each is doing, `--all` those
+of every folder with the folder named:
+
+| State | Meaning |
+|---|---|
+| `waiting` | it asked you something; the line below says what |
+| `working` | a turn is running |
+| `failed` | the last turn ended on an error; the line below says which |
+| `stopped` | the last turn was cancelled, or Rune was closed in the middle of it |
+| `done` | the last turn finished |
+| `new` | nothing was asked yet |
+
+Sessions that wait for you come first, then those that work, then the rest, last used
+first. If one waits in another folder, a last line says so. The age is how long a
+session has waited or worked, or how long ago it was last used. Every way of running
+Rune is covered: a terminal, `rune ask`, `rune review` and an editor, except runs with
+`--no-save`, which leave no session. Known keys and text shaped like one are masked in
+the question. Whether a session is open is asked of the operating system, not read from
+a file, so a process that was killed never shows as working.
+
+`--json` gives each session `state`, `asks` or `reason`, `since`, `open_in`
+(`terminal`, `ask`, `review` or `editor`, null when nothing has it open), `pid`,
+`folder`, `turns`, `events`, `updated_at` and `title`.
+
+The list of `/resume` and `rune --resume` shows the same and keeps itself current while
+it is open. Type a state, such as `waiting`, to see only those. A session that is open
+elsewhere is not opened a second time; the list says where it is. With `--accessible`,
+`/resume` prints the list as text.
+
 `rune sessions --search "fragment"` finds sessions by a case-insensitive literal
 fragment in their current title or any recorded user message. Results stay scoped
 to the current workspace unless `--all` is passed. `--limit`, `--cursor`, and

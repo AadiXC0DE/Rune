@@ -2825,13 +2825,20 @@ pub fn run(
     host.absorb_helper_usage();
     // Before anything below can return: a run that fails has spent all the same.
     host.record_main_usage();
+    // The log says nothing of a run that ends here, so the session's list does.
+    let failed = |error: RuneError| {
+        if let Some(log) = &host.log {
+            lock(&log.store).activity().failed(&error);
+        }
+        error
+    };
     if let Some(error) = lock(&host.emit_error).take() {
-        return Err(error);
+        return Err(failed(error));
     }
     if let Some(error) = lock(&host.log_error).take() {
-        return Err(error);
+        return Err(failed(error));
     }
-    let outcome = outcome?;
+    let outcome = outcome.map_err(failed)?;
     // Helper requests are billed too, so they are part of what the run used.
     let helpers = lock(&host.helper_spend);
     let child_usage = *lock(&host.child_usage);
@@ -2900,7 +2907,7 @@ pub fn run(
         .collect();
     let session_id = match &host.log {
         Some(log) => {
-            log.finish(error.as_ref())?;
+            log.finish(error.as_ref()).map_err(failed)?;
             if let Some(checkpoints) = host.checkpoints() {
                 checkpoints.turn_finished(turn_number);
             }

@@ -11,6 +11,12 @@ Notable changes, newest first. Each entry describes what a user can observe.
   providers and asks before it sends the same request there. `rune ask` names the command
   that goes on with the conversation, and an editor session points at its model list.
   A short rate limit is still waited out.
+- `rune sessions` and the list of `/resume` say what each session is doing: waiting for
+  you, with its question, working, failed, with the reason, stopped or done, whether a
+  terminal, `rune ask`, `rune review` or an editor runs it. Those that wait for you come
+  first, and one waiting in another folder is mentioned. The open list keeps itself
+  current. A session whose process was killed never shows as working. `--json` adds
+  `state`, `asks`, `reason`, `since`, `open_in`, `pid` and `folder`.
 - A sandbox for commands on Windows, for those who choose it: with
   `sandbox = "windows"` a mistaken command cannot write or delete outside the
   project, read credentials or, unless allowed, use the network. It needs a recent
@@ -156,6 +162,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
   `~/.password-store` and all of `~/.kube`; reading Rune's own stored keys and
   configuration asks; `ls ~/.ssh` and `Get-Content ~/.ssh/id_rsa` ask, as `cat` did;
   a search or a diff leaves private files out, and so does a checkpoint.
+- `rune sessions` prints the state and age of each session in place of its turn count
+  and last time of use, which `--json` still has. `--all` adds the folder.
+- Picking a session that is open elsewhere in the list of `/resume` says where it is
+  open, instead of failing on its lock after two seconds.
 - Tool results are shorter, and every later request carries them again. A file that
   was written, edited or renamed is named from the workspace, in full only outside it;
   command output ends its lines with a line feed alone and keeps only the last state

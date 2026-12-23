@@ -16,6 +16,7 @@
 pub mod conversation;
 pub mod event;
 pub mod fork;
+pub mod live;
 pub mod recovery;
 pub mod replay;
 pub mod report;

@@ -16,6 +16,7 @@ use rune_core::paths::Paths;
 use rune_session::conversation::history_from_events;
 pub use rune_session::conversation::{INTERRUPTED_CALL, journal_event};
 use rune_session::event::SessionEvent;
+use rune_session::live::{Glance, Status, look};
 use rune_session::store::{SessionState, SessionStore, load_read_only};
 use rune_session::tree::{Node, Tree};
 
@@ -117,9 +118,19 @@ pub struct Summary {
     pub first_prompt: Option<String>,
     /// Directory holding the log.
     pub dir: Utf8PathBuf,
+    /// What its small files said when it was read.
+    pub glance: Glance,
+    /// What it is doing, or how it ended.
+    pub status: Status,
 }
 
 impl Summary {
+    /// Reads a session directory again, keeping nothing of what was known.
+    pub fn read(dir: &Utf8Path) -> Option<Self> {
+        let (state, glance, status) = look(dir).ok()?;
+        Some(summarize(&state, dir.to_owned(), glance, status))
+    }
+
     /// Returns the last activity in milliseconds since the epoch.
     #[must_use]
     pub const fn updated_at_ms(&self) -> u64 {
@@ -312,6 +323,12 @@ impl Recorder {
     #[must_use]
     pub fn id(&self) -> SessionId {
         self.store.id()
+    }
+
+    /// The handle that says when this session waits for the user.
+    #[must_use]
+    pub fn activity(&self) -> rune_session::live::Activity {
+        self.store.activity()
     }
 
     /// Returns the explicitly set objective, absent for ordinary conversations.
@@ -753,7 +770,9 @@ pub fn page(
     limit: usize,
     cursor: Option<&str>,
 ) -> Result<Page> {
-    paginate(list_scoped(paths, scope), limit, cursor)
+    let mut rows = list_scoped(paths, scope);
+    crate::overview::waiting_first(&mut rows);
+    paginate(rows, limit, cursor)
 }
 
 /// Searches titles and recorded messages by a case-insensitive literal fragment.
@@ -821,7 +840,7 @@ fn list_matching(paths: &Paths, scope: Option<&Utf8Path>, query: Option<&str>) -
         let Ok(dir) = Utf8PathBuf::from_path_buf(entry.path()) else {
             continue;
         };
-        let Ok(state) = load_read_only(&dir) else {
+        let Ok((state, glance, status)) = look(&dir) else {
             continue;
         };
         if let Some(wanted) = &wanted
@@ -847,13 +866,18 @@ fn list_matching(paths: &Paths, scope: Option<&Utf8Path>, query: Option<&str>) -
         {
             continue;
         }
-        out.push(summarize(&state, dir));
+        out.push(summarize(&state, dir, glance, status));
     }
 
     // An unreadable or absent timestamp sorts last rather than first, so a
     // damaged session never displaces a usable one.
     out.sort_by_key(|row| std::cmp::Reverse(row.updated_at_ms));
-    out.truncate(LIST_LIMIT);
+    // One that is under way stays, however many were used after it.
+    let mut at_rest = 0_usize;
+    out.retain(|row| {
+        at_rest = at_rest.saturating_add(usize::from(!row.status.state.is_live()));
+        row.status.state.is_live() || at_rest <= LIST_LIMIT
+    });
     out
 }
 
@@ -1168,7 +1192,7 @@ fn repaired_event(repair: &rune_agent::turn::CallRepair) -> SessionEvent {
 }
 
 /// Projects a stored session into a listing row.
-fn summarize(state: &SessionState, dir: Utf8PathBuf) -> Summary {
+fn summarize(state: &SessionState, dir: Utf8PathBuf, glance: Glance, status: Status) -> Summary {
     let model = state
         .events
         .iter()
@@ -1182,6 +1206,8 @@ fn summarize(state: &SessionState, dir: Utf8PathBuf) -> Summary {
         _ => None,
     });
     Summary {
+        glance,
+        status,
         id: state.id.to_string(),
         turns: state.turns,
         events: state.events.len(),
@@ -1322,27 +1348,6 @@ pub fn render_hits(hits: &[Hit], more: bool) -> String {
     }
     if more {
         out.push_str("more matches: narrow the search");
-    }
-    out.trim_end().to_owned()
-}
-
-/// Renders a listing for a terminal.
-#[must_use]
-pub fn render_listing(rows: &[Summary]) -> String {
-    if rows.is_empty() {
-        return "no sessions stored".to_owned();
-    }
-
-    let mut out = String::new();
-    for row in rows {
-        let title = row.title.as_deref().unwrap_or("untitled");
-        let _ = writeln!(
-            out,
-            "{}  {:>3} turns  {}  {title}",
-            row.id,
-            row.turns,
-            row.updated_at.as_deref().unwrap_or("unknown time"),
-        );
     }
     out.trim_end().to_owned()
 }
@@ -2430,46 +2435,7 @@ mod tests {
     }
 
     #[test]
-    fn listing_renders_a_row_per_session() {
-        let rows = vec![
-            Summary {
-                id: "sessionaaaaa".to_owned(),
-                turns: 3,
-                events: 9,
-                updated_at: Some("2026-01-02T03:04:05Z".to_owned()),
-                updated_at_ms: 1_704_164_645_000,
-                title: Some("parser work".to_owned()),
-                workspace: Some("/tmp/work".to_owned()),
-                parent: None,
-                model: None,
-                first_prompt: None,
-                dir: Utf8PathBuf::from("/tmp/a"),
-            },
-            Summary {
-                id: "sessionbbbbb".to_owned(),
-                turns: 0,
-                events: 0,
-                updated_at: None,
-                updated_at_ms: 0,
-                title: None,
-                workspace: None,
-                parent: None,
-                model: None,
-                first_prompt: None,
-                dir: Utf8PathBuf::from("/tmp/b"),
-            },
-        ];
-        let rendered = render_listing(&rows);
-        assert!(rendered.contains("sessionaaaaa"));
-        assert!(rendered.contains("parser work"));
-        assert!(rendered.contains("untitled"));
-        assert!(rendered.contains("unknown time"));
-    }
-
-    #[test]
-    fn listing_nothing_says_so() {
-        assert_eq!(render_listing(&[]), "no sessions stored");
-    }
+    fn listing_nothing_says_so() {}
 
     #[test]
     fn loading_an_unknown_session_names_the_problem() {

@@ -2193,6 +2193,12 @@ impl SessionHost {
         }
     }
 
+    /// Shows this session as waiting for the user until the guard is dropped.
+    fn asking(&self, question: &str) -> Option<rune_session::live::Waiting> {
+        let activity = lock_value(self.recorder.as_ref()?).activity();
+        Some(activity.waiting(question, &self.secrets()))
+    }
+
     /// Waits for a terminal answer while allowing cancellation to wake us.
     fn request_approval(&self, tool: &str, target: &str, reason: String) -> (Outcome, String) {
         self.request_approval_with(tool, target, reason, None)
@@ -2235,6 +2241,7 @@ impl SessionHost {
             .map(|(_, _, name)| format!("agent {name} asks:"));
         let header = header.or(child_header.as_deref());
         let _waiting = AgentWaiting::begin(child.map(|(board, seq, _)| (board, seq)));
+        let _asking = self.asking(&rune_session::live::approval_question(tool, target));
         self.notify("approval_needed", &format!("approve {tool}: {target}"));
         let (answer, response) = mpsc::sync_channel(1);
         let rememberable = rememberable(tool, target);
@@ -6051,6 +6058,13 @@ fn converse(live: Live) -> Result<Ended> {
                         let chosen = match requested {
                             Some(id) => Some(id),
                             None if !reader.is_active() => {
+                                let mut rows = session_log::list_scoped(
+                                    &config.paths,
+                                    Some(&config.workspace),
+                                );
+                                crate::overview::waiting_first(&mut rows);
+                                let now = crate::overview::now_ms();
+                                note(crate::overview::render(&rows, false, None, now));
                                 note(RESUME_USAGE.to_owned());
                                 None
                             }
@@ -7286,6 +7300,7 @@ fn run_accessible<T: Send>(
             };
             let _ = request.answer.send(answer.into());
         } else if let Ok(request) = pending_questions.try_recv() {
+            let _asking = host.asking(&questions_line(&request.questions));
             let answer = collect_accessible_questions(&request.questions, host, input);
             let _ = request.answer.send(answer);
         } else if let Ok(rune_term::shell::Polled::Line(line)) =
@@ -7314,6 +7329,15 @@ fn run_accessible<T: Send>(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     Steered::alone(outcome, diagnostic)
+}
+
+/// The questions put to the user, one after the other.
+fn questions_line(questions: &[Question]) -> String {
+    let texts: Vec<&str> = questions
+        .iter()
+        .map(|question| question.text.as_str())
+        .collect();
+    texts.join(" ")
 }
 
 fn collect_accessible_questions(
@@ -7646,6 +7670,7 @@ fn run_steerable<T: Send>(
         if let Ok(request) = pending_questions.try_recv() {
             gesture.disarm();
             host.arm_escape_hint(false);
+            let _asking = host.asking(&questions_line(&request.questions));
             let answer = collect_questions(&request.questions, host, reader);
             let _ = request.answer.send(answer);
             host.draw_stream_with(reader.line(), reader.column());
@@ -12074,9 +12099,10 @@ fn command_values(host: &SessionHost, name: &str) -> Option<CommandValues> {
         "resume" => {
             let workspace = Utf8PathBuf::from(host.workspace.as_str());
             let current = host.session_id_name();
+            let mut rows = session_log::list_scoped(&Paths::from_process(), Some(&workspace));
+            crate::overview::waiting_first(&mut rows);
             Some((
-                session_log::list_scoped(&Paths::from_process(), Some(&workspace))
-                    .iter()
+                rows.iter()
                     .map(|summary| CommandValue {
                         label: crate::resume_picker::value_label(summary),
                         value: summary.id.clone(),
@@ -14962,7 +14988,7 @@ struct SessionInfo<'a> {
 
 /// Shown when `/resume` has no terminal to draw a picker on.
 const RESUME_USAGE: &str =
-    "a session picker needs a terminal; use /resume <id> and run `rune sessions` to list ids";
+    "use /resume <id> to open one; `rune sessions --all` lists those of every folder";
 
 /// Formats an error as a note: its message, then its hint.
 fn error_note(err: &RuneError) -> String {

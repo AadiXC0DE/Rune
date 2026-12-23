@@ -820,6 +820,11 @@ impl Sessions {
         Ok(turn)
     }
 
+    /// The handle that says when a session waits for the user.
+    pub(crate) fn activity(&self, id: &str) -> Option<rune_session::live::Activity> {
+        Some(self.get(id).ok()?.store.activity())
+    }
+
     /// Appends one event to a session's log.
     pub fn record(&mut self, id: &str, event: SessionEvent) -> Result<rune_session::AppendReport> {
         let session = self

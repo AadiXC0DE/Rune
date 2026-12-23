@@ -3,17 +3,27 @@
 //! The list is drawn by the caller through a closure, so the same picker runs
 //! before a session starts, with a renderer of its own, and inside a session,
 //! through the session's renderer.
+//!
+//! While it is open the list keeps up with what the sessions do. Each look
+//! reads only their small records; a log is read again when its session
+//! changed state.
 
-use camino::Utf8Path;
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+use std::time::{Duration, Instant};
+
+use camino::{Utf8Path, Utf8PathBuf};
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::Paths;
 use rune_session::event::SessionEvent;
+use rune_session::live::{Glance, State};
 use rune_session::store::{SessionState, load_read_only};
 use rune_term::input::{KeyAction, KeyReader};
 use rune_term::picker::{DEFAULT_WINDOW, Picker};
 use rune_term::theme::{ColorDepth, Slot, Theme};
-use rune_term::width::{str_width, truncate_to_width};
+use rune_term::width::str_width;
 
+use crate::overview::{self, age_of, fit, log_size, note_of, now_ms, title_of};
 use crate::session_log::{self, Summary};
 
 /// Shown when the workspace has no saved session.
@@ -26,6 +36,18 @@ const RESET: &str = "\u{1b}[0m";
 /// preview, the range row and the status rows of a session.
 const FRAME_ROWS: usize = 10;
 
+/// Narrowest terminal that also shows turns and the model.
+const WIDE: usize = 60;
+
+/// How often an open list looks at the sessions again.
+const REFRESH: Duration = Duration::from_secs(1);
+
+/// Looks between two counts of the sessions waiting in other folders.
+const ELSEWHERE_EVERY: u32 = 5;
+
+/// Largest log read again each second to preview a session that is working.
+const FOLLOWED_LOG: u64 = 8 * 1024 * 1024;
+
 /// Draws the picker's rows, with the caret as a row within them and a column.
 pub type Draw<'a> = dyn FnMut(&[String], (u16, u16)) -> Result<()> + 'a;
 
@@ -36,77 +58,157 @@ pub struct ResumeRow {
     pub summary: Summary,
     /// The last exchange: the user's line, then two lines of the reply.
     pub preview: [String; 3],
+    /// Size of the log the preview was read from.
+    logged: u64,
+}
+
+impl ResumeRow {
+    fn new(summary: Summary) -> Self {
+        let logged = log_size(&summary.dir);
+        let preview = load_read_only(&summary.dir)
+            .map(|state| preview(&state))
+            .unwrap_or_default();
+        Self {
+            summary,
+            preview,
+            logged,
+        }
+    }
+
+    /// Looks at the session again.
+    ///
+    /// Its log is read again when its state changed, and while it grows for a
+    /// `watched` row, whose preview is shown, and for one still without a title.
+    fn refresh(&mut self, watched: bool) {
+        let glance = Glance::at(&self.summary.dir);
+        let untitled = self.summary.title.is_none() && self.summary.first_prompt.is_none();
+        let grown = (watched || untitled) && {
+            let size = log_size(&self.summary.dir);
+            size != self.logged && size <= FOLLOWED_LOG
+        };
+        let same = match glance.live() {
+            Some(status) => status.state == self.summary.status.state,
+            None => glance == self.summary.glance,
+        };
+        if grown || !same {
+            if let Some(summary) = Summary::read(&self.summary.dir) {
+                *self = Self::new(summary);
+            }
+        } else if let Some(status) = glance.live() {
+            // Another question, perhaps.
+            self.summary.status = status;
+            self.summary.glance = glance;
+        }
+    }
+}
+
+/// The sessions on screen, kept current.
+struct Listed {
+    rows: Vec<ResumeRow>,
+    /// Every stored session when the rows were read, to notice a new one.
+    known: BTreeSet<Utf8PathBuf>,
+    /// Sessions waiting for the user in other folders.
+    elsewhere: usize,
+    looks: u32,
+}
+
+impl Listed {
+    fn read(paths: &Paths, scope: Option<&Utf8Path>) -> Self {
+        Self {
+            known: overview::session_dirs(paths),
+            rows: rows(paths, scope),
+            elsewhere: scope.map_or(0, |here| overview::waiting_elsewhere(paths, here)),
+            looks: 0,
+        }
+    }
+
+    /// Looks at every session again. `watched` is the one whose preview shows.
+    fn refresh(&mut self, paths: &Paths, scope: Option<&Utf8Path>, watched: Option<&str>) {
+        if overview::session_dirs(paths) != self.known {
+            *self = Self::read(paths, scope);
+            return;
+        }
+        for row in &mut self.rows {
+            row.refresh(watched == Some(row.summary.id.as_str()));
+        }
+        sort(&mut self.rows);
+        self.looks = self.looks.wrapping_add(1);
+        if self.looks.is_multiple_of(ELSEWHERE_EVERY)
+            && let Some(here) = scope
+        {
+            self.elsewhere = overview::waiting_elsewhere(paths, here);
+        }
+    }
+}
+
+/// Puts what waits for the user first, then what works, each newest first.
+fn sort(rows: &mut [ResumeRow]) {
+    rows.sort_by_key(|row| {
+        (
+            overview::rank(row.summary.status.state),
+            std::cmp::Reverse(row.summary.updated_at_ms()),
+        )
+    });
 }
 
 /// Lists saved sessions, in this workspace or in every workspace.
 #[must_use]
 pub fn rows(paths: &Paths, workspace: Option<&Utf8Path>) -> Vec<ResumeRow> {
-    session_log::list_scoped(paths, workspace)
+    let mut rows: Vec<ResumeRow> = session_log::list_scoped(paths, workspace)
         .into_iter()
-        .map(|summary| {
-            let preview = load_read_only(&summary.dir)
-                .map(|state| preview(&state))
-                .unwrap_or_default();
-            ResumeRow { summary, preview }
-        })
-        .collect()
+        .map(ResumeRow::new)
+        .collect();
+    sort(&mut rows);
+    rows
 }
 
-/// Returns the title a row shows: the stored one, or one derived from the
-/// first prompt.
-fn title_of(summary: &Summary) -> String {
-    match (&summary.title, &summary.first_prompt) {
-        (Some(title), _) => title.clone(),
-        (None, Some(prompt)) => session_log::derive_title(prompt),
-        (None, None) => "untitled".to_owned(),
-    }
-}
-
-/// Formats how long ago a session was last active.
-fn age(now_ms: u64, then_ms: u64) -> String {
-    let seconds = now_ms.saturating_sub(then_ms) / 1000;
-    let minutes = seconds / 60;
-    let hours = minutes / 60;
-    if seconds < 60 {
-        "now".to_owned()
-    } else if minutes < 60 {
-        format!("{minutes}m")
-    } else if hours < 48 {
-        format!("{hours}h")
-    } else {
-        format!("{}d", hours / 24)
-    }
-}
-
-/// Cuts `text` to `width` columns, marking a cut with an ellipsis.
-fn fit(text: &str, width: usize) -> String {
-    if str_width(text) <= width {
-        return text.to_owned();
-    }
-    let (kept, _) = truncate_to_width(text, width.saturating_sub(1));
-    format!("{kept}…")
-}
-
-/// Renders one row: title, age, turns and model.
+/// Renders one row: state, title and age, then the folder when the list is of
+/// every folder, or turns and model where there is room for them.
 #[must_use]
-pub fn row_text(row: &ResumeRow, now_ms: u64, width: usize) -> String {
+pub fn row_text(row: &ResumeRow, everywhere: bool, now_ms: u64, width: usize) -> String {
     let summary = &row.summary;
-    let tail = format!(
-        "  {}  {} turns  {}",
-        age(now_ms, summary.updated_at_ms()),
-        summary.turns,
-        summary.model.as_deref().unwrap_or("-"),
-    );
-    let room = width.saturating_sub(str_width(&tail));
-    let title = rune_term::transcript::sanitize(&title_of(summary)).replace('\n', " ");
-    format!("{}{tail}", fit(&title, room))
+    let head = format!("{:7}  ", summary.status.state.label());
+    let mut tail = format!("  {}", age_of(summary, now_ms));
+    if !everywhere && width >= WIDE {
+        let _ = write!(
+            tail,
+            "  {} turns  {}",
+            summary.turns,
+            summary.model.as_deref().unwrap_or("-"),
+        );
+    }
+    let room = width
+        .saturating_sub(str_width(&head))
+        .saturating_sub(str_width(&tail));
+    let title = overview::title_and_folder(summary, everywhere, room);
+    format!("{head}{title}{tail}")
 }
 
-/// Renders a session as an argument menu row: its title and age.
+/// Renders a session as an argument menu row: its title and age, and what it
+/// is doing when that is not over.
 #[must_use]
 pub fn value_label(summary: &Summary) -> String {
-    let title = rune_term::transcript::sanitize(&title_of(summary)).replace('\n', " ");
-    format!("{title}  {}", age(now_ms(), summary.updated_at_ms()))
+    let state = summary.status.state;
+    let doing = if state.is_live() || state == State::Failed {
+        format!("  {}", state.label())
+    } else {
+        String::new()
+    };
+    format!(
+        "{}  {}{doing}",
+        title_of(summary),
+        age_of(summary, now_ms())
+    )
+}
+
+/// The rows under the list for the highlighted session: what it asks or why
+/// it ended, then its last exchange.
+fn details(row: &ResumeRow) -> [String; 3] {
+    let [user, reply, more] = row.preview.clone();
+    match note_of(&row.summary) {
+        Some(note) => [note, user, reply],
+        None => [user, reply, more],
+    }
 }
 
 /// Returns the last exchange of a session.
@@ -142,27 +244,21 @@ pub fn preview(state: &SessionState) -> [String; 3] {
     out
 }
 
-/// Returns the current time in milliseconds since the epoch.
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
-        })
-}
-
 /// Builds the picker for one scope.
-fn picker_for(listed: &[ResumeRow], everywhere: bool, width: usize) -> Picker {
-    let title = if everywhere {
-        "sessions in every workspace (tab: this workspace)"
-    } else {
-        "sessions in this workspace (tab: all workspaces)"
+fn picker_for(listed: &Listed, everywhere: bool, width: usize) -> Picker {
+    let title = match (everywhere, listed.elsewhere) {
+        (true, _) => "sessions in every workspace (tab: this workspace)".to_owned(),
+        (false, 0) => "sessions in this workspace (tab: all workspaces)".to_owned(),
+        (false, count) => {
+            format!("sessions in this workspace (tab: all, {count} waiting)")
+        }
     };
+    let listed = &listed.rows;
     let now = now_ms();
     // The picker draws a two-column marker before each item.
     let items: Vec<String> = listed
         .iter()
-        .map(|row| row_text(row, now, width.saturating_sub(2)))
+        .map(|row| row_text(row, everywhere, now, width.saturating_sub(2)))
         .collect();
     let haystack = items
         .iter()
@@ -174,7 +270,7 @@ fn picker_for(listed: &[ResumeRow], everywhere: bool, width: usize) -> Picker {
             )
         })
         .collect();
-    let mut picker = Picker::new(title, items, DEFAULT_WINDOW);
+    let mut picker = Picker::new(fit(&title, width), items, DEFAULT_WINDOW);
     picker.set_haystack(haystack);
     picker
 }
@@ -240,8 +336,11 @@ pub fn pick_styled(
     let dim = theme.sgr(Slot::Dim, depth);
     let (mut cols, _) = rune_term::shell::terminal_size().unwrap_or((80, 24));
     let mut everywhere = false;
-    let mut listed = rows(paths, Some(workspace));
+    let mut listed = Listed::read(paths, Some(workspace));
     let mut picker = picker_for(&listed, everywhere, usize::from(cols));
+    let mut looked = Instant::now();
+    // Said under the list until the next key.
+    let mut said: Option<String> = None;
 
     let chosen = loop {
         let (width, height) = rune_term::shell::terminal_size().unwrap_or((80, 24));
@@ -252,16 +351,16 @@ pub fn pick_styled(
         }
         picker.set_window(DEFAULT_WINDOW.min(usize::from(height).saturating_sub(FRAME_ROWS)));
         let mut frame = vec![picker.title().to_owned(), format!("> {}", reader.line())];
-        if listed.is_empty() {
+        if listed.rows.is_empty() {
             frame.push(styled(&dim, &format!("  {EMPTY}")));
         } else {
             frame.extend(picker.rows(theme, depth));
         }
-        let shown = picker
-            .selected()
-            .and_then(|_| listed.get(picker.cursor()))
-            .map(|row| row.preview.clone())
-            .unwrap_or_default();
+        let selected = highlighted(&picker, &listed);
+        let mut shown = selected.map(details).unwrap_or_default();
+        if let Some(said) = &said {
+            shown[0].clone_from(said);
+        }
         let room = usize::from(cols).saturating_sub(4);
         frame.extend(
             shown
@@ -271,12 +370,34 @@ pub fn pick_styled(
         let column = u16::try_from(reader.column().saturating_add(2)).unwrap_or(u16::MAX);
         draw(&frame, (1, column))?;
 
-        match reader.read_key() {
+        let Some(key) = next_key(reader, looked) else {
+            // The highlight stays on its session wherever that moves to.
+            let id = selected.map(|row| row.summary.id.clone());
+            listed.refresh(paths, (!everywhere).then_some(workspace), id.as_deref());
+            looked = Instant::now();
+            picker = picker_for(&listed, everywhere, usize::from(cols));
+            picker.set_query(reader.line());
+            let position = picker.matches().iter().position(|index| {
+                listed.rows.get(*index).map(|row| &row.summary.id) == id.as_ref()
+            });
+            if let Some(position) = position {
+                picker.to(position);
+            }
+            if said.is_some() {
+                said = highlighted(&picker, &listed)
+                    .and_then(|row| overview::open_elsewhere(&row.summary));
+            }
+            continue;
+        };
+        said = None;
+        match key {
             KeyAction::Suspend => rune_term::modes::suspend(),
             KeyAction::Submit => {
-                if picker.selected().is_some()
-                    && let Some(row) = listed.get(picker.cursor())
-                {
+                if let Some(row) = highlighted(&picker, &listed) {
+                    said = overview::open_elsewhere(&row.summary);
+                    if said.is_some() {
+                        continue;
+                    }
                     if let Err(err) = refuse_elsewhere(&row.summary, workspace) {
                         reader.replace(&draft);
                         return Err(err);
@@ -293,7 +414,7 @@ pub fn pick_styled(
             }
             KeyAction::Complete => {
                 everywhere = !everywhere;
-                listed = rows(paths, (!everywhere).then_some(workspace));
+                listed = Listed::read(paths, (!everywhere).then_some(workspace));
                 picker = picker_for(&listed, everywhere, usize::from(cols));
                 picker.set_query(reader.line());
             }
@@ -316,6 +437,31 @@ pub fn pick_styled(
     };
     reader.replace(&draft);
     Ok(chosen)
+}
+
+/// The session under the highlight, when the list shows any.
+fn highlighted<'a>(picker: &Picker, listed: &'a Listed) -> Option<&'a ResumeRow> {
+    picker.selected()?;
+    listed.rows.get(picker.cursor())
+}
+
+/// Waits for a key, or returns `None` once it is time to look at the sessions
+/// again.
+fn next_key(reader: &mut KeyReader, looked: Instant) -> Option<KeyAction> {
+    // Short, so a resumed process redraws without waiting for a key.
+    const WAIT: Duration = Duration::from_millis(100);
+    loop {
+        if rune_term::modes::redraw_pending() {
+            return Some(KeyAction::Ignored);
+        }
+        let left = REFRESH.saturating_sub(looked.elapsed());
+        if left.is_zero() {
+            return None;
+        }
+        if let Some(key) = reader.poll_key(left.min(WAIT)) {
+            return Some(key);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -380,20 +526,20 @@ mod tests {
         let minute = 60_000;
         let hour = 60 * minute;
         assert_eq!(
-            row_text(&row, then + 5_000, 80),
-            "parser work  now  0 turns  fixture-model"
+            row_text(&row, false, then + 5_000, 80),
+            "new      parser work  now  0 turns  fixture-model"
         );
-        assert!(row_text(&row, then + 7 * minute, 80).contains("  7m  "));
-        assert!(row_text(&row, then + 47 * hour, 80).contains("  47h  "));
-        assert!(row_text(&row, then + 72 * hour, 80).contains("  3d  "));
+        assert!(row_text(&row, false, then + 7 * minute, 80).contains("  7m  "));
+        assert!(row_text(&row, false, then + 47 * hour, 80).contains("  47h  "));
+        assert!(row_text(&row, false, then + 72 * hour, 80).contains("  3d  "));
 
         let mut unnamed = row.clone();
         unnamed.summary.model = None;
-        assert!(row_text(&unnamed, then, 80).ends_with("0 turns  -"));
+        assert!(row_text(&unnamed, false, then, 80).ends_with("0 turns  -"));
 
         let mut long = row.clone();
         long.summary.title = Some("x".repeat(100));
-        let text = row_text(&long, then, 40);
+        let text = row_text(&long, false, then, 40);
         assert_eq!(str_width(&text), 40, "{text}");
         assert!(text.contains("x…  now"), "{text}");
     }
@@ -435,11 +581,11 @@ mod tests {
     fn untitled_sessions_use_the_first_prompt() {
         let untitled = row(None, Some("fix the lexer\nwith detail"));
         let then = untitled.summary.updated_at_ms();
-        let text = row_text(&untitled, then, 80);
-        assert!(text.starts_with("fix the lexer  now"), "{text}");
+        let text = row_text(&untitled, false, then, 80);
+        assert!(text.starts_with("new      fix the lexer  now"), "{text}");
         let titled = row(Some("renamed"), Some("fix the lexer"));
-        assert!(row_text(&titled, then, 80).starts_with("renamed  now"));
+        assert!(row_text(&titled, false, then, 80).starts_with("new      renamed  now"));
         let bare = row(None, None);
-        assert!(row_text(&bare, then, 80).starts_with("untitled  now"));
+        assert!(row_text(&bare, false, then, 80).starts_with("new      untitled  now"));
     }
 }
