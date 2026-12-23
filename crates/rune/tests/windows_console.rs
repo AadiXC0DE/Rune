@@ -150,6 +150,30 @@ fn startup_shows_the_prompt() {
     assert!(screen.contains("console-fixture"), "{screen}");
 }
 
+/// The console reports `AltGr` as Control with Alt, beside the character. These
+/// are the key events themselves, as a German and a Polish keyboard give them.
+#[test]
+fn what_needs_altgr_is_typed() {
+    let fixture = Fixture::new(Vec::new());
+    let mut console = fixture.spawn(&[], 100, 30);
+    expect_screen(&mut console, "/ commands");
+    // The virtual key, its scan code and the character.
+    for (key, scan, character) in [
+        (0x51, 0x10, '@'),
+        (0x37, 0x08, '{'),
+        (0xDB, 0x0C, '\\'),
+        (0x41, 0x1E, '\u{105}'),
+    ] {
+        for down in [1, 0] {
+            // Left Control and right Alt.
+            let event = format!("\x1b[{key};{scan};{};{down};9;1_", u32::from(character));
+            console.write(event.as_bytes()).expect("key");
+        }
+    }
+    console.write(b"end").expect("text");
+    expect_screen(&mut console, "@{\\\u{105}end");
+}
+
 /// The environment of a machine where nothing is connected yet.
 fn unconnected(fixture: &Fixture) -> Vec<(&'static str, String)> {
     let mut environment = fixture.environment();
