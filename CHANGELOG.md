@@ -231,6 +231,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 - `examples/first-fix` is a small project with one failing test, with what to type and what
   you see, for trying Rune before you let it into a project of your own.
+- The README and the site say when they describe a version that is not released yet, and
+  link to the README of the one the installer gives.
 - CONTRIBUTING.md, and forms for reporting a bug or a provider that does not work.
 
 ### Changed

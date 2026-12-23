@@ -148,6 +148,19 @@ jobs:
             target
           key: fast-${{ runner.os }}-small-${{ hashFiles('**/Cargo.lock') }}
 
+  # The README and the site are read by people who then install the latest
+  # release. What they name and it does not do is listed here, and while there is
+  # any they have to say that they describe the next version.
+  pages:
+    name: pages and the latest release
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ask the latest release about what the pages name
+        run: python3 scripts/front_page.py --latest
+
   wasm:
     name: WASM build and smoke test
     if: github.event_name == 'workflow_dispatch'

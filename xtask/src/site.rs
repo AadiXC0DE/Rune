@@ -18,6 +18,13 @@ use serde_json::Value;
 /// Where the site is served.
 pub const SITE_URL: &str = "https://rune.heyaadi.com";
 
+/// Where the source is.
+const REPOSITORY: &str = "https://github.com/AadiXC0DE/Rune";
+
+/// What a page says while it is about a version nobody can install yet.
+const NEXT_VERSION: &str =
+    "This page describes the next version. For the one the installer gives you, read the";
+
 /// The heading `llms.txt` lists the generated pages under. Everything before
 /// it is kept as written.
 const LLMS_SECTION: &str = "## Reference pages";
@@ -466,8 +473,9 @@ fn decimal(value: Option<&Value>) -> String {
         .map_or_else(|| "n/a".to_owned(), |number| format!("{number:.2}"))
 }
 
-/// The published benchmark reports, one table per run.
-fn benchmarks_page(root: &Path) -> Result<Page, String> {
+/// The published benchmark reports, one table per run, or none while no report
+/// is published.
+fn benchmarks_page(root: &Path) -> Result<Option<Page>, String> {
     let published = root.join("bench").join("published");
     let mut runs: Vec<PathBuf> = match std::fs::read_dir(&published) {
         Ok(entries) => entries
@@ -478,10 +486,10 @@ fn benchmarks_page(root: &Path) -> Result<Page, String> {
         Err(_) => Vec::new(),
     };
     runs.sort();
-    let mut blocks = vec![Block::Heading(1, "Benchmarks".to_owned())];
     if runs.is_empty() {
-        blocks.push(Block::Para("No results are published yet.".to_owned()));
+        return Ok(None);
     }
+    let mut blocks = vec![Block::Heading(1, "Benchmarks".to_owned())];
     for path in runs {
         let shown_path = path
             .strip_prefix(root)
@@ -532,12 +540,12 @@ fn benchmarks_page(root: &Path) -> Result<Page, String> {
         ));
         blocks.push(Block::Para(format!("Source: `{shown_path}`.")));
     }
-    Ok(Page {
+    Ok(Some(Page {
         file: "benchmarks.html",
         title: "Benchmarks",
         summary: "Published benchmark results.",
         blocks,
-    })
+    }))
 }
 
 /// Pages written by hand in `site/pages/`, after the generated ones.
@@ -667,6 +675,21 @@ fn markdown_blocks(text: &str) -> Vec<Block> {
     blocks
 }
 
+/// The release the README sends its readers to while it describes the next
+/// version, or none once it describes the released one.
+///
+/// `scripts/front_page.py` writes the line and takes it out, so the README, the
+/// landing page and these pages say the same.
+fn released_before(root: &Path) -> Result<Option<String>, String> {
+    let readme = std::fs::read_to_string(root.join("README.md"))
+        .map_err(|err| format!("could not read README.md: {err}"))?;
+    Ok(readme
+        .split_once("<!-- next version -->")
+        .and_then(|(_, rest)| rest.split_once("/blob/v"))
+        .and_then(|(_, rest)| rest.split_once('/'))
+        .map(|(version, _)| version.to_owned()))
+}
+
 /// The page that lists the others.
 fn index_page(pages: &[Page], version: &str) -> Page {
     let list = pages
@@ -680,9 +703,9 @@ fn index_page(pages: &[Page], version: &str) -> Page {
         blocks: vec![
             Block::Heading(1, "Documentation".to_owned()),
             Block::Para(format!(
-                "The reference pages are generated from `rune reference --json` of rune \
-                 {version}, so they describe what the binary does. Embedding and Use cases are \
-                 written by hand in `site/pages`."
+                "The reference pages are generated from `rune reference --json` of {version}, \
+                 so they describe what the binary does. The guides are written by hand in \
+                 `site/pages`."
             )),
             Block::List(list),
         ],
@@ -706,7 +729,9 @@ fn list_item_html(item: &str) -> String {
 }
 
 /// Renders a page as HTML with the site's header.
-fn page_html(page: &Page, pages: &[(&str, &str)]) -> String {
+///
+/// `released` is the release to name when the page is about a later version.
+fn page_html(page: &Page, pages: &[(&str, &str)], released: Option<&str>) -> String {
     let mut out = String::new();
     out.push_str("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
     out.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n");
@@ -741,6 +766,13 @@ fn page_html(page: &Page, pages: &[(&str, &str)]) -> String {
         );
     }
     out.push_str("    </nav>\n  </div>\n</header>\n\n<main class=\"wrap\">\n");
+    if let Some(version) = released {
+        let _ = writeln!(
+            out,
+            "<p>{NEXT_VERSION} <a href=\"{REPOSITORY}/blob/v{version}/REFERENCE.md\">reference of \
+             v{version}</a>.</p>"
+        );
+    }
     for block in &page.blocks {
         match block {
             Block::Heading(level, text) => {
@@ -863,26 +895,31 @@ fn sitemap(pages: &[Page]) -> String {
 /// Nothing is written; the caller decides whether to write or compare. The
 /// output depends only on its inputs, in a fixed order, and carries no date.
 pub fn generate(root: &Path, reference: &Value) -> Result<Vec<Generated>, String> {
-    let version = text(reference, "version")?;
+    let released = released_before(root)?;
+    // Until it is released a build carries the number of the release before it.
+    let version = match released {
+        Some(_) => "the development version".to_owned(),
+        None => format!("rune {}", text(reference, "version")?),
+    };
     let mut pages = vec![
         commands_page(reference)?,
         configuration_page(reference)?,
         providers_page(reference)?,
         keys_page(reference)?,
         troubleshooting_page(reference)?,
-        benchmarks_page(root)?,
     ];
+    pages.extend(benchmarks_page(root)?);
     for written in WRITTEN {
         pages.push(written_page(root, *written)?);
     }
-    pages.insert(0, index_page(&pages, version));
+    pages.insert(0, index_page(&pages, &version));
     let nav: Vec<(&str, &str)> = pages.iter().map(|page| (page.file, page.title)).collect();
 
     let mut files = Vec::new();
     for page in &pages {
         files.push(Generated {
             path: format!("site/docs/{}", page.file),
-            bytes: page_html(page, &nav).into_bytes(),
+            bytes: page_html(page, &nav, released.as_deref()).into_bytes(),
         });
     }
     files.push(Generated {
@@ -896,7 +933,14 @@ pub fn generate(root: &Path, reference: &Value) -> Result<Vec<Generated>, String
         path: "site/llms.txt".to_owned(),
         bytes: llms_index(&current, &pages).into_bytes(),
     });
-    let full: String = pages.iter().map(page_text).collect();
+    let mut full = String::new();
+    if let Some(version) = &released {
+        let _ = writeln!(
+            full,
+            "{NEXT_VERSION} reference of v{version}: {REPOSITORY}/blob/v{version}/REFERENCE.md\n"
+        );
+    }
+    full.extend(pages.iter().map(page_text));
     files.push(Generated {
         path: "site/llms-full.txt".to_owned(),
         bytes: full.into_bytes(),
@@ -1103,6 +1147,7 @@ mod tests {
 In an app.
 ",
             ),
+            ("README.md", "# Rune\n"),
             ("site/pages/use-cases.md", "# Use cases\n\n- one\n- two\n"),
             ("site/pages/network.md", "# Network\n\nNo telemetry.\n"),
             ("scripts/install.ps1", "Write-Output install\n"),
@@ -1219,9 +1264,49 @@ In an app.
         assert!(sitemap.contains("/docs/providers.html"), "{sitemap}");
         let full = file(&files, "site/llms-full.txt");
         assert!(full.contains("rune connect example"), "{full}");
+        // A page that has nothing to show is not offered.
         assert!(
-            file(&files, "site/docs/benchmarks.html").contains("No results are published yet.")
+            !files
+                .iter()
+                .any(|file| file.path == "site/docs/benchmarks.html"),
         );
+        assert!(!full.contains("Benchmarks"), "{full}");
+    }
+
+    #[test]
+    fn pages_of_a_later_version_name_the_release_people_have() {
+        let root = root();
+        let files = generate(root.path(), &reference()).expect("generate");
+        let index = file(&files, "site/docs/index.html");
+        assert!(
+            index.contains("<code>rune reference --json</code> of rune 9.9.9,"),
+            "{index}"
+        );
+        assert!(!index.contains("next version"), "{index}");
+
+        // The line as `scripts/front_page.py` writes it.
+        std::fs::write(
+            root.path().join("README.md"),
+            "# Rune\n\n<!-- next version -->\n> This page describes the next version. For the \
+             one the installer gives you, read the [README of v9.9.8](https://github.com/AadiXC0DE/\
+             Rune/blob/v9.9.8/README.md).\n<!-- /next version -->\n",
+        )
+        .expect("write");
+        let files = generate(root.path(), &reference()).expect("generate");
+        let index = file(&files, "site/docs/index.html");
+        assert!(
+            index.contains("<code>rune reference --json</code> of the development version,"),
+            "{index}"
+        );
+        assert!(!index.contains("9.9.9"), "{index}");
+        for page in files
+            .iter()
+            .filter(|file| file.path.starts_with("site/docs/") && file.path.contains(".html"))
+        {
+            let html = std::str::from_utf8(&page.bytes).expect("utf8");
+            assert!(html.contains("blob/v9.9.8/REFERENCE.md"), "{}", page.path);
+        }
+        assert!(file(&files, "site/llms-full.txt").starts_with("This page describes the next"));
     }
 
     #[test]
