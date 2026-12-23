@@ -123,6 +123,10 @@ pub struct ToolOutput {
     pub image: Option<ToolImage>,
     /// What a command reported when the call saw it end.
     pub check: Option<CheckRun>,
+    /// What the call did to the workspace's files, for a call that names none.
+    /// The turn loop fills it in once the files have been compared, which may
+    /// be after the result was reported.
+    pub changes: Option<Box<crate::changes::Changes>>,
 }
 
 /// What a finished command reported, for the turn's verification state.
@@ -137,6 +141,37 @@ pub struct CheckRun {
     /// The sorted failing names joined by newlines, or, when none parse, the first 16 hex
     /// digits of the SHA-256 of the output's last 20 lines.
     pub signature: String,
+}
+
+/// Encodes bytes as standard base64 with padding.
+///
+/// Shared by clipboard output and images sent to a model.
+#[must_use]
+pub fn base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3).saturating_mul(4));
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk.first().copied().unwrap_or(0);
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        let triple = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+        let indexes = [
+            (triple >> 18) & 0x3f,
+            (triple >> 12) & 0x3f,
+            (triple >> 6) & 0x3f,
+            triple & 0x3f,
+        ];
+        for (position, index) in indexes.iter().enumerate() {
+            // A short final chunk emits padding instead of the bytes it does
+            // not have, which is what makes the encoding decodable.
+            if position > chunk.len() {
+                out.push('=');
+            } else {
+                out.push(char::from(ALPHABET[*index as usize]));
+            }
+        }
+    }
+    out
 }
 
 /// An image a tool returns for the model to see.
@@ -160,6 +195,7 @@ impl ToolOutput {
             diff: None,
             image: None,
             check: None,
+            changes: None,
         }
     }
 
@@ -180,6 +216,7 @@ impl ToolOutput {
             diff: None,
             image: None,
             check: None,
+            changes: None,
         }
     }
 
@@ -221,6 +258,9 @@ pub struct ExecutionContext {
     pub external_access: bool,
     /// Whether a separate user decision allowed private-network web access.
     pub private_network_access: bool,
+    /// Whether the user approved running this one command outside the sandbox
+    /// they chose. Nothing but that answer may set it.
+    pub outside_sandbox: bool,
     /// Whether shell network access is disabled, even with external access.
     pub offline: bool,
     /// Whether a command may run without a sandbox.
@@ -247,6 +287,11 @@ pub struct ExecutionContext {
     live_plan: Arc<std::sync::Mutex<crate::update_plan::PlanUpdate>>,
     /// Composite cancellation flag, checked between steps of long work.
     cancelled: Arc<AtomicBool>,
+    /// Another flag that also cancels, for work that can be stopped on its own.
+    also_cancelled: Option<Arc<AtomicBool>>,
+    /// Folders outside every root that commands may read, where the sandbox
+    /// grants reading folder by folder.
+    pub read_roots: Vec<Utf8PathBuf>,
     /// The conversation the calls belong to, where one tool serves several.
     owner: Option<Arc<str>>,
     /// What shell commands receive beyond the minimal environment.
@@ -256,12 +301,17 @@ pub struct ExecutionContext {
     /// Separate from `external_access`, which also lets file tools reach
     /// outside the workspace: granting network must not grant that.
     pub network: bool,
+    /// The hosts sandboxed commands may reach when they may not use the whole
+    /// network, for a user who named some.
+    pub hosts: Option<Arc<crate::hosts::CallHosts>>,
     /// Tool cache directories sandboxed commands may write.
     pub cache_roots: Vec<Utf8PathBuf>,
     /// Whether a tool may quote file contents in an error, such as the lines
     /// closest to a missed edit. False when reading that file would need an
     /// approval the model has not been given.
     pub quote_files: bool,
+    /// Whether an edit's result says that a file no longer parses.
+    pub check_edits: bool,
     /// Whether the model can see an image a tool attaches to its result.
     pub accepts_images: bool,
     /// The newest output lines of a running command, for a host to show.
@@ -277,6 +327,7 @@ impl ExecutionContext {
             additional_roots: Vec::new(),
             external_access: false,
             private_network_access: false,
+            outside_sandbox: false,
             offline: false,
             allow_unsandboxed: false,
             sandboxed: true,
@@ -284,11 +335,15 @@ impl ExecutionContext {
             result_store: None,
             live_plan: Arc::default(),
             cancelled: Arc::new(AtomicBool::new(false)),
+            also_cancelled: None,
+            read_roots: Vec::new(),
             owner: None,
             environment: Arc::default(),
             network: false,
+            hosts: None,
             cache_roots: Vec::new(),
             quote_files: true,
+            check_edits: false,
             accepts_images: false,
             live_tail: None,
         }
@@ -305,6 +360,13 @@ impl ExecutionContext {
     #[must_use]
     pub const fn with_accepts_images(mut self, accepts: bool) -> Self {
         self.accepts_images = accepts;
+        self
+    }
+
+    /// Has the result of an edit say when a file it wrote no longer parses.
+    #[must_use]
+    pub const fn with_edit_checks(mut self) -> Self {
+        self.check_edits = true;
         self
     }
 
@@ -327,6 +389,25 @@ impl ExecutionContext {
     pub const fn with_network(mut self, network: bool) -> Self {
         self.network = network;
         self
+    }
+
+    /// Lets sandboxed shell commands reach the hosts a session allows.
+    #[must_use]
+    pub fn with_hosts(mut self, hosts: Option<Arc<rune_exec::network::Hosts>>) -> Self {
+        self.hosts = hosts.map(|hosts| {
+            Arc::new(crate::hosts::CallHosts::new(
+                hosts,
+                rune_core::hosts::HostList::default(),
+            ))
+        });
+        self
+    }
+
+    /// Whether commands are held to the hosts the user named. Offline mode
+    /// allows none of them, and the whole network makes a list pointless.
+    #[must_use]
+    pub const fn holds_to_hosts(&self) -> bool {
+        self.hosts.is_some() && !self.offline && !self.network && !self.external_access
     }
 
     /// Sets what shell commands receive beyond the minimal environment.
@@ -354,6 +435,13 @@ impl ExecutionContext {
     #[must_use]
     pub const fn with_private_network_access(mut self, allowed: bool) -> Self {
         self.private_network_access = allowed;
+        self
+    }
+
+    /// Carries the user's answer about running this command outside the sandbox.
+    #[must_use]
+    pub const fn with_outside_sandbox(mut self, approved: bool) -> Self {
+        self.outside_sandbox = approved;
         self
     }
 
@@ -454,6 +542,7 @@ impl ExecutionContext {
             additional_roots: self.additional_roots.clone(),
             external_access: self.external_access,
             private_network_access: self.private_network_access,
+            outside_sandbox: self.outside_sandbox,
             offline: self.offline,
             allow_unsandboxed: self.allow_unsandboxed,
             sandboxed: self.sandboxed,
@@ -461,11 +550,15 @@ impl ExecutionContext {
             result_store: self.result_store.clone(),
             live_plan: Arc::clone(&self.live_plan),
             cancelled: Arc::clone(&self.cancelled),
+            also_cancelled: self.also_cancelled.clone(),
+            read_roots: self.read_roots.clone(),
             owner: self.owner.clone(),
             environment: Arc::clone(&self.environment),
             network: self.network,
+            hosts: self.hosts.clone(),
             cache_roots: self.cache_roots.clone(),
             quote_files: self.quote_files,
+            check_edits: self.check_edits,
             accepts_images: self.accepts_images,
             live_tail: self.live_tail.clone(),
         }
@@ -483,6 +576,14 @@ impl ExecutionContext {
         }
     }
 
+    /// Has calls stop when `flag` is set as well, for a part of a turn that can
+    /// be stopped while the rest goes on.
+    #[must_use]
+    pub fn also_cancelled_by(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.also_cancelled = Some(flag);
+        self
+    }
+
     /// Returns a cancellation handle for this context.
     #[must_use]
     pub fn cancellation(&self) -> Cancellation {
@@ -495,6 +596,10 @@ impl ExecutionContext {
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Relaxed)
+            || self
+                .also_cancelled
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Relaxed))
     }
 
     /// Returns every root a tool may reach, with the primary root first.
@@ -620,6 +725,13 @@ pub trait Tool: Send + Sync {
     /// Returns true when `id` names a command this tool started, for the
     /// conversation `context` belongs to, and still holds.
     fn started(&self, _id: &str, _context: &ExecutionContext) -> bool {
+        false
+    }
+
+    /// Returns true when `process` is the id of a command this tool started, or
+    /// of a process that command started, for the conversation `context`
+    /// belongs to.
+    fn owns_process(&self, _process: u32, _context: &ExecutionContext) -> bool {
         false
     }
 
@@ -1067,6 +1179,19 @@ mod tests {
         handle.cancel();
         assert!(context.is_cancelled());
         assert!(handle.is_cancelled());
+    }
+
+    #[test]
+    fn a_part_of_a_turn_can_be_cancelled_alone() {
+        let turn = ExecutionContext::new(Utf8PathBuf::from("/w"));
+        let flag = Arc::new(AtomicBool::new(false));
+        let part = turn.fork().also_cancelled_by(Arc::clone(&flag));
+        flag.store(true, Ordering::Relaxed);
+        assert!(part.fork().is_cancelled());
+        assert!(!turn.is_cancelled());
+        flag.store(false, Ordering::Relaxed);
+        turn.cancellation().cancel();
+        assert!(part.is_cancelled());
     }
 
     #[test]

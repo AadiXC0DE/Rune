@@ -66,6 +66,39 @@ pub struct Command {
     /// writes a file through a redirection, or its text could not be read to
     /// the end.
     pub needs_exact: bool,
+    /// How each of `words` was written.
+    pub(crate) shapes: Vec<Shape>,
+    /// The command as written with its redirections cut out.
+    pub(crate) bare: String,
+    /// The files its redirections write.
+    pub(crate) writes: Vec<Word>,
+    /// The files its redirections read.
+    pub(crate) reads: Vec<Word>,
+    /// True when part of the command was not read: a here-document, whose body
+    /// is input and not commands, or a quotation without its end.
+    pub(crate) unread: bool,
+    /// True when a parenthesis follows its words, as where a function is defined.
+    pub(crate) opens_group: bool,
+}
+
+/// What quoting left for the shell to do with a word.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) struct Shape {
+    /// The shell puts something else in its place: a variable, the output of a
+    /// command, the home directory, one word per brace, or an escape this
+    /// reader does not decode.
+    pub(crate) expands: bool,
+    /// It names files by a pattern.
+    pub(crate) pattern: bool,
+    /// Part of it was quoted, so a pattern character in it may stand for itself.
+    pub(crate) quoted: bool,
+}
+
+/// A word with how it was written.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct Word {
+    pub(crate) text: String,
+    pub(crate) shape: Shape,
 }
 
 impl Command {
@@ -85,6 +118,83 @@ impl Command {
                     Some((flag, after)) if flag == "-p" => after,
                     _ => rest,
                 };
+            } else {
+                break;
+            }
+        }
+        words
+    }
+
+    /// Returns the words [`Self::argv`] returns, each with how it was written.
+    pub(crate) fn shaped(&self) -> Vec<Word> {
+        let passed = self.words.len().saturating_sub(self.argv().len());
+        self.words
+            .iter()
+            .zip(&self.shapes)
+            .skip(passed)
+            .map(|(text, shape)| Word {
+                text: text.clone(),
+                shape: *shape,
+            })
+            .collect()
+    }
+
+    /// Returns the command without what stands before its program and leaves
+    /// open neither which program runs nor what it does: `timeout` with its
+    /// limit, and assignments of variables no program is known to act on.
+    ///
+    /// An assignment that could change what runs, such as `PATH=/tmp`, stays,
+    /// and the command is then one no rule for its program was written about.
+    #[must_use]
+    pub fn stripped(&self) -> Self {
+        let passed = self.words.len().saturating_sub(self.argv().len());
+        let words = self.argv();
+        let shape = |at: usize| {
+            self.shapes
+                .get(passed.saturating_add(at))
+                .copied()
+                .unwrap_or_default()
+        };
+        let mut at = 0_usize;
+        while words.get(at).is_some_and(|word| {
+            is_harmless_assignment(word) && !shape(at).expands && !shape(at).pattern
+        }) {
+            at = at.saturating_add(1);
+        }
+        while let Some(length) = timeout_prefix(words.get(at..).unwrap_or_default()) {
+            at = at.saturating_add(length);
+        }
+        // With nothing left to run, the assignment is the command.
+        if at >= words.len() {
+            return self.clone();
+        }
+        Self {
+            words: words.get(at..).unwrap_or_default().to_vec(),
+            shapes: self
+                .shapes
+                .get(passed.saturating_add(at)..)
+                .unwrap_or_default()
+                .to_vec(),
+            ..self.clone()
+        }
+    }
+
+    /// Whether an assignment stands before the program.
+    pub(crate) fn is_assigned(&self) -> bool {
+        self.argv().first().is_some_and(|word| is_assignment(word))
+    }
+
+    /// Returns the words from the program on, passing over every assignment
+    /// and `timeout`. Only a refusal may read these: an assignment can change
+    /// which program the name stands for.
+    #[must_use]
+    pub fn behind_prefixes(&self) -> &[String] {
+        let mut words = self.argv();
+        while let Some((first, rest)) = words.split_first() {
+            if is_assignment(first) {
+                words = rest;
+            } else if let Some(length) = timeout_prefix(words) {
+                words = words.get(length..).unwrap_or_default();
             } else {
                 break;
             }
@@ -119,7 +229,7 @@ impl Command {
     }
 
     /// Returns the command lines this command hands to another interpreter.
-    fn scripts(&self) -> Vec<String> {
+    pub(crate) fn scripts(&self) -> Vec<String> {
         let mut scripts = Vec::new();
         let unwrapped = unwrap(&self.words, &mut scripts);
         if let Some((program, arguments)) = unwrapped.split_first() {
@@ -138,6 +248,73 @@ impl Command {
         }
         scripts
     }
+}
+
+/// Returns how many words `timeout` and its own arguments take, when the words
+/// start with it and a command follows.
+fn timeout_prefix(words: &[String]) -> Option<usize> {
+    if program_name(words.first()?) != "timeout" {
+        return None;
+    }
+    let mut at = 1_usize;
+    loop {
+        match words.get(at)?.as_str() {
+            "-k" | "--kill-after" | "-s" | "--signal" => at = at.saturating_add(2),
+            "--preserve-status" | "--foreground" | "-v" | "--verbose" => {
+                at = at.saturating_add(1);
+            }
+            option if option.starts_with("--kill-after=") || option.starts_with("--signal=") => {
+                at = at.saturating_add(1);
+            }
+            limit => {
+                let number = limit.strip_suffix(['s', 'm', 'h', 'd']).unwrap_or(limit);
+                let is_limit = number.starts_with(|first: char| first.is_ascii_digit())
+                    && number
+                        .chars()
+                        .all(|letter| letter.is_ascii_digit() || letter == '.');
+                at = at.saturating_add(1);
+                return (is_limit && words.len() > at).then_some(at);
+            }
+        }
+    }
+}
+
+/// Variables that change how a program prints, counts or finds the time, and
+/// never what it starts or loads. Any other one stays part of the command, since
+/// nearly every tool has one that names a program: `RUSTFMT`, `VISUAL`, `CC`.
+const HARMLESS_VARIABLES: &[&str] = &[
+    "CARGO_INCREMENTAL",
+    "CARGO_TERM_COLOR",
+    "CI",
+    "CLICOLOR",
+    "CLICOLOR_FORCE",
+    "COLUMNS",
+    "DEBUG",
+    "FORCE_COLOR",
+    "LANG",
+    "LANGUAGE",
+    "LINES",
+    "NODE_ENV",
+    "NO_COLOR",
+    "PORT",
+    "PYTHONDONTWRITEBYTECODE",
+    "PYTHONIOENCODING",
+    "PYTHONUNBUFFERED",
+    "PYTHONUTF8",
+    "RUST_BACKTRACE",
+    "RUST_LOG",
+    "TERM",
+    "TZ",
+];
+
+/// Whether a word assigns a variable that is not known to change what a
+/// program does beyond its own output, such as `LC_ALL=C` or `NO_COLOR=1`.
+fn is_harmless_assignment(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=').filter(|_| is_assignment(word)) else {
+        return false;
+    };
+    let name = name.to_ascii_uppercase();
+    name.starts_with("LC_") || HARMLESS_VARIABLES.contains(&name.as_str())
 }
 
 /// Splits a command line into the commands it runs, nested ones included.
@@ -257,6 +434,8 @@ enum Redirect {
     Duplicate,
     /// Reads the target, which changes nothing.
     Input,
+    /// Hands the target on as text.
+    Text,
     /// A here-document, whose body this reader does not follow.
     HereDocument,
 }
@@ -269,7 +448,7 @@ impl Redirect {
             Self::Duplicate => {
                 target != "-" && !target.chars().all(|character| character.is_ascii_digit())
             }
-            Self::Input => false,
+            Self::Input | Self::Text => false,
             Self::HereDocument => true,
         }
     }
@@ -280,10 +459,20 @@ impl Redirect {
 struct Pending {
     start: usize,
     words: Vec<String>,
+    shapes: Vec<Shape>,
     word: String,
+    shape: Shape,
     in_word: bool,
     redirect: Option<Redirect>,
+    writes: Vec<Word>,
+    reads: Vec<Word>,
+    /// Where the redirection being read starts.
+    redirect_at: usize,
+    /// Where each redirection starts and ends.
+    cuts: Vec<(usize, usize)>,
     needs_exact: bool,
+    unread: bool,
+    opens_group: bool,
 }
 
 impl Pending {
@@ -291,10 +480,18 @@ impl Pending {
         Self {
             start,
             words: Vec::new(),
+            shapes: Vec::new(),
             word: String::new(),
+            shape: Shape::default(),
             in_word: false,
             redirect: None,
+            writes: Vec::new(),
+            reads: Vec::new(),
+            redirect_at: start,
+            cuts: Vec::new(),
             needs_exact: false,
+            unread: false,
+            opens_group: false,
         }
     }
 
@@ -303,19 +500,36 @@ impl Pending {
         self.in_word = true;
     }
 
-    fn end_word(&mut self) {
+    /// Adds a character no quote covers, noting what the shell makes of it.
+    fn push_bare(&mut self, character: char) {
+        match character {
+            '$' | '{' | '}' => self.shape.expands = true,
+            '~' if !self.in_word || self.word.ends_with(['=', ':']) => self.shape.expands = true,
+            '*' | '?' | '[' => self.shape.pattern = true,
+            _ => {}
+        }
+        self.push(character);
+    }
+
+    /// Ends the word being read, which `at` follows.
+    fn end_word(&mut self, at: usize) {
         if !self.in_word {
             return;
         }
         let word = std::mem::take(&mut self.word);
+        let shape = std::mem::take(&mut self.shape);
         self.in_word = false;
-        match self.redirect.take() {
-            Some(redirect) => {
-                if redirect.writes_to(&word) {
-                    self.needs_exact = true;
-                }
+        if let Some(redirect) = self.redirect.take() {
+            self.cuts.push((self.redirect_at, at));
+            if redirect.writes_to(&word) {
+                self.needs_exact = true;
+                self.writes.push(Word { text: word, shape });
+            } else if redirect == Redirect::Input {
+                self.reads.push(Word { text: word, shape });
             }
-            None => self.words.push(word),
+        } else {
+            self.words.push(word);
+            self.shapes.push(shape);
         }
     }
 }
@@ -344,6 +558,7 @@ impl Parser {
         if self.too_deep {
             for command in &mut self.commands {
                 command.needs_exact = true;
+                command.unread = true;
             }
         }
         self.commands
@@ -377,6 +592,8 @@ impl Parser {
                 }
                 '$' if self.peek(1) == Some('"') => {
                     self.advance(1);
+                    // The shell looks this text up in a translation.
+                    pending.shape.expands = true;
                     self.double_quoted(&mut pending);
                 }
                 '$' if self.peek(1) == Some('(') => self.substitution(&mut pending, 2, ')'),
@@ -385,6 +602,11 @@ impl Parser {
                 '<' | '>' => self.redirect(&mut pending),
                 '&' if self.peek(1) == Some('>') => self.redirect(&mut pending),
                 '(' => {
+                    pending.opens_group = pending.in_word
+                        || pending
+                            .words
+                            .iter()
+                            .any(|word| !LEADING_KEYWORDS.contains(&word.as_str()));
                     self.finish(pending, self.pos);
                     self.advance(1);
                     let _ = self.nest(Some(')'));
@@ -397,17 +619,18 @@ impl Parser {
                 }
                 '#' if !pending.in_word => self.comment(),
                 ' ' | '\t' | '\r' => {
-                    pending.end_word();
+                    pending.end_word(self.pos);
                     self.advance(1);
                 }
                 other => {
-                    pending.push(other);
+                    pending.push_bare(other);
                     self.advance(1);
                 }
             }
         }
         if close.is_some() {
             pending.needs_exact = true;
+            pending.unread = true;
         }
         self.finish(pending, self.pos);
         close.is_none()
@@ -440,9 +663,10 @@ impl Parser {
 
     /// Records the command read so far, and any command line it hands on.
     fn finish(&mut self, mut pending: Pending, end: usize) {
-        pending.end_word();
+        pending.end_word(end);
         if pending.redirect.is_some() {
             pending.needs_exact = true;
+            pending.unread = true;
         }
         let closing_only = pending
             .words
@@ -452,15 +676,30 @@ impl Parser {
             return;
         }
         let start = pending.start.min(end);
-        let raw = self.chars[start..end]
-            .iter()
-            .collect::<String>()
-            .trim()
-            .to_owned();
+        let written = |from: usize, to: usize| -> String {
+            let text = self.chars.get(from..to).unwrap_or_default();
+            text.iter().collect::<String>().trim().to_owned()
+        };
+        let raw = written(start, end);
+        let mut kept: Vec<String> = Vec::new();
+        let mut from = start;
+        for &(cut, after) in pending.cuts.iter().chain(&[(end, end)]) {
+            let part = written(from, cut);
+            if !part.is_empty() {
+                kept.push(part);
+            }
+            from = after;
+        }
         let command = Command {
             raw,
             words: pending.words,
             needs_exact: pending.needs_exact,
+            shapes: pending.shapes,
+            bare: kept.join(" "),
+            writes: pending.writes,
+            reads: pending.reads,
+            unread: pending.unread,
+            opens_group: pending.opens_group,
         };
         for script in command.scripts() {
             self.nest_line(&script);
@@ -474,6 +713,7 @@ impl Parser {
             Some('\n') => self.advance(2),
             Some(next) => {
                 pending.push(next);
+                pending.shape.quoted = true;
                 self.advance(2);
             }
             None => self.advance(1),
@@ -483,6 +723,9 @@ impl Parser {
     fn single_quoted(&mut self, pending: &mut Pending, escapes: bool) {
         self.advance(1);
         pending.in_word = true;
+        pending.shape.quoted = true;
+        // `$'...'` decodes escapes that this reader only passes over.
+        pending.shape.expands |= escapes;
         loop {
             match self.peek(0) {
                 Some('\'') => {
@@ -501,6 +744,7 @@ impl Parser {
                 }
                 None => {
                     pending.needs_exact = true;
+                    pending.unread = true;
                     return;
                 }
             }
@@ -510,6 +754,7 @@ impl Parser {
     fn double_quoted(&mut self, pending: &mut Pending) {
         self.advance(1);
         pending.in_word = true;
+        pending.shape.quoted = true;
         loop {
             match self.peek(0) {
                 Some('"') => {
@@ -530,11 +775,13 @@ impl Parser {
                 Some('$') if self.peek(1) == Some('(') => self.substitution(pending, 2, ')'),
                 Some('`') => self.substitution(pending, 1, '`'),
                 Some(character) => {
+                    pending.shape.expands |= character == '$';
                     pending.word.push(character);
                     self.advance(1);
                 }
                 None => {
                     pending.needs_exact = true;
+                    pending.unread = true;
                     return;
                 }
             }
@@ -547,13 +794,16 @@ impl Parser {
         self.advance(open);
         if !self.nest(Some(close)) {
             pending.needs_exact = true;
+            pending.unread = true;
         }
+        pending.shape.expands = true;
         let end = self.pos.min(self.chars.len());
         pending.word.extend(&self.chars[start..end]);
         pending.in_word = true;
     }
 
     fn redirect(&mut self, pending: &mut Pending) {
+        let mut start = self.pos;
         // A descriptor number written against the operator belongs to it.
         if pending.in_word
             && !pending.word.is_empty()
@@ -562,13 +812,16 @@ impl Parser {
                 .chars()
                 .all(|character| character.is_ascii_digit())
         {
+            start = start.saturating_sub(pending.word.chars().count());
             pending.word.clear();
+            pending.shape = Shape::default();
             pending.in_word = false;
         } else {
-            pending.end_word();
+            pending.end_word(start);
         }
+        pending.redirect_at = start;
         let (redirect, length) = match (self.peek(0), self.peek(1), self.peek(2)) {
-            (Some('<'), Some('<'), Some('<')) => (Redirect::Input, 3),
+            (Some('<'), Some('<'), Some('<')) => (Redirect::Text, 3),
             (Some('<'), Some('<'), Some('-')) => (Redirect::HereDocument, 3),
             (Some('<'), Some('<'), _) => (Redirect::HereDocument, 2),
             (Some('<'), Some('&'), _) => (Redirect::Input, 2),
@@ -583,6 +836,7 @@ impl Parser {
         self.advance(length);
         if redirect == Redirect::HereDocument {
             pending.needs_exact = true;
+            pending.unread = true;
         }
         pending.redirect = Some(redirect);
     }
@@ -759,6 +1013,61 @@ mod tests {
                 .flat_map(Command::deny_forms)
                 .collect::<Vec<_>>();
             assert!(forms.contains(&"rm -rf x".to_owned()), "{line}: {forms:?}");
+        }
+    }
+
+    #[test]
+    fn what_stands_before_a_program_is_passed_over_when_it_changes_nothing() {
+        let stripped = |line: &str| split(line)[0].stripped().argv().join(" ");
+        for (line, expected) in [
+            ("LANG=C ls", "ls"),
+            ("LC_ALL=C NO_COLOR=1 sort a", "sort a"),
+            ("timeout 5 ls", "ls"),
+            ("timeout -k 5 -s KILL 1.5m ls -l", "ls -l"),
+            ("CI=1 timeout --signal=INT 10s ls", "ls"),
+            ("if timeout 5 ls", "ls"),
+            // These say what runs, or are read by what runs.
+            ("PATH=/tmp ls", "PATH=/tmp ls"),
+            // Nor is a name nobody here knows: it may name a program.
+            ("FOO=1 ls", "FOO=1 ls"),
+            ("RUSTFMT=./x cargo fmt", "RUSTFMT=./x cargo fmt"),
+            ("VISUAL=./x git commit", "VISUAL=./x git commit"),
+            ("LD_PRELOAD=x ls", "LD_PRELOAD=x ls"),
+            ("GIT_PAGER=x git log", "GIT_PAGER=x git log"),
+            ("RIPGREP_CONFIG_PATH=x rg a", "RIPGREP_CONFIG_PATH=x rg a"),
+            ("FOO=$(id) ls", "FOO=$(id) ls"),
+            ("FOO=1", "FOO=1"),
+            ("timeout ls", "timeout ls"),
+            ("timeout 5", "timeout 5"),
+            ("timeout --unknown 5 ls", "timeout --unknown 5 ls"),
+            ("timeout 5 FOO=1 ls", "FOO=1 ls"),
+        ] {
+            let line_commands = split(line);
+            let command = line_commands.last().expect("a command");
+            assert_eq!(command.stripped().argv().join(" "), expected, "{line}");
+        }
+        assert_eq!(stripped("ls"), "ls");
+        for line in ["PATH=/tmp timeout 5 rm a", "FOO=1 rm a", "timeout 5 rm a"] {
+            assert_eq!(split(line)[0].behind_prefixes().join(" "), "rm a", "{line}");
+        }
+    }
+
+    #[test]
+    fn a_command_without_its_redirections_reads_back_the_same() {
+        for (line, expected) in [
+            ("cargo test > out.txt 2>&1", "cargo test"),
+            ("grep 'a b' f >> out", "grep 'a b' f"),
+            ("echo it\\'s '' > out", "echo it\\'s ''"),
+            // A quote would keep the shell from putting anything in its place.
+            (">out cat ~/a*  <\"$HOME/b c\" $X", "cat ~/a* $X"),
+            ("cat 2>/dev/null a 1>&2", "cat a"),
+            ("cat a <<< \"b c\"", "cat a"),
+        ] {
+            let command = split(line).swap_remove(0);
+            assert_eq!(command.bare, expected, "{line}");
+            let again = split(&command.bare).swap_remove(0);
+            assert_eq!(again.words, command.words, "{line}");
+            assert_eq!(again.shapes, command.shapes, "{line}");
         }
     }
 

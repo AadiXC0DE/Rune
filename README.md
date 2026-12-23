@@ -3,12 +3,13 @@
 [![CI](https://github.com/AadiXC0DE/Rune/actions/workflows/ci.yml/badge.svg)](https://github.com/AadiXC0DE/Rune/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-Rune is an open-source coding agent written in Rust. It runs in a terminal, in
-scripts and CI, in editors that speak the Agent Client Protocol, and inside
-other programs through libraries for Rust, Node, Python and C.
+Rune is an open-source coding agent. You tell it what you want in a terminal; it reads
+your project, changes files, runs commands and checks the result. It works with the
+model you choose, hosted or on your own machine.
 
-It is one native binary for macOS, Linux and Windows. There is no account and
-no telemetry, and it works with any model provider, hosted or local.
+It is one native binary for macOS, Linux and Windows, written in Rust, with no account
+and no telemetry. It also runs in scripts and CI, in editors that speak the Agent Client
+Protocol, and inside other programs.
 
 Try it without installing at [rune.heyaadi.com](https://rune.heyaadi.com): the
 page runs the harness as WebAssembly.
@@ -48,19 +49,27 @@ Release archives for each platform are on the
 
 ```sh
 rune                                  # start a session in the current directory
+rune "fix the failing test"           # start one with a prompt
 rune ask "why does the build fail?"   # one request, then exit
 ```
 
-The first `rune` connects a model provider. If a provider's API key is exported
-in your shell, or a local model server is running, it is offered first and Enter
-takes it; otherwise choose the provider you have and paste its key. The session
-starts on that provider's default model, and `/model` changes it.
+The first time, Rune shows a short list of model providers under the prompt. A key
+exported in your shell, or a model server running on your machine, comes first and Enter
+takes it. Otherwise choose what you have and paste its key, or choose ChatGPT and sign in
+in the browser. What you type before that is kept and sent once you are connected.
 
-In a script, or to add another provider, name it:
+In a session:
+
+- `/model` changes the model and connects further providers; `/help` lists the rest.
+- Escape stops what is running. `/undo` takes back the last changes.
+- Shift-Tab switches between `ask`, `auto` and planning, which changes nothing.
+
+A script names the provider instead:
 
 ```sh
-rune connect anthropic                # reads ANTHROPIC_API_KEY, or asks for the key
+rune connect anthropic                # reads ANTHROPIC_API_KEY
 rune connect openai --model <id>      # start on a model of your choice
+rune connect chatgpt                  # sign in with a ChatGPT Plus or Pro plan
 ```
 
 `rune doctor` checks the setup, including what the sandbox enforces on your
@@ -70,13 +79,15 @@ machine.
 
 - **Runs commands in a sandbox.** Seatbelt on macOS and bubblewrap on Linux
   keep writes inside the workspace, hide credential files and turn the network
-  off for commands. Windows has no sandbox yet; there, commands run under the
-  approval rules only.
+  off for commands. On Windows 11, `sandbox = "windows"` keeps them from writing
+  or deleting anything outside the project and from reading credentials; without
+  it they run under the approval rules only.
 - **Asks before risky changes.** Reading and editing the project need no
-  approval. Commands outside the safe defaults, and edits to files that run on
-  their own (git hooks, CI workflows, editor and tool-server settings), ask
-  first. `rune permissions --explain` shows which rule decided and where it came
-  from.
+  approval. In the default mode, `auto`, known reading, test and build commands run,
+  a second model reviews the others, and what it does not clear is put to you. A command
+  that publishes, or destroys what undo cannot bring back, is always put to you. Edits to
+  files that run on their own, such as git hooks and CI workflows, are reviewed too. In
+  `ask` mode every command is put to you. `rune permissions --explain` shows which rule decided and where it came from.
 - **Works with any provider.** Anthropic, OpenAI, Gemini, DeepSeek, Kimi, GLM,
   MiniMax, Mistral, xAI, Groq, OpenRouter, Vercel, OpenCode, and any
   OpenAI-compatible endpoint, including Ollama, llama.cpp and LM Studio.
@@ -84,7 +95,7 @@ machine.
   codes and cost and time limits, for scripts and CI. A GitHub action reviews
   pull requests and works on issues.
 - **Keeps long sessions going.** Sessions are saved and resumable, compact
-  themselves near the context limit, and every turn can be undone.
+  themselves near the context limit, and in a git repository every turn can be undone.
 - **Extends.** MCP servers, skills, hooks, custom commands and subagents.
 
 ## Use it from other programs
@@ -105,6 +116,9 @@ Working examples for each are in [`examples/`](examples/).
 - [SECURITY.md](SECURITY.md): what the sandbox and the rules defend against,
   and how to report a problem.
 - [CHANGELOG.md](CHANGELOG.md): what changed in each release.
+
+The same on the web, with every setting, key and provider:
+[rune.heyaadi.com/docs](https://rune.heyaadi.com/docs/index.html).
 
 ## Status
 

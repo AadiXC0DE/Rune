@@ -67,6 +67,8 @@ pub enum ChangeKind {
     Patch,
     /// `rename_file`.
     Rename,
+    /// A command, which leaves no line counts.
+    Command,
 }
 
 impl ChangeKind {
@@ -76,6 +78,7 @@ impl ChangeKind {
             Self::Write => "write",
             Self::Patch => "patch",
             Self::Rename => "rename",
+            Self::Command => "command",
         }
     }
 }
@@ -147,7 +150,23 @@ impl Ledger {
                 }
             }
             "shell" => self.record_shell(&arguments, result),
+            // A child that changed files says which.
+            "subagent" => self.record_changes(result),
             _ => {}
+        }
+    }
+
+    /// Records the files a command was found to have changed, once they have
+    /// been compared, which is after its result was recorded.
+    pub fn record_changes(&mut self, call: &CallResult) {
+        let Some(changes) = &call.output.changes else {
+            return;
+        };
+        for path in changes.files.iter().take(MAX_CHANGED).rev() {
+            self.change(path.clone(), ChangeKind::Command, 0, 0);
+        }
+        if !changes.files.is_empty() {
+            self.settled = crate::verify::checks_own_change(call);
         }
     }
 
@@ -278,6 +297,10 @@ impl Ledger {
             self.changed[..kept.changed]
                 .iter()
                 .map(|entry| {
+                    // How many lines a command changed is not known.
+                    if entry.how == ChangeKind::Command {
+                        return format!("- {} ({})", entry.path, entry.how.label());
+                    }
                     format!(
                         "- {} +{} -{} ({})",
                         entry.path,
@@ -455,7 +478,7 @@ fn patch_counts(input: &str, diff: Option<&str>) -> Vec<(String, u64, u64)> {
 /// Sessions a shell result names, in order: true for one still running
 /// (`as session {id} (`, `session {id} running`, `session {id} survived`),
 /// false for one that ended (`session {id} ended`).
-fn session_mentions(text: &str) -> Vec<(String, bool)> {
+pub(crate) fn session_mentions(text: &str) -> Vec<(String, bool)> {
     const WORD: &str = "session ";
     let mut mentions = Vec::new();
     let mut rest = text;
@@ -518,6 +541,39 @@ mod tests {
             &serde_json::json!({"action": "run", "command": command}),
             output,
         )
+    }
+
+    #[test]
+    fn files_a_command_changed_are_recorded_and_settled_by_its_own_check() {
+        let mut ledger = Ledger::default();
+        let mut call = result(
+            "shell",
+            &serde_json::json!({"action": "run", "command": "sed -i s/a/b/ a.rs b.rs"}),
+            ToolOutput::success("$ sed -i s/a/b/ a.rs b.rs\n[exit 0]"),
+        );
+        call.output.changes = Some(Box::new(rune_tools::changes::Changes {
+            files: vec!["a.rs".to_owned(), "b.rs".to_owned()],
+            ..rune_tools::changes::Changes::default()
+        }));
+        ledger.record(&call);
+        ledger.record_changes(&call);
+        let paths: Vec<_> = ledger
+            .changed
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect();
+        assert_eq!(paths, ["a.rs", "b.rs"]);
+        assert!(!ledger.settled, "nothing checked the change");
+        let text = ledger.render(&PlanUpdate::default(), &[]);
+        assert!(text.contains("- a.rs (command)"), "{text}");
+
+        call.call.arguments = serde_json::json!({
+            "action": "run", "command": "sed -i s/a/b/ a.rs b.rs && cargo test",
+        })
+        .to_string();
+        ledger.record(&call);
+        ledger.record_changes(&call);
+        assert!(ledger.settled);
     }
 
     #[test]

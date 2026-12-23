@@ -189,7 +189,7 @@ fn run_with(
         check_workspace(workspace),
         check_state_root(paths),
         check_legacy_layout(),
-        update_check(settings.offline, latest),
+        update_check(settings, latest),
         check_terminal(),
         windows_configuration(
             check_config_layers(settings),
@@ -222,11 +222,19 @@ fn run_with(
     let sandbox = check_sandbox(settings);
     let sandboxed = sandbox.outcome == Outcome::Ok;
     checks.push(sandbox);
-    checks.push(network_check(settings, sandboxed));
+    checks.push(if crate::sandbox::holds_to_hosts(settings) {
+        network_hosts_check(settings, rune_exec::detect().holds_to_gate())
+    } else {
+        network_check(settings, sandboxed)
+    });
+    checks.push(web_search_check(settings, paths));
     checks.push(git_check());
     checks.push(checkpoints_check(crate::checkpoint::store_size(
         paths, workspace,
     )));
+    checks.extend(copies_check(
+        &rune_session::work_copy::Copies::new(paths).kept(),
+    ));
     checks.extend(mcp_checks(settings, paths, workspace));
     checks.extend(command_tool_checks(&crate::command_tools::load(
         settings, paths, workspace,
@@ -318,6 +326,11 @@ pub fn catalogue() -> Vec<(&'static str, &'static str, &'static str)> {
             "set shell_network or use /network",
         ),
         (
+            "web search",
+            "the service web_search asks, and whether it refuses Rune here",
+            "run rune connect brave or rune connect tavily to use a key",
+        ),
+        (
             "git",
             "git, which undo of command changes needs",
             "install git",
@@ -337,7 +350,11 @@ pub fn catalogue() -> Vec<(&'static str, &'static str, &'static str)> {
             "command tools and the file each is defined in",
             "fix the named definition or run rune projects approve",
         ),
-        ("shell", "the shell commands run through", "set SHELL"),
+        (
+            "shell",
+            "the shell commands run through",
+            "set the shell setting",
+        ),
         ("disk", "free space where sessions are kept", "free space"),
         (
             "proxy",
@@ -391,23 +408,23 @@ fn listing_check(
         return Check::skipped("provider", "not checked: offline mode");
     };
     match listed {
-        Err(err)
-            if matches!(
-                err.code(),
-                ErrorCode::AuthenticationRequired | ErrorCode::PermissionDenied
-            ) =>
-        {
-            let source = settings.api_key_env.as_deref().map_or_else(
-                || "the stored credential".to_owned(),
-                |name| format!("${name}"),
-            );
+        // Nothing was sent: there is no key to send.
+        Err(err) if err.code() == ErrorCode::AuthenticationRequired && !answered(err) => {
+            Check::fail("provider", err.code(), err.message())
+                .with_hint(err.hint().unwrap_or("run rune connect"))
+        }
+        Err(err) if err.detail().observed.as_deref() == Some("http 401") => {
+            let (source, hint) = key_source(settings);
             Check::fail(
                 "provider",
                 err.code(),
-                format!("the endpoint refused the key from {source}"),
+                format!("the endpoint refused {source}"),
             )
-            .with_hint("run rune connect")
+            .with_hint(hint)
         }
+        // It answered, so the address is right and the reason is its own.
+        Err(err) if answered(err) => Check::fail("provider", err.code(), err.message())
+            .with_hint(err.hint().unwrap_or("run rune connect")),
         Err(err) => Check::fail(
             "provider",
             err.code(),
@@ -429,9 +446,57 @@ fn listing_check(
         Ok(_) => Check::ok(
             "provider",
             format!(
-                "{} at {base_url}, key accepted, model {} listed",
-                settings.provider, settings.model
+                "{} at {base_url}, {} accepted, model {} listed",
+                settings.provider,
+                if crate::chatgpt::signs_in(settings.provider.as_str()) {
+                    "sign-in"
+                } else {
+                    "key"
+                },
+                settings.model
             ),
+        ),
+    }
+}
+
+/// Whether an error is what an endpoint answered, rather than a failure to
+/// reach it or to find a key.
+fn answered(err: &rune_core::error::RuneError) -> bool {
+    err.detail()
+        .observed
+        .as_deref()
+        .is_some_and(|observed| observed.starts_with("http "))
+}
+
+/// Where the key in use comes from, and what to do when it is refused.
+///
+/// An exported key wins over a stored one, so storing another would change
+/// nothing while the variable is set.
+fn key_source(settings: &Settings) -> (String, String) {
+    if crate::chatgpt::signs_in(settings.provider.as_str()) {
+        return (
+            "your ChatGPT sign-in".to_owned(),
+            "run rune connect chatgpt to sign in again".to_owned(),
+        );
+    }
+    let exported = settings
+        .api_key_env
+        .as_deref()
+        .into_iter()
+        .chain(
+            rune_net::auth::default_variables(settings.provider.as_str())
+                .iter()
+                .copied(),
+        )
+        .find(|name| std::env::var(name).is_ok_and(|value| !value.trim().is_empty()));
+    match exported {
+        Some(name) => (
+            format!("the key from ${name}"),
+            format!("correct ${name}, or unset it and run rune connect"),
+        ),
+        None => (
+            "the key from the stored credential".to_owned(),
+            "run rune connect".to_owned(),
         ),
     }
 }
@@ -465,9 +530,18 @@ const UPDATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// Whether a newer release exists, from the same lookup `rune upgrade` uses.
 ///
 /// A lookup that fails says why and is not a problem with this install.
-fn update_check(offline: bool, latest: &dyn Fn() -> rune_core::error::Result<String>) -> Check {
-    if offline {
+fn update_check(
+    settings: &Settings,
+    latest: &dyn Fn() -> rune_core::error::Result<String>,
+) -> Check {
+    if settings.offline {
         return Check::skipped("update", "not checked: offline mode");
+    }
+    if settings.auto_upgrade == config::AutoUpgrade::Off {
+        return Check::skipped(
+            "update",
+            "not checked: auto_upgrade is off; rune upgrade --check looks once",
+        );
     }
     let current = crate::version::VERSION;
     match latest() {
@@ -509,6 +583,66 @@ fn network_check(settings: &Settings, sandboxed: bool) -> Check {
         detail.push_str("; offline mode");
     }
     Check::ok("network", detail)
+}
+
+/// The hosts commands are held to, or why they are refused instead.
+fn network_hosts_check(settings: &Settings, held: Result<(), String>) -> Check {
+    let hosts = crate::sandbox::listed_hosts(settings.network_hosts.as_deref().unwrap_or_default());
+    match held {
+        Ok(()) => Check::ok(
+            "network",
+            format!(
+                "commands reach only {hosts} ({} network_hosts)",
+                settings.source_of("network_hosts")
+            ),
+        ),
+        Err(reason) => {
+            let error = rune_exec::sandbox::not_held(&reason);
+            let check = Check::warn(
+                "network",
+                format!("commands are refused: nothing here can hold them to {hosts}: {reason}"),
+            );
+            check.with_hint(error.hint().unwrap_or_default())
+        }
+    }
+}
+
+/// What `web_search` asks, from what is known without searching.
+fn web_search_check(settings: &Settings, paths: &Paths) -> Check {
+    if settings.offline || !settings.web_tools {
+        let because = if settings.offline {
+            "offline mode"
+        } else {
+            "web_tools is off"
+        };
+        return Check::skipped("web search", because);
+    }
+    if let Some((service, key)) = crate::search_service::configured(paths) {
+        return Check::ok(
+            "web search",
+            format!(
+                "{}, with the key from {}",
+                service.label(),
+                crate::provider_setup::source_name(key.source())
+            ),
+        );
+    }
+    let Some(ago) = crate::web_client::refused_ago(paths) else {
+        return Check::ok("web search", "the search page that needs no key");
+    };
+    let hours = ago.as_secs() / 3600;
+    let when = match hours {
+        0 => "within the last hour".to_owned(),
+        1 => "an hour ago".to_owned(),
+        hours => format!("{hours} hours ago"),
+    };
+    Check::warn(
+        "web search",
+        format!(
+            "the search page refused Rune {when}, so web_search is not offered for a day after"
+        ),
+    )
+    .with_hint("run rune connect brave or rune connect tavily to search with a key")
 }
 
 /// The shell commands run through, named by its kind where the path alone
@@ -561,6 +695,23 @@ fn checkpoints_check(size: Option<u64>) -> Check {
             format!("checkpoint store for this workspace: {}", readable_size(bytes)),
         ),
     }
+}
+
+/// The copies subagents worked in whose changes are in no project; nothing when
+/// there are none.
+fn copies_check(kept: &[camino::Utf8PathBuf]) -> Option<Check> {
+    let paths = kept
+        .iter()
+        .map(|path| path.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    (!kept.is_empty()).then(|| {
+        Check::warn(
+            "copies",
+            format!("subagents left changes that were not brought back: {paths}"),
+        )
+        .with_hint("take over what you need, then delete the folder each lies in")
+    })
 }
 
 /// Every enabled MCP server, connected once: one line for the servers that
@@ -643,7 +794,11 @@ fn command_tool_checks(loaded: &crate::command_tools::Loaded) -> Vec<Check> {
                 .with_hint("fix the definition or remove the file"),
         );
     }
-    if let Some(notice) = loaded.skipped_notice() {
+    for notice in loaded
+        .skipped_notice()
+        .into_iter()
+        .chain(loaded.held.clone())
+    {
         checks.push(Check::warn("tools", notice).with_hint("run rune projects approve"));
     }
     checks
@@ -749,6 +904,17 @@ fn check_certificates(roots: &rune_net::roots::Roots) -> Check {
 fn check_sandbox(settings: &Settings) -> Check {
     let backend = rune_exec::sandbox::detect();
     let support = backend.support();
+    if backend.holds_commands() && !support.is_full() {
+        let mut detail = format!(
+            "{} holds commands, in part; {}",
+            backend.name(),
+            support.reason().unwrap_or_default()
+        );
+        if let Some(note) = rune_exec::sandbox::windows_container_shell_note() {
+            detail = format!("{detail}. {note}");
+        }
+        return Check::ok("sandbox", detail);
+    }
     let guidance = rune_exec::sandbox::guidance(&support);
     sandbox_check(backend.name(), support, settings, guidance)
 }
@@ -962,7 +1128,14 @@ pub fn status_json(settings: &Settings, paths: &Paths, workspace: &Utf8Path) -> 
         let sandbox = crate::sandbox::status(settings);
         object.insert(
             "sandbox".to_owned(),
-            serde_json::json!({"backend": sandbox.backend, "state": sandbox.state}),
+            if sandbox.state == "partial" {
+                serde_json::json!({
+                    "backend": sandbox.backend, "state": sandbox.state,
+                    "not_protected": rune_exec::sandbox::NOT_PROTECTED,
+                })
+            } else {
+                serde_json::json!({"backend": sandbox.backend, "state": sandbox.state})
+            },
         );
     }
     value
@@ -1050,11 +1223,28 @@ mod tests {
     #[test]
     fn the_update_row_reads_the_release_lookup() {
         let current = crate::version::VERSION;
-        let offline = update_check(true, &|| panic!("offline contacts nothing"));
-        assert_eq!(offline.outcome, Outcome::Unknown);
-        assert_eq!(offline.detail, "not checked: offline mode");
-
-        let newer = update_check(false, &|| Ok("999.0.0".to_owned()));
+        let on = Settings::default();
+        for (settings, why) in [
+            (
+                Settings {
+                    offline: true,
+                    ..Settings::default()
+                },
+                "offline mode",
+            ),
+            (
+                Settings {
+                    auto_upgrade: config::AutoUpgrade::Off,
+                    ..Settings::default()
+                },
+                "auto_upgrade is off",
+            ),
+        ] {
+            let quiet = update_check(&settings, &|| panic!("{why} contacts nothing"));
+            assert_eq!(quiet.outcome, Outcome::Unknown);
+            assert!(quiet.detail.contains(why), "{}", quiet.detail);
+        }
+        let newer = update_check(&on, &|| Ok("999.0.0".to_owned()));
         assert_eq!(newer.outcome, Outcome::Warn);
         assert_eq!(
             newer.detail,
@@ -1062,14 +1252,14 @@ mod tests {
         );
         assert_eq!(newer.hint.as_deref(), Some("run rune upgrade"));
 
-        let same = update_check(false, &|| Ok(current.to_owned()));
+        let same = update_check(&on, &|| Ok(current.to_owned()));
         assert_eq!(same.outcome, Outcome::Ok);
         assert_eq!(
             same.detail,
             format!("up to date (latest release {current})")
         );
 
-        let failed = update_check(false, &|| {
+        let failed = update_check(&on, &|| {
             Err(rune_core::error::RuneError::new(
                 ErrorCode::RateLimited,
                 "GitHub rate limit",
@@ -1362,6 +1552,24 @@ mod tests {
             .map(|check| check["outcome"].as_str().expect("outcome"))
             .collect();
         assert_eq!(outcomes, ["ok", "warn", "fail", "unknown"]);
+    }
+
+    #[test]
+    fn listed_hosts_are_named_and_a_missing_sandbox_is_a_warning() {
+        let mut settings = Settings {
+            network_hosts: Some(vec!["npm".to_owned(), "a.test".to_owned()]),
+            ..Settings::default()
+        };
+        settings.sources.record("network_hosts", Layer::User);
+        let held = network_hosts_check(&settings, Ok(()));
+        assert_eq!(
+            held.detail,
+            "commands reach only npm, a.test (user network_hosts)"
+        );
+        let refused = network_hosts_check(&settings, Err("no bwrap".to_owned()));
+        assert_eq!(refused.outcome, Outcome::Warn);
+        assert!(refused.detail.contains("commands are refused"));
+        assert!(refused.hint.is_some_and(|hint| hint.contains("--network")));
     }
 
     #[test]

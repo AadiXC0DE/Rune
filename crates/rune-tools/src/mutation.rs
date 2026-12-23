@@ -12,7 +12,8 @@
 //! found that way is mapped back to the original bytes, and every byte outside
 //! a match is written verbatim, so CRLF and lone CR endings survive. Inserted
 //! text takes the terminator of the line it lands in unless it carries `\r`
-//! itself, and a byte order mark is kept through edits and whole-file writes.
+//! itself, and a byte order mark is kept through edits and whole-file writes. A
+//! file in UTF-16 or a code page is matched as text and written back as it was.
 
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions, Permissions};
@@ -23,7 +24,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use rune_core::error::{ErrorCode, Result, RuneError};
+use rune_core::secrets;
 use sha2::{Digest, Sha256};
+
+use crate::encoding::decode;
 
 /// Largest postimage accepted by one mutation.
 pub const MAX_WRITE_BYTES: usize = 4 * 1024 * 1024;
@@ -129,6 +133,8 @@ pub struct Prepared {
     identity: Option<FileIdentity>,
     hash: [u8; 32],
     preimage_len: usize,
+    /// The bytes that were read, empty when the file did not exist.
+    preimage: Vec<u8>,
     postimage: Vec<u8>,
     permissions: Option<Permissions>,
     preview: Preview,
@@ -207,9 +213,17 @@ pub struct Applied {
     created: bool,
     /// Distinct non-exact tiers the hunks matched at, sorted.
     relaxed: Vec<crate::matching::Tier>,
+    before: Vec<u8>,
+    after: Vec<u8>,
 }
 
 impl Applied {
+    /// The file before and after; before is empty when it did not exist.
+    #[must_use]
+    pub fn contents(&self) -> (&[u8], &[u8]) {
+        (&self.before, &self.after)
+    }
+
     /// The normalisations an edit needed to match, if any.
     #[must_use]
     pub fn relaxed(&self) -> &[crate::matching::Tier] {
@@ -358,6 +372,17 @@ pub(crate) fn required_string<'a>(
 /// `path` is expected to be resolved already. A missing file is not an error:
 /// the mutation then requires the path to stay missing until it is applied.
 pub fn prepare(path: &Utf8Path, desired: &str) -> Result<Prepared> {
+    prepare_as(path, desired, false)
+}
+
+/// [`prepare`] for text whose author was not shown how the file ends its lines.
+/// A file that ends every line with a carriage return and a line feed keeps
+/// doing so when `desired` has only line feeds.
+pub(crate) fn prepare_rewrite(path: &Utf8Path, desired: &str) -> Result<Prepared> {
+    prepare_as(path, desired, true)
+}
+
+fn prepare_as(path: &Utf8Path, desired: &str, keep_line_ends: bool) -> Result<Prepared> {
     if desired.len() > MAX_WRITE_BYTES {
         return Err(RuneError::too_large(
             "content",
@@ -380,7 +405,30 @@ pub fn prepare(path: &Utf8Path, desired: &str) -> Result<Prepared> {
     if total > MAX_TOTAL_BYTES {
         return Err(RuneError::too_large("content", total, MAX_TOTAL_BYTES));
     }
-    let before = std::str::from_utf8(bytes).map_err(|_| not_text(path))?;
+    let (before, encoding) = decode(bytes).ok_or_else(|| not_text(path))?;
+    let before = before.as_ref();
+    let restored = secrets::restore(path, before, desired)?;
+    let desired = restored.as_ref();
+    let lines = before.matches('\n').count();
+    let kept_ends;
+    let desired = if keep_line_ends
+        && lines > 0
+        && before.matches("\r\n").count() == lines
+        && !desired.contains('\r')
+    {
+        kept_ends = desired.replace('\n', "\r\n");
+        let total = bytes.len().saturating_add(kept_ends.len());
+        if kept_ends.len() > MAX_WRITE_BYTES || total > MAX_TOTAL_BYTES {
+            return Err(RuneError::too_large(
+                "content",
+                kept_ends.len(),
+                MAX_WRITE_BYTES,
+            ));
+        }
+        kept_ends.as_str()
+    } else {
+        desired
+    };
     // A file that starts with a byte order mark keeps it.
     let kept_mark;
     let desired = if before.starts_with('\u{FEFF}') && !desired.starts_with('\u{FEFF}') {
@@ -405,14 +453,15 @@ pub fn prepare(path: &Utf8Path, desired: &str) -> Result<Prepared> {
         resolved: path.to_owned(),
         identity,
         hash,
-        preimage_len: before.len(),
-        postimage: desired.to_owned().into_bytes(),
+        preimage_len: bytes.len(),
+        postimage: encoding.encode(desired)?,
         permissions,
         preview: preview_of(before, desired, region.as_ref()),
         span: region.as_ref().map(|region| region.span),
         lines: line_changes(before, desired),
         replacements: 1,
         relaxed: Vec::new(),
+        preimage: current.map_or_else(Vec::new, |snapshot| snapshot.bytes),
     })
 }
 
@@ -474,13 +523,22 @@ pub fn prepare_edits_with(
                 .with_hint("create the file with `write_file` first"),
         );
     };
-    let before = std::str::from_utf8(&snapshot.bytes).map_err(|_| not_text(path))?;
+    let (before, encoding) = decode(&snapshot.bytes).ok_or_else(|| not_text(path))?;
+    let before = before.as_ref();
     let mut postimage = before.to_owned();
     let mut replacements = 0usize;
     let mut relaxed = Vec::new();
     for (index, edit) in edits.iter().enumerate() {
-        let (next, count, tier) = replace_literal(path, &postimage, edit, before.len(), quote)
-            .map_err(|err| hunk_error(err, index, edits.len()))?;
+        let replaced = secrets::restore(path, before, edit.old).and_then(|old| {
+            let new = secrets::restore(path, before, edit.new)?;
+            let edit = LiteralEdit {
+                old: &old,
+                new: &new,
+                occurrence: edit.occurrence,
+            };
+            replace_literal(path, &postimage, &edit, before.len(), quote)
+        });
+        let (next, count, tier) = replaced.map_err(|err| hunk_error(err, index, edits.len()))?;
         postimage = next;
         replacements = replacements.saturating_add(count);
         if tier != crate::matching::Tier::Exact && !relaxed.contains(&tier) {
@@ -495,9 +553,10 @@ pub fn prepare_edits_with(
         resolved: path.to_owned(),
         identity: Some(snapshot.identity),
         hash: snapshot.hash,
-        preimage_len: before.len(),
-        postimage: postimage.into_bytes(),
-        permissions: Some(snapshot.permissions.clone()),
+        preimage_len: snapshot.bytes.len(),
+        preimage: snapshot.bytes,
+        postimage: encoding.encode(&postimage)?,
+        permissions: Some(snapshot.permissions),
         preview,
         span: region.as_ref().map(|region| region.span),
         lines,
@@ -675,6 +734,7 @@ pub fn apply(prepared: Prepared) -> Result<Applied> {
         identity,
         hash,
         preimage_len,
+        preimage,
         postimage,
         permissions,
         span,
@@ -732,6 +792,8 @@ pub fn apply(prepared: Prepared) -> Result<Applied> {
         replacements,
         created: identity.is_none(),
         relaxed,
+        before: preimage,
+        after: postimage,
     })
 }
 
@@ -761,7 +823,7 @@ fn existing_spelling(resolved: &Utf8Path) -> Utf8PathBuf {
 
 /// Reads a file as text with the hash of its bytes, or `None` when it does
 /// not exist. Refuses what `prepare` refuses: symlinks, multiply-linked and
-/// oversized files, and bytes that are not UTF-8.
+/// oversized files, and bytes that are not text.
 ///
 /// # Errors
 ///
@@ -770,8 +832,8 @@ pub fn read_text(path: &Utf8Path) -> Result<Option<(String, [u8; 32])>> {
     let Some(snapshot) = read_preimage(path)? else {
         return Ok(None);
     };
-    let text = String::from_utf8(snapshot.bytes).map_err(|_| not_text(path))?;
-    Ok(Some((text, snapshot.hash)))
+    let (text, _) = decode(&snapshot.bytes).ok_or_else(|| not_text(path))?;
+    Ok(Some((text.into_owned(), snapshot.hash)))
 }
 
 /// Checks that a prepared write starts from the state that was read:
@@ -1334,7 +1396,7 @@ fn index_out_of_range(path: &Utf8Path, index: usize, count: usize) -> RuneError 
 fn not_text(path: &Utf8Path) -> RuneError {
     RuneError::new(
         ErrorCode::InvalidState,
-        format!("`{path}` is not valid UTF-8"),
+        format!("`{path}` is not a text file"),
     )
     .with_invariant("preimage_is_text")
     .with_hint("this tool changes text files; use a command for binary content")
@@ -2239,12 +2301,12 @@ mod tests {
     fn a_binary_preimage_is_refused() {
         let dir = dir();
         let path = file_in(&dir, "blob.bin");
-        std::fs::write(&path, [0xffu8, 0xfe, 0x00, 0x01]).expect("seed");
+        std::fs::write(&path, [0x00u8, 0xff, 0xfe, 0x01]).expect("seed");
         let err = prepare(&path, "text\n").expect_err("binary");
         assert_eq!(err.code(), ErrorCode::InvalidState);
         assert_eq!(
             std::fs::read(&path).expect("read"),
-            [0xffu8, 0xfe, 0x00, 0x01]
+            [0x00u8, 0xff, 0xfe, 0x01]
         );
     }
 

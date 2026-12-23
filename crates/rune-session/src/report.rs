@@ -135,6 +135,10 @@ pub struct Breakdown {
     /// Absent when no record in this group reported a cost. Present, possibly as
     /// `"0"`, when at least one did.
     pub total_cost: Option<String>,
+    /// Requests whose cost is unknown, which `total_cost` therefore leaves out.
+    pub unpriced: u64,
+    /// Requests a plan covers, which have no cost.
+    pub covered: u64,
 }
 
 /// A report over a period.
@@ -152,6 +156,10 @@ pub struct Summary {
     pub tokens: TokenTotals,
     /// Summed cost, absent when no request reported one.
     pub total_cost: Option<String>,
+    /// Requests whose cost is unknown, which `total_cost` therefore leaves out.
+    pub unpriced: u64,
+    /// Requests a plan covers, which have no cost.
+    pub covered: u64,
     /// Requests and tokens per helper kind, always listing every kind.
     pub by_helper: BTreeMap<HelperKind, Breakdown>,
     /// Requests and tokens per model, ordered by model name.
@@ -183,6 +191,8 @@ pub fn summarize(records: &[UsageRecord], period: Period, now_ms: i64) -> Summar
         requests: 0,
         tokens: TokenTotals::default(),
         total_cost: None,
+        unpriced: 0,
+        covered: 0,
         by_helper: HelperKind::all()
             .iter()
             .copied()
@@ -199,7 +209,9 @@ pub fn summarize(records: &[UsageRecord], period: Period, now_ms: i64) -> Summar
         }
         summary.requests = summary.requests.saturating_add(record.request_count);
         summary.tokens.add(record);
-        summary.total_cost = add_cost(summary.total_cost.take(), record.total_cost.as_deref());
+        summary.total_cost = add_cost(summary.total_cost.take(), priced(record));
+        summary.unpriced = summary.unpriced.saturating_add(unpriced(record));
+        summary.covered = summary.covered.saturating_add(covered(record));
 
         // A record must appear in both breakdowns, so both are folded in one
         // pass. A missing helper kind cannot happen: every kind is pre-seeded.
@@ -230,7 +242,12 @@ pub fn to_json(summary: &Summary) -> Value {
     object.insert("now_ms".to_owned(), json!(summary.now_ms));
     object.insert("requests".to_owned(), json!(summary.requests));
     object.insert("tokens".to_owned(), tokens_json(&summary.tokens));
-    insert_cost(&mut object, summary.total_cost.as_deref());
+    insert_cost(
+        &mut object,
+        summary.total_cost.as_deref(),
+        summary.unpriced,
+        summary.covered,
+    );
     object.insert(
         "coverage_is_partial".to_owned(),
         json!(summary.coverage_is_partial),
@@ -267,7 +284,11 @@ pub fn render_text(summary: &Summary) -> String {
     let _ = writeln!(
         out,
         "Cost:     {}",
-        render_cost(summary.total_cost.as_deref())
+        render_cost(
+            summary.total_cost.as_deref(),
+            summary.unpriced,
+            summary.covered
+        )
     );
 
     if summary.coverage_is_partial {
@@ -291,7 +312,7 @@ pub fn render_text(summary: &Summary) -> String {
             model,
             group.requests,
             render_tokens(&group.tokens),
-            render_cost(group.total_cost.as_deref())
+            render_cost(group.total_cost.as_deref(), group.unpriced, group.covered)
         );
     }
 
@@ -303,7 +324,7 @@ pub fn render_text(summary: &Summary) -> String {
             kind,
             group.requests,
             render_tokens(&group.tokens),
-            render_cost(group.total_cost.as_deref())
+            render_cost(group.total_cost.as_deref(), group.unpriced, group.covered)
         );
     }
     out
@@ -313,7 +334,35 @@ pub fn render_text(summary: &Summary) -> String {
 fn fold(group: &mut Breakdown, record: &UsageRecord) {
     group.requests = group.requests.saturating_add(record.request_count);
     group.tokens.add(record);
-    group.total_cost = add_cost(group.total_cost.take(), record.total_cost.as_deref());
+    group.total_cost = add_cost(group.total_cost.take(), priced(record));
+    group.unpriced = group.unpriced.saturating_add(unpriced(record));
+    group.covered = group.covered.saturating_add(covered(record));
+}
+
+/// Returns the requests of a record that a plan covers.
+fn covered(record: &UsageRecord) -> u64 {
+    let plan = record
+        .provider
+        .as_deref()
+        .is_some_and(rune_net::chatgpt::is_plan);
+    if plan { record.request_count } else { 0 }
+}
+
+/// Returns the cost of a record, which one that a plan covers does not have.
+fn priced(record: &UsageRecord) -> Option<&str> {
+    record
+        .total_cost
+        .as_deref()
+        .filter(|_| covered(record) == 0)
+}
+
+/// Returns the requests of a record whose cost is unknown.
+fn unpriced(record: &UsageRecord) -> u64 {
+    if record.total_cost.is_some() || covered(record) > 0 {
+        0
+    } else {
+        record.request_count
+    }
 }
 
 /// Adds two optional counts.
@@ -349,10 +398,17 @@ fn add_cost(total: Option<String>, value: Option<&str>) -> Option<String> {
     }
 }
 
-/// Adds a cost field to a JSON object only when a cost was reported.
-fn insert_cost(object: &mut Map<String, Value>, cost: Option<&str>) {
+/// Adds a cost field to a JSON object only when a cost was reported, and the
+/// number of requests it leaves out when there are any.
+fn insert_cost(object: &mut Map<String, Value>, cost: Option<&str>, unpriced: u64, covered: u64) {
     if let Some(cost) = cost {
         object.insert("total_cost".to_owned(), json!(cost));
+    }
+    if unpriced > 0 {
+        object.insert("unpriced_requests".to_owned(), json!(unpriced));
+    }
+    if covered > 0 {
+        object.insert("plan_requests".to_owned(), json!(covered));
     }
 }
 
@@ -378,7 +434,12 @@ fn breakdown_json(group: &Breakdown) -> Value {
     let mut object = Map::new();
     object.insert("requests".to_owned(), json!(group.requests));
     object.insert("tokens".to_owned(), tokens_json(&group.tokens));
-    insert_cost(&mut object, group.total_cost.as_deref());
+    insert_cost(
+        &mut object,
+        group.total_cost.as_deref(),
+        group.unpriced,
+        group.covered,
+    );
     Value::Object(object)
 }
 
@@ -402,12 +463,22 @@ fn render_tokens(tokens: &TokenTotals) -> String {
     parts.join(", ")
 }
 
-/// Renders an optional cost.
-fn render_cost(cost: Option<&str>) -> String {
-    match cost {
-        Some(cost) => cost.to_owned(),
-        None => "not reported".to_owned(),
+/// Renders a cost, saying how much of it is unknown and what a plan covers.
+fn render_cost(cost: Option<&str>, unpriced: u64, covered: u64) -> String {
+    let priced = match (cost, unpriced) {
+        (None, 0) if covered > 0 => return rune_net::chatgpt::COVERED.to_owned(),
+        (Some(cost), 0) => cost.to_owned(),
+        (Some(cost), _) => format!("at least {cost} ({unpriced} requests unknown)"),
+        (None, 0) => "not reported".to_owned(),
+        (None, _) => "unknown".to_owned(),
+    };
+    if covered == 0 {
+        return priced;
     }
+    format!(
+        "{priced} ({covered} more requests {})",
+        rune_net::chatgpt::COVERED
+    )
 }
 
 /// Renders an optional instant.
@@ -586,6 +657,30 @@ mod tests {
     }
 
     #[test]
+    fn what_a_plan_covers_is_counted_and_never_priced() {
+        let mut covered = record(base(), "m");
+        covered.provider = Some("chatgpt".to_owned());
+        covered.total_cost = Some("0.5".to_owned());
+        let now = base().saturating_add(1_000);
+        let only = summarize(&[covered.clone()], Period::Last24Hours, now);
+        assert_eq!(
+            (only.total_cost.clone(), only.unpriced, only.covered),
+            (None, 0, 1)
+        );
+        assert!(render_text(&only).contains("Cost:     covered by your ChatGPT plan"));
+        assert_eq!(to_json(&only)["plan_requests"], json!(1));
+
+        let mut priced = record(base(), "m");
+        priced.provider = Some("openai".to_owned());
+        priced.total_cost = Some("0.25".to_owned());
+        let both = summarize(&[covered, priced], Period::Last24Hours, now);
+        assert!(
+            render_text(&both)
+                .contains("Cost:     0.25 (1 more requests covered by your ChatGPT plan)")
+        );
+    }
+
+    #[test]
     fn a_reported_zero_survives_a_write_a_read_and_a_json_render() {
         let dir = tempfile::tempdir().expect("tempdir");
         let ledger = ledger(&dir);
@@ -674,7 +769,7 @@ mod tests {
         );
 
         let text = render_text(&summary);
-        assert!(text.contains("Cost:     not reported"), "{text}");
+        assert!(text.contains("Cost:     unknown"), "{text}");
         assert!(!text.contains("Cost:     0"), "{text}");
     }
 
@@ -886,6 +981,27 @@ mod tests {
         batched.request_count = 4;
         let summary = summarize(&[batched, record(1_100, "m")], Period::Last24Hours, 2_000);
         assert_eq!(summary.requests, 5);
+    }
+
+    #[test]
+    fn a_cost_that_leaves_requests_out_says_how_many() {
+        let now = 1_700_000_000_000;
+        let mut priced = record(now - 1_000, "a");
+        priced.total_cost = Some("0.25".to_owned());
+        let summary = summarize(&[priced, record(now - 900, "b")], Period::Last24Hours, now);
+        let json = to_json(&summary);
+        assert_eq!(json["total_cost"], json!("0.25"));
+        assert_eq!(json["unpriced_requests"], json!(1));
+        assert!(json["by_model"]["a"].get("unpriced_requests").is_none());
+        let text = render_text(&summary);
+        assert!(
+            text.contains("Cost:     at least 0.25 (1 requests unknown)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("b: 1 requests, not reported, cost unknown"),
+            "{text}"
+        );
     }
 
     #[test]

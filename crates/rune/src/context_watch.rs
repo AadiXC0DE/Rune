@@ -32,26 +32,30 @@ pub struct Watched {
 
 impl Watched {
     /// Records the instruction files, skills and test command of `workspace` now.
+    ///
+    /// No instruction file is looked at unless `read_files`, the `context` setting.
     #[must_use]
-    pub fn of(workspace: &Utf8Path, config_root: &Utf8Path) -> Self {
+    pub fn of(workspace: &Utf8Path, config_root: &Utf8Path, read_files: bool) -> Self {
         let home = rune_core::paths::home_directory();
-        let files =
-            rune_context::instructions::Options::new(workspace, home.as_deref(), config_root)
-                .discover()
-                .unwrap_or_default()
-                .upfront
-                .into_iter()
-                .map(|file| {
-                    let metadata = std::fs::metadata(&file.path).ok();
-                    WatchedFile {
-                        digest: std::fs::read(&file.path).ok().map(|bytes| digest(&bytes)),
-                        len: metadata.as_ref().map_or(0, std::fs::Metadata::len),
-                        modified: metadata.and_then(|metadata| metadata.modified().ok()),
-                        path: file.path,
-                        scope: file.scope,
-                    }
-                })
-                .collect();
+        let options = rune_context::instructions::Options {
+            enabled: read_files,
+            ..rune_context::instructions::Options::new(workspace, home.as_deref(), config_root)
+        };
+        let files = options
+            .discover()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|file| {
+                let metadata = std::fs::metadata(&file.path).ok();
+                WatchedFile {
+                    digest: std::fs::read(&file.path).ok().map(|bytes| digest(&bytes)),
+                    len: metadata.as_ref().map_or(0, std::fs::Metadata::len),
+                    modified: metadata.and_then(|metadata| metadata.modified().ok()),
+                    path: file.path,
+                    scope: file.scope,
+                }
+            })
+            .collect();
         Self {
             files,
             skills: Some(skills(workspace, home.as_deref(), config_root)),
@@ -246,7 +250,7 @@ impl Watched {
     }
 }
 
-fn hex(digest: [u8; 32]) -> String {
+pub(crate) fn hex(digest: [u8; 32]) -> String {
     use std::fmt::Write as _;
     digest.iter().fold(String::new(), |mut out, byte| {
         let _ = write!(out, "{byte:02x}");
@@ -291,25 +295,17 @@ fn rules_key(file: &rune_context::InstructionFile, workspace: &Utf8Path) -> Stri
 pub fn scoped_rules(
     history: &rune_agent::History,
     results: &[rune_agent::turn::CallResult],
-    nested: &[rune_context::InstructionFile],
     workspace: &Utf8Path,
     limits: &rune_core::budget::BudgetSet,
 ) -> Option<rune_agent::turn::Appendix> {
     use rune_core::budget::LimitName;
-    if nested.is_empty() {
-        return None;
-    }
-    let mut chosen: Vec<&rune_context::InstructionFile> = Vec::new();
-    for result in results.iter().filter(|result| result.executed) {
-        for target in call_targets(&result.call.name, &result.call.arguments, workspace) {
-            for file in rune_context::resolve_for_target(nested, &target) {
-                let delivered = history.is_delivered(&rules_key(file, workspace));
-                if !delivered && !chosen.iter().any(|known| known.path == file.path) {
-                    chosen.push(file);
-                }
-            }
-        }
-    }
+    let targets: Vec<Utf8PathBuf> = results
+        .iter()
+        .filter(|result| result.executed)
+        .flat_map(|result| call_targets(&result.call.name, &result.call.arguments, workspace))
+        .collect();
+    let mut chosen = rune_context::instructions::nested(workspace, &targets);
+    chosen.retain(|file| !history.is_delivered(&rules_key(file, workspace)));
     let cap = limits.get_usize(LimitName::ProjectInstructionFileBytes);
     let mut room = limits.get_usize(LimitName::ProjectInstructionsTotalBytes);
     let rendered: Vec<String> = chosen
@@ -396,7 +392,7 @@ mod tests {
         std::fs::create_dir_all(&workspace).expect("workspace");
         let path = workspace.join("AGENTS.md");
         std::fs::write(&path, "# Notes\n").expect("write");
-        let mut watched = Watched::of(&workspace, &base.join("config"));
+        let mut watched = Watched::of(&workspace, &base.join("config"), true);
         let changed = |watched: &mut Watched| {
             watched
                 .file_changes(&workspace)
@@ -427,15 +423,10 @@ mod tests {
             std::fs::create_dir_all(path.parent().expect("parent")).expect("dirs");
             std::fs::write(path, text).expect("write");
         }
-        let nested =
-            rune_context::instructions::Options::new(&workspace, None, &base.join("config"))
-                .discover()
-                .expect("discover")
-                .nested;
         let limits = rune_core::budget::BudgetSet::new();
         let history = rune_agent::History::new();
         let deliver = |results: &[rune_agent::turn::CallResult]| {
-            scoped_rules(&history, results, &nested, &workspace, &limits)
+            scoped_rules(&history, results, &workspace, &limits)
         };
 
         // Two reads in one directory deliver its rules once.

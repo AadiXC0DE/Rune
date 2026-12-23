@@ -112,6 +112,32 @@ fn options(base_url: &str, fetch: Arc<dyn HostFetch>) -> AgentOptions {
 }
 
 #[test]
+fn a_request_is_shaped_for_its_model_and_carries_what_was_chosen() {
+    let frames = [
+        r#"{"type":"message_start","message":{"id":"m","usage":{"input_tokens":10}}}"#,
+        r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}"#,
+        r#"{"type":"message_stop"}"#,
+    ];
+    let endpoint = MockEndpoint::start(vec![Script::Frames(frames.map(str::to_owned).to_vec())]);
+    let mut options = options(&endpoint.base_url(), Arc::new(CountingFetch::new()));
+    options.dialect = Dialect::Anthropic;
+    options.model = Some("claude-sonnet-5-6".to_owned());
+    let mut agent = Agent::new(options)
+        .expect("agent")
+        .with_effort(rune_core::config::Effort::High)
+        .with_max_output_tokens(20_000);
+    let mut turn = agent
+        .prompt("hello", PromptOptions::default())
+        .expect("turn");
+    turn.result().expect("result");
+    let body = endpoint.last_body().expect("a request");
+    // This model refuses a thinking budget and takes an effort instead.
+    assert_eq!(body["thinking"]["type"], "adaptive", "{body}");
+    assert_eq!(body["output_config"]["effort"], "high", "{body}");
+    assert_eq!(body["max_tokens"], 20_000, "{body}");
+}
+
+#[test]
 fn native_gemini_executes_a_host_tool_and_replays_its_signature() {
     struct GeminiFetch(AtomicUsize);
     impl HostFetch for GeminiFetch {
@@ -1865,6 +1891,8 @@ fn snapshots_record_start_and_end_trees() {
     let endpoint = MockEndpoint::start(vec![
         Script::tool_call("call_1", "write", "{}"),
         Script::text("wrote it"),
+        // Files changed, so the first prompt is asked once to check them.
+        Script::text("nothing can check it"),
         Script::text("nothing to do"),
     ]);
     let fetch = Arc::new(CountingFetch::new());
@@ -1892,8 +1920,14 @@ fn snapshots_record_start_and_end_trees() {
     let mut turn = agent
         .prompt("write b", PromptOptions::default())
         .expect("turn");
-    let (start, end) = turn.result().expect("result").snapshot.expect("both trees");
+    let result = turn.result().expect("result");
+    let (start, end) = result.snapshot.expect("both trees");
     assert_ne!(start, end, "the tool's file is not in the end tree");
+    // The call says which files it changed, as in every other host.
+    let changes = result.calls[0].output.changes.as_ref().expect("compared");
+    assert_eq!(changes.files, ["b.txt"]);
+    let body = endpoint.last_body().expect("a request").to_string();
+    assert!(body.contains("nothing has run since the last"), "{body}");
     drop(turn);
 
     // A prompt that changes nothing starts and ends on the tree the last one

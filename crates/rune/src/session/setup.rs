@@ -1,0 +1,1098 @@
+//! A session without a connection, and connecting one from inside it.
+//!
+//! The card is a list under the prompt, not a screen of its own: what is typed
+//! still goes into the draft, and leaving the card leaves a prompt that works.
+//! A message sent before there is anywhere to send it stays in the draft and is
+//! sent once there is.
+
+use rune_net::catalog::ModelMetadata;
+use rune_net::providers::{self, KnownProvider};
+use rune_term::picker::Picker;
+
+use super::reconnect::{After, move_to};
+use super::*;
+use crate::connect_flow::{self, Choice, Picked};
+use crate::provider_setup::{self, Answer, Ready};
+
+/// What stands where the model is named while there is no connection.
+pub(super) const NOT_CONNECTED: &str = "not connected";
+
+/// What stands there while a connection has no model.
+pub(super) const NO_MODEL: &str = "no model";
+
+/// How often work done meanwhile is looked at.
+const POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// How long a new connection waits for the published price list.
+const CATALOG_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Whether the session has a connection, and the card that sets one up.
+pub(super) struct Setup {
+    connected: std::sync::atomic::AtomicBool,
+    card: Mutex<Option<Card>>,
+    held: Mutex<Option<Held>>,
+    /// What this machine is already set up for, once it has been looked for.
+    ready: Mutex<Option<Vec<Ready>>>,
+    /// The look that is under way; the card opens when it ends.
+    looking: Mutex<Option<mpsc::Receiver<Vec<Ready>>>>,
+    /// What the next card says went wrong.
+    problem: Mutex<Option<String>>,
+}
+
+/// A message waiting for somewhere to go.
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct Held {
+    /// The draft as it is drawn, which is where the message still is.
+    draft: String,
+    /// Whether it is only ever text, so a leading `/` means nothing.
+    literal: bool,
+}
+
+impl Setup {
+    pub(super) fn new(connected: bool) -> Self {
+        Self {
+            connected: std::sync::atomic::AtomicBool::new(connected),
+            card: Mutex::new(None),
+            held: Mutex::new(None),
+            ready: Mutex::new(None),
+            looking: Mutex::new(None),
+            problem: Mutex::new(None),
+        }
+    }
+
+    pub(super) fn is_connected(&self) -> bool {
+        self.connected.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Records that there is a connection now, and takes the card down.
+    pub(super) fn connected(&self) {
+        self.connected
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        *lock_value(&self.card) = None;
+        *lock_value(&self.looking) = None;
+    }
+
+    /// Keeps what the next card says went wrong.
+    pub(super) fn explain(&self, problem: Option<String>) {
+        *lock_value(&self.problem) = problem;
+    }
+
+    /// Opens the card, on what was found before when that is known. Otherwise
+    /// it opens once this machine has been looked over, which takes a moment
+    /// the prompt does not wait for.
+    pub(super) fn open(&self, problem: Option<String>) {
+        if problem.is_some() {
+            self.explain(problem);
+        }
+        let known = lock_value(&self.ready).clone();
+        match known {
+            Some(ready) => self.show(ready),
+            None => self.look(),
+        }
+    }
+
+    /// Opens the card on a fresh look at this machine.
+    pub(super) fn open_again(&self) {
+        *lock_value(&self.ready) = None;
+        self.look();
+    }
+
+    /// Starts looking for keys and local servers, once.
+    fn look(&self) {
+        let mut looking = lock_value(&self.looking);
+        if looking.is_some() {
+            return;
+        }
+        let (send, found) = mpsc::channel();
+        *looking = Some(found);
+        // Without a thread the channel closes at once, and the card opens
+        // without what it would have found.
+        let _ = std::thread::Builder::new()
+            .name("look-for-providers".to_owned())
+            .spawn(move || {
+                let _ = send.send(provider_setup::ready_connections());
+            });
+    }
+
+    /// Opens the card when a look has ended.
+    fn settle(&self) {
+        let ready = {
+            let mut looking = lock_value(&self.looking);
+            let Some(found) = looking.as_ref() else {
+                return;
+            };
+            let ready = match found.try_recv() {
+                Ok(ready) => ready,
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => Vec::new(),
+            };
+            *looking = None;
+            ready
+        };
+        self.show(ready);
+    }
+
+    fn show(&self, ready: Vec<Ready>) {
+        *lock_value(&self.ready) = Some(ready.clone());
+        let problem = lock_value(&self.problem).take();
+        *lock_value(&self.card) = Some(Card::new(ready, problem));
+    }
+
+    /// How long the prompt may wait for a key while a look is under way.
+    pub(super) fn wait(&self) -> Option<std::time::Duration> {
+        lock_value(&self.looking).is_some().then_some(POLL)
+    }
+
+    /// Closes the card. A message that waited is a draft like any other again.
+    fn close(&self) {
+        *lock_value(&self.card) = None;
+        *lock_value(&self.looking) = None;
+        self.release();
+    }
+
+    /// Stops waiting to send what is in the draft.
+    pub(super) fn release(&self) {
+        *lock_value(&self.held) = None;
+    }
+
+    pub(super) fn hold(&self, draft: &str, literal: bool) {
+        *lock_value(&self.held) = Some(Held {
+            draft: draft.to_owned(),
+            literal,
+        });
+    }
+
+    /// Whether this draft is a message waiting to be sent.
+    fn holds(&self, draft: &str) -> bool {
+        lock_value(&self.held)
+            .as_ref()
+            .is_some_and(|held| held.draft == draft)
+    }
+
+    /// Whether a message is waiting to be sent.
+    pub(super) fn is_holding(&self) -> bool {
+        lock_value(&self.held).is_some()
+    }
+}
+
+/// One row of the card.
+#[derive(Clone, Copy)]
+enum Row {
+    Provider(&'static KnownProvider),
+    /// Shows the providers that are not among the common ones.
+    More,
+}
+
+/// The list of providers under the prompt.
+struct Card {
+    ready: Vec<Ready>,
+    rows: Vec<Row>,
+    picker: Picker,
+    problem: Option<String>,
+}
+
+impl Card {
+    fn new(ready: Vec<Ready>, problem: Option<String>) -> Self {
+        let (rows, picker) = Self::list(&ready, false);
+        Self {
+            ready,
+            rows,
+            picker,
+            problem,
+        }
+    }
+
+    /// What this machine is already set up for, then the common providers, then
+    /// the rest or a row that shows them.
+    fn list(ready: &[Ready], all: bool) -> (Vec<Row>, Picker) {
+        let mut entries: Vec<&'static KnownProvider> =
+            ready.iter().map(|found| found.entry).collect();
+        let everything = providers::KNOWN_PROVIDERS
+            .iter()
+            .filter(|entry| all && entry.implemented);
+        for entry in providers::common().chain(everything) {
+            if !entries.iter().any(|shown| shown.name == entry.name) {
+                entries.push(entry);
+            }
+        }
+        let width = entries
+            .iter()
+            .map(|entry| entry.name.len())
+            .max()
+            .unwrap_or_default();
+        let mut rows: Vec<Row> = Vec::new();
+        let mut items: Vec<String> = Vec::new();
+        for entry in entries {
+            let found = ready.iter().find(|found| found.entry.name == entry.name);
+            let what = match (found, entry.default_model) {
+                (Some(found), Some(model)) => format!("{}, starts on {model}", found.because),
+                (Some(found), None) => found.because.clone(),
+                (None, _) => entry.summary.to_owned(),
+            };
+            items.push(format!("{:<width$}  {what}", entry.name));
+            rows.push(Row::Provider(entry));
+        }
+        if !all {
+            items.push(format!("{:<width$}  every other provider", "more"));
+            rows.push(Row::More);
+        }
+        let picker = Picker::new("", items, rune_term::picker::DEFAULT_WINDOW);
+        (rows, picker)
+    }
+
+    /// Takes the highlighted row: the provider it names, or `None` after it
+    /// opened the rest of the list.
+    fn choose(&mut self) -> Option<&'static KnownProvider> {
+        match self.rows.get(self.picker.cursor()).copied()? {
+            Row::Provider(entry) => Some(entry),
+            Row::More => {
+                let at = self.picker.cursor();
+                (self.rows, self.picker) = Self::list(&self.ready, true);
+                self.picker.to(at);
+                None
+            }
+        }
+    }
+}
+
+/// Fits rows to the terminal: nothing wraps, so nothing they say can push the
+/// prompt away.
+pub(super) fn fitted(rows: Vec<String>, width: usize) -> Vec<String> {
+    rows.into_iter()
+        .map(|row| {
+            let cut = rune_term::width::truncate_to_width(&row, width).0.len();
+            if cut == row.len() {
+                return row;
+            }
+            let mut row = row;
+            let styled = row.contains('\u{1b}');
+            row.truncate(cut);
+            if styled {
+                row.push_str(RESET);
+            }
+            row
+        })
+        .collect()
+}
+
+/// The rows of the open card, or none.
+pub(super) fn card_rows(host: &SessionHost) -> Vec<String> {
+    host.setup.settle();
+    let room = host.menu_room();
+    let width = usize::from(host.width()).saturating_sub(1).max(1);
+    let holding = host.setup.is_holding();
+    let theme = host.theme();
+    let mut card = lock_value(&host.setup.card);
+    let Some(card) = card.as_mut() else {
+        return Vec::new();
+    };
+    let warning = theme.sgr(Slot::Warning, host.depth);
+    let problem: Vec<String> = card
+        .problem
+        .iter()
+        .flat_map(|problem| rune_term::width::wrap(problem, width))
+        .take(3)
+        .map(|line| styled(&warning, &line))
+        .collect();
+    // A choice stays visible even where the words around it do not fit.
+    let decorated = room >= 6;
+    let around = if decorated {
+        problem.len().saturating_add(2)
+    } else {
+        0
+    };
+    let room = room.saturating_sub(around);
+    card.picker.set_window(menu_window(
+        card.rows.len(),
+        rune_term::picker::DEFAULT_WINDOW,
+        room,
+    ));
+    let mut rows = card.picker.rows(&theme, host.depth);
+    rows.truncate(room);
+    if decorated {
+        let title = if holding {
+            "your message is kept; choose a provider to send it"
+        } else if host.setup.is_connected() {
+            "add a provider"
+        } else {
+            "connect a model provider to start; choose what you have"
+        };
+        rows.splice(0..0, std::iter::once(title.to_owned()).chain(problem));
+        rows.push(styled(
+            &theme.sgr(Slot::Dim, host.depth),
+            "up/down choose, enter connect, esc not now",
+        ));
+    }
+    fitted(rows, width)
+}
+
+/// What a key did at a prompt that may have the card under it.
+pub(super) enum CardKey {
+    /// Nothing; it means what it always does.
+    Unused,
+    /// It was used up.
+    Used,
+    /// It asks for this.
+    Submit(Input),
+}
+
+/// Handles a key for the card, and Enter on a message that has nowhere to go.
+///
+/// `menu` says that another menu is open over the card and has the keys.
+pub(super) fn card_key(
+    host: &SessionHost,
+    reader: &rune_term::input::KeyReader,
+    key: KeyAction,
+    menu: bool,
+) -> CardKey {
+    if menu {
+        return CardKey::Unused;
+    }
+    let chosen = {
+        let mut card = lock_value(&host.setup.card);
+        match (key, card.as_mut()) {
+            (KeyAction::Up, Some(card)) => {
+                card.picker.up();
+                return CardKey::Used;
+            }
+            (KeyAction::Down, Some(card)) => {
+                card.picker.down();
+                return CardKey::Used;
+            }
+            (KeyAction::Escape, Some(_)) => None,
+            // With a message typed and not sent yet, Enter is about that.
+            (KeyAction::Submit, Some(card))
+                if reader.line().trim().is_empty() || host.setup.holds(reader.line()) =>
+            {
+                Some(card.choose())
+            }
+            (KeyAction::Submit, _) if !host.can_send() => {
+                drop(card);
+                return hold_draft(host, reader);
+            }
+            _ => return CardKey::Unused,
+        }
+    };
+    match chosen {
+        None => {
+            host.setup.close();
+            CardKey::Used
+        }
+        Some(None) => CardKey::Used,
+        Some(Some(entry)) => CardKey::Submit(Input::Command {
+            name: "connect".to_owned(),
+            arguments: entry.name.to_owned(),
+        }),
+    }
+}
+
+/// Keeps the draft as a message to send later and offers what it waits for: a
+/// provider, or a model of the one there is. A command in the draft is run.
+fn hold_draft(host: &SessionHost, reader: &rune_term::input::KeyReader) -> CardKey {
+    if !matches!(
+        Input::parse(reader.expanded_line().trim()),
+        Input::Prompt(_)
+    ) {
+        return CardKey::Unused;
+    }
+    host.setup.hold(reader.line(), false);
+    if host.setup.is_connected() {
+        return CardKey::Submit(pick_model());
+    }
+    if lock_value(&host.setup.card).is_none() {
+        host.setup.open(None);
+    }
+    CardKey::Used
+}
+
+/// The input that asks for a model.
+pub(super) fn pick_model() -> Input {
+    Input::Command {
+        name: "model".to_owned(),
+        arguments: String::new(),
+    }
+}
+
+/// Whether an input can do nothing without a provider to send to.
+pub(super) fn needs_connection(input: &Input) -> bool {
+    match input {
+        Input::Prompt(_) => true,
+        Input::Command { name, arguments } => match name.as_str() {
+            "init" | "retry" => true,
+            "compact" => arguments.trim() != "preview",
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Puts an input that came from elsewhere than the prompt into the draft, to be
+/// sent once there is a connection.
+pub(super) fn hold_input(
+    host: &SessionHost,
+    reader: &mut rune_term::input::KeyReader,
+    input: Input,
+) {
+    let (text, literal) = match input {
+        Input::Prompt(text) => (text, true),
+        Input::Command { name, arguments } => {
+            (format!("/{name} {arguments}").trim().to_owned(), false)
+        }
+        _ => return,
+    };
+    // A line typed before this one arrived is recalled with Up.
+    if !reader.line().is_empty() && reader.line() != text {
+        host.save_cleared(&reader.expanded_line());
+    }
+    reader.replace(&text);
+    host.setup.hold(reader.line(), literal);
+    if !host.setup.is_connected() {
+        host.setup.open(None);
+    }
+}
+
+/// Takes the waiting message out of the draft once it can be sent. One that was
+/// edited since is a draft again, and is left for the user to send.
+pub(super) fn send_held(
+    host: &SessionHost,
+    reader: &mut rune_term::input::KeyReader,
+) -> Option<Input> {
+    if !host.can_send() {
+        return None;
+    }
+    let held = lock_value(&host.setup.held).take()?;
+    if held.draft != reader.line() {
+        return None;
+    }
+    let images = draft_images(reader);
+    let text = reader.expanded_line().trim().to_owned();
+    reader.clear();
+    let input = if held.literal {
+        Input::Prompt(text)
+    } else {
+        Input::parse(&text)
+    };
+    take_submission(host, &input, images);
+    Some(input)
+}
+
+/// Takes the waiting message of a session that reads whole lines.
+pub(super) fn held_line(host: &SessionHost) -> Option<String> {
+    if !host.can_send() {
+        return None;
+    }
+    lock_value(&host.setup.held).take().map(|held| held.draft)
+}
+
+/// Draws a prompt that is not the draft, with rows under it.
+fn draw(
+    host: &SessionHost,
+    out: &LiveSink,
+    shown: &str,
+    column: usize,
+    menu: &[String],
+) -> Result<()> {
+    host.refresh_size();
+    let mut sink = out
+        .lock()
+        .map_err(|_| RuneError::new(ErrorCode::Internal, "the output lock was poisoned"))?;
+    let (rows, caret) = transcript::render_draft_at(
+        rune_term::shell::prompt(),
+        shown,
+        column,
+        usize::from(host.width()),
+    );
+    let ui = Some(UiState::Menu);
+    let painted = host.paint_in(ui, &[], None, &rows, &[], menu, caret, false)?;
+    if !painted.is_empty() {
+        sink.write_all(&painted)?;
+        sink.flush()?;
+    }
+    Ok(())
+}
+
+/// A one-line question under the prompt.
+struct Field<'a> {
+    title: String,
+    note: Option<String>,
+    /// Whether the answer is a secret, which is counted and never drawn.
+    hidden: bool,
+    /// Turns the answer into what is used, or says what is wrong with it.
+    check: &'a dyn Fn(&str) -> std::result::Result<String, String>,
+}
+
+/// Asks a one-line question, with the draft set aside. `None` on Escape.
+fn ask(
+    host: &SessionHost,
+    reader: &mut rune_term::input::KeyReader,
+    out: &LiveSink,
+    field: &Field<'_>,
+    mut problem: Option<String>,
+) -> Result<Option<String>> {
+    reader.with_temporary_line(|answer| {
+        loop {
+            let text = answer.expanded_line().trim().to_owned();
+            let width = usize::from(host.width()).saturating_sub(1).max(1);
+            let theme = host.theme();
+            let mut menu = vec![field.title.clone()];
+            if let Some(problem) = &problem {
+                let warning = theme.sgr(Slot::Warning, host.depth);
+                menu.extend(
+                    rune_term::width::wrap(problem, width)
+                        .iter()
+                        .take(3)
+                        .map(|line| styled(&warning, line)),
+                );
+            }
+            let dim = theme.sgr(Slot::Dim, host.depth);
+            menu.extend(field.note.as_ref().map(|note| styled(&dim, note)));
+            menu.push(styled(&dim, "enter continue, esc back"));
+            let menu = fitted(menu, width);
+            if field.hidden {
+                let shown = match text.chars().count() {
+                    0 => String::new(),
+                    1 => "(hidden, 1 character)".to_owned(),
+                    count => format!("(hidden, {count} characters)"),
+                };
+                draw(host, out, &shown, shown.len(), &menu)?;
+            } else {
+                draw(host, out, answer.line(), answer.column(), &menu)?;
+            }
+            let Some(key) = next_key(answer, host) else {
+                continue;
+            };
+            match key {
+                KeyAction::Submit => match (field.check)(&text) {
+                    Ok(value) => return Ok(Some(value)),
+                    Err(message) => problem = Some(message),
+                },
+                KeyAction::Escape | KeyAction::Cancel | KeyAction::Interrupt => return Ok(None),
+                KeyAction::Suspend => suspend_session(host, out)?,
+                _ => {}
+            }
+        }
+    })
+}
+
+/// Runs `work` beside a prompt that stays alive. `None` when the user did not
+/// wait for it: what it would have said is dropped.
+pub(super) fn meanwhile<T: Send + 'static>(
+    host: &SessionHost,
+    reader: &mut rune_term::input::KeyReader,
+    out: &LiveSink,
+    doing: &[String],
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<Option<T>> {
+    let (send, done) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("connect".to_owned())
+        .spawn(move || {
+            let _ = send.send(work());
+        })?;
+    let mut changed = true;
+    loop {
+        match done.try_recv() {
+            Ok(value) => return Ok(Some(value)),
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                return Err(RuneError::new(
+                    ErrorCode::Internal,
+                    "the provider could not be asked",
+                ));
+            }
+        }
+        if changed {
+            let width = usize::from(host.width()).saturating_sub(1).max(1);
+            // Wrapped, not cut: one of the lines can be an address to copy.
+            let menu: Vec<String> = doing
+                .iter()
+                .map(String::as_str)
+                .chain(["esc stops waiting"])
+                .flat_map(|line| rune_term::width::wrap(line, width))
+                .collect();
+            draw_prompt(reader, host, out, &menu, &prompt_marker(host), None)?;
+        }
+        reader.set_context(rune_term::keys::Context::Editor);
+        let key = reader.poll_key(POLL);
+        reader.set_context(rune_term::keys::Context::Menu);
+        changed = key.is_some() || host.resize_wait().is_some();
+        match key {
+            Some(KeyAction::Escape | KeyAction::Cancel | KeyAction::Interrupt) => return Ok(None),
+            Some(KeyAction::Suspend) => suspend_session(host, out)?,
+            // A message finished while this runs is sent after it.
+            Some(KeyAction::Submit) if !reader.line().trim().is_empty() => {
+                host.setup.hold(reader.line(), false);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The settings to try a provider with, or `None` when the user left the
+/// question for its address.
+fn target_for(
+    host: &SessionHost,
+    reader: &mut rune_term::input::KeyReader,
+    out: &LiveSink,
+    settings: &Settings,
+    entry: &KnownProvider,
+) -> Result<Option<Settings>> {
+    let endpoint = if let Some(url) = entry.base_url {
+        // Connecting the provider in use again keeps an address set for it.
+        provider_setup::inherited_endpoint(
+            &settings.provider,
+            settings.base_url.as_deref(),
+            entry.name,
+        )
+        .unwrap_or_else(|| url.to_owned())
+    } else {
+        let field = Field {
+            title: "address of the service, as in https://host/v1".to_owned(),
+            note: None,
+            hidden: false,
+            check: &|value| {
+                rune_net::transport::validate_url(value)
+                    .map(|()| value.trim_end_matches('/').to_owned())
+                    .map_err(|err| err.message().to_owned())
+            },
+        };
+        match ask(host, reader, out, &field, None)? {
+            Some(url) => url,
+            None => return Ok(None),
+        }
+    };
+    Ok(Some(connect_flow::target_settings(
+        settings, entry.name, &endpoint,
+    )))
+}
+
+/// Connects a provider by its name, asking under the prompt for what is not
+/// known: an address, a key, and a model where nothing favours one.
+///
+/// Nothing is sent before the provider was chosen, and nothing is saved before
+/// it answered or its own default model is known.
+pub(super) fn connect(
+    reader: &mut rune_term::input::KeyReader,
+    host: &SessionHost,
+    out: &LiveSink,
+    config: &Standing,
+    named: &str,
+) -> Result<After> {
+    let Some(entry) = connect_flow::resolve_choice(named) else {
+        return Ok(After::Stay(vec![
+            error_note(&connect_flow::unknown_provider(named)),
+            CONNECTION_UNCHANGED.to_owned(),
+        ]));
+    };
+    *lock_value(&host.setup.card) = None;
+    let name = entry.name;
+    let Some(target) = target_for(host, reader, out, &config.settings, entry)? else {
+        return Ok(After::Card(None));
+    };
+    let (credential, answer) = match ask_until_answered(reader, host, out, config, entry, &target)?
+    {
+        Ok(found) => found,
+        Err(problem) => return Ok(After::Card(problem)),
+    };
+    let wanted = connect_flow::chosen_before(&config.settings, name);
+    let choice = connect_flow::choose_model(&config.paths, &target, wanted, answer.as_ref());
+    let (model, note) = match choice {
+        Choice::Model { id, note } => (id, note),
+        Choice::Ask(ids) => match ask_model(host, reader, out, name, &ids)? {
+            Some(id) => (id, None),
+            None => return Ok(After::Card(None)),
+        },
+        Choice::Unknown(why) if matches!(answer, Some(Answer::Unlisted(_))) => {
+            let field = Field {
+                title: format!("id of the model to use on {name}"),
+                note: None,
+                hidden: false,
+                check: &|value| {
+                    if value.is_empty() {
+                        Err("type a model id".to_owned())
+                    } else {
+                        Ok(value.to_owned())
+                    }
+                },
+            };
+            match ask(host, reader, out, &field, Some(why))? {
+                Some(id) => (id, None),
+                None => return Ok(After::Card(None)),
+            }
+        }
+        Choice::Unknown(why) => return Ok(After::Card(Some(why))),
+    };
+
+    connect_flow::save(
+        &target,
+        &config.paths,
+        credential.as_deref(),
+        Some(model.clone()),
+    )?;
+    let listed = match &answer {
+        Some(Answer::Listed(catalog)) => {
+            crate::connections::remember_models(&config.paths, &target, &catalog.models);
+            catalog.get(&model).cloned()
+        }
+        _ => None,
+    };
+    let mut lines = vec![if answer.is_some() {
+        format!("connected {name}; this session uses {model}, and /model changes it")
+    } else {
+        format!("saved {name} without checking it (offline); this session uses {model}")
+    }];
+    lines.extend(note);
+    if crate::chatgpt::signs_in(name) {
+        lines.extend(crate::chatgpt::in_use_lines(&config.paths));
+    }
+    let chosen = connect_flow::selection(&target, Some(model));
+    Ok(move_to(host, config, &chosen, listed, None, lines))
+}
+
+/// A key and what the provider said to it, or why to go back to the card.
+pub(super) type Asked = std::result::Result<(Option<String>, Option<Answer>), Option<String>>;
+
+/// Asks a provider for its models, with a key from the environment or one the
+/// user pastes, until it does not refuse the key.
+///
+/// A refused key is worth saying now rather than after the first message. An
+/// endpoint that answers without a list is not a refusal: some keys may not
+/// list models.
+fn ask_until_answered(
+    reader: &mut rune_term::input::KeyReader,
+    host: &SessionHost,
+    out: &LiveSink,
+    config: &Standing,
+    entry: &KnownProvider,
+    target: &Settings,
+) -> Result<Asked> {
+    let name = entry.name;
+    if crate::chatgpt::signs_in(name) {
+        return plan_sign_in::ask(reader, host, out, config, target);
+    }
+    let exported = if target.anonymous {
+        None
+    } else {
+        provider_setup::environment_credential(name, target.api_key_env.as_deref())
+    };
+    let local = target
+        .base_url
+        .as_deref()
+        .is_some_and(rune_net::transport::is_loopback_url);
+    let mut refused: Option<String> = None;
+    loop {
+        let credential = if target.anonymous {
+            None
+        } else if let Some(value) = &exported {
+            Some(value.clone())
+        } else {
+            match ask_key(host, reader, out, entry, refused.take())? {
+                Some(value) => Some(value),
+                None => return Ok(Err(None)),
+            }
+        };
+        if target.offline && !local {
+            return Ok(Ok((credential, None)));
+        }
+        let (asked, paths, key) = (target.clone(), config.paths.clone(), credential.clone());
+        let doing = [format!("asking {name} for its models...")];
+        let answer = meanwhile(host, reader, out, &doing, move || {
+            ask_provider(&asked, &paths, key.as_deref())
+        })?;
+        match answer {
+            None => return Ok(Err(None)),
+            Some(Err(err)) => return Ok(Err(Some(err.message().to_owned()))),
+            Some(Ok(Answer::Unlisted(err))) if err.code() == ErrorCode::AuthenticationRequired => {
+                let why = format!("{name} refused the key: {}", err.message());
+                // Pasting another would not help: the exported one is used
+                // first, here and in every later session.
+                if exported.is_some() || target.anonymous {
+                    return Ok(Err(Some(why)));
+                }
+                refused = Some(why);
+            }
+            Some(Ok(answer)) => return Ok(Ok((credential, Some(answer)))),
+        }
+    }
+}
+
+/// Asks for a key without showing it.
+fn ask_key(
+    host: &SessionHost,
+    reader: &mut rune_term::input::KeyReader,
+    out: &LiveSink,
+    entry: &KnownProvider,
+    problem: Option<String>,
+) -> Result<Option<String>> {
+    let label = entry.credential_label();
+    let field = Field {
+        title: format!("paste your {label} for {} (it is not shown)", entry.name),
+        note: entry
+            .key_variable
+            .map(|variable| format!("kept privately on this machine; {variable} works too")),
+        hidden: true,
+        check: &|value| {
+            if value.is_empty() {
+                Err(format!("paste the {label}, or press esc to go back"))
+            } else {
+                Ok(value.to_owned())
+            }
+        },
+    };
+    ask(host, reader, out, &field, problem)
+}
+
+/// Asks a provider for its models, then fetches the published sizes and prices
+/// when none are cached, so the first turn knows them.
+pub(super) fn ask_provider(
+    settings: &Settings,
+    paths: &Paths,
+    key: Option<&str>,
+) -> Result<Answer> {
+    let mut answer = provider_setup::ask_for_models(settings, key, connect_flow::LISTING_WAIT)?;
+    if let Answer::Listed(catalog) = &mut answer {
+        provider_setup::prime_catalog(settings, paths, CATALOG_WAIT);
+        provider_setup::enrich_from_cache(settings, paths, &mut catalog.models);
+    }
+    Ok(answer)
+}
+
+/// Asks which model of a new connection to start on.
+fn ask_model(
+    host: &SessionHost,
+    reader: &mut rune_term::input::KeyReader,
+    out: &LiveSink,
+    provider: &str,
+    ids: &[String],
+) -> Result<Option<String>> {
+    let mut catalog = rune_net::catalog::Catalog::new(provider);
+    catalog.models = ids
+        .iter()
+        .map(|id| ModelMetadata::new(id.clone()))
+        .collect();
+    let picker = Picker::new(
+        format!("choose a model from {provider}"),
+        ids.to_vec(),
+        rune_term::picker::DEFAULT_WINDOW,
+    )
+    .with_fuzzy();
+    run_picker(reader, host, out, picker, &catalog)
+}
+
+/// Connects a provider with numbered questions, for a session that reads whole
+/// lines. `named` answers the first of them.
+///
+/// A line that starts with `/` is a command, whatever was asked: it ends the
+/// questions and is run.
+pub(super) fn connect_by_number(
+    host: &SessionHost,
+    source: &mut dyn InputSource,
+    config: &Standing,
+    named: Option<&str>,
+) -> After {
+    let mut answers = Lines {
+        inner: connect_flow::SessionLines(source),
+        command: None,
+    };
+    let connected = number_flow(host, config, named, &mut answers);
+    if let Some(command) = answers.command.take() {
+        if command == "/cancel" {
+            return After::Stay(vec![left_unconnected(host)]);
+        }
+        source.put_back(command);
+        return After::Stay(Vec::new());
+    }
+    let connected = match connected {
+        Ok(Some(connected)) => connected,
+        Ok(None) => return After::Stay(vec![left_unconnected(host)]),
+        Err(err) => return After::Stay(vec![error_note(&err), left_unconnected(host)]),
+    };
+    let target =
+        connect_flow::target_settings(&config.settings, &connected.provider, &connected.base_url);
+    let listed = connected.model.as_ref().and_then(|model| {
+        crate::connections::Connections::load(&config.paths)
+            .models(&rune_core::config::provider_key(&target.provider))
+            .iter()
+            .find(|listed| listed.id == *model)
+            .cloned()
+    });
+    let line = format!(
+        "this session uses {}",
+        connected.model.as_deref().unwrap_or(NO_MODEL)
+    );
+    let chosen = connect_flow::selection(&target, connected.model);
+    move_to(host, config, &chosen, listed, None, vec![line])
+}
+
+/// What a session that reads lines says when no provider was connected.
+fn left_unconnected(host: &SessionHost) -> String {
+    if host.setup.is_connected() {
+        CONNECTION_UNCHANGED.to_owned()
+    } else {
+        "no provider is connected; /connect sets one up, and a message entered before that is kept"
+            .to_owned()
+    }
+}
+
+/// The numbered questions, up to a saved connection. `None` when the user gave
+/// no answer.
+fn number_flow(
+    host: &SessionHost,
+    config: &Standing,
+    named: Option<&str>,
+    answers: &mut Lines<'_>,
+) -> Result<Option<connect_flow::Connected>> {
+    let entry = if let Some(named) = named {
+        connect_flow::resolve_choice(named).ok_or_else(|| connect_flow::unknown_provider(named))?
+    } else {
+        let ready = provider_setup::ready_connections();
+        loop {
+            match connect_flow::pick(&ready, answers) {
+                Ok(Picked::Provider(entry)) => break entry,
+                Ok(Picked::Nothing) => return Ok(None),
+                Ok(Picked::Message(text)) => {
+                    host.setup.hold(&text, true);
+                    println!();
+                    println!("Your message is kept, and is sent once a provider is connected.");
+                }
+                Err(err) => {
+                    println!();
+                    println!("{}", error_note(&err));
+                }
+            }
+            println!();
+        }
+    };
+    connect_flow::run(&config.paths, &config.settings, entry, answers).map(Some)
+}
+
+/// The lines of a session, in which a command ends the questions.
+struct Lines<'a> {
+    inner: connect_flow::SessionLines<'a>,
+    command: Option<String>,
+}
+
+impl connect_flow::Answers for Lines<'_> {
+    fn line(&mut self, prompt: &str) -> Result<Option<String>> {
+        let line = self.inner.line(prompt)?;
+        if line.as_ref().is_some_and(|line| line.starts_with('/')) {
+            self.command = line;
+            return Ok(None);
+        }
+        Ok(line)
+    }
+
+    fn secret(&mut self, prompt: &str) -> Result<String> {
+        self.inner.secret(prompt)
+    }
+}
+
+/// Returns whether a session can open without the connection it asked for: none
+/// was asked for, or the key for it is nowhere to be found.
+pub fn can_open_unconnected(settings: &Settings, err: &RuneError) -> bool {
+    !settings.provider.is_configured() || err.code() == ErrorCode::AuthenticationRequired
+}
+
+/// Builds a session that has nowhere to send yet, after `err` said why.
+pub fn prepare_unconnected(
+    settings: &Settings,
+    paths: &Paths,
+    workspace: &Utf8Path,
+    resume: Option<SessionId>,
+    err: &RuneError,
+) -> Result<SessionConfig> {
+    let mut open = settings.clone();
+    // What describes a connection goes; everything else the user set applies as
+    // it does in any session.
+    open.provider = rune_core::config::Provider::Unconfigured;
+    open.base_url = None;
+    open.api_key_env = None;
+    open.anonymous = false;
+    open.model.clear();
+    open.context_window = None;
+    open.vision_model = None;
+    let endpoint = Endpoint::new(String::new(), String::new()).offline(true);
+    let mut config = assemble(&open, paths, workspace, resume, endpoint)?;
+    config.connected = false;
+    config.problem = settings
+        .provider
+        .is_configured()
+        .then(|| err.message().to_owned());
+    Ok(config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ready(name: &str, because: &str) -> Ready {
+        Ready {
+            entry: providers::lookup(name).expect("known"),
+            because: because.to_owned(),
+        }
+    }
+
+    #[test]
+    fn the_card_offers_seven_providers_and_then_the_rest() {
+        let mut card = Card::new(Vec::new(), None);
+        assert_eq!(card.rows.len(), 8);
+        let shown = card.picker.items().join("\n");
+        assert!(shown.contains("a Claude API key"), "{shown}");
+        for jargon in ["compatible", "Generate Content", "dialect", "loopback"] {
+            assert!(!shown.contains(jargon), "{shown}");
+        }
+        while card.picker.down() {}
+        assert!(card.choose().is_none(), "more is not a provider");
+        assert_eq!(card.rows.len(), providers::KNOWN_PROVIDERS.len());
+        // The highlight is on the first row that was not there before.
+        assert!(
+            card.choose()
+                .is_some_and(|entry| !providers::COMMON_PROVIDERS.contains(&entry.name))
+        );
+    }
+
+    #[test]
+    fn what_is_ready_comes_first_and_is_listed_once() {
+        let mut card = Card::new(vec![ready("groq", "GROQ_API_KEY is set")], None);
+        assert_eq!(card.choose().map(|entry| entry.name), Some("groq"));
+        let first = card.picker.items()[0].clone();
+        assert!(
+            first.starts_with("groq  ")
+                && first.ends_with("GROQ_API_KEY is set, starts on openai/gpt-oss-120b"),
+            "{first}"
+        );
+        while card.picker.down() {}
+        card.choose();
+        let groq = card
+            .picker
+            .items()
+            .iter()
+            .filter(|item| item.starts_with("groq "))
+            .count();
+        assert_eq!(groq, 1);
+    }
+
+    #[test]
+    fn rows_are_cut_to_the_terminal_and_never_wrapped() {
+        let rows = fitted(
+            vec![
+                "short".to_owned(),
+                format!("\u{1b}[2m{}\u{1b}[0m", "x".repeat(50)),
+            ],
+            20,
+        );
+        assert_eq!(rows[0], "short");
+        assert_eq!(rune_term::width::str_width(&rows[1]), 20);
+        assert!(rows[1].ends_with("\u{1b}[0m"));
+    }
+
+    #[test]
+    fn only_what_asks_a_model_waits_for_one() {
+        for text in ["fix the bug", "/init", "/retry", "/compact"] {
+            assert!(needs_connection(&Input::parse(text)), "{text}");
+        }
+        for text in ["/help", "/compact preview", "!ls", "# a note", "/theme", ""] {
+            assert!(!needs_connection(&Input::parse(text)), "{text}");
+        }
+    }
+}

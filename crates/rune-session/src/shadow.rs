@@ -3,15 +3,21 @@
 //! The shadow directory lives under the state root and has its own index, so
 //! the workspace's repository, index, refs and hooks are never read or written.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::{self, Paths};
+use rune_core::private_files::{Below, PrivateFiles};
 use rune_exec::session::{Input, POLL_INTERVAL, Process};
 use sha2::{Digest as _, Sha256};
+
+mod exact;
+mod first;
+#[cfg(unix)]
+mod modes;
 
 /// Directory under the state root that holds one shadow per workspace.
 const CHECKPOINTS_DIR: &str = "checkpoints";
@@ -21,6 +27,11 @@ const WORKSPACE_FILE: &str = "rune-workspace";
 const LARGE_FILE_BYTES: u64 = 2_097_152;
 /// Deadline of one git command.
 const DEFAULT_DEADLINE: Duration = Duration::from_secs(30);
+/// Deadline of a git command that reads or stores files, which takes as long as
+/// there are many. Whoever waits for a snapshot has a limit of their own.
+const WRITE_DEADLINE: Duration = Duration::from_secs(600);
+/// File in a store that whoever changes its index or packs holds a lock on.
+const LOCK_FILE: &str = "rune-lock";
 /// Most output kept from one git command.
 const MAX_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
 /// Deadline of the garbage collection that follows a removed session.
@@ -55,6 +66,8 @@ pub enum ChangeKind {
     Added,
     Modified,
     Deleted,
+    /// Left as it is by a restore, since no checkpoint could bring it back.
+    Kept,
 }
 
 impl FileChange {
@@ -67,6 +80,7 @@ impl FileChange {
                 ChangeKind::Added => ChangeKind::Deleted,
                 ChangeKind::Modified => ChangeKind::Modified,
                 ChangeKind::Deleted => ChangeKind::Added,
+                ChangeKind::Kept => ChangeKind::Kept,
             },
             added: self.removed,
             removed: self.added,
@@ -79,6 +93,7 @@ impl FileChange {
             ChangeKind::Added => 'A',
             ChangeKind::Modified => 'M',
             ChangeKind::Deleted => 'D',
+            ChangeKind::Kept => return self.undo_line(true),
         };
         match (self.kind, self.added, self.removed) {
             (ChangeKind::Deleted, _, _) | (_, None, _) | (_, _, None) => {
@@ -89,6 +104,37 @@ impl FileChange {
             }
         }
     }
+}
+
+impl FileChange {
+    /// What undoing this change does to the file, or did when `done`:
+    /// `delete {path}` for one the change created, `restore {path}` with the
+    /// lines that come back and go for any other. One that stays says why.
+    #[must_use]
+    pub fn undo_line(&self, done: bool) -> String {
+        let past = if done { "d" } else { "" };
+        match (self.kind, self.added, self.removed) {
+            (ChangeKind::Kept, _, _) => format!(
+                "{} {} as it is, since git ignores it there",
+                if done { "kept" } else { "keep" },
+                self.path
+            ),
+            (ChangeKind::Added, _, _) => format!("delete{past} {}", self.path),
+            (_, Some(added), Some(removed)) => {
+                format!("restore{past} {} +{removed} -{added}", self.path)
+            }
+            _ => format!("restore{past} {}", self.path),
+        }
+    }
+}
+
+/// A file a snapshot could not put back as it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotHeld {
+    /// The file, relative to the workspace.
+    pub file: String,
+    /// Whether the snapshot has a file of that name, with other content.
+    pub listed: bool,
 }
 
 /// What one snapshot recorded.
@@ -113,6 +159,22 @@ impl Shadow {
         let workspace = rune_policy::trust::canonical_workspace(workspace);
         if git_root(&workspace).is_none() || !git_available(&workspace) {
             return Ok(None);
+        }
+        let home = paths::home_directory()
+            .is_some_and(|home| rune_policy::trust::canonical_workspace(&home) == workspace);
+        if home || workspace.parent().is_none() {
+            return Err(RuneError::new(
+                ErrorCode::Unsupported,
+                format!(
+                    "{} is not kept, since that would copy everything in it; start in the \
+                     folder of a project",
+                    if home {
+                        "a home folder"
+                    } else {
+                        "a whole drive"
+                    }
+                ),
+            ));
         }
         let shadow = Self::at(paths, workspace);
         let marker = shadow.git_dir.join(WORKSPACE_FILE);
@@ -183,9 +245,29 @@ impl Shadow {
             ("commit.gpgsign", "false"),
             ("maintenance.auto", "false"),
         ];
+        // Written at once: a command for each takes a third of a second on Windows.
+        let config = self.git_dir.join("config");
+        // Without what `init` wrote of the same names: a name set twice cannot be
+        // changed by one command later.
+        let mut text: String = std::fs::read_to_string(&config)?
+            .split_inclusive('\n')
+            .filter(|line| {
+                let name = line.split('=').next().unwrap_or_default().trim();
+                !settings.iter().any(|(key, _)| {
+                    key.split_once('.')
+                        .is_some_and(|(_, own)| own.eq_ignore_ascii_case(name))
+                })
+            })
+            .collect();
         for (key, value) in settings {
-            self.git(&["config", key, value], DEFAULT_DEADLINE)?;
+            let Some((section, name)) = key.split_once('.') else {
+                continue;
+            };
+            let value = value.replace('\\', "\\\\").replace('"', "\\\"");
+            let _ = writeln!(text, "[{section}]\n\t{name} = \"{value}\"");
         }
+        paths::write_private(&config, &text)?;
+        self.keep_as_they_are()?;
         paths::write_private(
             &self.git_dir.join(WORKSPACE_FILE),
             &format!("{}\n", self.workspace),
@@ -200,12 +282,37 @@ impl Shadow {
     }
 
     /// Writes the working tree into the shadow index and returns its tree and skipped files.
+    ///
+    /// The first time, what git already tracks is taken over from the project's
+    /// repository, which is only read.
     pub fn stage(&self) -> Result<(String, Vec<String>)> {
+        let lock = self.lock();
+        if lock.is_some() {
+            // Whoever holds the lock is the only one, so this is from a git
+            // command that was ended half way, and it would refuse every later one.
+            let _ = std::fs::remove_file(format!("{}.lock", self.index));
+        }
+        let mut unknown = self.upgrade()?;
+        if !self.index.exists() {
+            self.seed();
+        }
+        // A private file is never copied into the store, nor kept there from
+        // before it was called private.
+        let private = self.private_files().relative().to_vec();
+        if !private.is_empty() {
+            let paths: Vec<String> = private
+                .iter()
+                .map(|path| format!(":(icase,literal){path}"))
+                .collect();
+            let mut remove = vec!["rm", "-r", "-q", "--cached", "--ignore-unmatch", "--"];
+            remove.extend(paths.iter().map(String::as_str));
+            self.snapshot_git(&remove, DEFAULT_DEADLINE)?;
+        }
         let base = self.base_excludes();
-        self.write_excludes(&base, &[])?;
+        self.write_excludes(&base, &private)?;
         let listed = self.snapshot_git(
             &["ls-files", "-z", "--others", "--exclude-standard"],
-            DEFAULT_DEADLINE,
+            WRITE_DEADLINE,
         )?;
         let mut skipped = Vec::new();
         for path in listed
@@ -217,15 +324,66 @@ impl Shadow {
                 .is_ok_and(|meta| meta.len() > LARGE_FILE_BYTES);
             if large {
                 skipped.push(path);
+            } else {
+                unknown.push(path);
             }
         }
         skipped.sort();
         if !skipped.is_empty() {
-            self.write_excludes(&base, &skipped)?;
+            self.write_excludes(&base, &[private, skipped.clone()].concat())?;
         }
-        self.snapshot_git(&["add", "-A", "--", "."], DEFAULT_DEADLINE)?;
-        let tree = trimmed(&self.snapshot_git(&["write-tree"], DEFAULT_DEADLINE)?);
+        self.import(&unknown)?;
+        let add = ["add", "-A", "--ignore-errors", "--", "."];
+        let unread = match self.snapshot_git(&add, WRITE_DEADLINE) {
+            Ok(_) => Vec::new(),
+            // It took in the rest. One file must not leave a turn without a
+            // snapshot, and every turn after it.
+            Err(failure) if failure.exit == Some(1) => self.unread()?,
+            Err(failure) => return Err(failure.error),
+        };
+        #[cfg(unix)]
+        self.record_modes();
+        let tree = trimmed(&self.snapshot_git(&["write-tree"], WRITE_DEADLINE)?);
+        self.note_tree(&tree, &unread)?;
+        self.note_large(&tree, &skipped)?;
+        skipped.extend(unread);
         Ok((tree, skipped))
+    }
+
+    /// The files `git add` could not take in: another program holds one, or a
+    /// repository inside this one has no commit yet.
+    fn unread(&self) -> Result<Vec<String>> {
+        let mut unread = Vec::new();
+        for args in [
+            &["ls-files", "-z", "--others", "--exclude-standard"][..],
+            &["diff-files", "-z", "--name-only", "--ignore-submodules"],
+        ] {
+            let listed = self.snapshot_git(args, WRITE_DEADLINE)?;
+            unread.extend(
+                listed
+                    .split(|byte| *byte == 0)
+                    .filter(|path| !path.is_empty())
+                    .map(|path| String::from_utf8_lossy(path).into_owned()),
+            );
+        }
+        Ok(unread)
+    }
+
+    /// Waits for whoever else changes this store's index or packs. None on a file
+    /// system without locks, where git's own have to do.
+    fn lock(&self) -> Option<std::fs::File> {
+        paths::lock_private(&self.git_dir.join(LOCK_FILE)).ok()
+    }
+
+    /// The user's private files in the workspace, which no snapshot holds.
+    fn private_files(&self) -> Below {
+        PrivateFiles::current().below(&self.workspace, &self.workspace)
+    }
+
+    /// Whether a file, named relative to the workspace, is one of those.
+    #[must_use]
+    pub fn leaves_out(&self, file: &str) -> bool {
+        self.private_files().holds(&self.workspace.join(file))
     }
 
     /// Commits a staged tree on top of the session ref and moves the ref to it.
@@ -255,6 +413,14 @@ impl Shadow {
 
     /// Files that differ from `from` to `to`; binary files have no line counts.
     pub fn diff(&self, from: &str, to: &str) -> Result<Vec<FileChange>> {
+        let from = &*self.read_as_now(from, to, true)?;
+        self.compare(from, to)
+    }
+
+    /// [`Self::diff`] of two trees of which neither is known to be the earlier one.
+    fn compare(&self, from: &str, to: &str) -> Result<Vec<FileChange>> {
+        let from = &*self.read_as_now(from, to, false)?;
+        let to = &*self.read_as_now(to, from, false)?;
         let base = ["diff-tree", "-r", "-z", "--no-renames"];
         let mut status_args = base.to_vec();
         status_args.extend(["--name-status", from, to]);
@@ -279,6 +445,8 @@ impl Shadow {
             .split(|byte| *byte == 0)
             .filter(|part| !part.is_empty());
         let mut changes = Vec::new();
+        // One a store from an earlier version holds is not restored either.
+        let private = self.private_files();
         while let (Some(code), Some(path)) = (fields.next(), fields.next()) {
             let kind = match code.first() {
                 Some(b'A') => ChangeKind::Added,
@@ -286,6 +454,9 @@ impl Shadow {
                 _ => ChangeKind::Modified,
             };
             let path = String::from_utf8_lossy(path).into_owned();
+            if private.holds(&self.workspace.join(&path)) {
+                continue;
+            }
             let (added, removed) = counts.get(&path).copied().unwrap_or((None, None));
             changes.push(FileChange {
                 path,
@@ -297,13 +468,112 @@ impl Shadow {
         Ok(changes)
     }
 
+    /// What making the working tree match `target` does to each file that differs
+    /// from `current`, the tree it has now.
+    ///
+    /// A file git ignores is in a tree only while the rules said otherwise, and
+    /// none has what it holds now. So one the rules of `target` ignore is not
+    /// deleted, and one that is there although `current` lacks it is not written
+    /// over: both are [`ChangeKind::Kept`].
+    pub fn restoring(&self, current: &str, target: &str) -> Result<Vec<FileChange>> {
+        let target = &*self.read_as_now(target, current, true)?;
+        let mut changes = self.compare(current, target)?;
+        let gone = |changes: &[FileChange]| -> Vec<String> {
+            changes
+                .iter()
+                .filter(|change| change.kind == ChangeKind::Deleted)
+                .map(|change| change.path.clone())
+                .collect()
+        };
+        let ignored = self.ignored_by(target, &gone(&changes))?;
+        let keep = |change: &mut FileChange| {
+            (change.kind, change.added, change.removed) = (ChangeKind::Kept, None, None);
+        };
+        for change in &mut changes {
+            if change.kind == ChangeKind::Deleted && ignored.contains(&change.path) {
+                keep(change);
+            }
+        }
+        // A name that only changes its case is there until the old one is deleted.
+        let gone: HashSet<String> = gone(&changes)
+            .iter()
+            .map(|path| path.to_lowercase())
+            .collect();
+        for change in &mut changes {
+            if change.kind == ChangeKind::Added
+                && !gone.contains(&change.path.to_lowercase())
+                && std::fs::symlink_metadata(self.workspace.join(&change.path))
+                    .is_ok_and(|meta| !meta.is_dir())
+            {
+                keep(change);
+            }
+        }
+        Ok(changes)
+    }
+
+    /// Which of `paths` the ignore rules of a tree cover. Nothing in the workspace
+    /// is read or written: the rules are laid out in a folder of the store.
+    fn ignored_by(&self, tree: &str, paths: &[String]) -> Result<HashSet<String>> {
+        if paths.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let folder = self
+            .git_dir
+            .join(format!("rune-rules-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        paths::create_dir_private(&folder)?;
+        let ignored = self.ignored_under(&folder, tree, paths);
+        let _ = std::fs::remove_dir_all(&folder);
+        ignored
+    }
+
+    fn ignored_under(
+        &self,
+        folder: &Utf8Path,
+        tree: &str,
+        paths: &[String],
+    ) -> Result<HashSet<String>> {
+        let listed = self.list(tree)?;
+        let rules = stored(&listed)
+            .filter(|(path, stored)| {
+                stored.mode.starts_with("100")
+                    && Utf8Path::new(path).file_name() == Some(".gitignore")
+                    && self.check_safe(path).is_ok()
+            })
+            .collect();
+        self.read_files(rules, &mut |path, _, content| {
+            let path = folder.join(path);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            Ok(std::fs::write(path, content)?)
+        })?;
+        let work_tree = format!("--work-tree={folder}");
+        let answer = self.snapshot_git_with(
+            &[&work_tree, "check-ignore", "--no-index", "-z", "--stdin"],
+            None,
+            Some(&|process| Ok(process.write(&separated(paths), DEFAULT_DEADLINE)?)),
+            DEFAULT_DEADLINE,
+        );
+        match answer {
+            Ok(ignored) => Ok(ignored
+                .split(|byte| *byte == 0)
+                .map(|path| String::from_utf8_lossy(path).into_owned())
+                .collect()),
+            // How it says that there are none.
+            Err(failure) if failure.exit == Some(1) => Ok(HashSet::new()),
+            Err(failure) => Err(failure.error),
+        }
+    }
+
     /// Makes the working tree match `target`, touching only paths that differ from
-    /// `current`. Returns the changes applied.
+    /// `current`. Returns the changes applied, and what was [kept](Self::restoring).
     ///
     /// Every path is checked before anything is written, so an unsafe entry
     /// leaves the workspace as it was.
     pub fn restore(&self, current: &str, target: &str) -> Result<Vec<FileChange>> {
-        let changes = self.diff(current, target)?;
+        let target = &*self.read_as_now(target, current, true)?;
+        let changes = self.restoring(current, target)?;
         for change in &changes {
             self.check_safe(&change.path)?;
         }
@@ -315,11 +585,27 @@ impl Shadow {
         {
             self.remove_path(&change.path)?;
         }
-        for change in changes
+        let written: Vec<&str> = changes
             .iter()
-            .filter(|change| change.kind != ChangeKind::Deleted)
-        {
-            self.write_path(target, &change.path)?;
+            .filter(|change| matches!(change.kind, ChangeKind::Added | ChangeKind::Modified))
+            .map(|change| change.path.as_str())
+            .collect();
+        self.write_paths(target, &written)?;
+        let kept: Vec<String> = changes
+            .iter()
+            .filter(|change| change.kind == ChangeKind::Kept)
+            .map(|change| change.path.clone())
+            .collect();
+        if !kept.is_empty() {
+            // The index would carry them into every later snapshot, ignored or not.
+            let _lock = self.lock();
+            self.snapshot_git_with(
+                &["update-index", "--force-remove", "-z", "--stdin"],
+                None,
+                Some(&|process| Ok(process.write(&separated(&kept), DEFAULT_DEADLINE)?)),
+                DEFAULT_DEADLINE,
+            )
+            .map_err(|failure| failure.error)?;
         }
         Ok(changes)
     }
@@ -331,6 +617,60 @@ impl Shadow {
             &["rev-parse", "--verify", &spec],
             DEFAULT_DEADLINE,
         )?))
+    }
+
+    /// Returns the first of `files`, paths relative to the workspace with `/`
+    /// between their parts, that `tree` could not put back exactly as it is
+    /// now, and why; `None` when it holds them all.
+    ///
+    /// The files are read and compared with the tree byte for byte. That a file
+    /// is listed is not enough: attributes of the repository can make git store
+    /// other line endings than the file has, or a pointer in place of its
+    /// content.
+    pub fn first_not_held(&self, tree: &str, files: &[String]) -> Result<Option<NotHeld>> {
+        if files.is_empty() {
+            return Ok(None);
+        }
+        let wanted: HashSet<&str> = files.iter().map(String::as_str).collect();
+        let listed = self.git(
+            &["ls-tree", "-r", "-z", "--full-tree", tree],
+            DEFAULT_DEADLINE,
+        )?;
+        let mut held: BTreeMap<&str, &str> = BTreeMap::new();
+        for entry in listed.split(|byte| *byte == 0) {
+            // `<mode> blob <id>\t<path>`; a link or a repository inside this
+            // one has another mode and is not a file this could compare.
+            let Some((meta, path)) = std::str::from_utf8(entry)
+                .ok()
+                .and_then(|entry| entry.split_once('\t'))
+            else {
+                continue;
+            };
+            let mut fields = meta.split(' ');
+            if let (Some("100644" | "100755"), Some("blob"), Some(id)) =
+                (fields.next(), fields.next(), fields.next())
+                && wanted.contains(path)
+            {
+                held.insert(path, id);
+            }
+        }
+        let mut read = 0_u64;
+        for file in files {
+            let path = self.workspace.join(file);
+            let whole = held.get(file.as_str()).is_some_and(|id| {
+                std::fs::symlink_metadata(&path).is_ok_and(|meta| {
+                    read = read.saturating_add(meta.len());
+                    meta.is_file() && read <= COMPARED_BYTES
+                }) && std::fs::read(&path).is_ok_and(|bytes| blob_id(&bytes) == *id)
+            });
+            if !whole {
+                return Ok(Some(NotHeld {
+                    file: file.clone(),
+                    listed: held.contains_key(file.as_str()),
+                }));
+            }
+        }
+        Ok(None)
     }
 
     /// Refuses a path that could write outside the workspace or into a repository.
@@ -366,26 +706,128 @@ impl Shadow {
         Ok(())
     }
 
-    /// Writes one path from `target` through a temporary file and a rename.
+    /// Writes `paths` as `target` has them.
     ///
-    /// Every path reaching here has passed [`Self::check_safe`].
-    fn write_path(&self, target: &str, path: &str) -> Result<()> {
-        let listed = self.git(&["ls-tree", "-z", target, "--", path], DEFAULT_DEADLINE)?;
-        let entry = listed.split(|byte| *byte == 0).next().unwrap_or_default();
-        let entry = String::from_utf8_lossy(entry);
-        let meta = entry.split('\t').next().unwrap_or_default();
-        let mut fields = meta.split(' ');
-        let (Some(mode), Some(_), Some(object)) = (fields.next(), fields.next(), fields.next())
-        else {
-            return Err(RuneError::new(
-                ErrorCode::Internal,
-                format!("checkpoint has no entry for {path}"),
-            ));
-        };
-        if mode == "160000" {
+    /// Every path reaching here has passed [`Self::check_safe`]. Starting git takes
+    /// longer than reading a file from it, on Windows above all, so it is asked for
+    /// many files at once.
+    fn write_paths(&self, target: &str, paths: &[&str]) -> Result<()> {
+        if paths.is_empty() {
             return Ok(());
         }
-        let bytes = self.git(&["cat-file", "blob", object], DEFAULT_DEADLINE)?;
+        let listed = self.list(target)?;
+        let held: BTreeMap<&str, Stored<'_>> = stored(&listed).collect();
+        let mut wanted = Vec::with_capacity(paths.len());
+        for path in paths {
+            let stored = *held.get(path).ok_or_else(|| {
+                RuneError::new(
+                    ErrorCode::Internal,
+                    format!("checkpoint has no entry for {path}"),
+                )
+            })?;
+            // A repository inside the workspace has its own history.
+            if stored.mode != "160000" {
+                wanted.push((*path, stored));
+            }
+        }
+        #[cfg(unix)]
+        let modes = self.modes();
+        self.read_files(wanted, &mut |path, stored, content| {
+            #[cfg(unix)]
+            self.make_folders(path, &modes)?;
+            self.write_path(
+                path,
+                stored.mode,
+                content,
+                #[cfg(unix)]
+                modes.get(path).copied(),
+            )
+        })
+    }
+
+    /// Lists every file of a tree, for [`stored`] to read.
+    fn list(&self, tree: &str) -> Result<Vec<u8>> {
+        self.git(
+            &["ls-tree", "-r", "-l", "-z", "--full-tree", tree],
+            DEFAULT_DEADLINE,
+        )
+    }
+
+    /// Hands the content of these files to `each`, with as few gits as their size
+    /// allows.
+    fn read_files(&self, mut wanted: Vec<(&str, Stored<'_>)>, each: &mut Reader<'_>) -> Result<()> {
+        while !wanted.is_empty() {
+            let mut bytes = 0_usize;
+            let fits = wanted
+                .iter()
+                .take_while(|(_, stored)| {
+                    bytes = bytes.saturating_add(stored.size);
+                    bytes <= READ_AT_ONCE
+                })
+                .count();
+            // One that is too large on its own is still read, by itself.
+            let rest = wanted.split_off(fits.clamp(1, wanted.len()));
+            self.read_batch(&wanted, each)?;
+            wanted = rest;
+        }
+        Ok(())
+    }
+
+    /// Reads these files from the store with one git.
+    fn read_batch(&self, files: &[(&str, Stored<'_>)], each: &mut Reader<'_>) -> Result<()> {
+        let ids: String = files
+            .iter()
+            .flat_map(|(_, stored)| [stored.object, "\n"])
+            .collect();
+        let output = self
+            .snapshot_git_with(
+                &["cat-file", "--batch"],
+                None,
+                Some(&|process| Ok(process.write(ids.as_bytes(), DEFAULT_DEADLINE)?)),
+                DEFAULT_DEADLINE,
+            )
+            .map_err(|failure| failure.error)?;
+        let mut rest = output.as_slice();
+        for (path, stored) in files {
+            // `<id> blob <size>\n`, the content, and a line break.
+            let content = rest
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .and_then(|end| {
+                    let header = std::str::from_utf8(rest.get(..end)?).ok()?;
+                    let size = header
+                        .strip_prefix(stored.object)?
+                        .strip_prefix(" blob ")?
+                        .parse::<usize>()
+                        .ok()?;
+                    let start = end.checked_add(1)?;
+                    let stop = start.checked_add(size)?;
+                    let content = rest.get(start..stop)?;
+                    rest = rest.get(stop.checked_add(1)?..)?;
+                    Some(content)
+                })
+                .ok_or_else(|| {
+                    RuneError::new(
+                        ErrorCode::Internal,
+                        format!("the checkpoint store does not hold {path}"),
+                    )
+                })?;
+            each(path, *stored, content)?;
+        }
+        Ok(())
+    }
+
+    /// Writes one path through a temporary file and a rename.
+    ///
+    /// A tree tells only whether a file can be run. Who else may read or change it
+    /// is as it was: from the file being replaced, or from `recorded`.
+    fn write_path(
+        &self,
+        path: &str,
+        mode: &str,
+        bytes: &[u8],
+        #[cfg(unix)] recorded: Option<u32>,
+    ) -> Result<()> {
         let destination = self.workspace.join(path);
         if let Some(parent) = destination.parent() {
             std::fs::create_dir_all(parent)?;
@@ -395,17 +837,14 @@ impl Shadow {
         let _ = std::fs::remove_file(&temporary);
         if mode == "120000" {
             #[cfg(unix)]
-            std::os::unix::fs::symlink(String::from_utf8_lossy(&bytes).as_ref(), &temporary)?;
+            std::os::unix::fs::symlink(String::from_utf8_lossy(bytes).as_ref(), &temporary)?;
             #[cfg(not(unix))]
-            std::fs::write(&temporary, &bytes)?;
+            std::fs::write(&temporary, bytes)?;
         } else {
-            std::fs::write(&temporary, &bytes)?;
             #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                let bits = if mode == "100755" { 0o755 } else { 0o644 };
-                std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(bits))?;
-            }
+            modes::write(&temporary, &destination, recorded, mode == "100755", bytes)?;
+            #[cfg(not(unix))]
+            std::fs::write(&temporary, bytes)?;
         }
         std::fs::rename(&temporary, &destination)?;
         Ok(())
@@ -448,6 +887,8 @@ impl Shadow {
         if self.size() <= cap {
             return Ok(());
         }
+        // What another session is storing right now belongs to no checkpoint yet.
+        let _lock = self.lock();
         let listed = self.git(
             &[
                 "for-each-ref",
@@ -497,8 +938,8 @@ impl Shadow {
 
     /// The workspace repository's own exclude rules, when it has any.
     fn base_excludes(&self) -> String {
-        git_root(&self.workspace)
-            .and_then(|root| std::fs::read(root.join(".git").join("info").join("exclude")).ok())
+        rune_core::git_index::Repository::find(&self.workspace)
+            .and_then(|found| std::fs::read(found.common.join("info").join("exclude")).ok())
             .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
             .unwrap_or_default()
     }
@@ -524,10 +965,39 @@ impl Shadow {
 
     /// Runs a git command of a snapshot, which also reads the exclude file.
     fn snapshot_git(&self, args: &[&str], timeout: Duration) -> GitResult {
+        self.snapshot_git_with(args, None, None, timeout)
+    }
+
+    /// [`Self::snapshot_git`] with a folder of objects lent to it, and with what
+    /// writes the input it reads.
+    fn snapshot_git_with(
+        &self,
+        args: &[&str],
+        objects: Option<&Utf8Path>,
+        feed: Option<&Feed<'_>>,
+        timeout: Duration,
+    ) -> GitResult {
         let excludes = format!("core.excludesFile={}", self.exclude);
         let mut arguments = vec!["-c", excludes.as_str()];
         arguments.extend_from_slice(args);
-        self.git_status(&arguments, args.first().copied().unwrap_or("git"), timeout)
+        let name = args
+            .iter()
+            .skip_while(|arg| **arg == "-c" || arg.contains('='));
+        let mut environment = environment(Some(&self.index));
+        if let Some(objects) = objects {
+            environment.insert(
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES".to_owned(),
+                objects.to_string(),
+            );
+        }
+        run_git_named(
+            &self.argv(&arguments),
+            name.copied().next().unwrap_or("git"),
+            &self.work_tree,
+            &environment,
+            timeout,
+            feed,
+        )
     }
 
     /// Runs git against the shadow and the workspace.
@@ -538,6 +1008,18 @@ impl Shadow {
 
     /// Runs git against the shadow and the workspace, keeping the exit code of a failure.
     fn git_status(&self, args: &[&str], name: &str, timeout: Duration) -> GitResult {
+        run_git_named(
+            &self.argv(args),
+            name,
+            &self.work_tree,
+            &environment(Some(&self.index)),
+            timeout,
+            None,
+        )
+    }
+
+    /// The arguments of a git command on the shadow and the workspace.
+    fn argv(&self, args: &[&str]) -> Vec<String> {
         let hooks = format!("core.hooksPath={}", self.hooks_dir());
         let mut argv = vec![
             format!("--git-dir={}", self.git_dir),
@@ -552,13 +1034,7 @@ impl Shadow {
             format!("core.sharedRepository={PRIVATE_SHARING}"),
         ];
         argv.extend(args.iter().map(|arg| (*arg).to_owned()));
-        run_git_named(
-            &argv,
-            name,
-            &self.work_tree,
-            &environment(Some(&self.index)),
-            timeout,
-        )
+        argv
     }
 
     fn hooks_dir(&self) -> Utf8PathBuf {
@@ -619,17 +1095,71 @@ impl Shadow {
     }
 }
 
+/// A file as a snapshot holds it.
+#[derive(Clone, Copy)]
+struct Stored<'a> {
+    mode: &'a str,
+    object: &'a str,
+    size: usize,
+}
+
+/// Is given the path, the entry and the content of each file read from the store.
+type Reader<'a> = dyn FnMut(&str, Stored<'_>, &[u8]) -> Result<()> + 'a;
+
+/// The files in what [`Shadow::list`] returned.
+fn stored(listed: &[u8]) -> impl Iterator<Item = (&str, Stored<'_>)> {
+    listed.split(|byte| *byte == 0).filter_map(|entry| {
+        // `<mode> <type> <id> <size>\t<path>`, the size padded with spaces.
+        let (meta, path) = std::str::from_utf8(entry).ok()?.split_once('\t')?;
+        let mut fields = meta.split_ascii_whitespace();
+        let (mode, _, object, size) = (
+            fields.next()?,
+            fields.next()?,
+            fields.next()?,
+            fields.next()?,
+        );
+        let size = size.parse().unwrap_or_default();
+        Some((path, Stored { mode, object, size }))
+    })
+}
+
+/// Paths as git reads them from its input, a zero byte after each.
+fn separated(paths: &[String]) -> Vec<u8> {
+    let bytes = paths.iter().flat_map(|path| [path.as_bytes(), b"\0"]);
+    bytes.flatten().copied().collect()
+}
+
+/// Most bytes of files read from the store with one git.
+const READ_AT_ONCE: usize = 32 * 1024 * 1024;
+
+/// Most bytes read to compare files with a snapshot.
+const COMPARED_BYTES: u64 = 256 * 1024 * 1024;
+
+/// The id git gives a file with this content.
+fn blob_id(bytes: &[u8]) -> String {
+    let mut hasher = sha1::Sha1::new();
+    hasher.update(format!("blob {}\0", bytes.len()));
+    hasher.update(bytes);
+    hasher
+        .finalize()
+        .iter()
+        .fold(String::with_capacity(40), |mut id, byte| {
+            let _ = write!(id, "{byte:02x}");
+            id
+        })
+}
+
 /// How the checkpoint store is shared: with the user alone.
 const PRIVATE_SHARING: &str = "0600";
 
 /// A failed git command: the error, and the exit code when it exited.
 #[derive(Debug)]
-struct GitFailure {
-    error: RuneError,
-    exit: Option<i32>,
+pub(crate) struct GitFailure {
+    pub(crate) error: RuneError,
+    pub(crate) exit: Option<i32>,
 }
 
-type GitResult = std::result::Result<Vec<u8>, GitFailure>;
+pub(crate) type GitResult = std::result::Result<Vec<u8>, GitFailure>;
 
 impl From<GitFailure> for RuneError {
     fn from(failure: GitFailure) -> Self {
@@ -681,7 +1211,8 @@ fn shadow_dir(paths: &Paths, workspace: &Utf8Path) -> Utf8PathBuf {
 /// Windows also opens `.git` for a name with trailing dots or spaces, for its
 /// short name `GIT~1`, and for a name followed by a stream (`.git::$DATA`), so
 /// those are refused too, as git itself does there.
-fn names_git_directory(name: &str) -> bool {
+#[must_use]
+pub fn names_git_directory(name: &str) -> bool {
     names_git_directory_on(name, cfg!(windows))
 }
 
@@ -700,7 +1231,7 @@ fn names_git_directory_on(name: &str, windows: bool) -> bool {
 /// A path spelled the way git accepts it. Git for Windows refuses the `\\?\`
 /// form a canonical path has there, so the plain spelling is used whenever it
 /// names the same directory.
-fn for_git(path: Utf8PathBuf) -> Utf8PathBuf {
+pub(crate) fn for_git(path: Utf8PathBuf) -> Utf8PathBuf {
     if cfg!(windows) {
         paths::plain_spelling(path.as_str()).map_or(path, Utf8PathBuf::from)
     } else {
@@ -766,17 +1297,23 @@ fn run_git(
     timeout: Duration,
 ) -> Result<Vec<u8>> {
     let name = args.first().map_or("git", String::as_str).to_owned();
-    run_git_named(args, &name, cwd, environment, timeout).map_err(|failure| failure.error)
+    run_git_named(args, &name, cwd, environment, timeout, None).map_err(|failure| failure.error)
 }
 
+/// Writes what a git command reads.
+type Feed<'a> = dyn Fn(&Process) -> Result<()> + 'a;
+
 /// Runs git under a deadline and returns its standard output.
-fn run_git_named(
+pub(crate) fn run_git_named(
     args: &[String],
     name: &str,
     cwd: &Utf8Path,
     environment: &BTreeMap<String, String>,
     timeout: Duration,
+    feed: Option<&Feed<'_>>,
 ) -> GitResult {
+    #[cfg(test)]
+    tests::STARTED.with(|started| started.set(started.get().saturating_add(1)));
     let mut argv = vec!["git".to_owned()];
     argv.extend_from_slice(args);
     let started = Instant::now();
@@ -785,9 +1322,18 @@ fn run_git_named(
         Some(cwd.as_std_path()),
         MAX_OUTPUT_BYTES,
         environment,
-        Input::Closed,
+        if feed.is_some() {
+            Input::Piped
+        } else {
+            Input::Closed
+        },
     )
     .map_err(RuneError::from)?;
+    if let Some(feed) = feed {
+        // A git that ended early says why itself, below.
+        let _ = feed(&process);
+        process.close_input();
+    }
     let exit = loop {
         if let Some(exit) = process.exit() {
             break exit;
@@ -822,7 +1368,7 @@ fn run_git_named(
     Ok(stdout.bytes)
 }
 
-fn trimmed(output: &[u8]) -> String {
+pub(crate) fn trimmed(output: &[u8]) -> String {
     String::from_utf8_lossy(output).trim().to_owned()
 }
 
@@ -1227,6 +1773,84 @@ mod tests {
             .modified()
             .expect("mtime");
         assert_eq!(unchanged, stamp);
+    }
+
+    #[test]
+    fn an_undo_line_says_what_going_back_does() {
+        let line = |kind, added, removed, done| {
+            FileChange {
+                path: "a.txt".to_owned(),
+                kind,
+                added,
+                removed,
+            }
+            .undo_line(done)
+        };
+        let some = Some(3);
+        let none = Some(0);
+        assert_eq!(line(ChangeKind::Added, some, none, false), "delete a.txt");
+        assert_eq!(line(ChangeKind::Added, some, none, true), "deleted a.txt");
+        assert_eq!(
+            line(ChangeKind::Modified, some, Some(1), false),
+            "restore a.txt +1 -3"
+        );
+        assert_eq!(
+            line(ChangeKind::Deleted, none, some, true),
+            "restored a.txt +3 -0"
+        );
+        // A binary file has no line counts.
+        assert_eq!(
+            line(ChangeKind::Modified, None, None, false),
+            "restore a.txt"
+        );
+    }
+
+    thread_local! {
+        /// How many times this thread started git.
+        pub(super) static STARTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Starting a program is slow on Windows, so undoing many files must not
+    /// start git for each. The contents are what a wrong split would mix up.
+    #[test]
+    fn many_files_are_put_back_with_a_handful_of_git_commands() {
+        if !git_present() {
+            return;
+        }
+        let fixture = fixture();
+        let shadow = open(&fixture);
+        let content = |index: usize| match index % 4 {
+            0 => Vec::new(),
+            1 => format!("{index}\n\n").into_bytes(),
+            2 => format!("no line break {index}").into_bytes(),
+            _ => vec![0, b'\n', u8::try_from(index).expect("small"), b'\r', b'\n'],
+        };
+        let file = |index: usize| {
+            fixture
+                .workspace
+                .join(format!("d {}/ö{index}.txt", index % 7))
+        };
+        for index in 0..60 {
+            std::fs::create_dir_all(file(index).parent().expect("folder")).expect("folder");
+            std::fs::write(file(index), content(index)).expect("file");
+        }
+        let before = shadow.snapshot("s", "turn 1 start").expect("snapshot");
+        for index in 0..60 {
+            if index % 2 == 0 {
+                std::fs::remove_file(file(index)).expect("removed");
+            } else {
+                std::fs::write(file(index), "changed").expect("changed");
+            }
+        }
+        let after = shadow.snapshot("s", "turn 1 end").expect("snapshot");
+
+        let started = STARTED.with(std::cell::Cell::get);
+        shadow.restore(&after.tree, &before.tree).expect("restore");
+        let started = STARTED.with(std::cell::Cell::get) - started;
+        assert!(started <= 6, "{started} git commands for 60 files");
+        for index in 0..60 {
+            assert_eq!(std::fs::read(file(index)).expect("read"), content(index));
+        }
     }
 
     #[test]

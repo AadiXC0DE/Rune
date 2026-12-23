@@ -132,6 +132,8 @@ fn ask_checkpoints_capture_a_command_made_file() {
             r#"{"action": "run", "command": "echo x > made-by-command"}"#,
         ),
         Turn::text("done"),
+        // The command changed files, so the run is asked once to check them.
+        Turn::text("nothing can check it"),
     ]);
     let output = rune(
         root,
@@ -234,6 +236,8 @@ fn command_turn(root: &Path) -> (PathBuf, ScriptedProvider) {
             r#"{"action": "run", "command": "mkdir -p out && echo x > out/made-by-command"}"#,
         ),
         Turn::text("done"),
+        // The command changed files, so the run is asked once to check them.
+        Turn::text("nothing can check it"),
     ]);
     let output = rune(
         root,
@@ -277,7 +281,7 @@ fn session_restore_dry_run_lists_changes() {
     assert!(text.status.success(), "{text:?}");
     assert_eq!(
         String::from_utf8_lossy(&text.stdout),
-        "undo preview: restoring to before turn 1 would change\nA out/made-by-command +1 -0\n"
+        "undo preview: going back to before turn 1 would\ndelete out/made-by-command\n"
     );
     let json = rune(
         root,
@@ -300,7 +304,7 @@ fn session_restore_dry_run_lists_changes() {
         serde_json::json!({
             "turn": 1,
             "dry_run": true,
-            "changes": [{"path": "out/made-by-command", "kind": "added", "added": 1, "removed": 0}],
+            "changes": [{"path": "out/made-by-command", "kind": "added", "added": 1, "removed": 0, "action": "delete"}],
         })
     );
     assert!(
@@ -372,7 +376,7 @@ fn session_restore_puts_back_a_command_made_change() {
     assert!(restored.status.success(), "{restored:?}");
     assert_eq!(
         String::from_utf8_lossy(&restored.stdout),
-        "restored the workspace to before turn 1\nA out/made-by-command +1 -0\n"
+        "restored the workspace to before turn 1\ndeleted out/made-by-command\n"
     );
     assert!(
         !workspace.join("out").exists(),

@@ -8,7 +8,9 @@
 //! A literal `authorization` header is refused at parse time. A credential
 //! written into a profile file is a credential in a file that gets copied,
 //! shared, and committed; naming an environment variable instead keeps the value
-//! out of every artifact Rune writes.
+//! out of every artifact Rune writes. A caller that read the value from the
+//! environment itself hands it over apart, with
+//! [`ServerConfig::with_authorization`].
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -160,6 +162,27 @@ impl Transport {
         }
     }
 
+    /// Whether the server is sent an `authorization` header of the user's own,
+    /// so that no login is needed and none takes its place.
+    #[must_use]
+    pub fn has_authorization(&self) -> bool {
+        match self {
+            Self::Http {
+                headers,
+                header_env,
+                bearer_token_env,
+                ..
+            } => {
+                bearer_token_env.is_some()
+                    || headers
+                        .keys()
+                        .chain(header_env.keys())
+                        .any(|name| name.eq_ignore_ascii_case("authorization"))
+            }
+            Self::Stdio { .. } | Self::Sse { .. } => false,
+        }
+    }
+
     /// Validates every field of the transport.
     fn validate(&self) -> Result<()> {
         match self {
@@ -293,6 +316,16 @@ impl ServerConfig {
     #[must_use]
     pub fn operation_timeout(&self) -> Duration {
         Duration::from_millis(self.operation_timeout_ms)
+    }
+
+    /// Sends `value`, which came from the environment, as the `authorization`
+    /// header of an HTTP server.
+    pub fn with_authorization(mut self, value: String) -> Result<Self> {
+        check_header_value("headers", &value)?;
+        if let Transport::Http { headers, .. } = &mut self.transport {
+            headers.insert("authorization".to_owned(), value);
+        }
+        Ok(self)
     }
 
     /// Parses one server from a JSON document, validating every field.

@@ -7,7 +7,9 @@ pub mod anthropic;
 pub mod auth;
 pub mod catalog;
 pub mod chat_completions;
+pub mod chatgpt;
 pub mod compat;
+pub mod cost;
 pub mod error;
 pub mod fetch;
 pub mod gemini;
@@ -22,8 +24,10 @@ pub mod responses;
 #[cfg(not(target_family = "wasm"))]
 pub mod roots;
 pub mod schema;
+pub mod served;
 pub mod sse;
 pub mod stream;
+pub mod think;
 pub mod trace;
 pub mod transport;
 

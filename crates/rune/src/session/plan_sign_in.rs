@@ -1,0 +1,79 @@
+//! Signing in to a ChatGPT plan from inside a session.
+//!
+//! The browser does the asking, so all there is to show is what to do there.
+//! The prompt stays alive meanwhile, and Escape stops waiting.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use super::setup::{Asked, ask_provider, meanwhile};
+use super::*;
+use crate::chatgpt::{account, sign_in};
+use crate::provider_setup::Answer;
+
+/// Signs in where nobody is yet, and asks for the plan's models.
+///
+/// A sign-in that the service no longer takes is made again once.
+pub(super) fn ask(
+    reader: &mut rune_term::input::KeyReader,
+    host: &SessionHost,
+    out: &LiveSink,
+    config: &Standing,
+    target: &Settings,
+) -> Result<Asked> {
+    let mut signed_in = false;
+    loop {
+        let (paths, asked) = (config.paths.clone(), target.clone());
+        let doing = ["asking chatgpt for its models...".to_owned()];
+        let answer = meanwhile(host, reader, out, &doing, move || {
+            let token = account::token(&paths)?;
+            ask_provider(&asked, &paths, Some(&token))
+        })?;
+        let refused = match answer {
+            None => return Ok(Err(None)),
+            Some(Ok(Answer::Unlisted(err)) | Err(err)) => err,
+            Some(Ok(answer)) => return Ok(Ok((None, Some(answer)))),
+        };
+        if signed_in || !crate::chatgpt::needs_sign_in(&refused) {
+            return Ok(Err(Some(words(&refused))));
+        }
+        if let Err(problem) = in_the_browser(reader, host, out, config, target)? {
+            return Ok(Err(problem));
+        }
+        signed_in = true;
+    }
+}
+
+/// Waits for the user to sign in, or says why that came to nothing.
+fn in_the_browser(
+    reader: &mut rune_term::input::KeyReader,
+    host: &SessionHost,
+    out: &LiveSink,
+    config: &Standing,
+    target: &Settings,
+) -> Result<std::result::Result<(), Option<String>>> {
+    let paths = config.paths.clone();
+    let waiting = match sign_in::begin(&paths, target, false) {
+        Ok(waiting) => waiting,
+        Err(err) => return Ok(Err(Some(words(&err)))),
+    };
+    let doing = waiting.what_to_do();
+    let stopped = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&stopped);
+    let done = meanwhile(host, reader, out, &doing, move || {
+        waiting.finish(&paths, &flag)
+    });
+    // Whatever ended the wait, an answer that comes later is not taken.
+    stopped.store(true, Ordering::Relaxed);
+    Ok(match done? {
+        None => Err(None),
+        Some(Err(err)) => Err(Some(words(&err))),
+        Some(Ok(_)) => Ok(()),
+    })
+}
+
+fn words(err: &RuneError) -> String {
+    match err.hint() {
+        Some(hint) => format!("{}; {hint}", err.message()),
+        None => err.message().to_owned(),
+    }
+}

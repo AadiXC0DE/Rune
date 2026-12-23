@@ -104,7 +104,9 @@ pub fn proposed_changes(
                 }],
                 Current::Text(old) => vec![ProposedChange {
                     path,
-                    old_text: Some(old),
+                    // The new text has marks where the model saw them, and
+                    // the write puts the values back.
+                    old_text: Some(rune_core::secrets::mask(&old).into_owned()),
                     new_text: content.to_owned(),
                 }],
                 Current::Unreadable => Vec::new(),

@@ -28,6 +28,7 @@ Accepted anywhere on the command line.
 | `--provider-order` | `a,b` | Prefer these upstream providers in order. |
 | `--provider-strict` | - | Restrict requests to the listed providers. |
 | `--trace` | `dir` | Write each provider request and response, redacted, to this directory. |
+| `-p, --print` | - | Run the prompt once and print the answer, like `rune ask`. |
 | `-h, --help` | - | Print help. |
 | `-v, --version` | - | Print the version. |
 
@@ -44,8 +45,13 @@ Run one bounded turn without an interactive session
 | Flag | Description |
 |---|---|
 | `--json` | Print one JSON object instead of Markdown. |
-| `--jsonl` | Stream bounded JSONL events (takes precedence over --json); the records are listed in the README under Headless runs. |
+| `--jsonl` | Stream bounded JSONL events (takes precedence over --json); the records are listed in REFERENCE.md under Headless runs. |
+| `--output-schema <file>` | Make the final answer JSON that matches this JSON Schema. The provider enforces it where it can and Rune checks it either way, asking once more if it does not match. An answer that still does not match exits 4. |
+| `--output-file <path>` | Also write the final answer to this file. |
+| `--background` | Start the run as a process of its own and return at once. `rune sessions` shows how it goes; closing the terminal does not end it. |
 | `--no-save` | Do not create a session. |
+| `--resume <id>` | Send the prompt to this saved session as its next message. `last` is the latest session in this workspace; a session open elsewhere is refused. |
+| `--continue` | Same as `--resume last`. Also -c. |
 | `--continue-turn <id>` | Continue the last turn of this saved session, which stopped before it finished, instead of sending a prompt. Calls that finished are not run again. `last` is the latest session in this workspace. |
 | `--checkpoints` | Snapshot the workspace before and after the turn so it can be restored with rune session restore. |
 | `--image <path>` | Attach a PNG, JPEG, GIF, or WebP file. Repeatable; 8 MiB total, at most 16 images. |
@@ -60,10 +66,35 @@ Run one bounded turn without an interactive session
 Exit status:
   0    the model finished (stop_reason end_turn)
   1    the run failed: provider_error, refused, content_filter, stalled, or an error before the first request
+  2    a user_prompt hook blocked the prompt
   3    a limit ended the run and its output is usable: max_model_turns, max_output_tokens, time_limit, spend_limit, objective_token_budget
+  4    the answer does not match --output-schema
   130  interrupted by SIGINT
   143  stopped by SIGTERM or SIGHUP
 ```
+### `rune run [flags] <name> [arguments]`
+
+Run a custom command without an interactive session
+
+| Flag | Description |
+|---|---|
+| `--json` | Print one JSON object instead of Markdown. |
+| `--jsonl` | Stream bounded JSONL events (takes precedence over --json); the records are listed in REFERENCE.md under Headless runs. |
+| `--output-schema <file>` | Make the final answer JSON that matches this JSON Schema. The provider enforces it where it can and Rune checks it either way, asking once more if it does not match. An answer that still does not match exits 4. |
+| `--output-file <path>` | Also write the final answer to this file. |
+| `--background` | Start the run as a process of its own and return at once. `rune sessions` shows how it goes; closing the terminal does not end it. |
+| `--no-save` | Do not create a session. |
+| `--resume <id>` | Send the prompt to this saved session as its next message. `last` is the latest session in this workspace; a session open elsewhere is refused. |
+| `--continue` | Same as `--resume last`. Also -c. |
+| `--continue-turn <id>` | Continue the last turn of this saved session, which stopped before it finished, instead of sending a prompt. Calls that finished are not run again. `last` is the latest session in this workspace. |
+| `--checkpoints` | Snapshot the workspace before and after the turn so it can be restored with rune session restore. |
+| `--image <path>` | Attach a PNG, JPEG, GIF, or WebP file. Repeatable; 8 MiB total, at most 16 images. |
+| `--max-steps <n>` | Stop after this many model steps; the last one answers without tools. 0 means no limit. |
+| `--timeout <seconds>` | Stop the run after this many seconds and report what it did. |
+| `--max-cost <usd>` | Stop the run once its estimated cost reaches this many dollars. |
+| `--goal <objective>` | Work toward this objective; it is added to the instructions. |
+| `--judge` | With --goal, check the result against the objective before finishing. |
+| `--context-report` | Add a context object to the JSON result: the last request's estimated tokens by part. |
 ### `rune acp [--log-file <path>] [--login]`
 
 Serve the Agent Client Protocol over standard input and output
@@ -76,15 +107,28 @@ Aliases:
 |---|---|
 | `--log-file <path>` | Write diagnostics to this file. |
 | `--login` | Choose a model provider and save its key, then exit; the login an editor runs in a terminal. |
-### `rune review [context]`
+### `rune review [flags] [context]`
 
-Review the pending changes in the workspace
+Review pending changes, a branch, a commit or a pull request, changing nothing
 
 Aliases:
 
 - `pr`: Same as `rune review`; reviews pending workspace changes with optional context.
 - `issue`: Same as `rune review`; reviews pending workspace changes with optional context.
 
+| Flag | Description |
+|---|---|
+| `--base <ref>` | Review what this branch added since it left this branch or commit. |
+| `--branch <name>` | Review what this branch added since it left --base, or the default branch without one. HEAD is the current branch. |
+| `--commit <rev>` | Review one commit. |
+| `--staged` | Review what is staged. |
+| `--pr <number>` | Review a pull request on GitHub, read with the gh command. |
+| `--json` | Print one JSON object instead of Markdown. |
+| `--output-schema <file>` | Make the final answer JSON that matches this JSON Schema. The provider enforces it where it can and Rune checks it either way, asking once more if it does not match. An answer that still does not match exits 4. |
+| `--output-file <path>` | Also write the final answer to this file. |
+| `--max-steps <n>` | Stop after this many model steps; the last one answers without tools. 0 means no limit. |
+| `--timeout <seconds>` | Stop the run after this many seconds and report what it did. |
+| `--max-cost <usd>` | Stop the run once its estimated cost reaches this many dollars. |
 ### `rune bench <tasks-dir> [--only <ids>] [--trials <n>] [--split <name>] [--jobs <n>] [--logs <dir>] [--json]`
 
 Measure the configured model and harness on coding tasks
@@ -97,7 +141,7 @@ Measure the configured model and harness on coding tasks
 | `--jobs <n>` | Run this many tasks at once, 1 to 16. |
 | `--logs <dir>` | Keep each run's stderr and JSON report in this directory. |
 | `--json` | Print one JSON object with every run and the summary. |
-### `rune connect [<name>] [--json]`
+### `rune connect [<name> | brave | tavily] [--url <url>] [--plain-http] [--new-account] [--json]`
 
 Connect a model provider, choosing from a list
 
@@ -109,13 +153,16 @@ Aliases:
 
 | Flag | Description |
 |---|---|
+| `--url <url>` | Address of the server, with its version path, as in http://127.0.0.1:8000/v1. |
+| `--plain-http` | Accept an http:// address on your own network. Your key and your code are then sent unencrypted. |
+| `--new-account` | With chatgpt: sign in to another account in place of the one used before. |
 | `--json` | Emit JSON. |
 
 ## Sessions and local records
 
-### `rune sessions [--all] [--search <text>] [--limit <n>] [--cursor <c>] | rune sessions prune --older-than <days> [--keep <n>] [--dry-run] [--json]`
+### `rune sessions [--all] [--search <text>] [--limit <n>] [--cursor <c>] | rune sessions stop <id> | rune sessions prune --older-than <days> [--keep <n>] [--dry-run] [--json]`
 
-List sessions
+List sessions and what each is doing
 
 | Flag | Description |
 |---|---|
@@ -127,9 +174,9 @@ List sessions
 | `--limit <n>` | Page size, 1 to 100. |
 | `--cursor <c>` | Continue from a previous page. |
 | `--json` | Emit JSON. |
-### `rune session <last|id> [--search <text> | --record <id|all>] [--json] | rune session --id <id> [--search <text> | --record <id|all>] [--json] | rune session export <last|id> [--html [path]] | rune session export --id <id> [--html [path]] | rune session fork <last|id> --at <seq> [--json] | rune session fork --id <id> --at <seq> [--json] | rune session migrate <id> | rune session recover <id> | rune session restore <last|id> --turn <n> [--dry-run] [--force] [--json]`
+### `rune session <last|id> [--search <text> | --record <id|all>] [--json] | rune session output <last|id> [--json] | rune session --id <id> [--search <text> | --record <id|all>] [--json] | rune session export <last|id> [--html [path]] | rune session export --id <id> [--html [path]] | rune session fork <last|id> --at <seq> [--json] | rune session fork --id <id> --at <seq> [--json] | rune session migrate <id> | rune session recover <id> | rune session restore <last|id> (--turn <n> | --checkpoint <id>) [--dry-run] [--force] [--json] | rune session delete <id> [--dry-run] [--json]`
 
-Inspect, search, export, fork, migrate, or recover one session
+Inspect, search, export, fork, migrate, recover, or delete one session
 
 | Flag | Description |
 |---|---|
@@ -138,7 +185,8 @@ Inspect, search, export, fork, migrate, or recover one session
 | `--search <text>` | Search saved message, tool, and summary records, including compacted context, by a case-insensitive literal fragment. Return original records and sequence positions. |
 | `--allow-large` | Permit migrating an oversized session. |
 | `--turn <n>` | Restore the workspace to its state before this turn. |
-| `--dry-run` | List the files a restore would change and change nothing. |
+| `--checkpoint <id>` | Restore the workspace to this checkpoint, by the id a run printed when it took it. |
+| `--dry-run` | List the files a restore would change, or the session a delete would remove, and change nothing. |
 | `--force` | Restore even when files changed outside the session since its last checkpoint. |
 | `--record <id|all>` | Retrieve exact original messages archived by manual compaction. IDs are stable within the session; all lists every archived record. |
 | `--html` | Export as one self-contained HTML page with secrets redacted, written to the path after the selector or to stdout. |
@@ -166,13 +214,13 @@ Aliases:
 
 ## Account and configuration
 
-### `rune auth [status|logout] [--json]`
+### `rune auth [status | logout [name]] [--json]`
 
 Show or manage stored credentials
 
 Aliases:
 
-- `logout`: Same as `rune auth`; without an action, shows connection status. Use `rune auth logout` to remove the stored credential.
+- `logout`: Same as `rune auth`; without an action, shows connection status. Use `rune auth logout` to remove the stored credential of the provider in use, or name another connection.
 
 | Flag | Description |
 |---|---|
@@ -195,12 +243,14 @@ List the models of the connected provider
 | `--refresh` | Download the published model catalog now. |
 | `--explain` | Show how requests to this model are shaped, and why. |
 | `--json` | Emit JSON. |
-### `rune mcp list | check [server] | call <server> <tool> [arguments-json] | login <server> | logout <server> | import claude-desktop <file>`
+### `rune mcp list | check [server] | call <server> <tool> [arguments-json] | login <server> | logout <server> | import claude-desktop <file> | add <name> <url> | add <name> -- <command> [args...] | remove <name>`
 
-Manage MCP servers: mcp list, mcp check, mcp call, mcp login, mcp logout, mcp import
+Manage MCP servers: mcp add, mcp remove, mcp list, mcp check, mcp call, mcp login, mcp logout, mcp import
 
 | Flag | Description |
 |---|---|
+| `--env <name=value>` | Set a variable for the server `mcp add` declares. A name alone refers to your variable of that name instead of storing its value. Repeatable. |
+| `--header <name:value>` | Send this header to the server `mcp add` declares by address. `${VAR}` in the value is read from your environment. Repeatable. |
 | `--json` | Emit JSON diagnostics without secrets. Call emits the tool result as {content, isError}. Import always emits full configuration JSON; save it as `.mcp.json` at the workspace root. |
 
 ```text
@@ -313,6 +363,10 @@ Check the local setup, or one provider with a short round trip
 ### `rune upgrade [--check] [--json] | rune upgrade --from <path> --checksum <hex> [--target <path>] [--json]`
 
 Replace the installed binary with a verified artifact
+
+Aliases:
+
+- `update`: Same as `rune upgrade`; installs the newest release.
 
 | Flag | Description |
 |---|---|

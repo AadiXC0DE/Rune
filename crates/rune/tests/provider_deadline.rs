@@ -149,6 +149,45 @@ struct DeadlineHost {
 }
 
 impl Host for DeadlineHost {
+    rune_agent::host_without!(
+        effort,
+        max_output_tokens,
+        context_window,
+        fast_mode,
+        provider_order,
+        provider_strict,
+        compat,
+        prepare_request,
+        compact_now,
+        observed_overflow,
+        context_replaced,
+        compaction_abandoned,
+        observe_response,
+        pre_compact,
+        turn_end,
+        answer_note,
+        refused,
+        step_appendix,
+        journal,
+        step_results,
+        record_child_usage,
+        request_cut,
+        late_work,
+        host_refused,
+        check_spending,
+        step_cost,
+        other_providers,
+        pre_tool_outcome,
+        post_tool_effect,
+        retry_policy,
+        tool_attachments,
+        accepts_images,
+        provider_head_timeout_ms,
+        cache_key,
+        conversation,
+        temperature
+    );
+
     fn dialect(&self) -> &dyn Provider {
         &rune_net::chat_completions::ChatCompletions
     }

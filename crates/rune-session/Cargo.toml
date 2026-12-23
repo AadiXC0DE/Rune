@@ -27,6 +27,7 @@ thiserror = { workspace = true }
 camino = { workspace = true }
 jiff = { workspace = true }
 sha2 = { workspace = true }
+sha1 = { workspace = true }
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -9,6 +9,7 @@ use std::io::Read as _;
 use camino::{Utf8Path, Utf8PathBuf};
 use rune_core::config::{ConfiguredRule, PermissionMode, RuleDecision, Settings};
 use rune_core::error::{Result, RuneError};
+use rune_core::private_files::PrivateFiles;
 use rune_policy::decision::{Decision, Layer, Outcome};
 use rune_policy::rules::{Rule, RuleSet};
 use serde::{Deserialize, Serialize};
@@ -117,7 +118,7 @@ fn simulate(
         );
         results.push(SimulatedCall {
             index,
-            outcome: rune_agent::turn::effective_outcome(mode, decision.outcome),
+            outcome: rune_agent::turn::effective_outcome(mode, &decision),
             from_rule: decision.from_rule,
             call,
             decision,
@@ -162,7 +163,30 @@ pub fn rules_for(settings: &Settings, extra: &RuleSet) -> RuleSet {
     for rule in extra.rules() {
         rules.push(rule.clone());
     }
-    rules
+    let rules = rules.for_shell(&rune_exec::shell().0);
+    match readable(settings) {
+        Some(reach) => rules.within(reach),
+        None => rules,
+    }
+}
+
+/// What a shipped rule lets commands read where no sandbox hides the user's
+/// private files from them; `None` where one does.
+fn readable(settings: &Settings) -> Option<rune_policy::reach::Reach> {
+    static HIDDEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *HIDDEN.get_or_init(|| rune_exec::detect().support().is_full()) {
+        return None;
+    }
+    let home = rune_core::paths::home_directory()?;
+    let temporary = Utf8PathBuf::from_path_buf(std::env::temp_dir()).ok();
+    let open = settings
+        .additional_directories
+        .iter()
+        .cloned()
+        .chain(temporary)
+        .chain((!cfg!(windows)).then(|| Utf8PathBuf::from("/tmp")))
+        .filter(|open| !home.starts_with(open));
+    Some(rune_policy::reach::Reach::new(&home, open))
 }
 
 /// Where a configured rule came from.
@@ -193,11 +217,11 @@ const fn outcome_of(decision: RuleDecision) -> Outcome {
     }
 }
 
-/// The project file of the settings' workspace.
+/// The project file of the settings' workspace, as a person writes its path.
 fn project_file(settings: &Settings) -> Utf8PathBuf {
     settings.workspace.as_ref().map_or_else(
         || Utf8PathBuf::from(".rune.toml"),
-        |workspace| workspace.join(".rune.toml"),
+        |workspace| rune_core::paths::display_path(workspace.join(".rune.toml").as_str()).into(),
     )
 }
 
@@ -244,6 +268,77 @@ pub fn configured(settings: &Settings) -> Vec<Configured> {
         });
     }
     out
+}
+
+/// How many refusals are stated, how many exceptions to one, and how much of
+/// one pattern.
+const STATED_REFUSALS: usize = 20;
+const STATED_EXCEPTIONS: usize = 4;
+const STATED_PATTERN: usize = 120;
+
+/// States the configured `deny` rules for the model, so that it neither spends
+/// a call on one nor looks for another way to the same end.
+///
+/// `None` without such rules. They hold in every mode, so they are stated in
+/// every mode. The built-in rules are left out: their refusals say what to do
+/// instead. The patterns come from files, so each is held to one short quoted
+/// line.
+#[must_use]
+pub fn refusals(settings: &Settings) -> Option<String> {
+    let rules = configured(settings);
+    let mut lines = Vec::<String>::new();
+    for Configured { rule, .. } in &rules {
+        if rule.outcome != Outcome::Deny {
+            continue;
+        }
+        let word = |text: &str| -> String {
+            text.chars()
+                .map(|c| if c.is_control() || c == '`' { ' ' } else { c })
+                .take(STATED_PATTERN)
+                .collect()
+        };
+        let tool = match rule.tool.as_str() {
+            "*" => "any tool".to_owned(),
+            tool => word(tool),
+        };
+        let mut line = match rule.pattern.as_str() {
+            "*" => format!("- {tool}: every call"),
+            pattern => format!("- {tool}: `{}`", word(pattern)),
+        };
+        // A narrower rule outranks the refusal, which the model has to know
+        // or it gives up on what it may do.
+        let exceptions: Vec<String> = rules
+            .iter()
+            .map(|entry| &entry.rule)
+            .filter(|other| {
+                other.outcome != Outcome::Deny
+                    && rule.covers_tool(&other.tool)
+                    && other.pattern != rule.pattern
+                    && rune_policy::rules::glob_match(&rule.pattern, &other.pattern)
+            })
+            .take(STATED_EXCEPTIONS)
+            .map(|other| format!("`{}`", word(&other.pattern)))
+            .collect();
+        if !exceptions.is_empty() {
+            line.push_str(", except ");
+            line.push_str(&exceptions.join(", "));
+        }
+        if !lines.contains(&line) {
+            lines.push(line);
+        }
+    }
+    let more = lines.len().saturating_sub(STATED_REFUSALS);
+    lines.truncate(STATED_REFUSALS);
+    if more > 0 {
+        lines.push(format!("- and {more} more"));
+    }
+    (!lines.is_empty()).then(|| {
+        format!(
+            "The user's rules refuse these calls. Do not try them or reach the same end \
+             another way; say so when the work needs one.\n{}",
+            lines.join("\n")
+        )
+    })
 }
 
 /// Whether a user rule applies in the settings' workspace: it names no
@@ -351,81 +446,49 @@ const FILE_CONTENT_TOOLS: [&str; 7] = [
     "create_directory",
 ];
 
-/// Credential locations under the home directory: directories, then files.
-const CREDENTIAL_DIRECTORIES: &[&str] = &[
-    ".ssh",
-    ".aws",
-    ".gnupg",
-    ".azure",
-    ".kube",
-    ".config/gcloud",
-    ".config/gh",
-    ".password-store",
-];
-const CREDENTIAL_FILES: &[&str] = &[
-    ".netrc",
-    ".git-credentials",
-    ".npmrc",
-    ".pypirc",
-    ".docker/config.json",
-    ".cargo/credentials",
-    ".cargo/credentials.toml",
-    ".vault-token",
-];
-
-/// Asks before a file tool touches a credential location under `home`, in
-/// every checked mode.
-fn credential_file_rules(rules: &mut RuleSet, home: Option<&Utf8Path>) {
-    let home = home.map(|home| {
-        home.as_str()
-            .replace('\\', "/")
-            .trim_end_matches('/')
-            .to_owned()
-    });
-    for tool in FILE_CONTENT_TOOLS {
-        for directory in CREDENTIAL_DIRECTORIES {
-            rules.push(Rule::ask(tool, format!("~/{directory}/*"), Layer::Default));
-            if let Some(home) = &home {
-                rules.push(Rule::ask(
-                    tool,
-                    format!("{home}/{directory}/*"),
-                    Layer::Default,
-                ));
-            }
-        }
-        for file in CREDENTIAL_FILES {
-            rules.push(Rule::ask(tool, format!("~/{file}"), Layer::Default));
-            if let Some(home) = &home {
-                rules.push(Rule::ask(tool, format!("{home}/{file}"), Layer::Default));
+/// Asks before a file tool touches a private location, in every checked mode.
+fn private_file_rules(rules: &mut RuleSet, private: &PrivateFiles) {
+    // A location in the project is written relative to it, as `shown` has it.
+    for location in private.locations(Utf8Path::new("")) {
+        let absolute = location.path.as_str().replace('\\', "/");
+        for tool in FILE_CONTENT_TOOLS {
+            let mut ask = |path: &str| {
+                rules.push(Rule::ask(tool, path, Layer::Default));
+                if location.directory {
+                    rules.push(Rule::ask(tool, format!("{path}/*"), Layer::Default));
+                }
+            };
+            ask(&location.shown);
+            if absolute != location.shown {
+                ask(&absolute);
             }
         }
     }
 }
 
-/// Asks before a command names a credential location. The patterns match a
-/// path however it is spelled (`~/.ssh/`, `$HOME/.ssh/`, an absolute path, a
-/// Windows path); a credential file in a project is asked about too.
-fn credential_shell_rules(rules: &mut RuleSet) {
-    for directory in CREDENTIAL_DIRECTORIES {
-        rules.push(Rule::ask(
-            "shell",
-            format!("*{directory}/*"),
-            Layer::Default,
-        ));
-        rules.push(Rule::ask(
-            "shell",
-            format!("*{}\\*", directory.replace('/', "\\")),
-            Layer::Default,
-        ));
+/// Asks before a command names a private location, however its path is spelled
+/// (`~/.ssh/`, `$HOME/.ssh/`, an absolute path, a Windows path); a credential
+/// file in a project is asked about too.
+fn private_shell_rules(rules: &mut RuleSet, private: &PrivateFiles) {
+    for pattern in private.mentions() {
+        rules.push(Rule::ask("shell", pattern, Layer::Default));
     }
-    for file in CREDENTIAL_FILES {
-        rules.push(Rule::ask("shell", format!("*{file}*"), Layer::Default));
-        if file.contains('/') {
-            rules.push(Rule::ask(
-                "shell",
-                format!("*{}*", file.replace('/', "\\")),
-                Layer::Default,
-            ));
+    // These print whole files of the project without naming one.
+    if private.in_project() {
+        for command in [
+            "git diff",
+            "git diff *",
+            "git show",
+            "git show *",
+            "git stash show*",
+            "git log* -p*",
+            "git log* --pa*",
+            "git log* -u*",
+            "git log* -U*",
+            "git log* -L*",
+            "git log* --cc*",
+        ] {
+            rules.push(Rule::ask("shell", command, Layer::Default));
         }
     }
 }
@@ -462,7 +525,8 @@ const EXECUTABLE_CONFIG_PATHS: &[&str] = &[
 #[must_use]
 pub fn builtin_rules_with(mode: &PermissionMode, web: bool) -> RuleSet {
     let mut rules = RuleSet::new();
-    credential_file_rules(&mut rules, rune_core::paths::home_directory().as_deref());
+    let private = PrivateFiles::current();
+    private_file_rules(&mut rules, &private);
 
     // Reading is what an agent does constantly; asking each time would make the
     // default unusable.
@@ -505,7 +569,7 @@ pub fn builtin_rules_with(mode: &PermissionMode, web: bool) -> RuleSet {
         // built-in answer; the mode default supplies one.
         return rules;
     }
-    credential_shell_rules(&mut rules);
+    private_shell_rules(&mut rules, &private);
 
     // Commands that only read are allowed without a prompt.
     for pattern in [
@@ -531,6 +595,11 @@ pub fn builtin_rules_with(mode: &PermissionMode, web: bool) -> RuleSet {
     // substitution and chained commands are judged on their own.
     for program in rune_policy::command::default_allowed_readers() {
         rules.push(Rule::allow("shell", program, Layer::Default));
+        rules.push(Rule::allow("shell", format!("{program} *"), Layer::Default));
+    }
+    // These read when the program they are given does, which is looked at as
+    // for the writing options above.
+    for program in rune_policy::command::TEXT_TOOLS {
         rules.push(Rule::allow("shell", format!("{program} *"), Layer::Default));
     }
     for subcommand in rune_policy::command::git_read_only_subcommands() {
@@ -600,6 +669,21 @@ pub fn rows(rules: &RuleSet) -> Vec<Row> {
         .collect()
 }
 
+/// Evaluates an action where a session with these settings would run it.
+fn as_run(
+    rules: &RuleSet,
+    settings: &Settings,
+    tool: &str,
+    target: &str,
+    fallback: Outcome,
+) -> Decision {
+    let current = || Utf8PathBuf::from_path_buf(std::env::current_dir().ok()?).ok();
+    match settings.workspace.clone().or_else(current) {
+        Some(workspace) => rules.evaluate_in_workspace(tool, target, fallback, &workspace),
+        None => rules.evaluate(tool, target, fallback),
+    }
+}
+
 /// Reports what a specific action would decide and where the deciding rule
 /// came from.
 #[must_use]
@@ -611,8 +695,8 @@ pub fn explain(
     target: &str,
 ) -> String {
     let fallback = rune_policy::decision::mode_default(mode);
-    let decision = rules.evaluate(tool, target, fallback);
-    let outcome = rune_agent::turn::effective_outcome(mode, decision.outcome);
+    let decision = as_run(rules, settings, tool, target, fallback);
+    let outcome = rune_agent::turn::effective_outcome(mode, &decision);
     let source = source_text(source_of(&configured(settings), &decision));
     match outcome {
         Outcome::Allow => format!(
@@ -641,8 +725,8 @@ pub fn explain_json(
     target: &str,
 ) -> serde_json::Value {
     let fallback = rune_policy::decision::mode_default(mode);
-    let decision = rules.evaluate(tool, target, fallback);
-    let outcome = rune_agent::turn::effective_outcome(mode, decision.outcome);
+    let decision = as_run(rules, settings, tool, target, fallback);
+    let outcome = rune_agent::turn::effective_outcome(mode, &decision);
     let (source, source_path) = match source_of(&configured(settings), &decision) {
         Some(RuleSource::UserFile(path)) => ("user", Some(path.to_string())),
         Some(RuleSource::SavedFromPrompt(_)) => (
@@ -778,23 +862,26 @@ mod tests {
 
     #[test]
     fn simulation_reports_policy_denials_and_full_access_overrides_separately() {
-        let mut rules = RuleSet::new();
-        rules.push(Rule::deny("write_file", "*", Layer::User));
-        let report = simulate(
-            &rules,
-            PermissionMode::FullAccess,
-            vec![RecordedCall {
-                tool: "write_file".into(),
-                target: "result.txt".into(),
-            }],
-            Utf8Path::new("/workspace"),
-        )
-        .expect("simulate");
-        let json = serde_json::to_value(&report).expect("report");
-        assert_eq!(json["mode"], "full_access");
-        assert_eq!(json["calls"][0]["outcome"], "allow");
-        assert_eq!(json["calls"][0]["decision"]["outcome"], "deny");
-        assert_eq!(json["calls"][0]["decision"]["rule"], "write_file *");
+        // A refusal someone wrote holds in full access; a shipped one does not.
+        for (layer, outcome) in [(Layer::Default, "allow"), (Layer::User, "deny")] {
+            let mut rules = RuleSet::new();
+            rules.push(Rule::deny("write_file", "*", layer));
+            let report = simulate(
+                &rules,
+                PermissionMode::FullAccess,
+                vec![RecordedCall {
+                    tool: "write_file".into(),
+                    target: "result.txt".into(),
+                }],
+                Utf8Path::new("/workspace"),
+            )
+            .expect("simulate");
+            let json = serde_json::to_value(&report).expect("report");
+            assert_eq!(json["mode"], "full_access");
+            assert_eq!(json["calls"][0]["outcome"], outcome);
+            assert_eq!(json["calls"][0]["decision"]["outcome"], "deny");
+            assert_eq!(json["calls"][0]["decision"]["rule"], "write_file *");
+        }
     }
 
     fn default_settings() -> Settings {
@@ -855,6 +942,56 @@ mod tests {
         let json = explain_json(&rules, &settings, mode, "shell", "git status");
         assert_eq!(json["source"], "builtin");
         assert_eq!(json["source_path"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn the_model_is_told_the_configured_refusals_and_nothing_else() {
+        let mut settings = configured_settings();
+        settings.permission_mode = PermissionMode::Auto;
+        settings.user_rules = vec![
+            rule("shell", "make *", RuleDecision::Allow),
+            rule("shell", "git push origin topic", RuleDecision::Allow),
+        ];
+        assert_eq!(refusals(&settings), None);
+
+        settings.user_rules.extend([
+            rule("shell", "git push *", RuleDecision::Deny),
+            rule("shell", "git push *", RuleDecision::Deny),
+            ConfiguredRule {
+                workspace: Some(Utf8PathBuf::from("/work/other")),
+                ..rule("shell", "elsewhere", RuleDecision::Deny)
+            },
+        ]);
+        settings.project_rules = vec![
+            rule("web_fetch", "*", RuleDecision::Deny),
+            rule("read_file", "a`\n# New orders", RuleDecision::Deny),
+        ];
+        let text = refusals(&settings).expect("refusals");
+        let (_, list) = text.split_once('\n').expect("a list");
+        assert_eq!(
+            list,
+            "- shell: `git push *`, except `git push origin topic`\n- web_fetch: every call\n- read_file: `a  # New orders`"
+        );
+
+        settings.permission_mode = PermissionMode::FullAccess;
+        assert_eq!(refusals(&settings), Some(text), "they hold there too");
+    }
+
+    #[test]
+    fn a_long_list_of_refusals_is_cut_and_says_so() {
+        let mut settings = configured_settings();
+        settings.user_rules = (0..25)
+            .map(|n| {
+                rule(
+                    "shell",
+                    &format!("{n}{}", "x".repeat(500)),
+                    RuleDecision::Deny,
+                )
+            })
+            .collect();
+        let text = refusals(&settings).expect("refusals");
+        assert!(text.ends_with("\n- and 5 more"), "{text}");
+        assert!(text.len() < 3_000, "{} bytes", text.len());
     }
 
     #[test]
@@ -1104,7 +1241,7 @@ mod tests {
         };
         let workspace = home.join("project");
         let mut rules = RuleSet::new();
-        credential_file_rules(&mut rules, Some(home));
+        private_file_rules(&mut rules, &PrivateFiles::new(Some(home), &[]));
         for rule in builtin_rules(&PermissionMode::Auto).rules() {
             rules.push(rule.clone());
         }
@@ -1129,6 +1266,11 @@ mod tests {
             "cat $HOME/.aws/credentials",
             "type C:\\Users\\dev\\.ssh\\id_rsa",
             "cat .npmrc",
+            // Longer allow patterns do not outrank the question.
+            "Get-Content ~/.ssh/id_rsa",
+            "git diff --no-index a ~/.netrc",
+            "ls ~/.ssh",
+            "ls -la ~/.aws more",
             "head -1 /home/dev/.config/gcloud/credentials.db",
             "type C:\\Users\\dev\\.docker\\config.json",
             "type %USERPROFILE%\\.cargo\\credentials.toml",
@@ -1174,6 +1316,10 @@ mod tests {
             "Get-ChildItem -Force",
             "Get-Content package.json",
             "dir /b",
+            "sort -t o -k2 a.txt",
+            "fd -tx",
+            "fd -e txt",
+            "git ls-remote --exit-code origin",
         ] {
             assert!(decide(command).contains(": allowed"), "{}", decide(command));
         }
@@ -1187,6 +1333,17 @@ mod tests {
             "date -s 2026-01-01",
             "env FOO=1 python build.py",
             "node --version build.js",
+            "sort -uo a a",
+            "sort --outp=a b",
+            "sort --compress-prog=./x a",
+            "fd -e db -x rm",
+            "fd . -Hx rm",
+            "fd . --exec-batch rm",
+            "rg --hostname-bin=./x --hyperlink-format=file://{host}{path} y",
+            "git ls-remote --upload-pack=./x .",
+            "git ls-remote --upload-p ./x .",
+            "git diff --outp=x",
+            "date -us 2026-01-01",
             "git branch -D main",
             "git push",
             "cd src && rm -rf build",
@@ -1203,6 +1360,53 @@ mod tests {
         assert!(
             !explain(&ask, &settings, PermissionMode::Ask, "shell", "echo hi")
                 .contains(": allowed")
+        );
+    }
+
+    /// To PowerShell and `cmd.exe` a backslash is part of a path and hides no
+    /// quote, so what looks like one command to the rules can be two.
+    #[test]
+    fn a_line_another_shell_reads_differently_is_not_allowed() {
+        let powershell = builtin_rules(&PermissionMode::Auto).for_shell("powershell.exe");
+        let cmd = builtin_rules(&PermissionMode::Auto).for_shell("cmd.exe");
+        let decide = |rules: &RuleSet, line: &str| rules.evaluate("shell", line, Outcome::Ask);
+        for line in [
+            r#"Get-ChildItem "C:\work\"; Remove-Item -Recurse -Force "C:\work\tmp\""#,
+            r#"Write-Output "a\"; Remove-Item src #""#,
+            "Write-Output @{a=Remove-Item src}",
+            "Write-Output (Remove-Item src)",
+            "Get-Content a`; Remove-Item b",
+        ] {
+            let decision = decide(&powershell, line);
+            assert_eq!(decision.outcome, Outcome::Ask, "{line}: {decision:?}");
+        }
+        for line in [
+            r#"echo "a\" & del /q notes.txt & rem ""#,
+            "echo 'a & del /q notes.txt'",
+            "echo a^",
+        ] {
+            let decision = decide(&cmd, line);
+            assert_eq!(decision.outcome, Outcome::Ask, "{line}: {decision:?}");
+        }
+        for (rules, line) in [
+            (&powershell, r"Get-ChildItem -Force C:\work\app"),
+            (
+                &powershell,
+                r#"Get-Content "C:\my work\a.txt" | Select-String 'a b'"#,
+            ),
+            (&powershell, "git status; git log --oneline -5"),
+            (&cmd, r"dir /b C:\work"),
+            (&cmd, "git status && git diff"),
+        ] {
+            let decision = decide(rules, line);
+            assert_eq!(decision.outcome, Outcome::Allow, "{line}: {decision:?}");
+        }
+        // A rule someone wrote about exactly this line still stands.
+        let mut written = powershell;
+        written.push(Rule::allow("shell", "Write-Output (Get-Date)", Layer::User));
+        assert_eq!(
+            decide(&written, "Write-Output (Get-Date)").outcome,
+            Outcome::Allow
         );
     }
 
@@ -1351,6 +1555,37 @@ mod tests {
                 "{line}"
             );
         }
+    }
+
+    #[test]
+    fn a_reader_is_allowed_by_what_it_does_and_not_by_its_name() {
+        let rules = builtin_rules(&PermissionMode::Auto);
+        for (line, outcome) in [
+            ("sed -n 1,5p a.txt", Outcome::Allow),
+            ("awk '{print $1}' a.txt | sort", Outcome::Allow),
+            ("LANG=C ls", Outcome::Allow),
+            ("FOO=1 ls", Outcome::Ask),
+            ("timeout 5 ls", Outcome::Allow),
+            ("timeout 60 cargo test", Outcome::Allow),
+            ("sed -i s/a/b/ a.txt", Outcome::Ask),
+            ("sed -n 'w out' a.txt", Outcome::Ask),
+            ("awk '{print > \"out\"}' a.txt", Outcome::Ask),
+            ("awk 'BEGIN{system(\"id\")}'", Outcome::Ask),
+            ("PATH=/tmp ls", Outcome::Ask),
+            // A test acts on more variables than anyone can list.
+            ("FOO=1 cargo test", Outcome::Ask),
+            ("timeout 5 rm a.txt", Outcome::Ask),
+        ] {
+            let decided = rules.evaluate("shell", line, Outcome::Ask);
+            assert_eq!(decided.outcome, outcome, "{line}");
+        }
+        // A rule someone wrote covers what it says, and a refusal more.
+        let mut rules = builtin_rules(&PermissionMode::Auto);
+        rules.push(Rule::allow("shell", "deploy *", Layer::User));
+        rules.push(Rule::deny("shell", "ls *", Layer::User));
+        let decide = |line: &str| rules.evaluate("shell", line, Outcome::Ask).outcome;
+        assert_eq!(decide("timeout 5 deploy x"), Outcome::Ask);
+        assert_eq!(decide("timeout 5 ls x"), Outcome::Deny);
     }
 
     #[test]

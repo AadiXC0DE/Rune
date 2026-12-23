@@ -2,6 +2,9 @@
 
 use rune_core::config::Effort;
 use rune_net::compat::{EndpointCompat, ModelTraits};
+use rune_net::cost::Tally;
+use rune_net::stream::Usage;
+use rune_session::usage::HelperKind;
 
 /// How requests to one model are shaped, and what it can take and give.
 #[derive(Clone, Debug, Default)]
@@ -14,6 +17,8 @@ pub struct ModelProfile {
     pub context_window: Option<u64>,
     /// Largest answer in tokens, when known.
     pub max_output: Option<u64>,
+    /// Whether it is known to take images, so one a tool reads is shown to it.
+    pub images: bool,
 }
 
 impl ModelProfile {
@@ -33,8 +38,51 @@ pub trait Models: Send + Sync {
     /// Describes a model of the configured provider. Never reaches the network.
     fn profile(&self, model: &str) -> ModelProfile;
 
+    /// Returns what a request that just ended cost, in millionths of a dollar,
+    /// when its price is known. `provider` is as in [`Models::charge`]. Never
+    /// reaches the network.
+    fn cost(&self, _provider: Option<&str>, _model: &str, _usage: &Usage) -> Option<u64> {
+        None
+    }
+
+    /// Adds a finished request to what a session has cost. One nobody can price
+    /// yet is kept there, to be priced later. `provider` names the one that served
+    /// it when that is another than the one in use. Never reaches the network.
+    fn charge(&self, _spent: &mut Tally, _provider: Option<&str>, _model: &str, _usage: &Usage) {}
+
+    /// Adds the requests that were made beside the server's own, such as images
+    /// described for a model that sees none, and prices the ones that had no
+    /// price before: a price list may arrive after the first requests. Never
+    /// reaches the network.
+    fn settle(&self, _spent: &mut Tally) {}
+
+    /// Returns the window a server of the user's own loaded the model of `host`
+    /// with. The one question here that may reach the network, asked when a
+    /// request is about to go there anyway.
+    fn served_window(
+        &self,
+        _host: &dyn rune_agent::turn::Host,
+        _client: &dyn rune_net::fetch::Fetch,
+        _plan: &rune_net::provider::RequestPlan,
+    ) -> Option<rune_agent::compaction::ServedWindow> {
+        None
+    }
+
     /// Learns that the provider refused a request of this size as too long.
     fn observed_overflow(&self, _model: &str, _tokens: u64) {}
+
+    /// Counts what `requests` finished requests to a model used, in whatever
+    /// record of spending the program that embeds this server keeps. `provider`
+    /// is as in [`Models::charge`].
+    fn used(
+        &self,
+        _kind: HelperKind,
+        _provider: Option<&str>,
+        _model: &str,
+        _usage: &Usage,
+        _requests: u64,
+    ) {
+    }
 }
 
 /// Settings of every request, whichever model it goes to.

@@ -20,7 +20,7 @@ import time
 requests = []
 errors = []
 scenario = sys.argv[2]
-assert scenario in {"edit", "files"}, scenario
+assert scenario in {"edit", "files", "fast"}, scenario
 
 
 def chunk(delta, finish=None):
@@ -164,14 +164,49 @@ with tempfile.TemporaryDirectory(prefix="rune-rewind-") as directory:
         while len(requests) == count:
             assert time.monotonic() < deadline, "no request"
             time.sleep(0.02)
+        # A message sent before the turn has ended would steer it instead. The
+        # title of a short turn may turn idle before its answer is drawn, so it
+        # is looked for from where this turn began.
+        wait_for(" · working", begin)
+        wait_for(" · idle", transcript.index(" · working".encode(), begin))
         settle()
 
     def rewind(begin):
+        # Each press is drawn before the next is sent, as slow keys are.
         os.write(master, b"\x1b")
-        time.sleep(0.06)
+        wait_for("\x1b[?25h", begin)
         os.write(master, b"\x1b")
         wait_for("rewind to before which message?", begin)
         settle()
+
+    def fast_scenario():
+        send("one", "A1")
+        # What a slow link delivers at once: two presses, then the same two
+        # reported the unambiguous way.
+        for presses in (b"\x1b\x1b", b"\x1b[27u\x1b[27u"):
+            begin = len(transcript)
+            os.write(master, presses)
+            wait_for("rewind to before which message?", begin)
+            settle()
+            os.write(master, b"\x1b")
+            settle()
+            # The gesture starts over: one more press opens nothing.
+            begin = len(transcript)
+            os.write(master, b"\x1b")
+            settle()
+            os.write(master, b"x")
+            wait_for("> x", begin)
+            # Option with an arrow begins with the same two bytes.
+            os.write(master, b"\x7f\x1b\x1b[A")
+            wait_for("[A", begin)
+            settle()
+            assert b"rewind to before which" not in transcript[begin:], (
+                transcript[begin:].decode(errors="replace")
+            )
+            os.write(master, b"\x7f\x7f")
+            settle()
+        os.write(master, b"/quit\r")
+        assert drain_wait(child, master, 15, transcript) == 0
 
     def files_scenario(original):
         made = workspace / "x.txt"
@@ -193,8 +228,8 @@ with tempfile.TemporaryDirectory(prefix="rune-rewind-") as directory:
         wait_for("restore these files to before that message?", begin)
         settle()
         preview = transcript[begin:].decode(errors="replace")
-        assert "restoring to before turn 2 would change" in preview, preview
-        assert "A x.txt" in preview, preview
+        assert "going back to before turn 2 would" in preview, preview
+        assert "delete x.txt" in preview, preview
         assert made.exists(), "a preview changes nothing"
         begin = len(transcript)
         os.write(master, b"y")
@@ -211,6 +246,35 @@ with tempfile.TemporaryDirectory(prefix="rune-rewind-") as directory:
             ("user", "next\n\n<context-update>\n"
                      "Files were restored to their state before turn 2.\n</context-update>"),
         ], sent
+        # The files alone go back, and the conversation stays where it is. A file
+        # another program changed is named before the question.
+        send("make x", "Made.")
+        assert made.read_text() == "x\n"
+        (workspace / "outside.txt").write_text("o\n")
+        begin = len(transcript)
+        rewind(begin)
+        wait_for("make x (changed files)", begin)
+        begin = len(transcript)
+        os.write(master, b"\r")
+        wait_for("restore the files only", begin)
+        settle()
+        for _ in range(4):
+            os.write(master, b"\x1b[B")
+            time.sleep(0.05)
+        settle()
+        begin = len(transcript)
+        os.write(master, b"\r")
+        wait_for("restore these files to before that message?", begin)
+        settle()
+        preview = transcript[begin:].decode(errors="replace")
+        assert "these files changed outside this session" in preview, preview
+        assert "delete outside.txt" in preview, preview
+        begin = len(transcript)
+        os.write(master, b"y")
+        wait_for("restored the workspace to before turn 3", begin)
+        settle()
+        assert not made.exists() and not (workspace / "outside.txt").exists()
+        assert b"forked into session" not in transcript[begin:]
         os.write(master, b"/quit\r")
         assert drain_wait(child, master, 15, transcript) == 0
 
@@ -223,6 +287,9 @@ with tempfile.TemporaryDirectory(prefix="rune-rewind-") as directory:
         if scenario == "files":
             files_scenario(original)
             sys.exit(0)
+        if scenario == "fast":
+            fast_scenario()
+            sys.exit(0)
         send("one", "A1")
         send("two", "A2")
         send("three", "A3")
@@ -233,11 +300,7 @@ with tempfile.TemporaryDirectory(prefix="rune-rewind-") as directory:
         ], requests[-1]
 
         begin = len(transcript)
-        os.write(master, b"\x1b")
-        time.sleep(0.06)
-        os.write(master, b"\x1b")
-        wait_for("rewind to before which message?", begin)
-        settle()
+        rewind(begin)
         listed = transcript[begin:].decode(errors="replace")
         assert listed.find("three") < listed.find("two") < listed.find("one"), listed
         os.write(master, b"\x1b[B")

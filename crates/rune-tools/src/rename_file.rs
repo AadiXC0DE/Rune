@@ -4,6 +4,7 @@ use rune_core::error::{ErrorCode, Result, RuneError};
 use serde_json::json;
 
 use crate::contract::{Activity, ExecutionContext, Tool, ToolOutput, validate_closed_arguments};
+use crate::workspace::shown_path;
 use crate::{mutation, workspace};
 
 /// Moves a regular file to a new, unused name.
@@ -73,7 +74,11 @@ impl Tool for RenameFile {
                 format!("rename source `{path}` must be a regular file"),
             ));
         }
+        // The same file under another spelling, where the file system ignores
+        // case: nothing is there to be replaced.
+        let respelled = changes_case_only(&path, &new_path);
         match std::fs::symlink_metadata(&new_path) {
+            Ok(_) if respelled => {}
             Ok(_) => {
                 return Err(RuneError::new(
                     ErrorCode::AlreadyExists,
@@ -90,7 +95,12 @@ impl Tool for RenameFile {
             }
         }
         context.check_cancelled()?;
-        rename_no_replace(&path, &new_path).map_err(|err| {
+        let renamed = if respelled {
+            std::fs::rename(&path, &new_path)
+        } else {
+            rename_no_replace(&path, &new_path)
+        };
+        renamed.map_err(|err| {
             RuneError::new(
                 if err.kind() == std::io::ErrorKind::AlreadyExists {
                     ErrorCode::AlreadyExists
@@ -104,9 +114,21 @@ impl Tool for RenameFile {
             )
         })?;
         Ok(ToolOutput::success(format!(
-            "Renamed `{path}` to `{new_path}`"
+            "Renamed `{}` to `{}`",
+            shown_path(context, &path),
+            shown_path(context, &new_path)
         )))
     }
+}
+
+/// Whether two paths are one file whose name is to change in case alone.
+fn changes_case_only(path: &camino::Utf8Path, new_path: &camino::Utf8Path) -> bool {
+    let (Some(old), Some(new)) = (path.file_name(), new_path.file_name()) else {
+        return false;
+    };
+    old != new
+        && old.to_lowercase() == new.to_lowercase()
+        && same_file::is_same_file(path, new_path).unwrap_or(false)
 }
 
 // Both names change in one filesystem operation. Never emulate this with
@@ -352,5 +374,41 @@ mod tests {
             "keep"
         );
         assert!(!outside.path().join("new").exists());
+    }
+
+    #[test]
+    fn a_name_can_change_in_case_alone() {
+        let dir = tempfile::tempdir().expect("workspace");
+        let root = Utf8Path::from_path(dir.path()).expect("utf8");
+        std::fs::write(root.join("readme.md"), "text").expect("file");
+        // Where case counts, another file may have the other name.
+        let ignores_case = root.join("README.MD").exists();
+        let context = ExecutionContext::new(root.to_owned());
+        let rename = |from: &str, to: &str| {
+            RenameFile.call(&json!({ "path": from, "new_path": to }), &context)
+        };
+        rename("readme.md", "README.md").expect("renamed");
+        let names: Vec<String> = std::fs::read_dir(root)
+            .expect("folder")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .into_string()
+                    .expect("utf8")
+            })
+            .collect();
+        assert_eq!(names, ["README.md"]);
+        assert_eq!(
+            std::fs::read(root.join("README.md")).expect("file"),
+            b"text"
+        );
+        // Another file under the new name still stops it.
+        std::fs::write(root.join("other.md"), "other").expect("file");
+        rename("other.md", "README.md").expect_err("exists");
+        if !ignores_case {
+            std::fs::write(root.join("readme.md"), "second").expect("file");
+            rename("readme.md", "README.md").expect_err("exists");
+        }
     }
 }

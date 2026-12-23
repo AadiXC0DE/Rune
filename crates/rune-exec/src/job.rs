@@ -6,8 +6,7 @@
 //! ends every process still in it.
 
 use std::io;
-use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
-use std::process::Child;
+use std::os::windows::io::{AsRawHandle, FromRawHandle as _, OwnedHandle};
 
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -61,10 +60,10 @@ impl Job {
         Ok(job)
     }
 
-    /// Puts a started child, and everything it starts from now on, in the job.
-    pub fn assign(&self, child: &Child) -> io::Result<()> {
+    /// Puts a started process, and everything it starts from now on, in the job.
+    pub fn assign(&self, child: &impl AsRawHandle) -> io::Result<()> {
         // SAFETY: Both handles are live for the call: the job is owned here and
-        // the child's process handle is owned by `child`, borrowed for it.
+        // the process handle is owned by `child`, borrowed for it.
         #[allow(unsafe_code)]
         let assigned =
             unsafe { AssignProcessToJobObject(self.0.as_raw_handle(), child.as_raw_handle()) };

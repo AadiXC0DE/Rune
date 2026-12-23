@@ -166,11 +166,65 @@ export interface AskStreamOptions extends AskOptions {
   maxEventBytes?: number;
 }
 
-/** Wire events emitted by `rune ask --jsonl`. */
+/**
+ * Wire events emitted by `rune ask --jsonl`. Times are UTC, and a count the
+ * provider did not report is null. A later version may send types that are not
+ * listed here; they are yielded as they came, so ignore what you do not know.
+ */
 export type AskEvent =
-  | { type: "start" }
-  | { type: "step_start" | "step_restart"; step: number }
+  | {
+      type: "start";
+      schema: number;
+      session_id: string;
+      model: string;
+      provider: string;
+      cwd: string;
+      version: string;
+      ts: string;
+    }
+  | { type: "prompt"; text: string; ts: string }
+  | { type: "step_start"; step: number; ts: string }
+  | { type: "step_restart"; step: number }
   | { type: "text_delta"; step: number; delta: string }
+  | { type: "reasoning"; step: number; text: string; truncated: boolean }
+  | {
+      type: "step_finish";
+      step: number;
+      finish: string;
+      usage: {
+        input_tokens: number | null;
+        cached_tokens: number | null;
+        cache_write_tokens: number | null;
+        output_tokens: number | null;
+        reasoning_tokens: number | null;
+      };
+      cost_usd?: string;
+      ts: string;
+    }
+  | { type: "tool_call"; step: number; id: string; name: string; arguments: unknown; ts: string }
+  | {
+      type: "tool_result";
+      step: number;
+      id: string;
+      ok: boolean;
+      executed: boolean;
+      elapsed_ms: number;
+      bytes: number;
+      preview: string;
+      ts: string;
+    }
+  | {
+      type: "retry";
+      step: number;
+      attempt: number;
+      wait_ms: number;
+      retry_at: string;
+      kind: string;
+      ts: string;
+    }
+  | { type: "context_pruned"; results: number; tokens_freed: number }
+  | { type: "notice"; text: string }
+  | { type: "compaction"; before_tokens: number; after_tokens: number; ts: string }
   | {
       type: "plan_updated";
       update: {

@@ -6,7 +6,7 @@ failure-reported: 80x24, caret 2,11
 04|▌ fail|
 05||
 06|error: the endpoint returned HTTP 401: invalid api key|
-07|  the provider refused the credential; run `rune connect` to store a new key|
+07|  the provider refused this key; run `rune connect` or fix the exported key|
 08|chat_completions refused the credential; /connect stores a new key|
 09|/ commands   @ files   shift-tab mode   ctrl-j newline|
 10|replay-fixture | auto | ctx ~###k (request bytes)|

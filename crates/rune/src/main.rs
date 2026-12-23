@@ -16,9 +16,11 @@ mod agent_profiles;
 mod ask;
 mod attachments;
 mod auto_review;
+mod background;
 mod bench;
 mod cache_warming;
 mod capabilities;
+mod chatgpt;
 mod checkpoint;
 mod cli;
 mod clipboard;
@@ -28,11 +30,14 @@ mod completion;
 mod config_edit;
 mod config_lines;
 mod connect_flow;
+mod connections;
 mod context_watch;
 mod continue_turn;
 mod diagnostics;
 mod draft;
+mod editor;
 mod file_index;
+mod headless_command;
 mod help;
 mod helper_usage;
 mod hints;
@@ -40,17 +45,27 @@ mod hooks;
 mod html_export;
 mod install;
 mod keys_file;
+mod limit_reached;
+mod live_prompt;
 mod mcp;
+mod mcp_edit;
 mod mcp_oauth;
 mod model_limits;
+mod output_schema;
+mod overview;
 mod path_completion;
 mod permissions;
+mod program_resume;
 mod project_trust;
 mod prompt_history;
+mod proof;
 mod provider_setup;
 mod reference;
 mod resume_picker;
+mod review_target;
 mod sandbox;
+mod search_service;
+mod served_window;
 mod session;
 mod session_log;
 mod session_prefix;
@@ -60,6 +75,7 @@ mod spec;
 mod spend;
 mod subagent;
 mod terminal_setup;
+mod undoable;
 mod upgrade;
 mod version;
 mod vision_client;
@@ -93,6 +109,8 @@ const EXIT_USAGE: u8 = 2;
 const EXIT_INTERRUPTED: u8 = 130;
 
 fn main() -> ExitCode {
+    // One comparison, unless this process holds a command in the container.
+    rune_exec::run_container_step();
     let launch = match cli::parse_process() {
         Ok(launch) => launch,
         Err(err) => {
@@ -113,6 +131,11 @@ fn main() -> ExitCode {
     }
 
     install_crash_hook(launch.command.as_str());
+    if cfg!(windows)
+        && let Ok(program) = install::current_binary()
+    {
+        install::delete_replaced(&program);
+    }
     match run(&launch) {
         Ok(code) => code,
         Err(err) => {
@@ -134,7 +157,7 @@ fn handle_runtime_free(launch: &Launch) -> Option<ExitCode> {
                     None => (
                         format!(
                             "rune: `{name}` is not a command\n{}\n",
-                            help::unknown_command_hint()
+                            help::unknown_command_hint(name)
                         ),
                         EXIT_FAILURE,
                     ),
@@ -182,8 +205,153 @@ fn apply_project_rule_approval(
 const fn takes_agent(command: Command) -> bool {
     matches!(
         command,
-        Command::Interactive | Command::Resume | Command::Ask
+        Command::Interactive | Command::Resume | Command::Ask | Command::Run | Command::Acp
     )
+}
+
+/// Refuses flag values that name something that is not there, before anything
+/// acts on them. These need the settings and the folders; a value that can be
+/// judged by itself is refused while it is parsed.
+fn check_flag_values(launch: &Launch, settings: &Settings, paths: &Paths) -> Result<()> {
+    if let Some(name) = &launch.provider {
+        let provider = config::parse_provider(name);
+        let key = config::provider_key(&provider);
+        let known = provider == settings.provider
+            || rune_net::providers::lookup(name).is_some()
+            || settings.providers.contains_key(&key)
+            || settings.configured_models.contains_key(&key)
+            || connections::Connections::load(paths).has(&key);
+        if !known {
+            return Err(connect_flow::unknown_provider(name));
+        }
+    }
+    if let Some(name) = &launch.theme {
+        session::check_theme(name, paths)?;
+    }
+    for directory in &launch.add_dirs {
+        if !Utf8Path::new(directory).is_dir() {
+            return Err(RuneError::invalid_field(
+                "--add-dir",
+                format!("`{directory}` is not a directory"),
+            )
+            .with_hint("name a directory that exists"));
+        }
+    }
+    Ok(())
+}
+
+/// Refuses words after a command that reads none, rather than dropping them.
+fn no_words(launch: &Launch, hint: &str) -> Result<()> {
+    launch.args.first().map_or(Ok(()), |word| {
+        Err(RuneError::invalid_field(
+            "arguments",
+            format!(
+                "`{word}` is not something `rune {}` takes",
+                launch.command.as_str()
+            ),
+        )
+        .with_hint(hint))
+    })
+}
+
+/// Whether text came with the command, as in `rune "fix the bug"`.
+fn has_prompt(launch: &Launch) -> bool {
+    launch.args.iter().any(|text| !text.trim().is_empty())
+}
+
+/// Merges the configuration files with `env`, and reads the switches and the
+/// approvals that apply on top of them.
+fn load_settings(
+    paths: &Paths,
+    workspace: &Utf8Path,
+    env: &EnvironmentOverrides,
+) -> Result<Settings> {
+    let config_override = std::env::var("RUNE_CONFIG").ok();
+    let mut settings = config::load(
+        Some(&workspace.join(".rune.toml")),
+        Some(&paths.config_file(config_override.as_deref())),
+        env,
+    );
+    rune_core::private_files::configure(&settings.private_files, &settings.sandbox_expose);
+    rune_core::secrets::set_enabled(settings.mask_secrets);
+    // A typo in a switch ends the run before any request.
+    settings.experiments =
+        rune_core::experiment::Experiments::from_lookup(|key| std::env::var(key).ok())?;
+    settings.apply_experiment_limits();
+    apply_project_rule_approval(paths, workspace, &mut settings)?;
+    Ok(settings)
+}
+
+/// Applies the command line, which sits above every file and environment layer.
+fn apply_flags(
+    launch: &Launch,
+    paths: &Paths,
+    workspace: &Utf8Path,
+    settings: &mut Settings,
+) -> Result<()> {
+    let before = settings.provider.clone();
+    cli::apply_to_settings(launch, settings);
+    if settings.provider != before {
+        connections::reach(settings, paths);
+    }
+    apply_limit_overrides(launch, settings)?;
+    if takes_agent(launch.command) {
+        agent_profiles::apply_launch(launch, paths, workspace, settings)?;
+    }
+    if launch.allow_unsandboxed {
+        settings.allow_unsandboxed = true;
+        settings
+            .sources
+            .record("allow_unsandboxed", Layer::CommandLine);
+    }
+    if launch.network {
+        settings.shell_network = true;
+        settings.sources.record("shell_network", Layer::CommandLine);
+    }
+    if launch.offline {
+        // Set on the settings rather than only recorded, so every endpoint a
+        // command builds carries the refusal rather than just the label.
+        settings.offline = true;
+        settings.sources.record("offline", Layer::CommandLine);
+    }
+    sandbox::apply_choice(settings);
+    Ok(())
+}
+
+/// Loads the settings a session continues with on another connection.
+///
+/// Everything comes from where it came from at the start, flags included,
+/// except what decides the connection: that is what the user just chose, over
+/// a provider named by a flag or a variable when the process started.
+fn settings_for(
+    launch: &Launch,
+    paths: &Paths,
+    workspace: &Utf8Path,
+    chosen: &provider_setup::Selection,
+) -> Result<Settings> {
+    let mut env = EnvironmentOverrides::from_process();
+    env.provider = Some(chosen.provider.clone());
+    env.base_url.clone_from(&chosen.base_url);
+    env.model.clone_from(&chosen.model);
+    env.api_key_env.clone_from(&chosen.api_key_env);
+    let mut settings = load_settings(paths, workspace, &env)?;
+    let launch = Launch {
+        provider: None,
+        model: None,
+        ..launch.clone()
+    };
+    apply_flags(&launch, paths, workspace, &mut settings)?;
+    settings.base_url.clone_from(&chosen.base_url);
+    settings.api_key_env.clone_from(&chosen.api_key_env);
+    settings.anonymous = chosen.anonymous;
+    // An agent profile names a model for the provider it was written for.
+    if let Some(model) = &chosen.model
+        && settings.model != *model
+    {
+        settings.model.clone_from(model);
+        settings.context_window = None;
+    }
+    Ok(settings)
 }
 
 /// Runs a command that needs the resolved environment.
@@ -198,20 +366,7 @@ fn run(launch: &Launch) -> Result<ExitCode> {
         spec::spec_for(launch.command).map_or(spec::Requirements::FULL, |spec| spec.requirements);
 
     let mut settings = if requirements.config {
-        let config_override = std::env::var("RUNE_CONFIG").ok();
-        let config_file = paths.config_file(config_override.as_deref());
-        let env = EnvironmentOverrides::from_process();
-        let mut settings = config::load(
-            Some(&workspace.join(".rune.toml")),
-            Some(&config_file),
-            &env,
-        );
-        // A typo in a switch ends the run before any request.
-        settings.experiments =
-            rune_core::experiment::Experiments::from_lookup(|key| std::env::var(key).ok())?;
-        settings.apply_experiment_limits();
-        apply_project_rule_approval(&paths, &workspace, &mut settings)?;
-        settings
+        load_settings(&paths, &workspace, &EnvironmentOverrides::from_process())?
     } else {
         Settings::default()
     };
@@ -221,12 +376,9 @@ fn run(launch: &Launch) -> Result<ExitCode> {
 
     let saved_directory_source = settings.source_of("additional_directories");
 
-    // Command-line flags sit above every file and environment layer.
-    cli::apply_to_settings(launch, &mut settings);
-    apply_limit_overrides(launch, &mut settings)?;
-    if takes_agent(launch.command) {
-        agent_profiles::apply_launch(launch, &paths, &workspace, &mut settings)?;
-    }
+    check_flag_values(launch, &settings, &paths)?;
+
+    apply_flags(launch, &paths, &workspace, &mut settings)?;
 
     // Output flags are accepted on either side of the command name, because
     // both `rune --json status` and `rune status --json` read naturally.
@@ -234,31 +386,23 @@ fn run(launch: &Launch) -> Result<ExitCode> {
         json: launch.json || launch.has_flag("--json"),
     };
 
-    if launch.allow_unsandboxed {
-        settings.allow_unsandboxed = true;
-        settings
-            .sources
-            .record("allow_unsandboxed", Layer::CommandLine);
-    }
-
-    if launch.network {
-        settings.shell_network = true;
-        settings.sources.record("shell_network", Layer::CommandLine);
-    }
-
-    if launch.offline {
-        // Set on the settings rather than only recorded, so every endpoint a
-        // command builds carries the refusal rather than just the label.
-        settings.offline = true;
-        settings.sources.record("offline", Layer::CommandLine);
-    }
-
-    if takes_agent(launch.command) || matches!(launch.command, Command::Acp | Command::Review) {
+    if takes_agent(launch.command) || launch.command == Command::Review {
         warn_about_configuration(&settings);
+    }
+
+    if let Some(place) = match launch.command {
+        Command::Interactive | Command::Resume => Some("terminal"),
+        Command::Ask | Command::Run => Some("ask"),
+        Command::Review => Some("review"),
+        Command::Acp => Some("editor"),
+        _ => None,
+    } {
+        rune_session::live::set_place(place);
     }
 
     // Before anything asks which shell commands run in, so the prompt, the
     // checks and every command agree on it.
+    sandbox::choose(&settings, &paths)?;
     match rune_exec::command::ShellPreference::parse(&settings.shell) {
         Ok(preference) => {
             rune_exec::command::prefer_shell(preference);
@@ -274,7 +418,7 @@ fn run(launch: &Launch) -> Result<ExitCode> {
     match launch.command {
         Command::Doctor => run_doctor(&settings, &paths, &workspace, launch, &output_flags),
         Command::Status => run_status(&settings, &paths, &workspace, &output_flags),
-        Command::Limits => run_limits(&settings, &output_flags),
+        Command::Limits => run_limits(&settings, launch, &output_flags),
         Command::Keys => run_keys(&paths, &output_flags),
         Command::Agents => {
             print!(
@@ -288,10 +432,17 @@ fn run(launch: &Launch) -> Result<ExitCode> {
         Command::Sessions if launch.args.first().map(String::as_str) == Some("prune") => {
             run_prune(&paths, launch, &output_flags)
         }
+        Command::Sessions if launch.args.first().map(String::as_str) == Some("stop") => {
+            let id = launch.args.get(1).ok_or_else(|| {
+                RuneError::missing_field("session")
+                    .with_hint("name the session to stop; `rune sessions` lists them")
+            })?;
+            background::stop(&paths, id, output_flags.json)
+        }
         Command::Sessions => run_sessions(&paths, launch, &workspace, &output_flags),
         Command::Tree => run_tree(&paths, launch, &workspace, &output_flags),
         Command::Session => run_session(&paths, launch, &workspace, &output_flags),
-        Command::Usage => run_usage(&paths, launch, &output_flags),
+        Command::Usage => run_usage(&settings, &paths, launch, &output_flags),
         Command::Auth => run_auth(&settings, &paths, launch, &output_flags),
         Command::Connect => run_connect(&settings, &paths, launch, &output_flags),
         Command::Models => run_models(&settings, &paths, launch, &output_flags),
@@ -310,6 +461,26 @@ fn run(launch: &Launch) -> Result<ExitCode> {
         Command::Mcp => {
             if launch.args.first().is_some_and(|action| action == "import") {
                 println!("{}", mcp::import(&settings, launch)?);
+                return Ok(ExitCode::from(EXIT_OK));
+            }
+            if let Some(action @ ("add" | "remove")) = launch.args.first().map(String::as_str) {
+                let changed = if action == "add" {
+                    mcp_edit::add(&settings, &paths, launch, &workspace)?
+                } else {
+                    mcp_edit::remove(&settings, &paths, launch, &workspace)?
+                };
+                if output_flags.json {
+                    let value = serde_json::json!({
+                        "action": action, "server": changed.name, "path": changed.file,
+                    });
+                    println!("{}", serde_json::to_string_pretty(&value)?);
+                } else {
+                    let done = if action == "add" { "added" } else { "removed" };
+                    println!("{done} {} in {}", changed.name, changed.file);
+                    for note in &changed.notes {
+                        println!("{note}");
+                    }
+                }
                 return Ok(ExitCode::from(EXIT_OK));
             }
             if launch
@@ -376,8 +547,22 @@ fn run(launch: &Launch) -> Result<ExitCode> {
         Command::Projects => run_projects(&paths, launch, &workspace, &output_flags),
         Command::Skills => run_skills(&paths, launch, &workspace, &output_flags),
         Command::Workspace => run_workspace(&settings, &paths, launch, &output_flags),
-        Command::Ask => run_ask(&settings, &paths, launch, &output_flags),
+        Command::Ask | Command::Run => run_ask(&settings, &paths, launch, &output_flags),
         Command::Acp => run_acp(&settings, &paths, &workspace, launch),
+        Command::Interactive
+            if has_prompt(launch) && !interactive_stdin() && !launch.accessible =>
+        {
+            // Nobody can answer a session here, and its input would be read as
+            // more prompts. What is piped in goes with the prompt instead.
+            if launch.resume == Some(ResumeTarget::Picker) {
+                return Err(RuneError::new(
+                    ErrorCode::InvalidField,
+                    "choosing a session needs a terminal",
+                )
+                .with_hint("name it with `--resume <id>`, or use `-c` for the latest one"));
+            }
+            run_ask(&settings, &paths, launch, &output_flags)
+        }
         Command::Interactive | Command::Resume => {
             run_interactive(&settings, &paths, &workspace, launch)
         }
@@ -503,7 +688,7 @@ fn run_doctor_provider(
     Ok(ExitCode::from(u8::try_from(code).unwrap_or(EXIT_FAILURE)))
 }
 
-/// Runs `ask`.
+/// Runs `ask`, and `run`, which is `ask` with a custom command as its prompt.
 ///
 /// With `--json` the result object is always printed, including on failure, so a
 /// caller parsing standard output never receives an empty stream.
@@ -529,16 +714,68 @@ fn run_ask(
             "--checkpoints needs a saved session; drop --no-save",
         ));
     }
-    let submitted: String = launch.args.join(" ");
+    if launch.resume.is_some() && launch.has_flag("--continue-turn") {
+        return Err(RuneError::invalid_field(
+            "--resume",
+            "--continue-turn already names the session",
+        )
+        .with_hint("use --resume with a prompt, or --continue-turn without one"));
+    }
+    let expanded = headless_command::expand(launch, paths, &current_workspace()?)?;
+    let mut on_model = None;
+    let (submitted, typed) = match expanded {
+        Some(expanded) => {
+            if let Some(model) = expanded.model {
+                let settings = on_model.insert(settings.clone());
+                settings.model = model;
+                // The window belongs to the model it was set for.
+                settings.context_window = None;
+                settings.sources.sources.remove("context_window");
+            }
+            (expanded.prompt, expanded.typed)
+        }
+        None => (launch.args.join(" "), None),
+    };
+    let settings = on_model.as_ref().unwrap_or(settings);
     let continue_turn = match launch.flag("--continue-turn") {
         Some(raw) => Some(continue_target(launch, paths, raw, &submitted)?),
         None => None,
     };
-    // Chosen now so the stream's first record can name the saved session.
-    let session_id = match &continue_turn {
-        Some(id) => Some(*id),
-        None => (!launch.has_flag("--no-save")).then(rune_core::id::SessionId::generate),
+    let resume = match &launch.resume {
+        Some(_) if launch.has_flag("--no-save") => {
+            return Err(RuneError::invalid_field(
+                "--resume",
+                "--resume adds to the saved session; drop --no-save",
+            )
+            .with_hint("to leave the session as it is, continue a copy of it: rune session fork"));
+        }
+        Some(target) => Some(session_log::resolve_target(
+            target,
+            paths,
+            &current_workspace()?,
+        )?),
+        None => None,
     };
+    // Chosen now so the stream's first record can name the saved session.
+    let session_id = match continue_turn.or(resume) {
+        Some(id) => Some(id),
+        None => (!launch.has_flag("--no-save")).then(|| {
+            launch
+                .background
+                .unwrap_or_else(rune_core::id::SessionId::generate)
+        }),
+    };
+    if launch.has_flag("--background") && launch.background.is_none() {
+        let refused = if jsonl { "--jsonl" } else { "--no-save" };
+        let Some(id) = session_id.filter(|_| !jsonl) else {
+            return Err(RuneError::invalid_field(
+                "--background",
+                format!("a run in the background is followed by its session; drop {refused}"),
+            )
+            .with_hint("`rune session output <id>` prints what it said"));
+        };
+        return background::start(paths, &id, output.json);
+    }
     if jsonl {
         ask::start_jsonl(settings, session_id.as_ref())?;
     }
@@ -582,12 +819,88 @@ fn run_ask(
         return Err(err);
     }
 
+    // A prompt given as an argument leaves standard input for what it is about.
+    let piped = if continue_turn.is_none() && !launch.args.is_empty() {
+        match ask::read_piped_input() {
+            Ok(piped) => piped,
+            Err(err) => {
+                let result = ask::JsonResult::failure(
+                    &settings.model,
+                    settings.effort.as_str(),
+                    &err,
+                    i32::from(EXIT_FAILURE),
+                );
+                if jsonl {
+                    ask::final_jsonl(&result)?;
+                } else if output.json {
+                    println!("{}", result.render()?);
+                }
+                return Err(err);
+            }
+        }
+    } else {
+        None
+    };
+
     let goal = launch.flag("--goal").map(ToOwned::to_owned);
     let judge = launch.has_flag("--judge");
     if judge && goal.is_none() {
         return Err(RuneError::invalid_field("--judge", "needs --goal")
             .with_hint("pass --goal <objective> as well"));
     }
+    let options = ask::Options {
+        prompt,
+        typed,
+        piped,
+        json: output.json,
+        jsonl,
+        session_id,
+        no_save: launch.has_flag("--no-save"),
+        tool_loop: true,
+        read_only: false,
+        continue_turn,
+        resume,
+        goal,
+        judge,
+        context_report,
+        checkpoints,
+        images: launch
+            .flags
+            .iter()
+            .filter(|(name, _)| name == "--image")
+            .filter_map(|(_, value)| value.as_ref().map(std::path::PathBuf::from))
+            .collect(),
+        ..bounded(launch)?
+    };
+
+    match ask::run(settings, paths, &options) {
+        Ok(result) => {
+            let code = ask::report(&result, &options)?;
+            Ok(ExitCode::from(code))
+        }
+        Err(err) => {
+            if options.jsonl || options.json {
+                let result = ask::JsonResult::failure(
+                    &settings.model,
+                    settings.effort.as_str(),
+                    &err,
+                    i32::from(EXIT_FAILURE),
+                );
+                // The returned error is reported by main, including its hint.
+                if options.jsonl {
+                    ask::final_jsonl(&result)?;
+                } else {
+                    let _ = writeln!(std::io::stdout().lock(), "{}", result.render()?);
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
+/// Reads the flags every headless run takes: its limits, and what its answer
+/// has to be and where it goes.
+fn bounded(launch: &Launch) -> Result<ask::Options> {
     let max_steps = match launch.flag("--max-steps") {
         Some(raw) => Some(raw.parse::<u64>().map_err(|_| {
             RuneError::invalid_field("--max-steps", format!("`{raw}` is not a whole number"))
@@ -620,54 +933,17 @@ fn run_ask(
         })?),
         None => None,
     };
-
-    let options = ask::Options {
-        prompt,
-        json: output.json,
-        jsonl,
+    Ok(ask::Options {
         max_steps,
         timeout,
         max_cost_cents,
-        session_id,
-        no_save: launch.has_flag("--no-save"),
-        tool_loop: true,
-        read_only: false,
-        continue_turn,
-        goal,
-        judge,
-        context_report,
-        checkpoints,
-        images: launch
-            .flags
-            .iter()
-            .filter(|(name, _)| name == "--image")
-            .filter_map(|(_, value)| value.as_ref().map(std::path::PathBuf::from))
-            .collect(),
-    };
-
-    match ask::run(settings, paths, &options) {
-        Ok(result) => {
-            let code = ask::report(&result, &options)?;
-            Ok(ExitCode::from(code))
-        }
-        Err(err) => {
-            if options.jsonl || options.json {
-                let result = ask::JsonResult::failure(
-                    &settings.model,
-                    settings.effort.as_str(),
-                    &err,
-                    i32::from(EXIT_FAILURE),
-                );
-                // The returned error is reported by main, including its hint.
-                if options.jsonl {
-                    ask::final_jsonl(&result)?;
-                } else {
-                    let _ = writeln!(std::io::stdout().lock(), "{}", result.render()?);
-                }
-            }
-            Err(err)
-        }
-    }
+        output_schema: launch
+            .flag("--output-schema")
+            .map(|path| output_schema::OutputSchema::read(Utf8Path::new(path)))
+            .transpose()?,
+        output_file: launch.flag("--output-file").map(Utf8PathBuf::from),
+        ..ask::Options::default()
+    })
 }
 
 /// Resolves the session `--continue-turn` names, refusing what it cannot be
@@ -703,11 +979,11 @@ fn continue_target(
     session_log::resolve_target(&cli::classify_resume(raw), paths, &current_workspace()?)
 }
 
-/// Reviews the pending changes in the workspace.
+/// Reviews the pending changes in the workspace, or the ones a flag names.
 ///
-/// Builds the prompt from the working tree rather than asking the model to go
-/// looking, so what is reviewed is what the repository reports as pending and
-/// nothing else.
+/// Builds the prompt from the changes rather than asking the model to go
+/// looking, so what is reviewed is what the repository reports and nothing
+/// else.
 fn run_review(
     settings: &Settings,
     paths: &Paths,
@@ -716,54 +992,36 @@ fn run_review(
     output: &OutputFlags,
 ) -> Result<ExitCode> {
     settings.require_valid_user_config()?;
-    let changes = pending_changes(workspace)?;
-    if changes.trim().is_empty() {
+    let bounds = bounded(launch)?;
+    let target = review_target::Target::find(launch, workspace, settings.offline)?;
+    if target.left_out > 0 {
+        let note = rune_tools::git_diff::LeftOut::note(target.left_out);
+        eprintln!("rune: {note} of the review");
+    }
+    if target.changes.trim().is_empty() {
         // Reviewing nothing would produce an invented report, so the condition
         // is reported instead.
+        let note = target.nothing();
         if output.json {
             let value = serde_json::json!({
                 "output": "",
                 "exit_code": 0,
                 "usage": serde_json::Value::Null,
-                "note": "there are no pending changes to review",
+                "note": note,
             });
             println!("{}", serde_json::to_string_pretty(&value)?);
         } else {
-            println!("there are no pending changes to review");
+            println!("{note}");
         }
         return Ok(ExitCode::from(EXIT_OK));
     }
 
-    let context = launch.args.join(" ");
-    let mut prompt = String::from(
-        "Review the pending changes below. Report defects, risky behavior, and \
-         missing tests. Name each finding with the file it is in. Do not change \
-         any file.\n\n",
-    );
-    if !context.trim().is_empty() {
-        prompt.push_str("Additional context from the caller:\n");
-        prompt.push_str(context.trim());
-        prompt.push_str("\n\n");
-    }
-    prompt.push_str(&changes);
-
     let options = ask::Options {
-        prompt,
+        prompt: target.prompt(&launch.args.join(" ")),
         json: output.json,
-        jsonl: false,
-        no_save: false,
         tool_loop: true,
         read_only: true,
-        goal: None,
-        judge: false,
-        context_report: false,
-        checkpoints: false,
-        max_steps: None,
-        timeout: None,
-        max_cost_cents: None,
-        session_id: None,
-        images: Vec::new(),
-        continue_turn: None,
+        ..bounds
     };
 
     match ask::run(settings, paths, &options) {
@@ -787,9 +1045,13 @@ fn run_review(
 ///
 /// Uses `git diff` for tracked files and adds untracked paths by name, so a new
 /// file is not silently absent from a review.
-fn pending_changes(workspace: &Utf8Path) -> Result<String> {
-    let tracked = run_git(workspace, &["diff", "HEAD"])?;
-    let untracked = run_git(workspace, &["ls-files", "--others", "--exclude-standard"])?;
+///
+/// The user's private files are left out, and counted in `left_out`.
+fn pending_changes(workspace: &Utf8Path, left_out: &mut usize) -> Result<String> {
+    let run = |arguments: &[&str]| run_git(workspace, arguments);
+    let tracked = review_target::without_private(workspace, &["diff", "HEAD"], left_out, run)?;
+    let listing = ["ls-files", "--others", "--exclude-standard"];
+    let untracked = review_target::without_private(workspace, &listing, left_out, run)?;
 
     let mut out = tracked;
     let untracked = untracked.trim();
@@ -828,6 +1090,7 @@ fn run_git(workspace: &Utf8Path, arguments: &[&str]) -> Result<String> {
         let stderr = String::from_utf8_lossy(&output.stderr).to_lowercase();
         let nothing_to_compare = stderr.contains("not a git repository")
             || stderr.contains("unknown revision")
+            || stderr.contains("bad revision 'head'")
             || stderr.contains("does not have any commits");
         if nothing_to_compare {
             return Ok(String::new());
@@ -855,49 +1118,43 @@ fn first_line(text: &str) -> String {
 /// Runs the interactive session.
 ///
 /// A fresh install has no provider, and refusing to start would leave a user
-/// with a hint and no way forward from the command they just ran. When there is
-/// a terminal to answer, the connection flow runs first, so `rune` alone reaches
-/// a working session. A piped or machine invocation is not asked anything: the
-/// error it already gets names what to do.
+/// with a hint and no way forward from the command they just ran. With a
+/// terminal to answer, the session opens without a connection and sets one up
+/// from inside, so `rune` is the only command there is to know. A piped or
+/// machine invocation is not asked anything: the error it gets names what to do.
 fn run_interactive(
     settings: &Settings,
     paths: &Paths,
     workspace: &Utf8Path,
     launch: &Launch,
 ) -> Result<ExitCode> {
-    // A fresh install has no provider, and refusing to start would leave a user
-    // with a hint and no way forward from the command they just ran. When there
-    // is a terminal to answer, the connection flow runs first, so `rune` alone
-    // reaches a working session. A piped or machine invocation is not asked
-    // anything: the error it already gets names what to do.
     settings.require_valid_user_config()?;
     let mut settings = settings.clone();
-    if settings.provider == Provider::Unconfigured && interactive_stdin() && !launch.accessible {
-        // A terminal gets the guided flow; a pipe the numbered prompts.
-        if std::io::IsTerminal::is_terminal(&std::io::stdout()) {
-            if connect_flow::run_interactive_first(paths, &settings)?.is_none() {
-                return Ok(ExitCode::from(EXIT_OK));
-            }
-        } else {
-            let entry = connect_flow::choose_first_provider()?;
-            connect_flow::run(paths, &settings, entry)?;
-        }
-        // The flow writes the selection itself, so the only thing left is to
-        // read it back rather than patch the values in by hand: the session then
-        // runs on exactly what a later run would load.
-        settings = config::load(
-            Some(&workspace.join(".rune.toml")),
-            Some(&paths.config_file(std::env::var("RUNE_CONFIG").ok().as_deref())),
-            &EnvironmentOverrides::from_process(),
-        );
-        settings.experiments =
-            rune_core::experiment::Experiments::from_lookup(|key| std::env::var(key).ok())?;
-        settings.apply_experiment_limits();
-        apply_project_rule_approval(paths, workspace, &mut settings)?;
-        cli::apply_to_settings(launch, &mut settings);
-        agent_profiles::apply_launch(launch, paths, workspace, &mut settings)?;
-        // The connection flow has already named what it connected, so the
-        // session says only what it is doing next.
+    let drawn = std::io::IsTerminal::is_terminal(&std::io::stdout());
+    if settings.provider == Provider::Unconfigured
+        && interactive_stdin()
+        && !drawn
+        && !launch.accessible
+    {
+        // Keys can be read and nothing can be drawn, so the numbered questions
+        // come before the session.
+        let answers = &mut connect_flow::StandardInput;
+        let entry = connect_flow::choose_first_provider(answers)?;
+        let connected = connect_flow::run(paths, &settings, entry, answers)?;
+        // Read back rather than patched in by hand: the session then runs on
+        // exactly what a later run would load.
+        settings = settings_for(
+            launch,
+            paths,
+            workspace,
+            &provider_setup::Selection {
+                provider: connected.provider,
+                model: connected.model,
+                base_url: Some(connected.base_url),
+                api_key_env: settings.api_key_env.clone(),
+                anonymous: connected.anonymous,
+            },
+        )?;
         println!("starting a session");
     }
 
@@ -911,8 +1168,26 @@ fn run_interactive(
         Some(target) => Some(session_log::resolve_target(target, paths, workspace)?),
         None => None,
     };
-    let mut config = session::prepare(&settings, paths, workspace, resume)?;
+    let answerable = interactive_stdin() && (drawn || launch.accessible);
+    let mut config = match session::prepare(&settings, paths, workspace, resume) {
+        Ok(config) => config,
+        // Without a provider, or without its key, the session itself is where
+        // one is connected.
+        Err(err) if answerable && session::can_open_unconnected(&settings, &err) => {
+            session::prepare_unconnected(&settings, paths, workspace, resume, &err)?
+        }
+        Err(err) => return Err(err),
+    };
     config.accessible = launch.accessible;
+    program_resume::prepare(&launch.globals);
+    config.reload = Some({
+        let (launch, paths, workspace) = (launch.clone(), paths.clone(), workspace.to_owned());
+        Box::new(move |chosen| settings_for(&launch, &paths, &workspace, chosen))
+    });
+    // `rune "fix the bug"` sends that first, and the session goes on from it.
+    if launch.command == Command::Interactive && has_prompt(launch) {
+        config.first_prompt = Some(launch.args.join(" "));
+    }
     // Unlocked, so an accessible session can read it on a thread of its own.
     let input = std::io::BufReader::new(std::io::stdin());
     let code = session::run(config, input, rune_term::inline::TerminalOutput)?;
@@ -988,8 +1263,8 @@ fn write_crash(
         rune_net::redact::redact(message),
         std::backtrace::Backtrace::force_capture()
     );
-    std::fs::create_dir_all(&paths.state_root)?;
-    rune_core::paths::write_private(&path, &text)
+    rune_core::paths::create_missing_dir(&paths.state_root)
+        .and_then(|()| rune_core::paths::write_private(&path, &text))
         .map_err(|err| std::io::Error::other(err.message().to_owned()))?;
     Ok(path)
 }
@@ -1047,7 +1322,11 @@ fn run_auth(
     let action = launch.args.first().map(String::as_str);
     match action {
         Some("remove" | "logout") => {
-            let provider = settings.provider.to_string();
+            let named = launch.args.get(1).map(String::as_str);
+            let provider = search_service::credential_named(settings, paths, named)?;
+            if chatgpt::signs_in(&provider) {
+                return sign_out(settings, paths, output);
+            }
             let removed = provider_setup::disconnect(paths, &provider)?;
             if output.json {
                 let value = serde_json::json!({ "provider": provider, "removed": removed });
@@ -1064,6 +1343,12 @@ fn run_auth(
                     "provider": settings.provider.to_string(),
                     "model": settings.model,
                     "base_url": settings.base_url,
+                    "also_connected": provider_setup::other_connections(settings, paths)
+                        .into_iter()
+                        .map(|(name, credential)| {
+                            serde_json::json!({ "name": name, "credential": credential })
+                        })
+                        .collect::<Vec<_>>(),
                 });
                 println!("{}", serde_json::to_string_pretty(&value)?);
             } else {
@@ -1075,7 +1360,35 @@ fn run_auth(
                 ErrorCode::InvalidField,
                 format!("`{other}` is not an action for auth"),
             )
-            .with_hint("run `rune auth` to inspect, or `rune auth remove` to clear"));
+            .with_hint("run `rune auth` to inspect, or `rune auth logout` to clear"));
+        }
+    }
+    Ok(ExitCode::from(EXIT_OK))
+}
+
+/// Ends the sign-in to a ChatGPT plan.
+fn sign_out(settings: &Settings, paths: &Paths, output: &OutputFlags) -> Result<ExitCode> {
+    use chatgpt::account::SignedOut;
+
+    let done = chatgpt::account::sign_out(paths, settings.offline)?;
+    let unconfirmed = "OpenAI could not be told, so the sign-in may work until it expires; to end it now, disconnect Rune in ChatGPT's settings";
+    if output.json {
+        let mut value = serde_json::json!({
+            "provider": rune_net::chatgpt::NAME,
+            "removed": done != SignedOut::Already,
+        });
+        if done == SignedOut::HereOnly {
+            value["warning"] = unconfirmed.into();
+        }
+        println!("{}", serde_json::to_string_pretty(&value)?);
+        return Ok(ExitCode::from(EXIT_OK));
+    }
+    match done {
+        SignedOut::Already => println!("you were not signed in to ChatGPT"),
+        SignedOut::Everywhere => println!("signed out of ChatGPT"),
+        SignedOut::HereOnly => {
+            println!("signed out of ChatGPT on this machine");
+            println!("{unconfirmed}");
         }
     }
     Ok(ExitCode::from(EXIT_OK))
@@ -1100,17 +1413,26 @@ fn run_connect(
     output: &OutputFlags,
 ) -> Result<ExitCode> {
     settings.require_valid_user_config()?;
+    if let Some(service) = launch
+        .args
+        .first()
+        .and_then(|name| search_service::Service::named(name))
+    {
+        search_service::connect(settings, paths, service, output.json)?;
+        return Ok(ExitCode::from(EXIT_OK));
+    }
+    let answers = &mut connect_flow::StandardInput;
     let named = launch
         .args
         .first()
         .map(|value| connect_flow::connection_name(value));
     if named.is_none() && !output.json {
         let entry = if settings.provider.is_configured() {
-            connect_flow::choose_provider()?
+            connect_flow::choose_provider(answers)?
         } else {
-            connect_flow::choose_first_provider()?
+            connect_flow::choose_first_provider(answers)?
         };
-        connect_flow::run(paths, settings, entry)?;
+        connect_flow::run(paths, settings, entry, answers)?;
         return Ok(ExitCode::from(EXIT_OK));
     }
 
@@ -1145,17 +1467,41 @@ fn run_connect(
         );
     }
 
+    let signs_in = chatgpt::signs_in(&name);
+    if signs_in && launch.flag("--url").is_some() {
+        return Err(RuneError::invalid_field(
+            "--url",
+            "a ChatGPT plan works at OpenAI's own address only",
+        ));
+    }
+    if launch.has_flag("--new-account") {
+        if !signs_in || output.json {
+            return Err(RuneError::invalid_field(
+                "--new-account",
+                "signs in to another ChatGPT account in the browser",
+            )
+            .with_hint("run `rune connect chatgpt --new-account` at a terminal"));
+        }
+        chatgpt::at_the_terminal(paths, settings, true)?;
+    }
     let parsed = config::parse_provider(&name);
     // The configured endpoint belongs to the provider that was configured, so
     // it is only reused when this connection is for that same provider.
     // Reusing it otherwise would point a second provider at the first one's
     // endpoint, which succeeds and then sends every request to the wrong host.
-    let configured =
-        provider_setup::inherited_endpoint(&settings.provider, settings.base_url.as_deref(), &name);
+    let configured = launch.flag("--url").map(str::to_owned).or_else(|| {
+        provider_setup::inherited_endpoint(&settings.provider, settings.base_url.as_deref(), &name)
+    });
+    let configured = if signs_in {
+        Some(chatgpt::api_url())
+    } else {
+        configured
+    };
     let base_url = match provider_setup::resolve_endpoint(&parsed, configured.as_deref()) {
         Ok(url) => url,
         // A name nobody knows is a mistake rather than a service to be asked
         // the address of: the preset for those has a name of its own.
+        Err(err) if launch.flag("--url").is_some() => return Err(err),
         Err(_) if rune_net::providers::lookup(&name).is_none() => {
             return Err(connect_flow::unknown_provider(&name));
         }
@@ -1163,16 +1509,30 @@ fn run_connect(
         // someone to ask, which is the difference between connecting a
         // self-hosted endpoint and being told to go and edit a file.
         Err(err) if output.json => return Err(err),
-        Err(_) => connect_flow::ask_endpoint(&name)?,
+        Err(_) => connect_flow::ask_endpoint(&name, answers)?,
     };
 
+    // A machine caller is asked nothing.
+    let settings = &connect_flow::agree_to_plain_http(
+        settings,
+        &name,
+        &base_url,
+        launch.has_flag("--plain-http"),
+        if output.json {
+            None
+        } else {
+            Some(&mut *answers)
+        },
+    )?;
+    let asked: Option<&mut dyn connect_flow::Answers> =
+        if output.json { None } else { Some(answers) };
     let connected = connect_flow::establish(
         paths,
         settings,
         &name,
         base_url,
         launch.model.as_deref(),
-        !output.json,
+        asked,
     )?;
     if output.json {
         let mut value = serde_json::json!({
@@ -1496,6 +1856,12 @@ fn run_session(
         Some("migrate") => return run_session_migrate(paths, launch, output),
         Some("fork") => return run_session_fork(paths, launch, workspace, output),
         Some("restore") => return run_session_restore(paths, launch, workspace, output),
+        Some("delete") => return run_session_delete(paths, launch, output),
+        Some("output") => {
+            let raw = launch.args.get(1).map_or("last", String::as_str);
+            let id = session_log::resolve_target(&cli::classify_resume(raw), paths, workspace)?;
+            return background::output(paths, &id, output.json);
+        }
         _ => {}
     }
 
@@ -1685,11 +2051,27 @@ fn run_session_restore(
     };
     let turn = launch
         .flag("--turn")
-        .ok_or_else(|| RuneError::missing_field("turn").with_hint("pass --turn <n>"))?
-        .parse::<u64>()
-        .ok()
-        .filter(|turn| *turn > 0)
-        .ok_or_else(|| RuneError::invalid_field("turn", "expected a positive turn number"))?;
+        .map(|raw| {
+            raw.parse::<u64>()
+                .ok()
+                .filter(|turn| *turn > 0)
+                .ok_or_else(|| RuneError::invalid_field("turn", "expected a positive turn number"))
+        })
+        .transpose()?;
+    let asked = match (turn, launch.flag("--checkpoint")) {
+        (Some(turn), None) => Ok(turn),
+        (None, Some(checkpoint)) => Err(checkpoint),
+        (Some(_), Some(_)) => {
+            return Err(RuneError::invalid_field(
+                "checkpoint",
+                "--turn and --checkpoint each name what to go back to; give one",
+            ));
+        }
+        (None, None) => {
+            return Err(RuneError::missing_field("turn")
+                .with_hint("pass --turn <n>, or --checkpoint <id> as a run printed it"));
+        }
+    };
     let dry_run = launch.has_flag("--dry-run");
     let force = launch.has_flag("--force");
     let log = rune_session::store::load_read_only(&paths.session_dir(&id))?;
@@ -1717,17 +2099,34 @@ fn run_session_restore(
         )
     })?;
     let mut timeline = Timeline::from_events(&events);
-    let start = timeline.before_turn(turn).ok_or_else(|| {
-        RuneError::new(
-            ErrorCode::NotFound,
-            format!("no checkpoint for turn {turn} in session {id}"),
-        )
-    })?;
-    let request = RestoreRequest {
-        turn,
-        target: start.tree,
-        direction: RestoreDirection::Turn,
+    let (request, place) = match asked {
+        Ok(turn) => {
+            let start = timeline.before_turn(turn).ok_or_else(|| {
+                RuneError::new(
+                    ErrorCode::NotFound,
+                    format!("no checkpoint for turn {turn} in session {id}"),
+                )
+            })?;
+            let request = RestoreRequest {
+                turn,
+                target: start.tree,
+                direction: RestoreDirection::Turn,
+                by_id: false,
+            };
+            (request, format!("before turn {turn}"))
+        }
+        Err(checkpoint) => {
+            let (turn, tree) = checkpoint::by_id(&events, checkpoint)?;
+            let request = RestoreRequest {
+                turn,
+                target: tree,
+                direction: RestoreDirection::Turn,
+                by_id: true,
+            };
+            (request, format!("checkpoint {checkpoint}"))
+        }
     };
+    let turn = request.turn;
     // The writer lock is taken before anything is written, so a session that is
     // still open elsewhere refuses the restore.
     let recorder = if dry_run {
@@ -1764,16 +2163,27 @@ fn run_session_restore(
         let listed: Vec<serde_json::Value> = changes
             .iter()
             .map(|change| {
-                serde_json::json!({
+                // What the restore does to the file, beside what the turn did.
+                let action = match change.kind {
+                    ChangeKind::Added => "delete",
+                    ChangeKind::Modified | ChangeKind::Deleted => "restore",
+                    ChangeKind::Kept => "keep",
+                };
+                let mut listed = serde_json::json!({
                     "path": change.path,
                     "kind": match change.kind {
                         ChangeKind::Added => "added",
                         ChangeKind::Modified => "modified",
                         ChangeKind::Deleted => "deleted",
+                        ChangeKind::Kept => "ignored",
                     },
                     "added": change.added,
                     "removed": change.removed,
-                })
+                });
+                if !refused {
+                    listed["action"] = action.into();
+                }
+                listed
             })
             .collect();
         let mut value = serde_json::json!({
@@ -1789,13 +2199,20 @@ fn run_session_restore(
         let heading = if refused {
             "these files changed outside this session since the last checkpoint:".to_owned()
         } else if dry_run {
-            format!("undo preview: restoring to before turn {turn} would change")
+            format!("undo preview: going back to {place} would")
         } else {
-            format!("restored the workspace to before turn {turn}")
+            format!("restored the workspace to {place}")
         };
         println!("{heading}");
         for change in changes {
-            println!("{}", change.line());
+            println!(
+                "{}",
+                if refused {
+                    change.line()
+                } else {
+                    change.undo_line(!dry_run)
+                }
+            );
         }
         if refused {
             println!("run this command again with --force to restore anyway");
@@ -1856,7 +2273,12 @@ fn run_session_fork(
 }
 
 /// Reports token usage over a period or exports the retained ledger as JSONL.
-fn run_usage(paths: &Paths, launch: &Launch, output: &OutputFlags) -> Result<ExitCode> {
+fn run_usage(
+    settings: &Settings,
+    paths: &Paths,
+    launch: &Launch,
+    output: &OutputFlags,
+) -> Result<ExitCode> {
     if launch.args.first().map(String::as_str) == Some("export") {
         if launch.args.len() != 1 {
             return Err(RuneError::invalid_field(
@@ -1888,7 +2310,8 @@ fn run_usage(paths: &Paths, launch: &Launch, output: &OutputFlags) -> Result<Exi
     )?;
 
     let ledger = Ledger::from_paths(paths);
-    let read = ledger.read()?;
+    let mut read = ledger.read()?;
+    spend::price_records(&mut read.records, settings, paths);
     let summary = summarize(&read.records, period, now_ms());
 
     if output.json {
@@ -2010,16 +2433,33 @@ fn run_projects(
             approve_project_rules(paths, &canonical, &project, launch, output)?;
             // The servers are approved as defined now; a changed definition
             // needs this command again before it starts.
+            let servers = mcp::project_entries(&canonical, &project)?;
+            if !output.json {
+                for line in project_trust::held_servers(paths, &canonical, &servers)? {
+                    println!("{line}");
+                }
+            }
             let mut approvals = project_trust::load(paths)?;
             approvals.approve_servers(
                 &canonical,
                 mcp::project_server_digests(&canonical, &project)?,
             );
+            // So are the tools and the agent profiles, which are shown first.
+            let brought = project_trust::brought(&canonical);
+            if !output.json {
+                for line in project_trust::Files::load(paths, &canonical)?.held_lines(&brought) {
+                    println!("{line}");
+                }
+            }
+            approvals.approve_files(&canonical, &brought);
             approvals.save(paths)?;
         }
         "reject" => {
             store.reject(&canonical);
             store.save(&paths.trust_file())?;
+            let mut approvals = project_trust::load(paths)?;
+            approvals.reset(&canonical);
+            approvals.save(paths)?;
             if !output.json {
                 println!("refused {shown}");
             }
@@ -2059,6 +2499,8 @@ fn run_projects(
         }
         print_project_hooks(paths, &canonical, &project_hooks)?;
         print_project_rules(paths, &canonical, &project)?;
+        print_project_servers(paths, &canonical, &project)?;
+        print_project_files(paths, &canonical)?;
         let known = store.entries();
         if known.is_empty() {
             println!("no workspaces have a recorded decision");
@@ -2116,6 +2558,50 @@ fn print_project_rules(paths: &Paths, workspace: &Utf8Path, project: &Settings) 
         println!("project allow rules: not approved");
         for rule in permissions::project_allow_rules(project) {
             println!("{}", project_rule_line(rule));
+        }
+    }
+    Ok(())
+}
+
+/// Prints whether the project's MCP servers are approved, listing those that
+/// are not.
+fn print_project_servers(paths: &Paths, workspace: &Utf8Path, project: &Settings) -> Result<()> {
+    let servers = match mcp::project_entries(workspace, project) {
+        Ok(servers) => servers,
+        Err(error) => {
+            println!("project MCP servers: none can be used, {}", error.message());
+            return Ok(());
+        }
+    };
+    if servers.is_empty() {
+        return Ok(());
+    }
+    let held = project_trust::held_servers(paths, workspace, &servers)?;
+    if held.is_empty() {
+        println!("project MCP servers: approved");
+    } else {
+        println!("project MCP servers: not approved");
+        for line in held {
+            println!("{line}");
+        }
+    }
+    Ok(())
+}
+
+/// Prints whether the project's tools and agent profiles are approved, listing
+/// the ones that are not. Prints nothing when it brings none.
+fn print_project_files(paths: &Paths, workspace: &Utf8Path) -> Result<()> {
+    let brought = project_trust::brought(workspace);
+    if brought.is_empty() {
+        return Ok(());
+    }
+    let held = project_trust::Files::load(paths, workspace)?.held_lines(&brought);
+    if held.is_empty() {
+        println!("project tools and agent profiles: nothing waits for approval");
+    } else {
+        println!("project tools and agent profiles: not approved");
+        for line in held {
+            println!("{line}");
         }
     }
     Ok(())
@@ -2238,7 +2724,7 @@ fn run_upgrade(settings: &Settings, launch: &Launch, output: &OutputFlags) -> Re
     }
     let Some(source) = launch.flag("--from") else {
         return Err(RuneError::missing_field("from")
-            .with_hint("name the artifact to install, as `--from <path>` or `--from <url>`"));
+            .with_hint("name the artifact to install, as `--from <path>`; `rune upgrade` alone downloads the latest release"));
     };
     let Some(checksum) = launch.flag("--checksum") else {
         return Err(RuneError::missing_field("checksum")
@@ -2351,13 +2837,18 @@ fn run_uninstall(paths: &Paths, launch: &Launch, output: &OutputFlags) -> Result
     if remove_state {
         install::check_removable_state(paths, rune_core::paths::home_directory().as_deref())?;
     }
-    let removed_binary = install::remove_binary(&target)?;
+    let removal = install::remove_binary(&target)?;
+    let removed_binary = removal != install::Removal::Absent;
     let removed_state = remove_state && install::remove_state(&paths.state_root)?;
 
     if output.json {
         let value = serde_json::json!({
             "binary": target,
             "removed_binary": removed_binary,
+            "left": match &removal {
+                install::Removal::Left(path) => Some(path),
+                _ => None,
+            },
             "removed_state": removed_state,
             "kept_state": !removed_state,
         });
@@ -2367,6 +2858,10 @@ fn run_uninstall(paths: &Paths, launch: &Launch, output: &OutputFlags) -> Result
             println!("removed {target}");
         } else {
             println!("no binary was installed at {target}");
+        }
+        if let install::Removal::Left(path) = &removal {
+            println!("Windows keeps the file of a program while it runs, so it is now {path}");
+            println!("delete that file yourself once this command has ended");
         }
         if removed_state {
             println!("removed state at {}", paths.state_root);
@@ -2464,15 +2959,45 @@ fn run_permissions(
             .map(|tool| (tool.as_str(), launch.args.get(1).map_or("", String::as_str)))
     };
     if let Some((tool, target)) = action {
+        let mode = settings.permission_mode;
+        let mut value = permissions::explain_json(&rules, settings, mode, tool, target);
+        // What no rule decides is settled by what the command does, which the
+        // rules do not say.
+        let open = mode == config::PermissionMode::Auto && value["outcome"] == "ask";
+        let foreseen = match tool {
+            _ if !open => None,
+            "shell" => {
+                let paths = Paths::from_process();
+                Some(auto_review::foresee(
+                    settings, &paths, &rules, workspace, target,
+                ))
+            }
+            _ if value["from_rule"] == false => auto_review::foresee_tool(tool),
+            _ => None,
+        };
         if output.json {
-            let value =
-                permissions::explain_json(&rules, settings, settings.permission_mode, tool, target);
+            if let Some(foreseen) = foreseen {
+                value["auto"] = serde_json::json!({
+                    "settled": foreseen.settled,
+                    "reason": foreseen.reason,
+                });
+            }
             println!("{}", serde_json::to_string_pretty(&value)?);
+        } else if let Some(foreseen) = &foreseen
+            && value["from_rule"] == false
+        {
+            println!(
+                "{tool} `{target}`: no rule decides it; in auto mode it {}",
+                foreseen.reason
+            );
         } else {
             println!(
                 "{}",
-                permissions::explain(&rules, settings, settings.permission_mode, tool, target)
+                permissions::explain(&rules, settings, mode, tool, target)
             );
+            if let Some(foreseen) = foreseen {
+                println!("in auto mode it {}", foreseen.reason);
+            }
         }
         return Ok(ExitCode::from(EXIT_OK));
     }
@@ -2482,6 +3007,74 @@ fn run_permissions(
         println!("{}", serde_json::to_string_pretty(&value)?);
     } else {
         println!("{}", permissions::render(&rules, settings.permission_mode));
+    }
+    Ok(ExitCode::from(EXIT_OK))
+}
+
+/// Removes a saved session with its checkpoints, unless this is a dry run, and
+/// returns how many bytes it held.
+fn remove_session(paths: &Paths, summary: &session_log::Summary, dry_run: bool) -> Result<u64> {
+    let size = directory_size(&summary.dir);
+    if !dry_run {
+        std::fs::remove_dir_all(&summary.dir)?;
+        if let Some(workspace) = &summary.workspace {
+            let _ = checkpoint::remove_session(paths, Utf8Path::new(workspace), &summary.id);
+        }
+    }
+    Ok(size)
+}
+
+/// Says which session was removed, or would be.
+fn removal_line(summary: &session_log::Summary, dry_run: bool) -> String {
+    format!(
+        "{} {}  {}  {}",
+        if dry_run { "would remove" } else { "removed" },
+        summary.id,
+        summary.title.as_deref().unwrap_or("untitled"),
+        summary.updated_at.as_deref().unwrap_or("-"),
+    )
+}
+
+/// Runs `session delete`: removes the one session named by its identifier.
+///
+/// `last` is not taken, because a session that ended a moment ago changes what
+/// it means.
+fn run_session_delete(paths: &Paths, launch: &Launch, output: &OutputFlags) -> Result<ExitCode> {
+    let raw = launch
+        .flag("--id")
+        .or_else(|| launch.args.get(1).map(String::as_str))
+        .ok_or_else(|| {
+            RuneError::missing_field("session")
+                .with_hint("name the session to delete; `rune sessions` lists them")
+        })?;
+    if raw == "last" {
+        return Err(
+            RuneError::invalid_field("session", "a session is deleted by its identifier")
+                .with_hint("`rune sessions` lists them"),
+        );
+    }
+    let id: rune_core::id::SessionId = raw.parse()?;
+    let summary = session_log::list_scoped(paths, None)
+        .into_iter()
+        .find(|summary| summary.id == id.as_str())
+        .ok_or_else(|| {
+            RuneError::new(ErrorCode::NotFound, format!("there is no session {id}"))
+                .with_hint("`rune sessions --all` lists every saved session")
+        })?;
+    // A session that is still open somewhere is refused.
+    drop(rune_session::store::SessionStore::open_with_deadline(
+        &summary.dir,
+        0,
+    )?);
+    let dry_run = launch.has_flag("--dry-run");
+    let bytes = remove_session(paths, &summary, dry_run)?;
+    if output.json {
+        println!(
+            "{}",
+            serde_json::json!({ "removed": [summary.id], "bytes": bytes, "dry_run": dry_run })
+        );
+    } else {
+        println!("{}", removal_line(&summary, dry_run));
     }
     Ok(ExitCode::from(EXIT_OK))
 }
@@ -2545,21 +3138,8 @@ fn run_prune(paths: &Paths, launch: &Launch, output: &OutputFlags) -> Result<Exi
             Ok(store) => drop(store),
             Err(_) => continue,
         }
-        let size = directory_size(&summary.dir);
-        if !dry_run {
-            std::fs::remove_dir_all(&summary.dir)?;
-            if let Some(workspace) = &summary.workspace {
-                let _ = checkpoint::remove_session(paths, Utf8Path::new(workspace), &summary.id);
-            }
-        }
-        bytes = bytes.saturating_add(size);
-        lines.push(format!(
-            "{} {}  {}  {}",
-            if dry_run { "would remove" } else { "removed" },
-            summary.id,
-            summary.title.as_deref().unwrap_or("untitled"),
-            summary.updated_at.as_deref().unwrap_or("-"),
-        ));
+        bytes = bytes.saturating_add(remove_session(paths, summary, dry_run)?);
+        lines.push(removal_line(summary, dry_run));
         removed.push(summary.id.clone());
     }
     if output.json {
@@ -2611,11 +3191,22 @@ fn run_sessions(
     workspace: &Utf8Path,
     output: &OutputFlags,
 ) -> Result<ExitCode> {
+    no_words(
+        launch,
+        "`rune sessions` lists them, `stop <id>` ends one that runs, and `prune` deletes old ones",
+    )?;
     let limit = match launch.flag("--limit") {
-        Some(raw) => raw.parse::<usize>().map_err(|_| {
-            RuneError::invalid_field("limit", format!("`{raw}` is not a number"))
-                .with_hint("pass a count between 1 and 100")
-        })?,
+        Some(raw) => raw
+            .parse::<usize>()
+            .ok()
+            .filter(|limit| (1..=session_log::MAX_PAGE).contains(limit))
+            .ok_or_else(|| {
+                RuneError::invalid_field(
+                    "limit",
+                    format!("`{raw}` is not a count from 1 to {}", session_log::MAX_PAGE),
+                )
+                .with_hint("`next` in the output continues a longer list with --cursor")
+            })?,
         None => session_log::DEFAULT_PAGE,
     };
     let cursor = launch.flag("--cursor");
@@ -2629,18 +3220,7 @@ fn run_sessions(
     };
     let hits = query.map(|query| session_log::search_hits(&page.rows, query));
     let rows = &page.rows;
-    let entries: Vec<serde_json::Value> = rows
-        .iter()
-        .map(|row| {
-            serde_json::json!({
-                "id": row.id,
-                "turns": row.turns,
-                "events": row.events,
-                "updated_at": row.updated_at,
-                "title": row.title,
-            })
-        })
-        .collect();
+    let entries: Vec<serde_json::Value> = rows.iter().map(overview::json).collect();
     if output.json {
         let mut value = serde_json::json!({ "sessions": entries, "next": page.next });
         if let Some((hits, _)) = &hits {
@@ -2664,9 +3244,20 @@ fn run_sessions(
             println!("\nmore sessions: run again with --cursor {next}");
         }
     } else {
-        println!("{}", session_log::render_listing(rows));
+        let width = rune_term::shell::terminal_size()
+            .filter(|_| std::io::IsTerminal::is_terminal(&std::io::stdout()))
+            .map(|(cols, _)| usize::from(cols));
+        println!(
+            "{}",
+            overview::render(rows, scope.is_none(), width, overview::now_ms())
+        );
         if let Some(next) = &page.next {
             println!("\nmore sessions: run again with --cursor {next}");
+        }
+        if let Some(line) = scope
+            .and_then(|here| overview::elsewhere_line(overview::waiting_elsewhere(paths, here)))
+        {
+            println!("\n{line}: rune sessions --all");
         }
     }
     Ok(ExitCode::from(EXIT_OK))
@@ -2687,8 +3278,9 @@ fn run_acp(
     // the editor reconnects.
     if launch.has_flag("--login") {
         settings.require_valid_user_config()?;
-        let entry = connect_flow::choose_provider()?;
-        connect_flow::run(paths, settings, entry)?;
+        let answers = &mut connect_flow::StandardInput;
+        let entry = connect_flow::choose_provider(answers)?;
+        connect_flow::run(paths, settings, entry, answers)?;
         return Ok(ExitCode::from(EXIT_OK));
     }
     // A broken configuration or a setting the dialect cannot honour fails
@@ -2697,103 +3289,52 @@ fn run_acp(
     provider_setup::validate_controls(settings)?;
     // With no model, endpoint or key the connection is still answered, so an
     // editor that started Rune can offer the login instead of seeing it exit.
-    let endpoint = match settings
+    let built = settings
         .require_model()
-        .and_then(|()| provider_setup::configured_endpoint(settings, paths))
-    {
-        Ok(endpoint) => endpoint,
-        Err(error) => {
-            eprintln!(
-                "rune: {}; answering until a provider is connected",
-                error.message()
-            );
-            let input = std::io::BufReader::new(std::io::stdin());
-            rune_acp::unconfigured::serve(input, std::io::stdout(), error.message())?;
-            return Ok(ExitCode::from(EXIT_OK));
-        }
-    };
-
-    let dialect = match settings.provider.dialect() {
-        "anthropic" => rune_acp::Dialect::Anthropic,
-        "responses" => rune_acp::Dialect::Responses,
-        "gemini" => rune_acp::Dialect::Gemini,
-        _ => rune_acp::Dialect::ChatCompletions,
-    };
-
-    let mut registry = rune_tools::inventory::builtin_with_vision(
-        &rune_tools::workspace::FileLimits::from_budget(&settings.limits),
-        &settings.limits,
-        &paths.managed_skills_dir(),
-        web_client::backends(settings),
-        std::sync::Arc::new(rune_tools::ask_user::Unavailable),
-        std::sync::Arc::new(rune_tools::skill::Empty),
-        vision_client::backend(settings, paths, None)?,
-    )?;
-    rune_tools::inventory::tailor(
-        &mut registry,
-        &rune_tools::inventory::Tailoring {
-            workspace,
-            interactive: true,
-            edit_tool: rune_net::compat::edit_tool(settings.edit_tool, &settings.model),
-        },
-    );
-    // Standard output carries the protocol, so what loading left to say goes
-    // to standard error.
-    let mut command_tools = command_tools::load(settings, paths, workspace);
-    command_tools.register(
-        &mut registry,
-        &rune_tools::workspace::FileLimits::from_budget(&settings.limits),
-    );
-    for notice in command_tools.notices() {
-        eprintln!("rune: warning: {notice}");
+        .and_then(|()| provider_setup::configured_endpoint(settings, paths));
+    if let Err(error) = built {
+        eprintln!(
+            "rune: {}; answering until a provider is connected",
+            error.message()
+        );
+        let input = std::io::BufReader::new(std::io::stdin());
+        rune_acp::unconfigured::serve(input, std::io::stdout(), error.message())?;
+        return Ok(ExitCode::from(EXIT_OK));
     }
 
-    let mut rule_settings = settings.clone();
-    rule_settings.read_only_tools = command_tools.read_only_names();
-    // Checked once here, so a bad rule stops the server instead of a turn.
-    permissions::validated(&rule_settings)?;
-
-    let log_file = launch.flag("--log-file").map(Utf8PathBuf::from);
-
-    let config = rune_acp::ServerConfig {
-        paths: paths.clone(),
-        workspace: workspace.to_owned(),
-        endpoint,
-        dialect,
-        model: settings.model.clone(),
-        instructions: String::new(),
-        instruction_loader: Some(rune_context::prompt::instructions_for),
-        registry,
-        rules: std::sync::Arc::new(move |mode| {
-            let mut settings = rule_settings.clone();
-            settings.permission_mode = mode;
-            permissions::rules_for(&settings, &rune_policy::rules::RuleSet::new())
-        }),
-        mode: settings.permission_mode,
-        effort: settings.effort,
-        limits: settings.limits.clone(),
-        log_file,
-        context_window: rune_net::catalog::DEFAULT_CONTEXT_WINDOW,
-        models: Some(std::sync::Arc::new(acp_models::ConfiguredModels::new(
-            settings, paths,
-        ))),
-        requests: rune_acp::models::RequestSettings {
-            provider_order: settings.provider_order.clone(),
-            provider_strict: settings.provider_strict,
-            fast_mode: settings.fast_mode,
-            temperature: settings.temperature,
-            head_timeout_ms: provider_setup::provider_head_timeout_ms(settings),
-            compaction_model: settings.compaction_model.clone(),
-        },
-        additional_roots: settings.additional_directories.clone(),
-        environment: provider_setup::command_environment(settings),
-        network: settings.shell_network,
-        allow_unsandboxed: settings.allow_unsandboxed,
-        cache_roots: sandbox::cache_paths(settings),
+    let mut config = editor::configure(settings, paths, workspace, &editor::Start::Connection)?;
+    config.log_file = launch.flag("--log-file").map(Utf8PathBuf::from);
+    // Each session has the settings of its own folder, flags included, which
+    // need not be the folder the editor started this process in.
+    let load: editor::Load = {
+        let (launch, paths) = (launch.clone(), paths.clone());
+        std::sync::Arc::new(move |workspace, chosen| {
+            let settings = if let Some(chosen) = chosen {
+                settings_for(&launch, &paths, workspace, chosen)?
+            } else {
+                let mut settings =
+                    load_settings(&paths, workspace, &EnvironmentOverrides::from_process())?;
+                apply_flags(&launch, &paths, workspace, &mut settings)?;
+                settings
+            };
+            settings.require_valid_user_config()?;
+            Ok(settings)
+        })
     };
+    config.session_setup = Some({
+        let paths = paths.clone();
+        std::sync::Arc::new(move |workspace, provider| {
+            editor::open(&load, &paths, workspace, provider)
+        })
+    });
 
     let server = std::sync::Arc::new(rune_acp::Server::new(config, std::io::stdout())?);
     let input = std::io::BufReader::new(std::io::stdin());
+    // An editor that is ended ends this process with a signal.
+    let _signals = shutdown::Shutdown::install(|| {
+        rune_exec::session::end_all();
+        std::process::exit(143);
+    })?;
     server.run(input)?;
     Ok(ExitCode::from(EXIT_OK))
 }
@@ -2836,7 +3377,11 @@ fn run_status(
 }
 
 /// Runs `limits`.
-fn run_limits(settings: &Settings, output: &OutputFlags) -> Result<ExitCode> {
+fn run_limits(settings: &Settings, launch: &Launch, output: &OutputFlags) -> Result<ExitCode> {
+    no_words(
+        launch,
+        "limits are set in the `[limits]` table of the user configuration",
+    )?;
     if output.json {
         let value = diagnostics::limits_json(settings);
         println!(
@@ -2907,7 +3452,11 @@ fn run_config_action(
                 ));
             }
             if action == "set" {
-                let line = config_edit::set(&user, key, argument(2, "value")?)?;
+                let value = argument(2, "value")?;
+                if key == "theme" {
+                    session::check_theme(value, paths)?;
+                }
+                let line = config_edit::set(&user, key, value)?;
                 println!("set {line} in {user}");
             } else {
                 config_edit::unset(&user, key)?;
@@ -3043,6 +3592,7 @@ fn run_prompt(settings: &Settings, launch: &Launch, output: &OutputFlags) -> Res
     if launch.has_flag("--show") {
         let workspace = current_workspace()?;
         let tools = session::advertised_tools(settings, &paths, &workspace)?;
+        let refusals = permissions::refusals(settings);
         let text = rune_context::prompt::instructions_with(
             &workspace,
             &paths.config_root,
@@ -3057,6 +3607,8 @@ fn run_prompt(settings: &Settings, launch: &Launch, output: &OutputFlags) -> Res
                         .prompt_overlay,
                 ),
                 overlay_switch: settings.experiments.overlay,
+                without_instruction_files: !settings.context,
+                refusals: refusals.as_deref(),
             },
         );
         print!("{text}");
@@ -3204,7 +3756,10 @@ fn run_workspace_edit(
                 );
             };
             let resolved = resolve_directory(raw)?;
-            if directories.contains(&resolved) {
+            if directories
+                .iter()
+                .any(|entry| same_directory(entry, &resolved))
+            {
                 // Adding what is already there is not an error; reporting it as
                 // one would make a repeated command look broken.
                 if !output.json {
@@ -3231,7 +3786,7 @@ fn run_workspace_edit(
                 );
             };
             let before = directories.len();
-            directories.retain(|entry| entry != raw);
+            directories.retain(|entry| !same_directory(entry, raw));
             if directories.len() == before {
                 return Err(
                     RuneError::new(ErrorCode::NotFound, format!("`{raw}` is not listed"))
@@ -3286,7 +3841,14 @@ fn resolve_directory(raw: &str) -> Result<String> {
             format!("`{absolute}` could not be resolved: {err}"),
         )
     })?;
-    Ok(canonical.to_string())
+    Ok(rune_core::paths::display_path(canonical.as_str()))
+}
+
+/// Whether two entries name one directory. One an earlier version wrote may have
+/// the long form Windows gives a resolved path.
+fn same_directory(one: &str, other: &str) -> bool {
+    use rune_core::paths::display_path;
+    display_path(one) == display_path(other)
 }
 
 /// Expands a leading tilde to the home directory.
@@ -3441,7 +4003,7 @@ mod tests {
         // Nothing to compare against is not an error; it is nothing to review.
         let dir = tempfile::tempdir().expect("temp");
         let root = Utf8Path::from_path(dir.path()).expect("utf8");
-        let changes = pending_changes(root).expect("read");
+        let changes = pending_changes(root, &mut 0).expect("read");
         assert!(changes.trim().is_empty(), "{changes}");
     }
 
@@ -3468,7 +4030,7 @@ mod tests {
         std::fs::write(root.join("tracked.txt"), "first\nsecond\n").expect("write");
         std::fs::write(root.join("untracked.txt"), "new\n").expect("write");
 
-        let changes = pending_changes(root).expect("read");
+        let changes = pending_changes(root, &mut 0).expect("read");
         assert!(changes.contains("+second"), "{changes}");
         assert!(changes.contains("untracked.txt"), "{changes}");
     }
@@ -3480,7 +4042,7 @@ mod tests {
         setup_review_git(root, &["init", "-q", "."]);
         // `diff HEAD` fails without a commit, and reporting failure would make
         // a fresh repository look broken.
-        let changes = pending_changes(root).expect("read");
+        let changes = pending_changes(root, &mut 0).expect("read");
         assert!(changes.trim().is_empty(), "{changes}");
     }
 
@@ -3604,9 +4166,11 @@ exit 1
         let raw = child.join("..");
         let resolved = resolve_directory(raw.to_str().expect("utf8")).expect("resolved");
         assert!(Utf8PathBuf::from(&resolved).is_absolute(), "{resolved}");
+        let canonical = dir.path().canonicalize().expect("canonical directory");
         assert_eq!(
-            std::path::Path::new(&resolved),
-            dir.path().canonicalize().expect("canonical directory")
+            resolved,
+            rune_core::paths::display_path(canonical.to_str().expect("utf8")),
+            "without the prefix Windows puts before it"
         );
     }
 

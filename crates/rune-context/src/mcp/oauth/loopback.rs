@@ -201,55 +201,19 @@ impl LoopbackAuthorization {
     }
 
     fn read_callback(&self, stream: &mut TcpStream) -> Result<BTreeMap<String, String>> {
-        let mut bytes = Vec::new();
-        // Read only a bounded header. Refresh the socket timeout against the
-        // absolute deadline so a trickling sender cannot keep the flow alive.
-        while !bytes.ends_with(b"\r\n\r\n") {
-            if bytes.len() >= MAX_CALLBACK_BYTES {
-                return Err(oauth_error("callback", "OAuth callback is too large"));
-            }
-            stream
-                .set_read_timeout(Some(remaining(self.deadline)?))
-                .map_err(|_| callback_io())?;
-            let mut byte = [0];
-            stream.read_exact(&mut byte).map_err(|_| callback_io())?;
-            bytes.push(byte[0]);
-        }
-        let header = std::str::from_utf8(&bytes).map_err(|_| callback_io())?;
-        let mut lines = header.split("\r\n");
-        let mut request = lines.next().unwrap_or_default().split_whitespace();
-        if request.next() != Some("GET") {
-            return Err(oauth_error("callback", "OAuth callback requires GET"));
-        }
-        let target = request.next().ok_or_else(callback_io)?;
-        if request.next() != Some("HTTP/1.1") || request.next().is_some() {
-            return Err(callback_io());
-        }
-        let uri: Uri = target.parse().map_err(|_| callback_io())?;
-        if uri.scheme().is_some() || uri.authority().is_some() || uri.path() != CALLBACK_PATH {
+        let host = self
+            .redirect_uri
+            .strip_prefix("http://")
+            .and_then(|rest| rest.split('/').next())
+            .ok_or_else(callback_io)?;
+        let (path, parameters) = read_request(stream, host, MAX_CALLBACK_BYTES, self.deadline)?;
+        if path != CALLBACK_PATH {
             return Err(oauth_error(
                 "callback",
                 "OAuth callback has an unexpected target",
             ));
         }
-        let expected_host = self
-            .redirect_uri
-            .strip_prefix("http://")
-            .and_then(|v| v.split_once('/'))
-            .map(|(host, _)| host)
-            .ok_or_else(callback_io)?;
-        let hosts = lines
-            .filter_map(|line| line.split_once(':'))
-            .filter(|(key, _)| key.eq_ignore_ascii_case("host"))
-            .map(|(_, value)| value.trim())
-            .collect::<Vec<_>>();
-        if hosts.as_slice() != [expected_host] {
-            return Err(oauth_error(
-                "callback",
-                "OAuth callback host does not match the listener",
-            ));
-        }
-        parse_form(uri.query().unwrap_or_default())
+        Ok(parameters)
     }
 
     fn exchange(&self, code: &str) -> Result<OAuthTokens> {
@@ -291,6 +255,68 @@ impl LoopbackAuthorization {
         tokens.validate()?;
         Ok(tokens)
     }
+}
+
+/// Reads one request to a sign-in's own listener and returns its path and
+/// parameters.
+///
+/// Only a GET addressed to `host`, the listener's own address, is taken: a page
+/// open in the browser can send requests here too. At most `most` bytes are read,
+/// and the time is bounded also for a sender that trickles.
+///
+/// # Errors
+///
+/// Fails for every other request, without repeating what it said.
+pub fn read_request(
+    stream: &mut TcpStream,
+    host: &str,
+    most: usize,
+    deadline: Instant,
+) -> Result<(String, BTreeMap<String, String>)> {
+    let mut bytes = Vec::new();
+    // Read only a bounded header. Refresh the socket timeout against the
+    // absolute deadline so a trickling sender cannot keep the flow alive.
+    while !bytes.ends_with(b"\r\n\r\n") {
+        if bytes.len() >= most {
+            return Err(oauth_error("callback", "OAuth callback is too large"));
+        }
+        stream
+            .set_read_timeout(Some(remaining(deadline)?))
+            .map_err(|_| callback_io())?;
+        let mut byte = [0];
+        stream.read_exact(&mut byte).map_err(|_| callback_io())?;
+        bytes.push(byte[0]);
+    }
+    let header = std::str::from_utf8(&bytes).map_err(|_| callback_io())?;
+    let mut lines = header.split("\r\n");
+    let mut request = lines.next().unwrap_or_default().split_whitespace();
+    if request.next() != Some("GET") {
+        return Err(oauth_error("callback", "OAuth callback requires GET"));
+    }
+    let target = request.next().ok_or_else(callback_io)?;
+    if request.next() != Some("HTTP/1.1") || request.next().is_some() {
+        return Err(callback_io());
+    }
+    let uri: Uri = target.parse().map_err(|_| callback_io())?;
+    if uri.scheme().is_some() || uri.authority().is_some() {
+        return Err(oauth_error(
+            "callback",
+            "OAuth callback has an unexpected target",
+        ));
+    }
+    let hosts = lines
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(key, _)| key.eq_ignore_ascii_case("host"))
+        .map(|(_, value)| value.trim())
+        .collect::<Vec<_>>();
+    if hosts.as_slice() != [host] {
+        return Err(oauth_error(
+            "callback",
+            "OAuth callback host does not match the listener",
+        ));
+    }
+    let parameters = parse_form(uri.query().unwrap_or_default())?;
+    Ok((uri.path().to_owned(), parameters))
 }
 
 /// Tokens are deliberately not serializable through the public API and have a
@@ -593,13 +619,15 @@ fn respond(stream: &mut TcpStream, success: bool) {
         "HTTP/1.1 {status}\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
     );
 }
-fn random_secret() -> Result<String> {
+/// A fresh random value for one sign-in, 256 bits in base64url.
+pub fn random_secret() -> Result<String> {
     let mut bytes = [0; 32];
     getrandom::getrandom(&mut bytes)
         .map_err(|_| oauth_error("entropy", "OS entropy unavailable for OAuth"))?;
     Ok(base64url(&bytes))
 }
-fn challenge(verifier: &str) -> String {
+/// The S256 challenge of a PKCE verifier.
+pub fn challenge(verifier: &str) -> String {
     base64url(&Sha256::digest(verifier.as_bytes()).into())
 }
 fn base64url(bytes: &[u8; 32]) -> String {
@@ -620,7 +648,8 @@ fn base64url(bytes: &[u8; 32]) -> String {
     }
     out
 }
-fn encode(value: &str) -> String {
+/// Encodes one value for a query or a form.
+pub fn encode(value: &str) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
     for byte in value.bytes() {

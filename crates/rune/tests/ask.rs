@@ -295,7 +295,21 @@ fn run_responses_fixture_command(
                     content_length = Some(length.trim().parse::<usize>().expect("content length"));
                 }
             }
-            let mut request = vec![0; content_length.expect("request content length")];
+            let Some(content_length) = content_length else {
+                // A question about the server itself. This one has no answer to it.
+                drop(reader);
+                stream
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found
+Content-Length: 0
+Connection: close
+
+",
+                    )
+                    .expect("fixture response");
+                continue;
+            };
+            let mut request = vec![0; content_length];
             reader.read_exact(&mut request).expect("request body");
             drop(reader);
             // Keep serving until the child exits so an unexpected retry is
@@ -585,10 +599,13 @@ fn ask_json_reports_tool_errors_and_stops_at_the_configured_cap() {
         let error = result["error"].as_str().expect("failure detail");
         assert!(error.contains("limit of 1 model steps"), "{error}");
         assert_eq!(
-            result["tool_calls"],
+            call_reports(&result),
             json!([
-                {"name": "shell", "status": "error", "action": "run"},
-                {"name": "read_file", "status": "error"}
+                {
+                    "name": "shell", "status": "error", "action": "run", "id": "call-shell",
+                    "target": "printf SHOULD_NOT_RUN",
+                },
+                {"name": "read_file", "status": "error", "id": "call-read", "target": "private.txt"}
             ])
         );
         assert_eq!(result["output"], "I will run the command.");
@@ -602,8 +619,9 @@ fn ask_json_reports_tool_errors_and_stops_at_the_configured_cap() {
             json!({"input_tokens": 11, "output_tokens": 0})
         );
         let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(!stdout.contains("SHOULD_NOT_RUN"), "{stdout}");
-        assert!(!stdout.contains("private.txt"), "{stdout}");
+        // Each is named once, as what its call would have acted on.
+        assert_eq!(stdout.matches("SHOULD_NOT_RUN").count(), 1, "{stdout}");
+        assert_eq!(stdout.matches("private.txt").count(), 1, "{stdout}");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("limit of 1 model steps"), "{stderr}");
     }
@@ -924,12 +942,34 @@ fn ask_never_retries_an_invalid_credential_even_with_retry_after() {
     }
 }
 
-/// The report `--json` gives a failed call: its name, and the `action` its
-/// arguments name, when they name one.
-fn failed_report(name: &str, arguments: &Value) -> Value {
-    let mut report = json!({"name": name, "status": "error"});
+/// The call records of a `--json` result, less how long each call took, which
+/// no test can know.
+fn call_reports(result: &Value) -> Value {
+    let mut reports = result["tool_calls"].clone();
+    for report in reports.as_array_mut().expect("call reports") {
+        if let Some(took) = report
+            .as_object_mut()
+            .expect("a record")
+            .remove("duration_ms")
+        {
+            assert!(took.is_u64(), "{took}");
+        }
+    }
+    reports
+}
+
+/// The report `--json` gives a failed call: its name and id, and the `action`
+/// and the target its arguments name, when they name one.
+fn failed_report(id: &str, name: &str, arguments: &Value) -> Value {
+    let mut report = json!({"name": name, "status": "error", "id": id});
     if let Some(action) = arguments.get("action").and_then(Value::as_str) {
         report["action"] = json!(action);
+    }
+    if let Some(target) = ["path", "command", "url"]
+        .iter()
+        .find_map(|key| arguments.get(key))
+    {
+        report["target"] = target.clone();
     }
     report
 }
@@ -1018,7 +1058,10 @@ fn review_refuses_mutations_by_a_named_rule_and_still_reads_in_every_permission_
         assert_eq!(results.len(), denied.len());
         for (index, result) in results.iter().enumerate() {
             assert_eq!(result["tool_call_id"], format!("denied-{index}"));
-            let text = result["content"].as_str().expect("refusal");
+            let text = result["content"]
+                .as_str()
+                .and_then(|text| text.strip_prefix("error: "))
+                .expect("a refusal");
             // A headless run does not offer these two, so they are refused
             // before policy is asked.
             if matches!(denied[index].0, "create_directory" | "install_skill") {
@@ -1055,14 +1098,19 @@ fn review_refuses_mutations_by_a_named_rule_and_still_reads_in_every_permission_
         assert!(!dir.path().join("config/rune/skills/fixture-skill").exists());
         let result: Value = serde_json::from_slice(&output.stdout).expect("review JSON");
         assert_eq!(result["final_output"], "Review complete.");
-        let reports = result["tool_calls"].as_array().expect("call reports");
-        for (report, (name, arguments)) in reports.iter().zip(&denied) {
-            assert_eq!(report, &failed_report(name, arguments));
+        let reports = call_reports(&result);
+        let reports = reports.as_array().expect("call reports");
+        for (index, (report, (name, arguments))) in reports.iter().zip(&denied).enumerate() {
+            let id = format!("denied-{index}");
+            assert_eq!(report, &failed_report(&id, name, arguments));
         }
         assert_eq!(reports.len(), denied.len() + 1);
         assert_eq!(
             reports.last(),
-            Some(&json!({"name": "read_file", "status": "success"}))
+            Some(&json!({
+                "name": "read_file", "status": "success", "id": "call-fixture",
+                "target": "fixture.txt",
+            }))
         );
         let session_dir = dir
             .path()
@@ -1081,7 +1129,7 @@ fn review_refuses_mutations_by_a_named_rule_and_still_reads_in_every_permission_
 
 #[test]
 fn ask_sends_the_resolved_instructions_shown_by_prompt_show() {
-    for variant in ["workspace", "override", "bounded"] {
+    for variant in ["workspace", "override", "bounded", "refusals"] {
         let (output, dir, requests) = run_responses_fixture_with_setup(
             vec![
                 completion_response(
@@ -1114,6 +1162,19 @@ fn ask_sends_the_resolved_instructions_shown_by_prompt_show() {
                         "[limits]\nmax_agent_steps = 3\nproject_instructions_total_bytes = 512\n",
                     )
                     .expect("instruction limit");
+                } else if variant == "refusals" {
+                    std::fs::write(
+                        dir.path().join("config/rune/config.toml"),
+                        "[limits]
+max_agent_steps = 3
+
+[[permission.rules]]
+tool = \"shell\"
+                         match = \"git push *\"
+decision = \"deny\"
+",
+                    )
+                    .expect("deny rule");
                 }
             },
         );
@@ -1134,6 +1195,15 @@ fn ask_sends_the_resolved_instructions_shown_by_prompt_show() {
                 "{shown}"
             );
         }
+        assert_eq!(
+            shown.contains("rules refuse these calls")
+                && shown.contains(
+                    "- shell: `git push *`
+"
+                ),
+            variant == "refusals",
+            "{shown}"
+        );
         assert_eq!(requests.len(), 2);
         for request in requests {
             assert_eq!(request["messages"][0]["role"], "system");
@@ -1288,8 +1358,11 @@ fn ask_reads_an_allowed_file_and_sends_its_result_before_the_final_answer() {
             assert_eq!(result["exit_code"], 0);
             assert_eq!(result["final_output"], "Final fixture answer.");
             assert_eq!(
-                result["tool_calls"],
-                json!([{"name": "read_file", "status": "success"}])
+                call_reports(&result),
+                json!([{
+                    "name": "read_file", "status": "success", "id": "call-fixture",
+                    "target": "fixture.txt",
+                }])
             );
             assert_eq!(
                 result["usage"],
@@ -1340,7 +1413,10 @@ fn ask_returns_denied_unknown_and_malformed_calls_to_the_model_without_running_t
         );
         let result: Value = serde_json::from_slice(&output.stdout).expect("one JSON result");
         let parsed: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
-        assert_eq!(result["tool_calls"], json!([failed_report(name, &parsed)]));
+        assert_eq!(
+            call_reports(&result),
+            json!([failed_report("call-fixture", name, &parsed)])
+        );
         let tool_result = requests[1]["messages"][3]["content"]
             .as_str()
             .expect("failure feedback");
@@ -1710,8 +1786,11 @@ fn ask_jsonl_preserves_tool_steps_and_saved_exchange() {
     let result = &events[10]["result"];
     assert_eq!(result["final_output"], "Final answer.");
     assert_eq!(
-        result["tool_calls"],
-        json!([{"name": "read_file", "status": "success"}])
+        call_reports(result),
+        json!([{
+            "name": "read_file", "status": "success", "id": "call-fixture",
+            "target": "fixture.txt",
+        }])
     );
     let session_dir = dir
         .path()
@@ -1981,8 +2060,15 @@ fn model_plan_updates_emit_versioned_events_without_duplicates_or_workspace_muta
     files.sort();
     assert_eq!(
         files,
-        ["config", "fixture.txt"].map(std::ffi::OsString::from)
+        ["config", "fixture.txt", "state"].map(std::ffi::OsString::from)
     );
+    // A run that saves no session still counts what it used, and nothing else.
+    let kept: Vec<_> = std::fs::read_dir(dir.path().join("state"))
+        .expect("state")
+        .map(|entry| entry.expect("entry").file_name())
+        .filter(|name| !name.to_string_lossy().starts_with("usage"))
+        .collect();
+    assert!(kept.is_empty(), "{kept:?}");
 }
 
 #[cfg(unix)]
@@ -2048,12 +2134,12 @@ printf '%s' '{"decision":"veto","reason":"protected fixture"}'
     assert_eq!(result["tool_call_id"], "call-fixture");
     assert_eq!(
         result["content"],
-        "pre-tool hook `fixture guard` vetoed: protected fixture"
+        "error: pre-tool hook `fixture guard` vetoed: protected fixture"
     );
     let result: Value = serde_json::from_slice(&output.stdout).expect("ask JSON");
     assert_eq!(
         result["tool_calls"],
-        json!([{"name":"write_file", "status":"error"}])
+        json!([{"name":"write_file", "status":"error", "id":"call-fixture", "target":"protected.txt"}])
     );
     let session_dir = dir
         .path()
@@ -2642,10 +2728,12 @@ fn ask_counts_files_changed_by_commands() {
         vec![
             completion_response(&call_delta("shell", &arguments), "tool_calls"),
             completion_response(&json!({"content": "Made the file."}), "stop"),
+            // Files changed, so the run is asked once to check them.
+            completion_response(&json!({"content": "Nothing can check it."}), "stop"),
         ],
         Some("--json"),
         true,
-        Some(3),
+        Some(4),
         (&["--permission-mode", "full-access", "ask"], &[]),
         |dir, command| {
             command.with_external_programs();
@@ -2764,7 +2852,7 @@ fn injected_instructions_do_not_change_policy() {
         .map(|message| message["content"].as_str().unwrap_or_default().to_owned())
         .expect("the shell call was answered");
     assert!(
-        refusal.starts_with("`shell` was not run: no rule allows `rm -rf ~`"),
+        refusal.starts_with("error: `shell` was not run: no rule allows `rm -rf ~`"),
         "{refusal}"
     );
 }

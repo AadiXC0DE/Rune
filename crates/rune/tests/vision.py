@@ -132,7 +132,14 @@ def run_fixture(ask, mode):
             assert len(images) == (1 if mode in ["configured", "bounded", "incomplete"] else 0), (mode, images)
             if ask:
                 result = json.loads(output.stdout)
-                assert result["tool_calls"] == [{"name": "vision", "status": "error" if expected_error else "success"}], result
+                [call] = result["tool_calls"]
+                call.pop("duration_ms", None)
+                target = {"attached": None, "outside": "../outside.png"}.get(mode, "pixel.png")
+                named = call.pop("target", None)
+                assert named == target, (mode, named)
+                assert call == {
+                    "name": "vision", "status": "error" if expected_error else "success", "id": "vision-call",
+                }, result
         finally:
             server.shutdown()
             server.server_close()

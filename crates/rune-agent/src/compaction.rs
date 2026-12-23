@@ -34,6 +34,50 @@ use crate::turn::{self, Event, Host};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Window(pub u64);
 
+/// The window a server of the user's own loaded the model with.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ServedWindow {
+    /// The kind of server.
+    pub server: rune_net::served::Server,
+    /// The window in tokens, no larger than the one the user configured.
+    pub tokens: u64,
+}
+
+impl ServedWindow {
+    /// The window to compact against.
+    ///
+    /// The size of a request is an estimate and can be a tenth short of what
+    /// the server counts. A server that refuses a prompt which is too long says
+    /// so, and the turn recovers. One that cuts it says nothing, so there the
+    /// tenth is kept free.
+    #[must_use]
+    pub const fn to_fit(&self) -> Window {
+        if self.server.cuts_silently() {
+            Window(self.tokens.saturating_sub(self.tokens / 10))
+        } else {
+            Window(self.tokens)
+        }
+    }
+
+    /// Names the window a request did not fit, when that is what `err` is, and
+    /// how to get a longer one.
+    #[must_use]
+    pub fn explain(&self, err: RuneError) -> RuneError {
+        if err.code() != ErrorCode::TooLarge {
+            return err;
+        }
+        RuneError::new(
+            ErrorCode::TooLarge,
+            format!(
+                "the request does not fit the {}-token window {} loaded the model with",
+                self.tokens,
+                self.server.label()
+            ),
+        )
+        .with_hint(self.server.how_to_raise())
+    }
+}
+
 /// Keeps the turns a compaction removes, so they can be read back later.
 pub trait Archive {
     /// Stores `removed` before the summary replaces them.
@@ -200,7 +244,7 @@ fn summarize_and_apply(
         let second = match summarize(host, client, &limits, &mut request_plan, cancelled) {
             Ok(second) => second,
             Err(err) => {
-                host.compaction_abandoned(&usage);
+                host.compaction_abandoned(&usage, None);
                 return Err(err);
             }
         };
@@ -210,13 +254,13 @@ fn summarize_and_apply(
         if is_checkpoint_reply(&second) || free_form {
             second.text()
         } else if second.finish == Some(FinishReason::MaxTokens) {
-            host.compaction_abandoned(&usage);
+            host.compaction_abandoned(&usage, None);
             return Err(RuneError::new(
                 ErrorCode::InvalidState,
                 "compaction produced an incomplete summary: the summarizer reached the token limit; nothing was changed",
             ));
         } else {
-            host.compaction_abandoned(&usage);
+            host.compaction_abandoned(&usage, None);
             return Err(RuneError::new(
                 ErrorCode::InvalidState,
                 "compaction produced nothing usable: the summarizer did not return a checkpoint",
@@ -234,7 +278,7 @@ fn summarize_and_apply(
         archive
             .archive(&history.turns()[..removed])
             .map_err(|err| {
-                host.compaction_abandoned(&usage);
+                host.compaction_abandoned(&usage, None);
                 RuneError::new(
                     err.code(),
                     format!(
@@ -470,6 +514,7 @@ fn standalone_summary_request(
     request.provider_order = host.provider_order();
     request.provider_strict = host.provider_strict();
     request.cache_key = host.cache_key();
+    request.conversation = host.conversation();
     request
 }
 
@@ -530,7 +575,11 @@ fn summarize(
         &mut |event| accounting.observe(event),
     );
     accounting.finish(host, response.as_ref().ok().map(|outcome| outcome.usage))?;
-    response.map_err(|err| {
+    let priced = response.map(|mut outcome| {
+        outcome.usage.priced_micros = host.step_cost(None, &request_plan.model, &outcome.usage);
+        outcome
+    });
+    priced.map_err(|err| {
         let message = if request_plan.model == host.model() {
             format!("compaction failed, nothing was changed: {err}")
         } else {
@@ -618,7 +667,7 @@ pub fn compact_now(
         true,
         true,
     )?;
-    host.context_replaced(&report);
+    host.context_replaced(&report, None);
     let after_tokens = size(history)?;
     host.emit(Event::ContextCompacted {
         removed_turns: report.removed_turns,
@@ -838,7 +887,7 @@ pub fn auto_compact_encoded(
         true,
     )?;
     report.pruned_results = pruned.map_or(0, |done| done.report.pruned_results);
-    host.context_replaced(&report);
+    host.context_replaced(&report, None);
     request.instructions = host.instructions();
     request.messages = history.to_messages();
     let (encoded, after) = encode_request(host.dialect(), request, window, history.anchor())?;
@@ -1494,6 +1543,27 @@ impl CompactionStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_server_that_cuts_is_kept_a_tenth_away_from_its_window() {
+        let window = |server| ServedWindow {
+            server,
+            tokens: 4096,
+        };
+        let ollama = window(rune_net::served::Server::Ollama);
+        assert_eq!(ollama.to_fit(), Window(3687));
+        let strict = window(rune_net::served::Server::Strict);
+        assert_eq!(strict.to_fit(), Window(4096));
+
+        let said = ollama.explain(cannot_fit_error());
+        assert!(
+            said.message().contains("4096-token window Ollama"),
+            "{said}"
+        );
+        assert!(said.hint().is_some_and(|hint| hint.contains("64000")));
+        let other = RuneError::missing_field("task");
+        assert_eq!(ollama.explain(other.clone()).message(), other.message());
+    }
 
     #[test]
     fn the_kept_tail_leaves_room_in_a_small_window_and_is_unchanged_in_a_large_one() {
@@ -2435,6 +2505,42 @@ Copy file paths, symbols, commands, error messages and identifiers exactly. Leav
     }
 
     impl Host for SummaryHost {
+        crate::host_without!(
+            effort,
+            max_output_tokens,
+            fast_mode,
+            provider_order,
+            provider_strict,
+            compat,
+            prepare_request,
+            compact_now,
+            observed_overflow,
+            context_replaced,
+            observe_response,
+            turn_end,
+            answer_note,
+            refused,
+            step_appendix,
+            journal,
+            step_results,
+            record_child_usage,
+            request_cut,
+            late_work,
+            host_refused,
+            check_spending,
+            step_cost,
+            other_providers,
+            pre_tool_outcome,
+            post_tool_effect,
+            retry_policy,
+            tool_attachments,
+            accepts_images,
+            provider_head_timeout_ms,
+            cache_key,
+            conversation,
+            temperature
+        );
+
         fn pre_compact(&self, automatic: bool) {
             self.pre_compact
                 .lock()
@@ -2479,7 +2585,7 @@ Copy file paths, symbols, commands, error messages and identifiers exactly. Leav
             self.compaction_model.clone()
         }
 
-        fn compaction_abandoned(&self, _usage: &Usage) {
+        fn compaction_abandoned(&self, _usage: &Usage, _by: Option<&crate::earlier::Earlier>) {
             let mut abandoned = self.abandoned.lock().expect("abandoned");
             *abandoned = abandoned.saturating_add(1);
         }

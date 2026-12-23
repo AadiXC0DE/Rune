@@ -50,13 +50,9 @@ pub fn recover(outcome: &mut StreamOutcome, offered: &[ToolSpec]) -> usize {
     if found.is_empty() {
         return 0;
     }
-    let mut ids = Vec::with_capacity(found.len());
-    for index in 0..found.len() {
-        match ToolCallId::new(format!("text_call_{}", index.saturating_add(1))) {
-            Ok(id) => ids.push(id),
-            Err(_) => return 0,
-        }
-    }
+    // New ones each time: a result is found by the id of its call in the whole
+    // conversation, not in one answer.
+    let ids: Vec<ToolCallId> = found.iter().map(|_| ToolCallId::generate()).collect();
     let mut events: Vec<ProviderEvent> = Vec::with_capacity(outcome.events.len());
     let mut text_placed = false;
     for event in outcome.events.drain(..) {
@@ -252,7 +248,9 @@ mod tests {
             ],
             usage: rune_net::stream::Usage::default(),
             replay: None,
+            origin: None,
             finish: Some(FinishReason::Stop),
+            refusal: None,
             interrupted: false,
         }
     }
@@ -270,6 +268,25 @@ mod tests {
         assert_eq!(calls[0].1, "read_file");
         let arguments: serde_json::Value = serde_json::from_str(&calls[0].2).expect("JSON");
         assert_eq!(arguments, serde_json::json!({"path": "a.txt"}));
+    }
+
+    /// A result is shown, pruned and exported by the id of its call.
+    #[test]
+    fn calls_of_different_answers_have_different_ids() {
+        let call =
+            "<tool_call>{\"name\": \"read_file\", \"arguments\": {\"path\": \"a\"}}</tool_call>";
+        let ids: std::collections::HashSet<String> = (0..2)
+            .flat_map(|_| {
+                let mut response = outcome(&format!("{call}\n{call}"));
+                assert_eq!(recover(&mut response, &tools()), 2);
+                response
+                    .tool_calls()
+                    .into_iter()
+                    .map(|call| call.0)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(ids.len(), 4, "{ids:?}");
     }
 
     #[test]

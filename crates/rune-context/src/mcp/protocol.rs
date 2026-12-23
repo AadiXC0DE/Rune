@@ -189,6 +189,20 @@ pub fn reply(id: &Value, answer: std::result::Result<Value, (i64, String)>) -> S
     text
 }
 
+/// Whether a line is meant as a protocol message, well formed or not.
+///
+/// Servers also print ordinary text on the stream the protocol uses: a start
+/// banner, a log line, sometimes as JSON. Those lines are nobody's message,
+/// while a message that is wrong is a fault worth reporting.
+#[must_use]
+pub fn is_message(text: &str) -> bool {
+    let Ok(Value::Object(object)) = serde_json::from_str(text) else {
+        return false;
+    };
+    let names = |field: &str| object.contains_key(field);
+    names("jsonrpc") || names("id") && (names("result") || names("error") || names("method"))
+}
+
 /// Parses one frame.
 pub fn parse_incoming(text: &str) -> Result<Incoming> {
     let value: Value = serde_json::from_str(text).map_err(|err| {
@@ -256,6 +270,14 @@ pub fn parse_incoming(text: &str) -> Result<Incoming> {
 /// Input that ends inside a frame is an error rather than a frame, because a
 /// truncated message would otherwise be read as a complete one.
 pub fn read_frame<R: BufRead>(reader: &mut R, cap: usize) -> Result<Option<String>> {
+    read_line(reader, cap)?
+        .map(|bytes| decode(&bytes))
+        .transpose()
+}
+
+/// Reads one line as [`read_frame`] does, whatever its bytes are, so a caller
+/// can pass over one that is not text and read on.
+pub fn read_line<R: BufRead>(reader: &mut R, cap: usize) -> Result<Option<Vec<u8>>> {
     loop {
         let mut buffer: Vec<u8> = Vec::new();
         loop {
@@ -290,7 +312,7 @@ pub fn read_frame<R: BufRead>(reader: &mut R, cap: usize) -> Result<Option<Strin
         if buffer.is_empty() {
             continue;
         }
-        return Ok(Some(decode(&buffer)?));
+        return Ok(Some(buffer));
     }
 }
 
@@ -514,6 +536,25 @@ mod tests {
         let mut reader = Cursor::new(vec![0xff, 0xfe, b'\n']);
         let error = read_frame(&mut reader, MAX_FRAME_BYTES).expect_err("refused");
         assert_eq!(error.code(), ErrorCode::ProtocolViolation);
+    }
+
+    #[test]
+    fn a_line_that_is_nobodys_message_is_told_from_a_broken_message() {
+        for stray in [
+            "Server listening",
+            "42",
+            "[1]",
+            r#"{"level":"info","message":"ready"}"#,
+        ] {
+            assert!(!is_message(stray), "{stray}");
+        }
+        for message in [
+            r#"{"jsonrpc":"1.0","id":3}"#,
+            r#"{"id":3,"result":{}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/progress"}"#,
+        ] {
+            assert!(is_message(message), "{message}");
+        }
     }
 
     #[test]

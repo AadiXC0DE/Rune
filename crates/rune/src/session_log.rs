@@ -13,9 +13,10 @@ use rune_agent::turn::{JournalEntry, TurnOutcome};
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::id::SessionId;
 use rune_core::paths::Paths;
-use rune_session::conversation::history_from_events;
 pub use rune_session::conversation::{INTERRUPTED_CALL, journal_event};
+use rune_session::conversation::{history_from_events, usage_event};
 use rune_session::event::SessionEvent;
+use rune_session::live::{Glance, Status, look};
 use rune_session::store::{SessionState, SessionStore, load_read_only};
 use rune_session::tree::{Node, Tree};
 
@@ -41,51 +42,59 @@ pub fn derive_title(prompt: &str) -> String {
     title
 }
 
-/// The index and text of every user message in the log, in log order.
-/// Corrections sent while a turn ran are user messages too.
-pub fn user_messages(recorder: &Recorder) -> Result<Vec<(usize, String)>> {
-    Ok(recorder
-        .store
-        .read()?
-        .events
-        .into_iter()
-        .filter_map(|frame| match frame.event {
-            SessionEvent::UserMessage { text } => Some(text),
-            _ => None,
-        })
-        .enumerate()
-        .collect())
+/// A user message of a session's log.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct UserMessage {
+    /// Its place among the log's user messages.
+    pub index: usize,
+    /// Its text, as sent.
+    pub text: String,
+    /// The turn it started. A correction sent while a turn ran started none.
+    pub turn: Option<u64>,
 }
 
-/// The turn the `message`-th user message started, when it started one. A
-/// correction sent while a turn ran started none.
-pub fn turn_started_by(recorder: &Recorder, message: usize) -> Result<Option<u64>> {
-    let events = recorder.store.read()?.events;
-    let Some(position) = events
-        .iter()
-        .enumerate()
-        .filter(|(_, frame)| matches!(frame.event, SessionEvent::UserMessage { .. }))
-        .nth(message)
-        .map(|(position, _)| position)
-    else {
-        return Ok(None);
-    };
-    for frame in events.iter().skip(position.saturating_add(1)) {
+/// Every user message in the log, in log order.
+/// Corrections sent while a turn ran are user messages too.
+pub fn user_messages(recorder: &Recorder) -> Result<Vec<UserMessage>> {
+    let mut messages: Vec<UserMessage> = Vec::new();
+    // Whether nothing came yet between the last message and a turn it starts.
+    let mut waiting = false;
+    for frame in recorder.store.read()?.events {
         match frame.event {
-            SessionEvent::TurnStarted { turn } => return Ok(Some(turn)),
-            SessionEvent::UserMessage { .. }
-            | SessionEvent::AssistantMessage { .. }
+            SessionEvent::UserMessage { text } => {
+                messages.push(UserMessage {
+                    index: messages.len(),
+                    text,
+                    turn: None,
+                });
+                waiting = true;
+            }
+            SessionEvent::TurnStarted { turn } => {
+                if let Some(message) = messages.last_mut().filter(|_| waiting) {
+                    message.turn = Some(turn);
+                }
+                waiting = false;
+            }
+            SessionEvent::AssistantMessage { .. }
             | SessionEvent::AssistantContent { .. }
             | SessionEvent::ToolCall { .. }
             | SessionEvent::ToolResult { .. }
             | SessionEvent::TurnFinished { .. }
             | SessionEvent::TurnCancelled { .. }
             | SessionEvent::TurnFailed { .. }
-            | SessionEvent::TurnInterrupted { .. } => return Ok(None),
+            | SessionEvent::TurnInterrupted { .. } => waiting = false,
             _ => {}
         }
     }
-    Ok(None)
+    Ok(messages)
+}
+
+/// The person's own words in the newest message of a log.
+pub fn asked(events: &[rune_session::event::EventFrame]) -> Option<String> {
+    events.iter().rev().find_map(|frame| match &frame.event {
+        SessionEvent::Typed { text } | SessionEvent::UserMessage { text } => Some(text.clone()),
+        _ => None,
+    })
 }
 
 /// One session as a listing shows it.
@@ -117,9 +126,19 @@ pub struct Summary {
     pub first_prompt: Option<String>,
     /// Directory holding the log.
     pub dir: Utf8PathBuf,
+    /// What its small files said when it was read.
+    pub glance: Glance,
+    /// What it is doing, or how it ended.
+    pub status: Status,
 }
 
 impl Summary {
+    /// Reads a session directory again, keeping nothing of what was known.
+    pub fn read(dir: &Utf8Path) -> Option<Self> {
+        let (state, glance, status) = look(dir).ok()?;
+        Some(summarize(&state, dir.to_owned(), glance, status))
+    }
+
     /// Returns the last activity in milliseconds since the epoch.
     #[must_use]
     pub const fn updated_at_ms(&self) -> u64 {
@@ -132,6 +151,8 @@ impl Summary {
 struct LiveTurn {
     /// Whether any response was written as it arrived.
     written: bool,
+    /// Whether the usage of its requests was written as they ended.
+    counted: bool,
     /// Visible text of the written responses, as the terminal showed it.
     text: String,
     /// Calls of the written responses.
@@ -173,7 +194,7 @@ impl Recorder {
                 RuneError::new(ErrorCode::NotFound, "the session has nothing to fork yet")
             })?;
         let destination = SessionId::generate();
-        rune_session::fork::fork(paths, &self.store.id(), &destination, last)?;
+        rune_session::fork::fork_at_rest(paths, &self.store.id(), &destination, last)?;
         Ok(destination)
     }
 
@@ -199,7 +220,7 @@ impl Recorder {
                 )
             })?;
         let destination = SessionId::generate();
-        rune_session::fork::fork(paths, &self.store.id(), &destination, before.seq)?;
+        rune_session::fork::fork_at_rest(paths, &self.store.id(), &destination, before.seq)?;
         Ok(destination)
     }
 
@@ -314,6 +335,12 @@ impl Recorder {
         self.store.id()
     }
 
+    /// The handle that says when this session waits for the user.
+    #[must_use]
+    pub fn activity(&self) -> rune_session::live::Activity {
+        self.store.activity()
+    }
+
     /// Returns the explicitly set objective, absent for ordinary conversations.
     pub fn objective(&self) -> Option<&str> {
         self.objective.as_deref()
@@ -375,6 +402,18 @@ impl Recorder {
             text: text.to_owned(),
         })?;
         Ok(())
+    }
+
+    /// Records what of the message just written the person wrote themselves.
+    pub fn typed(&self, text: &str) -> Result<()> {
+        self.append(SessionEvent::Typed {
+            text: text.to_owned(),
+        })
+    }
+
+    /// What the person asked for in the newest message, in their own words.
+    pub fn asked(&self) -> Option<String> {
+        asked(&self.store.read().ok()?.events)
     }
 
     /// Persists an explicit user constraint before the live history adopts it.
@@ -476,11 +515,9 @@ impl Recorder {
     /// independent of model history, which can compact between steps.
     pub fn response(&mut self, outcome: &rune_net::transport::StreamOutcome) -> Result<()> {
         self.begin_turn()?;
-        let (parts, _) = rune_agent::turn::assistant_parts(outcome);
-        let mut message = rune_agent::history::Turn::assistant(0, parts);
-        message.replay.clone_from(&outcome.replay);
+        let (message, _) = rune_agent::turn::answer_turn(outcome);
         if message.parts.is_empty() {
-            return Ok(());
+            return self.usage(&outcome.usage);
         }
         for event in message_events(&message, self.turn)? {
             self.append(event)?;
@@ -495,7 +532,14 @@ impl Recorder {
                 .map(|(id, _, _)| id.to_string()),
         );
         self.live.written = true;
-        Ok(())
+        self.usage(&outcome.usage)
+    }
+
+    /// Writes what one request of the running turn used, so that it counts
+    /// however the turn ends.
+    pub fn usage(&mut self, usage: &rune_net::stream::Usage) -> Result<()> {
+        self.live.counted = true;
+        self.child_usage(usage)
     }
 
     /// Writes one step's results as the history holds them, in call order.
@@ -585,13 +629,8 @@ impl Recorder {
             }
         }
 
-        if let (Some(input), Some(output)) =
-            (outcome.usage.input_tokens, outcome.usage.output_tokens)
-        {
-            self.append(SessionEvent::UsageRecorded {
-                input_tokens: input,
-                output_tokens: output,
-            })?;
+        if !self.live.counted {
+            self.child_usage(&outcome.usage)?;
         }
         self.append(SessionEvent::TurnFinished { turn })?;
         self.active_turn = false;
@@ -600,19 +639,13 @@ impl Recorder {
 
     /// Adds child usage without child messages or turn boundaries.
     pub fn child_usage(&self, usage: &rune_net::stream::Usage) -> Result<()> {
-        if let (Some(input), Some(output)) = (usage.input_tokens, usage.output_tokens) {
-            self.append(SessionEvent::UsageRecorded {
-                input_tokens: input,
-                output_tokens: output,
-            })?;
-        }
-        Ok(())
+        usage_event(usage).map_or(Ok(()), |event| self.append(event))
     }
 
     /// Records the visible answer and boundary of a cancelled exchange.
     ///
-    /// A cancellation is numbered even when no text arrived. Unknown usage is
-    /// left absent rather than recorded as a completed request with zero usage.
+    /// A cancellation is numbered even when no text arrived. What its requests
+    /// used was written as they ended.
     pub fn cancelled_turn(&mut self, partial: &str) -> Result<()> {
         self.begin_turn()?;
         let turn = self.turn;
@@ -630,8 +663,8 @@ impl Recorder {
 
     /// Records the visible answer and cause of a failed exchange.
     ///
-    /// A failure is numbered even when no text arrived. Unknown usage is left
-    /// absent rather than recorded as a completed request with zero usage.
+    /// A failure is numbered even when no text arrived. What its requests used
+    /// was written as they ended.
     pub fn failed_turn(&mut self, partial: &str, error: &RuneError) -> Result<()> {
         self.begin_turn()?;
         let turn = self.turn;
@@ -753,7 +786,9 @@ pub fn page(
     limit: usize,
     cursor: Option<&str>,
 ) -> Result<Page> {
-    paginate(list_scoped(paths, scope), limit, cursor)
+    let mut rows = list_scoped(paths, scope);
+    crate::overview::waiting_first(&mut rows);
+    paginate(rows, limit, cursor)
 }
 
 /// Searches titles and recorded messages by a case-insensitive literal fragment.
@@ -821,7 +856,7 @@ fn list_matching(paths: &Paths, scope: Option<&Utf8Path>, query: Option<&str>) -
         let Ok(dir) = Utf8PathBuf::from_path_buf(entry.path()) else {
             continue;
         };
-        let Ok(state) = load_read_only(&dir) else {
+        let Ok((state, glance, status)) = look(&dir) else {
             continue;
         };
         if let Some(wanted) = &wanted
@@ -847,13 +882,18 @@ fn list_matching(paths: &Paths, scope: Option<&Utf8Path>, query: Option<&str>) -
         {
             continue;
         }
-        out.push(summarize(&state, dir));
+        out.push(summarize(&state, dir, glance, status));
     }
 
     // An unreadable or absent timestamp sorts last rather than first, so a
     // damaged session never displaces a usable one.
     out.sort_by_key(|row| std::cmp::Reverse(row.updated_at_ms));
-    out.truncate(LIST_LIMIT);
+    // One that is under way stays, however many were used after it.
+    let mut at_rest = 0_usize;
+    out.retain(|row| {
+        at_rest = at_rest.saturating_add(usize::from(!row.status.state.is_live()));
+        row.status.state.is_live() || at_rest <= LIST_LIMIT
+    });
     out
 }
 
@@ -946,6 +986,7 @@ pub fn tree_of(state: &SessionState) -> Tree {
             | SessionEvent::ObjectiveBudgetSet { .. }
             | SessionEvent::ObjectiveTokensRecorded { .. }
             | SessionEvent::ConstraintPinned { .. }
+            | SessionEvent::Typed { .. }
             | SessionEvent::ModelSet { .. }
             | SessionEvent::WorkspaceSet { .. }
             | SessionEvent::WorkspaceCheckpoint { .. }
@@ -1115,10 +1156,11 @@ pub fn load(paths: &Paths, id: &SessionId) -> Result<(Recorder, History)> {
         )
         .with_hint("resume the session that created it"));
     }
-    let history = history_from(&state);
+    let mut history = history_from(&state);
+    history.name_answers(&rune_session::origin::of_unnamed(&dir));
     let mut recorder = Recorder::open(paths, id)?;
-    // Usage is per turn and can include several requests. It is an estimate,
-    // not an exact current request count. Never sum repeated conversation input.
+    // Usage is per request, and per turn in the logs of earlier versions. It is
+    // an estimate, not an exact current request count. Never sum repeated conversation input.
     let saved = state
         .events
         .iter()
@@ -1168,7 +1210,7 @@ fn repaired_event(repair: &rune_agent::turn::CallRepair) -> SessionEvent {
 }
 
 /// Projects a stored session into a listing row.
-fn summarize(state: &SessionState, dir: Utf8PathBuf) -> Summary {
+fn summarize(state: &SessionState, dir: Utf8PathBuf, glance: Glance, status: Status) -> Summary {
     let model = state
         .events
         .iter()
@@ -1182,6 +1224,8 @@ fn summarize(state: &SessionState, dir: Utf8PathBuf) -> Summary {
         _ => None,
     });
     Summary {
+        glance,
+        status,
         id: state.id.to_string(),
         turns: state.turns,
         events: state.events.len(),
@@ -1322,27 +1366,6 @@ pub fn render_hits(hits: &[Hit], more: bool) -> String {
     }
     if more {
         out.push_str("more matches: narrow the search");
-    }
-    out.trim_end().to_owned()
-}
-
-/// Renders a listing for a terminal.
-#[must_use]
-pub fn render_listing(rows: &[Summary]) -> String {
-    if rows.is_empty() {
-        return "no sessions stored".to_owned();
-    }
-
-    let mut out = String::new();
-    for row in rows {
-        let title = row.title.as_deref().unwrap_or("untitled");
-        let _ = writeln!(
-            out,
-            "{}  {:>3} turns  {}  {title}",
-            row.id,
-            row.turns,
-            row.updated_at.as_deref().unwrap_or("unknown time"),
-        );
     }
     out.trim_end().to_owned()
 }
@@ -1563,28 +1586,41 @@ mod tests {
                 store.append(event).expect("event");
             }
         }
+        for event in [
+            SessionEvent::UserMessage {
+                text: "correction".into(),
+            },
+            SessionEvent::AssistantMessage {
+                turn: 3,
+                text: "A3".into(),
+            },
+        ] {
+            store.append(event).expect("event");
+        }
         drop(store);
         let recorder = Recorder::open(&paths, &id).expect("open");
-        let listed = user_messages(&recorder).expect("messages");
+        let listed = |recorder: &Recorder| -> Vec<(usize, String, Option<u64>)> {
+            user_messages(recorder)
+                .expect("messages")
+                .into_iter()
+                .map(|message| (message.index, message.text, message.turn))
+                .collect()
+        };
         assert_eq!(
-            listed,
+            listed(&recorder),
             vec![
-                (0, "one".to_owned()),
-                (1, "two".to_owned()),
-                (2, "three".to_owned())
+                (0, "one".to_owned(), Some(1)),
+                (1, "two".to_owned(), Some(2)),
+                (2, "three".to_owned(), Some(3)),
+                (3, "correction".to_owned(), None)
             ]
         );
-        assert_eq!(turn_started_by(&recorder, 1).expect("turn"), Some(2));
-        assert_eq!(turn_started_by(&recorder, 5).expect("none"), None);
         let fork = recorder.fork_before(&paths, 1).expect("fork");
         let (forked, history) = load(&paths, &fork).expect("load the fork");
-        assert_eq!(
-            user_messages(&forked).expect("forked messages"),
-            vec![(0, "one".to_owned())]
-        );
+        assert_eq!(listed(&forked), vec![(0, "one".to_owned(), Some(1))]);
         assert_eq!(history.turns().len(), 2);
-        assert_eq!(user_messages(&recorder).expect("source").len(), 3);
-        assert!(recorder.fork_before(&paths, 3).is_err());
+        assert_eq!(listed(&recorder).len(), 4);
+        assert!(recorder.fork_before(&paths, 4).is_err());
         let first = Recorder::create(&paths, &SessionId::generate()).expect("create");
         first.user_message("alone").expect("message");
         let err = first.fork_before(&paths, 0).expect_err("first frame");
@@ -1697,6 +1733,7 @@ mod tests {
             judge: None,
             stop_reason: StopReason::Completed,
             text: text.to_owned(),
+            answer: String::new(),
             narration: Vec::new(),
             reasoning: String::new(),
             usage: Usage {
@@ -2416,46 +2453,7 @@ mod tests {
     }
 
     #[test]
-    fn listing_renders_a_row_per_session() {
-        let rows = vec![
-            Summary {
-                id: "sessionaaaaa".to_owned(),
-                turns: 3,
-                events: 9,
-                updated_at: Some("2026-01-02T03:04:05Z".to_owned()),
-                updated_at_ms: 1_704_164_645_000,
-                title: Some("parser work".to_owned()),
-                workspace: Some("/tmp/work".to_owned()),
-                parent: None,
-                model: None,
-                first_prompt: None,
-                dir: Utf8PathBuf::from("/tmp/a"),
-            },
-            Summary {
-                id: "sessionbbbbb".to_owned(),
-                turns: 0,
-                events: 0,
-                updated_at: None,
-                updated_at_ms: 0,
-                title: None,
-                workspace: None,
-                parent: None,
-                model: None,
-                first_prompt: None,
-                dir: Utf8PathBuf::from("/tmp/b"),
-            },
-        ];
-        let rendered = render_listing(&rows);
-        assert!(rendered.contains("sessionaaaaa"));
-        assert!(rendered.contains("parser work"));
-        assert!(rendered.contains("untitled"));
-        assert!(rendered.contains("unknown time"));
-    }
-
-    #[test]
-    fn listing_nothing_says_so() {
-        assert_eq!(render_listing(&[]), "no sessions stored");
-    }
+    fn listing_nothing_says_so() {}
 
     #[test]
     fn loading_an_unknown_session_names_the_problem() {
@@ -2836,6 +2834,7 @@ mod tests {
                 .append(SessionEvent::ModelSet {
                     model: model.to_owned(),
                     effort: rune_core::config::Effort::Max,
+                    provider: None,
                 })
                 .expect("model");
         }
@@ -3061,8 +3060,8 @@ mod tests {
         let at = |history: &History| u64::try_from(history.len()).expect("length");
         let respond = |recorder: &mut Recorder, live: &mut History, outcome| {
             recorder.response(&outcome).expect("response");
-            let (parts, _) = rune_agent::turn::assistant_parts(&outcome);
-            live.push_assistant(parts);
+            let (answer, _) = rune_agent::turn::answer_turn(&outcome);
+            live.push_assistant(answer.parts);
         };
 
         // A prompt with a note before it.

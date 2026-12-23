@@ -48,9 +48,10 @@
 <h2>Bounding a run</h2>
 <p>Unattended runs set their own limits: <code>--max-steps N</code>, <code>--max-cost DOLLARS</code>, <code>--timeout SECONDS</code>. A run stopped by a limit exits 3 and still reports what it did. In <code>auto</code> mode an action no rule decides goes to a reviewer model that clears or holds it, and a command that destroys data is never cleared that way.</p>
 <h2>Reading what a run did</h2>
-<p><code>--json</code> reports the steps, the tokens and cost, every tool call with its status and action, the notes the harness added, whether a check ran after the last change, and the files changed. A saved session can be exported as one HTML page with <code>rune session export &lt;id&gt; --html</code> and attached to an issue.</p>
+<p><code>--json</code> reports the steps, the tokens and cost, every tool call with what it acted on, how long it took and how it ended, the notes the harness added, whether a check ran after the last change, and the files changed. A saved session can be exported as one HTML page with <code>rune session export &lt;id&gt; --html</code> and attached to an issue. With <code>--output-schema findings.schema.json</code> the answer itself is data too: JSON that matches the schema, or exit code 4.</p>
 <h2>Continuing after an interruption</h2>
 <p>A run killed part way can be continued: <code>rune ask --continue-turn last</code> finishes the turn without running finished tool calls again.</p>
+<p>A finished run can be asked something more: <code>rune ask --resume last &quot;...&quot;</code> sends the next message to the latest session of the directory, with everything that session has read.</p>
 </main>
 
 </body>

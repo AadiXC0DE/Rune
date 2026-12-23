@@ -110,27 +110,58 @@ pub fn runs_check(line: &str) -> bool {
 /// `sh X`, `bash X`, `zsh X` or `./X`. Never used for permissions.
 #[must_use]
 pub fn runs_check_script(line: &str) -> bool {
-    split(line).iter().any(|command| {
-        let words = program_words(command);
-        let Some((program, arguments)) = words.split_first() else {
-            return false;
-        };
-        let script = if program.starts_with("./") {
-            Some(program.as_str())
-        } else if SCRIPT_SHELLS.contains(&program.as_str()) && script_argument(arguments).is_none()
-        {
-            arguments
-                .iter()
-                .find(|argument| !argument.starts_with('-'))
-                .map(String::as_str)
-        } else {
-            None
-        };
-        script.is_some_and(|script| {
-            let name = script.rsplit('/').next().unwrap_or(script).to_lowercase();
-            name.contains("test") || name.contains("check")
-        })
+    split(line).iter().any(is_check_script)
+}
+
+fn is_check_script(command: &Command) -> bool {
+    let words = program_words(command);
+    let Some((program, arguments)) = words.split_first() else {
+        return false;
+    };
+    let script = if program.starts_with("./") {
+        Some(program.as_str())
+    } else if SCRIPT_SHELLS.contains(&program.as_str()) && script_argument(arguments).is_none() {
+        arguments
+            .iter()
+            .find(|argument| !argument.starts_with('-'))
+            .map(String::as_str)
+    } else {
+        None
+    };
+    script.is_some_and(|script| {
+        let name = script.rsplit('/').next().unwrap_or(script).to_lowercase();
+        name.contains("test") || name.contains("check")
     })
+}
+
+/// True when the last thing the line does, reading aside, is a check, so that
+/// the check saw whatever the line changed before it.
+#[must_use]
+pub fn ends_with_check(line: &str) -> bool {
+    split(line)
+        .iter()
+        .rev()
+        // A shell handed a script is listed beside the commands of the script.
+        .filter(|command| command.scripts().is_empty())
+        .find(|command| is_check(command) || is_check_script(command) || !only_reads(command))
+        .is_some_and(|command| is_check(command) || is_check_script(command))
+}
+
+/// True when every command the line runs is known only to read, so running it
+/// cannot have changed a file.
+#[must_use]
+pub fn reads_only(line: &str) -> bool {
+    let commands = split(line);
+    !commands.is_empty() && commands.iter().all(only_reads)
+}
+
+fn only_reads(command: &Command) -> bool {
+    let argv = command.argv();
+    // A line that only changes directory or says how it ended writes nothing.
+    let passive = argv
+        .first()
+        .is_some_and(|program| matches!(program.as_str(), "cd" | "exit" | ":"));
+    !command.needs_exact && (passive || crate::command::only_reads(command))
 }
 
 /// True for a line that is exactly one check, optionally piped into readers, with no
@@ -248,6 +279,16 @@ const VALUE_FLAGS: &[&str] = &[
     "-W",
 ];
 
+/// Values of unittest's file pattern that every test file matches.
+const EVERY_TEST_FILE: &[&str] = &[
+    "*",
+    "*.py",
+    "test*.py",
+    "test_*.py",
+    "*_test.py",
+    "*test*.py",
+];
+
 /// Positional words that name the whole suite rather than part of it.
 const WHOLE_SUITE: &[&str] = &[
     ".", "./...", "...", "tests", "tests/", "test", "test/", "spec", "spec/",
@@ -273,9 +314,34 @@ pub fn runs_filtered_check(line: &str) -> bool {
         };
         let cargo = entry.first() == Some(&"cargo");
         let vitest = entry.last() == Some(&"vitest");
+        let unittest = entry.last() == Some(&"unittest");
         let mut rest = words.iter().skip(entry.len()).map(String::as_str);
         while let Some(word) = rest.next() {
-            let flag = word.split('=').next().unwrap_or(word);
+            let (flag, value) = word
+                .split_once('=')
+                .map_or((word, None), |(flag, value)| (flag, Some(value)));
+            if unittest && word == "discover" {
+                // The subcommand that looks for every test.
+                continue;
+            }
+            if unittest && matches!(flag, "-p" | "--pattern") {
+                // The pattern picks the files that hold tests, which is all of
+                // them unless it names some.
+                if value
+                    .or_else(|| rest.next())
+                    .is_some_and(|pattern| !EVERY_TEST_FILE.contains(&pattern))
+                {
+                    return true;
+                }
+                continue;
+            }
+            if unittest && matches!(flag, "-t" | "--top-level-directory") {
+                // Where imports start, not which tests run.
+                if value.is_none() {
+                    rest.next();
+                }
+                continue;
+            }
             if FILTER_FLAGS.contains(&flag) {
                 return true;
             }
@@ -373,6 +439,11 @@ mod tests {
             "cargo test -- --nocapture --format pretty",
             "pytest -p no:cacheprovider",
             "pytest --cov src",
+            "python -m unittest",
+            "python -m unittest discover",
+            "python -m unittest discover -p \"*.py\"",
+            "python3 -m unittest discover -s tests -t . -p 'test_*.py' -v",
+            "python -m unittest discover --pattern=*_test.py",
         ] {
             assert!(runs_check(line), "{line}");
             assert!(!runs_filtered_check(line), "{line} is the whole suite");
@@ -392,10 +463,64 @@ mod tests {
             "cargo test -- --exact parse_header",
             "cargo test -- --skip slow",
             "npx vitest run src/merge.test.ts",
+            "python -m unittest discover -p \"test_tax*.py\"",
+            "python -m unittest discover -s tests/unit",
+            "python -m unittest tests.test_tax",
+            "python -m unittest discover -k rounding",
         ] {
             assert!(runs_filtered_check(line), "{line} runs part of the suite");
         }
         assert!(!runs_filtered_check("ls -la"));
+    }
+
+    #[test]
+    fn a_check_covers_the_line_only_when_nothing_writes_after_it() {
+        for line in [
+            "cargo test",
+            "sed -i s/a/b/ src/a.rs && cargo test",
+            "sed -i s/a/b/ src/a.rs; cargo test 2>&1 | tail -20",
+            "cat > a.py <<'EOF'\nx = 1\nEOF\npython -m pytest -q",
+            "cd sub && gofmt -w . && go test ./...; echo done",
+            "bash -c 'sed -i s/a/b/ a.txt; npm test'",
+            "echo x > a.txt && sh check.sh",
+        ] {
+            assert!(ends_with_check(line), "{line}");
+        }
+        for line in [
+            "cargo test; sed -i s/a/b/ src/a.rs",
+            "cargo test && cargo fmt",
+            "cargo test; echo x > notes.txt",
+            "bash -c 'npm test; sed -i s/a/b/ a.txt'",
+            "sed -i s/a/b/ src/a.rs",
+            "cat src/a.rs",
+        ] {
+            assert!(!ends_with_check(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_line_only_reads_when_every_command_in_it_does() {
+        for line in [
+            "ls -la",
+            "cd src && cat a.rs | head -20",
+            "git status && git diff",
+            "grep -n main src/a.rs; wc -l src/a.rs",
+        ] {
+            assert!(reads_only(line), "{line}");
+        }
+        for line in [
+            "",
+            "cat a > b",
+            "ls; rm a",
+            "sed -i s/a/b/ a.rs",
+            "python script.py",
+            "git checkout -- a.rs",
+            "sort -o a a",
+            "echo $(touch a)",
+            "find . -delete",
+        ] {
+            assert!(!reads_only(line), "{line}");
+        }
     }
 
     #[test]

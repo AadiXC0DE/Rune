@@ -5,7 +5,7 @@ use serde_json::json;
 
 use crate::contract::{Activity, ExecutionContext, Tool, ToolOutput, validate_closed_arguments};
 use crate::mutation;
-use crate::workspace::resolve;
+use crate::workspace::{resolve, shown_path};
 
 /// Replaces a whole file, creating it when it does not exist.
 #[derive(Clone, Copy, Debug, Default)]
@@ -68,16 +68,17 @@ impl Tool for WriteFile {
         // Resolved the way a read is, so a write cannot reach where a read of
         // the same path would be refused.
         let path = resolve(context, raw)?.path;
-        let prepared = mutation::prepare(&path, content)?;
+        let prepared = mutation::prepare_rewrite(&path, content)?;
         context.check_cancelled()?;
         let diff = mutation::shown_diff(prepared.preview());
         let applied = mutation::apply(prepared)?;
         let mut output = ToolOutput::success(format!(
             "Wrote `{}` ({})",
-            applied.path(),
+            shown_path(context, applied.path()),
             mutation::detail(&applied)
         ));
         output.diff = diff;
+        crate::edit_check::add_note(&mut output, &[applied], context);
         Ok(output)
     }
 }
@@ -122,6 +123,26 @@ mod tests {
             std::fs::read(path_of(&dir, "bom.txt")).expect("read"),
             b"\xEF\xBB\xBFnew\n"
         );
+    }
+
+    /// `read_file` does not show the carriage returns, so the text comes without.
+    #[test]
+    fn a_whole_file_write_keeps_the_line_endings_of_the_file() {
+        let (dir, context) = workspace();
+        for (old, content, written) in [
+            ("a\r\nb\r\n", "a\nc\n", "a\r\nc\r\n"),
+            ("a\r\nb\n", "a\nc\n", "a\nc\n"),
+            ("a\nb\n", "a\nc\n", "a\nc\n"),
+            ("a\r\nb\r\n", "a\r\nc\n", "a\r\nc\n"),
+            ("no line end", "a\nc\n", "a\nc\n"),
+        ] {
+            std::fs::write(path_of(&dir, "x.bat"), old).expect("seed");
+            WriteFile
+                .call(&json!({ "path": "x.bat", "content": content }), &context)
+                .expect("call");
+            let found = std::fs::read_to_string(path_of(&dir, "x.bat")).expect("read");
+            assert_eq!(found, written, "{old:?} with {content:?}");
+        }
     }
 
     #[test]

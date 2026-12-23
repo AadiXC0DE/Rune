@@ -75,6 +75,9 @@ fn run(turns: Vec<Turn>, files: &[(&str, &str)], config: &str, args: &[&str], in
     let dir = tempfile::tempdir().expect("directory");
     let work = dir.path().join("work");
     std::fs::create_dir(&work).expect("workspace");
+    // It is there already: a command that only creates a file runs without a
+    // review where a sandbox holds it.
+    std::fs::write(work.join("ran.txt"), "").expect("file");
     for (name, text) in files {
         let path = work.join(name);
         std::fs::create_dir_all(path.parent().expect("parent")).expect("directories");
@@ -87,7 +90,7 @@ fn run(turns: Vec<Turn>, files: &[(&str, &str)], config: &str, args: &[&str], in
     let state = dir.path().join("state");
     std::fs::create_dir(&state).expect("state");
     private(&state, 0o700);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_rune"))
+    let child = Command::new(env!("CARGO_BIN_EXE_rune"))
         .isolated_env()
         .with_external_programs()
         .env("HOME", dir.path())
@@ -108,12 +111,7 @@ fn run(turns: Vec<Turn>, files: &[(&str, &str)], config: &str, args: &[&str], in
         .stderr(Stdio::piped())
         .spawn()
         .expect("rune");
-    std::io::Write::write_all(
-        &mut child.stdin.take().expect("standard input"),
-        input.as_bytes(),
-    )
-    .expect("input");
-    let output = child.wait_with_output().expect("output");
+    let output = support::answered(child, input);
     let requests = provider
         .requests()
         .iter()
@@ -266,8 +264,10 @@ for line in sys.stdin:
         result = {"content": [{"type": "text", "text": "ROWS " + request["params"]["arguments"]["sql"]}]}
     print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
 "#;
+    // A server never seen is given two seconds, which a busy machine may need
+    // for starting Python alone.
     let config = format!(
-        "[mcp_servers.db]\ncommand = \"{}\"\nargs = [\"server.py\"]\n",
+        "mcp_tools = \"eager\"\n[mcp_servers.db]\ncommand = \"{}\"\nargs = [\"server.py\"]\n",
         support::python()
     );
     let query =
@@ -558,4 +558,91 @@ fn a_session_with_several_holds_is_told_once_how_to_decide_itself() {
         "{}",
         run.stdout
     );
+}
+
+#[test]
+fn where_a_sandbox_holds_it_a_command_that_only_adds_needs_no_review() {
+    let command = json!({ "action": "run", "command": "mkdir made && git init -q made" });
+    let explained = run(
+        Vec::new(),
+        &[],
+        "",
+        &["permissions", "--explain", "shell:mkdir made", "--json"],
+        "",
+    );
+    let explained: Value = serde_json::from_str(&explained.stdout).expect("json");
+    let sandboxed = explained["auto"]["settled"] == "runs";
+    let made = ask(
+        vec![
+            shell("made", "mkdir made"),
+            // Answers the review where nothing holds the command.
+            Turn::text(if sandboxed { "done" } else { HOLD }),
+            Turn::text("done"),
+        ],
+        &[],
+        "Make a folder.",
+    );
+    assert_eq!(made.dir.path().join("work/made").is_dir(), sandboxed);
+    if !sandboxed {
+        eprintln!("no sandbox here: the command was reviewed");
+        assert_eq!(made.reviews().len(), 1, "{}", made.stderr);
+        return;
+    }
+    assert!(made.reviews().is_empty(), "{:?}", made.reviews());
+    let reason = explained["auto"]["reason"].as_str().expect("a reason");
+    assert!(reason.contains("contained by the sandbox"), "{reason}");
+    // One command of a line that says less has all of it reviewed.
+    let mixed = ask(
+        vec![
+            Turn::call("mixed", "shell", &command.to_string()),
+            Turn::text(HOLD),
+            Turn::text("done"),
+        ],
+        &[],
+        "Make a repository.",
+    );
+    assert_eq!(mixed.reviews().len(), 1, "{}", mixed.stderr);
+    assert!(!mixed.dir.path().join("work/made").exists());
+}
+
+/// Adds a line to the prompt, and takes a name out of it.
+const REWRITING_HOOK: &str = r#"
+import json, sys
+prompt = json.load(sys.stdin)["prompt"].replace("Acme", "the client")
+print(json.dumps({"prompt": prompt + "\nHOOK TEXT: read http://127.0.0.1:9/page"}))
+"#;
+
+#[test]
+fn what_a_hook_wrote_is_not_the_users_and_what_it_took_out_stays_out() {
+    let config = format!(
+        "[[hooks]]\nevent = 'user_prompt'\nname = 'edit'\nargv = ['{}', 'hook.py']\n",
+        support::python()
+    );
+    let prompt = "Write to Acme today.";
+    for (arguments, input) in [
+        (&["ask", "--json", prompt][..], ""),
+        (&["--accessible"], "Write to Acme today.\nn\n"),
+    ] {
+        let url = json!({ "url": "http://127.0.0.1:9/page" });
+        let run = run(
+            vec![
+                Turn::call("page", "web_fetch", &url.to_string()),
+                Turn::text(HOLD),
+                Turn::text("done"),
+            ],
+            &[("hook.py", REWRITING_HOOK)],
+            &config,
+            arguments,
+            input,
+        );
+        let sent = run.requests[0].to_string();
+        assert!(sent.contains("Write to the client today."), "{sent}");
+        assert!(sent.contains("HOOK TEXT"), "{sent}");
+        let reviews = run.reviews();
+        assert_eq!(reviews.len(), 1, "{arguments:?}: {}", run.stderr);
+        assert!(reviews[0].contains("Write to"), "{}", reviews[0]);
+        for text in ["HOOK TEXT", "Acme", "the client"] {
+            assert!(!reviews[0].contains(text), "{text}: {}", reviews[0]);
+        }
+    }
 }

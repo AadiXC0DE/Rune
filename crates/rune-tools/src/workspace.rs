@@ -16,6 +16,7 @@ use ignore::{Walk, WalkBuilder};
 use rune_core::LimitName;
 use rune_core::budget::BudgetSet;
 use rune_core::error::{ErrorCode, Result, RuneError};
+use rune_core::private_files::{Below, PrivateFiles};
 
 use crate::contract::ExecutionContext;
 
@@ -117,6 +118,13 @@ pub fn resolve(context: &ExecutionContext, raw: &str) -> Result<ResolvedPath> {
     if raw.contains('\0') {
         return Err(RuneError::invalid_field("path", "path contains a NUL byte")
             .with_observed(raw.escape_debug().to_string()));
+    }
+    if cfg!(windows)
+        && let Some(problem) = rune_core::paths::windows_name_problem(raw)
+    {
+        return Err(RuneError::invalid_field("path", problem)
+            .with_observed(raw)
+            .with_hint("choose another name"));
     }
     let candidate = if let Some(rest) = raw.strip_prefix("~/") {
         home()?.join(rest)
@@ -274,6 +282,14 @@ fn display_separators(path: &str) -> String {
 #[must_use]
 pub fn display_path(context: &ExecutionContext, path: &Utf8Path) -> String {
     display_in(&roots(context), path)
+}
+
+/// Returns the shortest spelling of a path that still names this file when the
+/// model gives it back: relative inside the workspace, absolute elsewhere, an
+/// added directory included.
+#[must_use]
+pub fn shown_path(context: &ExecutionContext, path: &Utf8Path) -> String {
+    display_in(&[absolute(context.workspace())], path)
 }
 
 /// Returns an optional string argument.
@@ -571,6 +587,13 @@ pub fn walk_notes(walker: &Walker) -> String {
     if unreadable > 0 {
         let _ = writeln!(out, "[{unreadable} entries could not be read]");
     }
+    if walker.private > 0 {
+        let _ = writeln!(
+            out,
+            "[private files passed over: {}; name one to ask for it]",
+            walker.private
+        );
+    }
     out
 }
 
@@ -600,6 +623,9 @@ pub struct Walker {
     visited: usize,
     stopped: bool,
     unreadable: usize,
+    /// Private locations this walk passes over, and how many files it met there.
+    below: Below,
+    private: usize,
 }
 
 impl std::fmt::Debug for Walker {
@@ -613,7 +639,8 @@ impl std::fmt::Debug for Walker {
             .field("visited", &self.visited)
             .field("stopped", &self.stopped)
             .field("unreadable", &self.unreadable)
-            .finish()
+            .field("private", &self.private)
+            .finish_non_exhaustive()
     }
 }
 
@@ -643,6 +670,8 @@ impl Walker {
                 visited: 0,
                 stopped: false,
                 unreadable: 0,
+                below: Below::default(),
+                private: 0,
             });
         }
         if !metadata.is_dir() {
@@ -671,7 +700,18 @@ impl Walker {
             visited: 0,
             stopped: false,
             unreadable: 0,
+            below: Below::default(),
+            private: 0,
         })
+    }
+
+    /// Passes over the user's private files, for a tool that works in
+    /// `workspace`. A private file or folder that is itself the root was asked
+    /// for by name, which the permission rules decide.
+    #[must_use]
+    pub fn without_private(mut self, workspace: &Utf8Path) -> Self {
+        self.below = PrivateFiles::current().below(workspace, &self.root);
+        self
     }
 
     /// Returns the root the walk started at.
@@ -749,6 +789,10 @@ impl Iterator for Walker {
                 self.unreadable = self.unreadable.saturating_add(1);
                 continue;
             };
+            if self.below.holds(&path) {
+                self.private = self.private.saturating_add(1);
+                continue;
+            }
             self.visited = self.visited.saturating_add(1);
             let relative = self.relative(&path);
             return Some(Walked { path, relative });
@@ -1486,5 +1530,48 @@ mod tests {
         let (start, end) = head_and_tail(&text, 9000);
         assert_eq!(start.len(), 3000);
         assert_eq!(end.len(), 6000);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_name_windows_takes_for_something_else_is_refused_by_every_file_tool() {
+        let repo = Repo::new();
+        let registry = crate::inventory::builtin_default().expect("registry");
+        for (path, part) in [
+            ("nul", "name of a device"),
+            ("src/CON", "name of a device"),
+            ("logs/com1.txt", "name of a device"),
+            ("notes.txt:hidden", "hidden stream"),
+            ("draft.", "ends in a dot or a space"),
+            ("folder /a.txt", "ends in a dot or a space"),
+        ] {
+            for (tool, arguments) in [
+                (
+                    "write_file",
+                    serde_json::json!({ "path": path, "content": "x" }),
+                ),
+                ("read_file", serde_json::json!({ "path": path })),
+                ("create_directory", serde_json::json!({ "path": path })),
+                (
+                    "rename_file",
+                    serde_json::json!({ "path": "README.md", "new_path": path }),
+                ),
+            ] {
+                let output = registry
+                    .call(tool, &arguments, &repo.context())
+                    .expect("call");
+                assert!(output.is_error, "{tool} {path}");
+                assert!(output.text.contains(part), "{tool} {path}: {}", output.text);
+            }
+        }
+        // Names that only look like one.
+        for path in ["null.txt", "console.log", "src/aux_.rs", "./a.txt", "../x"] {
+            assert_eq!(rune_core::paths::windows_name_problem(path), None, "{path}");
+        }
+        let absolute = repo.path().join("a.txt");
+        assert_eq!(
+            rune_core::paths::windows_name_problem(absolute.as_str()),
+            None
+        );
     }
 }

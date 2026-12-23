@@ -40,7 +40,7 @@
     },
     "exit_code": 0,
     "error_code": null,
-    "final_output": "It still fails because X.",
+    "final_output": "Done.\n\nIt still fails because X.",
     "requests": 4,
     "request_contains": [
       {

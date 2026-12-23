@@ -8,8 +8,11 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+mod artifact;
 mod fixture;
+mod live;
 mod macos;
+mod prices;
 mod site;
 mod windows;
 
@@ -55,20 +58,45 @@ mod targets {
     /// the number printed beside the byte count is an estimate at this divisor.
     pub const PROMPT_BYTES_PER_TOKEN: usize = 4;
 
-    /// Largest accepted first request of the scripted `fix_one_file` session, in bytes,
-    /// with the workspace path replaced by `<workspace>`. Includes the 836 bytes of the
-    /// web tools, which are offered by default.
-    pub const MAX_SCRIPTED_FIRST_REQUEST_BYTES: usize = 9802;
+    /// The most a scripted session may send. Every step sends the whole
+    /// conversation again, so a few bytes more in the prompt, a schema or a tool
+    /// result are paid for on each step of every run.
+    pub struct Session {
+        /// The scenario replayed.
+        pub name: &'static str,
+        /// Its first request, in bytes, with the workspace path replaced by
+        /// `<workspace>`.
+        pub first_bytes: usize,
+        /// Every request body together, in bytes.
+        pub total_bytes: usize,
+        /// Its requests.
+        pub requests: usize,
+        /// Its requests whose cached share falls under one half.
+        pub prefix_breaks: usize,
+    }
 
-    /// Largest accepted sum of every request body in that session, in bytes: the
-    /// web tools add 836 bytes to each of its four requests.
-    pub const MAX_SCRIPTED_SESSION_BYTES: usize = 41379;
-
-    /// Largest accepted number of requests in that session.
-    pub const MAX_SCRIPTED_REQUESTS: usize = 4;
-
-    /// Requests in that session whose cached share falls under one half.
-    pub const MAX_SCRIPTED_PREFIX_BREAKS: usize = 0;
+    /// The numbers measured on Linux, where CI checks them. A change that needs
+    /// more raises them and says here what the bytes are for.
+    pub const SESSIONS: &[Session] = &[
+        // Includes the 836 bytes of the web tools, offered by default, in each
+        // of the four requests, and 75 for what a subagent can be asked.
+        Session {
+            name: "fix_one_file",
+            first_bytes: 9_558,
+            total_bytes: 40_173,
+            requests: 4,
+            prefix_breaks: 0,
+        },
+        // Looking around, two failed checks, two edits and a check that passes:
+        // what an ordinary small task sends.
+        Session {
+            name: "ten_steps",
+            first_bytes: 9_595,
+            total_bytes: 113_340,
+            requests: 10,
+            prefix_breaks: 0,
+        },
+    ];
 }
 
 /// Measured on macOS arm64; other hosts print their numbers without a gate.
@@ -110,7 +138,7 @@ fn main() -> ExitCode {
             print_budget_help();
             Ok(())
         }
-        "budget" => budget(),
+        "budget" => budget(&extra),
         "perf" => perf(&extra),
         "gate" => gate(),
         "release" => release(&extra),
@@ -120,6 +148,8 @@ fn main() -> ExitCode {
         "site" => site(),
         "verify-web" => verify_web(&extra),
         "fixture" => fixture::run(&extra),
+        "live-models" => live::run(&extra),
+        "prices" => workspace_root().and_then(|root| prices::run(&root, &extra)),
         "help" | "--help" | "-h" => {
             print_help();
             Ok(())
@@ -167,7 +197,11 @@ fn print_help() {
     println!(
         "  verify-web  fail unless the generated site and site/demo/rune.wasm match their sources"
     );
+    println!("  prices   refresh the built-in prices and context windows from the public catalog");
     println!("  fixture  copy one traced provider exchange into a conformance fixture");
+    println!(
+        "  live-models  before a release: one tiny paid request to each model Rune picks itself"
+    );
     println!();
     println!(
         "  release takes: cargo xtask release <channel> [version] [target] [--sign-identity <certificate SHA-1>]"
@@ -176,20 +210,27 @@ fn print_help() {
         "  verify-release takes: cargo xtask verify-release <manifest-path> <certificate SHA-1>"
     );
     println!("  benchmark takes: cargo xtask benchmark <executable-path>");
+    println!("  prices takes: cargo xtask prices [--check] [--from <saved catalog>]");
     println!("  fixture takes: cargo xtask fixture <trace-dir> <name> [--pair NNNN]");
+    println!("  live-models takes: cargo xtask live-models [--yes] [--only <provider>]...");
     println!();
     print_budget_help();
 }
 
 /// Explains the measured reference build and the enforced size ceiling.
 fn print_budget_help() {
-    println!("usage: cargo xtask budget [--help]");
+    println!("usage: cargo xtask budget [target] [--record]");
     println!();
-    println!("  Builds the release profile and checks size and startup.");
-    println!("  The audited stripped release build measured 7.83 MiB for");
-    println!("  x86_64-unknown-linux-gnu (GNU/Linux).");
+    println!("  Builds the executable as a release does and checks size and startup, for this");
+    println!("  machine or for the target named.");
     println!(
-        "  The enforced binary size budget is an {} MiB ceiling ({} bytes).",
+        "  The published {} binary, stripped, measured {} MiB.",
+        artifact::LINUX,
+        artifact::stated_mib()
+    );
+    println!("  --record writes the size of that build into the site and the reference.");
+    println!(
+        "  Every published binary is held to an {} MiB ceiling ({} bytes).",
         targets::MAX_BINARY_BYTES / (1024 * 1024),
         targets::MAX_BINARY_BYTES
     );
@@ -214,12 +255,9 @@ fn print_budget_help() {
         "  Tokens are estimated at {} bytes per token, not a tokenizer count.",
         targets::PROMPT_BYTES_PER_TOKEN
     );
-    println!(
-        "  A scripted session (fix_one_file) is replayed against the release binary: its first"
-    );
-    println!(
-        "  request, total request bytes, request count and prefix breaks are checked against ceilings."
-    );
+    println!("  Two scripted sessions, one of four steps and one of ten, are replayed against the");
+    println!("  release binary: the first request, total request bytes, request count and prefix");
+    println!("  breaks of each are checked against stored numbers, so a request that grows fails.");
     println!(
         "  Cache scenarios are replayed against the release binary; any prefix break beyond the"
     );
@@ -971,8 +1009,7 @@ fn perf(extra: &[String]) -> Result<(), String> {
         ),
         _ => return Err(format!("perf: unexpected arguments {extra:?}")),
     };
-    cargo(&["build", "--release", "-p", "rune"])?;
-    let binary = release_binary_path();
+    let binary = artifact::build(env!("TARGET"), "dev")?;
     if let Some(steps) = steps {
         let usage = measure_long_turn(&binary, steps)?;
         println!(
@@ -1024,30 +1061,34 @@ fn perf(extra: &[String]) -> Result<(), String> {
     }
 }
 
-/// Builds the release profile and checks size and startup.
-fn budget() -> Result<(), String> {
-    cargo(&["build", "--release", "-p", "rune"])?;
-
-    let binary = release_binary_path();
+/// Builds an executable as a release does and checks its size and startup.
+///
+/// Takes the target to build, this machine's own without one, and `--record` to
+/// write the measured size where the site and the reference state it.
+fn budget(extra: &[String]) -> Result<(), String> {
+    let (record, target) = match extra {
+        [] => (false, env!("TARGET")),
+        [flag] if flag == "--record" => (true, env!("TARGET")),
+        [target] if !target.starts_with('-') => (false, target.as_str()),
+        [target, flag] if flag == "--record" => (true, target.as_str()),
+        _ => return Err("usage: cargo xtask budget [target] [--record]".to_owned()),
+    };
+    let binary = artifact::build(target, "dev")?;
     let size = std::fs::metadata(&binary)
         .map_err(|err| format!("could not read {}: {err}", binary.display()))?
         .len();
-
-    let mib = size as f64 / (1024.0 * 1024.0);
-    println!("binary size  {size} bytes ({mib:.2} MiB)");
-    if size > targets::MAX_BINARY_BYTES {
-        return Err(format!(
-            "binary exceeds the {} byte ceiling",
-            targets::MAX_BINARY_BYTES
-        ));
+    artifact::check_size(target, size)?;
+    if record {
+        artifact::write_stated_size(&workspace_root()?, target, size)?;
     }
 
     check_startup(&binary)?;
     check_prompt(&binary)?;
     check_tools(&binary)?;
-    check_scripted_session(&binary)?;
+    check_scripted_sessions(&binary)?;
     check_cache_scenarios(&binary)?;
     check_duplicate_dependencies()?;
+    check_keyboard_imports()?;
     Ok(())
 }
 
@@ -1149,15 +1190,35 @@ fn largest_tools(text: &str) -> Vec<(String, usize)> {
     sizes
 }
 
-/// Replays the `fix_one_file` scenario and enforces the request-shape ceilings.
-fn check_scripted_session(binary: &Path) -> Result<(), String> {
-    let path = workspace_root()?.join("crates/rune/tests/scenarios/fix_one_file.json");
+/// Replays the scripted sessions and enforces what each may send.
+///
+/// All of them run before any failure is reported, so one raise of the stored
+/// numbers has every measurement it needs.
+fn check_scripted_sessions(binary: &Path) -> Result<(), String> {
+    let mut failures = Vec::new();
+    for session in targets::SESSIONS {
+        failures.extend(check_scripted_session(binary, session)?);
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
+    }
+}
+
+/// Replays one session and returns what it breached.
+fn check_scripted_session(
+    binary: &Path,
+    session: &targets::Session,
+) -> Result<Vec<String>, String> {
+    let name = session.name;
+    let path = workspace_root()?.join(format!("crates/rune/tests/scenarios/{name}.json"));
     let scenario = rune_testkit::scenario::load(&path)?;
     let report = rune_testkit::scenario::run(binary, &scenario);
     let failures = rune_testkit::scenario::check(&scenario, &report);
     if !failures.is_empty() {
         return Err(format!(
-            "scripted session `fix_one_file` did not pass: {}",
+            "scripted session `{name}` did not pass: {}",
             failures.join("; ")
         ));
     }
@@ -1171,18 +1232,22 @@ fn check_scripted_session(binary: &Path) -> Result<(), String> {
     let count = lengths.len();
     let breaks = report.prefix_breaks;
     println!(
-        "scripted session  fix_one_file: first request {first} bytes (ceiling {}), {total} bytes over {count} requests (ceiling {}, {} requests), {breaks} prefix breaks (ceiling {})",
-        targets::MAX_SCRIPTED_FIRST_REQUEST_BYTES,
-        targets::MAX_SCRIPTED_SESSION_BYTES,
-        targets::MAX_SCRIPTED_REQUESTS,
-        targets::MAX_SCRIPTED_PREFIX_BREAKS,
+        "scripted session  {name}: first request {first} bytes (stored {}), {total} bytes over {count} requests (stored {}, {} requests), {breaks} prefix breaks (stored {})",
+        session.first_bytes, session.total_bytes, session.requests, session.prefix_breaks,
     );
-    let failures = scripted_session_failures(first, total, count, breaks);
-    if failures.is_empty() {
-        Ok(())
+    // The stored bytes were measured on Linux, where CI checks them. The prompt
+    // names the platform and its shell, so elsewhere a request has another size.
+    let (first, total) = if cfg!(target_os = "linux") {
+        (first, total)
     } else {
-        Err(failures.join("; "))
-    }
+        println!(
+            "  bytes are checked on Linux only; requests and prefix breaks are checked here too"
+        );
+        (0, 0)
+    };
+    Ok(scripted_session_failures(
+        session, first, total, count, breaks,
+    ))
 }
 
 /// Replays the cache scenarios and fails on any prefix break beyond the
@@ -1246,37 +1311,36 @@ fn normalized_len(body: &str, paths: &[&str]) -> usize {
     text.len()
 }
 
-/// Compares the measured session against its ceilings, one message per breach.
+/// Compares a measured session with its stored numbers, one message per breach.
 fn scripted_session_failures(
+    session: &targets::Session,
     first: usize,
     total: usize,
     count: usize,
     breaks: usize,
 ) -> Vec<String> {
-    let mut failures = Vec::new();
-    if first > targets::MAX_SCRIPTED_FIRST_REQUEST_BYTES {
-        failures.push(format!(
-            "first scripted request is {first} bytes, ceiling {}",
-            targets::MAX_SCRIPTED_FIRST_REQUEST_BYTES
-        ));
-    }
-    if total > targets::MAX_SCRIPTED_SESSION_BYTES {
-        failures.push(format!(
-            "scripted session sent {total} bytes, ceiling {}",
-            targets::MAX_SCRIPTED_SESSION_BYTES
-        ));
-    }
-    if count > targets::MAX_SCRIPTED_REQUESTS {
-        failures.push(format!(
-            "scripted session made {count} requests, ceiling {}",
-            targets::MAX_SCRIPTED_REQUESTS
-        ));
-    }
-    if breaks > targets::MAX_SCRIPTED_PREFIX_BREAKS {
-        failures.push(format!(
-            "scripted session had {breaks} prefix breaks, ceiling {}",
-            targets::MAX_SCRIPTED_PREFIX_BREAKS
-        ));
+    let name = session.name;
+    let mut failures: Vec<String> = [
+        ("first request", first, session.first_bytes),
+        ("requests together", total, session.total_bytes),
+    ]
+    .into_iter()
+    .filter(|(_, measured, stored)| measured > stored)
+    .map(|(what, measured, stored)| {
+        let grown = measured.saturating_sub(stored);
+        format!(
+            "{name}: the {what} grew by {grown} bytes ({:.1}%) to {measured}; send less, or raise the stored {stored} in xtask and say there what the bytes are for",
+            100.0 * grown as f64 / stored.max(1) as f64
+        )
+    })
+    .collect();
+    for (what, measured, stored) in [
+        ("requests", count, session.requests),
+        ("prefix breaks", breaks, session.prefix_breaks),
+    ] {
+        if measured > stored {
+            failures.push(format!("{name}: {measured} {what}, stored {stored}"));
+        }
     }
     failures
 }
@@ -1311,13 +1375,8 @@ fn prompt_ceiling_failure(bytes: usize) -> Option<String> {
 /// Format, lint, budget, and the full suite, for a pull request.
 fn gate() -> Result<(), String> {
     format_and_lint()?;
-    budget()?;
+    budget(&[])?;
     cargo(&["test", "--workspace"])
-}
-
-/// Path of the built release binary.
-fn release_binary_path() -> PathBuf {
-    binary_path(env!("TARGET"))
 }
 
 /// Cargo resolves a relative target directory against the build's working directory.
@@ -1351,28 +1410,7 @@ fn release(extra: &[String]) -> Result<(), String> {
     }
 
     // The binary reports the channel the archive manifest records.
-    let channel_env = [("RUNE_CHANNEL", channel)];
-    if target == env!("TARGET") {
-        cargo_with_env(
-            &["build", "--release", "--locked", "-p", "rune"],
-            &channel_env,
-        )?;
-    } else {
-        cargo_with_env(
-            &[
-                "build",
-                "--release",
-                "--locked",
-                "-p",
-                "rune",
-                "--target",
-                &target,
-            ],
-            &channel_env,
-        )?;
-    }
-
-    let binary = binary_path(&target);
+    let binary = artifact::build(&target, channel)?;
     let signature = signing_identity
         .as_deref()
         .map(|identity| macos::sign(&binary, identity))
@@ -1386,6 +1424,9 @@ fn release(extra: &[String]) -> Result<(), String> {
     // must run on this machine; host measurements cannot stand in for it.
     let binary_bytes = std::fs::read(&binary)
         .map_err(|err| format!("could not read {}: {err}", binary.display()))?;
+    let size = u64::try_from(binary_bytes.len()).unwrap_or(u64::MAX);
+    artifact::check_size(&target, size)?;
+    artifact::check_stated_size(&target, size)?;
     let measurements = artifact_measurements(&binary, &binary_bytes)?;
 
     std::fs::create_dir_all(&directory)
@@ -1600,19 +1641,6 @@ fn tar_header(name: &str, size: usize) -> [u8; 512] {
     let sum: u32 = header.iter().map(|byte| u32::from(*byte)).sum();
     put(&mut header, 148, format!("{sum:06o}\0 ").as_bytes());
     header
-}
-
-/// Returns the path of the built binary for a target.
-///
-/// A cross build puts its output under the target name; a host build does not.
-fn binary_path(target: &str) -> PathBuf {
-    let mut path = target_directory();
-    if target != env!("TARGET") {
-        path.push(target);
-    }
-    path.push("release");
-    path.push(executable_name(target));
-    path
 }
 
 /// Returns the executable name a platform produces.
@@ -1916,6 +1944,34 @@ fn check_duplicate_dependencies() -> Result<(), String> {
     }
 }
 
+/// The feature of `windows-sys` that imports the keyboard functions the terminal
+/// library already imports in another way.
+const KEYBOARD_FEATURE: &str = "windows-sys feature \"Win32_UI_Input_KeyboardAndMouse\"";
+
+/// Fails when a dependency imports the Windows keyboard functions a second time.
+///
+/// Linked beside the import of the terminal library, a call to one of them ends
+/// the program with an access violation, so every Control key does. A test-only
+/// dependency is enough: tests link it into the binary they run.
+fn check_keyboard_imports() -> Result<(), String> {
+    let output = Command::new("cargo")
+        .args(["tree", "--workspace", "--target", "x86_64-pc-windows-msvc"])
+        .args(["--edges", "normal,dev,features", "--prefix", "none"])
+        .output()
+        .map_err(|err| format!("could not run cargo tree: {err}"))?;
+    if !output.status.success() {
+        return Err("cargo tree failed for Windows".to_owned());
+    }
+    if String::from_utf8_lossy(&output.stdout).contains(KEYBOARD_FEATURE) {
+        return Err(format!(
+            "a dependency turns on {KEYBOARD_FEATURE}, which breaks every Control key on Windows; \
+             find it with `cargo tree --target x86_64-pc-windows-msvc -e features -i windows-sys`"
+        ));
+    }
+    println!("dependencies  the keyboard functions are imported once on Windows");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -2133,40 +2189,39 @@ mod tests {
     }
 
     #[test]
-    fn the_scripted_session_ceilings_fail_only_above_them() {
-        let first = targets::MAX_SCRIPTED_FIRST_REQUEST_BYTES;
-        let total = targets::MAX_SCRIPTED_SESSION_BYTES;
-        let count = targets::MAX_SCRIPTED_REQUESTS;
-        let breaks = targets::MAX_SCRIPTED_PREFIX_BREAKS;
-        assert!(scripted_session_failures(first, total, count, breaks).is_empty());
-        let cases = [
-            (
-                scripted_session_failures(first.saturating_add(1), total, count, breaks),
-                "first scripted request is",
-                first < usize::MAX,
-            ),
-            (
-                scripted_session_failures(first, total.saturating_add(1), count, breaks),
-                "scripted session sent",
-                total < usize::MAX,
-            ),
-            (
-                scripted_session_failures(first, total, count.saturating_add(1), breaks),
-                "scripted session made",
-                count < usize::MAX,
-            ),
-            (
-                scripted_session_failures(first, total, count, breaks + 1),
-                "scripted session had",
-                true,
-            ),
-        ];
-        for (failures, text, reachable) in cases {
-            if reachable {
+    fn a_scripted_session_fails_only_above_its_stored_numbers() {
+        for session in targets::SESSIONS {
+            let measured = [
+                session.first_bytes,
+                session.total_bytes,
+                session.requests,
+                session.prefix_breaks,
+            ];
+            let failures = |[first, total, count, breaks]: [usize; 4]| {
+                scripted_session_failures(session, first, total, count, breaks)
+            };
+            assert!(failures(measured).is_empty(), "{}", session.name);
+            for grown in 0..measured.len() {
+                let mut more = measured;
+                more[grown] = more[grown].saturating_add(1);
+                let failures = failures(more);
                 assert_eq!(failures.len(), 1, "{failures:?}");
-                assert!(failures[0].contains(text), "{failures:?}");
+                assert!(failures[0].starts_with(session.name), "{failures:?}");
             }
         }
+    }
+
+    #[test]
+    fn the_ten_step_session_has_ten_steps_and_a_growth_says_how_much() {
+        let session = targets::SESSIONS
+            .iter()
+            .find(|session| session.name == "ten_steps")
+            .expect("the session");
+        assert_eq!(session.requests, 10);
+        let grown = session.total_bytes.saturating_add(session.total_bytes / 10);
+        let failures =
+            scripted_session_failures(session, session.first_bytes, grown, session.requests, 0);
+        assert!(failures[0].contains("(10.0%)"), "{failures:?}");
     }
 
     #[test]

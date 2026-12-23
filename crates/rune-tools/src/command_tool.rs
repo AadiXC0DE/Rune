@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use rune_context::mcp::schema::check_arguments;
-use rune_core::error::{Result, RuneError};
+use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_exec::session::{Input, Leftovers, Process, SpawnOptions, Streams};
 use serde::Deserialize;
 
@@ -253,12 +253,16 @@ fn relative_cwd(cwd: &str) -> std::result::Result<Utf8PathBuf, String> {
     Ok(path)
 }
 
-/// Reads one definition file; the tool is named by the file's stem.
+/// Reads one definition file; the tool is named by the file's stem. `None` when
+/// `accept` turns its text down.
 ///
 /// # Errors
 ///
 /// Returns the problem as one line naming the file.
-pub fn read_file(path: &Utf8Path) -> std::result::Result<Definition, String> {
+fn read_file(
+    path: &Utf8Path,
+    accept: &mut dyn FnMut(&str, &str) -> bool,
+) -> std::result::Result<Option<Definition>, String> {
     let name = path.file_stem().unwrap_or_default();
     let unreadable = |message: String| format!("command tool `{name}` in {path}: {message}");
     let file = std::fs::File::open(path).map_err(|err| unreadable(err.to_string()))?;
@@ -273,9 +277,12 @@ pub fn read_file(path: &Utf8Path) -> std::result::Result<Definition, String> {
     }
     let text =
         String::from_utf8(bytes).map_err(|_| unreadable("the file is not UTF-8".to_owned()))?;
+    if !accept(name, &text) {
+        return Ok(None);
+    }
     let value: toml::Value = toml::from_str(&text)
         .map_err(|err| unreadable(format!("could not parse: {}", err.message())))?;
-    Definition::parse(name, &value, path)
+    Definition::parse(name, &value, path).map(Some)
 }
 
 /// What a directory of definition files holds.
@@ -287,9 +294,13 @@ pub struct Directory {
     pub problems: Vec<String>,
 }
 
-/// Reads every `*.toml` file of `directory`. A missing directory holds nothing.
+/// Reads every `*.toml` file of `directory` whose name and text `accept` takes.
+/// A missing directory holds nothing.
 #[must_use]
-pub fn read_directory(directory: &Utf8Path) -> Directory {
+pub fn read_directory(
+    directory: &Utf8Path,
+    accept: &mut dyn FnMut(&str, &str) -> bool,
+) -> Directory {
     let mut found = Directory::default();
     let Ok(entries) = directory.read_dir_utf8() else {
         return found;
@@ -308,8 +319,8 @@ pub fn read_directory(directory: &Utf8Path) -> Directory {
         files.truncate(MAX_DEFINITION_FILES);
     }
     for file in files {
-        match read_file(&file) {
-            Ok(definition) => found.definitions.push(definition),
+        match read_file(&file, accept) {
+            Ok(definition) => found.definitions.extend(definition),
             Err(problem) => found.problems.push(problem),
         }
     }
@@ -411,7 +422,7 @@ impl CommandTool {
                 }
             };
         }
-        let (text, full_text) = bounded(stdout, cap);
+        let (text, full_text) = bounded(crate::plain_output::plain(stdout), cap);
         ToolOutput {
             produced_bytes: produced,
             full_text,
@@ -515,6 +526,12 @@ impl Tool for CommandTool {
         match waited {
             Err(err) => {
                 process.terminate(true);
+                if err.code() == ErrorCode::Cancelled {
+                    process.drain_output(DRAIN_WINDOW);
+                    let (stdout, _) = captured(process.stdout());
+                    let cap = self.limits.output_cap(context);
+                    return Err(crate::shell::stopped(bounded(stdout, cap).0));
+                }
                 return Err(err);
             }
             // The timeout ends the tree on its own thread; this only covers a
@@ -525,7 +542,10 @@ impl Tool for CommandTool {
             Ok(Some(_)) => {}
         }
         process.drain_output(DRAIN_WINDOW);
-        Ok(self.result(&process, self.limits.output_cap(context)))
+        let mut output = self.result(&process, self.limits.output_cap(context));
+        let ended_well = !output.is_error;
+        crate::hosts::tell_refused(&mut output.text, ended_well, &process, context);
+        Ok(output)
     }
 }
 
@@ -686,7 +706,7 @@ mod tests {
         .expect("bad");
         std::fs::write(root.join("broken.toml"), "description = \n").expect("broken");
         std::fs::write(root.join("notes.txt"), "not a tool").expect("notes");
-        let found = read_directory(&root);
+        let found = read_directory(&root, &mut |_, _| true);
         let names: Vec<&str> = found.definitions.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(names, ["a", "b"]);
         assert_eq!(found.problems.len(), 2, "{:?}", found.problems);
@@ -706,7 +726,10 @@ mod tests {
             "{:?}",
             found.problems
         );
-        assert_eq!(read_directory(&root.join("missing")), Directory::default());
+        assert_eq!(
+            read_directory(&root.join("missing"), &mut |_, _| true),
+            Directory::default()
+        );
     }
 
     /// The interpreter the fixture runs under: Windows installs it as `python`.

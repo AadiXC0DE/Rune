@@ -262,6 +262,30 @@ impl TestHost {
 }
 
 impl Host for TestHost {
+    rune_agent::host_without!(
+        fast_mode,
+        provider_order,
+        provider_strict,
+        observed_overflow,
+        context_replaced,
+        compaction_abandoned,
+        observe_response,
+        pre_compact,
+        answer_note,
+        refused,
+        journal,
+        step_results,
+        record_child_usage,
+        request_cut,
+        late_work,
+        host_refused,
+        check_spending,
+        step_cost,
+        other_providers,
+        provider_head_timeout_ms,
+        conversation
+    );
+
     fn dialect(&self) -> &dyn Provider {
         self.dialect.as_ref()
     }
@@ -464,22 +488,15 @@ impl Host for TestHost {
         self.events.lock().expect("lock").push(event);
     }
 
-    fn pre_tool(
-        &self,
-        call: &rune_agent::turn::PreparedCall,
-    ) -> Result<Option<rune_agent::turn::HookVeto>> {
-        self.hook_calls
-            .lock()
-            .expect("hook calls")
-            .push(call.id.clone());
-        Ok(self.hook_veto.clone())
-    }
-
     fn pre_tool_outcome(
         &self,
         call: &rune_agent::turn::PreparedCall,
     ) -> Result<rune_agent::turn::PreToolOutcome> {
-        let veto = self.pre_tool(call)?;
+        self.hook_calls
+            .lock()
+            .expect("hook calls")
+            .push(call.id.clone());
+        let veto = self.hook_veto.clone();
         if let Some((_, arguments)) = self
             .hook_rewrites
             .iter()
@@ -500,7 +517,10 @@ impl Host for TestHost {
         &self,
         result: &rune_agent::turn::CallResult,
     ) -> Option<rune_agent::turn::PostToolEffect> {
-        self.post_tool(result);
+        self.post_results
+            .lock()
+            .expect("post results")
+            .push((result.clone(), std::thread::current().id()));
         self.post_effects.lock().expect("effects").pop_front()
     }
 
@@ -519,13 +539,6 @@ impl Host for TestHost {
             .push(continues);
         self.turn_end_continues
             .then(|| ("keep going".to_owned(), "the tests are not run".to_owned()))
-    }
-
-    fn post_tool(&self, result: &rune_agent::turn::CallResult) {
-        self.post_results
-            .lock()
-            .expect("post results")
-            .push((result.clone(), std::thread::current().id()));
     }
 
     fn execute(&self, name: &str, arguments: &serde_json::Value) -> Result<ToolOutput> {
@@ -1802,6 +1815,102 @@ fn leading_subagent_calls_run_four_at_a_time() {
 }
 
 #[test]
+fn a_tool_that_panics_is_a_failed_result_and_the_turn_goes_on() {
+    use rune_tools::{Activity, Tool};
+
+    struct Broken {
+        name: &'static str,
+        read_only: bool,
+    }
+
+    impl Tool for Broken {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+
+        fn description(&self) -> &'static str {
+            "Stop on a defect."
+        }
+
+        fn input_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+
+        fn activity(&self) -> Activity {
+            Activity::Read
+        }
+
+        fn is_read_only(&self) -> bool {
+            self.read_only
+        }
+
+        fn call(
+            &self,
+            _arguments: &serde_json::Value,
+            _context: &ExecutionContext,
+        ) -> Result<ToolOutput> {
+            panic!("fixture defect")
+        }
+    }
+
+    // Two reads run side by side on threads of their own; the change runs alone
+    // on the turn's.
+    let names = ["broken_read", "broken_read", "broken_change"];
+    let mut frames: Vec<String> = names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            serde_json::json!({"choices": [{"index": 0, "delta": {"tool_calls": [{
+                "index": index, "id": format!("call_{index}"), "function": {"name": name,
+                "arguments": serde_json::json!({"part": index}).to_string()}
+            }]}}]})
+            .to_string()
+        })
+        .collect();
+    frames.push(r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#.to_owned());
+    frames.push("[DONE]".to_owned());
+    let endpoint = MockEndpoint::start(vec![
+        Script::Frames(frames),
+        Script::text("went another way"),
+    ]);
+    let mut registry = Registry::new();
+    for (name, read_only) in [("broken_read", true), ("broken_change", false)] {
+        registry
+            .insert(Box::new(Broken { name, read_only }))
+            .expect("fixture registration");
+    }
+    let mut host = TestHost::new(endpoint).with_tools(registry.all_schemas());
+    host.registry = Some(registry);
+    let mut history = rune_agent::History::new();
+    history.push_user("try the broken tools");
+
+    let outcome = run_turn(&mut history, &host).expect("the turn survives");
+    assert_eq!(outcome.stop_reason, StopReason::Completed);
+    assert_eq!(outcome.calls.len(), 3);
+    for call in &outcome.calls {
+        assert!(call.output.is_error, "{}", call.output.text);
+        assert!(
+            call.output.text.contains("fixture defect"),
+            "{}",
+            call.output.text
+        );
+    }
+    let request = host
+        .server
+        .as_ref()
+        .expect("endpoint")
+        .last_body()
+        .expect("request");
+    let answered = request["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .count();
+    assert_eq!(answered, 3, "every call is answered");
+}
+
+#[test]
 fn reads_overlap_at_cap_two_and_drain_before_a_pending_mutation() {
     let calls = [
         ("fixture_read", "a"),
@@ -2134,24 +2243,29 @@ fn a_file_denial_blocks_equivalent_paths_but_allows_an_unrelated_read() {
 }
 
 #[test]
-fn full_access_overrides_a_deny_rule() {
-    let endpoint = MockEndpoint::start(vec![
-        Script::tool_call("call_1", "read_file", "{\"path\":\"/etc/passwd\"}"),
-        Script::text("done"),
-    ]);
-    let mut rules = RuleSet::new();
-    rules.push(Rule::deny("*", "*", Layer::User));
-    let host = TestHost::new(endpoint)
-        .with_tools(vec![read_tool()])
-        .with_rules(rules)
-        .with_mode(PermissionMode::FullAccess);
+fn full_access_holds_to_a_written_deny_and_passes_over_a_shipped_one() {
+    for (layer, runs) in [(Layer::User, false), (Layer::Default, true)] {
+        let endpoint = MockEndpoint::start(vec![
+            Script::tool_call("call_1", "read_file", "{\"path\":\"/etc/passwd\"}"),
+            Script::text("done"),
+        ]);
+        let mut rules = RuleSet::new();
+        rules.push(Rule::deny("*", "*", layer));
+        let host = TestHost::new(endpoint)
+            .with_tools(vec![read_tool()])
+            .with_rules(rules)
+            .with_mode(PermissionMode::FullAccess);
 
-    let mut history = rune_agent::History::new();
-    history.push_user("read it");
+        let mut history = rune_agent::History::new();
+        history.push_user("read it");
 
-    let outcome = run_turn(&mut history, &host).expect("turn");
-    assert!(outcome.calls[0].executed);
-    assert_eq!(host.executed_calls().len(), 1);
+        let outcome = run_turn(&mut history, &host).expect("turn");
+        assert_eq!(
+            outcome.calls[0].executed, runs,
+            "a deny at the {layer} layer"
+        );
+        assert_eq!(host.executed_calls().len(), usize::from(runs));
+    }
 }
 
 #[test]
@@ -2495,11 +2609,15 @@ fn tool_failure_codes_and_hints_reach_the_provider_through_both_execution_paths(
             .iter()
             .find(|message| message["tool_call_id"] == "call_hint")
             .expect("the provider received the failure");
-        assert_eq!(result["is_error"], true);
-        assert_eq!(result["content"], outcome.calls[0].output.text);
+        // The dialect has no failure field, so the text says it.
+        assert!(result.get("is_error").is_none(), "{result}");
+        let diagnostic = result["content"]
+            .as_str()
+            .and_then(|text| text.strip_prefix("error: "))
+            .expect("a marked failure");
+        assert_eq!(diagnostic, outcome.calls[0].output.text);
         let diagnostic: serde_json::Value =
-            serde_json::from_str(result["content"].as_str().expect("result text"))
-                .expect("diagnostic JSON");
+            serde_json::from_str(diagnostic).expect("diagnostic JSON");
         assert_eq!(diagnostic["code"], "not_found");
         assert_eq!(diagnostic["message"], "missing");
         assert_eq!(diagnostic["detail"]["hint"], "try other.txt");
@@ -2557,8 +2675,11 @@ fn an_extreme_grep_context_is_reported_to_the_model_and_the_session_continues() 
         .iter()
         .find(|message| message["tool_call_id"] == "bad_context")
         .expect("the provider received the validation error");
-    assert_eq!(result["is_error"], true);
-    assert_eq!(result["content"], rejected.calls[0].output.text);
+    assert!(result.get("is_error").is_none(), "{result}");
+    assert_eq!(
+        result["content"],
+        format!("error: {}", rejected.calls[0].output.text)
+    );
 
     history.push_user("search again with valid context");
     let recovered = run_turn(&mut history, &host).expect("the next turn runs");
@@ -3813,6 +3934,7 @@ fn a_call_left_unrun_by_a_cancellation_is_still_answered() {
         })
         .collect();
     assert_eq!(answers.len(), 2, "{answers:?}");
+    assert!(answers[0].contains("the user stopped"), "{answers:?}");
     assert!(answers[1].contains("not run"), "{answers:?}");
 
     // The conversation carries on from the cancelled turn.
@@ -3820,6 +3942,36 @@ fn a_call_left_unrun_by_a_cancellation_is_still_answered() {
     history.push_user("carry on");
     let outcome = run_turn(&mut history, &host).expect("the next turn runs");
     assert_eq!(outcome.text, "done");
+}
+
+#[test]
+fn an_interrupted_call_tells_the_model_who_stopped_it_and_what_it_printed() {
+    let endpoint = MockEndpoint::start(vec![
+        Script::tool_call("call_1", "read_file", "{\"path\":\"a.txt\"}"),
+        Script::text("done"),
+    ]);
+    let mut host = TestHost::new(endpoint).with_tools(vec![read_tool()]);
+    host.tool_error = Some(
+        rune_agent::steering::cancelled_error().with_observed("$ make\nhalf way\n[stopped]\n"),
+    );
+    let mut history = rune_agent::History::new();
+    history.push_user("build it");
+    let _ = run_turn(&mut history, &host);
+    history.push_user("carry on");
+    host.tool_error = None;
+    run_turn(&mut history, &host).expect("the next turn runs");
+    let request = host
+        .server
+        .as_ref()
+        .expect("server")
+        .last_body()
+        .expect("a request")
+        .to_string();
+    let told = concat!(
+        r"the user stopped this call before it finished. Its output until then:\n",
+        r"$ make\nhalf way\n[stopped]",
+    );
+    assert!(request.contains(told), "{request}");
 }
 
 #[test]
@@ -4927,7 +5079,7 @@ fn pre_tool_veto_answers_sequential_and_concurrent_calls_without_execution() {
             assert_eq!(result["tool_call_id"], id);
             assert_eq!(
                 result["content"],
-                "pre-tool hook `fixture guard` vetoed: maintenance window"
+                "error: pre-tool hook `fixture guard` vetoed: maintenance window"
             );
         }
     }
@@ -5393,6 +5545,7 @@ fn objective_estimates_count_complete_calls_and_anthropic_cache_tokens() {
                 cache_read_tokens: Some(3),
                 cache_write_tokens: Some(7),
                 reasoning_tokens: Some(2),
+                ..Usage::default()
             }),
         )
         .expect("charge caches");

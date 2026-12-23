@@ -7,6 +7,9 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// The editor every system of its kind has.
+const DEFAULT_EDITOR: &str = if cfg!(windows) { "notepad" } else { "vi" };
+
 pub(crate) fn edit(draft: &str) -> io::Result<String> {
     let editor = configured_editor(std::env::var_os("VISUAL"), std::env::var_os("EDITOR"));
     edit_with(draft, &editor)
@@ -16,7 +19,7 @@ fn configured_editor(visual: Option<OsString>, editor: Option<OsString>) -> OsSt
     visual
         .filter(|value| !value.is_empty())
         .or_else(|| editor.filter(|value| !value.is_empty()))
-        .unwrap_or_else(|| OsString::from("vi"))
+        .unwrap_or_else(|| OsString::from(DEFAULT_EDITOR))
 }
 
 fn edit_with(draft: &str, editor: &std::ffi::OsStr) -> io::Result<String> {
@@ -83,7 +86,7 @@ fn command_for(program: &std::ffi::OsStr, path: &std::path::Path) -> Command {
     // The configured command may contain arguments and quoting. The scratch
     // path is passed separately so it never becomes shell syntax.
     #[cfg(not(windows))]
-    let command = {
+    let mut command = {
         let mut script = program.to_os_string();
         script.push(" \"$1\"");
         let mut command = Command::new("sh");
@@ -91,14 +94,21 @@ fn command_for(program: &std::ffi::OsStr, path: &std::path::Path) -> Command {
         command
     };
     #[cfg(windows)]
-    let command = {
-        let mut script = program.to_os_string();
-        script.push(" \"%RUNE_EDITOR_DRAFT%\"");
+    let mut command = {
+        use std::os::windows::process::CommandExt as _;
+        // `cmd.exe` does not undo the way the standard library quotes. `/S`
+        // takes off the outer pair and leaves the rest as it is written.
+        let mut script = OsString::from("\"");
+        script.push(program);
+        script.push(" \"%RUNE_EDITOR_DRAFT%\"\"");
         let mut command = Command::new("cmd");
-        command.args(["/D", "/S", "/C"]).arg(script);
+        command.args(["/D", "/S", "/C"]).raw_arg(script);
         command.env("RUNE_EDITOR_DRAFT", path);
         command
     };
+    // With it the editor could register itself as what the terminal brings
+    // back after a restart, in place of this session.
+    command.env_remove("OSC7577_TOKEN");
     command
 }
 
@@ -164,7 +174,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn editor_selection_prefers_visual_then_editor_then_vi() {
+    fn editor_selection_prefers_visual_then_editor_then_the_systems() {
         assert_eq!(
             configured_editor(Some("visual --wait".into()), Some("editor".into())),
             "visual --wait"
@@ -173,7 +183,17 @@ mod tests {
             configured_editor(Some("".into()), Some("editor".into())),
             "editor"
         );
-        assert_eq!(configured_editor(None, Some("".into())), "vi");
+        assert_eq!(configured_editor(None, Some("".into())), DEFAULT_EDITOR);
+    }
+
+    #[test]
+    fn the_editor_does_not_get_the_terminals_resume_token() {
+        let command = command_for("editor".as_ref(), "draft".as_ref());
+        assert!(
+            command
+                .get_envs()
+                .any(|(name, value)| name == "OSC7577_TOKEN" && value.is_none())
+        );
     }
 
     #[test]
@@ -193,6 +213,25 @@ mod tests {
         assert_eq!(pick(None, false, Some("v"), Some("e")), "v");
         assert_eq!(pick(None, false, Some(""), Some("e")), "e");
         assert_eq!(pick(None, false, None, None), "more");
+    }
+
+    /// The editor has a space in its folder and an argument, as many have.
+    #[cfg(windows)]
+    #[test]
+    fn an_editor_on_windows_changes_the_draft() {
+        let dir = tempfile::tempdir().expect("fixture");
+        let folder = dir.path().join("an editor");
+        std::fs::create_dir(&folder).expect("folder");
+        let script = folder.join("append.cmd");
+        std::fs::write(&script, "@echo %~1>>%2\r\n").expect("script");
+        let editor = format!("\"{}\" added", script.display());
+        let edited = edit_with("a draft\r\n", editor.as_ref()).expect("edited");
+        assert_eq!(edited, "a draft\r\nadded\r\n");
+
+        let shown = dir.path().join("shown.txt");
+        let pager = format!("copy /y nul \"{}\" >nul & type", shown.display());
+        page_with("a line\n", pager.as_ref()).expect("paged");
+        assert!(shown.exists());
     }
 
     #[cfg(unix)]

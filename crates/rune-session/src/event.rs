@@ -74,6 +74,12 @@ pub enum SessionEvent {
         /// Message text.
         text: String,
     },
+    /// What the person wrote of the message before it, when that is not all of
+    /// it: a command of the project, a file or a hook gave the rest.
+    Typed {
+        /// The person's own words.
+        text: String,
+    },
     /// The model contributed a message.
     AssistantMessage {
         /// Turn the message belongs to.
@@ -209,6 +215,9 @@ pub enum SessionEvent {
         model: String,
         /// Selected reasoning effort.
         effort: Effort,
+        /// The provider that serves the model, when the host has several.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
     },
     /// The session was created as a child of another.
     ///
@@ -251,6 +260,10 @@ pub enum SessionEvent {
         skipped: Vec<String>,
         /// False when the snapshot did not finish before the turn changed files.
         complete: bool,
+        /// The command it was taken before, for a snapshot in the middle of a
+        /// turn; absent for one at the turn's start or end.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<String>,
     },
     /// The workspace was put back to an earlier or later checkpoint.
     Restored {
@@ -313,6 +326,7 @@ impl SessionEvent {
             Self::TurnCancelled { .. } => "turn_cancelled",
             Self::TurnFailed { .. } => "turn_failed",
             Self::UserMessage { .. } => "user_message",
+            Self::Typed { .. } => "typed",
             Self::AssistantMessage { .. } => "assistant_message",
             Self::AssistantContent { .. } => "assistant_content",
             Self::AssistantDelta { .. } => "assistant_delta",
@@ -928,6 +942,7 @@ mod tests {
             SessionEvent::ModelSet {
                 model: "fixture/model".to_owned(),
                 effort: Effort::Max,
+                provider: Some("fixture".to_owned()),
             },
         ];
 
@@ -952,10 +967,13 @@ mod tests {
                 parent: Some("beef".to_owned()),
                 skipped: vec!["big.bin".to_owned()],
                 complete: false,
+                before: None,
             },
         );
         let line = original.encode().expect("encode");
         let value: serde_json::Value = serde_json::from_str(&line).expect("json");
+        // As every version before the field wrote it.
+        assert_eq!(value["event"].get("before"), None);
         assert_eq!(value["event"]["kind"], "workspace_checkpoint");
         assert_eq!(value["event"]["boundary"], "end");
         assert_eq!(original.event.kind(), "workspace_checkpoint");

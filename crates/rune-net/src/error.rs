@@ -22,10 +22,14 @@ pub enum FailureKind {
     Unauthorized,
     /// The account is out of credit or quota.
     QuotaExceeded,
+    /// The plan or billing behind the key is not active. The key is fine.
+    PlanInactive,
     /// The endpoint rate limited the request.
     RateLimited,
     /// The model identifier is unknown to the endpoint.
     ModelNotFound,
+    /// The endpoint has the model, and this key or plan may not use it.
+    ModelNotAllowed,
     /// The context is longer than the model accepts.
     ContextTooLong,
     /// The endpoint is temporarily unavailable.
@@ -62,8 +66,10 @@ impl FailureKind {
             Self::InvalidRequest => "invalid_request",
             Self::Unauthorized => "unauthorized",
             Self::QuotaExceeded => "quota_exceeded",
+            Self::PlanInactive => "plan_inactive",
             Self::RateLimited => "rate_limited",
             Self::ModelNotFound => "model_not_found",
+            Self::ModelNotAllowed => "model_not_allowed",
             Self::ContextTooLong => "context_too_long",
             Self::Unavailable => "unavailable",
             Self::Timeout => "timeout",
@@ -107,6 +113,7 @@ impl FailureKind {
             self,
             Self::InvalidRequest
                 | Self::ModelNotFound
+                | Self::ModelNotAllowed
                 | Self::ContextTooLong
                 | Self::ContentFiltered
         )
@@ -118,9 +125,9 @@ impl FailureKind {
         match self {
             Self::InvalidRequest => ErrorCode::InvalidField,
             Self::Unauthorized => ErrorCode::AuthenticationRequired,
-            Self::QuotaExceeded => ErrorCode::LimitExceeded,
+            Self::QuotaExceeded | Self::PlanInactive => ErrorCode::LimitExceeded,
             Self::RateLimited => ErrorCode::RateLimited,
-            Self::ModelNotFound => ErrorCode::NotFound,
+            Self::ModelNotFound | Self::ModelNotAllowed => ErrorCode::NotFound,
             Self::ContextTooLong => ErrorCode::TooLarge,
             Self::Unavailable | Self::Network | Self::Unreachable | Self::Decode => {
                 ErrorCode::TransportFailure
@@ -328,7 +335,11 @@ impl NetError {
         if let Some(millis) = self.retry_after_ms {
             error = error.with_retry_after(millis);
         }
-        error
+        match self.kind {
+            FailureKind::ContentFiltered => error.with_invariant(REFUSED),
+            FailureKind::QuotaExceeded | FailureKind::PlanInactive => as_limit(error),
+            _ => error,
+        }
     }
 
     /// Returns the repair hint, when one was attached.
@@ -355,19 +366,29 @@ impl NetError {
         let has = |phrases: &[&str]| phrases.iter().any(|phrase| lower.contains(phrase));
         let client_error = (400..500).contains(&status);
 
-        let (kind, hint) = if is_overflow(Some(status), code, &text) {
+        let (kind, hint) = if let Some((kind, hint)) = code.and_then(crate::chatgpt::meaning) {
+            (kind, Some(hint))
+        } else if is_overflow(Some(status), code, &text) {
             (FailureKind::ContextTooLong, Some(OVERFLOW_HINT))
         } else if status == 413 {
             (FailureKind::InvalidRequest, Some(BODY_TOO_LARGE_HINT))
         } else if client_error && has(POLICY) {
             (FailureKind::ContentFiltered, None)
+        } else if client_error && has(PLAN) {
+            (FailureKind::PlanInactive, Some(PLAN_HINT))
         } else if status == 402
-            || (matches!(status, 400 | 429) && has(QUOTA))
+            || (matches!(status, 400 | 401 | 403 | 429) && has(QUOTA))
             || code == Some("insufficient_quota")
         {
             (FailureKind::QuotaExceeded, Some(QUOTA_HINT))
-        } else if matches!(status, 401 | 403) || (status == 400 && has(AUTH_400)) {
+        } else if matches!(status, 400 | 401 | 403) && has(MODEL_ACCESS) {
+            (FailureKind::ModelNotAllowed, Some(MODEL_ACCESS_HINT))
+        } else if matches!(status, 400 | 401 | 403) && has(NO_KEY) {
+            (FailureKind::Unauthorized, Some(NO_KEY_HINT))
+        } else if status == 401 || (matches!(status, 400 | 403) && has(WRONG_KEY)) {
             (FailureKind::Unauthorized, Some(AUTH_HINT))
+        } else if status == 403 {
+            (FailureKind::Unauthorized, Some(FORBIDDEN_HINT))
         } else if status == 429 {
             (FailureKind::RateLimited, None)
         } else if matches!(status, 408 | 504) {
@@ -375,7 +396,12 @@ impl NetError {
         } else if status == 409 || status >= 500 {
             (FailureKind::Unavailable, None)
         } else if status == 404 {
-            (FailureKind::ModelNotFound, None)
+            let hint = if has(&["model"]) {
+                MODEL_HINT
+            } else {
+                NOT_FOUND_HINT
+            };
+            (FailureKind::ModelNotFound, Some(hint))
         } else if client_error {
             (FailureKind::InvalidRequest, None)
         } else {
@@ -393,6 +419,10 @@ impl NetError {
         if let Some(hint) = hint {
             error = error.with_hint(hint);
         }
+        if kind == FailureKind::ContentFiltered {
+            let body = serde_json::from_str(body).unwrap_or_default();
+            error = error.with_hint(refusal_hint(&body));
+        }
         error.overflow_inferred = kind == FailureKind::ContextTooLong && body.trim().is_empty();
         error
     }
@@ -401,8 +431,15 @@ impl NetError {
 const OVERFLOW_HINT: &str = "the conversation is longer than this model accepts";
 const BODY_TOO_LARGE_HINT: &str = "the request body is larger than the endpoint accepts; remove large attachments or output from the conversation";
 const QUOTA_HINT: &str = "the account behind this key is out of credit or quota; add credit on the provider's billing page, or run `rune connect` to use another key";
-const AUTH_HINT: &str =
-    "the provider refused the credential; run `rune connect` to store a new key";
+const PLAN_HINT: &str = "the key is fine, but the plan or billing behind it is not active; renew it on the provider's billing page, or run `rune connect` to use another key";
+const AUTH_HINT: &str = "the provider refused this key; run `rune connect` or fix the exported key";
+const NO_KEY_HINT: &str =
+    "the request reached the provider without a key; run `rune connect` to store one";
+const FORBIDDEN_HINT: &str = "the provider knows this key and does not allow it this; check the plan and the key's permissions on the provider's site, or run `rune connect` to use another key";
+const MODEL_ACCESS_HINT: &str = "this key or plan may not use this model; run `rune models` to see the ones it lists and choose one with `--model`, or ask for access on the provider's site";
+const MODEL_HINT: &str = "this key does not see that model; run `rune models` to list the ones it does and choose one with `--model`";
+const NOT_FOUND_HINT: &str =
+    "nothing answers at that address; check `base_url`, then the model id with `rune models`";
 
 /// Wordings vendors use for a request longer than the model's context window.
 const OVERFLOW_PATTERNS: &[&str] = &[
@@ -457,29 +494,259 @@ const OVERFLOW_CODES: &[&str] = &[
     "request_too_large",
 ];
 
+/// Wordings for an account that has nothing left to spend.
 const QUOTA: &[&str] = &[
     "insufficient_quota",
     "insufficient quota",
     "insufficient balance",
     "insufficient_balance",
+    "insufficient credit",
+    "insufficient_credit",
+    "insufficient fund",
+    "insufficient_fund",
     "exceeded your current quota",
+    "exceeded_current_quota",
     "budget exceeded",
     "usage limit",
-    "package has expired",
+    "usage_limit",
+    "spending limit",
+    "spend limit",
+    "spend_limit",
+    "key limit exceeded",
     "credit balance is too low",
+    "any credits",
+    "out of credits",
+    "available credits",
 ];
 
-const AUTH_400: &[&str] = &[
+/// Wordings for a plan, subscription or billing set-up that is not active.
+/// Read before the quota ones: renewing helps here and adding credit does not.
+const PLAN: &[&str] = &[
+    "package has expired",
+    "plan has expired",
+    "plan expired",
+    "subscription has expired",
+    "subscription expired",
+    "subscription has ended",
+    "subscription has lapsed",
+    "subscription has been cancel",
+    "subscription is not active",
+    "subscription is inactive",
+    "no active subscription",
+    "an active subscription",
+    "renew your subscription",
+    "billing_not_active",
+    "account is not active",
+    "organization has been disabled",
+    "payment method",
+    "credit card on file",
+];
+
+/// Wordings for a model that exists and that this key or plan may not use.
+const MODEL_ACCESS: &[&str] = &[
+    "does not have access to model",
+    "do not have access to model",
+    "not have access to the model",
+    "not have access to this model",
+    "not yet include access to",
+    "not allowed to access model",
+    "key_model_access_denied",
+    "model_permission_blocked",
+    "permission to access model",
+    "permission to access the model",
+    "permission to use this model",
+    "not authorized to access this model",
+    "not included in your plan",
+    "not available on your plan",
+    "not available in your plan",
+];
+
+/// Wordings for a request that carried no key at all.
+const NO_KEY: &[&str] = &[
+    "no auth credentials found",
+    "didn't provide an api key",
+    "did not provide an api key",
+    "missing bearer",
+    "missing api key",
+    "no api key provided",
+    "x-api-key header is required",
+    "unregistered callers",
+];
+
+/// Wordings for a key the endpoint does not accept, for the endpoints that say
+/// so with another status than 401.
+const WRONG_KEY: &[&str] = &[
     "incorrect api key",
     "invalid api key",
     "invalid x-api-key",
     "api key not valid",
+    "api key is invalid",
+    "api key was reported as leaked",
+    "api key expired",
+    "api key has expired",
 ];
+
+/// The invariant of an error that says a provider declined on policy grounds.
+const REFUSED: &str = "provider_policy";
+
+/// Whether `error` says that the provider declined the request on policy
+/// grounds, which another model may not.
+#[must_use]
+pub fn is_refusal(error: &RuneError) -> bool {
+    error.detail().invariant.as_deref() == Some(REFUSED)
+}
+
+/// The invariant of an error that says a limit of the account is reached.
+const LIMIT: &str = "provider_limit";
+
+/// Shortest wait worth naming as the time a limit resets.
+const NAMED_RESET_MS: u64 = 60_000;
+
+/// Whether `error` says that a plan or usage limit is reached or that credit is
+/// gone. Sending the request again does not help, another account may.
+#[must_use]
+pub fn is_limit(error: &RuneError) -> bool {
+    error.detail().invariant.as_deref() == Some(LIMIT)
+}
+
+/// Marks a failure as such a limit, and says when it resets if the provider did.
+#[must_use]
+pub fn as_limit(error: RuneError) -> RuneError {
+    let error = error.with_invariant(LIMIT);
+    let detail = error.detail();
+    // The vendor asks not to take any delay for the time this one resets.
+    let unsaid = detail.provider_code.as_deref() == Some(crate::chatgpt::LIMIT_REACHED);
+    let Some(wait) = detail
+        .retry_after_ms
+        .filter(|wait| *wait >= NAMED_RESET_MS && !unsaid)
+    else {
+        return error;
+    };
+    let resets = format!("the limit resets in {}", in_words(wait));
+    let hint = match error.hint() {
+        Some(hint) => format!("{hint}; {resets}"),
+        None => resets,
+    };
+    error.with_hint(hint)
+}
+
+/// Says how long a wait is, to the minute: `3 h 20 min`.
+fn in_words(millis: u64) -> String {
+    let minutes = millis.div_ceil(60_000);
+    let (days, hours) = (minutes / 1_440, minutes % 1_440 / 60);
+    let rest = minutes % 60;
+    let parts = [(days, "d"), (hours, "h"), (rest, "min")];
+    parts
+        .iter()
+        .filter(|(count, _)| *count > 0)
+        .take(2)
+        .map(|(count, unit)| format!("{count} {unit}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Reads from an error's body in how many milliseconds a limit resets, for the
+/// endpoints that say so there rather than in a header.
+#[must_use]
+pub fn reset_in(body: &serde_json::Value, now: jiff::Timestamp) -> Option<u64> {
+    let error = body.get("error").unwrap_or(body);
+    if let Some(seconds) = error.get("resets_in_seconds").and_then(as_number) {
+        return Some(seconds.saturating_mul(1_000));
+    }
+    let at = [
+        "/resets_at",
+        "/reset_at",
+        "/metadata/headers/X-RateLimit-Reset",
+    ]
+    .iter()
+    .find_map(|path| error.pointer(path))?;
+    let at = match as_number(at) {
+        // A moment in seconds has ten digits until the year 2286.
+        Some(moment) if moment < 100_000_000_000 => moment.saturating_mul(1_000),
+        Some(moment) => moment,
+        None => at
+            .as_str()?
+            .parse::<jiff::Timestamp>()
+            .ok()?
+            .as_millisecond()
+            .try_into()
+            .ok()?,
+    };
+    at.checked_sub(u64::try_from(now.as_millisecond()).ok()?)
+}
+
+/// A whole number, also one written as text.
+fn as_number(value: &serde_json::Value) -> Option<u64> {
+    value.as_u64().or_else(|| value.as_str()?.parse().ok())
+}
+
+/// The failure a stream reports when it names a limit of the account.
+pub(crate) fn limit_in_stream(
+    error: &serde_json::Value,
+    code: Option<&str>,
+    message: &str,
+) -> Option<NetError> {
+    let lower = format!("{} {message}", code.unwrap_or_default()).to_lowercase();
+    let has = |phrases: &[&str]| phrases.iter().any(|phrase| lower.contains(phrase));
+    let (kind, hint) = if has(PLAN) {
+        (FailureKind::PlanInactive, PLAN_HINT)
+    } else if has(QUOTA) {
+        (FailureKind::QuotaExceeded, QUOTA_HINT)
+    } else {
+        return None;
+    };
+    let found = NetError::new(kind, message).with_hint(hint);
+    Some(match reset_in(error, crate::transport::now_timestamp()) {
+        Some(millis) => found.with_retry_after(millis),
+        None => found,
+    })
+}
+
+/// The failure of a request whose answer ended with the provider declining.
+#[must_use]
+pub fn refusal(category: Option<&str>) -> RuneError {
+    NetError::new(FailureKind::ContentFiltered, refusal_words(category)).to_rune_error()
+}
+
+/// Whether an endpoint's words say it declined on policy grounds.
+pub(crate) fn is_policy(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    POLICY.iter().any(|phrase| lower.contains(phrase))
+}
+
+/// Names what a refusal's body says it was for, when it says so.
+pub(crate) fn refusal_hint(body: &serde_json::Value) -> String {
+    let error = body.get("error").unwrap_or(body);
+    let category = error
+        .pointer("/innererror/content_filter_result")
+        .and_then(crate::stream::filtered);
+    refusal_words(category.as_deref())
+}
+
+/// Says that a provider declined, and for what when it is known.
+#[must_use]
+pub fn refusal_words(category: Option<&str>) -> String {
+    let said = "the provider refused this request on policy grounds";
+    // The name is the endpoint's own text, and it is shown in a terminal.
+    let name: String = category
+        .unwrap_or_default()
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(60)
+        .collect();
+    if name.is_empty() {
+        said.to_owned()
+    } else {
+        format!("{said} (category: {name})")
+    }
+}
 
 const POLICY: &[&str] = &[
     "content_policy",
     "content policy",
     "content management policy",
+    "content filtering policy",
+    "violating our usage polic",
     "safety system",
     "content_filter",
     "flagged by",
@@ -640,10 +907,20 @@ impl From<RuneError> for NetError {
                 FailureKind::ContextTooLong
             }
             ErrorCode::TooLarge | ErrorCode::InvalidField => FailureKind::InvalidRequest,
+            ErrorCode::RequestRejected if is_refusal(&err) => FailureKind::ContentFiltered,
+            ErrorCode::LimitExceeded if is_limit(&err) => FailureKind::QuotaExceeded,
             ErrorCode::RequestRejected => FailureKind::ProviderError,
             _ => FailureKind::Decode,
         };
-        Self::new(kind, err.message().to_owned())
+        let mut error = Self::new(kind, err.message().to_owned());
+        if matches!(
+            kind,
+            FailureKind::ContentFiltered | FailureKind::QuotaExceeded
+        ) {
+            // It has all there is to say, the time a limit resets included.
+            error.hint = err.hint().map(str::to_owned);
+        }
+        error
     }
 }
 
@@ -727,8 +1004,10 @@ mod tests {
             FailureKind::InvalidRequest,
             FailureKind::Unauthorized,
             FailureKind::QuotaExceeded,
+            FailureKind::PlanInactive,
             FailureKind::RateLimited,
             FailureKind::ModelNotFound,
+            FailureKind::ModelNotAllowed,
             FailureKind::ContextTooLong,
             FailureKind::Unavailable,
             FailureKind::Timeout,
@@ -777,6 +1056,87 @@ mod tests {
     fn a_cancellation_is_never_retried() {
         // Retrying a cancellation would resurrect work the user stopped.
         assert!(!FailureKind::Cancelled.is_retryable());
+    }
+
+    #[test]
+    fn a_limit_that_is_reached_says_when_it_resets() {
+        let now: jiff::Timestamp = "2026-12-23T10:00:00Z".parse().expect("time");
+        let at = now.as_second() + 9_000;
+        for body in [
+            serde_json::json!({"error": {"resets_in_seconds": 9_000}}),
+            serde_json::json!({"error": {"resets_at": at}}),
+            serde_json::json!({"error": {"reset_at": "2026-12-23T12:30:00Z"}}),
+            serde_json::json!({"error": {"metadata": {"headers":
+                {"X-RateLimit-Reset": (at * 1_000).to_string()}}}}),
+        ] {
+            assert_eq!(reset_in(&body, now), Some(9_000_000), "{body}");
+        }
+        for body in [
+            serde_json::json!({"error": {"message": "x"}}),
+            serde_json::json!({"error": {"resets_at": now.as_second() - 5}}),
+            serde_json::json!({"error": {"resets_at": "soon"}}),
+        ] {
+            assert_eq!(reset_in(&body, now), None, "{body}");
+        }
+
+        let used_up = NetError::classify_status(429, r#"{"error":{"message":"usage limit"}}"#);
+        let said = |wait| {
+            let error = used_up.clone().with_retry_after(wait).to_rune_error();
+            assert!(is_limit(&error));
+            error.hint().expect("hint").to_owned()
+        };
+        assert!(said(9_000_000).ends_with("; the limit resets in 2 h 30 min"));
+        assert!(said(200_000_000).ends_with("in 2 d 7 h"));
+        assert_eq!(said(5_000), QUOTA_HINT);
+        // A failure that passed through the shared error type stays one.
+        let restored = NetError::from(used_up.with_retry_after(9_000_000).to_rune_error());
+        let again = restored.to_rune_error();
+        assert!(is_limit(&again));
+        assert_eq!(
+            again.hint().map(|hint| hint.matches("resets").count()),
+            Some(1)
+        );
+
+        for code in [
+            "organization_usage_limit_exceeded",
+            "api_key_spend_limit_exceeded",
+        ] {
+            let body = format!(r#"{{"error":{{"code":"{code}","message":"429"}}}}"#);
+            let error = NetError::classify_status(429, &body).to_rune_error();
+            assert!(is_limit(&error), "{code}");
+        }
+        let slow = NetError::classify_status(429, r#"{"error":{"message":"slow down"}}"#);
+        assert!(!is_limit(&slow.to_rune_error()));
+    }
+
+    #[test]
+    fn a_providers_refusal_is_told_from_other_rejections() {
+        let named = NetError::classify_status(
+            400,
+            r#"{"error":{"code":"content_filter","message":"x","innererror":{"content_filter_result":{"violence":{"filtered":true},"hate":{"filtered":false}}}}}"#,
+        );
+        assert_eq!(
+            named.hint(),
+            Some("the provider refused this request on policy grounds (category: violence)")
+        );
+        let unnamed = NetError::classify_status(
+            400,
+            r#"{"error":{"message":"Output blocked by content filtering policy"}}"#,
+        );
+        for refusal in [&named, &unnamed] {
+            assert!(!refusal.is_retryable());
+            assert!(is_refusal(&refusal.to_rune_error()));
+            // A failure that passed through the shared error type stays one.
+            let restored = NetError::from(refusal.to_rune_error());
+            assert_eq!(restored.kind(), FailureKind::ContentFiltered);
+            assert_eq!(restored.hint(), refusal.hint());
+        }
+        let other = NetError::classify_status(400, r#"{"error":{"message":"bad field"}}"#);
+        assert!(!is_refusal(&other.to_rune_error()));
+        assert_eq!(
+            refusal_words(Some("a\u{1b}[2Jb")),
+            "the provider refused this request on policy grounds (category: a[2Jb)"
+        );
     }
 
     #[test]
@@ -1048,15 +1408,227 @@ mod tests {
             let error = NetError::classify_status(status, body);
             assert_eq!(error.kind(), expected, "{status} {body}");
             assert_eq!(error.status(), Some(status));
+            let refused = refusal_words(None);
             let hint = match expected {
                 ContextTooLong => Some(OVERFLOW_HINT),
                 InvalidRequest if status == 413 => Some(BODY_TOO_LARGE_HINT),
                 QuotaExceeded => Some(QUOTA_HINT),
+                Unauthorized if status == 403 => Some(FORBIDDEN_HINT),
                 Unauthorized => Some(AUTH_HINT),
+                ModelNotFound => Some(MODEL_HINT),
+                ContentFiltered => Some(refused.as_str()),
                 _ => None,
             };
             assert_eq!(error.hint(), hint, "{status} {body}");
         }
+    }
+
+    #[test]
+    fn an_account_problem_is_told_apart_from_a_wrong_key() {
+        /// What the person has to do about a refusal.
+        #[derive(Clone, Copy)]
+        enum Next {
+            StoreKey,
+            FixKey,
+            Renew,
+            AddCredit,
+            PickModel,
+            CheckAccount,
+        }
+        // Bodies in the shape each provider documents, with made-up names.
+        let cases: &[(&str, u16, &str, Next)] = &[
+            (
+                "anthropic wrong key",
+                401,
+                r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"},"request_id":"req_1"}"#,
+                Next::FixKey,
+            ),
+            (
+                "anthropic no key",
+                401,
+                r#"{"type":"error","error":{"type":"authentication_error","message":"x-api-key header is required"}}"#,
+                Next::StoreKey,
+            ),
+            (
+                "anthropic no credit",
+                400,
+                r#"{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits."}}"#,
+                Next::AddCredit,
+            ),
+            (
+                "anthropic disabled organization",
+                400,
+                r#"{"type":"error","error":{"type":"invalid_request_error","message":"This organization has been disabled."}}"#,
+                Next::Renew,
+            ),
+            (
+                "anthropic permission",
+                403,
+                r#"{"type":"error","error":{"type":"permission_error","message":"Your API key does not have permission to use the specified resource."}}"#,
+                Next::CheckAccount,
+            ),
+            (
+                "anthropic unknown model",
+                404,
+                r#"{"type":"error","error":{"type":"not_found_error","message":"model: claude-none"}}"#,
+                Next::PickModel,
+            ),
+            (
+                "openai wrong key",
+                401,
+                r#"{"error":{"message":"Incorrect API key provided: [redacted]. You can find your API key at https://platform.openai.com/account/api-keys.","type":"invalid_request_error","param":null,"code":"invalid_api_key"}}"#,
+                Next::FixKey,
+            ),
+            (
+                "openai no key",
+                401,
+                r#"{"error":{"message":"You didn't provide an API key. You need to provide your API key in an Authorization header using Bearer auth.","type":"invalid_request_error","param":null,"code":null}}"#,
+                Next::StoreKey,
+            ),
+            (
+                "openai no credit",
+                429,
+                r#"{"error":{"message":"You exceeded your current quota, please check your plan and billing details.","type":"insufficient_quota","param":null,"code":"insufficient_quota"}}"#,
+                Next::AddCredit,
+            ),
+            (
+                "openai billing",
+                429,
+                r#"{"error":{"message":"Your account is not active, please check your billing details on our website.","type":"billing_not_active","param":null,"code":"billing_not_active"}}"#,
+                Next::Renew,
+            ),
+            (
+                "openai model access",
+                403,
+                r#"{"error":{"message":"Project `proj_example` does not have access to model `gpt-example`","type":"invalid_request_error","param":null,"code":"model_not_found"}}"#,
+                Next::PickModel,
+            ),
+            (
+                "openai unknown model",
+                404,
+                r#"{"error":{"message":"The model `gpt-example` does not exist or you do not have access to it.","type":"invalid_request_error","param":null,"code":"model_not_found"}}"#,
+                Next::PickModel,
+            ),
+            (
+                "gemini wrong key",
+                400,
+                r#"{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT"}}"#,
+                Next::FixKey,
+            ),
+            (
+                "gemini no key",
+                403,
+                r#"{"error":{"code":403,"message":"Method doesn't allow unregistered callers (callers without established identity). Please use API Key or other form of API consumer identity to call this API.","status":"PERMISSION_DENIED"}}"#,
+                Next::StoreKey,
+            ),
+            (
+                "gemini leaked key",
+                403,
+                r#"{"error":{"code":403,"message":"Your API key was reported as leaked. Please use another API key.","status":"PERMISSION_DENIED"}}"#,
+                Next::FixKey,
+            ),
+            (
+                "deepseek wrong key",
+                401,
+                r#"{"error":{"message":"Authentication Fails, Your api key is invalid","type":"authentication_error","param":null,"code":"invalid_request_error"}}"#,
+                Next::FixKey,
+            ),
+            (
+                "deepseek no credit",
+                402,
+                r#"{"error":{"message":"Insufficient Balance","type":"unknown_error","param":null,"code":"invalid_request_error"}}"#,
+                Next::AddCredit,
+            ),
+            (
+                "zai lapsed plan",
+                429,
+                r#"{"error":{"code":"1309","message":"Your GLM Coding Plan package has expired and is temporarily unavailable. You can resume by renewing the subscription on the official website."}}"#,
+                Next::Renew,
+            ),
+            (
+                "zai model outside the plan",
+                403,
+                r#"{"error":{"code":"1311","message":"The current subscription plan does not yet include access to GLM-Example"}}"#,
+                Next::PickModel,
+            ),
+            (
+                "moonshot suspended for balance",
+                429,
+                r#"{"error":{"message":"Your account is suspended, please check your plan and billing details","type":"exceeded_current_quota_error"}}"#,
+                Next::AddCredit,
+            ),
+            (
+                "xai no credit",
+                403,
+                r#"{"code":"The caller does not have permission to execute the specified operation","error":"Your newly created team doesn't have any credits yet. You can purchase credits on https://console.x.ai."}"#,
+                Next::AddCredit,
+            ),
+            (
+                "xai wrong key",
+                400,
+                r#"{"code":"Client specified an invalid argument","error":"Incorrect API key provided: [redacted]. You can obtain an API key from https://console.x.ai."}"#,
+                Next::FixKey,
+            ),
+            (
+                "groq blocked model",
+                403,
+                r#"{"error":{"message":"The model `example` is blocked at the project level.","type":"permissions_error","code":"model_permission_blocked_project"}}"#,
+                Next::PickModel,
+            ),
+            (
+                "openrouter no key",
+                401,
+                r#"{"error":{"message":"No auth credentials found","code":401}}"#,
+                Next::StoreKey,
+            ),
+            (
+                "openrouter no credit",
+                402,
+                r#"{"error":{"message":"Insufficient credits. Add more using https://openrouter.ai/credits","code":402}}"#,
+                Next::AddCredit,
+            ),
+            (
+                "openrouter key limit",
+                403,
+                r#"{"error":{"message":"Key limit exceeded (total limit).","code":403}}"#,
+                Next::AddCredit,
+            ),
+            (
+                "gateway lapsed subscription",
+                403,
+                r#"{"type":"error","error":{"type":"SubscriptionError","message":"This model needs an active subscription."}}"#,
+                Next::Renew,
+            ),
+            (
+                "gateway without a card",
+                403,
+                r#"{"error":{"message":"AI Gateway requires a valid credit card on file to service requests.","type":"customer_verification_required"}}"#,
+                Next::Renew,
+            ),
+            ("bare 401", 401, "", Next::FixKey),
+            ("bare 403", 403, "", Next::CheckAccount),
+        ];
+        for (name, status, body, next) in cases {
+            let error = NetError::classify_status(*status, body);
+            let (kind, hint): (FailureKind, &str) = match next {
+                Next::StoreKey => (FailureKind::Unauthorized, NO_KEY_HINT),
+                Next::FixKey => (FailureKind::Unauthorized, AUTH_HINT),
+                Next::CheckAccount => (FailureKind::Unauthorized, FORBIDDEN_HINT),
+                Next::Renew => (FailureKind::PlanInactive, PLAN_HINT),
+                Next::AddCredit => (FailureKind::QuotaExceeded, QUOTA_HINT),
+                Next::PickModel if *status == 404 => (FailureKind::ModelNotFound, MODEL_HINT),
+                Next::PickModel => (FailureKind::ModelNotAllowed, MODEL_ACCESS_HINT),
+            };
+            assert_eq!(error.kind(), kind, "{name}: {error}");
+            assert_eq!(error.hint(), Some(hint), "{name}");
+            assert!(!error.is_retryable(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_missing_address_is_not_reported_as_a_missing_model() {
+        let error = NetError::classify_status(404, "404 page not found");
+        assert_eq!(error.hint(), Some(NOT_FOUND_HINT));
     }
 
     #[test]

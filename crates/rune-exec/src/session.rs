@@ -11,6 +11,7 @@ use std::path::Path;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 
 use crate::command::{Exit, apply_limits, own_group, resource_limits};
+use crate::network::Gate;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread::JoinHandle;
@@ -156,6 +157,32 @@ impl Buffer {
         (state.bytes.len(), state.produced)
     }
 
+    /// Returns what the stream produced past `position`, also when its retained
+    /// start has been full for long.
+    #[must_use]
+    pub fn unseen(&self, position: Position) -> Unseen {
+        let state = lock(&self.state);
+        let wide = |bytes: usize| u64::try_from(bytes).unwrap_or(u64::MAX);
+        let head = state.bytes.get(position.head..).unwrap_or_default();
+        // Where the reader is in the part past the retained start.
+        let read = position.produced.max(wide(state.bytes.len()));
+        let new = state.produced.saturating_sub(read);
+        let kept = state
+            .tail
+            .len()
+            .min(usize::try_from(new).unwrap_or(usize::MAX));
+        let from = state.tail.len().saturating_sub(kept);
+        Unseen {
+            head: head.to_vec(),
+            newest: state.tail.iter().skip(from).copied().collect(),
+            skipped: new.saturating_sub(wide(kept)),
+            next: Position {
+                head: state.bytes.len(),
+                produced: state.produced,
+            },
+        }
+    }
+
     /// Returns the retained bytes past `offset`, with the position to continue
     /// from and the number of bytes the stream has produced.
     #[must_use]
@@ -173,6 +200,28 @@ impl Buffer {
             produced: state.produced,
         }
     }
+}
+
+/// How far a reader of a stream that is still written has come.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Position {
+    /// Retained bytes from the start that were read.
+    pub head: usize,
+    /// Bytes the stream had produced in total.
+    pub produced: u64,
+}
+
+/// What a stream produced past a [`Position`].
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Unseen {
+    /// Bytes of the retained start.
+    pub head: Vec<u8>,
+    /// The newest bytes past the retained start.
+    pub newest: Vec<u8>,
+    /// Bytes between the two that were not kept.
+    pub skipped: u64,
+    /// Where the next look goes on.
+    pub next: Position,
 }
 
 /// What one stream holds beyond a reader's position.
@@ -243,6 +292,8 @@ impl Default for SpawnOptions {
 #[derive(Debug)]
 pub struct Process {
     inner: Arc<Inner>,
+    /// Where it reaches the network, open for as long as it is held here.
+    gate: Option<Gate>,
 }
 
 /// The write side of a child's standard input.
@@ -414,7 +465,12 @@ impl Process {
                 Stdio::null()
             }
         };
-        let mut spec = Command::new(program);
+        let path = environment
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("PATH"))
+            .map(|(_, value)| std::ffi::OsString::from(value))
+            .or_else(|| std::env::var_os("PATH"));
+        let mut spec = Command::new(program_file(program, path.as_deref()));
         add_arguments(&mut spec, program, arguments);
         spec.env_clear().envs(environment).stdin(stdin);
         // Both streams share one pipe, so the reader sees bytes in the order the
@@ -497,6 +553,8 @@ impl Process {
             #[cfg(windows)]
             job,
         });
+        #[cfg(unix)]
+        remember(&inner);
 
         #[cfg(target_os = "linux")]
         if let Err(err) = attach(&inner, terminal_reader, Pipe::Output) {
@@ -513,13 +571,45 @@ impl Process {
             inner.shutdown();
             return Err(err);
         }
-        Ok(Self { inner })
+        Ok(Self { inner, gate: None })
     }
 
     /// Returns the process id, which is also the id of its group.
     #[must_use]
     pub fn id(&self) -> u32 {
         self.inner.group
+    }
+
+    /// Whether the process with this id is the command, or one it started that
+    /// is still kept with it: in its group, or in its job on Windows.
+    ///
+    /// While the group or the job has a process, the system gives none of these
+    /// ids to anyone else.
+    #[must_use]
+    pub fn owns(&self, id: u32) -> bool {
+        #[cfg(unix)]
+        {
+            let pid = |id: u32| {
+                i32::try_from(id)
+                    .ok()
+                    .and_then(rustix::process::Pid::from_raw)
+            };
+            self.group_alive()
+                && (id == self.id()
+                    || pid(id).is_some_and(|process| {
+                        rustix::process::getpgid(Some(process))
+                            .is_ok_and(|group| Some(group) == pid(self.id()))
+                    }))
+        }
+        #[cfg(windows)]
+        {
+            self.is_running() && (id == self.id() || self.job_process_ids().contains(&id))
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = id;
+            false
+        }
     }
 
     /// Returns the ids of the processes in the command's job, empty when the
@@ -544,6 +634,19 @@ impl Process {
     #[must_use]
     pub fn exit(&self) -> Option<Exit> {
         *lock(&self.inner.exit)
+    }
+
+    /// Keeps a gate open until this process is dropped.
+    #[must_use]
+    pub fn with_gate(mut self, gate: Option<Gate>) -> Self {
+        self.gate = gate;
+        self
+    }
+
+    /// The gate it reaches the network through, if it has one.
+    #[must_use]
+    pub const fn gate(&self) -> Option<&Gate> {
+        self.gate.as_ref()
     }
 
     /// Ends the process group once `limit` has passed, unless it has exited.
@@ -793,7 +896,7 @@ impl Inner {
 /// passed unescaped inside one pair of quotes, and `/S` tells the shell to
 /// strip exactly that pair, which leaves the string the caller reviewed.
 #[cfg(windows)]
-fn add_arguments(spec: &mut Command, program: &str, arguments: &[String]) {
+pub(crate) fn add_arguments(spec: &mut Command, program: &str, arguments: &[String]) {
     use std::os::windows::process::CommandExt as _;
 
     let name = Path::new(program)
@@ -821,10 +924,81 @@ fn add_arguments(spec: &mut Command, program: &str, arguments: &[String]) {
     spec.args(arguments);
 }
 
+/// The file a program named without a folder is, looked for in `path`.
+///
+/// Windows completes such a name with `.exe` alone, while most tools of Node are
+/// `.cmd` files there. So `npx` works in every shell and starts nowhere else. A
+/// name with a folder or an ending, and one that is not found, stays as it is.
+#[must_use]
+pub fn program_file(program: &str, path: Option<&std::ffi::OsStr>) -> std::ffi::OsString {
+    let named = cfg!(not(windows))
+        || program.contains(['/', '\\', ':'])
+        || Path::new(program).extension().is_some();
+    let Some(path) = path.filter(|_| !named) else {
+        return program.into();
+    };
+    let endings = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_owned());
+    std::env::split_paths(path)
+        .filter(|folder| folder.is_absolute())
+        .flat_map(|folder| {
+            endings
+                .split(';')
+                .filter(|ending| ending.starts_with('.'))
+                .map(move |ending| folder.join(format!("{program}{ending}")))
+                .collect::<Vec<_>>()
+        })
+        .find(|file| file.is_file())
+        .map_or_else(|| program.into(), Into::into)
+}
+
 /// Adds the arguments to a command.
 #[cfg(not(windows))]
 fn add_arguments(spec: &mut Command, _program: &str, arguments: &[String]) {
     spec.args(arguments);
+}
+
+/// Every process started here that may still run.
+#[cfg(unix)]
+static STARTED: Mutex<Vec<std::sync::Weak<Inner>>> = Mutex::new(Vec::new());
+
+#[cfg(unix)]
+fn remember(inner: &Arc<Inner>) {
+    let mut started = lock(&STARTED);
+    started.retain(|inner| inner.strong_count() > 0);
+    started.push(Arc::downgrade(inner));
+}
+
+/// Does nothing here: the system ends every command with this process.
+#[cfg(not(unix))]
+pub const fn end_all() {}
+
+/// Ends every command this process started, politely first, within about a
+/// second. For a process that is about to exit without dropping what it holds.
+///
+/// Each command leads a group of its own, which a closed terminal does not
+/// reach.
+#[cfg(unix)]
+pub fn end_all() {
+    let running: Vec<Arc<Inner>> = lock(&STARTED)
+        .iter()
+        .filter_map(std::sync::Weak::upgrade)
+        // The id of a group that is gone may be another's by now.
+        .filter(|inner| lock(&inner.exit).is_none() || inner.leftovers == Leftovers::Keep)
+        .filter(|inner| group_alive(inner.group))
+        .collect();
+    for inner in &running {
+        signal_group(inner, GRACEFUL_SIGNAL);
+    }
+    let deadline = Instant::now().checked_add(Duration::from_secs(1));
+    while running.iter().any(|inner| group_alive(inner.group)) {
+        if deadline.is_none_or(|deadline| Instant::now() >= deadline) {
+            for inner in running.iter().filter(|inner| group_alive(inner.group)) {
+                force_group(inner);
+            }
+            return;
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    }
 }
 
 /// Returns true while any process in the group is alive (Unix); always
@@ -1129,9 +1303,12 @@ mod tests {
     /// whether its last bytes have been copied out of the pipe yet. A caller
     /// that reads immediately after this sees whatever the reader thread has
     /// managed to move so far, which is a race a loaded machine can win.
+    ///
+    /// The limit is for a process that hangs. The first start of PowerShell alone
+    /// can take over ten seconds on a small machine.
     fn exit_of(process: &Process) -> Exit {
         assert!(
-            wait_until(|| process.exit().is_some(), Duration::from_secs(10)),
+            wait_until(|| process.exit().is_some(), Duration::from_secs(60)),
             "the process did not end"
         );
         process.drain_output(Duration::from_secs(5));
@@ -1597,6 +1774,60 @@ mod tests {
         // One chunk longer than the tail replaces it outright.
         buffer.append(b"uvwxyz");
         assert_eq!(buffer.tail().0, b"yz");
+    }
+
+    /// As `npx` is one, which works in every shell.
+    #[cfg(windows)]
+    #[test]
+    fn a_script_is_started_by_its_bare_name() {
+        let folder = tempfile::tempdir().expect("folder");
+        std::fs::write(folder.path().join("greet.cmd"), "@echo hello %1\r\n").expect("script");
+        let path = folder.path().to_string_lossy().into_owned();
+        let mut environment = crate::minimal_environment();
+        environment.insert("PATH".to_owned(), path.clone());
+        let argv = ["greet".to_owned(), "a b".to_owned()];
+        let process = Process::start_argv(&argv, None, CAPTURE_BYTES, &environment, Input::Closed)
+            .expect("started");
+        assert_eq!(exit_of(&process), Exit::Code(0));
+        process.drain_output(Duration::from_secs(5));
+        let printed = process.stdout().since(0).bytes;
+        let printed = String::from_utf8_lossy(&printed).into_owned();
+        assert_eq!(printed.trim(), "hello \"a b\"");
+        for named in ["greet.exe", "./greet", "missing"] {
+            assert_eq!(program_file(named, Some(path.as_ref())), named);
+        }
+    }
+
+    #[test]
+    fn a_reader_goes_on_past_a_full_start() {
+        let buffer = Buffer::new(16);
+        let read = |from: Position| {
+            let unseen = buffer.unseen(from);
+            let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+            let parts = (text(&unseen.head), text(&unseen.newest), unseen.skipped);
+            (parts, unseen.next)
+        };
+        let parts =
+            |head: &str, newest: &str, skipped| (head.to_owned(), newest.to_owned(), skipped);
+        buffer.append(b"0123456789");
+        let (seen, next) = read(Position::default());
+        assert_eq!(seen, parts("0123456789", "", 0));
+        assert_eq!(read(next).0, parts("", "", 0));
+        // The start holds 16 bytes, and the newest 4 are kept past it.
+        buffer.append(b"abcdefGH");
+        let (seen, next) = read(next);
+        assert_eq!(seen, parts("abcdef", "GH", 0));
+        buffer.append(b"I");
+        let (seen, next) = read(next);
+        assert_eq!(seen, parts("", "I", 0), "once");
+        buffer.append(b"JKLMNOP");
+        let (seen, next) = read(next);
+        assert_eq!(seen, parts("", "MNOP", 3));
+        assert_eq!(read(next).0, parts("", "", 0));
+        assert_eq!(
+            read(Position::default()).0,
+            parts("0123456789abcdef", "MNOP", 6)
+        );
     }
 
     #[test]

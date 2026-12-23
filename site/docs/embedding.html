@@ -44,7 +44,7 @@
 </tbody>
 </table></div>
 <h2>One command per job</h2>
-<p><code>rune ask</code> runs one prompt and exits. <code>--json</code> prints one result with the answer, the steps, the tokens, the cost when prices are known, each tool call with its status, and whether a check ran after the last change. <code>--jsonl</code> prints a record per event as it happens, each stamped with <code>t_ms</code>. Exit status 0 means the model finished, 3 means a limit ended the run with usable output, 1 means it failed.</p>
+<p><code>rune ask</code> runs one prompt and exits. <code>--json</code> prints one result with the answer, the steps, the tokens, the cost when prices are known, each tool call with its status, and whether a check ran after the last change. <code>--jsonl</code> prints a record per event as it happens, each stamped with <code>t_ms</code>. Exit status 0 means the model finished, 3 means a limit ended the run with usable output, 4 means the answer does not match <code>--output-schema</code>, 2 means a hook blocked the prompt, and 1 means it failed.</p>
 <pre>rune ask --json --max-steps 40 --max-cost 0.50 &quot;Fix the failing test in tests/test_parser.py&quot;</pre>
 <h2>A protocol for any language</h2>
 <p><code>rune rpc</code> serves the Agent Client Protocol, version 1. A client opens sessions, sends prompts, receives <code>session/update</code> notifications as text, tool calls and plans arrive, and answers <code>session/request_permission</code>. Rune adds a few methods under <code>_rune/</code>:</p>
@@ -87,7 +87,7 @@ await rune.close();</pre>
 <h2>In process</h2>
 <p><code>rune-sdk</code> gives a Rust program an <code>Agent</code> with host tools, streamed events, steering of a running turn and the same permission rules. <code>rune_capi</code> builds a shared and a static library from the same server <code>rune rpc</code> runs: <code>rune_open</code> takes the provider settings as JSON, <code>rune_send</code> hands it one message, and a callback receives every message it writes. <code>include/rune.h</code> documents who owns each pointer.</p>
 <h2>In the browser</h2>
-<p><code>@rune-sh/web</code> (in <code>packaging/wasm</code>) runs the same turn loop compiled to WebAssembly, about 2.2 MiB. <code>createAgent</code> takes a <code>fetch</code> for the model endpoint, the workspace files, tools written in JavaScript and extra instructions, and returns an agent whose <code>prompt</code> streams events and whose <code>files()</code> returns the workspace after the edits. Node needs WebAssembly promise integration (Node 24 with <code>--experimental-wasm-jspi</code>).</p>
+<p><code>@rune-sh/web</code> (in <code>packaging/wasm</code>) runs the same turn loop compiled to WebAssembly, about 2.6 MiB. <code>createAgent</code> takes a <code>fetch</code> for the model endpoint, the workspace files, tools written in JavaScript and extra instructions, and returns an agent whose <code>prompt</code> streams events and whose <code>files()</code> returns the workspace after the edits. Node needs WebAssembly promise integration (Node 24 with <code>--experimental-wasm-jspi</code>).</p>
 <h2>Extending without a plugin runtime</h2>
 <p>Rune has no plugin runtime inside the binary. It is extended at process boundaries: MCP servers, command tools (a program that reads its arguments as JSON on standard input and writes its result), hooks that run at points of a session, skills, agent profiles, and the protocol above.</p>
 </main>

@@ -58,6 +58,8 @@ fn the_resume_picker_filters_toggles_scope_and_switches_sessions() {
             "picker-everywhere",
             "picker-back",
             "resumed",
+            "picker-working",
+            "picker-stopped",
             "slash-resumed"
         ]
     );
@@ -101,6 +103,14 @@ fn the_resume_picker_filters_toggles_scope_and_switches_sessions() {
                 assert!(!shown.contains("sessions in"), "{shown}");
                 assert_eq!(text.matches("REPLY beta task").count(), 1, "{text}");
                 assert!(!shown.contains("alpha"), "{shown}");
+            }
+            "picker-working" => {
+                assert!(shown.contains("> working  take your time"), "{shown}");
+                assert!(shown.contains("done     beta task"), "{shown}");
+            }
+            "picker-stopped" => {
+                assert!(shown.contains("> stopped  take your time"), "{shown}");
+                assert!(!shown.contains("working"), "{shown}");
             }
             _ => {
                 assert!(shown.contains("resumed session"), "{shown}");

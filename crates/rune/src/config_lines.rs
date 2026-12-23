@@ -69,14 +69,31 @@ pub fn apply(text: &str, edits: &[Edit]) -> Result<String> {
             }
         }
     }
-    if toml::from_str::<Table>(&edited).ok().as_ref() == Some(&expected) {
-        return Ok(edited);
+    if let Ok(mut written) = toml::from_str::<Table>(&edited) {
+        // Taking `[servers.a]` out takes `servers` with it when nothing else
+        // names it, and a table with nothing in it says the same as none.
+        drop_empty(&mut written);
+        drop_empty(&mut expected);
+        if written == expected {
+            return Ok(edited);
+        }
     }
     Err(RuneError::new(
         ErrorCode::InvalidConfiguration,
         "the config file is laid out in a way that cannot be changed line by line",
     )
     .with_hint("make the change by hand with `rune config edit`"))
+}
+
+/// Removes the tables that hold nothing, at any depth.
+fn drop_empty(table: &mut Table) {
+    table.retain(|_, value| match value {
+        Value::Table(inner) => {
+            drop_empty(inner);
+            !inner.is_empty()
+        }
+        _ => true,
+    });
 }
 
 fn lookup<'a>(table: &'a Table, path: &[String]) -> Option<&'a Value> {

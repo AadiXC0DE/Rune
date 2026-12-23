@@ -72,9 +72,6 @@ pub struct Prompt {
     pub instructions: String,
     /// Bytes of `instructions` that are the same in every workspace.
     pub stable_len: usize,
-    /// Instruction files below the workspace root, left out of `instructions`
-    /// and sent when their directory is first touched.
-    pub nested: Vec<InstructionFile>,
     /// Sections that contributed.
     pub included: Vec<IncludedSection>,
     /// Sections that were shortened or dropped.
@@ -239,7 +236,6 @@ pub fn assemble(inputs: &Inputs<'_>, limits: &BudgetSet) -> Result<Prompt> {
     Ok(Prompt {
         instructions,
         stable_len,
-        nested: Vec::new(),
         included,
         omissions,
     })
@@ -506,6 +502,10 @@ pub struct PromptOptions<'a> {
     pub overlay: Option<&'a str>,
     /// Which overlay ids are sent.
     pub overlay_switch: OverlaySwitch,
+    /// Whether instruction files are left out, as `context = false` asks.
+    pub without_instruction_files: bool,
+    /// What the user's rules refuse, stated so that no call is spent on it.
+    pub refusals: Option<&'a str>,
 }
 
 /// Builds the system instructions for a workspace.
@@ -639,6 +639,14 @@ impl MappedInstructions {
             .clone()
     }
 
+    /// Goes back to instructions that were sent before, map included.
+    pub fn go_back(&self, text: String) {
+        *self
+            .built
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(text);
+    }
+
     /// Discards the built map, so the next request maps the workspace again.
     pub fn refresh(&self) {
         *self
@@ -660,10 +668,11 @@ fn instructions_under(
     options: &PromptOptions<'_>,
 ) -> Prompt {
     let skills = crate::skills::discover(workspace, home, config_root).unwrap_or_default();
-    let discovery = crate::instructions::Options::new(workspace, home, config_root)
-        .discover()
-        .unwrap_or_default();
-    let project = discovery.upfront;
+    let files = crate::instructions::Options {
+        enabled: !options.without_instruction_files,
+        ..crate::instructions::Options::new(workspace, home, config_root)
+    };
+    let project = files.discover().unwrap_or_default();
     let override_text = read_override(config_root);
     let system = override_text
         .as_deref()
@@ -673,28 +682,29 @@ fn instructions_under(
         .overlay
         .filter(|id| overlay_active(id, options.overlay_switch))
         .and_then(|id| overlay_text(id, options.tools));
-    let environment = environment(workspace);
+    let host = [environment(workspace).as_deref(), options.refusals]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\n\n");
 
     let inputs = Inputs {
         system,
         tool_guidance: guidance.as_deref(),
         model_notes: notes.as_deref(),
         skills: &skills,
-        host_instructions: environment.as_deref(),
+        host_instructions: Some(host.as_str()).filter(|text| !text.is_empty()),
         project: &project,
     };
-    let mut prompt = assemble(&inputs, limits).unwrap_or_else(|_| Prompt {
+    assemble(&inputs, limits).unwrap_or_else(|_| Prompt {
         instructions: system.to_owned(),
         stable_len: 0,
-        nested: Vec::new(),
         included: vec![IncludedSection {
             section: Section::System,
             bytes: system.len(),
         }],
         omissions: Vec::new(),
-    });
-    prompt.nested = discovery.nested;
-    prompt
+    })
 }
 
 /// Describes the machine a command will run on, in one line.

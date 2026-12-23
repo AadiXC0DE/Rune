@@ -595,7 +595,8 @@ fn update(
     for (index, chunk) in chunks.iter().enumerate() {
         let c = index.saturating_add(1);
         if let Some(context) = &chunk.context {
-            let Some(at) = seek(&texts, &[context.as_str()], cursor, false) else {
+            let context = rune_core::secrets::restore(path.into(), source, context)?;
+            let Some(at) = seek(&texts, &[context.as_ref()], cursor, false) else {
                 return Err(RuneError::new(
                     ErrorCode::NotFound,
                     format!(
@@ -605,10 +606,19 @@ fn update(
             };
             cursor = at.saturating_add(1);
         }
-        let mut tagged: Vec<(LineKind, &str)> = chunk
+        let restored = chunk
             .lines
             .iter()
-            .map(|(kind, text)| (*kind, text.as_str()))
+            .map(|(kind, text)| {
+                Ok((
+                    *kind,
+                    rune_core::secrets::restore(path.into(), source, text)?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut tagged: Vec<(LineKind, &str)> = restored
+            .iter()
+            .map(|(kind, text)| (*kind, text.as_ref()))
             .collect();
         let mut old = old_of(&tagged);
         if old.is_empty() {
@@ -1098,10 +1108,11 @@ fn commit(staged: Staged, context: &ExecutionContext) -> Result<ToolOutput> {
         }
         rebuilt
     };
+    let mut written = Vec::with_capacity(writes.len());
     for prepared in writes {
-        let path = prepared.path().to_owned();
-        mutation::apply(prepared).map_err(|error| partial(error, &changed))?;
-        changed.push(display_path(context, &path));
+        let applied = mutation::apply(prepared).map_err(|error| partial(error, &changed))?;
+        changed.push(display_path(context, applied.path()));
+        written.push(applied);
     }
     for (path, hash) in &removals {
         mutation::remove(path, hash).map_err(|error| partial(error, &changed))?;
@@ -1115,6 +1126,7 @@ fn commit(staged: Staged, context: &ExecutionContext) -> Result<ToolOutput> {
         lines.join("\n")
     ));
     output.diff = (!previews.is_empty()).then(|| previews.join("\n\n"));
+    crate::edit_check::add_note(&mut output, &written, context);
     Ok(output)
 }
 

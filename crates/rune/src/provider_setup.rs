@@ -15,9 +15,11 @@ use rune_net::auth::{self, CredentialSource};
 use rune_net::catalog::{Catalog, CatalogSource, ModelMetadata};
 use rune_net::error::{FailureKind, NetError, NetResult};
 use rune_net::providers;
+pub use rune_net::providers::{dialect_for, endpoint};
 
 use crate::config_edit;
 use crate::config_lines::Edit;
+use crate::model_limits::LimitSource;
 
 /// Endpoint used when a provider is connected without one given.
 ///
@@ -41,6 +43,9 @@ pub fn default_base_url(provider: &Provider) -> Option<&'static str> {
 /// down is a convenience rather than a requirement.
 #[must_use]
 pub fn configured_base_url(settings: &Settings) -> Option<String> {
+    if crate::chatgpt::signs_in(settings.provider.as_str()) {
+        return Some(crate::chatgpt::api_url());
+    }
     settings
         .base_url
         .clone()
@@ -69,10 +74,12 @@ pub fn configured_endpoint(
     paths: &Paths,
 ) -> Result<rune_net::transport::Endpoint> {
     let base_url = require_base_url(settings)?;
-    rune_net::transport::validate_url(&base_url)?;
+    let agreed = agreed_plain_http(settings, &base_url);
+    rune_net::transport::validate_url_agreed(&base_url, agreed.as_deref())?;
     let configured = configured_headers(settings);
     if settings.anonymous {
-        let mut anonymous = rune_net::transport::Endpoint::anonymous(&base_url)?;
+        let mut anonymous =
+            rune_net::transport::Endpoint::anonymous_agreed(&base_url, agreed.as_deref())?;
         anonymous.headers = endpoint(
             &settings.provider,
             &base_url,
@@ -84,18 +91,46 @@ pub fn configured_endpoint(
         return traced(settings, anonymous.offline(settings.offline));
     }
     let provider = settings.provider.as_str();
-    let credential = auth::resolve(paths, provider, settings.api_key_env.as_deref())?
-        .ok_or_else(|| auth::missing_credential_error(provider, settings.api_key_env.as_deref()))?;
-    traced(
-        settings,
-        endpoint(
-            &settings.provider,
-            &base_url,
-            credential.expose(),
-            settings.offline,
-            configured,
-        ),
-    )
+    let signs_in = crate::chatgpt::signs_in(provider);
+    let credential = if signs_in {
+        // Read for each request instead: it lasts an hour, a session longer.
+        crate::chatgpt::account::check(paths)?;
+        String::new()
+    } else {
+        auth::resolve(paths, provider, settings.api_key_env.as_deref())?
+            .ok_or_else(|| {
+                auth::missing_credential_error(provider, settings.api_key_env.as_deref())
+            })?
+            .expose()
+            .to_owned()
+    };
+    let mut endpoint = endpoint(
+        &settings.provider,
+        &base_url,
+        &credential,
+        settings.offline,
+        configured,
+    );
+    endpoint.plain_http = agreed;
+    if signs_in {
+        let paths = paths.clone();
+        endpoint.renewed = Some(std::sync::Arc::new(move || {
+            let token = crate::chatgpt::account::token(&paths)?;
+            keep_from_trace(&token);
+            Ok(token)
+        }));
+    }
+    traced(settings, endpoint)
+}
+
+/// Returns the address of `base_url` when it is the private one the user agreed
+/// to reach over plain HTTP for the active provider.
+pub fn agreed_plain_http(settings: &Settings, base_url: &str) -> Option<String> {
+    let canonical = rune_net::compat::canonical_preset(settings.provider.as_str());
+    let agreed = settings
+        .provider_settings(&canonical)
+        .and_then(|(_, provider)| provider.plain_http.clone())?;
+    rune_net::transport::private_http_host(base_url).filter(|host| *host == agreed)
 }
 
 /// The headers the active provider's `[providers.<name>.headers]` table adds.
@@ -141,6 +176,16 @@ fn traced(
     };
     endpoint.trace = Some(sink);
     Ok(endpoint)
+}
+
+/// Makes sure that a credential which came later is not in the trace either.
+fn keep_from_trace(secret: &str) {
+    let held = TRACE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(sink) = held.as_ref() {
+        sink.add_secrets(vec![secret.to_owned()]);
+    }
 }
 
 /// How long a local server has to accept a connection.
@@ -218,6 +263,15 @@ fn authority(url: &str) -> &str {
     rest.split('/').next().unwrap_or(rest)
 }
 
+/// What the user is told before, and whenever they look at, a connection over
+/// plain HTTP.
+#[must_use]
+pub fn plain_http_warning(host: &str) -> String {
+    format!(
+        "requests to {host} are not encrypted: your key, your code and the answers can be read and changed by anyone on that network"
+    )
+}
+
 /// Reads a credential from the environment for a provider.
 ///
 /// Only the variables a provider actually uses are consulted, so a stray
@@ -262,8 +316,9 @@ pub fn save_selection(paths: &Paths, selection: &Selection) -> Result<()> {
 /// Returns what a selection changes in the configuration as it stands.
 fn selection_edits(document: &toml::Table, selection: &Selection) -> Vec<Edit> {
     let text = |value: &str| toml::Value::String(value.to_owned());
-    let anonymous = providers::lookup(&selection.provider)
-        .is_some_and(|entry| entry.credential == providers::CredentialKind::AnonymousLoopback);
+    let anonymous = selection.anonymous
+        || providers::lookup(&selection.provider)
+            .is_some_and(|entry| entry.credential == providers::CredentialKind::AnonymousLoopback);
     let previous = document.get("provider").and_then(toml::Value::as_str);
 
     let mut edits = vec![Edit::set(&["provider"], text(&selection.provider))];
@@ -277,7 +332,9 @@ fn selection_edits(document: &toml::Table, selection: &Selection) -> Vec<Edit> {
     }
     // The variable names the key of the provider it was set for. Kept, it
     // would send that key to the new one.
-    if previous.is_some_and(|previous| previous != selection.provider) {
+    if let Some(variable) = &selection.api_key_env {
+        edits.push(Edit::set(&["api_key_env"], text(variable)));
+    } else if previous.is_some_and(|previous| previous != selection.provider) {
         edits.push(Edit::remove(&["api_key_env"]));
     }
     // The model is selected by a table keyed on the provider, not by a bare
@@ -300,7 +357,7 @@ fn selection_edits(document: &toml::Table, selection: &Selection) -> Vec<Edit> {
 }
 
 /// What a connection writes into the configuration.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Selection {
     /// Provider name as the user wrote it.
     pub provider: String,
@@ -308,6 +365,10 @@ pub struct Selection {
     pub model: Option<String>,
     /// Endpoint to use, when one was given or is known.
     pub base_url: Option<String>,
+    /// Variable the key is read from, when it is not one of the provider's own.
+    pub api_key_env: Option<String>,
+    /// Whether requests carry no key. A local server preset implies it.
+    pub anonymous: bool,
 }
 
 /// Stores a credential for a provider.
@@ -333,7 +394,58 @@ pub fn disconnect(paths: &Paths, provider: &str) -> Result<bool> {
     auth::remove(paths, provider)
 }
 
-/// Reports what the harness will use for a provider.
+/// The other connections with what each is reached with: the providers that can
+/// be used right now, then every other stored key, such as a search service's.
+#[must_use]
+pub fn other_connections(settings: &Settings, paths: &Paths) -> Vec<(String, String)> {
+    let mut others: Vec<(String, String)> = crate::connections::Connections::load(paths)
+        .others(settings, paths)
+        .iter()
+        .map(|other| {
+            let name = rune_core::config::provider_key(&other.provider);
+            (name, credential_text(other, paths))
+        })
+        .collect();
+    let current = rune_core::config::provider_key(&settings.provider);
+    for name in auth::stored_providers(paths).unwrap_or_default() {
+        if name != current && !others.iter().any(|(other, _)| *other == name) {
+            others.push((name, "set (from the profile file)".to_owned()));
+        }
+    }
+    others
+}
+
+/// Says what a provider is reached with, never the secret itself.
+fn credential_text(settings: &Settings, paths: &Paths) -> String {
+    let provider = settings.provider.to_string();
+    if settings.anonymous {
+        return "anonymous (this machine or network only)".to_owned();
+    }
+    if crate::chatgpt::signs_in(&provider) {
+        let account = crate::chatgpt::account::load(paths).ok().flatten();
+        return match account.filter(|account| account.tokens.is_some()) {
+            Some(account) => format!("signed in as {}", account.name()),
+            None => format!("not signed in; run `rune connect {provider}`"),
+        };
+    }
+    // The length is reported rather than the value, so the output can be pasted
+    // into a report without carrying the secret.
+    auth::resolve(paths, &provider, settings.api_key_env.as_deref())
+        .ok()
+        .flatten()
+        .map_or_else(
+            || "not set".to_owned(),
+            |credential| {
+                format!(
+                    "set ({} characters, from {})",
+                    credential.len(),
+                    source_name(credential.source())
+                )
+            },
+        )
+}
+
+/// Reports what the harness will use for a provider, and what else is connected.
 #[must_use]
 pub fn render_connection(settings: &Settings, paths: &Paths) -> String {
     let provider = settings.provider.to_string();
@@ -344,32 +456,32 @@ pub fn render_connection(settings: &Settings, paths: &Paths) -> String {
     match &configured_base_url(settings) {
         Some(url) => {
             let _ = writeln!(out, "endpoint  {url}");
+            if let Some(host) = agreed_plain_http(settings, url) {
+                let _ = writeln!(out, "warning   {}", plain_http_warning(&host));
+            }
         }
         None => {
             let _ = writeln!(out, "endpoint  not set");
         }
     }
 
-    if settings.anonymous {
-        let _ = writeln!(out, "credential anonymous (loopback only)");
-        return out.trim_end().to_owned();
+    let credential = credential_text(settings, paths);
+    let _ = writeln!(out, "credential {credential}");
+    if !settings.anonymous
+        && crate::chatgpt::signs_in(&provider)
+        && crate::chatgpt::account::is_signed_in(paths)
+    {
+        let _ = writeln!(out, "usage     {}", rune_net::chatgpt::USAGE_PAGE);
     }
-    let resolved = auth::resolve(paths, &provider, settings.api_key_env.as_deref())
-        .ok()
-        .flatten();
-    match resolved {
-        Some(credential) => {
-            // The length is reported rather than the value, so the output can be
-            // pasted into a report without carrying the secret.
-            let _ = writeln!(
-                out,
-                "credential set ({} characters, from {})",
-                credential.len(),
-                source_name(credential.source()),
-            );
-        }
-        None => {
-            let _ = writeln!(out, "credential not set");
+    let others = other_connections(settings, paths);
+    if !others.is_empty() {
+        let _ = writeln!(
+            out,
+            "\nalso connected (`rune auth logout <name>` removes a key):"
+        );
+        let width = others.iter().map(|(name, _)| name.len()).max().unwrap_or(0);
+        for (name, credential) in others {
+            let _ = writeln!(out, "  {name:width$}  {credential}");
         }
     }
     out.trim_end().to_owned()
@@ -404,16 +516,6 @@ pub fn catalog_for(settings: &Settings) -> Catalog {
             .push(ModelMetadata::new(settings.model.clone()));
     }
     catalog
-}
-
-/// Selects the wire dialect used for this provider's requests and diagnostics.
-pub fn dialect_for(provider: &Provider) -> Box<dyn rune_net::provider::Provider> {
-    match provider.dialect() {
-        "anthropic" => Box::new(rune_net::anthropic::Anthropic),
-        "responses" => Box::new(rune_net::responses::Responses),
-        "gemini" => Box::new(rune_net::gemini::Gemini),
-        _ => Box::new(rune_net::chat_completions::ChatCompletions),
-    }
 }
 
 /// Checks configured controls without creating a conversation or using credentials.
@@ -533,6 +635,40 @@ pub fn fetch_catalog(
     Ok(catalog)
 }
 
+/// Fetches the models an endpoint serves for a list that is already open.
+///
+/// As [`fetch_catalog`], except that sizes and prices come from the cached
+/// catalog alone: whoever is looking at the list would rather read that one is
+/// unknown than wait for a download.
+pub fn fetch_catalog_quickly(
+    settings: &Settings,
+    paths: &Paths,
+    timeout: std::time::Duration,
+) -> Result<Catalog> {
+    let endpoint = configured_endpoint(settings, paths)?;
+    let mut catalog =
+        list_endpoint(&settings.provider, &endpoint, timeout).map_err(|err| err.to_rune_error())?;
+    enrich_from_cache(settings, paths, &mut catalog.models);
+    Ok(catalog)
+}
+
+/// Fills in sizes and prices from what is on this machine, never the network.
+pub fn enrich_from_cache(settings: &Settings, paths: &Paths, models: &mut [ModelMetadata]) {
+    if let Some(key) = rune_net::models_dev::catalog_key(settings.provider.as_str()) {
+        let cached = read_cached_limits(&paths.models_cache_file(), key);
+        fill_in(cached.as_ref(), key, models);
+        without_plan_prices(settings, models);
+    }
+}
+
+/// Downloads the published catalog when none is cached, for no longer than
+/// `patience`, so the first session after connecting knows its window.
+pub fn prime_catalog(settings: &Settings, paths: &Paths, patience: std::time::Duration) {
+    if let Some(key) = rune_net::models_dev::catalog_key(settings.provider.as_str()) {
+        let _ = fetch_provider_limits(settings, paths, key, patience);
+    }
+}
+
 /// Asks an endpoint for its models, in the way its provider lists them.
 fn list_endpoint(
     provider: &Provider,
@@ -575,7 +711,8 @@ pub fn ask_for_models(
     timeout: std::time::Duration,
 ) -> Result<Answer> {
     let base_url = require_base_url(settings)?;
-    rune_net::transport::validate_url(&base_url)?;
+    let agreed = agreed_plain_http(settings, &base_url);
+    rune_net::transport::validate_url_agreed(&base_url, agreed.as_deref())?;
     let mut target = endpoint(
         &settings.provider,
         &base_url,
@@ -585,9 +722,11 @@ pub fn ask_for_models(
     );
     if credential.is_none() {
         let headers = std::mem::take(&mut target.headers);
-        target = rune_net::transport::Endpoint::anonymous(&base_url)?.offline(settings.offline);
+        target = rune_net::transport::Endpoint::anonymous_agreed(&base_url, agreed.as_deref())?
+            .offline(settings.offline);
         target.headers = headers;
     }
+    target.plain_http = agreed;
     let target = traced(settings, target)?;
     Ok(match list_endpoint(&settings.provider, &target, timeout) {
         Ok(catalog) => Answer::Listed(catalog),
@@ -669,17 +808,41 @@ pub fn enrich_with_capacity(settings: &Settings, paths: &Paths, catalog: &mut Ca
     let Some(key) = rune_net::models_dev::catalog_key(&provider_name) else {
         return;
     };
-    let Some(limits) = fetch_provider_limits(settings, paths, key, MODELS_DEV_TIMEOUT) else {
-        return;
-    };
-    for model in &mut catalog.models {
-        let Some(limit) = limits.get(&model.id) else {
+    let published = fetch_provider_limits(settings, paths, key, MODELS_DEV_TIMEOUT);
+    fill_in(published.as_ref(), key, &mut catalog.models);
+    without_plan_prices(settings, &mut catalog.models);
+}
+
+/// Takes out what a request with a key would cost where a plan covers it.
+fn without_plan_prices(settings: &Settings, models: &mut [ModelMetadata]) {
+    if rune_net::chatgpt::is_plan(settings.provider.as_str()) {
+        for model in models {
+            model.prices = None;
+        }
+    }
+}
+
+/// Copies what is published about each model into what its endpoint left
+/// unsaid: from the catalog, or else from the table in this binary.
+fn fill_in(
+    published: Option<&rune_net::models_dev::ProviderLimits>,
+    key: &str,
+    models: &mut [ModelMetadata],
+) {
+    let built_in = rune_net::models_dev::built_in(key);
+    for model in models {
+        let from = |limits: Option<&rune_net::models_dev::ProviderLimits>, source| {
+            Some((limits?.get(&model.id)?, source))
+        };
+        let Some((limit, source)) = from(published, "models.dev:limit.context")
+            .or_else(|| from(built_in.as_ref(), "built_in:limit.context"))
+        else {
             continue;
         };
         if model.context_window.is_none() {
             model.context_window = limit.context;
             if limit.context.is_some() {
-                model.context_source = Some("models.dev:limit.context".to_owned());
+                model.context_source = Some(source.to_owned());
             }
         }
         if model.max_output_tokens.is_none() {
@@ -746,39 +909,76 @@ fn fetch_provider_limits(
     Some(limits)
 }
 
-/// Returns the published prices of the configured model from the cache alone.
+/// Returns what is published about a model without reaching the network, and
+/// where it was found: the cached catalog, or else the table in this binary.
+pub fn published(
+    settings: &Settings,
+    paths: &Paths,
+    model: &str,
+) -> Option<(rune_net::models_dev::Limits, LimitSource)> {
+    let key = rune_net::models_dev::catalog_key(settings.provider.as_str())?;
+    if let Some(limits) =
+        read_cached_limits(&paths.models_cache_file(), key).and_then(|cached| cached.get(model))
+    {
+        return Some((limits, LimitSource::Catalog));
+    }
+    let limits = rune_net::models_dev::built_in(key)?.get(model)?;
+    Some((limits, LimitSource::BuiltIn))
+}
+
+/// Returns the prices of the configured model, as [`prices_of`] does.
+pub fn cached_prices(settings: &Settings, paths: &Paths) -> Option<rune_net::models_dev::Prices> {
+    prices_of(settings, paths, &settings.model)
+}
+
+/// Returns the configured model's prices, downloading the catalog when nothing
+/// on this machine states them.
+///
+/// For a caller that cannot go on without a price. Absent offline, with the
+/// catalog turned off, and for a model the catalog does not list.
+pub fn find_prices(settings: &Settings, paths: &Paths) -> Option<rune_net::models_dev::Prices> {
+    cached_prices(settings, paths).or_else(|| {
+        rune_net::models_dev::catalog_key(settings.provider.as_str())?;
+        if settings.offline || !settings.model_catalog {
+            return None;
+        }
+        download_catalog(paths, MODELS_DEV_TIMEOUT).ok()?;
+        cached_prices(settings, paths)
+    })
+}
+
+/// Returns the prices of a model of the configured provider.
 ///
 /// Never reaches the network, so a caller on the request path can price a run
-/// without delaying it. Absent when nothing has been cached yet or the catalog
-/// does not describe the provider or model.
-pub fn cached_prices(settings: &Settings, paths: &Paths) -> Option<rune_net::models_dev::Prices> {
+/// without delaying it. Absent when nothing states them: the configuration, the
+/// cached catalog, or the table in this binary.
+pub fn prices_of(
+    settings: &Settings,
+    paths: &Paths,
+    model: &str,
+) -> Option<rune_net::models_dev::Prices> {
+    if rune_net::chatgpt::is_plan(settings.provider.as_str()) {
+        return None;
+    }
     // Prices declared for the model come first: they exist for endpoints the
     // catalog does not price, or prices it has wrong.
-    if let Some(declared) = settings.model_prices() {
+    if let Some(declared) = settings.prices_declared_for(model) {
         return Some(rune_net::models_dev::Prices {
             input: declared.input,
             output: declared.output,
             cache_read: declared.cache_read,
             cache_write: declared.cache_write,
-            off_peak: None,
-            schedule: None,
+            ..rune_net::models_dev::Prices::default()
         });
     }
-    let key = rune_net::models_dev::catalog_key(&settings.provider.to_string())?;
-    read_cached_limits(&paths.models_cache_file(), key)?
-        .get(&settings.model)?
-        .prices
+    published(settings, paths, model)?.0.prices
 }
 
-/// Returns whether the configured model takes images, from the cache alone.
+/// Returns whether the configured model takes images, without the network.
 ///
-/// Absent when nothing has been cached yet or the catalog does not list the
-/// model's inputs.
+/// Absent when nothing published on this machine lists the model's inputs.
 pub fn cached_vision(settings: &Settings, paths: &Paths) -> Option<bool> {
-    let key = rune_net::models_dev::catalog_key(&settings.provider.to_string())?;
-    read_cached_limits(&paths.models_cache_file(), key)?
-        .get(&settings.model)?
-        .vision
+    published(settings, paths, &settings.model)?.0.vision
 }
 
 /// What shell commands receive beyond the minimal environment: the configured
@@ -1021,62 +1221,6 @@ pub fn inherited_endpoint(
     configured_url.map(str::to_owned)
 }
 
-/// Returns how a provider expects its credential to be presented.
-///
-/// Anthropic reads the key from its own header and refuses a bearer token for
-/// it. Gemini uses `x-goog-api-key`; other dialects take a bearer token.
-#[must_use]
-pub const fn auth_style(provider: &Provider) -> rune_net::transport::AuthStyle {
-    match provider {
-        Provider::Anthropic => rune_net::transport::AuthStyle::ApiKeyHeader,
-        Provider::Gemini => rune_net::transport::AuthStyle::GoogleApiKeyHeader,
-        _ => rune_net::transport::AuthStyle::Bearer,
-    }
-}
-
-/// Builds the endpoint a request is sent to, with the headers its provider needs.
-///
-/// A provider that routes by conversation or asks its clients to identify
-/// themselves states that in the provider table, so the headers are applied here
-/// rather than at each call site. A caller that builds its own endpoint would
-/// otherwise reach the provider without them and be refused. The credential is
-/// presented the way [`auth_style`] says, for the same reason. The user's
-/// `configured` headers follow, so a value for a required name replaces it.
-#[must_use]
-pub fn endpoint(
-    provider: &Provider,
-    base_url: &str,
-    credential: &str,
-    offline: bool,
-    configured: &[(String, String)],
-) -> rune_net::transport::Endpoint {
-    let name = provider.as_str();
-    let mut endpoint =
-        rune_net::transport::Endpoint::new(base_url.to_owned(), credential.to_owned())
-            .with_auth(auth_style(provider))
-            .offline(offline);
-    for (header, value) in providers::lookup(name)
-        .map(|entry| entry.required_headers)
-        .unwrap_or_default()
-    {
-        if !configured
-            .iter()
-            .any(|(own, _)| own.eq_ignore_ascii_case(header))
-        {
-            let value = if *value == providers::CONVERSATION {
-                providers::conversation_id()
-            } else {
-                value
-            };
-            endpoint = endpoint.with_header(*header, value);
-        }
-    }
-    for (header, value) in configured {
-        endpoint = endpoint.with_header(header.clone(), value.clone());
-    }
-    endpoint
-}
-
 /// Resolves the endpoint a connection should use.
 pub fn resolve_endpoint(provider: &Provider, configured: Option<&str>) -> Result<String> {
     let url = configured
@@ -1089,7 +1233,9 @@ pub fn resolve_endpoint(provider: &Provider, configured: Option<&str>) -> Result
             )
             .with_hint("pass the endpoint, or set `base_url` in the config")
         })?;
-    rune_net::transport::validate_url(&url)?;
+    // Whether plain HTTP to a private address is agreed to is asked next.
+    let private = rune_net::transport::private_http_host(&url);
+    rune_net::transport::validate_url_agreed(&url, private.as_deref())?;
     Ok(url)
 }
 
@@ -1116,6 +1262,7 @@ pub fn provider_head_timeout_ms(settings: &Settings) -> Option<u64> {
 mod tests {
     use super::*;
     use rune_core::config::Provider;
+    use rune_net::providers::auth_style;
 
     /// A settings value for a provider, with no network permitted.
     fn offline_settings(provider: &str) -> Settings {
@@ -1557,6 +1704,7 @@ mod tests {
             provider: "chat_completions".to_owned(),
             model: Some("local-model".to_owned()),
             base_url: None,
+            ..Selection::default()
         };
         save_selection(&paths, &selection).expect("model selected");
         let config: rune_core::config::UserConfig =
@@ -1617,6 +1765,7 @@ mod tests {
                 provider: "anthropic".to_owned(),
                 model: Some("claude-test".to_owned()),
                 base_url: Some("https://api.anthropic.com".to_owned()),
+                ..Selection::default()
             },
         )
         .expect("saved");
@@ -1650,6 +1799,7 @@ mod tests {
                 provider: "anthropic".to_owned(),
                 model: Some("claude-test".to_owned()),
                 base_url: Some("https://api.anthropic.com".to_owned()),
+                ..Selection::default()
             },
         )
         .expect("saved");
@@ -1683,6 +1833,7 @@ mod tests {
                     provider: entry.name.to_owned(),
                     model: None,
                     base_url: Some(endpoint.to_owned()),
+                    ..Selection::default()
                 },
             )
             .expect("saved");
@@ -1756,6 +1907,7 @@ mod tests {
                 provider: "anthropic".to_owned(),
                 model: None,
                 base_url: None,
+                ..Selection::default()
             },
         )
         .expect("saved");
@@ -1782,6 +1934,7 @@ mod tests {
                 provider: "anthropic".to_owned(),
                 model: None,
                 base_url: None,
+                ..Selection::default()
             },
         )
         .expect_err("refused");
@@ -1807,6 +1960,7 @@ mod tests {
                 provider: "anthropic".to_owned(),
                 model: None,
                 base_url: None,
+                ..Selection::default()
             },
         )
         .expect("saved");

@@ -87,6 +87,9 @@ const FIELDS: &[&str] = &[
     "instructions",
     "model",
     "effort",
+    "write",
+    "continue",
+    "background",
 ];
 
 /// A decoded subagent invocation.
@@ -110,6 +113,12 @@ pub struct SubagentRequest {
     pub model: Option<String>,
     /// Reasoning effort for a new child.
     pub effort: Option<Effort>,
+    /// Whether the child may change files, in a working copy of its own.
+    pub write: Option<bool>,
+    /// The earlier child that gets the task, with its conversation kept.
+    pub resume: Option<String>,
+    /// Whether the call returns at once and the result follows later.
+    pub background: bool,
 }
 
 impl SubagentRequest {
@@ -146,6 +155,9 @@ impl SubagentRequest {
         let instructions = text(object, "instructions")?;
         let model = text(object, "model")?;
         let effort = optional_effort(object)?;
+        let write = flag(object, "write")?;
+        let resume = text(object, "continue")?;
+        let background = flag(object, "background")?.unwrap_or(false);
 
         match action {
             SubagentAction::Run => {
@@ -161,6 +173,11 @@ impl SubagentRequest {
                     check_text("instructions", value, MAX_INSTRUCTIONS_BYTES)?;
                 }
                 reject(object, &["message"])?;
+                if let Some(name) = &resume {
+                    check_non_empty("continue", name)?;
+                    // What it is was decided when it started.
+                    reject(object, &["agent", "instructions", "model", "effort"])?;
+                }
                 Ok(Self {
                     action,
                     task: Some(task),
@@ -169,10 +186,24 @@ impl SubagentRequest {
                     instructions,
                     model,
                     effort,
+                    write,
+                    resume,
+                    background,
                 })
             }
             SubagentAction::Message => {
-                reject(object, &["task", "instructions", "model", "effort"])?;
+                reject(
+                    object,
+                    &[
+                        "task",
+                        "instructions",
+                        "model",
+                        "effort",
+                        "write",
+                        "continue",
+                        "background",
+                    ],
+                )?;
                 let agent = agent.ok_or_else(|| RuneError::missing_field("agent"))?;
                 let message = message.ok_or_else(|| RuneError::missing_field("message"))?;
                 check_non_empty("agent", &agent)?;
@@ -185,6 +216,9 @@ impl SubagentRequest {
                     instructions: None,
                     model: None,
                     effort: None,
+                    write: None,
+                    resume: None,
+                    background: false,
                 })
             }
         }
@@ -215,6 +249,15 @@ fn text(object: &serde_json::Map<String, Value>, key: &'static str) -> Result<Op
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(value)) => Ok(Some(value.clone())),
         Some(_) => Err(RuneError::invalid_field(key, "must be a string")),
+    }
+}
+
+/// Reads an optional yes or no.
+fn flag(object: &serde_json::Map<String, Value>, key: &'static str) -> Result<Option<bool>> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(RuneError::invalid_field(key, "must be true or false")),
     }
 }
 

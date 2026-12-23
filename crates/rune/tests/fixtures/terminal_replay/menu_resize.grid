@@ -5,20 +5,20 @@ model-open: 80x24, caret 2,5
 03|up/down select   tab complete   esc close|
 04|replay-model-01 | auto | ctx ~###k (request bytes)|
 05|>|
-06|models from chat_completions|
-07|> replay-model-01 (current)|
-08|  replay-model-02|
-09|  replay-model-03|
-10|  replay-model-04|
-11|  replay-model-05|
-12|  replay-model-06|
-13|  replay-model-07|
-14|  replay-model-08|
-15|  replay-model-09|
-16|  replay-model-10|
-17|  1-10 of 15|
-18|type to narrow, up/down choose, enter accept, esc cancel|
-19||
+06|models from chat_completions (prices per million tokens)|
+07|> replay-model-01 (current)  unknown context  local|
+08|  replay-model-02            unknown context  local|
+09|  replay-model-03            unknown context  local|
+10|  replay-model-04            unknown context  local|
+11|  replay-model-05            unknown context  local|
+12|  replay-model-06            unknown context  local|
+13|  replay-model-07            unknown context  local|
+14|  replay-model-08            unknown context  local|
+15|  replay-model-09            unknown context  local|
+16|  replay-model-10            unknown context  local|
+17|  1-10 of 16|
+18|effort auto; left/right changes it|
+19|type to narrow, up/down choose, enter accept, esc cancel|
 20||
 21||
 22||
@@ -29,7 +29,7 @@ model-shrunk: 32x8, caret 2,2
 02|>|
 03|> replay-model-01 (current)|
 04|  replay-model-02|
-05|  1-2 of 15|
+05|  1-2 of 16|
 06||
 07||
 model-down: 32x8, caret 2,2
@@ -38,7 +38,7 @@ model-down: 32x8, caret 2,2
 02|>|
 03|  replay-model-01 (current)|
 04|> replay-model-02|
-05|  1-2 of 15|
+05|  1-2 of 16|
 06||
 07||
 model-closed: 32x8, caret 2,2

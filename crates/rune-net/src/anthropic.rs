@@ -164,6 +164,15 @@ impl Provider for Anthropic {
             );
         }
 
+        // Other models behind this dialect are not known to take one.
+        if let Some(schema) = &plan.output_schema
+            && plan.traits.family == crate::compat::Family::Claude
+        {
+            body.entry("output_config")
+                .or_insert_with(|| serde_json::json!({}))["format"] =
+                serde_json::json!({ "type": "json_schema", "schema": schema.as_ref() });
+        }
+
         if !plan.instructions.is_empty() {
             let blocks = plan
                 .system_blocks()
@@ -589,6 +598,8 @@ pub struct Reducer {
     reasoning_bytes: usize,
     usage: Usage,
     stop_reason: Option<FinishReason>,
+    /// The category of a refusal, which may be absent.
+    refusal: Option<String>,
     finished: bool,
     event_count: usize,
 }
@@ -611,6 +622,7 @@ impl Reducer {
             reasoning_bytes: 0,
             usage: Usage::default(),
             stop_reason: None,
+            refusal: None,
             finished: false,
             event_count: 0,
         }
@@ -660,6 +672,12 @@ impl Reducer {
                     .and_then(serde_json::Value::as_str)
                 {
                     self.stop_reason = Some(map_stop_reason(reason));
+                }
+                if let Some(category) = value
+                    .pointer("/delta/stop_details/category")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    self.refusal = Some(category.to_owned());
                 }
                 Ok(())
             }
@@ -984,6 +1002,10 @@ impl StreamReducer for Reducer {
         serde_json::to_string(&self.ordered).ok()
     }
 
+    fn refusal(&self) -> Option<String> {
+        self.refusal.clone()
+    }
+
     fn finish(&self) -> Result<FinishReason> {
         if !self.finished {
             return Err(incomplete_stream());
@@ -1013,6 +1035,7 @@ fn parse_usage(value: &serde_json::Value) -> Usage {
         cache_read_tokens,
         cache_write_tokens,
         reasoning_tokens: None,
+        ..Usage::default()
     }
 }
 
@@ -2319,12 +2342,23 @@ mod tests {
     }
 
     #[test]
+    fn a_refusal_names_its_category() {
+        let (_, reducer) = reduce(&[
+            r#"{"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"type":"refusal","category":"cyber","explanation":null}}}"#,
+            r#"{"type":"message_stop"}"#,
+        ]);
+        assert_eq!(reducer.finish().expect("finished"), FinishReason::Refused);
+        assert_eq!(reducer.refusal().as_deref(), Some("cyber"));
+    }
+
+    #[test]
     fn a_refusal_stop_maps_through() {
         let (_, reducer) = reduce(&[
             r#"{"type":"message_delta","delta":{"stop_reason":"refusal"}}"#,
             r#"{"type":"message_stop"}"#,
         ]);
         assert_eq!(reducer.finish().expect("finished"), FinishReason::Refused);
+        assert_eq!(reducer.refusal(), None);
     }
 
     #[test]

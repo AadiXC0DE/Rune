@@ -75,6 +75,7 @@ fn an_accessible_turn_prints_plan_diff_and_summary_as_plain_lines() {
         "Tool: failed read_file missing.txt - `missing.txt` does not exist",
         "Tool: - helo",
         "Tool: + hello",
+        "Summary: not verified: nothing checked notes.txt after it changed",
     ] {
         assert!(
             lines.contains(&expected),
@@ -115,4 +116,233 @@ fn an_accessible_turn_prints_plan_diff_and_summary_as_plain_lines() {
         .any(|label| line.starts_with(label));
         assert!(labelled, "unlabelled line {line:?} in {stdout}");
     }
+}
+
+/// A session of lines that is typed to while it runs, in a folder of its own.
+struct Typed {
+    child: std::process::Child,
+    input: Option<std::process::ChildStdin>,
+    lines: std::sync::mpsc::Receiver<String>,
+    /// Everything printed so far.
+    shown: String,
+    root: tempfile::TempDir,
+}
+
+impl Typed {
+    fn start(provider: &ScriptedProvider, arguments: &[&str]) -> Self {
+        Self::start_with(provider, arguments, "")
+    }
+
+    fn start_with(provider: &ScriptedProvider, arguments: &[&str], config: &str) -> Self {
+        let root = tempfile::tempdir().expect("workspace");
+        let base = root.path();
+        std::fs::write(base.join("fixture.toml"), config).expect("config");
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rune"))
+            .isolated_env()
+            .with_external_programs()
+            .env("HOME", base)
+            .env("RUNE_HOME", base.join("state"))
+            .env("XDG_CONFIG_HOME", base.join("config"))
+            .env("XDG_DATA_HOME", base.join("data"))
+            .env("RUNE_CONFIG", base.join("fixture.toml"))
+            .env("RUNE_PROVIDER", "chat_completions")
+            .env("RUNE_BASE_URL", provider.base_url())
+            .env("RUNE_MODEL", "fixture-model")
+            .env("RUNE_API_KEY_ENV", "RUNE_FIXTURE_KEY")
+            .env("RUNE_FIXTURE_KEY", "fixture-key")
+            .current_dir(base)
+            .args(["--accessible", "--allow-unsandboxed", "--permission-mode"])
+            .args(arguments)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("CLI");
+        let output = std::io::BufReader::new(child.stdout.take().expect("stdout"));
+        let (sender, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufRead::lines(output).map_while(Result::ok) {
+                if sender.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            input: child.stdin.take(),
+            child,
+            lines,
+            shown: String::new(),
+            root,
+        }
+    }
+
+    fn write(&mut self, text: &str) {
+        let input = self.input.as_mut().expect("still open");
+        input.write_all(text.as_bytes()).expect("typed");
+        input.flush().expect("typed");
+    }
+
+    /// Reads on until a line that holds `text`.
+    fn wait_for(&mut self, text: &str) {
+        loop {
+            let line = self
+                .lines
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .unwrap_or_else(|_| panic!("no {text:?} in\n{}", self.shown));
+            self.shown.push_str(&line);
+            self.shown.push('\n');
+            if line.contains(text) {
+                return;
+            }
+        }
+    }
+
+    /// Types the last line and waits for the end.
+    fn quit(mut self) -> String {
+        self.write("/quit\n");
+        drop(self.input.take());
+        while let Ok(line) = self.lines.recv_timeout(std::time::Duration::from_secs(30)) {
+            self.shown.push_str(&line);
+            self.shown.push('\n');
+        }
+        let status = self.child.wait().expect("ended");
+        assert!(status.success(), "{}", self.shown);
+        std::mem::take(&mut self.shown)
+    }
+}
+
+impl Drop for Typed {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The user's messages in the last request, oldest first.
+fn prompts(provider: &ScriptedProvider) -> Vec<String> {
+    let requests = provider.requests();
+    let body = &requests.last().expect("a request").body;
+    let body: serde_json::Value = serde_json::from_str(body).expect("JSON");
+    body["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .filter_map(|message| message["content"].as_str())
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn a_line_typed_before_an_approval_does_not_answer_it() {
+    let provider = ScriptedProvider::start(vec![
+        Turn::call(
+            "run",
+            "shell",
+            r#"{"action":"run","command":"echo ran > ran.txt"}"#,
+        ),
+        Turn::text("The command was not run."),
+        Turn::text("Answered."),
+    ]);
+    let mut session = Typed::start(&provider, &["ask"]);
+    // The second line is there long before the call is asked about.
+    session.write("go\nyes\n");
+    session.wait_for("type y to run once");
+    assert!(!session.root.path().join("ran.txt").exists());
+    session.write("no\n");
+    session.wait_for("The command was not run.");
+    session.wait_for("Answered.");
+    assert!(!session.root.path().join("ran.txt").exists());
+    let shown = session.quit();
+    assert_eq!(
+        prompts(&provider).last().map(String::as_str),
+        Some("yes"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn a_line_typed_before_a_question_does_not_answer_it() {
+    let question = |text: &str| {
+        serde_json::json!({
+            "question": text,
+            "options": [{"label": "Alpha"}, {"label": "Beta"}],
+        })
+    };
+    let asked = serde_json::json!({"questions": [question("First?"), question("Second?")]});
+    let provider = ScriptedProvider::start(vec![
+        Turn::call("ask", "ask_user_question", &asked.to_string()),
+        Turn::text("Noted."),
+        Turn::text("Answered."),
+    ]);
+    let mut session = Typed::start(&provider, &["full-access"]);
+    session.write("go\n1\n");
+    session.wait_for("Question: First?");
+    session.wait_for("Answer: enter an option number");
+    session.write("2\n");
+    session.wait_for("Question: Second?");
+    session.wait_for("Answer: enter an option number");
+    session.write("2\n");
+    session.wait_for("Noted.");
+    session.wait_for("Answered.");
+    let shown = session.quit();
+    let requests = provider.requests();
+    let body: serde_json::Value = serde_json::from_str(&requests[1].body).expect("JSON");
+    let messages = body["messages"].as_array().expect("messages");
+    let result = messages.last().expect("the result")["content"].to_string();
+    assert!(!result.contains("Alpha"), "{result}\n{shown}");
+    assert_eq!(result.matches("Beta").count(), 2, "{result}\n{shown}");
+    assert_eq!(prompts(&provider).last().map(String::as_str), Some("1"));
+}
+
+/// Keeps only the newest exchange, so that two are enough to compact.
+const SHORT_TAIL: &str = "[limits]\ncompaction_keep_tokens = 0\n";
+
+#[test]
+fn a_compaction_stops_on_cancel_and_leaves_the_conversation() {
+    let held = Turn {
+        delay_ms: 120_000,
+        ..Turn::text("A summary that comes too late.")
+    };
+    let provider = ScriptedProvider::start(vec![
+        Turn::text("One."),
+        Turn::text("Two."),
+        held,
+        Turn::text("Three."),
+    ]);
+    let mut session = Typed::start_with(&provider, &["full-access"], SHORT_TAIL);
+    session.write("first\n");
+    session.wait_for("One.");
+    session.write("second\n");
+    session.wait_for("Two.");
+    session.write("/compact\n");
+    let started = std::time::Instant::now();
+    while provider.request_count() < 3 {
+        assert!(started.elapsed().as_secs() < 30, "no summary was asked for");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    session.write("/cancel\n");
+    session.wait_for("Notice: compaction stopped; the conversation is as it was");
+    session.write("third\n");
+    session.wait_for("Three.");
+    session.quit();
+    assert_eq!(prompts(&provider), ["first", "second", "third"]);
+}
+
+#[test]
+fn a_compaction_is_held_to_the_spending_limit() {
+    let provider = ScriptedProvider::start(vec![Turn::text("One."), Turn::text("Two.")]);
+    let config = format!(
+        "{SHORT_TAIL}[models.chat_completions]\nid = \"fixture-model\"\n\
+         prices = {{ input = 10000000, output = 10000000 }}\n"
+    );
+    let mut session = Typed::start_with(&provider, &["full-access"], &config);
+    session.write("first\n");
+    session.wait_for("One.");
+    session.write("second\n");
+    session.wait_for("Two.");
+    session.write("/budget 0.01\n/compact\n");
+    session.wait_for("raise it with /budget");
+    session.quit();
+    assert_eq!(provider.request_count(), 2);
 }

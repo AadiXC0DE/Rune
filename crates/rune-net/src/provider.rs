@@ -74,6 +74,9 @@ pub struct RequestPlan {
     pub traits: crate::compat::ModelTraits,
     /// Session-stable cache routing key, when the host supplies one.
     pub cache_key: Option<String>,
+    /// Opaque name of the conversation the request belongs to, for a gateway
+    /// that routes by it. Without one the process stands for the conversation.
+    pub conversation: Option<String>,
     /// Whether readable reasoning summaries are requested where the dialect
     /// supports them.
     pub reasoning_summary: bool,
@@ -87,7 +90,13 @@ pub struct RequestPlan {
     /// Leading bytes of `instructions` that are the same in every workspace;
     /// zero when the instructions are not split.
     pub stable_instructions_len: usize,
+    /// The schema the text of the answer has to match, reduced by
+    /// [`crate::schema::enforceable`], sent where the dialect can enforce one.
+    pub output_schema: Option<std::sync::Arc<serde_json::Value>>,
 }
+
+/// The name an answer's schema is sent under, where a dialect wants one.
+pub const OUTPUT_SCHEMA_NAME: &str = "answer";
 
 /// Which cache markers a dialect that places them may add.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -123,12 +132,24 @@ impl RequestPlan {
             compat: crate::compat::EndpointCompat::default(),
             traits: crate::compat::ModelTraits::default(),
             cache_key: None,
+            conversation: None,
             reasoning_summary: true,
             sampling: crate::compat::Sampling::default(),
             origin: String::new(),
             cache_markers: MarkerPolicy::Full,
             stable_instructions_len: 0,
+            output_schema: None,
         }
+    }
+
+    /// The answer's schema for the OpenAI dialects, which take an object only,
+    /// and whether they can enforce it to the letter.
+    #[must_use]
+    pub fn openai_output_schema(&self) -> Option<(&serde_json::Value, bool)> {
+        self.output_schema
+            .as_deref()
+            .filter(|schema| schema.get("type").is_some_and(|kind| kind == "object"))
+            .map(|schema| (schema, crate::schema::requires_everything(schema)))
     }
 
     /// Returns the instructions as one block, or as a workspace-independent
@@ -303,6 +324,13 @@ impl ProviderCapabilities {
 pub trait Provider: Send + Sync {
     /// Short name, used in diagnostics and in the model key.
     fn name(&self) -> &'static str;
+
+    /// Whose reasoning this is, recorded with an answer. Reasoning is sent back
+    /// only to where it came from, which for one dialect can be two places that
+    /// cannot read each other's.
+    fn reasoning_source(&self) -> &'static str {
+        self.name()
+    }
 
     /// Serializes a request body.
     fn build_request(&self, plan: &RequestPlan) -> Result<serde_json::Value>;
@@ -557,6 +585,9 @@ pub mod forwarding {
         fn name(&self) -> &'static str {
             "probe"
         }
+        fn reasoning_source(&self) -> &'static str {
+            "probe reasoning"
+        }
         fn build_request(&self, plan: &RequestPlan) -> Result<serde_json::Value> {
             Ok(serde_json::json!({ "probe": plan.model }))
         }
@@ -612,6 +643,7 @@ pub mod forwarding {
         let reducer = |reducer: Box<dyn StreamReducer>| format!("{:?}", reducer.finish().err());
         vec![
             ("name", provider.name().to_owned()),
+            ("reasoning_source", provider.reasoning_source().to_owned()),
             (
                 "build_request",
                 format!("{:?}", provider.build_request(&plan).ok()),
@@ -660,6 +692,9 @@ pub mod forwarding {
         impl Provider for Forgetful {
             fn name(&self) -> &'static str {
                 self.0.name()
+            }
+            fn reasoning_source(&self) -> &'static str {
+                self.0.reasoning_source()
             }
             fn build_request(&self, plan: &RequestPlan) -> Result<serde_json::Value> {
                 self.0.build_request(plan)
@@ -725,6 +760,7 @@ pub mod forwarding {
             assert_eq!(
                 unforwarded(|inner| Box::new(Same(inner))),
                 vec![
+                    "reasoning_source",
                     "completion_path",
                     "models_path",
                     "reducer_for",
@@ -762,11 +798,13 @@ mod routing_tests {
             compat: crate::compat::EndpointCompat::default(),
             traits: crate::compat::ModelTraits::default(),
             cache_key: None,
+            conversation: None,
             reasoning_summary: true,
             sampling: crate::compat::Sampling::default(),
             origin: String::new(),
             cache_markers: MarkerPolicy::Full,
             stable_instructions_len: 0,
+            output_schema: None,
         }
     }
 

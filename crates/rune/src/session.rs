@@ -9,7 +9,8 @@ use std::fmt::Write as _;
 use std::io::{BufRead, IsTerminal as _, Write as _};
 use std::sync::{Arc, Mutex, mpsc};
 
-use crate::auto_review::{AutoReview, OpenCall, Verdict, held_reason};
+use crate::auto_review::{AutoReview, Left, OpenCall};
+use crate::checkpoint::{OUTSIDE_CHANGES, RestoreAsk, error_lines, outside_change_lines};
 use crate::context_watch;
 use crate::session_log::{self, Recorder};
 use camino::{Utf8Path, Utf8PathBuf};
@@ -23,13 +24,14 @@ use rune_core::config::{AutoUpgrade, Effort, PermissionMode, Settings};
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::id::SessionId;
 use rune_core::paths::Paths;
+use rune_net::cost::{Cost, Tally};
 use rune_net::message::ToolSpec;
 use rune_net::provider::Provider;
 use rune_net::transport::Endpoint;
 use rune_policy::approval::{ApprovalOutcome, Grants, SessionGrant};
 use rune_policy::decision::Outcome;
 use rune_policy::rules::RuleSet;
-use rune_session::usage::{HelperKind, Ledger, UsageRecord, now_ms};
+use rune_session::usage::{HelperKind, now_ms};
 use rune_term::footer::{self, FooterState, ProviderRetry, StatusField, UiState};
 use rune_term::input::KeyAction;
 use rune_term::notify::Channel;
@@ -39,9 +41,24 @@ use rune_term::shell::{Action, Input, InputSource, Shell};
 use rune_term::theme::{ColorDepth, Slot, Theme, detect_depth};
 use rune_term::transcript::{self, Display, Entry};
 use rune_tools::ask_user::{Answer, Answerer, Question, Unavailable};
+pub(crate) use rune_tools::contract::base64_encode;
 use rune_tools::contract::{ExecutionContext, ToolOutput};
 use rune_tools::inventory;
 use rune_tools::registry::Registry;
+
+mod aside;
+mod go_on;
+mod hosts;
+mod model_picker;
+mod plan_sign_in;
+mod reconnect;
+mod setup;
+mod spending;
+
+pub use setup::{can_open_unconnected, prepare_unconnected};
+
+/// Loads the settings a session continues with on the connection it is given.
+pub type Reload = Box<dyn Fn(&crate::provider_setup::Selection) -> Result<Settings>>;
 
 /// Everything a session needs to run.
 pub struct SessionConfig {
@@ -55,6 +72,8 @@ pub struct SessionConfig {
     pub paths: Paths,
     /// Session to resume, when the launch asked to resume one.
     pub resume: Option<SessionId>,
+    /// The prompt given on the command line, sent before anything is typed.
+    pub first_prompt: Option<String>,
     /// Primary workspace.
     pub workspace: Utf8PathBuf,
     /// Endpoint for model requests.
@@ -72,6 +91,14 @@ pub struct SessionConfig {
     questions: Arc<TerminalQuestions>,
     /// What loading the command tools left to say at the start.
     command_tool_notices: Vec<String>,
+    /// Whether `endpoint` is a provider's. A session without one opens all the
+    /// same, sends nothing, and offers to connect one.
+    connected: bool,
+    /// Why there is no connection, when there was meant to be one.
+    problem: Option<String>,
+    /// How to load the settings for another connection; without it they are
+    /// read from the files and the environment.
+    pub reload: Option<Reload>,
 }
 
 /// A writer that locks the shared stream for the length of one write.
@@ -433,7 +460,7 @@ struct SessionHost {
     goal_judge: std::sync::atomic::AtomicBool,
     /// The cache routing key of every request of this session, taken from
     /// the first request's prefix.
-    cache_key: std::sync::OnceLock<String>,
+    cache_key: Mutex<Option<String>>,
     usage_paths: Option<Paths>,
     /// Every configured hook, in the order they run.
     hooks: Vec<rune_core::config::Hook>,
@@ -464,8 +491,6 @@ struct SessionHost {
     user_shell: Mutex<Vec<String>>,
     /// What the instructions were built from, to notice when it changes.
     watched: Mutex<context_watch::Watched>,
-    /// Instruction files below the workspace root, sent on first touch.
-    nested_rules: Mutex<Vec<rune_context::InstructionFile>>,
     /// Bytes of each instruction section, for the context breakdown.
     instruction_sizes: Mutex<rune_agent::tokens::InstructionSizes>,
     /// The instructions with the repository map, fixed until compaction.
@@ -501,7 +526,7 @@ struct SessionHost {
     cancellation: Cancellation,
     steering: SteeringQueue,
     /// Messages to run as turns after the running one, oldest first.
-    queued: Mutex<std::collections::VecDeque<String>>,
+    queued: Mutex<std::collections::VecDeque<Queued>>,
     /// The model ids of the newest catalog the session saw, for `/model`'s
     /// value menu.
     model_ids: Mutex<Vec<String>>,
@@ -514,6 +539,8 @@ struct SessionHost {
     /// Where the resumed session's last turn stopped, while Enter on an empty
     /// draft can still continue it.
     continue_offer: Mutex<Option<crate::continue_turn::StopPoint>>,
+    /// What the running turn's refusal was for, as the provider named it.
+    refusal: Mutex<Option<String>>,
     /// The newest plan the model reported, pinned above the prompt.
     plan: Mutex<Option<rune_tools::PlanUpdate>>,
     /// Whether the pinned plan is drawn; Ctrl+T flips it.
@@ -537,8 +564,8 @@ struct SessionHost {
     context_used: std::sync::atomic::AtomicU64,
     /// Largest answer the current model produces, or zero when unknown.
     output_limit: std::sync::atomic::AtomicU64,
-    /// Published prices of the current model, when a catalog lists them.
-    prices: Mutex<Option<rune_net::models_dev::Prices>>,
+    /// What the provider's models cost.
+    prices: crate::spend::PriceBook,
     /// Whether the fetched catalog says the current model takes images.
     vision: std::sync::atomic::AtomicBool,
     /// Images tools returned, carried into every request.
@@ -701,8 +728,12 @@ struct SessionHost {
     review: AutoReview,
     /// Requests made outside the main loop, waiting to be counted.
     helper_usage: crate::helper_usage::HelperUsage,
+    /// What the main model used in this turn so far.
+    main_usage: crate::helper_usage::MainUsage,
     /// What this session has spent, for `/cost`.
     totals: Mutex<Totals>,
+    /// The same money as a limit counts it.
+    spending: Mutex<spending::Spending>,
     /// The bytes each file held before this session first wrote to it, for
     /// `/undo`.
     ///
@@ -720,7 +751,7 @@ struct SessionHost {
     checkpoint_notices: Arc<Mutex<Vec<String>>>,
     /// Where edit pre-images are kept on disk when checkpoints are on but the
     /// workspace has no git repository.
-    preimage_dir: Option<Utf8PathBuf>,
+    preimage_dir: Mutex<Option<Utf8PathBuf>>,
     /// Pre-images written to `preimage_dir` so far.
     preimage_count: std::sync::atomic::AtomicUsize,
     /// Whether the session said command changes cannot be undone here.
@@ -739,6 +770,8 @@ struct SessionHost {
     grants: Mutex<Grants>,
     /// Whether the session is planning: only reads and plan updates may run.
     planning: std::sync::atomic::AtomicBool,
+    /// Whether the command being decided is one the user typed.
+    typed_command: std::sync::atomic::AtomicBool,
     /// Whether commands run without a sandbox: none works here and the user
     /// allowed that. Decided once, at the start.
     unsandboxed: bool,
@@ -748,6 +781,8 @@ struct SessionHost {
     /// Status row fields shown, highest priority first; `/statusline` changes it.
     statusline: Mutex<Vec<StatusField>>,
     questions: Arc<TerminalQuestions>,
+    /// The questions asked with `/btw`.
+    asides: Arc<aside::Asides>,
     /// The last request as it was sent, which a cache warming ping repeats.
     last_plan: Mutex<Option<rune_net::provider::RequestPlan>>,
     /// Ends cache warming when the session is no longer idle.
@@ -756,6 +791,9 @@ struct SessionHost {
     warm_interval: std::time::Duration,
     /// Model a custom command chose for the next prompt only.
     pending_model: Mutex<Option<String>>,
+    /// The model that held the conversation until another was chosen, until the
+    /// next request: it shortens a conversation the new one cannot hold.
+    earlier: Mutex<Option<rune_agent::earlier::Earlier>>,
     /// Custom commands whose ignored directives were already reported.
     ignored_reported: Mutex<std::collections::BTreeSet<String>>,
     /// The agent profile in force; its allow list filters the advertised tools.
@@ -764,6 +802,8 @@ struct SessionHost {
     /// profile chosen later reaches the model as an update, and is written
     /// here at the next rebuild.
     frozen_agent: Mutex<Option<String>>,
+    /// Whether there is a connection, and the card that sets one up.
+    setup: setup::Setup,
 }
 
 /// Runs one turn on a model other than the session's, restoring it on drop.
@@ -799,6 +839,17 @@ fn lock_model(model: &Mutex<String>) -> std::sync::MutexGuard<'_, String> {
 }
 
 impl Host for SessionHost {
+    rune_agent::host_without!(answer_note);
+
+    fn refused(&self, category: Option<&str>) {
+        *lock_value(&self.refusal) = category.map(str::to_owned);
+    }
+
+    /// Someone is there to watch the retries and to stop them.
+    fn retry_policy(&self, max_attempts: usize) -> rune_agent::retry::RetryPolicy {
+        rune_agent::retry::RetryPolicy::interactive(max_attempts)
+    }
+
     fn dialect(&self) -> &dyn Provider {
         self.dialect.as_ref()
     }
@@ -882,14 +933,10 @@ impl Host for SessionHost {
     ) -> Option<turn::Appendix> {
         self.watch_instruction_files();
         let lines = self.take_updates();
-        let rules = context_watch::scoped_rules(
-            history,
-            results,
-            &lock_value(&self.nested_rules),
-            self.context.workspace(),
-            &self.limits,
-        );
-        let mut appendix = rules.unwrap_or_default();
+        let rules = self.permission_settings.context.then(|| {
+            context_watch::scoped_rules(history, results, self.context.workspace(), &self.limits)
+        });
+        let mut appendix = rules.flatten().unwrap_or_default();
         if !lines.is_empty() {
             let update = turn::context_update(&lines);
             appendix.text = if appendix.text.is_empty() {
@@ -956,7 +1003,8 @@ impl Host for SessionHost {
 
     #[cfg(not(target_family = "wasm"))]
     fn concurrent_tool_host(&self, name: &str) -> Option<&(dyn Host + Sync)> {
-        // Children are read-only, so leading `subagent` calls run together too.
+        // Children read, or change files in a copy of their own, so leading
+        // `subagent` calls run together too.
         (name == "subagent" || self.registry.get(name)?.is_read_only()).then_some(self)
     }
 
@@ -980,14 +1028,43 @@ impl Host for SessionHost {
         self.permission_settings.experiments.test_guard
     }
 
-    fn step_cost(&self, usage: &rune_net::stream::Usage) -> Option<u64> {
-        (*lock_value(&self.prices))?.cost_at(usage, rune_net::transport::now_timestamp())
+    fn other_providers(&self) -> Vec<String> {
+        let others = self
+            .usage_paths
+            .as_ref()
+            .map(|paths| crate::connections::elsewhere(&self.permission_settings, paths));
+        others
+            .into_iter()
+            .flatten()
+            .map(|other| other.provider)
+            .collect()
+    }
+
+    fn step_cost(
+        &self,
+        provider: Option<&str>,
+        model: &str,
+        usage: &rune_net::stream::Usage,
+    ) -> Option<u64> {
+        let provider = provider.unwrap_or_else(|| self.provider_name());
+        self.prices.cost_now(provider, model, usage)
+    }
+
+    fn conversation(&self) -> Option<String> {
+        Some(rune_net::providers::conversation_named(
+            &self.session_id_name(),
+        ))
+    }
+
+    fn record_judge_usage(&self, usage: &rune_net::stream::Usage) {
+        self.main_usage.add(*usage);
+        self.log_usage(usage);
     }
 
     fn cache_key(&self) -> Option<String> {
         Some(
-            self.cache_key
-                .get_or_init(|| {
+            lock_value(&self.cache_key)
+                .get_or_insert_with(|| {
                     rune_net::provider::prefix_cache_key(&self.instructions(), &self.tools())
                 })
                 .clone(),
@@ -1074,16 +1151,41 @@ impl Host for SessionHost {
         {
             self.record_context_estimate(estimate.input_tokens);
         }
-        let window = rune_agent::compaction::Window(
-            self.context_limit
-                .load(std::sync::atomic::Ordering::Relaxed),
+        let served = self.usage_paths.as_ref().and_then(|paths| {
+            crate::served_window::before_request(
+                self,
+                &self.permission_settings,
+                paths,
+                client,
+                plan,
+            )
+        });
+        if let Some(served) = &served {
+            self.adopt_context_window(Some(served.tokens), false);
+        }
+        let window = served.as_ref().map_or_else(
+            || {
+                rune_agent::compaction::Window(
+                    self.context_limit
+                        .load(std::sync::atomic::Ordering::Relaxed),
+                )
+            },
+            rune_agent::compaction::ServedWindow::to_fit,
         );
-        if let Some(done) =
-            rune_agent::compaction::auto_compact(history, plan, self, client, window)?
-        {
+        if let Some(earlier) = lock_value(&self.earlier).take() {
+            rune_agent::earlier::make_room(history, plan, self, client, window, &earlier)?;
+        }
+        if let Some(done) = rune_agent::compaction::auto_compact(
+            history, plan, self, client, window,
+        )
+        .map_err(|err| match &served {
+            Some(served) => served.explain(err),
+            None => err,
+        })? {
             self.record_context_estimate(done.after_tokens);
         }
         self.remember_plan(plan);
+        self.asides.remember(plan);
         Ok(())
     }
 
@@ -1112,38 +1214,42 @@ impl Host for SessionHost {
         self.capture_history(history);
     }
 
-    fn context_replaced(&self, report: &rune_agent::compaction::CompactionReport) {
+    fn context_replaced(
+        &self,
+        report: &rune_agent::compaction::CompactionReport,
+        by: Option<&rune_agent::earlier::Earlier>,
+    ) {
         // The history prefix changed, so the cache is already lost; this is
         // where a fresh map and fresh instructions cost nothing extra.
         self.rebuild_prefix();
         self.forget_context();
         self.transcript_history_len
             .store(report.remaining_turns, std::sync::atomic::Ordering::Relaxed);
-        self.helper_usage
-            .record(HelperKind::Compaction, &self.model(), report.usage);
-        self.absorb_helper_usage();
+        self.charge_summary(&report.usage, by);
     }
 
-    fn compaction_abandoned(&self, usage: &rune_net::stream::Usage) {
-        self.helper_usage
-            .record(HelperKind::Compaction, &self.model(), *usage);
-        self.absorb_helper_usage();
+    fn compaction_abandoned(
+        &self,
+        usage: &rune_net::stream::Usage,
+        by: Option<&rune_agent::earlier::Earlier>,
+    ) {
+        self.charge_summary(usage, by);
+    }
+
+    fn host_refused(
+        &self,
+        host: &str,
+        _arguments: &serde_json::Value,
+    ) -> rune_tools::hosts::HostAnswer {
+        self.ask_about_host(host)
+    }
+
+    fn late_work(&self) -> Option<&dyn turn::LateWork> {
+        Some(self)
     }
 
     fn record_child_usage(&self, model: &str, usage: &rune_net::stream::Usage) {
-        self.record_usage(usage);
-        lock_value(&self.totals).record_model(model, usage, None);
-        if let Some(paths) = &self.usage_paths {
-            let mut record = UsageRecord::new(now_ms(), model, HelperKind::Main);
-            record.input_tokens = usage.input_tokens;
-            record.output_tokens = usage.output_tokens;
-            record.cache_read_tokens = usage.cache_read_tokens;
-            record.cache_write_tokens = usage.cache_write_tokens;
-            record.reasoning_tokens = usage.reasoning_tokens;
-            if let Err(error) = Ledger::from_paths(paths).append(&record) {
-                self.draw_notice(&format!("child usage was not recorded: {error}"));
-            }
-        }
+        self.charge(HelperKind::Main, model, usage, 1);
         if let Some(recorder) = &self.recorder {
             let mut recorder = recorder
                 .lock()
@@ -1154,7 +1260,20 @@ impl Host for SessionHost {
         }
     }
 
+    fn request_cut(&self, usage: &rune_net::stream::Usage) {
+        self.main_usage.add(*usage);
+        self.log_usage(usage);
+    }
+
+    /// What a child may still spend counts the turn that started it, which is
+    /// priced only once it ends.
+    fn check_spending(&self) -> Result<()> {
+        let running = self.step_cost(None, &self.model(), &self.main_usage.pending());
+        self.check_spend_with(running.unwrap_or_default())
+    }
+
     fn observe_response(&self, outcome: &rune_net::transport::StreamOutcome) {
+        self.main_usage.add(outcome.usage);
         if let Some(recorder) = &self.recorder {
             let mut recorder = recorder
                 .lock()
@@ -1356,22 +1475,7 @@ impl Host for SessionHost {
                     // Drawn at once, as a committed row would be.
                     self.draw_stream();
                 } else {
-                    let row = self.finished_row(call, output, *elapsed);
-                    if self.accessible {
-                        // Words for glyphs, and the plain separators with them.
-                        let mut lines =
-                            transcript::accessible_lines(&[Entry::tool(row.plain(true))]);
-                        if !output.is_error {
-                            lines.extend(Self::accessible_changes(call, output));
-                        }
-                        self.commit_lines(&lines);
-                    } else {
-                        let mut lines = self.styled_tool_rows(&row, output.is_error);
-                        if !output.is_error {
-                            lines.extend(self.change_preview(call, output));
-                        }
-                        self.commit_as(RowKind::Tool, &lines);
-                    }
+                    self.commit_finished(call, output, *elapsed);
                 }
             }
             Event::ToolDenied { call, reason } => {
@@ -1477,7 +1581,9 @@ impl Host for SessionHost {
     fn execute(&self, name: &str, arguments: &serde_json::Value) -> Result<ToolOutput> {
         // The session's network choice is read per call, so `/network` and an
         // answer to the network question reach the next command.
-        let context = self.context();
+        let context = self
+            .context()
+            .with_accepts_images(name.starts_with("mcp_") && self.accepts_images());
         if let Some(client) = &self.mcp
             && client.tools().iter().any(|tool| tool.name == name)
         {
@@ -1486,17 +1592,12 @@ impl Host for SessionHost {
         if name == "subagent"
             && let Some(subagent) = &self.subagent
         {
-            return subagent.call(self, &self.registry, arguments, &context);
+            return subagent.call(self, self, &self.registry, arguments, &context);
         }
         self.wait_for_checkpoint(name);
         if name == "shell" {
             self.note_command_without_repository();
-            if let Some(paths) = &self.usage_paths
-                && let Some(notice) =
-                    crate::sandbox::windows_notice(&self.permission_settings, &paths.state_root)
-            {
-                self.checkpoint_notice(notice.to_owned());
-            }
+            self.note_unsandboxed();
         }
         // Captured before the call so the bytes that were there can be put
         // back. A capture failure is not fatal: the call still runs, and `/undo`
@@ -1538,10 +1639,24 @@ impl Host for SessionHost {
             }
             return Ok(output);
         }
-        let output = self.registry.call(name, arguments, &context)?;
+        let context = self
+            .review
+            .confine(name, arguments, &context)
+            .unwrap_or(context);
+        let output = rune_tools::hosts::run_asking(
+            &context,
+            arguments,
+            |context| self.registry.call(name, arguments, context),
+            |host| self.ask_about_host(host),
+        )?;
         if name == "shell" && self.allow_network_after(&output) {
             // The first output is discarded: the rerun is the call's result.
-            return self.registry.call(name, arguments, &self.context());
+            let context = self.context();
+            let context = self
+                .review
+                .confine(name, arguments, &context)
+                .unwrap_or(context);
+            return self.registry.call(name, arguments, &context);
         }
         Ok(output)
     }
@@ -1552,7 +1667,10 @@ impl Host for SessionHost {
         arguments: &serde_json::Value,
         context: &ExecutionContext,
     ) -> Result<ToolOutput> {
-        if matches!(name, "web_fetch" | "update_plan" | "read_file") {
+        if context.outside_sandbox {
+            self.note_command_without_repository();
+        }
+        if context.outside_sandbox || matches!(name, "web_fetch" | "update_plan" | "read_file") {
             self.wait_for_checkpoint(name);
             return self.registry.call(name, arguments, context);
         }
@@ -1560,30 +1678,41 @@ impl Host for SessionHost {
     }
 
     fn decide_private_network(&self, target: Option<&str>) -> (Outcome, String) {
-        // Only a rule explicitly naming this authority at a user-controlled
-        // layer can grant it. Broad web grants and project rules cannot.
-        let mut rules = RuleSet::new();
-        for rule in lock_rules(&self.rules).rules() {
-            if rule.tool == "web_fetch_private"
-                && (rule.outcome != Outcome::Allow
-                    || rule.layer >= rune_policy::decision::Layer::User)
-            {
-                rules.push(rule.clone());
-            }
+        let (outcome, reason) = turn::private_network_by_rules(&lock_rules(&self.rules), target);
+        if outcome != Outcome::Ask {
+            return (outcome, reason);
         }
         let target = target.unwrap_or("web_fetch_private");
-        let decision = rules.evaluate("web_fetch_private", target, Outcome::Ask);
-        let reason = format!(
-            "private-network access for this fetch and its redirects; {}",
-            decision.explain()
-        );
-        if decision.outcome != Outcome::Ask {
-            return (decision.outcome, reason);
-        }
         self.request_approval("web_fetch_private", target, reason)
     }
 
+    fn decide_outside_sandbox(
+        &self,
+        command: Option<&str>,
+        arguments: &serde_json::Value,
+    ) -> (Outcome, String) {
+        let _one = self.subagent.as_ref().map(|bridge| bridge.one_decision());
+        *lock_value(&self.approval_cwd) = Some(
+            arguments
+                .get("cwd")
+                .and_then(serde_json::Value::as_str)
+                .map_or_else(|| self.shown_workspace(), str::to_owned),
+        );
+        let decision = self.request_approval_with(
+            rune_tools::shell::OUTSIDE_SANDBOX,
+            command.unwrap_or_default(),
+            "it can then change and delete any file of yours; this covers this one command"
+                .to_owned(),
+            Some("run this command outside the sandbox?"),
+        );
+        lock_value(&self.approval_cwd).take();
+        decision
+    }
+
     fn decide_quietly(&self, name: &str, target: Option<&str>) -> Outcome {
+        if self.refused_by_plan(name) {
+            return Outcome::Deny;
+        }
         crate::mcp::decide_call(
             &lock_rules(&self.rules),
             self.mode(),
@@ -1604,10 +1733,12 @@ impl Host for SessionHost {
         target: Option<&str>,
         arguments: &serde_json::Value,
     ) -> (Outcome, String) {
+        let _one = self.subagent.as_ref().map(|bridge| bridge.one_decision());
+        let workspace = rune_agent::acting::workspace(self.context.workspace());
         let preview = approval_preview(
             name,
             arguments,
-            self.context.workspace(),
+            &workspace,
             usize::from(self.width()),
             self.ascii,
         );
@@ -1618,7 +1749,7 @@ impl Host for SessionHost {
             arguments
                 .get("cwd")
                 .and_then(serde_json::Value::as_str)
-                .map_or_else(|| self.workspace.clone(), str::to_owned)
+                .map_or_else(|| self.shown_workspace(), str::to_owned)
         });
         let decision = self.settle(name, target, arguments);
         if let Ok(mut slot) = self.approval_preview.lock() {
@@ -1656,7 +1787,161 @@ impl Host for SessionHost {
     }
 }
 
+/// How a user who is asked too often about reviewed actions decides them all.
+const ASK_MODE_HINT: &str = "`/permissions ask` asks you about each one instead";
+
+impl crate::auto_review::Keeper for SessionHost {
+    fn keep(&self, files: &[String], command: &str) -> std::result::Result<(), String> {
+        let checkpoints = self
+            .checkpoints
+            .as_ref()
+            .ok_or("this session has no checkpoints")?;
+        let held = checkpoints.hold(checkpoints.turn(), files, command, false, HOLD_WAIT)?;
+        self.show_checkpoint_notices();
+        if let crate::checkpoint::Held::Now(commit) = held {
+            self.checkpoint_notice(crate::checkpoint::taken_notice(
+                &commit,
+                command,
+                &self.session_id_name(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl turn::LateWork for SessionHost {
+    fn ready(&self) -> bool {
+        self.subagent
+            .as_ref()
+            .is_some_and(|bridge| bridge.has_arrivals())
+    }
+
+    fn take(&self) -> Vec<turn::Arrival> {
+        self.subagent.as_ref().map_or_else(Vec::new, |bridge| {
+            bridge.arrivals(self, self, &self.registry)
+        })
+    }
+
+    fn wait(&self) -> bool {
+        self.subagent
+            .as_ref()
+            .is_some_and(|bridge| bridge.wait_for_arrival(self))
+    }
+}
+
+impl crate::subagent::Home for SessionHost {
+    fn run_in_copy(
+        &self,
+        tools: &Registry,
+        name: &str,
+        arguments: &serde_json::Value,
+        context: &ExecutionContext,
+    ) -> Result<ToolOutput> {
+        if name == "shell" {
+            self.note_unsandboxed();
+        }
+        let call = |context: &ExecutionContext| {
+            let confined = self.review.confine(name, arguments, context);
+            tools.call(name, arguments, confined.as_ref().unwrap_or(context))
+        };
+        let output = call(context)?;
+        if name == "shell" && self.allow_network_after(&output) {
+            return call(&context.fork().with_network(true));
+        }
+        Ok(output)
+    }
+
+    fn child_returned(&self, _host: &dyn Host, name: &str, output: &ToolOutput) {
+        // What the model said before it waited comes first.
+        let said = self.narration_rows();
+        if !said.is_empty() {
+            self.commit_lines(&said);
+        }
+        let call = turn::PreparedCall {
+            id: name.to_owned(),
+            name: "subagent".to_owned(),
+            arguments: "{}".to_owned(),
+        };
+        self.commit_finished(&call, output, std::time::Duration::ZERO);
+    }
+
+    fn before_changes(&self, by: &str, existing: &[String], files: &[String]) {
+        use crate::auto_review::Keeper as _;
+        self.wait_for_checkpoint("subagent");
+        if self.checkpoints.is_some()
+            && !existing.is_empty()
+            && let Err(why) = self.keep(existing, &format!("the changes of {by}"))
+        {
+            self.checkpoint_notice(format!("undo may not take back all {by} changed: {why}"));
+        }
+        for file in files {
+            self.remember(Utf8Path::new(file));
+            self.touch(file);
+        }
+    }
+}
+
 impl SessionHost {
+    /// Runs one turn with the children it starts.
+    fn run_turn(&self, history: &mut History) -> Result<turn::TurnOutcome> {
+        crate::subagent::run_turn(
+            history,
+            self,
+            self,
+            &self.registry,
+            self.subagent.as_deref(),
+        )
+    }
+
+    /// Puts a finished call's row in scrollback, with what it changed under it.
+    fn commit_finished(
+        &self,
+        call: &turn::PreparedCall,
+        output: &ToolOutput,
+        elapsed: std::time::Duration,
+    ) {
+        let row = self.finished_row(call, output, elapsed);
+        if self.accessible {
+            // Words for glyphs, and the plain separators with them.
+            let mut lines = transcript::accessible_lines(&[Entry::tool(row.plain(true))]);
+            if !output.is_error {
+                lines.extend(Self::accessible_changes(call, output));
+            }
+            self.commit_lines(&lines);
+        } else {
+            let mut lines = self.styled_tool_rows(&row, output.is_error);
+            if !output.is_error {
+                lines.extend(self.change_preview(call, output));
+            }
+            self.commit_as(RowKind::Tool, &lines);
+        }
+    }
+
+    /// Whether plan mode refuses a tool, whatever the rules say of it.
+    fn refused_by_plan(&self, name: &str) -> bool {
+        self.planning.load(std::sync::atomic::Ordering::Relaxed)
+            && name != "update_plan"
+            && !self
+                .registry
+                .get(name)
+                .is_some_and(rune_tools::Tool::is_read_only)
+    }
+
+    /// Where the call being decided works, as an approval shows it.
+    fn shown_workspace(&self) -> String {
+        rune_agent::acting::workspace(Utf8Path::new(&self.workspace)).into_string()
+    }
+
+    /// Says once that commands run without a sandbox on Windows.
+    fn note_unsandboxed(&self) {
+        if let Some(paths) = &self.usage_paths
+            && let Some(notice) =
+                crate::sandbox::windows_notice(&self.permission_settings, &paths.state_root)
+        {
+            self.checkpoint_notice(notice.to_owned());
+        }
+    }
+
     /// Settles a call by plan mode, the rules, the review of `auto` mode and the
     /// user, in that order.
     fn settle(
@@ -1667,13 +1952,7 @@ impl SessionHost {
     ) -> (Outcome, String) {
         // Plan mode is enforced here, before any rule or mode, so no rule, mode
         // or approval can let a change through while the session is planning.
-        if self.planning.load(std::sync::atomic::Ordering::Relaxed)
-            && name != "update_plan"
-            && !self
-                .registry
-                .get(name)
-                .is_some_and(rune_tools::Tool::is_read_only)
-        {
+        if self.refused_by_plan(name) {
             let decision = rune_policy::decision::Decision::matched(
                 Outcome::Deny,
                 rune_policy::decision::Layer::Session,
@@ -1701,13 +1980,30 @@ impl SessionHost {
         // it costs a person's attention. A clear runs it; anything else is put
         // to the user, who can see more than a reviewer can.
         let rules = lock_rules(&self.rules).clone();
+        // As the call would run, with the network the session has by now.
+        let copy = rune_agent::acting::context();
+        let in_copy = copy.is_some();
+        let context = copy.unwrap_or_else(|| self.context());
         let call = OpenCall {
             tool: name,
             target,
             arguments,
             rules: &rules,
             registry: &self.registry,
-            context: &self.context,
+            context: &context,
+            paths: self.usage_paths.as_ref(),
+            // A command typed between turns belongs to none that undo could
+            // take back without the rest of it.
+            keeper: if self
+                .typed_command
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                Err("undo covers what the agent does, not a command you type")
+            } else if in_copy && self.checkpoints.is_some() {
+                Ok(&crate::subagent::InCopy)
+            } else {
+                Ok(self)
+            },
         };
         let action = call.label();
         // An answer the user already gave for the session is not reviewed.
@@ -1718,33 +2014,46 @@ impl SessionHost {
         if granted {
             return self.request_approval(name, action, reason);
         }
-        match self.review.settle(&call) {
-            Verdict::Routine(why) => (Outcome::Allow, why.to_owned()),
-            Verdict::Cleared => (Outcome::Allow, format!("{reason}; cleared by review")),
-            Verdict::Person(why) => self.request_approval(name, action, why),
-            Verdict::Unreviewed => self.request_approval(name, action, reason),
-            Verdict::Unanswered(failure) => {
-                self.commit_notice(&format!(
-                    "the safety reviewer could not answer ({failure}); asking you instead"
-                ));
-                self.request_approval(name, action, reason)
-            }
-            Verdict::Held(why) => {
-                if let Some(hint) = self.review.hint_after_hold() {
-                    self.commit_notice(hint);
-                }
-                let why = held_reason(&why);
-                match self.request_approval(name, action, why.clone()) {
-                    // Nobody is there to ask, so the hold stands.
-                    (Outcome::Ask, _) => (Outcome::Deny, why),
-                    answered => answered,
-                }
-            }
+        let tell = |text: &str| self.commit_notice(text);
+        match self
+            .review
+            .settle_with_user(&call, reason, ASK_MODE_HINT, &tell)
+        {
+            Left::Run(why) => (Outcome::Allow, why),
+            Left::Ask { why, held } => match self.request_approval(name, action, why.clone()) {
+                // Nobody is there to ask, so the hold stands.
+                (Outcome::Ask, _) if held => (Outcome::Deny, why),
+                answered => answered,
+            },
         }
+    }
+
+    /// The row under a turn's summary that says what its result rests on.
+    fn proof_row(&self, proof: &str, verdict: turn::Verification) -> String {
+        const INDENT: usize = 2;
+        let theme = self.theme();
+        let slot = match verdict {
+            turn::Verification::Failed => Slot::Error,
+            turn::Verification::Partial | turn::Verification::Unverified => Slot::Warning,
+            _ => Slot::Dim,
+        };
+        let text = transcript::sanitize(proof);
+        let width = usize::from(self.width()).saturating_sub(INDENT);
+        let (shown, _) = rune_term::width::truncate_to_width(&text, width);
+        format!(
+            "{}  {shown}{}",
+            theme.sgr(slot, self.depth),
+            rune_term::engine::Style::RESET
+        )
     }
 
     /// Puts one notice in scrollback, after what the model has said so far.
     fn commit_notice(&self, text: &str) {
+        // A child may speak while the model's own reply is still arriving,
+        // which must not be cut where it happens to be.
+        if rune_agent::acting::seq().is_some() {
+            return self.draw_notice(text);
+        }
         let mut lines = self.narration_rows();
         lines.extend(self.entry_rows(&[Entry::notice(text)]));
         self.commit_lines(&lines);
@@ -1865,7 +2174,9 @@ impl SessionHost {
     /// put before it, or `None` when there were none.
     fn take_user_shell(&self) -> Option<String> {
         let blocks = std::mem::take(&mut *lock_value(&self.user_shell));
-        (!blocks.is_empty()).then(|| blocks.join("\n\n"))
+        (!blocks.is_empty()).then(|| {
+            rune_core::secrets::mask_message(self.context.workspace(), &blocks.join("\n\n"))
+        })
     }
 
     /// Runs a command the user typed through the same policy and tool as the
@@ -1881,7 +2192,11 @@ impl SessionHost {
             name: String::from("shell"),
             arguments: arguments.to_string(),
         };
+        self.typed_command
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         let (outcome, reason) = self.decide_with_arguments("shell", Some(command), &arguments);
+        self.typed_command
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         match outcome {
             Outcome::Allow => {}
             Outcome::Deny => {
@@ -1967,6 +2282,7 @@ impl SessionHost {
             return;
         };
         let workspace = self.context.workspace().to_owned();
+        let refusals = crate::permissions::refusals(&self.permission_settings);
         let base = prompt::base_prompt_with(
             &workspace,
             &paths.config_root,
@@ -1976,16 +2292,58 @@ impl SessionHost {
                 tools: &tool_names(&self.tools),
                 overlay: Some(self.overlay_id()),
                 overlay_switch: self.permission_settings.experiments.overlay,
+                without_instruction_files: !self.permission_settings.context,
+                refusals: refusals.as_deref(),
             },
         );
         *lock_value(&self.instruction_sizes) = crate::ask::instruction_sizes(&base);
         *lock_value(&self.instructions) = base.instructions;
         self.stable_instructions_len
             .store(base.stable_len, std::sync::atomic::Ordering::Relaxed);
-        *lock_value(&self.nested_rules) = base.nested;
-        *lock_value(&self.watched) = context_watch::Watched::of(&workspace, &paths.config_root);
-        lock_value(&self.pending_updates).retain(|update| update.kind == UpdateKind::Other);
+        *lock_value(&self.watched) = context_watch::Watched::of(
+            &workspace,
+            &paths.config_root,
+            self.permission_settings.context,
+        );
+        lock_value(&self.pending_updates)
+            .retain(|update| matches!(update.kind, UpdateKind::Other | UpdateKind::Files));
         self.save_prefix();
+    }
+
+    /// Leaves what the conversation that ends was still to be told, and its plan.
+    /// A `branch` of it still hears of files that were put back.
+    fn leave_conversation(&self, branch: bool) {
+        lock_value(&self.pending_updates)
+            .retain(|update| branch && update.kind == UpdateKind::Files);
+        *lock_value(&self.plan) = None;
+    }
+
+    /// Opens with the bytes the saved session `id` opened with, so that the
+    /// provider's cached prefix still applies and what changed on disk since is
+    /// told in the next message; with new ones when those no longer fit.
+    fn reopen_prefix(&self, paths: &Paths, id: &SessionId) {
+        let saved = crate::session_prefix::load(paths, id).filter(|saved| {
+            saved.fits(self.provider_name(), &self.model(), |_| true) && saved.tools == self.tools
+        });
+        let Some(saved) = saved else {
+            self.rebuild_prefix();
+            return;
+        };
+        *lock_value(&self.cache_key) = None;
+        *lock_value(&self.frozen_objective) = FrozenObjective::Unread;
+        *lock_value(&self.frozen_agent) = lock_value(&self.agent)
+            .as_ref()
+            .and_then(crate::agent_profiles::instructions_block);
+        self.mapped
+            .go_back(format!("{}{}", saved.instructions, saved.map));
+        *lock_value(&self.watched) = context_watch::Watched::seeded(
+            &saved.instruction_files,
+            saved.skills,
+            saved.test_command,
+        );
+        self.stable_instructions_len
+            .store(saved.stable_len, std::sync::atomic::Ordering::Relaxed);
+        *lock_value(&self.instructions) = saved.instructions;
     }
 
     /// Saves the prefix this session's requests open with, so a resume with
@@ -2022,6 +2380,12 @@ impl SessionHost {
         }
     }
 
+    /// Shows this session as waiting for the user until the guard is dropped.
+    fn asking(&self, question: &str) -> Option<rune_session::live::Waiting> {
+        let activity = lock_value(self.recorder.as_ref()?).activity();
+        Some(activity.waiting(question, &self.secrets()))
+    }
+
     /// Waits for a terminal answer while allowing cancellation to wake us.
     fn request_approval(&self, tool: &str, target: &str, reason: String) -> (Outcome, String) {
         self.request_approval_with(tool, target, reason, None)
@@ -2055,15 +2419,21 @@ impl SessionHost {
         };
         // A subagent decides through this session's policy on its own thread,
         // so the prompt names it and its row reads as waiting meanwhile.
-        let child = crate::subagent::acting_child().and_then(|seq| {
+        let child = rune_agent::acting::seq().and_then(|seq| {
             let board = self.agent_board()?;
             Some((Arc::clone(board), seq, board.name(seq)?))
         });
         let child_header = child
             .as_ref()
             .map(|(_, _, name)| format!("agent {name} asks:"));
-        let header = header.or(child_header.as_deref());
+        let header = match (child_header, header) {
+            (Some(child), Some(question)) => Some(format!("{child} {question}")),
+            (child, question) => child.or_else(|| question.map(str::to_owned)),
+        };
         let _waiting = AgentWaiting::begin(child.map(|(board, seq, _)| (board, seq)));
+        // A session of lines shows as waiting once it takes the answer.
+        let _asking = (!self.accessible)
+            .then(|| self.asking(&rune_session::live::approval_question(tool, target)));
         self.notify("approval_needed", &format!("approve {tool}: {target}"));
         let (answer, response) = mpsc::sync_channel(1);
         let rememberable = rememberable(tool, target);
@@ -2074,13 +2444,15 @@ impl SessionHost {
             rememberable,
             project_pattern: rememberable
                 .then(|| rune_policy::approval::project_pattern(tool, target))
-                .flatten(),
+                .flatten()
+                // Hosts are listed in the configuration, not in a rule.
+                .filter(|_| tool != hosts::TOOL),
             preview: self
                 .approval_preview
                 .lock()
                 .map(|mut preview| std::mem::take(&mut *preview))
                 .unwrap_or_default(),
-            header: header.map(str::to_owned),
+            header,
             cwd: lock_value(&self.approval_cwd).clone(),
             answer,
         };
@@ -2091,7 +2463,7 @@ impl SessionHost {
             );
         }
         loop {
-            if self.cancellation.is_cancelled() {
+            if self.cancellation.is_cancelled() || rune_agent::acting::stopped() {
                 return (Outcome::Deny, format!("{reason}; approval was cancelled"));
             }
             let received = response.recv_timeout(rune_term::shell::POLL_INTERVAL);
@@ -2171,6 +2543,7 @@ impl SessionHost {
         {
             return false;
         }
+        let _one = self.subagent.as_ref().map(|bridge| bridge.one_decision());
         let (outcome, _) = self.request_approval_with(
             "network",
             "commands in this session",
@@ -2283,16 +2656,8 @@ impl SessionHost {
     /// left over from a larger model would understate how full the smaller one
     /// is, and a window invented for a model nothing describes would be a guess
     /// presented as a fact.
-    fn set_model(
-        &self,
-        model: &str,
-        context_window: Option<u64>,
-        output: Option<u64>,
-        prices: Option<rune_net::models_dev::Prices>,
-    ) {
-        if let Ok(mut current) = self.prices.lock() {
-            *current = prices;
-        }
+    fn set_model(&self, model: &str, context_window: Option<u64>, output: Option<u64>) {
+        self.leave_model();
         let overlay = self.overlay_id();
         {
             let mut current = lock_model(&self.model);
@@ -2330,6 +2695,31 @@ impl SessionHost {
             output.unwrap_or_default(),
             std::sync::atomic::Ordering::Relaxed,
         );
+    }
+
+    /// Remembers the model in use, which another is about to replace. Of several
+    /// chosen in a row, the one that held the conversation is kept.
+    fn leave_model(&self) {
+        let model = self.model_name();
+        // Nothing was sent yet, so nothing has to fit.
+        if model.is_empty() || self.context_used.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            return;
+        }
+        lock_value(&self.earlier).get_or_insert_with(|| rune_agent::earlier::Earlier {
+            provider: Some(self.provider_name().to_owned()),
+            dialect: Box::new(crate::attachments::SharedImages {
+                dialect: crate::provider_setup::dialect_for(&self.permission_settings.provider),
+                data: Arc::clone(&self.images),
+            }),
+            endpoint: lock_value(&self.endpoint).clone(),
+            effort: self.effective_effort().1,
+            compat: self.compat.resolve(&model),
+            context_window: self.context_window().filter(|window| *window > 0),
+            max_output: self.max_output_tokens(),
+            routing: (self.provider_order.clone(), self.provider_strict),
+            head_timeout_ms: self.provider_head_timeout_ms(),
+            model,
+        });
     }
 
     /// Returns the theme the interface is drawn with.
@@ -2370,6 +2760,18 @@ impl SessionHost {
         lock_model(&self.model).clone()
     }
 
+    /// The model as the banner and the status line name it, or what is missing.
+    fn shown_model(&self) -> String {
+        if !self.setup.is_connected() {
+            return setup::NOT_CONNECTED.to_owned();
+        }
+        let model = self.model_name();
+        if model.trim().is_empty() {
+            return setup::NO_MODEL.to_owned();
+        }
+        model
+    }
+
     /// The requested effort and the level sent for the current model, after
     /// its default and clamping.
     fn effective_effort(&self) -> (Effort, Effort) {
@@ -2388,6 +2790,11 @@ impl SessionHost {
     /// Returns whether a model has been chosen.
     fn has_model(&self) -> bool {
         !lock_model(&self.model).trim().is_empty()
+    }
+
+    /// Returns whether a message has somewhere to go.
+    fn can_send(&self) -> bool {
+        self.setup.is_connected() && self.has_model()
     }
 
     /// Adopts a model's real context window, when the endpoint reports one.
@@ -2413,6 +2820,7 @@ impl SessionHost {
     /// Borrowed from live state rather than collected at the start, so a status
     /// line read after `/model` names the model now in effect.
     fn info<'a>(&'a self, provider: &'a str, endpoint: &'a str) -> SessionInfo<'a> {
+        let counted = self.counted();
         SessionInfo {
             model: self.model_name(),
             provider,
@@ -2437,39 +2845,135 @@ impl SessionHost {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone(),
             spend_limit: self.spend_limit.lock().ok().and_then(|limit| *limit),
+            counted,
         }
     }
 
-    /// Adds one turn's usage to the session total.
-    fn record_usage(&self, usage: &rune_net::stream::Usage) {
-        self.totals
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .record(usage);
+    /// Counts what the main model used in the turn that just ended, however it
+    /// ended, and returns its estimated cost.
+    fn settle_main_usage(&self) -> Option<u64> {
+        let (usage, requests) = self.main_usage.take();
+        if requests == 0 {
+            return None;
+        }
+        // The model is read back rather than captured at start, so a turn that
+        // ran after `/model` is billed to the model that ran.
+        self.charge(HelperKind::Main, &self.model(), &usage, requests)
     }
 
-    /// Moves finished helper requests into the session total and the ledger.
+    /// Adds requests to one model, of a turn or of a helper, to the session's
+    /// totals and the usage ledger, and returns what they cost.
     ///
     /// A ledger write must never end a session, so a failure is only reported.
-    fn absorb_helper_usage(&self) {
-        for (kind, model, usage) in self.helper_usage.drain() {
-            let Some(label) = crate::helper_usage::label(kind) else {
-                continue;
-            };
-            let cost = self.usage_paths.as_ref().and_then(|paths| {
-                crate::helper_usage::cost(&self.permission_settings, paths, &model, &usage)
-            });
-            self.totals
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .record_helper(label, &model, &usage, cost);
-            if let Some(paths) = &self.usage_paths
-                && let Err(error) =
-                    crate::helper_usage::append_to_ledger(paths, kind, &model, &usage, cost)
-            {
-                self.draw_notice(&format!("helper usage was not recorded: {error}"));
+    fn charge(
+        &self,
+        kind: HelperKind,
+        model: &str,
+        usage: &rune_net::stream::Usage,
+        requests: u64,
+    ) -> Option<u64> {
+        self.charge_at(
+            &self.permission_settings.provider,
+            kind,
+            model,
+            usage,
+            requests,
+        )
+    }
+
+    /// Counts a summary under the model that wrote it: the one the conversation
+    /// left, `by`, or the session's own.
+    fn charge_summary(
+        &self,
+        usage: &rune_net::stream::Usage,
+        by: Option<&rune_agent::earlier::Earlier>,
+    ) {
+        let left = by.and_then(|by| {
+            Some((
+                rune_core::config::parse_provider(by.provider.as_ref()?),
+                &by.model,
+            ))
+        });
+        match left {
+            Some((provider, model)) => {
+                self.charge_at(&provider, HelperKind::Compaction, model, usage, 1);
+            }
+            None => {
+                self.charge(HelperKind::Compaction, &self.model(), usage, 1);
             }
         }
+        self.absorb_helper_usage();
+    }
+
+    /// [`Self::charge`], for requests `provider` served.
+    fn charge_at(
+        &self,
+        provider: &rune_core::config::Provider,
+        kind: HelperKind,
+        model: &str,
+        usage: &rune_net::stream::Usage,
+        requests: u64,
+    ) -> Option<u64> {
+        let cost = self.prices.cost_now(provider.as_str(), model, usage);
+        lock_value(&self.totals).record(
+            crate::helper_usage::label(kind),
+            provider.as_str(),
+            model,
+            usage,
+            cost,
+        );
+        lock_value(&self.spending)
+            .tally(&self.session_id_name())
+            .add(provider.as_str(), model, usage, cost);
+        if let Some(paths) = &self.usage_paths
+            && let Err(error) = crate::helper_usage::append_to_ledger(
+                paths, provider, kind, model, usage, requests, cost,
+            )
+        {
+            self.draw_notice(&format!("usage was not recorded: {error}"));
+        }
+        cost
+    }
+
+    /// Writes what a request of the turn used that is no answer of its own.
+    fn log_usage(&self, usage: &rune_net::stream::Usage) {
+        if let Some(recorder) = &self.recorder {
+            let mut recorder = lock_value(recorder);
+            if let Err(error) = recorder.usage(usage) {
+                recorder.journal_failed(error);
+            }
+        }
+    }
+
+    /// Moves finished helper requests into the session total and the ledger,
+    /// and prices what was made before its price was known.
+    fn absorb_helper_usage(&self) {
+        for (kind, model, usage) in self.helper_usage.drain() {
+            self.charge(kind, &model, &usage, 1);
+        }
+        lock_value(&self.totals).settle(&self.prices);
+        lock_value(&self.spending).settle(&self.prices);
+    }
+
+    /// The provider requests go to now.
+    fn provider_name(&self) -> &str {
+        self.permission_settings.provider.as_str()
+    }
+
+    /// Returns what the session has cost, as far as it is known.
+    fn spend(&self) -> Cost {
+        lock_value(&self.totals).cost()
+    }
+
+    /// Returns what counts against the spending limit: what this process spent
+    /// since it started or since `/new`, whichever sessions it was in. What a
+    /// session on screen cost before that is not known.
+    fn counted(&self) -> Cost {
+        let earlier = lock_value(&self.totals).earlier;
+        lock_value(&self.spending).counted().plus(Cost {
+            unpriced: earlier,
+            ..Cost::default()
+        })
     }
 
     /// Records a path for `@` ranking, when it lies in the workspace.
@@ -2519,7 +3023,7 @@ impl SessionHost {
         // a creation removes the file and an unreadable file is not silently
         // reported as restored.
         let before = std::fs::read(path).ok();
-        if let Some(dir) = &self.preimage_dir {
+        if let Some(dir) = lock_value(&self.preimage_dir).as_deref() {
             let number = self
                 .preimage_count
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
@@ -2538,7 +3042,7 @@ impl SessionHost {
     /// cannot be undone in a session without a repository. Returns whether it
     /// was said now.
     fn note_command_without_repository(&self) -> bool {
-        if self.preimage_dir.is_none()
+        if lock_value(&self.preimage_dir).is_none()
             || self
                 .command_notice_shown
                 .swap(true, std::sync::atomic::Ordering::SeqCst)
@@ -2553,66 +3057,47 @@ impl SessionHost {
     ///
     /// None when the session has no checkpoints, so the per-file record is used.
     fn checkpoint_restore(&self, ask: RestoreAsk, dry_run: bool) -> Option<Vec<String>> {
-        use crate::checkpoint::{RestoreReport, RestoreRequest};
-        use rune_session::event::RestoreDirection;
         let checkpoints = self.checkpoints.as_ref()?;
-        let redo = ask == RestoreAsk::Redo;
-        let outcome = checkpoints.restore(
-            |timeline| {
-                let found = if redo {
-                    timeline.redo_target()
-                } else {
-                    timeline.undo_target()
-                };
-                Ok(found.map(|(turn, target)| RestoreRequest {
-                    turn,
-                    target,
-                    direction: if redo {
-                        RestoreDirection::Redo
-                    } else {
-                        RestoreDirection::Undo
-                    },
-                }))
-            },
-            ask == RestoreAsk::UndoConfirm,
-            dry_run,
-        );
-        let lines = match outcome {
-            Ok(None) if redo => vec!["nothing to redo".to_owned()],
-            Ok(None) => vec!["nothing to undo: no turn in this session changed files".to_owned()],
-            Ok(Some((_, RestoreReport::OutsideChanges(changes)))) => outside_change_lines(&changes),
-            Ok(Some((request, RestoreReport::Done(changes)))) => {
-                let turn = request.turn;
-                let heading = if dry_run {
-                    format!("undo preview: restoring to before turn {turn} would change")
-                } else if redo {
-                    self.queue_update(format!(
-                        "Files were restored to their state after turn {turn}."
-                    ));
-                    format!("restored the workspace to after turn {turn}")
-                } else {
-                    self.queue_update(format!(
-                        "Files were restored to their state before turn {turn}."
-                    ));
-                    format!("restored the workspace to before turn {turn}")
-                };
-                std::iter::once(heading)
-                    .chain(changes.iter().map(crate::checkpoint::FileChange::line))
-                    .collect()
-            }
-            Err(err) => error_lines(&err),
-        };
+        let (lines, update) = crate::checkpoint::undo_or_redo(checkpoints, ask, dry_run);
+        if let Some(update) = update {
+            queue(&self.pending_updates, PendingUpdate::files(update));
+        }
         Some(lines)
     }
 
-    /// Whether a complete start checkpoint exists for `turn`.
-    fn has_complete_checkpoint(&self, turn: u64) -> bool {
-        self.checkpoints.as_ref().is_some_and(|checkpoints| {
-            checkpoints
-                .timeline()
-                .turn_start(turn)
-                .is_some_and(|start| start.complete)
-        })
+    /// Waits until the checkpoints asked for are recorded, before another
+    /// session's log takes the place of this one's.
+    fn settle_checkpoints(&self) {
+        if let Some(checkpoints) = &self.checkpoints {
+            checkpoints.settle();
+        }
+    }
+
+    /// Goes on under the id of another session, with its checkpoints.
+    fn follow_session(&self, paths: &Paths, id: &SessionId, same_files: bool) {
+        self.set_session_id(id.as_str());
+        self.review.begin_conversation();
+        if let Some(checkpoints) = &self.checkpoints {
+            checkpoints.follow_log(paths, id, same_files);
+            // Its turns are counted anew, so the next one is waited for again.
+            self.checkpoint_waited
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            return;
+        }
+        // What the session left behind changed is no longer this one's to undo.
+        let loaded = lock_value(&self.preimage_dir)
+            .as_mut()
+            .map(|dir| {
+                *dir = paths.session_dir(id).join("preimages");
+                load_preimages(dir)
+            })
+            .unwrap_or_default();
+        for notice in loaded.notices {
+            self.checkpoint_notice(notice);
+        }
+        *lock_value(&self.undo) = loaded.undo;
+        self.preimage_count
+            .store(loaded.count, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Restores the workspace to its state before `turn`, or lists what that would change.
@@ -2638,6 +3123,7 @@ impl SessionHost {
                     turn,
                     target: start.tree,
                     direction: rune_session::event::RestoreDirection::Turn,
+                    by_id: false,
                 }))
             },
             force,
@@ -2647,9 +3133,8 @@ impl SessionHost {
             return Err(no_checkpoint(turn));
         };
         if !dry_run && matches!(report, RestoreReport::Done(_)) {
-            self.queue_update(format!(
-                "Files were restored to their state before turn {turn}."
-            ));
+            let line = format!("Files were restored to their state before turn {turn}.");
+            queue(&self.pending_updates, PendingUpdate::files(line));
         }
         Ok(report)
     }
@@ -2740,7 +3225,7 @@ impl SessionHost {
             undo.remove(&path);
         }
         // Everything recorded was put back, so the saved pre-images are spent.
-        if let Some(dir) = &self.preimage_dir {
+        if let Some(dir) = lock_value(&self.preimage_dir).as_deref() {
             let _ = std::fs::remove_dir_all(dir);
             self.preimage_count
                 .store(0, std::sync::atomic::Ordering::SeqCst);
@@ -2860,11 +3345,12 @@ impl SessionHost {
         let warn = |message: &str| self.draw_notice(&format!("warning: {message}"));
         let check = || self.context.check_cancelled();
         let limits = Host::limits(self);
+        let workspace = rune_agent::acting::workspace(self.context.workspace());
         body(&crate::hooks::ToolHooks {
             hooks: &self.hooks,
             envelope: crate::hooks::Envelope {
                 session_id: &session_id,
-                cwd: self.context.workspace(),
+                cwd: &workspace,
                 turn,
             },
             cancellation: &self.cancellation,
@@ -3007,6 +3493,10 @@ impl SessionHost {
 
     /// Points the status line at a new session.
     fn set_session_id(&self, id: &str) {
+        // Children belong to the conversation that started them.
+        if let Some(bridge) = &self.subagent {
+            bridge.forget();
+        }
         let mut slot = self
             .session_id
             .lock()
@@ -3037,7 +3527,7 @@ impl SessionHost {
         let agents = self.footer_agents();
         let state = FooterState {
             provider_retry,
-            model: lock_model(&self.model).clone(),
+            model: self.shown_model(),
             permission_mode: self.mode(),
             planning: self.planning.load(std::sync::atomic::Ordering::Relaxed),
             unsandboxed: self.unsandboxed,
@@ -3055,12 +3545,17 @@ impl SessionHost {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone(),
-            cost: self
-                .totals
-                .lock()
-                .ok()
-                .and_then(|totals| totals.cost)
-                .map(|micro| format!("${}.{:04}", micro / 1_000_000, (micro % 1_000_000) / 100)),
+            // A server nobody publishes prices for would say nothing but
+            // "unknown" for as long as it is used; `/cost` says it once.
+            cost: crate::chatgpt::short_cost(
+                self.spend()
+                    .words(rune_net::cost::short_dollars)
+                    .filter(|cost| {
+                        cost != rune_net::cost::UNKNOWN
+                            || rune_net::models_dev::catalog_key(self.provider_name()).is_some()
+                    }),
+                self.provider_name(),
+            ),
             ui: ui.unwrap_or(if running {
                 UiState::Running
             } else {
@@ -3481,7 +3976,10 @@ impl SessionHost {
         const SHOWN: usize = 3;
         const CUT: usize = 60;
         let steering = lock_value(&self.pending_steer).clone();
-        let queued: Vec<String> = lock_value(&self.queued).iter().cloned().collect();
+        let queued: Vec<String> = lock_value(&self.queued)
+            .iter()
+            .map(|message| message.text.clone())
+            .collect();
         let ellipsis = if self.ascii { "..." } else { "\u{2026}" };
         let preview = |text: &str| {
             let flat: String = transcript::sanitize(text)
@@ -3712,6 +4210,9 @@ impl SessionHost {
     }
 
     fn checkpoint_notice(&self, line: String) {
+        if rune_agent::acting::seq().is_some() {
+            return self.draw_notice(&line);
+        }
         let mut lines = self.narration_rows();
         lines.extend(self.entry_rows(&[Entry::notice(line)]));
         self.commit_lines(&lines);
@@ -4356,10 +4857,18 @@ impl SessionHost {
     /// Spend is what earlier turns were priced at, so the request that crosses
     /// the limit completes and the one after it is refused.
     fn check_spend(&self) -> Result<()> {
+        self.check_spend_with(0)
+    }
+
+    /// [`Self::check_spend`], with `unsettled` spent beyond the totals.
+    fn check_spend_with(&self, unsettled: u64) -> Result<()> {
         self.absorb_helper_usage();
         let limit = self.spend_limit.lock().ok().and_then(|limit| *limit);
-        let spent = self.totals.lock().ok().and_then(|totals| totals.cost);
-        crate::spend::check(spent, limit, "session").map_err(|err| {
+        let spent = match self.counted().known {
+            None if unsettled == 0 => None,
+            spent => Some(spent.unwrap_or_default().saturating_add(unsettled)),
+        };
+        rune_agent::spend_limit::check(spent, limit, "session").map_err(|err| {
             err.with_hint("raise it with /budget <dollars> or session_spend_cents, or start /new")
         })
     }
@@ -4607,7 +5116,7 @@ impl SessionHost {
 }
 
 /// The notice for project `allow` rules that do not apply until approved.
-fn unapproved_project_rules(settings: &Settings) -> Option<String> {
+pub(crate) fn unapproved_project_rules(settings: &Settings) -> Option<String> {
     let count = crate::permissions::project_allow_rules(settings).len();
     (count > 0 && !settings.project_allow_approved).then(|| {
         format!(
@@ -4654,17 +5163,19 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     adopt_skill_catalog_budget(&mut limits, config.settings.context_window);
     let project_hooks = crate::project_trust::session_hooks(&config.paths, &config.workspace)?;
     let project_hook_warnings: Vec<String> = project_hooks
-        .problem
-        .iter()
-        .cloned()
-        .chain(project_hooks.unapproved.then(|| {
-            "project hooks in .rune/hooks.toml are not approved and will not run; review them with rune projects status".to_owned()
-        }))
+        .warnings()
+        .into_iter()
         .chain(unapproved_project_rules(&config.settings))
         .chain(config.command_tool_notices.iter().cloned())
         .collect();
+    let checkpoint_notices = Arc::new(Mutex::new(Vec::new()));
+    // A server that fails once the session runs is told of between turns.
+    let late: crate::mcp::LateWarning = {
+        let notices = Arc::clone(&checkpoint_notices);
+        Box::new(move |warning| lock_value(&notices).push(warning))
+    };
     let connection =
-        crate::mcp::connect_interactive(&config.settings, &config.paths, &config.workspace)?;
+        crate::mcp::connect_interactive(&config.settings, &config.paths, &config.workspace, late)?;
     let (mcp, mcp_warnings, mcp_panel) = match connection {
         Some(connection) => (
             crate::mcp::attach(
@@ -4684,7 +5195,8 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         crate::mcp::append_tools(&mut tools, client)?;
     }
     let compat = crate::provider_setup::CompatSource::from_settings(&config.settings);
-    let mut prompt = build_prompt(
+    let refusals = crate::permissions::refusals(&config.settings);
+    let prompt = build_prompt(
         &config.workspace,
         &config.paths.config_root,
         &limits,
@@ -4693,9 +5205,10 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
             tools: &tool_names(&tools),
             overlay: Some(compat.resolve(&config.settings.model).1.prompt_overlay),
             overlay_switch: config.settings.experiments.overlay,
+            without_instruction_files: !config.settings.context,
+            refusals: refusals.as_deref(),
         },
     );
-    let nested_rules = std::mem::take(&mut prompt.nested);
     let instruction_sizes = crate::ask::instruction_sizes(&prompt);
 
     // A resumed session continues its stored conversation; a new one starts
@@ -4717,7 +5230,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
 
     // Opened once. A history that failed to load is not fatal: recall is a
     // convenience, and losing it must not cost the session.
-    let mut history_file = crate::prompt_history::History::open(&config.paths).ok();
+    let history_file = crate::prompt_history::History::open(&config.paths).ok();
 
     // Discovered once, because a command file that changes mid-session would
     // otherwise make an invocation mean two different things.
@@ -4740,6 +5253,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         reader.set_keymap(keymap);
     }
     let keyed = reader.is_active();
+    rune_term::modes::before_exit(rune_exec::session::end_all);
 
     let probe = rune_term::probe::run(
         TerminalEnv::from_lookup(|k| std::env::var(k).ok()),
@@ -4763,12 +5277,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     );
     let reasoning_escape = theme.sgr(Slot::Dim, depth);
 
-    // Copied before the endpoint moves into the host, so `/status` and the
-    // picker can name the address and the provider without the credential that
-    // travels beside the endpoint.
-    let endpoint_url = config.endpoint.base_url.clone();
     let session_images = crate::attachments::SessionImages::default();
-    let provider_name = config.settings.provider.to_string();
 
     let (initial_context, context_source) = recorder.resumed_context();
     let (transcript, initial_totals, interrupted, unfinished) = if let Some(id) = &config.resume {
@@ -4784,7 +5293,6 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     };
     let session_id = recorder.id();
     let recorder = Arc::new(Mutex::new(recorder));
-    let checkpoint_notices = Arc::new(Mutex::new(Vec::new()));
     let (checkpoints, no_repository) = start_checkpoints(
         &config.paths,
         &config.workspace,
@@ -4793,16 +5301,15 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         &recorder,
         &checkpoint_notices,
     );
+    if let Some(checkpoints) = &checkpoints {
+        checkpoints.prepare();
+    }
     // Without a repository the edit pre-images are kept on disk instead, so
     // `/undo` still works after a restart.
     // A resumed session can undo the turns it ran before, so its timeline is
     // rebuilt from the checkpoints and restores its log holds.
-    if let (Some(checkpoints), Some(id)) = (&checkpoints, &config.resume)
-        && let Ok(log) = rune_session::store::load_read_only(&config.paths.session_dir(id))
-    {
-        let events: Vec<rune_session::event::SessionEvent> =
-            log.events.into_iter().map(|frame| frame.event).collect();
-        checkpoints.seed(crate::checkpoint::Timeline::from_events(&events));
+    if let (Some(checkpoints), Some(id)) = (&checkpoints, &config.resume) {
+        checkpoints.follow_log(&config.paths, id, false);
     }
     let (preimage_dir, preimage_count, resumed_undo) = if no_repository {
         let dir = config.paths.session_dir(&session_id).join("preimages");
@@ -4820,6 +5327,8 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         .with_offline(config.settings.offline)
         .with_allow_unsandboxed(config.settings.allow_unsandboxed)
         .with_environment(crate::provider_setup::command_environment(&config.settings))
+        .with_edit_checks()
+        .with_hosts(crate::sandbox::hosts(&config.settings)?)
         .with_cache_roots(crate::sandbox::cache_paths(&config.settings));
     context
         .additional_roots
@@ -4860,7 +5369,11 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
             stable_len: prompt.stable_len,
             tools,
             mapped: prompt::MappedInstructions::default(),
-            watched: context_watch::Watched::of(&config.workspace, &config.paths.config_root),
+            watched: context_watch::Watched::of(
+                &config.workspace,
+                &config.paths.config_root,
+                config.settings.context,
+            ),
         },
     };
     let hyperlinks = hyperlinks_enabled(
@@ -4879,7 +5392,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         Channel::None
     };
     let mut host = SessionHost {
-        cache_key: std::sync::OnceLock::new(),
+        cache_key: Mutex::default(),
         usage_paths: Some(config.paths.clone()),
         hooks: config
             .settings
@@ -4904,7 +5417,6 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         pending_updates: Mutex::new(Vec::new()),
         user_shell: Mutex::new(Vec::new()),
         watched: Mutex::new(opening.watched),
-        nested_rules: Mutex::new(nested_rules),
         instruction_sizes: Mutex::new(instruction_sizes),
         mapped: opening.mapped,
         tools: opening.tools,
@@ -4932,6 +5444,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         recent_models: Mutex::new(vec![config.settings.model.clone()]),
         last_failed: Mutex::new(interrupted.map(|text| (text, Recovery::None))),
         continue_offer: Mutex::new(unfinished),
+        refusal: Mutex::new(None),
         plan: Mutex::new(None),
         plan_visible: std::sync::atomic::AtomicBool::new(terminal_height() >= PLAN_PIN_MIN_HEIGHT),
         files: crate::file_index::SharedIndex::default(),
@@ -4944,7 +5457,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         goal_judge: std::sync::atomic::AtomicBool::new(false),
         provider_retry: Mutex::new(None),
         context_used: std::sync::atomic::AtomicU64::new(initial_context),
-        prices: Mutex::new(None),
+        prices: crate::spend::PriceBook::new(&config.settings, &config.paths),
         vision: std::sync::atomic::AtomicBool::new(false),
         tool_images: crate::attachments::ToolImages::default(),
         network: std::sync::atomic::AtomicBool::new(config.settings.shell_network),
@@ -5043,12 +5556,14 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
             &limits,
         ),
         helper_usage: config.helper_usage.clone(),
+        main_usage: crate::helper_usage::MainUsage::default(),
         totals: Mutex::new(initial_totals),
+        spending: Mutex::default(),
         undo: Mutex::new(resumed_undo),
         checkpoints,
         checkpoint_waited: std::sync::atomic::AtomicU64::new(0),
         checkpoint_notices,
-        preimage_dir,
+        preimage_dir: Mutex::new(preimage_dir),
         preimage_count: std::sync::atomic::AtomicUsize::new(preimage_count),
         command_notice_shown: std::sync::atomic::AtomicBool::new(false),
         hook_notices: Arc::default(),
@@ -5058,9 +5573,11 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         approval_hint: Mutex::new(None),
         grants: Mutex::new(Grants::new()),
         last_plan: Mutex::new(None),
+        asides: Arc::default(),
         warming: Arc::default(),
         warm_interval: crate::cache_warming::WARM_INTERVAL,
         pending_model: Mutex::new(None),
+        earlier: Mutex::new(None),
         ignored_reported: Mutex::new(std::collections::BTreeSet::new()),
         agent: Mutex::new(config.settings.agent.clone()),
         frozen_agent: Mutex::new(
@@ -5070,7 +5587,9 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                 .as_ref()
                 .and_then(crate::agent_profiles::instructions_block),
         ),
+        setup: setup::Setup::new(config.connected),
         planning: std::sync::atomic::AtomicBool::new(false),
+        typed_command: std::sync::atomic::AtomicBool::new(false),
         unsandboxed: config.settings.allow_unsandboxed && !rune_exec::detect().support().is_full(),
         branch: Mutex::new(git_branch(&config.workspace)),
         statusline: Mutex::new(
@@ -5110,16 +5629,16 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     // lookup took and then changed under the reader. A wrong number that
     // corrects itself is worse than a number that arrives late: it is
     // indistinguishable from a right one while it is on screen.
-    if !config.settings.offline {
+    if config.connected && !config.settings.offline {
         resolve_context_window(&host, &config.settings, &config.paths);
     }
     crate::provider_setup::refresh_catalog_in_background(&config.settings, &config.paths);
 
     // A draft a session in this workspace could not send comes back.
-    let draft_path = crate::draft::path(&config.paths, &config.workspace);
     let restored_notice = if keyed && !config.accessible {
-        *lock_value(&host.autosave) = Some(crate::draft::Autosave::new(draft_path.clone()));
-        crate::draft::take(&draft_path).map(|text| {
+        let (place, left) = crate::draft::open(&config.paths, &config.workspace);
+        *lock_value(&host.autosave) = place;
+        left.map(|text| {
             if reader.line().is_empty() {
                 reader.replace(&text);
             }
@@ -5144,7 +5663,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         let about = config.settings.banner.then(|| {
             version_row(
                 crate::version::VERSION,
-                &host.model_name(),
+                &host.shown_model(),
                 host.mode().label(),
                 &config.workspace,
                 rune_core::paths::home_directory().as_deref(),
@@ -5225,37 +5744,148 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
             &crate::hooks::payload("resumed", config.resume.is_some()),
         );
     });
-    // Every way out of the session from here runs its `session_end` hooks.
-    let mut session_end = SessionEnd {
-        host: &host,
-        reason: "error",
-    };
+    if config.connected {
+        crate::connections::remember(&config.paths, &config.settings);
+    }
 
     // A resumed session keeps the title it was given.
-    let mut is_first_prompt = config.resume.is_none()
+    let is_first_prompt = config.settings.session_titles
+        && config.resume.is_none()
         && recorder
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .title_is_unset();
 
+    // An accessible session reads its lines on a thread of their own, so a
+    // running turn can notice `/cancel` without waiting for a whole line.
+    let source: Box<dyn InputSource> = if config.accessible {
+        Box::new(rune_term::shell::LineChannel::spawn(input))
+    } else {
+        Box::new(rune_term::shell::StdinSource::new(input))
+    };
+    // The prompt of the command line is sent first, and is only ever text: a
+    // script may have put someone else's words there, so a leading `!` or `/`
+    // means nothing.
+    let first = config.first_prompt.take();
+    host.setup.explain(config.problem.take());
+    let mut live = Live {
+        reader,
+        source,
+        out,
+        keyed,
+        limits,
+        recorder,
+        history,
+        history_file,
+        commands,
+        is_first_prompt,
+        retry_next: first,
+        looks_for_upgrades: true,
+        config: Standing {
+            accessible: config.accessible,
+            connected: config.connected,
+            settings: config.settings,
+            paths: config.paths,
+            workspace: config.workspace,
+            reload: config.reload,
+        },
+        host,
+    };
+    loop {
+        live = match converse(live)? {
+            Ended::Left(code) => return Ok(code),
+            Ended::Moved(mut live, to) => {
+                reconnect::arrive(&mut live, *to)?;
+                *live
+            }
+        };
+    }
+}
+
+/// A session between two turns, with everything that outlives a change of
+/// connection.
+struct Live {
+    reader: rune_term::input::KeyReader,
+    source: Box<dyn InputSource>,
+    out: LiveSink,
+    /// Whether keys are read one at a time.
+    keyed: bool,
+    limits: BudgetSet,
+    recorder: Arc<Mutex<Recorder>>,
+    history: History,
+    history_file: Option<crate::prompt_history::History>,
+    commands: rune_context::commands::Discovery,
+    /// Whether the next prompt names the session.
+    is_first_prompt: bool,
+    /// A message to send before anything is read.
+    retry_next: Option<String>,
+    /// Whether a newer release is still to be looked for.
+    looks_for_upgrades: bool,
+    config: Standing,
+    /// Last, so it is dropped before what it draws through.
+    host: SessionHost,
+}
+
+/// What a session was started with that is still asked about while it runs.
+struct Standing {
+    accessible: bool,
+    /// Whether the session has a provider to send to.
+    connected: bool,
+    /// The settings of the connection in use.
+    settings: Settings,
+    paths: Paths,
+    workspace: Utf8PathBuf,
+    reload: Option<Reload>,
+}
+
+/// How a conversation came to stop reading input.
+enum Ended {
+    /// The session is over, with this exit code.
+    Left(u8),
+    /// It goes on, on this other connection.
+    Moved(Box<Live>, Box<reconnect::Destination>),
+}
+
+/// Reads input and runs turns on one connection, until the session ends or
+/// moves to another one.
+fn converse(live: Live) -> Result<Ended> {
+    let Live {
+        mut reader,
+        mut source,
+        out,
+        keyed,
+        limits,
+        recorder,
+        mut history,
+        mut history_file,
+        commands,
+        mut is_first_prompt,
+        mut retry_next,
+        looks_for_upgrades,
+        config,
+        host,
+    } = live;
+    let provider_name = config.settings.provider.to_string();
+    let endpoint_url = lock_value(&host.endpoint).base_url.clone();
+    // Every way out of the session from here runs its `session_end` hooks.
+    let mut session_end = SessionEnd {
+        host: &host,
+        reason: Some("error"),
+    };
+
     // The Escape gesture spans presses, so it outlives a single read.
     let mut cancellation_gesture = rune_term::shell::EscapeGesture::default();
-    // A message `/retry` or a finished `/connect` sends again next.
-    let mut retry_next: Option<String> = None;
 
     // A session with no model asks for one now, before the first turn, because
     // a turn cannot be sent without an identifier. A terminal drives the picker,
     // and a caller that cannot answer is refused here rather than at the
     // endpoint, where an empty model comes back as an opaque protocol error.
-    if !config.settings.has_model() {
-        if !keyed {
-            return Err(rune_core::config::unconfigured_model_error());
-        }
-        choose_model(&mut reader, &host, &out, &config.settings, &config.paths)?;
-        if !host.has_model() {
-            // The picker was cancelled, so there is still nothing to send to.
-            return Err(rune_core::config::unconfigured_model_error());
-        }
+    let mut pick_first = config.connected && !config.settings.has_model();
+    if pick_first && !keyed {
+        return Err(rune_core::config::unconfigured_model_error());
+    }
+    if !config.connected && keyed {
+        host.setup.open(None);
     }
 
     // Held rather than read off the config at the point of use, because the
@@ -5276,14 +5906,6 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     let mut recall = recorded_prompts(history_file.as_ref(), &config.workspace);
     // Every recorded prompt, for a history search across workspaces.
     let mut everywhere = all_prompts(history_file.as_ref());
-
-    // An accessible session reads its lines on a thread of their own, so a
-    // running turn can notice `/cancel` without waiting for a whole line.
-    let mut source: Box<dyn InputSource> = if config.accessible {
-        Box::new(rune_term::shell::LineChannel::spawn(input))
-    } else {
-        Box::new(rune_term::shell::StdinSource::new(input))
-    };
 
     // One handler for both input paths, so a keystroke and a piped line mean
     // exactly the same thing.
@@ -5415,8 +6037,8 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                             },
                         ));
                     }
-                    Handled::Retry => match lock_value(&host.last_failed).clone() {
-                        Some((text, _)) => return Ok(Step::Retry(text)),
+                    Handled::Retry => match host.failed_message() {
+                        Some(text) => return Ok(Step::Retry(text)),
                         None => note("nothing to retry".to_owned()),
                     },
                     Handled::Connect(provider) => return Ok(Step::Connect(provider)),
@@ -5469,6 +6091,13 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                         let id = SessionId::generate();
                         let fresh = Recorder::create(&config.paths, &id)?;
                         fresh.set_workspace(&config.workspace)?;
+                        host.settle_checkpoints();
+                        host.absorb_helper_usage();
+                        lock_value(&host.spending).begin(
+                            &host.session_id_name(),
+                            lock_value(&recorder).turn_number(),
+                            &std::mem::take(&mut *lock_value(&host.totals)),
+                        );
                         *recorder
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner) = fresh;
@@ -5483,7 +6112,13 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .clear();
                         *lock_value(&host.results) = None;
-                        host.set_session_id(id.as_str());
+                        host.follow_session(&config.paths, &id, true);
+                        lock_value(&host.continue_offer).take();
+                        lock_value(&host.last_failed).take();
+                        // It opens with the project and the goal as they are
+                        // now; the same bytes when nothing changed.
+                        host.leave_conversation(false);
+                        host.rebuild_prefix();
                         // Approvals were given for the conversation that ended.
                         if let Ok(mut grants) = host.grants.lock() {
                             grants.clear();
@@ -5493,12 +6128,14 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                         // a session that has sent nothing.
                         host.forget_context();
                         host.estimate_context(&history)?;
+                        is_first_prompt = config.settings.session_titles;
                         note(format!("started session {id}"));
                     }
                     Handled::Fork => {
                         // The copy has the same history, so only the recorder
                         // changes: the turns that follow are saved to the copy,
                         // and the earlier session stays as it was.
+                        host.settle_checkpoints();
                         let mut current = recorder
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -5510,9 +6147,16 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                         });
                         match forked {
                             Ok((id, opened)) => {
+                                let turns = opened.turn_number();
                                 *current = opened;
                                 drop(current);
-                                host.set_session_id(id.as_str());
+                                lock_value(&host.spending).open(
+                                    (source.as_str(), turns),
+                                    &lock_value(&host.totals),
+                                    (id.as_str(), turns),
+                                    true,
+                                );
+                                host.follow_session(&config.paths, &id, true);
                                 note(format!(
                                     "forked into session {id}; session {source} is unchanged"
                                 ));
@@ -5523,7 +6167,9 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                             }
                         }
                     }
-                    Handled::Rewind => {
+                    Handled::Rewind(asked) => {
+                        // What the last turn did to the files is about to be told.
+                        host.settle_checkpoints();
                         let listed = session_log::user_messages(&lock_value(&recorder));
                         let chosen = match listed {
                             Err(err) => {
@@ -5534,45 +6180,66 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                                 note(NOTHING_TO_REWIND.to_owned());
                                 None
                             }
-                            Ok(_) if !reader.is_active() => {
-                                note("rewinding needs a terminal to choose in".to_owned());
-                                None
-                            }
-                            Ok(messages) => {
-                                let files = |index: usize| {
-                                    if host.checkpoints.is_none() {
-                                        return RewindFiles::Unavailable;
-                                    }
-                                    match session_log::turn_started_by(
-                                        &lock_value(&recorder),
-                                        index,
-                                    ) {
-                                        Ok(Some(turn)) if host.has_complete_checkpoint(turn) => {
-                                            RewindFiles::Restorable(turn)
-                                        }
-                                        Ok(Some(turn)) => RewindFiles::Incomplete(turn),
-                                        _ => RewindFiles::Unavailable,
-                                    }
-                                };
-                                choose_rewind(reader, &host, &sink.stream, &messages, &files)?
-                            }
-                        };
-                        let chosen = match chosen {
-                            Some(choice) => match choice.files_turn {
-                                Some(turn) => {
-                                    restore_for_rewind(reader, &host, &sink.stream, turn)?
-                                        .then_some((choice.index, choice.text, choice.action))
+                            Ok(messages) => match parse_rewind(&asked) {
+                                Err(usage) => {
+                                    note(usage);
+                                    None
                                 }
-                                None => Some((choice.index, choice.text, choice.action)),
+                                Ok(Some(asked)) => named_rewind(&host, &messages, asked),
+                                Ok(None) if !reader.is_active() => {
+                                    note(rewind_list(&host, &messages).join("\n"));
+                                    None
+                                }
+                                Ok(None) => choose_rewind(reader, &host, &sink.stream, &messages)?,
                             },
-                            None => None,
                         };
-                        if let Some((index, text, action)) = chosen {
-                            host.hint_used(crate::hints::Hint::Rewind);
-                            let original = host.session_id_name();
-                            let forked = lock_value(&recorder)
+                        let fork = |index: usize| {
+                            lock_value(&recorder)
                                 .fork_before(&config.paths, index)
                                 .map_err(|err| error_note(&err))
+                        };
+                        // Made before any file goes back, so that the files stay
+                        // when the conversation cannot follow them.
+                        let mut forked = None;
+                        if let Some(choice) = &chosen
+                            && let Some(turn) = choice.files_turn
+                            && !restore_for_rewind(
+                                reader,
+                                &host,
+                                &sink.stream,
+                                turn,
+                                choice.asked,
+                                &mut || {
+                                    forked = choice.conversation.map(|_| fork(choice.index));
+                                    !matches!(forked, Some(Err(_)))
+                                },
+                            )?
+                        {
+                            match forked {
+                                Some(Err(err)) => {
+                                    host.commit_lines(&[format!("could not rewind: {err}")]);
+                                }
+                                Some(Ok(id)) => {
+                                    let _ = std::fs::remove_dir_all(config.paths.session_dir(&id));
+                                }
+                                None => {}
+                            }
+                            return Ok(Step::Continue);
+                        }
+                        if chosen.is_some() {
+                            host.hint_used(crate::hints::Hint::Rewind);
+                        }
+                        if let Some(RewindChoice {
+                            index,
+                            text,
+                            conversation: Some(action),
+                            files_turn,
+                            ..
+                        }) = chosen
+                        {
+                            let original = host.session_id_name();
+                            let forked = forked
+                                .unwrap_or_else(|| fork(index))
                                 .and_then(|id| open_saved(&config.paths, id.as_str()));
                             match forked {
                                 Err(err) => note(format!("could not rewind: {err}")),
@@ -5587,6 +6254,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                                         loaded,
                                         resumed,
                                         &state,
+                                        true,
                                     )?;
                                     is_first_prompt = false;
                                     if let Some(notice) = results {
@@ -5596,9 +6264,17 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                                         RewindAction::Edit => reader.replace(&text),
                                         RewindAction::Fork => reader.clear(),
                                     }
+                                    let files = if files_turn.is_some() {
+                                        ", and /redo there brings the files back"
+                                    } else {
+                                        ""
+                                    };
                                     note(format!(
-                                        "forked into session {key} before that message; /resume {original} returns"
+                                        "forked into session {key} before that message; /resume {original} returns{files}"
                                     ));
+                                    if !reader.is_active() {
+                                        note(format!("\nthat message was:\n{text}"));
+                                    }
                                 }
                             }
                         }
@@ -5606,6 +6282,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                     Handled::Undo => return Ok(Step::Restore(RestoreAsk::Undo)),
                     Handled::UndoConfirm => return Ok(Step::Restore(RestoreAsk::UndoConfirm)),
                     Handled::Redo => return Ok(Step::Restore(RestoreAsk::Redo)),
+                    Handled::RedoConfirm => return Ok(Step::Restore(RestoreAsk::RedoConfirm)),
                     Handled::UndoPreview => {
                         let lines = host
                             .checkpoint_restore(RestoreAsk::Undo, true)
@@ -5632,10 +6309,32 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                         // Handled here because this closure already mutably
                         // borrows the conversation, and a second borrower would
                         // not compile for the right reason.
-                        return compact_history(&host, &mut history, sink);
+                        return compact_history(
+                            &host,
+                            &mut history,
+                            sink,
+                            reader,
+                            gesture,
+                            line_input,
+                        );
                     }
                     Handled::CompactPreview => {
                         return preview_compaction(&host, &history, sink);
+                    }
+                    Handled::Aside(None) => note(aside::USAGE.to_owned()),
+                    Handled::Aside(Some(question)) => {
+                        match aside::prepare(&host, Some(&history), &question) {
+                            Err(err) => note(error_note(&err)),
+                            Ok(asked) if reader.is_active() => {
+                                asked.send(&host.asides);
+                                note(aside::ASKING.to_owned());
+                            }
+                            Ok(asked) => {
+                                for entry in host.aside_entries(asked.ask()) {
+                                    note(format!("{}\n", entry.text));
+                                }
+                            }
+                        }
                     }
                     Handled::Pin(constraint) => {
                         if let Some(constraint) = constraint {
@@ -5664,7 +6363,14 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                         let chosen = match requested {
                             Some(id) => Some(id),
                             None if !reader.is_active() => {
-                                note(RESUME_USAGE.to_owned());
+                                let mut rows = session_log::list_scoped(
+                                    &config.paths,
+                                    Some(&config.workspace),
+                                );
+                                crate::overview::waiting_first(&mut rows);
+                                let now = crate::overview::now_ms();
+                                note(crate::overview::render(&rows, false, None, now));
+                                note(format!("\n{RESUME_USAGE}"));
                                 None
                             }
                             None => {
@@ -5724,6 +6430,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                                         loaded,
                                         resumed,
                                         &state,
+                                        false,
                                     )?;
                                     // A resumed session keeps the title it was given.
                                     is_first_prompt = false;
@@ -5765,7 +6472,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                                 } else {
                                     recorder.set_objective(objective)?;
                                 }
-                                host.queue_update(format!("Session objective: {objective}"));
+                                host.queue_update(crate::ask::objective_update(objective));
                             }
                             refused = request.judge && recorder.objective().is_none();
                             host.goal_judge.store(
@@ -5793,12 +6500,20 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                             }
                         }
                     }
+                    // Without a connection there is nothing to set it on, and
+                    // another provider's model needs the loop to move there.
+                    Handled::SetModel(model)
+                        if !host.setup.is_connected()
+                            || model_picker::is_elsewhere(&host, &config, &model) =>
+                    {
+                        return Ok(Step::UseModel(model));
+                    }
                     Handled::SetModel(model) => {
                         // Named inline, so no listing describes it; a window no
                         // other source states leaves the one in force.
                         let resolved =
                             crate::model_limits::resolve(&settings, &config.paths, &model, None);
-                        host.set_model(&model, resolved.context_window, resolved.max_output, None);
+                        host.set_model(&model, resolved.context_window, resolved.max_output);
                         lock_value(&host.model_vision).take();
                         note(format!("model set to {}", host.model_name()));
                     }
@@ -5924,7 +6639,12 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                 let pending = lock_value(&host.pending_model).take();
                 let _turn_model = pending.map(|model| TurnModel::apply(&host, &model));
                 if let Some(stop) = continuing {
-                    let notice = Entry::notice(CONTINUING_TURN);
+                    let notice = if stop == crate::continue_turn::StopPoint::Refused {
+                        let model = host.model_name();
+                        Entry::notice(format!("sending the same message to {model}"))
+                    } else {
+                        Entry::notice(CONTINUING_TURN)
+                    };
                     let echo = host.entry_rows(std::slice::from_ref(&notice));
                     let (prompt_row, caret) = host.idle_prompt();
                     let painted = host.paint(&echo, None, &prompt_row, &[], caret)?;
@@ -5935,11 +6655,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .push(notice);
                     // The turn goes on with what the user asked when it began.
-                    let asked = lock_value(&host.transcript)
-                        .iter()
-                        .rev()
-                        .find(|entry| entry.speaker == transcript::Speaker::User)
-                        .map(|entry| entry.text.clone());
+                    let asked = lock_value(&recorder).asked();
                     host.review.begin_turn(asked.as_deref().unwrap_or_default());
                     crate::continue_turn::begin(&mut history, &host, stop);
                 } else {
@@ -5976,6 +6692,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                         );
                         let _ = history.record(entry);
                     }
+                    let mut typed = text.clone();
                     // A fresh token: the last turn's may still be cancelled.
                     let (text, hook_context) = match host
                         .with_event_hooks(&Cancellation::new(), |hooks| hooks.user_prompt(&text))
@@ -5989,6 +6706,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                             // The model is sent the hook's text, so the user is
                             // told it differs from what they typed.
                             host.checkpoint_notice(format!("hook {by} rewrote the prompt"));
+                            typed = turn::words_left(&typed, &text, &prompt);
                             (prompt, context)
                         }
                         crate::hooks::PromptOutcome::Blocked { hook, reason } => {
@@ -6008,7 +6726,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                     }
                     // What a hook, the harness or `!` output adds below is not
                     // the user's, so a reviewer is told only this.
-                    host.review.begin_turn(&text);
+                    host.review.begin_turn(&typed);
                     // Changes since the last request ride on this message, so
                     // the prefix the provider has cached stays as it was.
                     host.watch_before_prompt();
@@ -6017,6 +6735,9 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .user_message(&text)?;
+                    if typed != text {
+                        lock_value(&recorder).typed(&typed)?;
+                    }
                     // The notes are journaled apart from the user's words, so a
                     // resumed session rebuilds this exact message.
                     let at = u64::try_from(history.len()).unwrap_or(u64::MAX);
@@ -6082,6 +6803,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                 // correcting a long turn and waiting it out.
                 host.transcript_history_len
                     .store(history.len(), std::sync::atomic::Ordering::Relaxed);
+                host.asides.forget();
                 let turn_number = {
                     let mut recorder = recorder
                         .lock()
@@ -6089,6 +6811,8 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                     recorder.begin_turn()?;
                     recorder.current_turn()
                 };
+                let totals = lock_value(&host.totals).clone();
+                lock_value(&host.spending).turn_begins(turn_number, totals);
                 if let Some(checkpoints) = &host.checkpoints {
                     checkpoints.turn_started(turn_number);
                 }
@@ -6122,7 +6846,19 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                         recorder.user_message(correction)?;
                     }
                 }
-                let outcome = match steered.outcome {
+                let cost = host.settle_main_usage();
+                // A provider that declines ends its answer like any other, and
+                // nothing was done: the exchange failed, for a reason to name.
+                let refusal = lock_value(&host.refusal).take();
+                let settled = steered
+                    .outcome
+                    .and_then(|outcome| match outcome.stop_reason {
+                        StopReason::Refused | StopReason::ContentFilter => {
+                            Err(rune_net::error::refusal(refusal.as_deref()))
+                        }
+                        _ => Ok(outcome),
+                    });
+                let outcome = match settled {
                     Ok(outcome) => {
                         lock_value(&host.last_failed).take();
                         outcome
@@ -6155,7 +6891,21 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                             .transcript_history_len
                             .load(std::sync::atomic::Ordering::Relaxed)
                             .min(history.len());
-                        retain_partial_answer(&mut history, history_start, &partial);
+                        let limited = rune_net::error::is_limit(&err);
+                        let refused = limited || rune_net::error::is_refusal(&err);
+                        if refused {
+                            // What a refused request began to answer is no part of
+                            // the conversation, so the same request can go out again.
+                            while history.len() > history_start
+                                && history.turns().last().is_some_and(|turn| {
+                                    turn.role == rune_net::message::Role::Assistant
+                                })
+                            {
+                                history.truncate_to(history.len().saturating_sub(1));
+                            }
+                        } else {
+                            retain_partial_answer(&mut history, history_start, &partial);
+                        }
                         host.capture_history(&history);
                         {
                             let mut transcript = host
@@ -6187,7 +6937,12 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                         let recovery = if err.code() == ErrorCode::Cancelled {
                             Recovery::None
                         } else {
-                            recovery(&err, &provider_name)
+                            go_on::recovery_here(&host, &err, &provider_name)
+                        };
+                        // Another model of the same provider has the same limit.
+                        let elsewhere = match &recovery {
+                            Recovery::Limit { others, .. } => !others.is_empty(),
+                            _ => false,
                         };
                         // A continued turn has no message to send again;
                         // what it did is saved, so a resume can continue it.
@@ -6196,15 +6951,14 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                         host.clear_events();
                         host.clear_streaming();
                         host.clear_provider_retry();
-                        close_turn(
-                            &host,
-                            sink,
-                            reader,
-                            &lines,
-                            None,
-                            &steered.unsent,
-                            steered.interrupted || steered.failed,
-                        )?;
+                        close_turn(&host, sink, reader, &lines, None, &steered.unsent, true)?;
+                        if refused {
+                            *lock_value(&host.continue_offer) =
+                                Some(crate::continue_turn::StopPoint::Refused);
+                            if elsewhere || !limited {
+                                return Ok(Step::AnotherModel { elsewhere });
+                            }
+                        }
                         return Ok(Step::Continue);
                     }
                 };
@@ -6219,24 +6973,6 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                     checkpoints.turn_finished(turn_number);
                 }
                 host.capture_history(&history);
-                // The model is read back rather than captured at start, so a
-                // turn that ran after `/model` is billed to the model that ran.
-                let cost = host
-                    .prices
-                    .lock()
-                    .ok()
-                    .and_then(|prices| *prices)
-                    .and_then(|prices| {
-                        prices.cost_at(&outcome.usage, rune_net::transport::now_timestamp())
-                    });
-                record_usage(&config.paths, &host.model(), &outcome, cost);
-                if let Ok(mut totals) = host.totals.lock() {
-                    if let Some(cost) = cost {
-                        totals.cost = Some(totals.cost.unwrap_or_default().saturating_add(cost));
-                    }
-                    totals.record_model(&host.model(), &outcome.usage, cost);
-                }
-                host.record_usage(&outcome.usage);
                 host.record_context_usage(&history, &outcome.last_request)?;
                 let elapsed = host
                     .turn_started
@@ -6266,6 +7002,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                 host.set_title_state("idle");
                 host.notify_turn_end(reader.focus(), elapsed.unwrap_or_default(), "finished");
                 let mut lines = report_turn(&outcome, &host, &reasoning)?;
+                let proof = crate::proof::of_turn(&outcome, host.context.workspace());
                 if host.accessible
                     && let Some(segments) = summary_segments(
                         &outcome,
@@ -6283,6 +7020,9 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                         .collect::<Vec<_>>()
                         .join(", ");
                     lines.push(format!("Summary: {}", transcript::sanitize(&text)));
+                    if let Some(proof) = &proof {
+                        lines.push(format!("Summary: {}", transcript::sanitize(proof)));
+                    }
                 }
                 if !host.accessible
                     && let Some(segments) = summary_segments(
@@ -6307,9 +7047,11 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                         })
                         .collect::<Vec<_>>()
                         .join(summary_separator(host.ascii));
-                    lines.extend(
-                        host.spaced(RowKind::Summary, &[format!("{dim}  {summary}{reset}")]),
-                    );
+                    let mut rows = vec![format!("{dim}  {summary}{reset}")];
+                    if let Some(proof) = &proof {
+                        rows.push(host.proof_row(proof, outcome.verification));
+                    }
+                    lines.extend(host.spaced(RowKind::Summary, &rows));
                 }
                 let activity = if host.accessible {
                     None
@@ -6423,8 +7165,10 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
 
     // A newer release is named once, from the last check or from the one
     // started now in the background; a terminal session only, never offline.
-    let looks_for_upgrades =
-        keyed && !config.settings.offline && config.settings.auto_upgrade != AutoUpgrade::Off;
+    let looks_for_upgrades = looks_for_upgrades
+        && keyed
+        && !config.settings.offline
+        && config.settings.auto_upgrade != AutoUpgrade::Off;
     let mut upgrade_check = looks_for_upgrades
         .then(|| crate::upgrade::start_check(&config.paths))
         .flatten();
@@ -6434,12 +7178,15 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         .and_then(|latest| crate::upgrade::notice(&latest));
     let mut upgrade_named = false;
 
+    // Set when the session goes on with another connection instead of ending.
+    let mut moving: Option<Box<reconnect::Destination>> = None;
     let reason = if keyed {
         // Each keystroke redraws the prompt, so the line and the cursor follow
         // what was typed rather than waiting for the terminal to decide the
         // line is finished.
         let mut reason = ExitReason::EndOfInput;
         loop {
+            write_sequence(&out, crate::program_resume::report(&host.session_id_name()));
             if !upgrade_named {
                 if upgrade_notice.is_none()
                     && upgrade_check
@@ -6460,11 +7207,16 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
             // A message queued during the last turn starts the next one by
             // itself. A turn that failed or was interrupted has already put
             // the queue back in the draft, so nothing is left here then.
-            let next = lock_value(&host.queued).pop_front();
+            let next = || lock_value(&host.queued).pop_front();
             let input = if let Some(text) = retry_next.take() {
                 Input::Prompt(text)
-            } else if let Some(text) = next {
-                Input::parse(&text)
+            } else if std::mem::take(&mut pick_first) {
+                setup::pick_model()
+            } else if let Some(input) = setup::send_held(&host, &mut reader) {
+                input
+            } else if let Some(message) = next() {
+                *lock_value(&host.pending_images) = message.files();
+                Input::parse(&message.text)
             } else {
                 match await_submission(
                     &completions,
@@ -6482,6 +7234,11 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                     None => break,
                 }
             };
+            if !host.can_send() && setup::needs_connection(&input) {
+                setup::hold_input(&host, &mut reader, input);
+                pick_first = host.setup.is_connected();
+                continue;
+            }
             let mut sink = LockedSink {
                 stream: Arc::clone(&out),
             };
@@ -6497,22 +7254,52 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                     reason = ExitReason::Requested;
                     break;
                 }
+                Step::PickModel | Step::UseModel(_) if !host.setup.is_connected() => {
+                    host.setup.open(None);
+                }
                 Step::PickModel => {
-                    choose_model(&mut reader, &host, &out, &settings, &config.paths)?;
+                    match model_picker::choose(&mut reader, &host, &out, &config, false)? {
+                        // A message that waited for the model is a draft again.
+                        model_picker::Picked::Nothing => host.setup.release(),
+                        model_picker::Picked::Here => {}
+                        model_picker::Picked::Add => host.setup.open_again(),
+                        model_picker::Picked::Elsewhere(after) => {
+                            moving = follow(&host, &mut sink, after)?;
+                        }
+                    }
+                }
+                Step::AnotherModel { elsewhere } => {
+                    let next = go_on::offer(&mut reader, &host, &out, &config, elsewhere)?;
+                    if let Some(after) = next.after {
+                        moving = follow(&host, &mut sink, after)?;
+                    }
+                    if next.send {
+                        retry_next = Some(String::new());
+                    }
+                }
+                Step::UseModel(model) => {
+                    let after = model_picker::named_elsewhere(&host, &config, &model);
+                    if let Some(after) = after {
+                        moving = follow(&host, &mut sink, after)?;
+                    }
                 }
                 Step::Retry(text) => retry_next = Some(text),
-                Step::Connect(provider) => {
-                    let (lines, retry) = connect_in_session(
-                        &mut reader,
-                        &host,
-                        &out,
-                        &settings,
-                        &config.paths,
-                        &config.workspace,
-                        provider.as_deref(),
-                    );
-                    flush_lines(&host, &mut sink, &lines)?;
-                    retry_next = retry;
+                Step::Connect(None) => host.setup.open_again(),
+                Step::Connect(Some(name)) => {
+                    let after = setup::connect(&mut reader, &host, &out, &config, &name)?;
+                    moving = follow(&host, &mut sink, after)?;
+                    if moving.is_some()
+                        && !host.setup.is_holding()
+                        && let Some(text) = host.failed_message()
+                        && confirm_choice(
+                            &mut reader,
+                            &host,
+                            &out,
+                            "retry the failed message now?",
+                        )?
+                    {
+                        retry_next = Some(text);
+                    }
                 }
                 Step::PickTheme => {
                     let line = choose_theme(&mut reader, &host, &out, &config.paths)?;
@@ -6529,6 +7316,9 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                 }
                 Step::Continue => {}
             }
+            if moving.is_some() {
+                break;
+            }
             // Re-read so a prompt submitted above is recallable with the up
             // arrow. The file is the source of truth, so it is read rather than
             // appended to a copy that could drift from it.
@@ -6537,8 +7327,17 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         }
         reason
     } else if config.accessible {
+        // The numbered questions start by themselves, as the card does.
+        let mut connect_first = !config.connected;
         loop {
             let input = if let Some(text) = retry_next.take() {
+                Input::Prompt(text)
+            } else if std::mem::take(&mut connect_first) {
+                Input::Command {
+                    name: "connect".to_owned(),
+                    arguments: String::new(),
+                }
+            } else if let Some(text) = setup::held_line(&host) {
                 Input::Prompt(text)
             } else {
                 host.show(&transcript::append_lines(&[
@@ -6555,6 +7354,16 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                 }
                 Input::parse(&line)
             };
+            if !host.can_send() && setup::needs_connection(&input) {
+                if let Input::Prompt(text) = &input {
+                    host.setup.hold(text, true);
+                    host.show(&transcript::append_lines(&transcript::accessible_lines(&[
+                        Entry::notice("your message is kept until a provider is connected"),
+                    ])));
+                }
+                connect_first = true;
+                continue;
+            }
             let mut sink = LockedSink {
                 stream: Arc::clone(&out),
             };
@@ -6570,24 +7379,20 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                 Step::Restore(ask) => report_undo(&host, &mut sink, ask)?,
                 Step::Retry(text) => retry_next = Some(text),
                 Step::Connect(provider) => {
-                    let (lines, retry) = connect_in_session(
-                        &mut reader,
-                        &host,
-                        &out,
-                        &settings,
-                        &config.paths,
-                        &config.workspace,
-                        provider.as_deref(),
-                    );
-                    flush_lines(&host, &mut sink, &lines)?;
-                    retry_next = retry;
+                    let after =
+                        setup::connect_by_number(&host, &mut *source, &config, provider.as_deref());
+                    moving = follow(&host, &mut sink, after)?;
                 }
                 Step::PickModel => {
-                    flush_lines(
-                        &host,
-                        &mut sink,
-                        &["use /model <id>; rune models lists model ids".to_owned()],
-                    )?;
+                    flush_lines(&host, &mut sink, &model_picker::as_lines(&host, &config))?;
+                }
+                Step::UseModel(model) => {
+                    let after = model_picker::named_elsewhere(&host, &config, &model);
+                    if let Some(after) = after {
+                        moving = follow(&host, &mut sink, after)?;
+                    } else {
+                        flush_lines(&host, &mut sink, &[CONNECT_FIRST.to_owned()])?;
+                    }
                 }
                 Step::PickTheme => {
                     flush_lines(&host, &mut sink, &[THEME_USAGE.to_owned()])?;
@@ -6595,7 +7400,11 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                 Step::Tasks => {
                     flush_lines(&host, &mut sink, &task_list(&host))?;
                 }
-                Step::Continue => {}
+                // What helps was said with the failure.
+                Step::AnotherModel { .. } | Step::Continue => {}
+            }
+            if moving.is_some() {
+                break ExitReason::Requested;
             }
         }
     } else {
@@ -6608,7 +7417,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
             };
             match handle_input(input, &mut sink, &mut history_file, &mut reader, &mut cancellation_gesture, None)? {
                 Step::Exit => Ok(Action::Exit),
-                Step::Continue => Ok(Action::Continue),
+                Step::AnotherModel { .. } | Step::Continue => Ok(Action::Continue),
                 Step::Restore(ask) => {
                     report_undo(&host, &mut sink, ask)?;
                     Ok(Action::Continue)
@@ -6643,6 +7452,10 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                         _ => Ok(Action::Continue),
                     }
                 }
+                Step::UseModel(_) => {
+                    let _ = writeln!(sink, "changing the provider needs a terminal; run `rune connect`");
+                    Ok(Action::Continue)
+                }
                 Step::Connect(_) => {
                     let _ = writeln!(sink, "connecting needs a terminal; run `rune connect`");
                     Ok(Action::Continue)
@@ -6654,6 +7467,30 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     host.stop_warming();
     host.absorb_helper_usage();
 
+    if let Some(to) = moving {
+        // The session goes on, so its end hooks do not run.
+        session_end.reason = None;
+        drop(session_end);
+        let live = Live {
+            reader,
+            source,
+            out,
+            keyed,
+            limits,
+            recorder,
+            history,
+            history_file,
+            commands,
+            is_first_prompt,
+            retry_next,
+            looks_for_upgrades,
+            config,
+            host,
+        };
+        return Ok(Ended::Moved(Box::new(live), to));
+    }
+
+    write_sequence(&out, crate::program_resume::clear().filter(|_| keyed));
     // The region is removed before the session ends, so the shell that started
     // it continues on a screen that is not half a frame.
     let cleared = host.clear_region()?;
@@ -6664,8 +7501,26 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         let _ = sink.flush();
     }
 
-    session_end.reason = "exit";
-    Ok(reason.exit_code())
+    session_end.reason = Some("exit");
+    Ok(Ended::Left(reason.exit_code()))
+}
+
+/// Said when a model is named while there is no provider to use it on.
+const CONNECT_FIRST: &str = "no provider is connected; /connect sets one up";
+
+/// Does what a request to connect led to: says why nothing changed, shows the
+/// card again, or hands over the connection to go on with.
+fn follow(
+    host: &SessionHost,
+    sink: &mut LockedSink,
+    after: reconnect::After,
+) -> Result<Option<Box<reconnect::Destination>>> {
+    match after {
+        reconnect::After::Stay(lines) => flush_lines(host, sink, &lines)?,
+        reconnect::After::Card(problem) => host.setup.open(problem),
+        reconnect::After::Move(to) => return Ok(Some(to)),
+    }
+    Ok(None)
 }
 
 /// Returns whether a command changes what the next request starts with, or
@@ -6676,7 +7531,7 @@ fn ends_warming(handled: &Handled) -> bool {
         Handled::Exit
             | Handled::NewSession
             | Handled::Resume(_)
-            | Handled::Rewind
+            | Handled::Rewind(_)
             | Handled::SetModel(_)
             | Handled::PickModel
             | Handled::Compact
@@ -6692,7 +7547,8 @@ fn run_turn_accessible(
     input: &mut dyn InputSource,
 ) -> Steered<turn::TurnOutcome> {
     run_accessible(history, host, input, |taken| {
-        turn::run_turn(taken, host).and_then(turn::TurnOutcome::into_strict)
+        host.run_turn(taken)
+            .and_then(turn::TurnOutcome::into_strict)
     })
 }
 
@@ -6720,6 +7576,14 @@ fn run_accessible<T: Send>(
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(questions);
     let (outcome, diagnostic) = run_on_worker(history, work, || {
         if let Ok(request) = pending.try_recv() {
+            if !set_typed_aside(host, input) {
+                let _ = request.answer.send(ApprovalOutcome::Deny.into());
+                return;
+            }
+            let _asking = host.asking(&rune_session::live::approval_question(
+                &request.tool,
+                &request.target,
+            ));
             let mut lines = approval_lines(&request, usize::MAX);
             lines.push(if request.rememberable {
                 "type y to run once, a to allow for this session, or anything else to deny"
@@ -6730,7 +7594,7 @@ fn run_accessible<T: Send>(
             host.show(&transcript::append_lines(&transcript::accessible_lines(&[
                 Entry::notice(lines.join("\n")),
             ])));
-            let answer = match input.next_line() {
+            let answer = match input.next_answer() {
                 Ok(Some(line))
                     if matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") =>
                 {
@@ -6746,22 +7610,15 @@ fn run_accessible<T: Send>(
             };
             let _ = request.answer.send(answer.into());
         } else if let Ok(request) = pending_questions.try_recv() {
-            let answer = collect_accessible_questions(&request.questions, host, input);
-            let _ = request.answer.send(answer);
-        } else if let Ok(rune_term::shell::Polled::Line(line)) =
-            input.poll_line(rune_term::shell::POLL_INTERVAL)
-        {
-            if line.trim() == "/cancel" {
-                host.interrupt();
-                host.show(&transcript::append_lines(&transcript::accessible_lines(&[
-                    Entry::notice("cancelling the turn"),
-                ])));
+            let answer = if set_typed_aside(host, input) {
+                let _asking = host.asking(&questions_line(&request.questions));
+                collect_accessible_questions(&request.questions, host, input)
             } else {
-                // Anything else typed during a turn waits for the turn to end,
-                // as it did before lines were read while a turn ran: a prompt
-                // typed ahead stays the next prompt.
-                input.put_back(line);
-            }
+                Ok(Answer::Cancelled)
+            };
+            let _ = request.answer.send(answer);
+        } else {
+            take_typed(host, input, rune_term::shell::POLL_INTERVAL);
         }
     });
     *host
@@ -6776,6 +7633,49 @@ fn run_accessible<T: Send>(
     Steered::alone(outcome, diagnostic)
 }
 
+/// Takes in a line typed while a turn runs, if one arrives within `wait`.
+///
+/// Anything but `/cancel` waits for the turn to end: a prompt typed ahead stays
+/// the next prompt.
+fn take_typed(host: &SessionHost, input: &mut dyn InputSource, wait: std::time::Duration) -> bool {
+    let line = match input.poll_line(wait) {
+        Ok(rune_term::shell::Polled::Line(line)) => line,
+        Ok(rune_term::shell::Polled::Nothing) => return false,
+        // An input that has ended says so at once, however often it is asked.
+        Ok(rune_term::shell::Polled::End) | Err(_) => {
+            std::thread::sleep(wait);
+            return false;
+        }
+    };
+    if line.trim() == "/cancel" {
+        host.interrupt();
+        host.show(&transcript::append_lines(&transcript::accessible_lines(&[
+            Entry::notice("cancelling the turn"),
+        ])));
+    } else {
+        input.put_back(line);
+    }
+    true
+}
+
+/// Sets aside what was typed before a question is shown, so that none of it
+/// answers the question. Returns false when that included `/cancel`.
+fn set_typed_aside(host: &SessionHost, input: &mut dyn InputSource) -> bool {
+    /// How long a line that was typed can take to be read.
+    const READ_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+    while take_typed(host, input, READ_WAIT) {}
+    !host.cancellation.is_cancelled()
+}
+
+/// The questions put to the user, one after the other.
+fn questions_line(questions: &[Question]) -> String {
+    let texts: Vec<&str> = questions
+        .iter()
+        .map(|question| question.text.as_str())
+        .collect();
+    texts.join(" ")
+}
+
 fn collect_accessible_questions(
     questions: &[Question],
     host: &SessionHost,
@@ -6783,6 +7683,9 @@ fn collect_accessible_questions(
 ) -> Result<Answer> {
     let mut answers = Vec::new();
     for question in questions {
+        if !answers.is_empty() && !set_typed_aside(host, input) {
+            return Ok(Answer::Cancelled);
+        }
         let mut lines = vec![format!("Question: {}", question.text)];
         for (index, option) in question.options.iter().enumerate() {
             lines.push(format!(
@@ -6797,7 +7700,7 @@ fn collect_accessible_questions(
         lines.push("Answer: enter an option number, or /cancel".to_owned());
         host.show(&transcript::append_lines(&lines));
         loop {
-            let Some(line) = input.next_line()? else {
+            let Some(line) = input.next_answer()? else {
                 host.interrupt();
                 return Ok(Answer::Cancelled);
             };
@@ -6840,7 +7743,8 @@ fn run_turn_steerable(
     commands: &TurnCommands<'_>,
 ) -> Steered<turn::TurnOutcome> {
     run_steerable(history, host, reader, gesture, Some(commands), |taken| {
-        turn::run_turn(taken, host).and_then(turn::TurnOutcome::into_strict)
+        host.run_turn(taken)
+            .and_then(turn::TurnOutcome::into_strict)
     })
 }
 
@@ -6884,6 +7788,7 @@ const TURN_SAFE_COMMANDS: &[&str] = &[
     "network",
     "statusline",
     "theme",
+    "btw",
 ];
 
 /// What a slash command typed during a turn does.
@@ -6983,6 +7888,14 @@ fn turn_command(
                 lines.extend(task_list(host));
                 None
             }
+            Handled::Aside(None) => Some(aside::USAGE.to_owned()),
+            Handled::Aside(Some(question)) => Some(match aside::prepare(host, None, &question) {
+                Ok(asked) => {
+                    asked.send(&host.asides);
+                    aside::ASKING.to_owned()
+                }
+                Err(err) => error_note(&err),
+            }),
             Handled::Copy(_) if host.accessible => {
                 Some("accessible mode: copy the reply from terminal scrollback".to_owned())
             }
@@ -7097,6 +8010,7 @@ fn run_steerable<T: Send>(
         if let Ok(request) = pending_questions.try_recv() {
             gesture.disarm();
             host.arm_escape_hint(false);
+            let _asking = host.asking(&questions_line(&request.questions));
             let answer = collect_questions(&request.questions, host, reader);
             let _ = request.answer.send(answer);
             host.draw_stream_with(reader.line(), reader.column());
@@ -7107,6 +8021,9 @@ fn run_steerable<T: Send>(
         let polled = reader.poll_key(rune_term::shell::POLL_INTERVAL);
         reader.set_context(rune_term::keys::Context::Menu);
         let Some(key) = polled else {
+            if host.show_asides() {
+                host.draw_stream_with(reader.line(), reader.column());
+            }
             host.flush_frame();
             host.tick();
             if host.turn_elapsed() >= QUEUE_HINT_AFTER {
@@ -7173,7 +8090,7 @@ fn run_steerable<T: Send>(
                         // itself: a /quit typed as an answer finishes would
                         // otherwise sit in the draft until a second Enter.
                         TurnCommandKind::Later if matches!(name.as_str(), "quit" | "exit") => {
-                            lock_value(&host.queued).push_back(text.trim().to_owned());
+                            lock_value(&host.queued).push_back(text.into());
                             lanes.push(Lane::Queue);
                             reader.clear();
                             host.draw_notice_with(&turn_quit_queued(), "", 0);
@@ -7190,9 +8107,17 @@ fn run_steerable<T: Send>(
                         TurnCommandKind::Steer => {}
                     }
                 }
+                let message = Queued::of(reader, text.clone());
                 reader.clear();
                 if text.is_empty() {
                     host.draw_stream_with("", 0);
+                    return;
+                }
+                // A correction is words alone, so this waits for its own turn.
+                if !message.images.is_empty() {
+                    lock_value(&host.queued).push_back(message);
+                    lanes.push(Lane::Queue);
+                    host.draw_notice_with(IMAGE_WAITS, "", 0);
                     return;
                 }
                 let notice = match host.steering.submit(text.clone()) {
@@ -7254,7 +8179,7 @@ fn run_steerable<T: Send>(
                 if text.is_empty() {
                     return;
                 }
-                lock_value(&host.queued).push_back(text);
+                lock_value(&host.queued).push_back(Queued::of(reader, text));
                 lanes.push(Lane::Queue);
                 reader.clear();
                 host.draw_stream_with("", 0);
@@ -7263,28 +8188,25 @@ fn run_steerable<T: Send>(
             // steering message the turn already took in is skipped.
             KeyAction::PullQueued => {
                 gesture.disarm();
-                let mut recovered = None;
+                let mut recovered: Option<Queued> = None;
                 while recovered.is_none() {
                     let Some(lane) = lanes.pop() else {
                         break;
                     };
                     recovered = match lane {
                         Lane::Queue => lock_value(&host.queued).pop_back(),
-                        Lane::Steer => host.steering.take_newest().inspect(|_| {
+                        Lane::Steer => host.steering.take_newest().map(|text| {
                             lock_value(&host.pending_steer).pop();
                             submitted.pop();
+                            text.into()
                         }),
                     };
                 }
-                let Some(text) = recovered else {
+                let Some(message) = recovered else {
                     return;
                 };
-                let typed = reader.expanded_line();
-                if typed.trim().is_empty() {
-                    reader.replace(&text);
-                } else {
-                    reader.replace(&format!("{typed}\n\n{text}"));
-                }
+                let typed = Queued::of(reader, reader.expanded_line());
+                put_in_draft(reader, &[typed, message]);
                 host.draw_stream_with(reader.line(), reader.column());
             }
             KeyAction::TogglePlan => {
@@ -7633,7 +8555,7 @@ impl ApprovalMenu {
         Self {
             rows,
             highlight: None,
-            confirm: !request.rememberable && request.tool == "shell",
+            confirm: !request.rememberable && names_command(&request.tool),
         }
     }
 
@@ -8065,9 +8987,12 @@ fn project_rule_block(rule: &rune_core::config::ConfiguredRule) -> String {
 /// Returns true when an approval may be remembered for the session.
 ///
 /// A command that destroys data or publishes is approved one run at a time,
-/// and so is reaching a private network address.
+/// and so is reaching a private network address or leaving the sandbox.
 fn rememberable(tool: &str, target: &str) -> bool {
-    if matches!(tool, "web_fetch_private" | "network") {
+    if matches!(
+        tool,
+        "web_fetch_private" | "network" | rune_tools::shell::OUTSIDE_SANDBOX
+    ) {
         return false;
     }
     // Every command the line runs is read, a script handed to a shell
@@ -8249,6 +9174,11 @@ fn escape_controls(text: &str) -> String {
         .collect()
 }
 
+/// Whether the target of an approval for `tool` is a command line.
+fn names_command(tool: &str) -> bool {
+    matches!(tool, "shell" | rune_tools::shell::OUTSIDE_SANDBOX)
+}
+
 /// The request as committed above the menu. Control characters are shown
 /// escaped, so what is on screen is what would run; the approved scope is the
 /// original text.
@@ -8265,7 +9195,7 @@ fn approval_lines(request: &ApprovalRequest, width: usize) -> Vec<String> {
         .iter()
         .flat_map(|header| rune_term::width::wrap(header, width))
         .collect();
-    if request.tool == "shell" {
+    if names_command(&request.tool) {
         lines.extend(rune_term::width::wrap(
             &format!("{label}shell wants to run:"),
             width,
@@ -8436,6 +9366,69 @@ impl<T> Steered<T> {
     }
 }
 
+/// A message that waits for a turn to end, with the images of its draft.
+struct Queued {
+    text: String,
+    /// Each file, its size, and the label that stands for it in the text.
+    images: Vec<(std::path::PathBuf, u64, String)>,
+}
+
+impl From<String> for Queued {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            images: Vec::new(),
+        }
+    }
+}
+
+impl Queued {
+    /// The draft as a message of this text, which has its images as labels.
+    fn of(reader: &rune_term::input::KeyReader, text: String) -> Self {
+        let mut images = reader.images();
+        for (_, _, marker) in &mut images {
+            // `[image #1: shot.png 420 KB]` is sent as `[image #1]`.
+            if let Some(end) = marker.find(':') {
+                marker.truncate(end);
+                marker.push(']');
+            }
+        }
+        Self { text, images }
+    }
+
+    fn files(&self) -> Vec<std::path::PathBuf> {
+        self.images
+            .iter()
+            .map(|(path, _, _)| path.clone())
+            .collect()
+    }
+}
+
+/// Makes these messages the draft, one after the other, their images attached.
+fn put_in_draft(reader: &mut rune_term::input::KeyReader, messages: &[Queued]) {
+    reader.replace("");
+    for message in messages {
+        if message.text.trim().is_empty() {
+            continue;
+        }
+        if !reader.line().is_empty() {
+            reader.type_ahead("\n\n");
+        }
+        let mut rest = message.text.as_str();
+        for (path, bytes, label) in &message.images {
+            if let Some((before, after)) = rest.split_once(label.as_str()) {
+                reader.type_ahead(before);
+                reader.attach_image(path.clone(), *bytes);
+                rest = after;
+            }
+        }
+        reader.type_ahead(rest);
+    }
+}
+
+/// Said when a message with an image is sent while a turn runs.
+const IMAGE_WAITS: &str = "a message with an image is sent when this turn has finished";
+
 /// Which lane a message typed during a turn went to, newest last.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Lane {
@@ -8468,16 +9461,14 @@ fn close_turn(
 ) -> Result<()> {
     host.refresh_branch();
     let mut notice = activity.map(str::to_owned);
-    let mut returned: Vec<String> = unsent.to_vec();
+    let mut returned: Vec<Queued> = unsent.iter().cloned().map(Queued::from).collect();
     if ended_early {
         returned.extend(lock_value(&host.queued).drain(..));
     }
     if !returned.is_empty() {
         let count = returned.len();
-        if !reader.line().trim().is_empty() {
-            returned.push(reader.expanded_line());
-        }
-        reader.replace(&returned.join("\n\n"));
+        returned.push(Queued::of(reader, reader.expanded_line()));
+        put_in_draft(reader, &returned);
         notice = Some(if ended_early {
             format!("{count} unsent message(s) returned to the draft")
         } else {
@@ -9339,14 +10330,22 @@ fn await_submission(
                 host.menu_room(),
             )
         };
+        host.show_asides();
+        // The setup card takes the place under the prompt that no menu needs.
+        let card = if rows.is_empty() {
+            setup::card_rows(host)
+        } else {
+            Vec::new()
+        };
+        let below = if rows.is_empty() { &card } else { &rows };
         let notice = flash.as_ref().map(|(line, _)| line.as_str());
         host.on_chip
             .store(reader.caret_on_chip(), std::sync::atomic::Ordering::Relaxed);
-        draw_prompt(reader, host, out, &rows, &prompt_marker(host), notice)?;
+        draw_prompt(reader, host, out, below, &prompt_marker(host), notice)?;
 
         let draft = reader.line().to_owned();
         let caret = reader.cursor_byte();
-        reader.set_menu_open(!rows.is_empty());
+        reader.set_menu_open(!below.is_empty());
         reader.set_images_allowed(host.image_refusal().is_none());
         // A size that has not settled yet is drawn once it has, so the wait
         // for a key ends then.
@@ -9355,15 +10354,22 @@ fn await_submission(
             let left = until.saturating_duration_since(std::time::Instant::now());
             wait = Some(wait.map_or(left, |wait| wait.min(left)));
         }
+        if let Some(due) = host.setup.wait() {
+            wait = Some(wait.map_or(due, |wait| wait.min(due)));
+        }
         // The first index build is drawn when it lands, without a key.
         if mention.as_ref().is_some_and(|menu| menu.matches.is_none()) {
+            wait = Some(wait.map_or(INDEX_POLL, |wait| wait.min(INDEX_POLL)));
+        }
+        // An answer on the side is printed when it lands.
+        if host.asides.pending() {
             wait = Some(wait.map_or(INDEX_POLL, |wait| wait.min(INDEX_POLL)));
         }
         // A draft change not yet saved is saved once its interval has passed,
         // even when no further key arrives.
         if let Some(due) = lock_value(&host.autosave)
             .as_mut()
-            .and_then(|autosave| autosave.due_in(reader.line()))
+            .and_then(|autosave| autosave.due_in(&reader.expanded_line()))
         {
             wait = Some(wait.map_or(due, |wait| wait.min(due)));
         }
@@ -9382,7 +10388,7 @@ fn await_submission(
                 flash = None;
             }
             if let Some(autosave) = lock_value(&host.autosave).as_mut() {
-                autosave.observe(reader.line());
+                autosave.observe(&reader.expanded_line());
             }
             continue;
         };
@@ -9428,6 +10434,12 @@ fn await_submission(
                 .checked_add(std::time::Duration::from_secs(2))
                 .map(|until| (line, until));
             continue;
+        }
+        match setup::card_key(host, reader, key, !rows.is_empty()) {
+            setup::CardKey::Unused => {}
+            setup::CardKey::Used => continue,
+            // The draft stays where it is: it is not what was submitted.
+            setup::CardKey::Submit(input) => return Ok(Some(input)),
         }
         // Resize and other non-edit events still redraw the prompt, but must
         // not reset its completion selection or dismiss an open path menu.
@@ -9482,7 +10494,7 @@ fn await_submission(
         if key == KeyAction::Suspend {
             // A stopped session is often killed; its draft is kept first.
             if let Some(autosave) = lock_value(&host.autosave).as_mut() {
-                autosave.flush(reader.line());
+                autosave.flush(&reader.expanded_line());
             }
             suspend_session(host, out)?;
             continue;
@@ -9520,14 +10532,10 @@ fn await_submission(
             continue;
         }
         if let Some(autosave) = lock_value(&host.autosave).as_mut() {
-            autosave.observe(reader.line());
+            autosave.observe(&reader.expanded_line());
         }
         let had_draft = !reader.line().is_empty();
-        let images: Vec<std::path::PathBuf> = reader
-            .images()
-            .into_iter()
-            .map(|(path, _, _)| path)
-            .collect();
+        let images = draft_images(reader);
         let step = idle_key(
             commands,
             key,
@@ -9564,25 +10572,40 @@ fn await_submission(
                 return Ok(None);
             }
             Idle::Submit(input) => {
-                host.on_chip
-                    .store(false, std::sync::atomic::Ordering::Relaxed);
-                host.clear_draft();
-                *lock_value(&host.pending_images) = images;
-                if let Input::Prompt(text) = &input {
-                    for mention in mentions(text) {
-                        let (path, range) = split_line_range(&mention);
-                        host.touch(path);
-                        host.hint_used(crate::hints::Hint::Mention);
-                        if let Some(range) = range
-                            && let Some(block) =
-                                line_range_block(host.context.workspace(), path, range)
-                        {
-                            lock_value(&host.user_shell).push(block);
-                        }
-                    }
-                }
+                take_submission(host, &input, images);
                 return Ok(Some(input));
             }
+        }
+    }
+}
+
+/// The image files attached to the draft.
+fn draft_images(reader: &rune_term::input::KeyReader) -> Vec<std::path::PathBuf> {
+    reader
+        .images()
+        .into_iter()
+        .map(|(path, _, _)| path)
+        .collect()
+}
+
+/// Records what an input taken out of the draft brings along: its images, the
+/// files it mentions, and that it no longer has to be kept.
+fn take_submission(host: &SessionHost, input: &Input, images: Vec<std::path::PathBuf>) {
+    host.on_chip
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    host.clear_draft();
+    *lock_value(&host.pending_images) = images;
+    let Input::Prompt(text) = input else {
+        return;
+    };
+    for mention in mentions(text) {
+        let (path, range) = split_line_range(&mention);
+        host.touch(path);
+        host.hint_used(crate::hints::Hint::Mention);
+        if let Some(range) = range
+            && let Some(block) = line_range_block(host.context.workspace(), path, range)
+        {
+            lock_value(&host.user_shell).push(block);
         }
     }
 }
@@ -10221,7 +11244,18 @@ fn suspend_session(host: &SessionHost, out: &LiveSink) -> Result<()> {
         sink.flush()?;
     }
     rune_term::modes::suspend();
+    crate::program_resume::repeat();
     Ok(())
+}
+
+/// Writes a sequence that draws nothing.
+fn write_sequence(out: &LiveSink, sequence: Option<String>) {
+    if let Some(sequence) = sequence
+        && let Ok(mut sink) = out.lock()
+    {
+        let _ = sink.write_all(sequence.as_bytes());
+        let _ = sink.flush();
+    }
 }
 
 /// Tells the reader how the draft is drawn, so the arrows move by drawn rows.
@@ -10316,80 +11350,76 @@ fn run_picker(
     catalog: &rune_net::catalog::Catalog,
 ) -> Result<Option<String>> {
     let marker = rune_term::shell::prompt();
-    // Whatever was on the line is put back afterwards, so a half-typed prompt
-    // is not lost to a look at the model list.
-    let draft = reader.line().to_owned();
-    reader.clear();
-
-    let chosen = loop {
-        let room = host.menu_room();
-        let mut below = picker_menu(&mut picker, &host.theme(), host.depth, room);
-        let typed = if picker.selected().is_none() {
-            match catalog.choose(picker.query()) {
-                rune_net::catalog::ModelChoice::One(id) => Some(id),
-                _ => None,
+    // The draft is set aside whole, so a half-typed prompt is not lost to a
+    // look at the list, nor are the pastes and images in it.
+    reader.with_temporary_line(|reader| {
+        loop {
+            let room = host.menu_room();
+            let mut below = picker_menu(&mut picker, &host.theme(), host.depth, room);
+            let typed = if picker.selected().is_none() {
+                match catalog.choose(picker.query()) {
+                    rune_net::catalog::ModelChoice::One(id) => Some(id),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(id) = &typed
+                && let Some(row) = below.get_mut(usize::from(room >= 4))
+            {
+                *row = format!("> use {id} (not listed)");
             }
-        } else {
-            None
-        };
-        if let Some(id) = &typed
-            && let Some(row) = below.get_mut(usize::from(room >= 4))
-        {
-            *row = format!("> use {id} (not listed)");
-        }
-        // With nothing to list, the picker is the place to type a model.
-        if picker.is_empty()
-            && picker.query().is_empty()
-            && let Some(row) = below.get_mut(usize::from(room >= 4))
-        {
-            "  type a model id".clone_into(row);
-        }
-        draw_prompt(reader, host, out, &below, marker, None)?;
+            // With nothing to list, the picker is the place to type a model.
+            if picker.is_empty()
+                && picker.query().is_empty()
+                && let Some(row) = below.get_mut(usize::from(room >= 4))
+            {
+                "  type a model id".clone_into(row);
+            }
+            draw_prompt(reader, host, out, &below, marker, None)?;
 
-        let Some(key) = next_key(reader, host) else {
-            continue;
-        };
-        match key {
-            KeyAction::Suspend => suspend_session(host, out)?,
-            // Tab and Enter both accept: the picker is the only thing on
-            // screen, so there is no typed argument for Enter to mean.
-            KeyAction::Submit | KeyAction::Complete => {
-                if let Some(choice) = picker.selected().map(str::to_owned).or(typed) {
-                    break Some(choice);
+            let Some(key) = next_key(reader, host) else {
+                continue;
+            };
+            match key {
+                KeyAction::Suspend => suspend_session(host, out)?,
+                // Tab and Enter both accept: the picker is the only thing on
+                // screen, so there is no typed argument for Enter to mean.
+                KeyAction::Submit | KeyAction::Complete => {
+                    if let Some(choice) = picker.selected().map(str::to_owned).or(typed) {
+                        return Ok(Some(choice));
+                    }
+                }
+                KeyAction::Interrupt | KeyAction::Cancel | KeyAction::Escape => return Ok(None),
+                // Both branches fall through to the redraw at the top of the loop.
+                response @ (KeyAction::Up | KeyAction::Down) => {
+                    if response == KeyAction::Up {
+                        picker.up();
+                    } else {
+                        picker.down();
+                    }
+                }
+                KeyAction::Transcript => {
+                    view_transcript(reader, host)?;
+                }
+                KeyAction::ExternalEditor | KeyAction::HistorySearch => {}
+                KeyAction::Ignored
+                | KeyAction::CycleReasoning
+                | KeyAction::ModeCycle
+                | KeyAction::TogglePlan
+                | KeyAction::EffortCycle
+                | KeyAction::ModelCycle
+                | KeyAction::Help
+                | KeyAction::PasteImage
+                | KeyAction::ExpandChip
+                | KeyAction::PullQueued
+                | KeyAction::Agents
+                | KeyAction::Queue => {
+                    picker.set_query(reader.line());
                 }
             }
-            KeyAction::Interrupt | KeyAction::Cancel | KeyAction::Escape => break None,
-            // Both branches fall through to the redraw at the top of the loop.
-            response @ (KeyAction::Up | KeyAction::Down) => {
-                if response == KeyAction::Up {
-                    picker.up();
-                } else {
-                    picker.down();
-                }
-            }
-            KeyAction::Transcript => {
-                view_transcript(reader, host)?;
-            }
-            KeyAction::ExternalEditor | KeyAction::HistorySearch => {}
-            KeyAction::Ignored
-            | KeyAction::CycleReasoning
-            | KeyAction::ModeCycle
-            | KeyAction::TogglePlan
-            | KeyAction::EffortCycle
-            | KeyAction::ModelCycle
-            | KeyAction::Help
-            | KeyAction::PasteImage
-            | KeyAction::ExpandChip
-            | KeyAction::PullQueued
-            | KeyAction::Agents
-            | KeyAction::Queue => {
-                picker.set_query(reader.line());
-            }
         }
-    };
-
-    reader.replace(&draft);
-    Ok(chosen)
+    })
 }
 
 /// Flattens history for a menu without changing the selected prompt.
@@ -10554,11 +11584,14 @@ fn preview_compaction(
 /// The summary is produced by the model, because nothing else can compress a
 /// conversation without discarding what makes it useful. When the request fails
 /// the history is left exactly as it was, so a failed compaction costs nothing
-/// but the attempt.
+/// but the attempt. It runs as a turn does, so the same keys stop it.
 fn compact_history(
     host: &SessionHost,
     history: &mut History,
     sink: &mut LockedSink,
+    reader: &mut rune_term::input::KeyReader,
+    gesture: &mut rune_term::shell::EscapeGesture,
+    line_input: Option<&mut dyn InputSource>,
 ) -> Result<Step> {
     let Some(plan) = rune_agent::compaction::plan_for(history, &host.limits, host.dialect.as_ref())
     else {
@@ -10577,7 +11610,23 @@ fn compact_history(
         );
     }
 
-    match compact_session(host, history, &plan, &rune_net::transport::agent(), true) {
+    if let Err(err) = host.check_spend() {
+        return report(host, sink, &error_note(&err));
+    }
+
+    let work = |taken: &mut History| {
+        compact_session(host, taken, &plan, &rune_net::transport::agent(), true)
+    };
+    let steered = if let Some(input) = line_input {
+        run_accessible(history, host, input, work)
+    } else {
+        if reader.is_active() {
+            host.draw_notice("compacting the conversation; esc stops it");
+        }
+        run_steerable(history, host, reader, gesture, None, work)
+    };
+    host.clear_events();
+    let said = match steered.outcome {
         Ok(done) => {
             let removed = done.removed_turns;
             // The meter keeps the largest reading, so without a reset it would
@@ -10586,18 +11635,30 @@ fn compact_history(
             if let Err(err) = host.estimate_context(history) {
                 host.draw_notice(&format!("context size was not estimated: {err}"));
             }
-            report(
-                host,
-                sink,
-                &format!(
-                    "compacted {removed} earlier turn(s); {} turn(s) remain; originals: rune session {} --record all",
-                    history.len(),
-                    host.session_id_name()
-                ),
+            format!(
+                "compacted {removed} earlier turn(s); {} turn(s) remain; originals: rune session {} --record all",
+                history.len(),
+                host.session_id_name()
             )
         }
-        Err(err) => report(host, sink, err.message()),
-    }
+        Err(err) if err.code() == ErrorCode::Cancelled => {
+            "compaction stopped; the conversation is as it was".to_owned()
+        }
+        Err(err) => err.message().to_owned(),
+    };
+    let mut lines: Vec<String> = steered.diagnostic.into_iter().collect();
+    lines.extend(output_lines(said.as_bytes()));
+    flush_lines(host, sink, &lines)?;
+    close_turn(
+        host,
+        sink,
+        reader,
+        &[],
+        None,
+        &steered.unsent,
+        steered.interrupted || steered.failed,
+    )?;
+    Ok(Step::Continue)
 }
 
 /// Estimates the actual dialect body, including instructions and tool schemas.
@@ -10652,20 +11713,25 @@ fn compact_session(
     let archive: Option<&dyn rune_agent::compaction::Archive> = archive
         .as_ref()
         .map(|archive| -> &dyn rune_agent::compaction::Archive { archive });
-    let report = rune_agent::compaction::compact(history, plan, host, client, archive, &|| false)?;
-    host.context_replaced(&report);
+    let report = rune_agent::compaction::compact(history, plan, host, client, archive, &|| {
+        host.cancellation.is_cancelled()
+    })?;
+    host.context_replaced(&report, None);
     Ok(report)
 }
 
 /// Runs a session's `session_end` hooks when it is dropped.
 struct SessionEnd<'a> {
     host: &'a SessionHost,
-    reason: &'static str,
+    /// `None` when the session goes on after this.
+    reason: Option<&'static str>,
 }
 
 impl Drop for SessionEnd<'_> {
     fn drop(&mut self) {
-        self.host.end_session(self.reason);
+        if let Some(reason) = self.reason {
+            self.host.end_session(reason);
+        }
     }
 }
 
@@ -10685,7 +11751,7 @@ fn report_undo(host: &SessionHost, sink: &mut LockedSink, ask: RestoreAsk) -> Re
         flush_lines(host, sink, &lines)?;
         return Ok(());
     }
-    if ask == RestoreAsk::Redo {
+    if matches!(ask, RestoreAsk::Redo | RestoreAsk::RedoConfirm) {
         flush_lines(host, sink, &["nothing to redo".to_owned()])?;
         return Ok(());
     }
@@ -10716,27 +11782,6 @@ fn no_checkpoint(turn: u64) -> RuneError {
         ErrorCode::NotFound,
         format!("no checkpoint for turn {turn} in this session"),
     )
-}
-
-/// The lines shown when files changed outside the session since its last checkpoint.
-fn outside_change_lines(changes: &[crate::checkpoint::FileChange]) -> Vec<String> {
-    let mut lines =
-        vec!["these files changed outside this session since the last checkpoint:".to_owned()];
-    lines.extend(changes.iter().map(crate::checkpoint::FileChange::line));
-    lines.push(
-        "run /undo confirm to restore anyway (a snapshot of the current state is kept, so /redo brings it back)"
-            .to_owned(),
-    );
-    lines
-}
-
-/// An error and its hint, one line each.
-fn error_lines(err: &RuneError) -> Vec<String> {
-    let mut lines = vec![err.to_string()];
-    if let Some(hint) = err.hint() {
-        lines.push(format!("hint: {hint}"));
-    }
-    lines
 }
 
 /// A unified diff in the direction undo applies, with three context lines.
@@ -11199,37 +12244,6 @@ fn diff_entries(
     Ok(entries)
 }
 
-/// Encodes bytes as standard base64 with padding.
-///
-/// Shared by OSC 52 clipboard output and inline vision requests.
-#[must_use]
-pub(crate) fn base64_encode(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3).saturating_mul(4));
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk.first().copied().unwrap_or(0);
-        let b1 = chunk.get(1).copied().unwrap_or(0);
-        let b2 = chunk.get(2).copied().unwrap_or(0);
-        let triple = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
-        let indexes = [
-            (triple >> 18) & 0x3f,
-            (triple >> 12) & 0x3f,
-            (triple >> 6) & 0x3f,
-            triple & 0x3f,
-        ];
-        for (position, index) in indexes.iter().enumerate() {
-            // A short final chunk emits padding instead of the bytes it does
-            // not have, which is what makes the encoding decodable.
-            if position > chunk.len() {
-                out.push('=');
-            } else {
-                out.push(char::from(ALPHABET[*index as usize]));
-            }
-        }
-    }
-    out
-}
-
 /// Closes a styled row.
 const RESET: &str = "\u{1b}[0m";
 
@@ -11470,11 +12484,7 @@ fn command_values(host: &SessionHost, name: &str) -> Option<CommandValues> {
         "agent" => {
             let paths = Paths::from_process();
             let workspace = host.context.workspace();
-            let found = rune_core::agent_profile::discover(
-                workspace,
-                Some(&paths.config_root),
-                crate::agent_profiles::project_trusted(&paths, workspace),
-            );
+            let found = crate::agent_profiles::discover(&paths, workspace);
             Some((
                 found
                     .profiles
@@ -11524,9 +12534,10 @@ fn command_values(host: &SessionHost, name: &str) -> Option<CommandValues> {
         "resume" => {
             let workspace = Utf8PathBuf::from(host.workspace.as_str());
             let current = host.session_id_name();
+            let mut rows = session_log::list_scoped(&Paths::from_process(), Some(&workspace));
+            crate::overview::waiting_first(&mut rows);
             Some((
-                session_log::list_scoped(&Paths::from_process(), Some(&workspace))
-                    .iter()
+                rows.iter()
                     .map(|summary| CommandValue {
                         label: crate::resume_picker::value_label(summary),
                         value: summary.id.clone(),
@@ -11724,95 +12735,6 @@ fn output_lines(bytes: &[u8]) -> Vec<String> {
     trimmed.lines().map(str::to_owned).collect()
 }
 
-/// Runs the model picker and applies the choice.
-///
-/// The list comes from the endpoint when it can be reached and from
-/// configuration when it cannot, so a picker still offers something on an
-/// offline machine. A chosen model is written back to the configuration, so the
-/// next session starts on it, and is applied to this session immediately.
-fn choose_model(
-    reader: &mut rune_term::input::KeyReader,
-    host: &SessionHost,
-    out: &LiveSink,
-    settings: &Settings,
-    paths: &Paths,
-) -> Result<()> {
-    let catalog = match crate::provider_setup::fetch_catalog(settings, paths, MODEL_PICKER_TIMEOUT)
-    {
-        Ok(mut catalog) => {
-            // A session with no model is offered its provider's default when
-            // the endpoint lists nothing.
-            if catalog.models.is_empty() && !host.has_model() {
-                catalog.models = crate::provider_setup::catalog_without_listing(settings).models;
-            }
-            catalog
-        }
-        // A picker that refuses to open because the endpoint is unreachable
-        // leaves the user with nothing to do, so the configured model is
-        // offered instead and the reason is shown. It is still enriched from the
-        // cached catalog, so the window it reports is the model's own.
-        Err(err) => {
-            let mut sink = LockedSink {
-                stream: Arc::clone(out),
-            };
-            let mut lines = vec![format!("could not list models: {}", err.message())];
-            if let Some(hint) = err.hint() {
-                lines.push(format!("hint: {hint}"));
-            }
-            flush_lines(host, &mut sink, &lines)?;
-            let mut catalog = crate::provider_setup::catalog_without_listing(settings);
-            crate::provider_setup::enrich_with_capacity(settings, paths, &mut catalog);
-            catalog
-        }
-    };
-
-    let items: Vec<String> = catalog
-        .models
-        .iter()
-        .map(|model| model.id.clone())
-        .collect();
-    lock_value(&host.model_ids).clone_from(&items);
-    let current = host.model_name();
-    let picker = rune_term::picker::Picker::new(
-        format!("models from {}", catalog.provider),
-        items,
-        rune_term::picker::DEFAULT_WINDOW,
-    )
-    .with_current(Some(current.as_str()))
-    .with_fuzzy();
-
-    let Some(chosen) = run_picker(reader, host, out, picker, &catalog)? else {
-        // Cancelling reports nothing: the status line still names the model in
-        // effect, which is the answer to the question that was asked.
-        return Ok(());
-    };
-
-    // The catalog is where a model's capacity is declared, so the window that
-    // travels with the choice is the one the endpoint reported for it rather
-    // than a number invented for it.
-    let entry = catalog.models.iter().find(|model| model.id == chosen);
-    *lock_value(&host.model_vision) = known_vision(entry);
-    let resolved = crate::model_limits::resolve(settings, paths, &chosen, entry);
-    host.set_model(
-        &chosen,
-        resolved.context_window,
-        resolved.max_output,
-        entry.and_then(|model| model.prices),
-    );
-    // Written after the change takes effect, so a failed write cannot leave the
-    // session on a model the file does not name.
-    let selection = crate::provider_setup::Selection {
-        provider: rune_core::config::provider_key(&settings.provider),
-        model: Some(chosen.clone()),
-        base_url: None,
-    };
-    let saved = crate::provider_setup::save_selection(paths, &selection);
-    let mut sink = LockedSink {
-        stream: Arc::clone(out),
-    };
-    report_model_choice(host, &mut sink, &chosen, saved.err().as_ref())
-}
-
 /// Reports a model choice through the renderer.
 ///
 /// The picker runs with the terminal in raw mode, where a line written straight
@@ -11929,29 +12851,32 @@ fn render_status(info: &SessionInfo<'_>) -> String {
 /// which session asked for it, and a command that reported the machine's whole
 /// spend would be answering a different question.
 ///
-/// Only tokens are reported. No provider in this build reports a monetary cost,
-/// so a currency figure here would be one this program invented.
+/// Amounts are estimates from the prices known for each model. A request no
+/// price is known for is counted as unknown, never as free.
 #[must_use]
 fn render_cost(info: &SessionInfo<'_>) -> String {
     let totals = &info.totals;
     if totals.requests == 0 {
         return "no requests have been made in this session yet".to_owned();
     }
-    let dollars = |cost: Option<u64>| {
-        cost.map_or_else(
-            || "-".to_owned(),
-            |cost| format!("${}", rune_net::models_dev::dollars(cost)),
-        )
-    };
+    let cost = totals.cost();
+    let words = |cost: Cost| cost.words(dollars).unwrap_or_default();
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "spent {} this session ({} requests, {} in, {} out)",
-        dollars(totals.cost),
+        "{} this session ({} requests, {} in, {} out)",
+        spent_words(cost),
         totals.requests,
         footer::format_tokens(totals.input_tokens),
         footer::format_tokens(totals.output_tokens)
     );
+    if cost.unpriced > 0 && cost.known.is_some() {
+        let _ = writeln!(
+            out,
+            "no price is known for {} of these requests",
+            cost.unpriced
+        );
+    }
     let row = |out: &mut String, model: &str, used: &ModelTotals| {
         let percent = (used.cached.saturating_mul(100))
             .checked_div(used.input)
@@ -11964,7 +12889,7 @@ fn render_cost(info: &SessionInfo<'_>) -> String {
             footer::format_tokens(used.cached),
             footer::format_tokens(used.output),
             footer::format_tokens(used.reasoning),
-            dollars(used.cost)
+            words(used.tally.cost())
         );
     };
     for (model, used) in &totals.by_model {
@@ -11977,13 +12902,18 @@ fn render_cost(info: &SessionInfo<'_>) -> String {
         }
     }
     if let Some(limit) = info.spend_limit {
-        let left = limit.saturating_sub(totals.cost.unwrap_or(0));
+        let cost = info.counted;
+        let left = limit.saturating_sub(cost.known.unwrap_or(0));
         let _ = writeln!(
             out,
-            "budget ${}: ${} left",
-            rune_net::models_dev::dollars(limit),
-            rune_net::models_dev::dollars(left)
+            "budget {}: {}{} left",
+            dollars(limit),
+            if cost.unpriced > 0 { "at most " } else { "" },
+            dollars(left)
         );
+        if cost.covered > 0 {
+            out.push_str(BUDGET_AND_PLAN);
+        }
     }
     out.trim_end().to_owned()
 }
@@ -12379,12 +13309,16 @@ fn set_network(host: &SessionHost, requested: Option<&str>) -> String {
     match requested {
         None => {
             let on = host.network.load(Ordering::Relaxed);
+            let hosts = host.permission_settings.network_hosts.as_ref();
+            let only = hosts.filter(|_| !on).map_or_else(String::new, |hosts| {
+                format!(", except for {}", crate::sandbox::listed_hosts(hosts))
+            });
             let offline = if lock_value(&host.endpoint).offline {
                 " (offline mode overrides it)"
             } else {
                 ""
             };
-            format!("shell network: {}{offline}", state(on))
+            format!("shell network: {}{only}{offline}", state(on))
         }
         Some(choice @ ("on" | "off")) => {
             let on = choice == "on";
@@ -12404,16 +13338,30 @@ fn set_network(host: &SessionHost, requested: Option<&str>) -> String {
     }
 }
 
+/// An amount to the millionth of a dollar, with its currency sign.
+fn dollars(micro: u64) -> String {
+    format!("${}", rune_net::models_dev::dollars(micro))
+}
+
+/// Says what a session spent: `spent $0.001234`, or `cost unknown`.
+fn spent_words(cost: Cost) -> String {
+    match cost.words(dollars) {
+        Some(words) if words != rune_net::cost::UNKNOWN && cost.known.is_some() => {
+            format!("spent {words}")
+        }
+        Some(words) => words,
+        None => "nothing spent yet".to_owned(),
+    }
+}
+
+/// What a budget does not hold back.
+const BUDGET_AND_PLAN: &str = "the budget does not apply to requests that your ChatGPT plan covers";
+
 fn set_budget(host: &SessionHost, requested: Option<&str>) -> String {
-    let spent = host
-        .totals
-        .lock()
-        .ok()
-        .and_then(|totals| totals.cost)
-        .map_or_else(
-            || "nothing priced yet".to_owned(),
-            |spent| format!("${} spent", rune_net::models_dev::dollars(spent)),
-        );
+    let mut spent = spent_words(host.counted());
+    if rune_net::chatgpt::is_plan(host.provider_name()) {
+        spent = format!("{spent}; {BUDGET_AND_PLAN}");
+    }
     let Some(requested) = requested else {
         let limit = host.spend_limit.lock().ok().and_then(|limit| *limit);
         return match limit {
@@ -12483,11 +13431,6 @@ fn set_permissions(host: &SessionHost, requested: Option<&str>) -> String {
         Ok(rules) => rules,
         Err(err) => return format!("permissions unchanged: {err}"),
     };
-    let rank = |mode: PermissionMode| match mode {
-        PermissionMode::Ask => 0,
-        PermissionMode::Auto => 1,
-        PermissionMode::FullAccess => 2,
-    };
     *lock_rules(&host.rules) = rules;
     *host
         .mode
@@ -12499,7 +13442,7 @@ fn set_permissions(host: &SessionHost, requested: Option<&str>) -> String {
         PermissionMode::FullAccess => "full-access",
     };
     host.queue_update(format!("Permission mode is now {name}."));
-    if rank(mode) < rank(current)
+    if mode < current
         && let Ok(mut grants) = host.grants.lock()
     {
         grants.clear();
@@ -12611,19 +13554,7 @@ fn delete_rule(host: &SessionHost, number: &str) -> String {
             user_rules.remove(position);
         }
     }
-    {
-        let mut rules = lock_rules(&host.rules);
-        let mut kept = RuleSet::new();
-        let mut dropped = false;
-        for existing in rules.rules() {
-            if !dropped && *existing == entry.rule {
-                dropped = true;
-            } else {
-                kept.push(existing.clone());
-            }
-        }
-        *rules = kept;
-    }
+    lock_rules(&host.rules).remove(&entry.rule);
     format!("deleted rule {n}: {}", rule_text(&entry.rule))
 }
 
@@ -12778,7 +13709,6 @@ fn cycle_model(host: &SessionHost) -> String {
         &chosen,
         resolved.as_ref().and_then(|limits| limits.context_window),
         resolved.as_ref().and_then(|limits| limits.max_output),
-        None,
     );
     lock_value(&host.model_vision).take();
     format!("model: {chosen}")
@@ -12804,11 +13734,7 @@ fn set_agent(
 
     let workspace = host.context.workspace().to_owned();
     let Some(name) = requested else {
-        let found = rune_core::agent_profile::discover(
-            &workspace,
-            Some(&paths.config_root),
-            crate::agent_profiles::project_trusted(paths, &workspace),
-        );
+        let found = crate::agent_profiles::discover(paths, &workspace);
         let active = lock_value(&host.agent)
             .as_ref()
             .map(|profile| profile.name.clone());
@@ -12862,7 +13788,7 @@ fn set_agent(
     }
     if let Some(model) = &profile.model {
         let resolved = crate::model_limits::resolve(settings, paths, model, None);
-        host.set_model(model, resolved.context_window, resolved.max_output, None);
+        host.set_model(model, resolved.context_window, resolved.max_output);
         lock_value(&host.model_vision).take();
         lines.push(format!("model set to {}", host.model_name()));
     }
@@ -12956,6 +13882,7 @@ fn resolve_context_window(host: &SessionHost, settings: &Settings, paths: &Paths
     else {
         return;
     };
+    crate::connections::remember_models(paths, settings, &catalog.models);
     *lock_value(&host.model_ids) = catalog
         .models
         .iter()
@@ -12973,13 +13900,6 @@ fn resolve_context_window(host: &SessionHost, settings: &Settings, paths: &Paths
         std::sync::atomic::Ordering::Relaxed,
     );
     *lock_value(&host.model_vision) = known_vision(model);
-    if let Some(prices) = model
-        .and_then(|model| model.prices)
-        .or_else(|| crate::provider_setup::cached_prices(settings, paths))
-        && let Ok(mut current) = host.prices.lock()
-    {
-        *current = Some(prices);
-    }
     if !stated_before_listing(resolved.output_source)
         && let Some(output) = resolved.max_output
     {
@@ -13004,13 +13924,13 @@ const fn stated_before_listing(source: crate::model_limits::LimitSource) -> bool
 /// on the compiled default rather than something the session cannot run without.
 const CONTEXT_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// How long the model picker waits for the endpoint's list.
-///
-/// Shorter than the command line's wait, because a user is watching a list
-/// that has not appeared yet and configuration already offers a usable entry.
 /// Models the session remembers for the model key when no list is configured.
 const RECENT_MODELS: usize = 3;
 
+/// How long the model picker waits for a provider's list before it says that
+/// the provider did not answer.
+///
+/// Shorter than the command line's wait, because a user is watching the list.
 const MODEL_PICKER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Resolves the theme for a session.
@@ -13062,6 +13982,17 @@ fn theme_named(name: Option<&str>, light: bool, paths: &Paths) -> Result<Theme> 
         &paths.config_root.join("themes"),
         &paths.themes_dir(),
     )
+}
+
+/// Refuses a `--theme` that names no theme, on a dark terminal or a light one:
+/// which of them this is has yet to be asked.
+pub fn check_theme(name: &str, paths: &Paths) -> Result<()> {
+    let found = theme_named(Some(name), false, paths);
+    let found = found.or_else(|err| theme_named(Some(name), true, paths).map_err(|_| err));
+    found.map(|_| ()).map_err(|err| {
+        RuneError::invalid_field("--theme", format!("theme {name}: {}", err.message()))
+            .with_hint(THEME_USAGE.replace("use /theme <name>", "the themes are"))
+    })
 }
 
 /// What `/theme` says where no picker can be drawn.
@@ -13150,89 +14081,6 @@ fn choose_theme(
     Ok(None)
 }
 
-/// Runs the connection flow inside the session, then puts the new key to
-/// use when the connection is the one the session already talks to.
-///
-/// Returns the lines to commit and, when the user asked for it, the failed
-/// message to send again. The terminal is handed to the flow in its ordinary
-/// line mode, like an external editor; a credential is never printed.
-fn connect_in_session(
-    reader: &mut rune_term::input::KeyReader,
-    host: &SessionHost,
-    out: &LiveSink,
-    settings: &Settings,
-    paths: &Paths,
-    workspace: &Utf8Path,
-    provider: Option<&str>,
-) -> (Vec<String>, Option<String>) {
-    let flow = || -> Result<String> {
-        let entry = match provider {
-            Some(name) => crate::connect_flow::resolve_choice(name)
-                .ok_or_else(|| crate::connect_flow::unknown_provider(name))?,
-            None => crate::connect_flow::choose_provider()?,
-        };
-        crate::connect_flow::run(paths, settings, entry)
-    };
-    let connected = if host.accessible || !reader.is_active() {
-        flow()
-    } else {
-        let screen = {
-            let _frame = host
-                .frame
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            host.transcript_open
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-            let screen = TranscriptScreen(host);
-            host.show(b"\x1b[?1049h\x1b[0m\x1b[2J\x1b[H\x1b[?25h");
-            rune_term::modes::mark(|modes| modes.alternate_screen = true);
-            screen
-        };
-        let result = reader
-            .with_cooked_terminal(flow)
-            .unwrap_or_else(|err| Err(RuneError::from(err)));
-        drop(screen);
-        result
-    };
-    let name = match connected {
-        Ok(name) => name,
-        Err(err) if err.message() == "no provider was chosen" => {
-            return (vec![CONNECTION_UNCHANGED.to_owned()], None);
-        }
-        Err(err) => {
-            return (
-                vec![error_note(&err), CONNECTION_UNCHANGED.to_owned()],
-                None,
-            );
-        }
-    };
-    let reloaded = rune_core::config::load(
-        Some(&workspace.join(".rune.toml")),
-        Some(&paths.config_file(std::env::var("RUNE_CONFIG").ok().as_deref())),
-        &rune_core::config::EnvironmentOverrides::from_process(),
-    );
-    let same = reloaded.provider == settings.provider && reloaded.base_url == settings.base_url;
-    if !same {
-        return (
-            vec![format!(
-                "connected {name}; restart rune to use it (rune -c continues this conversation)"
-            )],
-            None,
-        );
-    }
-    match crate::provider_setup::configured_endpoint(&reloaded, paths) {
-        Ok(endpoint) => lock_value(&host.endpoint).credential = endpoint.credential,
-        Err(err) => return (vec![error_note(&err)], None),
-    }
-    let lines = vec![format!("connected {name}; the session uses the new key")];
-    let failed = lock_value(&host.last_failed).clone();
-    let Some((text, _)) = failed else {
-        return (lines, None);
-    };
-    let retry = confirm_choice(reader, host, out, "retry the failed message now?").unwrap_or(false);
-    (lines, retry.then_some(text))
-}
-
 /// Said when `/connect` changed nothing.
 const CONNECTION_UNCHANGED: &str = "connection unchanged";
 
@@ -13305,7 +14153,7 @@ fn next_tip(state_root: &Utf8Path) -> &'static str {
         .ok()
         .and_then(|text| text.trim().parse::<usize>().ok())
         .unwrap_or(0);
-    let _ = std::fs::create_dir_all(state_root);
+    let _ = rune_core::paths::create_missing_dir(state_root);
     let _ = std::fs::write(&path, index.saturating_add(1).to_string());
     tip_at(index)
 }
@@ -13510,27 +14358,32 @@ fn first_line_cut(text: &str, limit: usize) -> String {
     cut
 }
 
-/// Whether the files can be restored along with a rewind to a message.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum RewindFiles {
-    /// The session keeps no checkpoints, or the message started no turn.
-    Unavailable,
-    /// The turn the message started has a complete checkpoint.
-    Restorable(u64),
-    /// The turn's checkpoint is missing or incomplete.
-    Incomplete(u64),
-}
-
 /// The actions offered when only the conversation can go back.
 const REWIND_ACTIONS: [&str; 2] = ["edit and resend", "fork here"];
 
 /// The actions offered when the files can go back too.
-const REWIND_FILE_ACTIONS: [&str; 4] = [
+const REWIND_FILE_ACTIONS: [&str; 5] = [
     "edit and resend (conversation only)",
     "edit and resend (conversation and files)",
     "fork here (conversation only)",
     "fork here (conversation and files)",
+    "restore the files only",
 ];
+
+/// How `/rewind` is asked with arguments.
+const REWIND_USAGE: &str = "usage: /rewind [<n> [conversation|files|both]], where 1 is the newest message; add confirm to restore over files changed outside this session";
+
+/// How the restore of a rewind's files was asked for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RestoreAsked {
+    /// From the menu: the changes are shown and agreed to first.
+    InMenu,
+    /// By name, as `/undo` is, which restores at once.
+    Named {
+        /// Whether files changed outside the session are replaced as well.
+        confirmed: bool,
+    },
+}
 
 /// What was chosen to rewind to.
 struct RewindChoice {
@@ -13538,128 +14391,268 @@ struct RewindChoice {
     index: usize,
     /// Its text, as sent.
     text: String,
-    /// What to do with the draft.
-    action: RewindAction,
-    /// The turn to restore the files to before, when they go back too.
+    /// What to do with the draft, when the conversation goes back.
+    conversation: Option<RewindAction>,
+    /// The turn to restore the files to before, when they go back.
     files_turn: Option<u64>,
+    asked: RestoreAsked,
 }
 
-/// The action and whether the files go back too, for a row of the actions.
-const fn rewind_action(with_files_offered: bool, picked: usize) -> (RewindAction, bool) {
-    match (with_files_offered, picked) {
-        (_, 0) => (RewindAction::Edit, false),
-        (true, 1) => (RewindAction::Edit, true),
-        (false, _) | (true, 2) => (RewindAction::Fork, false),
-        (true, _) => (RewindAction::Fork, true),
+/// What `/rewind` was told to do.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct RewindAsk {
+    /// The message, counted back from the newest, which is 1.
+    back: usize,
+    conversation: bool,
+    files: bool,
+    confirmed: bool,
+}
+
+/// Reads the arguments of `/rewind`; `None` when there are none.
+fn parse_rewind(arguments: &str) -> std::result::Result<Option<RewindAsk>, String> {
+    let mut words: Vec<&str> = arguments.split_whitespace().collect();
+    if words.is_empty() {
+        return Ok(None);
+    }
+    let confirmed = words.last() == Some(&"confirm") && words.pop().is_some();
+    let (back, (conversation, files)) = match words.as_slice() {
+        [back] | [back, "conversation"] => (back, (true, false)),
+        [back, "files"] => (back, (false, true)),
+        [back, "both"] => (back, (true, true)),
+        _ => return Err(REWIND_USAGE.to_owned()),
+    };
+    match back.parse::<usize>() {
+        Ok(back) if back > 0 => Ok(Some(RewindAsk {
+            back,
+            conversation,
+            files,
+            confirmed,
+        })),
+        _ => Err(REWIND_USAGE.to_owned()),
+    }
+}
+
+/// The turn whose start the files can go back to with `message`, or why not.
+fn rewind_files(
+    host: &SessionHost,
+    message: &session_log::UserMessage,
+) -> std::result::Result<u64, String> {
+    let Some(checkpoints) = &host.checkpoints else {
+        return Err("this session keeps no checkpoints (they need a git repository)".to_owned());
+    };
+    let Some(turn) = message.turn else {
+        return Err(
+            "it was sent while a turn ran, and only the start of a turn is kept".to_owned(),
+        );
+    };
+    // A turn that found the files as the one before left them recorded none.
+    match checkpoints.timeline().before_turn(turn) {
+        Some(before) if before.complete => Ok(turn),
+        Some(_) => Err(crate::checkpoint::incomplete(turn).message().to_owned()),
+        None => Err(no_checkpoint(turn).message().to_owned()),
+    }
+}
+
+/// One row for each message, newest first, saying which changed files.
+fn rewind_rows(host: &SessionHost, messages: &[session_log::UserMessage]) -> Vec<String> {
+    let timeline = host
+        .checkpoints
+        .as_ref()
+        .map(crate::checkpoint::Checkpoints::timeline)
+        .unwrap_or_default();
+    messages
+        .iter()
+        .rev()
+        .map(|message| {
+            let changed = message
+                .turn
+                .is_some_and(|turn| timeline.changed_files(turn));
+            let mark = if changed { " (changed files)" } else { "" };
+            format!("{}{mark}", first_line_cut(&message.text, 60))
+        })
+        .collect()
+}
+
+/// The messages with the numbers `/rewind` takes, for a session without keys.
+fn rewind_list(host: &SessionHost, messages: &[session_log::UserMessage]) -> Vec<String> {
+    let rows = rewind_rows(host, messages);
+    let numbered = rows
+        .iter()
+        .enumerate()
+        .map(|(at, row)| format!("{}. {row}", at.saturating_add(1)));
+    numbered.chain([REWIND_USAGE.to_owned()]).collect()
+}
+
+/// The rewind asked for by number, or `None` after saying why it cannot be.
+fn named_rewind(
+    host: &SessionHost,
+    messages: &[session_log::UserMessage],
+    asked: RewindAsk,
+) -> Option<RewindChoice> {
+    let Some(message) = messages
+        .len()
+        .checked_sub(asked.back)
+        .and_then(|index| messages.get(index))
+    else {
+        host.commit_lines(&[format!(
+            "there is no message {}: this session has {}",
+            asked.back,
+            messages.len()
+        )]);
+        return None;
+    };
+    let files_turn = match rewind_files(host, message) {
+        Ok(turn) => asked.files.then_some(turn),
+        Err(_) if !asked.files => None,
+        Err(why) => {
+            host.commit_lines(&[format!("the files cannot go back to that message: {why}")]);
+            return None;
+        }
+    };
+    Some(RewindChoice {
+        index: message.index,
+        text: message.text.clone(),
+        conversation: asked.conversation.then_some(RewindAction::Edit),
+        files_turn,
+        asked: RestoreAsked::Named {
+            confirmed: asked.confirmed,
+        },
+    })
+}
+
+/// What to do with the conversation and whether the files go back, for a row
+/// of the actions.
+const fn rewind_action(picked: usize) -> (Option<RewindAction>, bool) {
+    match picked {
+        0 => (Some(RewindAction::Edit), false),
+        1 => (Some(RewindAction::Edit), true),
+        2 => (Some(RewindAction::Fork), false),
+        3 => (Some(RewindAction::Fork), true),
+        _ => (None, true),
     }
 }
 
 /// Lists the user messages newest first, then what to do at the chosen one.
 /// Escape at the actions goes back to the messages; Escape there closes.
-/// Returns the message's index in log order, its text, the action and, when
-/// the files go back too, the turn to restore to before.
 fn choose_rewind(
     reader: &mut rune_term::input::KeyReader,
     host: &SessionHost,
     out: &LiveSink,
-    messages: &[(usize, String)],
-    files: &dyn Fn(usize) -> RewindFiles,
+    messages: &[session_log::UserMessage],
 ) -> Result<Option<RewindChoice>> {
-    let newest_first: Vec<&(usize, String)> = messages.iter().rev().collect();
-    let rows: Vec<String> = newest_first
-        .iter()
-        .map(|(_, text)| first_line_cut(text, 60))
-        .collect();
+    let rows = rewind_rows(host, messages);
     loop {
         reader.clear();
-        let Some(chosen) = pick_index(reader, host, out, REWIND_TITLE, &rows)? else {
-            reader.clear();
-            return Ok(None);
-        };
-        let Some(&&(index, ref text)) = newest_first.get(chosen) else {
-            reader.clear();
-            return Ok(None);
-        };
+        let chosen = pick_index(reader, host, out, REWIND_TITLE, &rows)?;
         reader.clear();
-        let restorable = match files(index) {
-            RewindFiles::Restorable(turn) => Some(turn),
-            RewindFiles::Incomplete(turn) => {
-                host.commit_lines(&[format!(
-                    "the files cannot go back with it: {}",
-                    no_checkpoint(turn).message()
-                )]);
-                None
+        let Some(message) = chosen.and_then(|chosen| messages.iter().rev().nth(chosen)) else {
+            return Ok(None);
+        };
+        let title = first_line_cut(&message.text, 40);
+        let files = rewind_files(host, message);
+        let picked = match &files {
+            Ok(_) => pick_index(
+                reader,
+                host,
+                out,
+                &title,
+                &REWIND_FILE_ACTIONS.map(str::to_owned),
+            )?,
+            Err(why) => {
+                host.commit_lines(&[format!("the files cannot go back with it: {why}")]);
+                // The rows of the conversation alone are every other one.
+                pick_index(
+                    reader,
+                    host,
+                    out,
+                    &title,
+                    &REWIND_ACTIONS.map(str::to_owned),
+                )?
+                .map(|picked| picked.saturating_mul(2))
             }
-            RewindFiles::Unavailable => None,
         };
-        let actions: Vec<String> = if restorable.is_some() {
-            REWIND_FILE_ACTIONS.map(str::to_owned).to_vec()
-        } else {
-            REWIND_ACTIONS.map(str::to_owned).to_vec()
-        };
-        let title = first_line_cut(text, 40);
-        let Some(picked) = pick_index(reader, host, out, &title, &actions)? else {
+        let Some(picked) = picked else {
             continue;
         };
         reader.clear();
-        let (action, with_files) = rewind_action(restorable.is_some(), picked);
+        let (conversation, with_files) = rewind_action(picked);
         return Ok(Some(RewindChoice {
-            index,
-            text: text.clone(),
-            action,
-            files_turn: restorable.filter(|_| with_files),
+            index: message.index,
+            text: message.text.clone(),
+            conversation,
+            files_turn: files.ok().filter(|_| with_files),
+            asked: RestoreAsked::InMenu,
         }));
     }
 }
 
-/// Shows what restoring the files to before `turn` would change and, when
-/// the user agrees, restores them. Returns whether the rewind goes ahead.
+/// Restores the files to before `turn`. From the menu it first shows what that
+/// would change, files changed outside the session named, and asks. `ready` runs
+/// right before a file changes and can still stop it. Returns whether the rewind
+/// goes ahead.
 fn restore_for_rewind(
     reader: &mut rune_term::input::KeyReader,
     host: &SessionHost,
     out: &LiveSink,
     turn: u64,
+    asked: RestoreAsked,
+    ready: &mut dyn FnMut() -> bool,
 ) -> Result<bool> {
-    use crate::checkpoint::RestoreReport;
-    let changes = match host.restore_before_turn(turn, true, false) {
-        Ok(RestoreReport::Done(changes)) => changes,
-        Ok(RestoreReport::OutsideChanges(changes)) => {
-            host.commit_lines(&outside_change_lines(&changes));
-            return Ok(false);
-        }
-        Err(err) => {
-            host.commit_lines(&error_lines(&err));
-            return Ok(false);
+    use crate::checkpoint::{FileChange, RestoreReport};
+    let refused = |lines: &[String]| {
+        host.commit_lines(lines);
+        Ok(false)
+    };
+    let mut force = asked == RestoreAsked::Named { confirmed: true };
+    let changes = loop {
+        match host.restore_before_turn(turn, true, force) {
+            Ok(RestoreReport::Done(changes)) => break changes,
+            Ok(RestoreReport::OutsideChanges(changes)) => {
+                let mut lines = vec![OUTSIDE_CHANGES.to_owned()];
+                lines.extend(changes.iter().map(FileChange::line));
+                if asked != RestoreAsked::InMenu {
+                    lines.push("add confirm to restore anyway; /redo brings them back".to_owned());
+                    return refused(&lines);
+                }
+                host.commit_lines(&lines);
+                force = true;
+            }
+            Err(err) => return refused(&error_lines(&err)),
         }
     };
     if changes.is_empty() {
         host.commit_lines(&["no files changed since that message".to_owned()]);
         return Ok(true);
     }
-    let mut preview = vec![format!("restoring to before turn {turn} would change")];
-    preview.extend(changes.iter().map(crate::checkpoint::FileChange::line));
-    host.commit_lines(&preview);
-    if !confirm_choice(
-        reader,
-        host,
-        out,
-        "restore these files to before that message?",
-    )? {
+    if asked == RestoreAsked::InMenu {
+        let mut preview = vec![format!("going back to before turn {turn} would")];
+        preview.extend(changes.iter().map(|change| change.undo_line(false)));
+        host.commit_lines(&preview);
+        if !confirm_choice(
+            reader,
+            host,
+            out,
+            "restore these files to before that message?",
+        )? {
+            return Ok(false);
+        }
+    }
+    if !ready() {
         return Ok(false);
     }
-    match host.restore_before_turn(turn, false, false) {
-        Ok(RestoreReport::Done(_)) => {
-            host.commit_lines(&[format!("restored the workspace to before turn {turn}")]);
+    match host.restore_before_turn(turn, false, force) {
+        Ok(RestoreReport::Done(changes)) => {
+            let mut lines = vec![format!("restored the workspace to before turn {turn}")];
+            if asked != RestoreAsked::InMenu {
+                lines.extend(changes.iter().map(|change| change.undo_line(true)));
+            }
+            host.commit_lines(&lines);
             Ok(true)
         }
         Ok(RestoreReport::OutsideChanges(changes)) => {
-            host.commit_lines(&outside_change_lines(&changes));
-            Ok(false)
+            refused(&outside_change_lines(&changes, false))
         }
-        Err(err) => {
-            host.commit_lines(&error_lines(&err));
-            Ok(false)
-        }
+        Err(err) => refused(&error_lines(&err)),
     }
 }
 
@@ -13820,6 +14813,10 @@ fn adopt_skill_catalog_budget(limits: &mut BudgetSet, context_window: Option<u64
 /// Longest a changing tool call waits for its turn's start snapshot.
 const CHECKPOINT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Longest a command waits for snapshots before it, when undo has to be able to
+/// take it back. After that the user is asked instead.
+const HOLD_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Starts the snapshot worker when checkpoints are on and the workspace is a git work tree.
 ///
 /// A store that cannot be opened is reported once and the session runs without it.
@@ -13847,22 +14844,7 @@ fn start_checkpoints(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .workspace_checkpoint(event)
     });
-    match crate::checkpoint::Shadow::open(paths, workspace) {
-        Ok(Some(shadow)) => (
-            Some(crate::checkpoint::Checkpoints::start(
-                shadow,
-                session.to_owned(),
-                record,
-                notify,
-            )),
-            false,
-        ),
-        Ok(None) => (None, true),
-        Err(error) => {
-            notify(format!("checkpoint failed: {}", error.message()));
-            (None, false)
-        }
-    }
+    crate::checkpoint::open(paths, workspace, session, record, notify)
 }
 
 /// The notice a session without a repository shows the first time a command runs.
@@ -13941,22 +14923,6 @@ fn load_preimages(dir: &Utf8Path) -> LoadedPreimages {
     loaded
 }
 
-fn record_usage(paths: &Paths, model: &str, outcome: &turn::TurnOutcome, cost: Option<u64>) {
-    let mut record = UsageRecord::new(now_ms(), model, HelperKind::Main);
-    record.total_cost = cost.map(rune_net::models_dev::dollars);
-    record.input_tokens = outcome.usage.input_tokens;
-    record.output_tokens = outcome.usage.output_tokens;
-    record.cache_read_tokens = outcome.usage.cache_read_tokens;
-    record.cache_write_tokens = outcome.usage.cache_write_tokens;
-    record.reasoning_tokens = outcome.usage.reasoning_tokens;
-    let ledger = Ledger::from_paths(paths);
-    if let Err(err) = ledger.append(&record) {
-        // Reported on the error stream so a machine consumer reading stdout
-        // still sees a clean conversation.
-        let _ = writeln!(std::io::stderr(), "usage was not recorded: {err}");
-    }
-}
-
 /// A call that is running, as the live region shows it.
 #[derive(Clone, Debug)]
 struct Running {
@@ -13992,6 +14958,8 @@ enum UpdateKind {
     Instructions,
     /// The skill catalog.
     Skills,
+    /// Files that an undo or a rewind put back.
+    Files,
     /// Anything else.
     Other,
 }
@@ -14009,6 +14977,14 @@ impl PendingUpdate {
     fn other(line: String) -> Self {
         Self {
             kind: UpdateKind::Other,
+            path: None,
+            line,
+        }
+    }
+
+    fn files(line: String) -> Self {
+        Self {
+            kind: UpdateKind::Files,
             path: None,
             line,
         }
@@ -14059,6 +15035,8 @@ enum Handled {
     /// Place this text in the composer for review, with the model the next
     /// turn runs on when the command names one.
     Expand { text: String, model: Option<String> },
+    /// Answer this question from the conversation without adding to it.
+    Aside(Option<String>),
     /// Forget every recorded prompt.
     ClearHistory,
     /// Send later turns to this model.
@@ -14073,7 +15051,7 @@ enum Handled {
     /// Copy this conversation into a new session and continue in the copy.
     Fork,
     /// Fork to before an earlier user message, chosen in a picker.
-    Rewind,
+    Rewind(String),
     /// Enter plan mode, optionally with a task for the composer, or leave it.
     Plan(Option<String>),
     /// Show the spend limit, or set it in dollars, or turn it off.
@@ -14094,6 +15072,8 @@ enum Handled {
     UndoPreview,
     /// Put back what the last undo restored.
     Redo,
+    /// Redo although files changed outside the session.
+    RedoConfirm,
     /// Summarize older turns to free the context window.
     Compact,
     /// Show exact summarized and retained record counts without compacting.
@@ -14165,19 +15145,17 @@ struct Totals {
     cache_write_tokens: u64,
     /// Reasoning tokens reported across those requests.
     reasoning_tokens: u64,
-    /// Estimated cost of the turns run since the session started, in
-    /// millionths of a dollar, each priced when it ran. Absent until one is.
-    cost: Option<u64>,
-    /// The share of these totals each helper accounts for, by its label.
-    helpers: BTreeMap<&'static str, HelperTotals>,
     /// The main requests of this session, by the model that served them.
     by_model: BTreeMap<String, ModelTotals>,
     /// The helper requests of this session, by model and helper label.
     helper_models: BTreeMap<String, ModelTotals>,
+    /// Requests made before the session was resumed. The log keeps their tokens
+    /// but not their model, so they can never be priced.
+    earlier: u64,
 }
 
 /// What one model has used in a session.
-#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
 struct ModelTotals {
     /// Requests made.
     requests: u64,
@@ -14189,13 +15167,19 @@ struct ModelTotals {
     output: u64,
     /// Reasoning tokens reported.
     reasoning: u64,
-    /// Estimated cost in millionths of a dollar. Absent until a request is priced.
-    cost: Option<u64>,
+    /// What those requests cost.
+    tally: Tally,
 }
 
 impl ModelTotals {
     /// Adds one request.
-    fn add(&mut self, usage: &rune_net::stream::Usage, cost: Option<u64>) {
+    fn add(
+        &mut self,
+        provider: &str,
+        model: &str,
+        usage: &rune_net::stream::Usage,
+        cost: Option<u64>,
+    ) {
         self.requests = self.requests.saturating_add(1);
         self.input = self.input.saturating_add(usage.input_tokens.unwrap_or(0));
         self.cached = self
@@ -14205,27 +15189,8 @@ impl ModelTotals {
         self.reasoning = self
             .reasoning
             .saturating_add(usage.reasoning_tokens.unwrap_or(0));
-        if let Some(cost) = cost {
-            self.cost = Some(self.cost.unwrap_or(0).saturating_add(cost));
-        }
+        self.tally.add(provider, model, usage, cost);
     }
-}
-
-/// What one kind of helper request has used in a session.
-#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
-struct HelperTotals {
-    /// Requests made.
-    requests: u64,
-    /// Input tokens reported across those requests.
-    input_tokens: u64,
-    /// Output tokens reported across those requests.
-    output_tokens: u64,
-    /// Prompt-cache reads reported across those requests.
-    cache_read_tokens: u64,
-    /// Prompt-cache writes reported across those requests.
-    cache_write_tokens: u64,
-    /// Estimated cost in millionths of a dollar. Absent until a request is priced.
-    cost: Option<u64>,
 }
 
 impl Totals {
@@ -14269,58 +15234,60 @@ impl Totals {
                 _ => {}
             }
         }
+        let requests = u64::try_from(requests.len()).unwrap_or(u64::MAX);
         Self {
-            requests: u64::try_from(requests.len()).unwrap_or(u64::MAX),
+            requests,
+            earlier: requests,
             input_tokens: state.usage.input_tokens,
             output_tokens: state.usage.output_tokens,
             ..Self::default()
         }
     }
 
-    /// Adds one main request to the row of the model that served it.
-    fn record_model(&mut self, model: &str, usage: &rune_net::stream::Usage, cost: Option<u64>) {
+    /// Returns what the session has cost, as far as it is known.
+    fn cost(&self) -> Cost {
+        let earlier = Cost {
+            known: None,
+            unpriced: self.earlier,
+            covered: 0,
+        };
         self.by_model
-            .entry(model.to_owned())
-            .or_default()
-            .add(usage, cost);
+            .values()
+            .chain(self.helper_models.values())
+            .fold(earlier, |cost, row| cost.plus(row.tally.cost()))
     }
 
-    /// Adds one helper request to the session's totals and to its own label.
-    fn record_helper(
+    /// Prices the requests that were made before their price was known.
+    fn settle(&mut self, prices: &crate::spend::PriceBook) {
+        for row in self
+            .by_model
+            .values_mut()
+            .chain(self.helper_models.values_mut())
+        {
+            row.tally
+                .settle(|provider, model, usage, at| prices.cost(provider, model, usage, at));
+        }
+    }
+
+    /// Adds one turn's usage, or one helper's under its label, to the totals and
+    /// to the row of the model that served it.
+    ///
+    /// A provider that reports no count leaves that field as it was rather than
+    /// adding zero, so an absent figure does not look like a measured zero.
+    fn record(
         &mut self,
-        label: &'static str,
+        label: Option<&'static str>,
+        provider: &str,
         model: &str,
         usage: &rune_net::stream::Usage,
         cost: Option<u64>,
     ) {
-        fn add(total: &mut u64, value: Option<u64>) {
-            *total = total.saturating_add(value.unwrap_or(0));
+        match label {
+            Some(label) => self.helper_models.entry(format!("{model} ({label})")),
+            None => self.by_model.entry(model.to_owned()),
         }
-        fn add_cost(total: &mut Option<u64>, cost: u64) {
-            *total = Some(total.unwrap_or(0).saturating_add(cost));
-        }
-        self.helper_models
-            .entry(format!("{model} ({label})"))
-            .or_default()
-            .add(usage, cost);
-        self.record(usage);
-        let helper = self.helpers.entry(label).or_default();
-        helper.requests = helper.requests.saturating_add(1);
-        add(&mut helper.input_tokens, usage.input_tokens);
-        add(&mut helper.output_tokens, usage.output_tokens);
-        add(&mut helper.cache_read_tokens, usage.cache_read_tokens);
-        add(&mut helper.cache_write_tokens, usage.cache_write_tokens);
-        if let Some(cost) = cost {
-            add_cost(&mut helper.cost, cost);
-            add_cost(&mut self.cost, cost);
-        }
-    }
-
-    /// Adds one turn's usage.
-    ///
-    /// A provider that reports no count leaves that field as it was rather than
-    /// adding zero, so an absent figure does not look like a measured zero.
-    fn record(&mut self, usage: &rune_net::stream::Usage) {
+        .or_default()
+        .add(provider, model, usage, cost);
         self.requests = self.requests.saturating_add(1);
         if let Some(value) = usage.input_tokens {
             self.input_tokens = self.input_tokens.saturating_add(value);
@@ -14467,11 +15434,13 @@ struct SessionInfo<'a> {
     totals: Totals,
     /// The spend at which requests stop, in millionths of a dollar, when set.
     spend_limit: Option<u64>,
+    /// What counts against that limit.
+    counted: Cost,
 }
 
 /// Shown when `/resume` has no terminal to draw a picker on.
 const RESUME_USAGE: &str =
-    "a session picker needs a terminal; use /resume <id> and run `rune sessions` to list ids";
+    "use /resume <id> to open one; `rune sessions --all` lists those of every folder";
 
 /// Formats an error as a note: its message, then its hint.
 fn error_note(err: &RuneError) -> String {
@@ -14508,7 +15477,8 @@ fn open_saved(
 
 /// Makes a saved session the live one: the recorder, history, transcript,
 /// totals, id and context reading all come from it, and approvals given for
-/// the conversation left behind are dropped. Returns its transcript entries
+/// the conversation left behind are dropped. `same_files` says that it goes on
+/// from the files as they are. Returns its transcript entries
 /// and the notice about stored results that could not be attached.
 #[allow(clippy::too_many_arguments)]
 fn adopt_session(
@@ -14520,8 +15490,18 @@ fn adopt_session(
     loaded: Recorder,
     mut resumed: History,
     state: &rune_session::store::SessionState,
+    same_files: bool,
 ) -> Result<(Vec<Entry>, Option<String>)> {
-    *lock_value(recorder) = loaded;
+    host.settle_checkpoints();
+    host.absorb_helper_usage();
+    let next = (key.as_str(), loaded.turn_number());
+    let left = std::mem::replace(&mut *lock_value(recorder), loaded).turn_number();
+    let known = lock_value(&host.spending).open(
+        (&host.session_id_name(), left),
+        &lock_value(&host.totals),
+        next,
+        same_files,
+    );
     resumed.freeze_pins();
     let results = attach_results(&mut resumed, paths, key);
     *history = resumed;
@@ -14532,8 +15512,10 @@ fn adopt_session(
     host.transcript_history_len
         .store(history.len(), std::sync::atomic::Ordering::Relaxed);
     lock_value(&host.transcript).clone_from(&entries);
-    *lock_value(&host.totals) = Totals::from_saved(state);
-    host.set_session_id(key.as_str());
+    *lock_value(&host.totals) = known.unwrap_or_else(|| Totals::from_saved(state));
+    host.follow_session(paths, key, same_files);
+    host.leave_conversation(same_files);
+    host.reopen_prefix(paths, key);
     if let Ok(mut grants) = host.grants.lock() {
         grants.clear();
     }
@@ -14563,8 +15545,13 @@ enum Step {
     Tasks,
     /// Send this message again as a new turn.
     Retry(String),
+    /// The provider refused: offer to send the same request to another model,
+    /// one of another provider first when `elsewhere`.
+    AnotherModel { elsewhere: bool },
     /// Connect a provider, then maybe send the failed message again.
     Connect(Option<String>),
+    /// Go on with this model, named without the list.
+    UseModel(String),
     /// Put back files: undo, undo despite outside changes, or redo.
     Restore(RestoreAsk),
 }
@@ -14604,14 +15591,6 @@ impl ReasoningMode {
             Self::Full => "full",
         }
     }
-}
-
-/// Which restore a slash command asked for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RestoreAsk {
-    Undo,
-    UndoConfirm,
-    Redo,
 }
 
 /// Handles a slash command.
@@ -14658,7 +15637,7 @@ fn handle_command<W: std::io::Write>(
             (!arguments.trim().is_empty()).then(|| arguments.trim().to_owned()),
         )),
         "fork" => Ok(Handled::Fork),
-        "rewind" => Ok(Handled::Rewind),
+        "rewind" => Ok(Handled::Rewind(arguments.trim().to_owned())),
         "permissions" => Ok(Handled::Permissions(
             (!arguments.trim().is_empty()).then(|| arguments.trim().to_owned()),
         )),
@@ -14670,6 +15649,9 @@ fn handle_command<W: std::io::Write>(
         )),
         "compact" if arguments.trim() == "preview" => Ok(Handled::CompactPreview),
         "compact" => Ok(Handled::Compact),
+        "btw" => Ok(Handled::Aside(
+            (!arguments.trim().is_empty()).then(|| arguments.trim().to_owned()),
+        )),
         "reload" => Ok(Handled::Reload),
         "context" => Ok(Handled::Context),
         "theme" => Ok(Handled::Theme(
@@ -14703,6 +15685,7 @@ fn handle_command<W: std::io::Write>(
         "undo" if arguments.trim() == "preview" => Ok(Handled::UndoPreview),
         "undo" if arguments.trim() == "confirm" => Ok(Handled::UndoConfirm),
         "undo" => Ok(Handled::Undo),
+        "redo" if arguments.trim() == "confirm" => Ok(Handled::RedoConfirm),
         "redo" => Ok(Handled::Redo),
         "resume" => {
             let id = arguments.trim();
@@ -15732,6 +16715,15 @@ fn result_summary(name: &str, output: &ToolOutput, ascii: bool) -> String {
                         .unwrap_or_else(|| detail.to_owned())
                 },
             ),
+        // What a child changed comes before what it says.
+        "subagent" if output.changes.is_some() => {
+            let files = output.changes.as_ref().map_or(0, |done| done.files.len());
+            format!(
+                "{} changed, {}",
+                plural(files, "file"),
+                shorten(headline, 48, ascii)
+            )
+        }
         _ => shorten(headline, 64, ascii),
     }
 }
@@ -15816,7 +16808,8 @@ fn summary_segments(
     }
     let mut changed: Vec<String> = Vec::new();
     let (mut added, mut removed) = (0usize, 0usize);
-    for call in &executed {
+    // A command that was stopped may have changed files before it was.
+    for call in &outcome.calls {
         let paths = rune_agent::verify::changed_paths(call);
         if paths.is_empty() {
             continue;
@@ -15825,6 +16818,10 @@ fn summary_segments(
             if !changed.contains(&path) {
                 changed.push(path);
             }
+        }
+        // What a command prints says nothing about the lines it changed.
+        if call.output.changes.is_some() {
+            continue;
         }
         let (plus, minus) = changed_line_counts(&call.output.text);
         added = added.saturating_add(plus);
@@ -15861,14 +16858,6 @@ fn summary_segments(
             ),
             None,
         );
-    }
-    match outcome.verification {
-        turn::Verification::NotApplicable => {}
-        turn::Verification::Verified => push!(3, "verified".to_owned(), None),
-        turn::Verification::Partial => push!(3, "partial check".to_owned(), Some(Slot::Warning)),
-        turn::Verification::Checked => push!(3, "checked".to_owned(), None),
-        turn::Verification::Failed => push!(3, "check failed".to_owned(), Some(Slot::Error)),
-        turn::Verification::Unverified => push!(3, "unverified".to_owned(), Some(Slot::Warning)),
     }
     if let Some(judge) = &outcome.judge {
         push!(4, format!("judge {}", judge.rounds), None);
@@ -16170,7 +17159,7 @@ fn report_failed_turn(
             err.message().to_owned(),
             err.hint().map(str::to_owned),
         ));
-        let recovery = recovery(err, provider);
+        let recovery = go_on::recovery_here(host, err, provider);
         // A line-mode session has no empty prompt for Enter to retry from.
         if host.accessible && recovery == Recovery::Retry {
             Some("/retry sends the message again".to_owned())
@@ -16212,19 +17201,36 @@ enum Recovery {
     Retry,
     /// The credential was refused; `/connect` replaces it.
     Connect(String),
+    /// The credential was accepted and what it asked for was not allowed.
+    Account(String),
     /// The endpoint does not serve the model.
     Model,
     /// The conversation is too long for the model.
     Compact,
+    /// The provider declined; another model may not.
+    Refused,
+    /// A limit of the account is reached; another provider may go on.
+    Limit {
+        provider: String,
+        others: Vec<String>,
+    },
     /// Nothing in particular.
     None,
 }
 
 /// Chooses the recovery a failure offers from its error code.
 fn recovery(err: &RuneError, provider: &str) -> Recovery {
+    if rune_net::error::is_refusal(err) {
+        return Recovery::Refused;
+    }
     match err.code() {
+        ErrorCode::AuthenticationRequired
+            if err.detail().observed.as_deref() == Some("http 403") =>
+        {
+            Recovery::Account(provider.to_owned())
+        }
         ErrorCode::AuthenticationRequired => Recovery::Connect(provider.to_owned()),
-        ErrorCode::NotFound if err.message().starts_with("the endpoint returned HTTP 404") => {
+        ErrorCode::NotFound if err.message().starts_with("the endpoint returned HTTP ") => {
             Recovery::Model
         }
         ErrorCode::TooLarge => Recovery::Compact,
@@ -16242,8 +17248,17 @@ fn recovery(err: &RuneError, provider: &str) -> Recovery {
 fn recovery_row(recovery: &Recovery, model: &str) -> Option<String> {
     match recovery {
         Recovery::Retry => Some("enter retries   esc dismisses".to_owned()),
+        Recovery::Connect(provider) if crate::chatgpt::signs_in(provider) => {
+            Some("/connect chatgpt signs in again; enter sends the message again".to_owned())
+        }
+        Recovery::Account(provider) if crate::chatgpt::signs_in(provider) => {
+            Some("/model picks a model of another provider; /connect adds one".to_owned())
+        }
         Recovery::Connect(provider) => Some(format!(
             "{provider} refused the credential; /connect stores a new key"
+        )),
+        Recovery::Account(provider) => Some(format!(
+            "{provider} did not allow this; /connect uses another key"
         )),
         Recovery::Model => Some(format!(
             "the endpoint does not serve {model}; /model picks another"
@@ -16252,6 +17267,10 @@ fn recovery_row(recovery: &Recovery, model: &str) -> Option<String> {
             "the conversation is too long for this model; /compact summarises it, /new starts fresh"
                 .to_owned(),
         ),
+        Recovery::Refused => {
+            Some("/model picks another model; enter sends it the same message".to_owned())
+        }
+        Recovery::Limit { provider, others } => Some(go_on::limit_row(provider, others)),
         Recovery::None => None,
     }
 }
@@ -16382,7 +17401,21 @@ pub fn prepare(
     crate::provider_setup::validate_controls(settings)?;
 
     let endpoint = crate::provider_setup::configured_endpoint(settings, paths)?;
+    let mut settings = settings.clone();
+    let left_behind = crate::connections::keep_served_helpers(&mut settings, paths, false);
+    let mut config = assemble(&settings, paths, workspace, resume, endpoint)?;
+    config.command_tool_notices.extend(left_behind);
+    Ok(config)
+}
 
+/// Builds the tools, rules and catalog a session runs with around an endpoint.
+fn assemble(
+    settings: &Settings,
+    paths: &Paths,
+    workspace: &Utf8Path,
+    resume: Option<SessionId>,
+    endpoint: Endpoint,
+) -> Result<SessionConfig> {
     let dialect = crate::provider_setup::dialect_for(&settings.provider);
 
     let questions = Arc::new(TerminalQuestions::default());
@@ -16397,7 +17430,7 @@ pub fn prepare(
         paths,
         workspace,
         &rules,
-        &questions,
+        questions.clone(),
         &helper_usage,
         &mut command_tools,
     )?;
@@ -16406,6 +17439,7 @@ pub fn prepare(
         command_tool_notices: command_tools.notices(),
         helper_usage,
         accessible: false,
+        first_prompt: None,
         settings: settings.clone(),
         paths: paths.clone(),
         resume,
@@ -16421,6 +17455,9 @@ pub fn prepare(
         // rather than to nothing.
         rules,
         questions,
+        connected: true,
+        problem: None,
+        reload: None,
     })
 }
 
@@ -16446,7 +17483,7 @@ pub fn advertised_tools(
         paths,
         workspace,
         &rules,
-        &questions,
+        questions.clone(),
         &helper_usage,
         &mut crate::command_tools::load(settings, paths, workspace),
     )?;
@@ -16454,12 +17491,12 @@ pub fn advertised_tools(
 }
 
 /// Builds the tool registry an interactive session advertises.
-fn session_registry(
+pub(crate) fn session_registry(
     settings: &Settings,
     paths: &Paths,
     workspace: &Utf8Path,
     rules: &RuleSet,
-    questions: &Arc<TerminalQuestions>,
+    questions: Arc<dyn Answerer>,
     helper_usage: &crate::helper_usage::HelperUsage,
     command_tools: &mut crate::command_tools::Loaded,
 ) -> Result<(
@@ -16478,8 +17515,8 @@ fn session_registry(
         &rune_tools::workspace::FileLimits::from_budget(&settings.limits),
         &settings.limits,
         &paths.managed_skills_dir(),
-        crate::web_client::backends(settings),
-        questions.clone(),
+        crate::web_client::backends(settings, paths),
+        questions,
         Arc::clone(&catalog),
         crate::vision_client::backend(settings, paths, Some(helper_usage.clone()))?,
     )?;
@@ -16586,15 +17623,15 @@ mod tests {
         });
         host.context = ExecutionContext::new(workspace);
         host.permission_settings.experiments.overlay = rune_core::experiment::OverlaySwitch::On;
-        host.set_model("deepseek-chat", None, None, None);
+        host.set_model("deepseek-chat", None, None);
         host.rebuild_prefix();
         let first = host.instructions();
         assert!(first.contains("Never write a tool call as text"), "{first}");
 
-        host.set_model("deepseek-reasoner", None, None, None);
+        host.set_model("deepseek-reasoner", None, None);
         assert_eq!(host.instructions(), first);
 
-        host.set_model("claude-sonnet-5-5", None, None, None);
+        host.set_model("claude-sonnet-5-5", None, None);
         let switched = host.instructions();
         let stable = &switched[..host.stable_instructions_len()];
         assert!(
@@ -16607,8 +17644,8 @@ mod tests {
         let mut quiet = test_host();
         quiet.usage_paths = host.usage_paths.clone();
         quiet.instructions = Mutex::new("Kept prefix".to_owned());
-        quiet.set_model("deepseek-chat", None, None, None);
-        quiet.set_model("claude-sonnet-5-5", None, None, None);
+        quiet.set_model("deepseek-chat", None, None);
+        quiet.set_model("claude-sonnet-5-5", None, None);
         assert_eq!(quiet.instructions(), "Kept prefix");
     }
 
@@ -17005,7 +18042,8 @@ mod tests {
         std::fs::create_dir_all(base.join("config")).expect("config");
         std::fs::write(workspace.join("AGENTS.md"), rules).expect("rules");
         let host = test_host();
-        *lock_value(&host.watched) = context_watch::Watched::of(&workspace, &base.join("config"));
+        *lock_value(&host.watched) =
+            context_watch::Watched::of(&workspace, &base.join("config"), true);
         (root, workspace, host)
     }
 
@@ -17069,6 +18107,7 @@ mod tests {
         let outcome = turn::TurnOutcome {
             stop_reason: StopReason::Completed,
             text: String::new(),
+            answer: String::new(),
             narration: Vec::new(),
             reasoning: String::new(),
             usage: rune_net::stream::Usage::default(),
@@ -18325,6 +19364,7 @@ mod tests {
             judge: None,
             stop_reason: StopReason::Completed,
             text: text.to_owned(),
+            answer: String::new(),
             narration: Vec::new(),
             reasoning: String::new(),
             usage: rune_net::stream::Usage::default(),
@@ -19055,12 +20095,46 @@ mod tests {
 
     #[test]
     fn rewind_actions_pair_conversation_and_files() {
-        assert_eq!(rewind_action(false, 0), (RewindAction::Edit, false));
-        assert_eq!(rewind_action(false, 1), (RewindAction::Fork, false));
-        assert_eq!(rewind_action(true, 0), (RewindAction::Edit, false));
-        assert_eq!(rewind_action(true, 1), (RewindAction::Edit, true));
-        assert_eq!(rewind_action(true, 2), (RewindAction::Fork, false));
-        assert_eq!(rewind_action(true, 3), (RewindAction::Fork, true));
+        use RewindAction::{Edit, Fork};
+        let actions: Vec<_> = (0..REWIND_FILE_ACTIONS.len()).map(rewind_action).collect();
+        assert_eq!(
+            actions,
+            [
+                (Some(Edit), false),
+                (Some(Edit), true),
+                (Some(Fork), false),
+                (Some(Fork), true),
+                (None, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn rewind_arguments_name_a_message_and_what_goes_back() {
+        let ask = |back, conversation, files, confirmed| {
+            Ok(Some(RewindAsk {
+                back,
+                conversation,
+                files,
+                confirmed,
+            }))
+        };
+        assert_eq!(parse_rewind("  "), Ok(None));
+        assert_eq!(parse_rewind("2"), ask(2, true, false, false));
+        assert_eq!(parse_rewind("1 conversation"), ask(1, true, false, false));
+        assert_eq!(parse_rewind("3 files"), ask(3, false, true, false));
+        assert_eq!(parse_rewind("3 both confirm"), ask(3, true, true, true));
+        for wrong in [
+            "0",
+            "-1",
+            "two",
+            "confirm",
+            "1 code",
+            "1 files now",
+            "files 1",
+        ] {
+            assert_eq!(parse_rewind(wrong), Err(REWIND_USAGE.to_owned()), "{wrong}");
+        }
     }
 
     #[test]
@@ -19225,7 +20299,9 @@ mod tests {
             );
             let capture = stdout
                 .lines()
-                .find_map(|line| line.strip_prefix("R059_CAPTURE:"))
+                // With one test thread the test's own name begins the line.
+                .find_map(|line| line.split_once("R059_CAPTURE:"))
+                .map(|(_, capture)| capture)
                 .expect("renderer capture");
             let bytes: Vec<u8> = serde_json::from_str(capture).expect("frame bytes");
             let mut grid = rune_term::Grid::new(80, 24).expect("grid");
@@ -19557,7 +20633,7 @@ mod tests {
             plain_rows(&host.pinned_plan(80)),
             ["[~] step 1", "[ ] step 2"]
         );
-        lock_value(&host.queued).push_back("later".to_owned());
+        lock_value(&host.queued).push_back("later".to_owned().into());
         let rows = plain_rows(&host.status_rows(None));
         let plan = rows
             .iter()
@@ -19626,12 +20702,45 @@ mod tests {
         assert_eq!(task_age(std::time::Duration::from_secs(3725)), "1h02m");
     }
 
+    /// Input that has ended, counting how often it is asked.
+    struct EndedInput(usize);
+
+    impl InputSource for EndedInput {
+        fn next_line(&mut self) -> Result<Option<String>> {
+            Ok(None)
+        }
+
+        fn poll_line(&mut self, _timeout: std::time::Duration) -> Result<rune_term::shell::Polled> {
+            self.0 = self.0.saturating_add(1);
+            Ok(rune_term::shell::Polled::End)
+        }
+    }
+
+    #[test]
+    fn a_turn_without_input_does_not_keep_asking_for_it() {
+        let host = test_host();
+        let mut input = EndedInput(0);
+        let started = std::time::Instant::now();
+        let steered = run_accessible(&mut History::new(), &host, &mut input, |_| {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            Ok(())
+        });
+        steered.outcome.expect("the work ended");
+        let most = started
+            .elapsed()
+            .as_millis()
+            .checked_div(rune_term::shell::POLL_INTERVAL.as_millis())
+            .and_then(|polls| usize::try_from(polls).ok())
+            .expect("a count");
+        assert!(input.0 <= most.saturating_add(1), "{} of {most}", input.0);
+    }
+
     #[test]
     fn lane_rows_cap_at_three_with_a_remainder() {
         let host = test_host();
         assert!(host.lane_rows(100).is_empty());
         lock_value(&host.pending_steer).push("a".to_owned());
-        lock_value(&host.queued).extend(["b".to_owned(), "c".to_owned(), "d".to_owned()]);
+        lock_value(&host.queued).extend(["b", "c", "d"].map(|text| text.to_owned().into()));
         assert_eq!(
             plain_rows(&host.lane_rows(100)),
             ["steering: a", "queued 1: b", "queued 2: c", "and 1 more"]
@@ -19641,7 +20750,7 @@ mod tests {
     #[test]
     fn lane_rows_cut_at_sixty_characters() {
         let mut host = test_host();
-        lock_value(&host.queued).extend(["x".repeat(70), "one\ntwo".to_owned()]);
+        lock_value(&host.queued).extend(["x".repeat(70), "one\ntwo".to_owned()].map(Into::into));
         let long = format!("queued 1: {}\u{2026}", "x".repeat(60));
         assert_eq!(
             plain_rows(&host.lane_rows(100)),
@@ -19662,7 +20771,7 @@ mod tests {
         let hints = transcript::sanitize(&host.status_line_in(200, Some(UiState::Running)));
         assert!(hints.contains("enter steer   tab queue"), "{hints}");
         assert!(!hints.contains("alt-up edit queued"), "{hints}");
-        lock_value(&host.queued).push_back("later".to_owned());
+        lock_value(&host.queued).push_back("later".to_owned().into());
         let hints = transcript::sanitize(&host.status_line_in(200, Some(UiState::Running)));
         assert!(hints.contains("tab queue   alt-up edit queued"), "{hints}");
         assert!(hints.contains("queued 1"), "{hints}");
@@ -19671,7 +20780,7 @@ mod tests {
     #[test]
     fn an_interrupted_turn_returns_steering_and_the_queue_to_the_draft() {
         let host = test_host();
-        lock_value(&host.queued).extend(["x".to_owned(), "y".to_owned()]);
+        lock_value(&host.queued).extend(["x", "y"].map(|text| text.to_owned().into()));
         let bytes = Arc::new(Mutex::new(Vec::new()));
         let mut sink = LockedSink {
             stream: Arc::new(Mutex::new(SharedSink(Arc::clone(&bytes)))),
@@ -19698,9 +20807,38 @@ mod tests {
     }
 
     #[test]
+    fn a_queued_image_is_attached_again_when_its_message_returns_to_the_draft() {
+        let host = test_host();
+        let mut reader = rune_term::input::KeyReader::line_mode();
+        let queue = |reader: &mut rune_term::input::KeyReader, name: &str| {
+            reader.type_ahead("look at");
+            reader.attach_image(name.into(), 2048);
+            reader.type_ahead(" closely");
+            let message = Queued::of(reader, lane_text(reader));
+            assert_eq!(message.text, "look at [image #1] closely");
+            assert_eq!(message.files(), [std::path::PathBuf::from(name)]);
+            lock_value(&host.queued).push_back(message);
+            reader.clear();
+        };
+        queue(&mut reader, "one.png");
+        queue(&mut reader, "two.png");
+        reader.type_ahead("typing");
+        let mut sink = LockedSink {
+            stream: Arc::new(Mutex::new(SharedSink(Arc::default()))),
+        };
+        close_turn(&host, &mut sink, &mut reader, &[], None, &[], true).expect("closed");
+        assert_eq!(
+            reader.expanded_line(),
+            "look at [image #1] closely\n\nlook at [image #2] closely\n\ntyping"
+        );
+        let files: Vec<_> = reader.images().into_iter().map(|image| image.0).collect();
+        assert_eq!(files, ["one.png", "two.png"].map(std::path::PathBuf::from));
+    }
+
+    #[test]
     fn a_finished_turn_keeps_the_queue_and_restores_steering_with_blank_lines() {
         let host = test_host();
-        lock_value(&host.queued).push_back("next".to_owned());
+        lock_value(&host.queued).push_back("next".to_owned().into());
         let bytes = Arc::new(Mutex::new(Vec::new()));
         let mut sink = LockedSink {
             stream: Arc::new(Mutex::new(SharedSink(Arc::clone(&bytes)))),
@@ -19974,17 +21112,19 @@ mod tests {
 
     #[test]
     fn a_reviewer_is_told_the_prompt_and_the_corrections_the_turn_took_in() {
-        /// Holds every action and keeps what the user is said to have written.
-        struct Recording(Arc<Mutex<Vec<Vec<String>>>>);
+        type Told = (Vec<String>, Vec<String>);
+        /// Holds every action and keeps what the user is said to have written, in
+        /// earlier turns and in this one.
+        struct Recording(Arc<Mutex<Vec<Told>>>);
         impl Reviewer for Recording {
             fn review(&self, request: &ReviewRequest) -> ReviewOutcome {
-                self.0.lock().expect("lock").push(
-                    request
-                        .user_messages
-                        .iter()
-                        .map(|message| message.head.clone())
-                        .collect(),
-                );
+                let heads = |messages: &[rune_policy::review::Shown]| {
+                    messages.iter().map(|text| text.head.clone()).collect()
+                };
+                self.0.lock().expect("lock").push((
+                    heads(&request.earlier_messages),
+                    heads(&request.user_messages),
+                ));
                 ReviewOutcome::Invalid
             }
         }
@@ -20010,9 +21150,25 @@ mod tests {
         host.decide("shell", Some("touch b"));
         host.review.begin_turn("second");
         host.decide("shell", Some("touch c"));
+        // What was written in one conversation says nothing about the next.
+        let home = tempfile::tempdir().expect("home");
+        let root = Utf8PathBuf::from_path_buf(home.path().to_owned()).expect("UTF-8");
+        let paths = Paths::resolve(Some(root.as_str()), None, None, None, None);
+        host.follow_session(&paths, &SessionId::generate(), true);
+        host.review.begin_turn("third");
+        host.decide("shell", Some("touch d"));
+        let told = |earlier: &[&str], now: &[&str]| -> Told {
+            let owned = |texts: &[&str]| texts.iter().map(|text| (*text).to_owned()).collect();
+            (owned(earlier), owned(now))
+        };
         assert_eq!(
             *seen.lock().expect("lock"),
-            [vec!["first"], vec!["first", "taken in"], vec!["second"]]
+            [
+                told(&[], &["first"]),
+                told(&[], &["first", "taken in"]),
+                told(&["first", "taken in"], &["second"]),
+                told(&[], &["third"]),
+            ]
         );
     }
 
@@ -20177,6 +21333,105 @@ mod tests {
                 assert_eq!(second.0, Outcome::Deny);
             });
         }
+    }
+
+    #[test]
+    fn leaving_the_sandbox_is_asked_every_time_in_every_mode() {
+        for mode in [
+            PermissionMode::Ask,
+            PermissionMode::Auto,
+            PermissionMode::FullAccess,
+        ] {
+            let mut host = host_with_reviewer(ReviewOutcome::Clear {
+                reviewed_action: "touch x".to_owned(),
+            });
+            *host.mode.get_mut().expect("mode") = mode;
+            for tool in ["*", "shell", rune_tools::shell::OUTSIDE_SANDBOX] {
+                host.rules
+                    .get_mut()
+                    .expect("rules")
+                    .push(rune_policy::rules::Rule::allow(
+                        tool,
+                        "*",
+                        rune_policy::decision::Layer::User,
+                    ));
+            }
+            let arguments = serde_json::json!({ "cwd": "sub" });
+            let ask = || host.decide_outside_sandbox(Some("touch x"), &arguments);
+            // Nobody to ask leaves it open, which the loop does not run.
+            assert_eq!(ask().0, Outcome::Ask, "{mode}");
+            let (requests, pending) = mpsc::channel();
+            *host.approval_requests.lock().expect("lock") = Some(requests);
+            std::thread::scope(|scope| {
+                let worker = scope.spawn(|| (ask(), ask()));
+                for answer in [ApprovalOutcome::RunOnce, ApprovalOutcome::Deny] {
+                    let request = pending
+                        .recv_timeout(std::time::Duration::from_secs(20))
+                        .expect("a question for each command");
+                    assert!(!request.rememberable && request.project_pattern.is_none());
+                    let shown = approval_lines(&request, 200).join("\n");
+                    for part in [
+                        "run this command outside the sandbox?",
+                        "shell wants to run:",
+                        "touch x",
+                        "in sub",
+                        "delete any file of yours",
+                    ] {
+                        assert!(shown.contains(part), "{shown}");
+                    }
+                    request.answer.send(answer.into()).expect("answer");
+                }
+                let (first, second) = worker.join().expect("worker");
+                assert_eq!(first.0, Outcome::Allow);
+                assert_eq!(second.0, Outcome::Deny);
+            });
+        }
+    }
+
+    #[test]
+    fn a_refused_host_is_the_users_question_in_every_mode() {
+        use rune_tools::hosts::HostAnswer;
+        for mode in [PermissionMode::Auto, PermissionMode::FullAccess] {
+            let mut host = host_with_reviewer(ReviewOutcome::Clear {
+                reviewed_action: "a.test:443".to_owned(),
+            });
+            *host.mode.get_mut().expect("mode") = mode;
+            host.permission_settings.project_network_hosts = vec!["a.test".to_owned()];
+            // Nobody to ask is no answer, so a later question is still put.
+            assert_eq!(host.ask_about_host("a.test:443"), HostAnswer::Unanswered);
+            let (requests, pending) = mpsc::channel();
+            *host.approval_requests.lock().expect("lock") = Some(requests);
+            for (answer, expected) in [
+                (ApprovalOutcome::Deny, HostAnswer::No),
+                (ApprovalOutcome::RunOnce, HostAnswer::Once),
+                (ApprovalOutcome::RememberForSession, HostAnswer::Session),
+            ] {
+                std::thread::scope(|scope| {
+                    let worker = scope.spawn(|| host.ask_about_host("a.test:443"));
+                    let request = pending
+                        .recv_timeout(std::time::Duration::from_secs(20))
+                        .expect("a question");
+                    // Once or for the session: no rule is offered.
+                    assert!(request.rememberable && request.project_pattern.is_none());
+                    let shown = approval_lines(&request, 300).join("\n");
+                    for part in [
+                        "let the command reach this host?",
+                        "a.test:443",
+                        "which this project's .rune.toml names",
+                        "it runs again if you allow it",
+                    ] {
+                        assert!(shown.contains(part), "{shown}");
+                    }
+                    request.answer.send(answer.into()).expect("answer");
+                    assert_eq!(worker.join().expect("worker"), expected, "{mode}");
+                });
+            }
+        }
+        let host = test_host();
+        assert_eq!(
+            crate::sandbox::project_asks_for(&host.permission_settings, "a.test:443"),
+            ""
+        );
     }
 
     #[test]
@@ -20672,6 +21927,14 @@ mod tests {
         assert_eq!(
             recovery(&error(ErrorCode::AuthenticationRequired, "401"), "openai"),
             Recovery::Connect("openai".to_owned())
+        );
+        // A 403 is about the account, so a new key is not the first thing to try.
+        assert_eq!(
+            recovery(
+                &error(ErrorCode::AuthenticationRequired, "403").with_observed("http 403"),
+                "openai"
+            ),
+            Recovery::Account("openai".to_owned())
         );
         assert_eq!(
             recovery(
@@ -21641,7 +22904,7 @@ mod tests {
     fn switching_the_model_changes_what_the_session_sends() {
         let host = test_host();
         assert_eq!(host.model(), "test");
-        host.set_model("other/model", None, None, None);
+        host.set_model("other/model", None, None);
         assert_eq!(host.model(), "other/model");
     }
 
@@ -21705,20 +22968,20 @@ mod tests {
         let before = host
             .context_limit
             .load(std::sync::atomic::Ordering::Relaxed);
-        host.set_model("small", None, None, None);
+        host.set_model("small", None, None);
         assert_eq!(
             host.context_limit
                 .load(std::sync::atomic::Ordering::Relaxed),
             before
         );
-        host.set_model("large", Some(1_000_000), None, None);
+        host.set_model("large", Some(1_000_000), None);
         assert_eq!(
             host.context_limit
                 .load(std::sync::atomic::Ordering::Relaxed),
             1_000_000
         );
         // A zero means nothing is known, not a window of nothing.
-        host.set_model("zero", Some(0), None, None);
+        host.set_model("zero", Some(0), None);
         assert_eq!(
             host.context_limit
                 .load(std::sync::atomic::Ordering::Relaxed),
@@ -21729,7 +22992,7 @@ mod tests {
     #[test]
     fn the_status_command_names_the_model_in_effect() {
         let host = test_host();
-        host.set_model("picked/model", None, None, None);
+        host.set_model("picked/model", None, None);
         let info = host.info("chat_completions", "https://example.invalid/v1");
         let rendered = render_status(&info);
         assert!(rendered.contains("picked/model"), "{rendered}");
@@ -21947,19 +23210,17 @@ mod tests {
             render_cost(&test_info_with(totals.clone())),
             "no requests have been made in this session yet"
         );
-        totals.record(&rune_net::stream::Usage {
-            input_tokens: Some(1200),
-            output_tokens: Some(450),
-            ..rune_net::stream::Usage::default()
-        });
-        totals.record(&rune_net::stream::Usage {
-            input_tokens: None,
-            output_tokens: Some(50),
-            ..rune_net::stream::Usage::default()
-        });
+        for (input_tokens, output_tokens) in [(Some(1200), Some(450)), (None, Some(50))] {
+            let usage = rune_net::stream::Usage {
+                input_tokens,
+                output_tokens,
+                ..rune_net::stream::Usage::default()
+            };
+            totals.record(None, "p", "m", &usage, None);
+        }
         let rendered = render_cost(&test_info_with(totals));
         assert!(
-            rendered.starts_with("spent - this session (2 requests, 1.2k in, 500 out)"),
+            rendered.starts_with("cost unknown this session (2 requests, 1.2k in, 500 out)"),
             "{rendered}"
         );
     }
@@ -22139,7 +23400,8 @@ mod tests {
         host.absorb_helper_usage();
         let rendered = render_cost(&host.info("p", "e"));
         assert!(
-            rendered.starts_with("spent - this session (6 requests, 66 in, 42 out)\nhelpers\n"),
+            rendered
+                .starts_with("cost unknown this session (6 requests, 66 in, 42 out)\nhelpers\n"),
             "{rendered}"
         );
         assert!(
@@ -22151,11 +23413,16 @@ mod tests {
     #[test]
     fn helper_usage_appears_under_its_label_in_cost() {
         let host = test_host();
-        host.record_usage(&rune_net::stream::Usage {
-            input_tokens: Some(1_000),
-            output_tokens: Some(100),
-            ..rune_net::stream::Usage::default()
-        });
+        host.charge(
+            HelperKind::Main,
+            "m",
+            &rune_net::stream::Usage {
+                input_tokens: Some(1_000),
+                output_tokens: Some(100),
+                ..rune_net::stream::Usage::default()
+            },
+            1,
+        );
         let usage = |input, output| rune_net::stream::Usage {
             input_tokens: Some(input),
             output_tokens: Some(output),
@@ -22168,20 +23435,24 @@ mod tests {
         host.helper_usage
             .record(HelperKind::Vision, "eyes", usage(1_500, 90));
         host.absorb_helper_usage();
-        host.context_replaced(&rune_agent::compaction::CompactionReport {
-            kind: rune_agent::compaction::CompactionKind::Checkpoint,
-            pruned_results: 0,
-            removed_turns: 1,
-            remaining_turns: 1,
-            usage: usage(2_000, 400),
-        });
+        host.context_replaced(
+            &rune_agent::compaction::CompactionReport {
+                kind: rune_agent::compaction::CompactionKind::Checkpoint,
+                pruned_results: 0,
+                removed_turns: 1,
+                remaining_turns: 1,
+                usage: usage(2_000, 400),
+            },
+            None,
+        );
         assert_eq!(
             render_cost(&host.info("p", "e")),
-            "spent - this session (5 requests, 5.0k in, 620 out)\n\
+            "cost unknown this session (5 requests, 5.0k in, 620 out)\n  \
+             m   1 req   in 1.0k  cached 0 (0%)  out 100  reasoning 0   cost unknown\n\
              helpers\n  \
-             eyes (image analysis)   1 req   in 1.5k  cached 0 (0%)  out 90  reasoning 0   -\n  \
-             small (permission review)   2 req   in 500  cached 0 (0%)  out 30  reasoning 0   -\n  \
-             test (compaction)   1 req   in 2.0k  cached 0 (0%)  out 400  reasoning 0   -"
+             eyes (image analysis)   1 req   in 1.5k  cached 0 (0%)  out 90  reasoning 0   cost unknown\n  \
+             small (permission review)   2 req   in 500  cached 0 (0%)  out 30  reasoning 0   cost unknown\n  \
+             test (compaction)   1 req   in 2.0k  cached 0 (0%)  out 400  reasoning 0   cost unknown"
         );
         assert!(host.helper_usage.drain().is_empty());
     }
@@ -22194,16 +23465,18 @@ mod tests {
             output_tokens: Some(10),
             ..rune_net::stream::Usage::default()
         };
-        totals.record_helper("image analysis", "m", &usage, Some(1_500_000));
-        totals.record_helper("image analysis", "m", &usage, Some(500_000));
-        totals.record_helper("permission review", "m", &usage, None);
-        assert_eq!(totals.cost, Some(2_000_000));
+        totals.record(Some("image analysis"), "p", "m", &usage, Some(1_500_000));
+        totals.record(Some("image analysis"), "p", "m", &usage, Some(500_000));
+        totals.record(Some("permission review"), "p", "m", &usage, None);
+        let cost = totals.cost();
+        assert_eq!((cost.known, cost.unpriced), (Some(2_000_000), 1));
         assert_eq!(totals.requests, 3);
         let rendered = render_cost(&test_info_with(totals));
         let dollars = rune_net::models_dev::dollars(2_000_000);
         assert!(
             rendered.starts_with(&format!(
-                "spent ${dollars} this session (3 requests, 300 in, 30 out)\n"
+                "spent at least ${dollars} this session (3 requests, 300 in, 30 out)\n\
+                 no price is known for 1 of these requests\n"
             )),
             "{rendered}"
         );
@@ -22215,7 +23488,7 @@ mod tests {
         );
         assert!(
             rendered.ends_with(
-                "  m (permission review)   1 req   in 100  cached 0 (0%)  out 10  reasoning 0   -"
+                "  m (permission review)   1 req   in 100  cached 0 (0%)  out 10  reasoning 0   cost unknown"
             ),
             "{rendered}"
         );
@@ -22316,6 +23589,34 @@ mod tests {
     }
 
     #[test]
+    fn the_status_row_never_shows_an_unknown_or_tiny_cost_as_nothing() {
+        let host = test_host();
+        let usage = rune_net::stream::Usage {
+            input_tokens: Some(10),
+            ..rune_net::stream::Usage::default()
+        };
+        let review = |cost| {
+            lock_value(&host.totals).record(
+                Some("permission review"),
+                "p",
+                "m",
+                &usage,
+                Some(cost),
+            );
+        };
+        review(40);
+        let tiny = host.status_line_in(200, None);
+        assert!(tiny.contains("<$0.0001"), "{tiny}");
+        // The answer has no price yet, so what the reviewer cost is only a part.
+        host.record_child_usage("unpriced", &usage);
+        let part = host.status_line_in(200, None);
+        assert!(!part.contains('$'), "{part}");
+        review(1_960);
+        let part = host.status_line_in(200, None);
+        assert!(part.contains("at least $0.0020"), "{part}");
+    }
+
+    #[test]
     fn cost_lists_each_model_and_helpers() {
         let mut totals = Totals::default();
         let usage = rune_net::stream::Usage {
@@ -22326,18 +23627,17 @@ mod tests {
             ..rune_net::stream::Usage::default()
         };
         for model in ["alpha", "beta"] {
-            totals.record(&usage);
-            totals.record_model(model, &usage, None);
+            totals.record(None, "p", model, &usage, None);
         }
-        totals.record_helper("permission review", "small", &usage, None);
+        totals.record(Some("permission review"), "p", "small", &usage, None);
         let rendered = render_cost(&test_info_with(totals));
         assert_eq!(
             rendered,
-            "spent - this session (3 requests, 3.0k in, 300 out)\n  \
-             alpha   1 req   in 1.0k  cached 500 (50%)  out 100  reasoning 20   -\n  \
-             beta   1 req   in 1.0k  cached 500 (50%)  out 100  reasoning 20   -\n\
+            "cost unknown this session (3 requests, 3.0k in, 300 out)\n  \
+             alpha   1 req   in 1.0k  cached 500 (50%)  out 100  reasoning 20   cost unknown\n  \
+             beta   1 req   in 1.0k  cached 500 (50%)  out 100  reasoning 20   cost unknown\n\
              helpers\n  \
-             small (permission review)   1 req   in 1.0k  cached 500 (50%)  out 100  reasoning 20   -"
+             small (permission review)   1 req   in 1.0k  cached 500 (50%)  out 100  reasoning 20   cost unknown"
         );
     }
 
@@ -22348,9 +23648,7 @@ mod tests {
             input_tokens: Some(10),
             ..rune_net::stream::Usage::default()
         };
-        totals.record(&usage);
-        totals.record_model("alpha", &usage, Some(250_000));
-        totals.cost = Some(250_000);
+        totals.record(None, "p", "alpha", &usage, Some(250_000));
         let mut info = test_info_with(totals);
         info.spend_limit = Some(1_000_000);
         let rendered = render_cost(&info);
@@ -22395,31 +23693,47 @@ mod tests {
         let state = session_log::inspect(&paths, &id).expect("saved state");
         let host = test_host();
         *host.totals.lock().expect("totals") = Totals::from_saved(&state);
-        host.record_usage(&rune_net::stream::Usage {
-            input_tokens: Some(100),
-            output_tokens: Some(10),
-            ..rune_net::stream::Usage::default()
-        });
+        host.charge(
+            HelperKind::Main,
+            "m",
+            &rune_net::stream::Usage {
+                input_tokens: Some(100),
+                output_tokens: Some(10),
+                ..rune_net::stream::Usage::default()
+            },
+            1,
+        );
         assert_eq!(
             render_cost(&host.info("p", "e")),
-            "spent - this session (4 requests, 700 in, 70 out)"
+            "cost unknown this session (4 requests, 700 in, 70 out)\n  \
+             m   1 req   in 100  cached 0 (0%)  out 10  reasoning 0   cost unknown"
         );
     }
 
     #[test]
     fn usage_from_a_turn_is_added_to_the_session_total() {
         let host = test_host();
-        host.record_usage(&rune_net::stream::Usage {
-            input_tokens: Some(10),
-            output_tokens: Some(4),
-            ..rune_net::stream::Usage::default()
-        });
-        host.record_usage(&rune_net::stream::Usage {
-            input_tokens: Some(5),
-            output_tokens: Some(1),
-            cache_read_tokens: Some(3),
-            ..rune_net::stream::Usage::default()
-        });
+        host.charge(
+            HelperKind::Main,
+            "m",
+            &rune_net::stream::Usage {
+                input_tokens: Some(10),
+                output_tokens: Some(4),
+                ..rune_net::stream::Usage::default()
+            },
+            1,
+        );
+        host.charge(
+            HelperKind::Main,
+            "m",
+            &rune_net::stream::Usage {
+                input_tokens: Some(5),
+                output_tokens: Some(1),
+                cache_read_tokens: Some(3),
+                ..rune_net::stream::Usage::default()
+            },
+            1,
+        );
         let info = host.info("p", "e");
         assert_eq!(info.totals.requests, 2);
         assert_eq!(info.totals.input_tokens, 15);
@@ -23086,8 +24400,8 @@ mod tests {
         assert_eq!(
             preview,
             vec![
-                "undo preview: restoring to before turn 1 would change".to_owned(),
-                "A made-by-command".to_owned(),
+                "undo preview: going back to before turn 1 would".to_owned(),
+                "delete made-by-command".to_owned(),
             ]
         );
         assert!(made.exists(), "a preview changes nothing");
@@ -23098,7 +24412,7 @@ mod tests {
             undone,
             vec![
                 "restored the workspace to before turn 1".to_owned(),
-                "A made-by-command".to_owned()
+                "deleted made-by-command".to_owned()
             ]
         );
         assert!(!made.exists());
@@ -23139,8 +24453,13 @@ mod tests {
         checkpointed_turn(&host, 2, || {
             std::fs::write(&file, "two\n").expect("edit");
         });
-        assert!(host.has_complete_checkpoint(1));
-        assert!(!host.has_complete_checkpoint(9));
+        let message = |turn| session_log::UserMessage {
+            index: 0,
+            text: "edit".to_owned(),
+            turn,
+        };
+        assert_eq!(rewind_files(&host, &message(Some(1))), Ok(1));
+        assert!(rewind_files(&host, &message(None)).is_err());
 
         host.checkpoint_restore(RestoreAsk::Undo, true)
             .expect("lines");
@@ -23242,7 +24561,7 @@ mod tests {
         std::fs::write(&lost, "gone\n").expect("write");
 
         let mut first = test_host();
-        first.preimage_dir = Some(store.clone());
+        first.preimage_dir = Mutex::new(Some(store.clone()));
         first.remember(&kept);
         first.remember(&created);
         first.remember(&lost);
@@ -23260,7 +24579,7 @@ mod tests {
             vec![format!("undo record for {lost} is missing")]
         );
         let mut second = test_host();
-        second.preimage_dir = Some(store.clone());
+        second.preimage_dir = Mutex::new(Some(store.clone()));
         second.preimage_count = std::sync::atomic::AtomicUsize::new(loaded.count);
         second.undo = Mutex::new(loaded.undo);
         second.remember(&kept);
@@ -23278,7 +24597,7 @@ mod tests {
         assert!(!with_repository.note_command_without_repository());
 
         let mut host = test_host();
-        host.preimage_dir = Some(root.join("preimages"));
+        host.preimage_dir = Mutex::new(Some(root.join("preimages")));
         assert!(host.note_command_without_repository());
         assert!(!host.note_command_without_repository());
     }
@@ -23382,7 +24701,15 @@ mod tests {
         let mut sink = LockedSink {
             stream: Arc::new(Mutex::new(SharedBuffer(Arc::clone(&captured)))),
         };
-        compact_history(&host, &mut history, &mut sink).expect("compacted");
+        compact_history(
+            &host,
+            &mut history,
+            &mut sink,
+            &mut rune_term::input::KeyReader::line_mode(),
+            &mut rune_term::shell::EscapeGesture::default(),
+            None,
+        )
+        .expect("compacted");
         let text = String::from_utf8(captured.lock().expect("lock").clone()).expect("utf8");
         assert!(text.contains("nothing to compact"), "{text}");
         assert_eq!(history.len(), 1, "the conversation was changed anyway");
@@ -23731,6 +25058,45 @@ mod tests {
             Some(Event::ContextCompacted { .. })
         ));
         history.validate().expect("valid retained tail");
+    }
+
+    #[test]
+    fn a_session_adopts_the_window_ollama_loaded_before_it_sends_anything() {
+        use rune_testkit::routes::{Reply, RouteServer};
+        let server = RouteServer::start(|asked| {
+            Reply::json(&if asked.path == "/api/ps" {
+                serde_json::json!({"models":[{"name":"m:latest","context_length":4096}]})
+            } else {
+                serde_json::json!({"done": true})
+            })
+        });
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = Utf8Path::from_path(dir.path()).expect("utf8");
+        let (mut host, mut history, mut plan) = compaction_fixture();
+        host.usage_paths = Some(Paths::resolve(
+            Some(root.as_str()),
+            None,
+            None,
+            None,
+            Some(root.as_str()),
+        ));
+        host.permission_settings.provider = rune_core::config::parse_provider("ollama");
+        *lock_value(&host.endpoint) =
+            Endpoint::anonymous(format!("{}/v1", server.address())).expect("endpoint");
+        *host.model.lock().expect("model") = "m".to_owned();
+        plan.model = "m".to_owned();
+        plan.instructions = "stay on the task ".repeat(2_000);
+
+        let err = host
+            .prepare_request(
+                &mut history,
+                &mut plan,
+                &rune_net::transport::UreqFetch::new(),
+            )
+            .expect_err("a request the server would cut");
+        assert!(err.message().contains("4096-token window Ollama"), "{err}");
+        assert_eq!(host.context_window(), Some(4096));
+        assert_eq!(server.lines(), ["POST /api/chat", "GET /api/ps"]);
     }
 
     #[test]
@@ -24966,6 +26332,55 @@ mod tests {
     }
 
     #[test]
+    fn a_question_during_a_turn_joins_its_last_request() {
+        use crate::helper_usage::fixture::{answer_one, anthropic_reply};
+        let (port, body) = answer_one(anthropic_reply("It is forty-two.", "end_turn"));
+        let mut host = test_host();
+        host.dialect = Box::new(rune_net::anthropic::Anthropic);
+        host.permission_settings.provider = rune_core::config::Provider::Anthropic;
+        *lock_value(&host.endpoint) = Endpoint::new(format!("http://127.0.0.1:{port}"), "k");
+        let discovery = empty_commands();
+        let paths = Paths::resolve(Some("/tmp"), None, None, None, Some("/tmp/rune-state"));
+        let context = TurnCommands {
+            commands: &discovery,
+            provider: "anthropic",
+            endpoint: "e",
+            workspace: Utf8Path::new("/w"),
+            paths: &paths,
+        };
+        // Nothing has been sent, so there is nothing to join.
+        let early = turn_command(&host, &context, "btw", "why?");
+        assert!(early[0].contains("has not sent anything yet"), "{early:?}");
+        assert_eq!(turn_command(&host, &context, "btw", ""), [aside::USAGE]);
+
+        let mut history = History::new();
+        history.push_user("find the answer");
+        prepare_next(&host, &mut history);
+        assert_eq!(
+            turn_command(&host, &context, "btw", "why?"),
+            [aside::ASKING]
+        );
+        let body: serde_json::Value =
+            serde_json::from_str(&body.join().expect("one request")).expect("body");
+        let sent = body["messages"].to_string();
+        let asked = sent.find("why?").expect("the question");
+        assert!(
+            sent.find("find the answer").expect("the turn") < asked,
+            "{sent}"
+        );
+        assert_eq!(body["system"][0]["text"], "Be brief.");
+
+        let started = std::time::Instant::now();
+        while !host.show_asides() {
+            assert!(started.elapsed().as_secs() < 20, "no answer landed");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!host.asides.pending());
+        assert_eq!(history.len(), 1);
+        assert_eq!(lock_value(&host.totals).requests, 1, "it was not counted");
+    }
+
+    #[test]
     fn turn_safe_commands_are_recognised() {
         assert_eq!(turn_command_kind("status", false), TurnCommandKind::Run);
         assert_eq!(turn_command_kind("effort", false), TurnCommandKind::Run);
@@ -25191,6 +26606,7 @@ mod tests {
             judge: None,
             stop_reason: StopReason::Completed,
             text: "the answer".to_owned(),
+            answer: String::new(),
             narration: Vec::new(),
             reasoning: String::new(),
             usage: rune_net::stream::Usage::default(),
@@ -25217,6 +26633,7 @@ mod tests {
             judge: None,
             stop_reason: StopReason::StepLimit,
             text: String::new(),
+            answer: String::new(),
             narration: Vec::new(),
             reasoning: String::new(),
             usage: rune_net::stream::Usage::default(),
@@ -25334,6 +26751,7 @@ mod tests {
             judge: None,
             stop_reason: StopReason::Completed,
             text: String::new(),
+            answer: String::new(),
             narration: Vec::new(),
             reasoning: String::new(),
             usage: rune_net::stream::Usage::default(),
@@ -25589,6 +27007,12 @@ mod tests {
         let host = test_host();
         assert_eq!(set_network(&host, None), "shell network: off");
         assert!(!host.context().network);
+        let mut listed = test_host();
+        listed.permission_settings.network_hosts = Some(vec!["npm".to_owned()]);
+        assert_eq!(
+            set_network(&listed, None),
+            "shell network: off, except for npm"
+        );
         assert_eq!(
             set_network(&host, Some("on")),
             "shell network: on for this session"
@@ -25608,10 +27032,14 @@ mod tests {
         let host = test_host();
         assert_eq!(
             set_budget(&host, Some("0.05")),
-            "spend limit set to $0.050000; nothing priced yet"
+            "spend limit set to $0.050000; nothing spent yet"
         );
         assert!(host.check_spend().is_ok());
-        host.totals.lock().expect("totals").cost = Some(60_000);
+        let usage = rune_net::stream::Usage {
+            billed_micros: Some(60_000),
+            ..rune_net::stream::Usage::default()
+        };
+        host.charge(HelperKind::Main, "m", &usage, 1);
         let err = host.check_spend().expect_err("over the limit");
         assert_eq!(err.code(), ErrorCode::LimitExceeded);
         assert!(err.message().contains("$0.060000"), "{}", err.message());
@@ -25620,7 +27048,7 @@ mod tests {
         assert!(set_budget(&host, Some("lots")).contains("is not an amount"));
         assert_eq!(
             set_budget(&host, Some("off")),
-            "spend limit removed; $0.060000 spent"
+            "spend limit removed; spent $0.060000"
         );
     }
 
@@ -25903,7 +27331,7 @@ mod tests {
         "claude-sonnet-4-6".clone_into(&mut lock_model(&host.model));
         assert_eq!(
             set_effort(&host, None),
-            "effort is auto; claude-sonnet-4-6 accepts auto, none, minimal, low, medium, high, max"
+            "effort is auto; claude-sonnet-4-6 accepts auto, none, low, medium, high, max"
         );
         assert_eq!(
             set_effort(&host, Some("xhigh")),
@@ -25923,14 +27351,13 @@ mod tests {
         let host = test_host();
         "claude-sonnet-4-6".clone_into(&mut lock_model(&host.model));
         let mut seen = Vec::new();
-        for _ in 0..8 {
+        for _ in 0..7 {
             seen.push(cycle_effort(&host));
         }
         assert_eq!(
             seen,
             [
                 "effort: none",
-                "effort: minimal",
                 "effort: low",
                 "effort: medium",
                 "effort: high",
@@ -25947,8 +27374,8 @@ mod tests {
         let host = test_host();
         assert_eq!(cycle_model(&host), NO_MODEL_TO_CYCLE);
         assert_eq!(host.model_name(), "test");
-        host.set_model("deepseek-v4.1-flash", None, None, None);
-        host.set_model("glm-4.6", None, None, None);
+        host.set_model("deepseek-v4.1-flash", None, None);
+        host.set_model("glm-4.6", None, None);
         // Newest first: glm-4.6, deepseek-v4.1-flash, test.
         assert_eq!(cycle_model(&host), "model: deepseek-v4.1-flash");
         // Switching made it the newest, so the key goes back.
@@ -25957,7 +27384,7 @@ mod tests {
             *lock_value(&host.recent_models),
             ["glm-4.6", "deepseek-v4.1-flash", "test"]
         );
-        host.set_model("a", None, None, None);
+        host.set_model("a", None, None);
         assert_eq!(
             lock_value(&host.recent_models).len(),
             RECENT_MODELS,
@@ -26182,6 +27609,7 @@ mod tests {
             judge: None,
             stop_reason: StopReason::Completed,
             text: String::new(),
+            answer: String::new(),
             narration: Vec::new(),
             reasoning: String::new(),
             usage: rune_net::stream::Usage::default(),
@@ -26287,35 +27715,25 @@ mod tests {
     }
 
     #[test]
-    fn the_summary_names_the_verdict() {
-        for (verification, expected, slot) in [
-            (turn::Verification::Verified, Some("verified"), None),
-            (turn::Verification::Checked, Some("checked"), None),
-            (
-                turn::Verification::Unverified,
-                Some("unverified"),
-                Some(Slot::Warning),
-            ),
-            (
-                turn::Verification::Failed,
-                Some("check failed"),
-                Some(Slot::Error),
-            ),
-            (turn::Verification::NotApplicable, None, None),
+    fn a_turns_proof_stands_in_its_colour_and_fits_the_width() {
+        let host = test_host();
+        let width = usize::from(host.width());
+        let long = format!("not verified: `{}` failed", "x".repeat(300));
+        for (verdict, slot) in [
+            (turn::Verification::Verified, Slot::Dim),
+            (turn::Verification::Partial, Slot::Warning),
+            (turn::Verification::Unverified, Slot::Warning),
+            (turn::Verification::Failed, Slot::Error),
         ] {
-            let outcome = turn::TurnOutcome {
-                verification,
-                ..summary_outcome(vec![test_run("1 passed")])
-            };
-            let segments =
-                summary_segments(&outcome, None, None, None, 120, false).expect("segments");
-            let verdict = segments.iter().find(|segment| segment.priority == 3);
-            assert_eq!(
-                verdict.map(|segment| segment.text.as_str()),
-                expected,
-                "{verification:?}"
+            let row = host.proof_row(&long, verdict);
+            assert!(
+                row.starts_with(&format!(
+                    "{}  not verified",
+                    host.theme().sgr(slot, host.depth)
+                )),
+                "{row:?}"
             );
-            assert_eq!(verdict.and_then(|segment| segment.slot), slot);
+            assert_eq!(rune_term::width::str_width(&row), width);
         }
     }
 
@@ -26377,12 +27795,12 @@ mod tests {
         assert_eq!(
             row(120).as_deref(),
             Some(
-                "1 file +3 -1 \u{b7} tests 12/12 passed \u{b7} verified \u{b7} 18.2k in (84% cached) \u{b7} 1.1k out \u{b7} $0.004000 \u{b7} 42.0s \u{b7} plan 3/5"
+                "1 file +3 -1 \u{b7} tests 12/12 passed \u{b7} 18.2k in (84% cached) \u{b7} 1.1k out \u{b7} $0.004000 \u{b7} 42.0s \u{b7} plan 3/5"
             )
         );
         assert_eq!(
             row(60).as_deref(),
-            Some("1 file +3 -1 \u{b7} tests 12/12 passed \u{b7} verified \u{b7} 42.0s")
+            Some("1 file +3 -1 \u{b7} tests 12/12 passed \u{b7} $0.004000 \u{b7} 42.0s")
         );
         assert_eq!(
             row(40).as_deref(),
@@ -26428,6 +27846,7 @@ mod tests {
             judge: None,
             stop_reason: StopReason::Completed,
             text: String::new(),
+            answer: String::new(),
             narration: Vec::new(),
             reasoning: String::new(),
             usage: rune_net::stream::Usage::default(),
@@ -26450,6 +27869,7 @@ mod tests {
             judge: None,
             stop_reason: StopReason::Completed,
             text: String::new(),
+            answer: String::new(),
             narration: Vec::new(),
             reasoning: String::new(),
             usage: rune_net::stream::Usage {
@@ -26487,6 +27907,7 @@ mod tests {
             judge: None,
             stop_reason: StopReason::Completed,
             text: String::new(),
+            answer: String::new(),
             narration: Vec::new(),
             reasoning: String::new(),
             usage: rune_net::stream::Usage {
@@ -26516,22 +27937,6 @@ mod tests {
             summary,
             "1 file, 12.0k in (75% cached), 640 out, $0.001523, 9.4s"
         );
-        for (verification, word) in [
-            (turn::Verification::Verified, "verified"),
-            (turn::Verification::Checked, "checked"),
-            (turn::Verification::Failed, "check failed"),
-            (turn::Verification::Unverified, "unverified"),
-        ] {
-            let judged = turn::TurnOutcome {
-                verification,
-                ..outcome.clone()
-            };
-            let summary = turn_summary(&judged, None, None, None, 120, true).expect("summary");
-            assert!(
-                summary.starts_with(&format!("1 file, {word}, ")),
-                "{summary}"
-            );
-        }
     }
 
     #[test]
@@ -26655,6 +28060,7 @@ mod tests {
         SessionConfig {
             helper_usage: crate::helper_usage::HelperUsage::default(),
             accessible: false,
+            first_prompt: None,
             settings: Settings::default(),
             paths: Paths::resolve(Some("/tmp"), None, None, None, Some("/tmp/s")),
             resume: None,
@@ -26667,6 +28073,9 @@ mod tests {
             rules: RuleSet::new(),
             questions: Arc::new(TerminalQuestions::default()),
             command_tool_notices: Vec::new(),
+            connected: true,
+            problem: None,
+            reload: None,
         }
     }
 
@@ -26690,6 +28099,7 @@ mod tests {
             context_used: 0,
             context_source: None,
             context_limit: rune_net::catalog::DEFAULT_CONTEXT_WINDOW,
+            counted: totals.cost(),
             totals,
             spend_limit: None,
         }
@@ -27805,6 +29215,77 @@ mod tests {
     }
 
     #[test]
+    fn a_background_child_can_be_stopped_while_the_turn_and_the_others_go_on() {
+        use rune_testkit::scripted::{ScriptedCall, ScriptedProvider, Turn};
+        let background = |id: &str, task: &str| ScriptedCall {
+            id: id.to_owned(),
+            name: "subagent".to_owned(),
+            arguments: serde_json::json!({"action": "run", "task": task, "background": true}),
+        };
+        let answer = |key: &str, text: &str, delay_ms: u64| Turn {
+            text: Some(text.to_owned()),
+            delay_ms,
+            // Only the child's own request has its task unescaped.
+            match_text: Some(format!(":\"{key}")),
+            ..Turn::default()
+        };
+        let mut turns = vec![
+            Turn {
+                tool_calls: vec![
+                    background("call_a", "SLOW-KEY scan"),
+                    background("call_b", "QUICK-KEY scan"),
+                ],
+                ..Turn::default()
+            },
+            answer("QUICK-KEY", "quick findings", 0),
+            answer("SLOW-KEY", "slow findings", 60_000),
+        ];
+        turns.extend((0..3).map(|_| Turn::text("nothing else to do")));
+        let provider = ScriptedProvider::start(turns);
+        let host = subagent_host(&provider.base_url());
+        let board = Arc::clone(host.agent_board().expect("board"));
+        let mut history = History::new();
+        history.push_user("look around");
+        let outcome = std::thread::scope(|scope| {
+            let turn = scope.spawn(|| host.run_turn(&mut history));
+            let slow = || {
+                board
+                    .rows()
+                    .into_iter()
+                    .find(|row| row.task.starts_with("SLOW"))
+            };
+            wait_until("the quick child finished", || {
+                board.rows().iter().any(|row| row.state == AgentState::Done)
+            });
+            wait_until("the slow child is at work", || slow().is_some());
+            // The parent has answered and waits for it.
+            wait_until("the parent waits", || provider.request_count() >= 4);
+            assert!(board.stop(slow().expect("row").seq));
+            turn.join().expect("turn thread")
+        })
+        .expect("turn");
+        assert_eq!(outcome.stop_reason, StopReason::Completed);
+        assert_eq!(host.running_agents(), 0);
+        let told: Vec<String> = history
+            .turns()
+            .iter()
+            .map(rune_agent::history::Turn::text)
+            .filter(|text| text.contains("<child_result"))
+            .collect();
+        assert_eq!(told.len(), 2, "{told:?}");
+        assert!(told[0].contains("quick findings"), "{told:?}");
+        assert!(told[1].contains("the user stopped child-"), "{told:?}");
+        assert_eq!(
+            outcome
+                .calls
+                .iter()
+                .filter(|call| call.is_arrival())
+                .count(),
+            2
+        );
+    }
+
+    #[test]
     fn a_child_approval_is_labelled_and_shown_as_waiting() {
         let mut host = test_host();
         let bridge = crate::subagent::Bridge::new(
@@ -27832,7 +29313,7 @@ mod tests {
         *host.approval_requests.lock().expect("lock") = Some(requests);
         std::thread::scope(|scope| {
             let asked = scope.spawn(|| {
-                crate::subagent::with_acting_child(4, || {
+                rune_agent::acting::as_child(4, || {
                     host.request_approval("read_file", "/etc/hosts", "outside".to_owned())
                 })
             });
@@ -27851,6 +29332,22 @@ mod tests {
                 .expect("answer");
             let (outcome, _) = asked.join().expect("thread");
             assert_eq!(outcome, Outcome::Allow);
+            // A question of its own keeps it, behind the name of who asks.
+            let asked = scope
+                .spawn(|| rune_agent::acting::as_child(4, || host.ask_about_host("a.test:443")));
+            let request: ApprovalRequest = pending
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("request");
+            assert_eq!(
+                request.header.as_deref(),
+                Some("agent explore-4 asks: let the command reach this host?")
+            );
+            request
+                .answer
+                .send(ApprovalOutcome::RunOnce.into())
+                .expect("answer");
+            let answer = asked.join().expect("thread");
+            assert_eq!(answer, rune_tools::hosts::HostAnswer::Once);
         });
         assert_eq!(shared.rows()[0].state, AgentState::Running);
         // The parent's own approvals carry no label.
@@ -27931,7 +29428,7 @@ mod tests {
             .expect("registered");
         let questions = Arc::new(TerminalQuestions::default());
         SessionHost {
-            cache_key: std::sync::OnceLock::new(),
+            cache_key: Mutex::default(),
             usage_paths: None,
             hooks: Vec::new(),
             accessible: false,
@@ -27948,7 +29445,6 @@ mod tests {
             pending_updates: Mutex::new(Vec::new()),
             user_shell: Mutex::new(Vec::new()),
             watched: Mutex::new(context_watch::Watched::default()),
-            nested_rules: Mutex::new(Vec::new()),
             instruction_sizes: Mutex::new(rune_agent::tokens::InstructionSizes::default()),
             tools: Vec::new(),
             rules: Mutex::new(crate::permissions::validated(&Settings::default()).expect("rules")),
@@ -27973,6 +29469,7 @@ mod tests {
             recent_models: Mutex::new(vec!["test".to_owned()]),
             last_failed: Mutex::new(None),
             continue_offer: Mutex::new(None),
+            refusal: Mutex::new(None),
             plan: Mutex::new(None),
             plan_visible: std::sync::atomic::AtomicBool::new(true),
             files: crate::file_index::SharedIndex::default(),
@@ -27985,7 +29482,10 @@ mod tests {
             goal_judge: std::sync::atomic::AtomicBool::new(false),
             provider_retry: Mutex::new(None),
             context_used: std::sync::atomic::AtomicU64::new(0),
-            prices: Mutex::new(None),
+            prices: crate::spend::PriceBook::new(
+                &Settings::default(),
+                &Paths::resolve(Some("/nonexistent/rune-test"), None, None, None, None),
+            ),
             vision: std::sync::atomic::AtomicBool::new(false),
             tool_images: crate::attachments::ToolImages::default(),
             spend_limit: Mutex::new(None),
@@ -28051,12 +29551,14 @@ mod tests {
             last_kind: Mutex::new(RowKind::Start),
             review: AutoReview::new(None, &BudgetSet::new()),
             helper_usage: crate::helper_usage::HelperUsage::default(),
+            main_usage: crate::helper_usage::MainUsage::default(),
             totals: Mutex::new(Totals::default()),
+            spending: Mutex::default(),
             undo: Mutex::new(BTreeMap::new()),
             checkpoints: None,
             checkpoint_waited: std::sync::atomic::AtomicU64::new(0),
             checkpoint_notices: Arc::default(),
-            preimage_dir: None,
+            preimage_dir: Mutex::new(None),
             preimage_count: std::sync::atomic::AtomicUsize::new(0),
             command_notice_shown: std::sync::atomic::AtomicBool::new(false),
             hook_notices: Arc::default(),
@@ -28066,17 +29568,21 @@ mod tests {
             approval_hint: Mutex::new(None),
             grants: Mutex::new(Grants::new()),
             planning: std::sync::atomic::AtomicBool::new(false),
+            typed_command: std::sync::atomic::AtomicBool::new(false),
             unsandboxed: false,
             branch: Mutex::new(None),
             statusline: Mutex::new(StatusField::ALL.to_vec()),
             questions,
             last_plan: Mutex::new(None),
+            asides: Arc::default(),
             warming: Arc::default(),
             warm_interval: std::time::Duration::from_millis(50),
             pending_model: Mutex::new(None),
+            earlier: Mutex::new(None),
             ignored_reported: Mutex::new(std::collections::BTreeSet::new()),
             agent: Mutex::new(None),
             frozen_agent: Mutex::new(None),
+            setup: setup::Setup::new(true),
         }
     }
 

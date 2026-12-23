@@ -1,0 +1,25 @@
+{
+  "prompt": "Read a/x.txt.",
+  "workspace": "workspaces/context_off.json",
+  "turns": [
+    {
+      "tool_calls": [
+        {
+          "id": "call_1",
+          "name": "read_file",
+          "arguments": {
+            "path": "a/x.txt"
+          }
+        }
+      ]
+    },
+    {
+      "text": "It says first."
+    }
+  ],
+  "expect": {
+    "exit_code": 0,
+    "requests": 2,
+    "prefix_breaks": 0
+  }
+}

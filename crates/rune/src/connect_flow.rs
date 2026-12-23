@@ -5,61 +5,165 @@
 //! each one needs. The command lists them, takes a choice, and takes any
 //! required credential, so nothing has to be read from documentation first.
 //!
-//! Every prompt reads standard input, so the whole flow can be driven by a pipe
-//! or a test. Nothing here decides whether to be interactive: the caller does,
-//! because a machine caller supplies its answer through the environment and must
-//! never block on a terminal that will not answer.
+//! Questions are asked through [`Answers`], so the same flow is driven by a
+//! terminal, a pipe, a test, or a session that already owns the input. Nothing
+//! here decides whether to be interactive: the caller does, because a machine
+//! caller supplies its answer through the environment and must never block on a
+//! terminal that will not answer.
 
 use std::io::Write as _;
 use std::time::Duration;
 
-use rune_core::config::Settings;
+use rune_core::config::{Layer, Settings};
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::Paths;
+use rune_net::chatgpt::USAGE_PAGE;
 use rune_net::providers::{self, CredentialKind, KnownProvider};
 
+use crate::config_lines::Edit;
 use crate::provider_setup::{self, Answer, Ready};
 
-/// Reads one line from standard input, trimmed.
-///
-/// Returns an empty string at end of input rather than failing, so a caller can
-/// treat a closed stream as no answer and say so in its own words.
-fn read_line(prompt: &str) -> Result<String> {
-    Ok(read_answer(prompt)?.unwrap_or_default())
+/// Where the numbered questions are answered from.
+pub trait Answers {
+    /// Shows `prompt` and reads one line, trimmed, or `None` when there is
+    /// none: pressing Enter is an answer, and a closed stream is not.
+    fn line(&mut self, prompt: &str) -> Result<Option<String>>;
+
+    /// Reads a key after `prompt`, without echo where a terminal can hide it.
+    /// Empty when none was given.
+    fn secret(&mut self, prompt: &str) -> Result<String>;
 }
 
-/// Reads one line from standard input, trimmed, or `None` when there is none:
-/// pressing Enter is an answer, and a closed stream is not.
-fn read_answer(prompt: &str) -> Result<Option<String>> {
+/// Shows a question's prompt, which the answer is typed after.
+fn show_prompt(prompt: &str) {
     let mut out = std::io::stdout();
     let _ = write!(out, "{prompt}");
     let _ = out.flush();
-
-    let mut line = String::new();
-    let read =
-        std::io::BufRead::read_line(&mut std::io::stdin().lock(), &mut line).map_err(|err| {
-            RuneError::new(ErrorCode::Internal, format!("could not read input: {err}"))
-        })?;
-    Ok((read > 0).then(|| line.trim().to_owned()))
 }
+
+/// Answers from standard input, for a command that owns it.
+#[derive(Debug)]
+pub struct StandardInput;
+
+impl Answers for StandardInput {
+    fn line(&mut self, prompt: &str) -> Result<Option<String>> {
+        show_prompt(prompt);
+        let mut line = String::new();
+        let read = std::io::BufRead::read_line(&mut std::io::stdin().lock(), &mut line).map_err(
+            |err| RuneError::new(ErrorCode::Internal, format!("could not read input: {err}")),
+        )?;
+        Ok((read > 0).then(|| line.trim().to_owned()))
+    }
+
+    fn secret(&mut self, prompt: &str) -> Result<String> {
+        use std::io::IsTerminal as _;
+
+        if std::io::stdin().is_terminal() {
+            read_hidden(prompt)
+        } else {
+            Ok(self.line(prompt)?.unwrap_or_default())
+        }
+    }
+}
+
+/// Answers from the lines a session reads, so a question asked inside it does
+/// not compete with the session for the same input.
+pub struct SessionLines<'a>(pub &'a mut dyn rune_term::shell::InputSource);
+
+impl std::fmt::Debug for SessionLines<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("SessionLines").finish_non_exhaustive()
+    }
+}
+
+impl Answers for SessionLines<'_> {
+    fn line(&mut self, prompt: &str) -> Result<Option<String>> {
+        show_prompt(prompt);
+        Ok(self.0.next_line()?.map(|line| line.trim().to_owned()))
+    }
+
+    fn secret(&mut self, prompt: &str) -> Result<String> {
+        use std::io::IsTerminal as _;
+
+        // No line is being waited for between two questions, so the key can be
+        // read with echo off.
+        if std::io::stdin().is_terminal() {
+            read_hidden(prompt)
+        } else {
+            Ok(self.line(prompt)?.unwrap_or_default())
+        }
+    }
+}
+
+/// Reads a key at the terminal without echo.
+///
+/// An echoed key stays on screen and in the terminal's scrollback.
+fn read_hidden(prompt: &str) -> Result<String> {
+    let read = rune_term::input::read_secret(prompt);
+    // Enter was not echoed either, so the line the prompt is on is ended here.
+    println!();
+    match read {
+        Ok(value) => Ok(value.unwrap_or_default().trim().to_owned()),
+        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => Err(RuneError::new(
+            ErrorCode::Cancelled,
+            "the connection was cancelled",
+        )),
+        Err(err) => Err(RuneError::new(
+            ErrorCode::Internal,
+            format!("could not read input: {err}"),
+        )),
+    }
+}
+
+/// What the question for a provider was answered with.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Picked {
+    /// This provider.
+    Provider(&'static KnownProvider),
+    /// Several words, which no provider is called: a message typed early.
+    Message(String),
+    /// Nothing, or the end of the input.
+    Nothing,
+}
+
+/// The answer that shows every provider.
+const MORE: &str = "more";
 
 /// Asks which provider to connect, and returns the one chosen.
 ///
 /// An empty answer is an error rather than a default, because connecting a
 /// provider the user did not choose would send their credential somewhere they
 /// never named.
-pub fn choose_provider() -> Result<&'static KnownProvider> {
-    choose_among(&[])
+pub fn choose_provider(answers: &mut dyn Answers) -> Result<&'static KnownProvider> {
+    choose_among(&[], answers)
 }
 
 /// Asks which provider to connect first, offering the ones this machine is
 /// already set up for: Enter alone takes the first of them, whose key or server
 /// is named above the question.
-pub fn choose_first_provider() -> Result<&'static KnownProvider> {
-    choose_among(&provider_setup::ready_connections())
+pub fn choose_first_provider(answers: &mut dyn Answers) -> Result<&'static KnownProvider> {
+    choose_among(&provider_setup::ready_connections(), answers)
 }
 
-fn choose_among(ready: &[Ready]) -> Result<&'static KnownProvider> {
+fn choose_among(ready: &[Ready], answers: &mut dyn Answers) -> Result<&'static KnownProvider> {
+    match pick(ready, answers)? {
+        Picked::Provider(entry) => Ok(entry),
+        Picked::Message(text) => Err(unknown_provider(&text)),
+        Picked::Nothing => Err(RuneError::new(
+            ErrorCode::InvalidConfiguration,
+            "no provider was chosen",
+        )
+        .with_hint("name a provider, as in `rune connect anthropic`")),
+    }
+}
+
+/// Shows the short list and asks for one of it, or for the whole list first.
+///
+/// # Errors
+///
+/// Fails when the answer is one word that names no provider, and when the input
+/// cannot be read.
+pub fn pick(ready: &[Ready], answers: &mut dyn Answers) -> Result<Picked> {
     println!("Which provider would you like to connect?");
     println!();
     if let Some(first) = ready.first() {
@@ -70,18 +174,29 @@ fn choose_among(ready: &[Ready]) -> Result<&'static KnownProvider> {
         println!("     Press Enter for {}.", first.entry.name);
         println!();
     }
-    println!("{}", providers::render_choices());
+    println!("{}", providers::render_common());
+    println!("     {MORE:<10}  every other provider");
     println!();
 
-    let answer = read_answer("provider: ")?;
-    match (answer.as_deref(), ready.first()) {
-        (Some(""), Some(first)) => Ok(first.entry),
-        (None | Some(""), _) => Err(RuneError::new(
-            ErrorCode::InvalidConfiguration,
-            "no provider was chosen",
-        )
-        .with_hint("name a provider, as in `rune connect anthropic`")),
-        (Some(answer), _) => resolve_choice(answer).ok_or_else(|| unknown_provider(answer)),
+    loop {
+        let answer = answers.line("provider: ")?;
+        return match (answer.as_deref(), ready.first()) {
+            (Some(""), Some(first)) => Ok(Picked::Provider(first.entry)),
+            (None | Some(""), _) => Ok(Picked::Nothing),
+            (Some(answer), _) if answer.eq_ignore_ascii_case(MORE) => {
+                println!();
+                println!("{}", providers::render_choices());
+                println!();
+                continue;
+            }
+            (Some(answer), _) => match resolve_choice(answer) {
+                Some(entry) => Ok(Picked::Provider(entry)),
+                None if answer.contains(char::is_whitespace) => {
+                    Ok(Picked::Message(answer.to_owned()))
+                }
+                None => Err(unknown_provider(answer)),
+            },
+        };
     }
 }
 
@@ -150,7 +265,7 @@ pub fn connection_name(named: &str) -> String {
 /// Only asked when the environment holds no credential, so the variable is
 /// named as the other way to connect rather than as something to fall back on.
 /// A provider the table does not describe is asked for an API key.
-pub fn ask_credential(name: &str) -> Result<String> {
+pub fn ask_credential(name: &str, answers: &mut dyn Answers) -> Result<String> {
     let entry = providers::lookup(name);
     let label = entry.map_or("API key", |entry| entry.credential_label());
     let variable = entry.and_then(|entry| entry.key_variable);
@@ -163,7 +278,7 @@ pub fn ask_credential(name: &str) -> Result<String> {
     }
     println!();
 
-    let value = read_credential(&format!("{label}: "))?;
+    let value = answers.secret(&format!("{label}: "))?;
     if value.is_empty() {
         // An empty answer is only an answer when a variable can supply the
         // credential; otherwise there is nothing to store and the caller is
@@ -185,43 +300,17 @@ pub fn ask_credential(name: &str) -> Result<String> {
     Ok(value)
 }
 
-/// Reads a credential after a prompt, without echo when a terminal is attached.
-///
-/// An echoed key stays on screen and in the terminal's scrollback. Piped input
-/// is read as one line, as every other answer in the flow is.
-fn read_credential(prompt: &str) -> Result<String> {
-    use std::io::IsTerminal as _;
-
-    if !std::io::stdin().is_terminal() {
-        return read_line(prompt);
-    }
-    let read = rune_term::input::read_secret(prompt);
-    // Enter was not echoed either, so the line the prompt is on is ended here.
-    println!();
-    match read {
-        Ok(value) => Ok(value.unwrap_or_default().trim().to_owned()),
-        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => Err(RuneError::new(
-            ErrorCode::Cancelled,
-            "the connection was cancelled",
-        )),
-        Err(err) => Err(RuneError::new(
-            ErrorCode::Internal,
-            format!("could not read input: {err}"),
-        )),
-    }
-}
-
 /// Asks for the endpoint a provider needs when it has no default.
 ///
 /// Takes the name rather than a table entry, because a provider the user named
 /// themselves has no entry and still needs an endpoint.
-pub fn ask_endpoint(name: &str) -> Result<String> {
+pub fn ask_endpoint(name: &str, answers: &mut dyn Answers) -> Result<String> {
     println!();
     println!("{name} is served by many hosts, so give the endpoint to use.");
     println!("Include the version path, as in `https://host/v1`.");
     println!();
 
-    let value = read_line("endpoint: ")?;
+    let value = answers.line("endpoint: ")?.unwrap_or_default();
     if value.is_empty() {
         return Err(
             RuneError::new(ErrorCode::InvalidConfiguration, "no endpoint was given")
@@ -229,14 +318,67 @@ pub fn ask_endpoint(name: &str) -> Result<String> {
         );
     }
     // Validated before anything is stored, so a typo is refused while the user
-    // is still looking at the prompt rather than at the first request.
-    rune_net::transport::validate_url(&value)?;
+    // is still looking at the prompt rather than at the first request. Whether
+    // plain HTTP to a private address is agreed to is asked next.
+    let private = rune_net::transport::private_http_host(&value);
+    rune_net::transport::validate_url_agreed(&value, private.as_deref())?;
     Ok(value)
+}
+
+/// Settles whether a connection may use plain HTTP to a private address, and
+/// returns the settings to connect with.
+///
+/// The user is asked every time such an address is connected, unless they said
+/// so with `--plain-http`. Without anyone to ask it is refused, as every other
+/// plain address is.
+///
+/// # Errors
+///
+/// Fails when the address is one that needs agreement and there is none.
+pub fn agree_to_plain_http(
+    settings: &Settings,
+    name: &str,
+    base_url: &str,
+    accepted: bool,
+    answers: Option<&mut dyn Answers>,
+) -> Result<Settings> {
+    let mut settings = settings.clone();
+    let Some(host) = rune_net::transport::private_http_host(base_url) else {
+        return Ok(settings);
+    };
+    let warning = provider_setup::plain_http_warning(&host);
+    if accepted {
+        eprintln!("rune: warning: {warning}");
+    } else {
+        let Some(answers) = answers else {
+            return rune_net::transport::validate_url(base_url).map(|()| settings);
+        };
+        println!();
+        println!("Warning: {warning}.");
+        let answer = answers
+            .line("Use this address anyway? [y/N] ")?
+            .unwrap_or_default();
+        if !matches!(answer.to_ascii_lowercase().as_str(), "y" | "yes") {
+            return Err(RuneError::new(
+                ErrorCode::Cancelled,
+                "nothing was saved: the address was not accepted",
+            )
+            .with_hint(
+                "put the server behind HTTPS, or reach it through a tunnel to this machine",
+            ));
+        }
+    }
+    settings
+        .providers
+        .entry(name.to_owned())
+        .or_default()
+        .plain_http = Some(host);
+    Ok(settings)
 }
 
 /// How long an endpoint has to list its models before the way in goes on
 /// without the list.
-const LISTING_WAIT: Duration = Duration::from_secs(5);
+pub const LISTING_WAIT: Duration = Duration::from_secs(5);
 
 /// A connection that was saved.
 #[derive(Debug)]
@@ -248,6 +390,8 @@ pub struct Connected {
     pub model: Option<String>,
     /// Endpoint requests go to.
     pub base_url: String,
+    /// Whether requests carry no key.
+    pub anonymous: bool,
     /// What the user should know about how the model was chosen.
     pub note: Option<String>,
     /// Whether the endpoint answered. An offline connection was not checked.
@@ -256,11 +400,17 @@ pub struct Connected {
 
 /// Connects a provider in one flow and reports what was written.
 ///
-/// Returns the provider name that was connected, so the caller can report it
-/// without deciding again which one that was.
-pub fn run(paths: &Paths, settings: &Settings, entry: &KnownProvider) -> Result<String> {
+/// Returns what was connected, so the caller can act on it without deciding
+/// again which provider that was.
+pub fn run(
+    paths: &Paths,
+    settings: &Settings,
+    entry: &KnownProvider,
+    answers: &mut dyn Answers,
+) -> Result<Connected> {
     let name = entry.name.to_owned();
     let endpoint = match entry.base_url {
+        Some(_) if crate::chatgpt::signs_in(&name) => crate::chatgpt::api_url(),
         // Connecting the provider in use again, to replace its key, keeps an
         // address the user set for it.
         Some(url) => provider_setup::inherited_endpoint(
@@ -269,12 +419,13 @@ pub fn run(paths: &Paths, settings: &Settings, entry: &KnownProvider) -> Result<
             &name,
         )
         .unwrap_or_else(|| url.to_owned()),
-        None => ask_endpoint(&name)?,
+        None => ask_endpoint(&name, answers)?,
     };
-    let connected = establish(paths, settings, &name, endpoint, None, true)?;
+    let settings = &agree_to_plain_http(settings, &name, &endpoint, false, Some(&mut *answers))?;
+    let connected = establish(paths, settings, &name, endpoint, None, Some(answers))?;
     println!();
     report(&connected);
-    Ok(name)
+    Ok(connected)
 }
 
 /// Says what was connected and which model it starts on.
@@ -291,6 +442,9 @@ pub fn report(connected: &Connected) {
     }
     if let Some(note) = &connected.note {
         println!("{note}");
+    }
+    if crate::chatgpt::signs_in(provider) {
+        println!("requests now use your ChatGPT plan; manage usage at {USAGE_PAGE}");
     }
     if connected.model.is_some() {
         println!(
@@ -314,8 +468,8 @@ pub fn model_next_step(provider: &str) -> String {
 /// Nothing is saved until the endpoint has answered, so a mistyped address or a
 /// server that is not running leaves the configuration as it was. An endpoint
 /// that answers without a list still connects: some keys may not list models.
-/// `explicit` is a model the user named; `interactive` says whether there is
-/// someone to ask.
+/// `explicit` is a model the user named; `answers` is there when someone can be
+/// asked.
 ///
 /// # Errors
 ///
@@ -327,23 +481,30 @@ pub fn establish(
     name: &str,
     base_url: String,
     explicit: Option<&str>,
-    interactive: bool,
+    mut answers: Option<&mut dyn Answers>,
 ) -> Result<Connected> {
     let target = target_settings(settings, name, &base_url);
+    let agreed = provider_setup::agreed_plain_http(&target, &base_url);
+    let signs_in = crate::chatgpt::signs_in(name);
     let credential = if target.anonymous {
-        rune_net::transport::Endpoint::anonymous(&base_url)?;
+        rune_net::transport::Endpoint::anonymous_agreed(&base_url, agreed.as_deref())?;
+        None
+    } else if signs_in {
         None
     } else {
         let variable = target.api_key_env.as_deref();
-        match provider_setup::environment_credential(name, variable) {
-            Some(value) => Some(value),
-            None if interactive => Some(ask_credential(name)?),
+        match (
+            provider_setup::environment_credential(name, variable),
+            answers.as_deref_mut(),
+        ) {
+            (Some(value), _) => Some(value),
+            (None, Some(answers)) => Some(ask_credential(name, answers)?),
             // A machine caller supplies the variable rather than blocking on a
             // terminal that will not answer. Without it, a credential this
             // provider already has is kept; with neither, the connection is
             // refused rather than reported as made when no request could
             // succeed.
-            None => Some(
+            (None, None) => Some(
                 rune_net::auth::resolve(paths, name, variable)?
                     .ok_or_else(|| rune_net::auth::missing_credential_error(name, variable))?
                     .expose()
@@ -352,7 +513,9 @@ pub fn establish(
         }
     };
 
-    let answer = if target.offline && !rune_net::transport::is_loopback_url(&base_url) {
+    let answer = if signs_in {
+        crate::chatgpt::models(paths, &target, answers.is_some())?
+    } else if target.offline && !rune_net::transport::is_loopback_url(&base_url) {
         None
     } else {
         Some(provider_setup::ask_for_models(
@@ -370,59 +533,106 @@ pub fn establish(
     let wanted = explicit
         .map(str::to_owned)
         .or_else(|| chosen_before(settings, name));
-    let (model, note) = match choose_model(paths, &target, wanted, answer.as_ref()) {
-        Choice::Model { id, note } => (Some(id), note),
-        Choice::Ask(ids) if interactive => (Some(ask_model(&ids)?), None),
-        Choice::Ask(ids) => (ids.into_iter().next(), None),
-        Choice::Unknown(_) if !checked => (None, None),
-        Choice::Unknown(why) if interactive && matches!(answer, Some(Answer::Unlisted(_))) => {
+    let choice = choose_model(paths, &target, wanted, answer.as_ref());
+    let (model, note) = match (choice, answers) {
+        (Choice::Model { id, note }, _) => (Some(id), note),
+        (Choice::Ask(ids), Some(answers)) => (Some(ask_model(&ids, answers)?), None),
+        (Choice::Ask(ids), None) => (ids.into_iter().next(), None),
+        (Choice::Unknown(_), _) if !checked => (None, None),
+        (Choice::Unknown(why), Some(answers)) if matches!(answer, Some(Answer::Unlisted(_))) => {
             println!("{why}");
-            let id = read_line("model id: ")?;
+            let id = answers.line("model id: ")?.unwrap_or_default();
             if id.is_empty() {
                 return Err(no_model(name, &why));
             }
             (Some(id), None)
         }
-        Choice::Unknown(why) => return Err(no_model(name, &why)),
+        (Choice::Unknown(why), _) => return Err(no_model(name, &why)),
     };
-    save(paths, name, &base_url, credential.as_deref(), model.clone())?;
+    save(&target, paths, credential.as_deref(), model.clone())?;
+    save_plain_http(paths, name, agreed.as_deref())?;
+    if let Some(Answer::Listed(catalog)) = &answer {
+        crate::connections::remember_models(paths, &target, &catalog.models);
+    }
     Ok(Connected {
         provider: name.to_owned(),
         model,
         base_url,
+        anonymous: target.anonymous,
         note,
         checked,
     })
 }
 
-/// Stores a connection: its credential, then its selection.
-fn save(
+/// Stores a connection that was tried with `target`: its credential, then its
+/// selection.
+pub fn save(
+    target: &Settings,
     paths: &Paths,
-    name: &str,
-    base_url: &str,
     credential: Option<&str>,
     model: Option<String>,
 ) -> Result<()> {
+    let name = target.provider.as_str();
     if let Some(credential) = credential {
         provider_setup::connect(paths, name, credential)?;
     }
+    // A variable or an anonymous connection the user set stays as they set it,
+    // wherever that was, so neither is written down here.
     provider_setup::save_selection(
         paths,
         &provider_setup::Selection {
-            provider: name.to_owned(),
-            model,
-            base_url: Some(base_url.to_owned()),
+            api_key_env: None,
+            anonymous: false,
+            ..selection(target, model.clone())
         },
-    )
+    )?;
+    let mut saved = target.clone();
+    saved.model = model.unwrap_or_default();
+    crate::connections::remember(paths, &saved);
+    Ok(())
+}
+
+/// What selecting the connection `target` describes writes, with a model.
+#[must_use]
+pub fn selection(target: &Settings, model: Option<String>) -> provider_setup::Selection {
+    provider_setup::Selection {
+        provider: rune_core::config::provider_key(&target.provider),
+        model,
+        base_url: provider_setup::configured_base_url(target),
+        api_key_env: target.api_key_env.clone(),
+        anonymous: target.anonymous,
+    }
+}
+
+/// Stores which address a connection may reach over plain HTTP, and takes back
+/// what an earlier connection of this name was allowed.
+fn save_plain_http(paths: &Paths, name: &str, agreed: Option<&str>) -> Result<()> {
+    let key = ["providers", name, "plain_http"];
+    crate::config_edit::change(&crate::config_edit::user_file(paths), |document| {
+        let held = document
+            .get("providers")
+            .and_then(|providers| providers.get(name)?.get("plain_http"))
+            .is_some();
+        match agreed {
+            Some(host) => vec![Edit::set(&key, toml::Value::String(host.to_owned()))],
+            None if held => vec![Edit::remove(&key)],
+            None => Vec::new(),
+        }
+    })
 }
 
 /// Returns the settings a connection is tried with: the endpoint's own, and
 /// nothing that belongs to the provider configured until now.
-fn target_settings(settings: &Settings, name: &str, base_url: &str) -> Settings {
+#[must_use]
+pub fn target_settings(settings: &Settings, name: &str, base_url: &str) -> Settings {
     let same = settings.provider.as_str() == name;
     let mut target = settings.clone();
     target.provider = rune_core::config::parse_provider(name);
     target.base_url = Some(base_url.to_owned());
+    if target.base_url != settings.base_url {
+        // Chosen now, whatever the environment said for the one before.
+        target.sources.record("base_url", Layer::User);
+    }
     target.anonymous = (same && settings.anonymous)
         || providers::lookup(name)
             .is_some_and(|entry| entry.credential == CredentialKind::AnonymousLoopback);
@@ -458,7 +668,7 @@ fn no_model(name: &str, why: &str) -> RuneError {
 /// Returns the model the user already has for a provider.
 ///
 /// Another provider's model is never an answer: the endpoint does not serve it.
-fn chosen_before(settings: &Settings, name: &str) -> Option<String> {
+pub fn chosen_before(settings: &Settings, name: &str) -> Option<String> {
     let provider = rune_core::config::parse_provider(name);
     if settings.provider == provider && !settings.model.trim().is_empty() {
         return Some(settings.model.clone());
@@ -472,7 +682,7 @@ fn chosen_before(settings: &Settings, name: &str) -> Option<String> {
 
 /// How the model of a connection was settled.
 #[derive(PartialEq, Eq, Debug)]
-enum Choice {
+pub enum Choice {
     /// This one, with what is worth saying about it.
     Model { id: String, note: Option<String> },
     /// The endpoint serves several and nothing favours one, so the user picks.
@@ -488,7 +698,7 @@ enum Choice {
 /// account lists it, and the first listed model that takes tools. Without a
 /// list it is the provider's default, and the note says so. `answer` is `None`
 /// when the endpoint was not asked.
-fn choose_model(
+pub fn choose_model(
     paths: &Paths,
     target: &Settings,
     wanted: Option<String>,
@@ -583,13 +793,13 @@ fn choose_model(
 }
 
 /// Asks which of an endpoint's models to start on. Enter takes the first.
-fn ask_model(ids: &[String]) -> Result<String> {
+fn ask_model(ids: &[String], answers: &mut dyn Answers) -> Result<String> {
     let first = ids.first().cloned().unwrap_or_default();
     println!("Choose a model (press Enter for {first}):");
     for (index, id) in ids.iter().enumerate() {
         println!("  {}  {id}", index.saturating_add(1));
     }
-    let answer = read_line("model: ")?;
+    let answer = answers.line("model: ")?.unwrap_or_default();
     if answer.is_empty() {
         return Ok(first);
     }
@@ -633,18 +843,18 @@ mod tests {
     #[test]
     fn a_number_selects_the_entry_printed_with_it() {
         let rendered = providers::render_choices();
-        assert!(rendered.contains("\n  4. deepseek "), "{rendered}");
+        assert!(rendered.contains("\n  5. deepseek "), "{rendered}");
         assert_eq!(
-            resolve_choice("4").map(|entry| entry.name),
+            resolve_choice("5").map(|entry| entry.name),
             Some("deepseek")
         );
         assert_eq!(
-            resolve_choice(" 18 ").map(|entry| entry.name),
+            resolve_choice(" 19 ").map(|entry| entry.name),
             Some("llamacpp")
         );
         assert!(resolve_choice("0").is_none());
-        assert!(resolve_choice("19").is_none());
-        assert_eq!(connection_name("4"), "deepseek");
+        assert!(resolve_choice("20").is_none());
+        assert_eq!(connection_name("5"), "deepseek");
     }
 
     #[test]
@@ -669,423 +879,5 @@ mod tests {
     fn a_provider_with_a_default_does_not_need_one() {
         let entry = providers::lookup("anthropic").expect("known");
         assert_eq!(entry.base_url, Some("https://api.anthropic.com"));
-    }
-}
-
-/// The rows a first start shows before anything is asked.
-#[must_use]
-pub const fn welcome(ready: bool) -> [&'static str; 3] {
-    [
-        "rune is a coding agent that works in this directory, in this terminal.",
-        if ready {
-            "it needs a model provider: press enter for the first one, or choose another."
-        } else {
-            "it needs a model provider: choose the one you have, then paste its key."
-        },
-        "esc leaves without changing anything.",
-    ]
-}
-
-/// The provider picker's entries, each with its row: what this machine is
-/// already set up for, then the rest of the table in order under its groups.
-#[must_use]
-pub fn first_run_choices(ready: &[Ready]) -> Vec<(&'static KnownProvider, String)> {
-    let found = ready.iter().map(|found| {
-        let model = found
-            .entry
-            .default_model
-            .map(|model| format!(", starts on {model}"))
-            .unwrap_or_default();
-        let row = format!(
-            "{:<10}  {}  {}{model}",
-            "ready", found.entry.name, found.because
-        );
-        (found.entry, row)
-    });
-    let rest = providers::KNOWN_PROVIDERS
-        .iter()
-        .filter(|entry| entry.implemented)
-        .filter(|entry| !ready.iter().any(|found| found.entry.name == entry.name))
-        .map(|entry| {
-            let group = match entry.group {
-                providers::ProviderGroup::Direct => "direct",
-                providers::ProviderGroup::Gateway => "gateway",
-                providers::ProviderGroup::Compatible => "compatible",
-                providers::ProviderGroup::Local => "local",
-            };
-            let row = format!("{group:<10}  {}  {}", entry.name, entry.summary);
-            (entry, row)
-        });
-    found.chain(rest).collect()
-}
-
-/// One step of the first-run screen: the frame to draw and the caret.
-type Draw<'a> = dyn FnMut(&[String], (u16, u16)) -> Result<()> + 'a;
-
-/// What a picker or field step ended with.
-enum Step<T> {
-    Chosen(T),
-    Left,
-}
-
-/// Runs a filtered picker until Enter chooses an entry or Escape leaves.
-fn pick_one(
-    reader: &mut rune_term::input::KeyReader,
-    draw: &mut Draw<'_>,
-    title: &str,
-    items: Vec<String>,
-    above: &[String],
-) -> Result<Step<usize>> {
-    use rune_term::input::KeyAction;
-    let (_, height) = rune_term::shell::terminal_size().unwrap_or((80, 24));
-    let window = usize::from(height)
-        .saturating_sub(above.len().saturating_add(4))
-        .clamp(3, 12);
-    let mut picker = rune_term::picker::Picker::new(title, items, window).with_fuzzy();
-    let theme = rune_term::theme::Theme::no_color();
-    let depth = rune_term::theme::ColorDepth::Ansi16;
-    reader.clear();
-    loop {
-        let mut frame: Vec<String> = above.to_vec();
-        frame.push(picker.title().to_owned());
-        frame.push(format!("> {}", reader.line()));
-        frame.extend(picker.rows(&theme, depth));
-        let row = u16::try_from(above.len().saturating_add(1)).unwrap_or(u16::MAX);
-        let column = u16::try_from(reader.column().saturating_add(2)).unwrap_or(u16::MAX);
-        draw(&frame, (row, column))?;
-        match reader.read_key() {
-            KeyAction::Submit => {
-                if picker.selected().is_some() {
-                    return Ok(Step::Chosen(picker.cursor()));
-                }
-            }
-            KeyAction::Interrupt | KeyAction::Cancel | KeyAction::Escape => return Ok(Step::Left),
-            KeyAction::Up => {
-                picker.up();
-            }
-            KeyAction::Down => {
-                picker.down();
-            }
-            KeyAction::Suspend => rune_term::modes::suspend(),
-            _ => picker.set_query(reader.line()),
-        }
-    }
-}
-
-/// Runs a one-line field until Enter gives a value `check` accepts or Escape
-/// leaves; a refused value shows `check`'s message under the field.
-fn field(
-    reader: &mut rune_term::input::KeyReader,
-    draw: &mut Draw<'_>,
-    title: &str,
-    above: &[String],
-    check: &dyn Fn(&str) -> std::result::Result<String, String>,
-) -> Result<Step<String>> {
-    use rune_term::input::KeyAction;
-    reader.clear();
-    let mut problem: Option<String> = None;
-    loop {
-        let mut frame: Vec<String> = above.to_vec();
-        frame.push(title.to_owned());
-        frame.push(format!("> {}", reader.line()));
-        frame.extend(problem.clone());
-        let row = u16::try_from(above.len().saturating_add(1)).unwrap_or(u16::MAX);
-        let column = u16::try_from(reader.column().saturating_add(2)).unwrap_or(u16::MAX);
-        draw(&frame, (row, column))?;
-        match reader.read_key() {
-            KeyAction::Submit => match check(reader.line().trim()) {
-                Ok(value) => return Ok(Step::Chosen(value)),
-                Err(message) => problem = Some(message),
-            },
-            KeyAction::Interrupt | KeyAction::Cancel | KeyAction::Escape => return Ok(Step::Left),
-            KeyAction::Suspend => rune_term::modes::suspend(),
-            _ => {}
-        }
-    }
-}
-
-/// The terminal below what is already there, where the first-run steps are
-/// drawn.
-struct Stage {
-    inline: rune_term::inline::Inline,
-    out: rune_term::inline::TerminalOutput,
-}
-
-impl Stage {
-    fn new() -> Self {
-        let (cols, rows) = rune_term::shell::terminal_size().unwrap_or((80, 24));
-        let mut inline = rune_term::inline::Inline::new(cols);
-        inline.set_max_rows(rows);
-        Self {
-            inline,
-            out: rune_term::inline::TerminalOutput,
-        }
-    }
-
-    fn draw(&mut self, lines: &[String], caret: (u16, u16)) -> Result<()> {
-        if let Some((cols, rows)) = rune_term::shell::terminal_size() {
-            self.inline.set_width(cols);
-            self.inline.set_max_rows(rows);
-        }
-        let bytes = self.inline.frame(&rune_term::inline::Frame {
-            prompt: lines,
-            caret,
-            ..rune_term::inline::Frame::default()
-        });
-        self.out.write_all(&bytes)?;
-        self.out.flush()?;
-        Ok(())
-    }
-
-    /// Takes the drawn step off the screen, so ordinary lines can follow.
-    fn clear(&mut self) {
-        let cleared = self.inline.clear();
-        let _ = self.out.write_all(&cleared);
-        let _ = self.out.flush();
-    }
-}
-
-/// Runs one drawn step on a stage of its own, then clears it.
-fn on_stage<T>(
-    step: impl FnOnce(&mut rune_term::input::KeyReader, &mut Draw<'_>) -> Result<Step<T>>,
-) -> Result<Step<T>> {
-    let mut stage = Stage::new();
-    let mut reader = rune_term::input::KeyReader::new();
-    let result = step(&mut reader, &mut |lines, caret| stage.draw(lines, caret));
-    stage.clear();
-    result
-}
-
-/// Connects a provider on the first start, by choosing in pickers: provider,
-/// endpoint when the preset has none, then the key (hidden) unless it is
-/// exported. The model is the provider's default, or picked from the live list
-/// of a server nothing is known about. Finishes with a check of the connection.
-/// Returns `None` when the user left with Escape before anything was saved.
-///
-/// Nothing is sent to a provider before it is picked, and one that cannot be
-/// reached leads back to the list unless its default model is known.
-///
-/// # Errors
-///
-/// Fails when the terminal cannot be drawn on or the key cannot be stored.
-pub fn run_interactive_first(paths: &Paths, settings: &Settings) -> Result<Option<String>> {
-    let ready = provider_setup::ready_connections();
-    for line in welcome(!ready.is_empty()) {
-        println!("{line}");
-    }
-    println!();
-    let choices = first_run_choices(&ready);
-    let mut above: Vec<String> = Vec::new();
-    loop {
-        let rows = choices.iter().map(|(_, row)| row.clone()).collect();
-        let picked =
-            on_stage(|reader, draw| pick_one(reader, draw, "choose a provider", rows, &above))?;
-        let Step::Chosen(index) = picked else {
-            return Ok(None);
-        };
-        let Some((entry, _)) = choices.get(index) else {
-            return Ok(None);
-        };
-        match connect_first(paths, settings, entry)? {
-            First::Connected => return Ok(Some(entry.name.to_owned())),
-            First::Left => return Ok(None),
-            First::Again(problem) => above = vec![problem],
-        }
-    }
-}
-
-/// What trying one provider on the first start came to.
-enum First {
-    Connected,
-    Left,
-    /// Nothing was saved, for this reason, so the list is shown again.
-    Again(String),
-}
-
-/// Connects the provider picked on the first start.
-fn connect_first(paths: &Paths, settings: &Settings, entry: &KnownProvider) -> Result<First> {
-    let name = entry.name;
-    let endpoint = if let Some(url) = entry.base_url {
-        url.to_owned()
-    } else {
-        let check = |value: &str| {
-            rune_net::transport::validate_url(value)
-                .map(|()| value.trim_end_matches('/').to_owned())
-                .map_err(|err| err.message().to_owned())
-        };
-        let above = [format!("provider  {name}")];
-        let title = "endpoint (as in https://host/v1)";
-        match on_stage(|reader, draw| field(reader, draw, title, &above, &check))? {
-            Step::Chosen(url) => url,
-            Step::Left => return Ok(First::Left),
-        }
-    };
-    println!("provider  {name}");
-    println!("endpoint  {endpoint}");
-
-    let mut target = target_settings(settings, name, &endpoint);
-    let credential = if target.anonymous {
-        None
-    } else if let Some(value) =
-        provider_setup::environment_credential(name, target.api_key_env.as_deref())
-    {
-        println!("using the key exported in this shell");
-        Some(value)
-    } else {
-        // The key is read outside the drawn frame, with echo off.
-        let value = read_credential(&format!(
-            "paste your {} for {name} (hidden): ",
-            entry.credential_label()
-        ))?;
-        if value.is_empty() {
-            return Err(RuneError::new(
-                ErrorCode::AuthenticationRequired,
-                "no credential was given",
-            )
-            .with_hint("run rune again and paste the key"));
-        }
-        Some(value)
-    };
-
-    let answer = if target.offline && !rune_net::transport::is_loopback_url(&endpoint) {
-        None
-    } else {
-        println!("checking {name} by listing its models...");
-        Some(provider_setup::ask_for_models(
-            &target,
-            credential.as_deref(),
-            LISTING_WAIT,
-        )?)
-    };
-    let wanted = chosen_before(settings, name);
-    let (model, note) = match choose_model(paths, &target, wanted, answer.as_ref()) {
-        Choice::Model { id, note } => (id, note),
-        Choice::Ask(ids) => {
-            let title = format!("choose a model from {name}");
-            let first = ids.first().cloned().unwrap_or_default();
-            let rows = ids.clone();
-            let picked = on_stage(|reader, draw| pick_one(reader, draw, &title, rows, &[]))?;
-            // Leaving the list takes the model Enter would have.
-            let id = match picked {
-                Step::Chosen(index) => ids.get(index).cloned().unwrap_or(first),
-                Step::Left => first,
-            };
-            (id, None)
-        }
-        Choice::Unknown(why) if matches!(answer, Some(Answer::Unlisted(_))) => {
-            let above = [why.clone()];
-            let check = |value: &str| {
-                if value.is_empty() {
-                    Err("type a model id".to_owned())
-                } else {
-                    Ok(value.to_owned())
-                }
-            };
-            match on_stage(|reader, draw| field(reader, draw, "model id", &above, &check))? {
-                Step::Chosen(id) => (id, None),
-                Step::Left => return Ok(First::Again(why)),
-            }
-        }
-        Choice::Unknown(why) => return Ok(First::Again(why)),
-    };
-    save(
-        paths,
-        name,
-        &endpoint,
-        credential.as_deref(),
-        Some(model.clone()),
-    )?;
-    println!("model     {model}");
-    if let Some(note) = note {
-        println!("{note}");
-    }
-    // A provider that could not be reached a moment ago is not waited for
-    // again: the first message says whether it is back.
-    if matches!(answer, Some(Answer::Listed(_) | Answer::Unlisted(_))) {
-        println!("checking {name} with one short tool call...");
-        target.model.clone_from(&model);
-        println!("{}", round_trip_row(&target, paths, name, &model));
-    }
-    Ok(First::Connected)
-}
-
-/// What the session says when the endpoint refused the pasted key.
-const REFUSED_KEY: &str = "the key was refused; run /connect in the session to paste another";
-
-/// One short tool round trip with the new connection, as one row and a hint.
-fn round_trip_row(settings: &Settings, paths: &Paths, name: &str, model: &str) -> String {
-    let workspace = std::env::current_dir()
-        .ok()
-        .and_then(|dir| camino::Utf8PathBuf::from_path_buf(dir).ok())
-        .unwrap_or_else(|| camino::Utf8PathBuf::from("."));
-    match crate::diagnostics::provider_check(settings, paths, &workspace) {
-        Ok(report) => match report.first_failure() {
-            None => format!("ok: {model} answered and called a tool"),
-            Some(check) => {
-                let hint = if check.name == "authenticated" {
-                    REFUSED_KEY.to_owned()
-                } else {
-                    format!("rune doctor --provider {name} shows every check")
-                };
-                format!("failed: {}: {}\n{hint}", check.name, check.detail)
-            }
-        },
-        Err(err) => format!("failed: {}", err.message()),
-    }
-}
-
-#[cfg(test)]
-mod first_run_tests {
-    use super::*;
-
-    #[test]
-    fn the_first_list_carries_group_labels() {
-        let items: Vec<String> = first_run_choices(&[])
-            .into_iter()
-            .map(|(_, row)| row)
-            .collect();
-        assert!(
-            items
-                .iter()
-                .any(|item| item.starts_with("direct      anthropic  ")),
-            "{items:?}"
-        );
-        assert!(
-            items
-                .iter()
-                .any(|item| item.starts_with("compatible  chat_completions  ")),
-            "{items:?}"
-        );
-        let implemented = providers::KNOWN_PROVIDERS
-            .iter()
-            .filter(|entry| entry.implemented)
-            .count();
-        assert_eq!(items.len(), implemented);
-    }
-
-    #[test]
-    fn what_is_ready_comes_first_and_the_rest_stays_reachable() {
-        let entry = providers::lookup("deepseek").expect("known");
-        let choices = first_run_choices(&[Ready {
-            entry,
-            because: "DEEPSEEK_API_KEY is set".to_owned(),
-        }]);
-        assert_eq!(
-            choices
-                .first()
-                .map(|(entry, row)| (entry.name, row.as_str())),
-            Some((
-                "deepseek",
-                "ready       deepseek  DEEPSEEK_API_KEY is set, starts on deepseek-flash"
-            ))
-        );
-        assert_eq!(choices.len(), providers::KNOWN_PROVIDERS.len());
-        let named = |name: &str| {
-            choices
-                .iter()
-                .filter(|(entry, _)| entry.name == name)
-                .count()
-        };
-        assert_eq!((named("deepseek"), named("anthropic")), (1, 1));
     }
 }

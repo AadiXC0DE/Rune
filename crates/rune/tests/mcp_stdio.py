@@ -158,7 +158,11 @@ def run_fixture(scenario, terminal=False):
                         elif scenario == "policy":
                             assert "denied" in result["content"].lower(), result
                         else:
-                            assert result["content"] == MARKED_ECHO, result
+                            # A call the server reports as failed says so, and
+                            # this dialect marks every failure in the text.
+                            said = "error: the tool reported an error:\n"
+                            failed = said if scenario == "call-error" else ""
+                            assert result["content"] == failed + MARKED_ECHO, result
                     else:
                         assert step == 1, requests
                 if not deferred:
@@ -185,8 +189,11 @@ def run_fixture(scenario, terminal=False):
         (root / "mcp_fixture.py").write_text(FIXTURE)
         config = base / "config" / "rune"
         config.mkdir(parents=True, mode=0o700)
+        # The fixture server logs into the workspace, which is a change made by
+        # the call; asking for a check of it is not what these cases are about.
         (config / "config.toml").write_text(
             "auto_upgrade = false\n[limits]\nmax_agent_steps = 4\nprovider_max_attempts = 1\n"
+            "verification_reminders = 0\n"
             "mcp_startup_timeout_ms = 300\n"
             f"mcp_operation_timeout_ms = {10000 if scenario == 'cancel' else 300}\n"
         )
@@ -303,7 +310,8 @@ def run_fixture(scenario, terminal=False):
                 assert output.returncode == 0, (stdout, stderr, errors)
                 assert json.loads(stdout)["final_output"] == "MCP_FIXTURE_PASSED", (stdout, stderr)
             else:
-                prompt = b"echo through MCP\n" + (b"no\n" if scenario == "policy" else b"")
+                # Where the policy asks, the end of the input is the no.
+                prompt = b"echo through MCP\n"
                 output = command(*args, "--accessible",
                                  input=(b"" if scenario == "offline" else prompt) + b"/quit\n")
                 stdout, stderr = output.stdout, output.stderr

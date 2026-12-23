@@ -32,7 +32,7 @@
 <h1>Providers</h1>
 <p>Each preset names an endpoint and the variable its key is read from. <code>rune connect &lt;name&gt;</code> connects one; <code>rune connect</code> alone chooses from a list. The configuration shown is the smallest file that selects the preset.</p>
 <h2>anthropic</h2>
-<p>You need an Anthropic API key (Claude models). Dialect: <code>anthropic</code>. Direct from the model vendor; API key.</p>
+<p>You need a Claude API key, from Anthropic. Dialect: <code>anthropic</code>. Direct from the model vendor; API key.</p>
 <pre>rune connect anthropic</pre>
 <ul>
   <li>Endpoint: <code>https://api.anthropic.com</code>.</li>
@@ -55,6 +55,17 @@ anthropic = &quot;&lt;model id&gt;&quot;</pre>
 
 [models]
 openai = &quot;&lt;model id&gt;&quot;</pre>
+<h2>chatgpt</h2>
+<p>You need a ChatGPT Plus or Pro plan: Continue with ChatGPT. Dialect: <code>responses</code>. Direct from the model vendor; sign-in in the browser.</p>
+<pre>rune connect chatgpt</pre>
+<ul>
+  <li>Endpoint: <code>https://api.openai.com/v1</code>.</li>
+  <li>Starts on: <code>gpt-6.1-sol</code>, until you choose a model.</li>
+</ul>
+<pre>provider = &quot;chatgpt&quot;
+
+[models]
+chatgpt = &quot;&lt;model id&gt;&quot;</pre>
 <h2>gemini</h2>
 <p>You need a Google Gemini API key. Dialect: <code>gemini</code>. Direct from the model vendor; API key.</p>
 <pre>rune connect gemini</pre>

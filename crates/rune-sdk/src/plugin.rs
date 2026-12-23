@@ -464,6 +464,7 @@ impl PluginHost {
             diff: None,
             image: None,
             check: None,
+            changes: None,
         })
     }
 

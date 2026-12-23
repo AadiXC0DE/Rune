@@ -19,8 +19,8 @@ what a person at the prompt gets.
 `rune ask` runs one prompt and exits. `--json` prints one result with the answer, the steps, the
 tokens, the cost when prices are known, each tool call with its status, and whether a check ran
 after the last change. `--jsonl` prints a record per event as it happens, each stamped with `t_ms`.
-Exit status 0 means the model finished, 3 means a limit ended the run with usable output, 1 means
-it failed.
+Exit status 0 means the model finished, 3 means a limit ended the run with usable output, 4 means
+the answer does not match `--output-schema`, 2 means a hook blocked the prompt, and 1 means it failed.
 
 ```
 rune ask --json --max-steps 40 --max-cost 0.50 "Fix the failing test in tests/test_parser.py"
@@ -90,7 +90,7 @@ pointer.
 
 ## In the browser
 
-`@rune-sh/web` (in `packaging/wasm`) runs the same turn loop compiled to WebAssembly, about 2.2 MiB. `createAgent`
+`@rune-sh/web` (in `packaging/wasm`) runs the same turn loop compiled to WebAssembly, about 2.6 MiB. `createAgent`
 takes a `fetch` for the model endpoint, the workspace files, tools written in JavaScript and extra
 instructions, and returns an agent whose `prompt` streams events and whose `files()` returns the
 workspace after the edits. Node needs WebAssembly promise integration (Node 24 with

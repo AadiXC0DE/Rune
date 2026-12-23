@@ -1392,6 +1392,8 @@ id = "large-model"
 context_window = 32000
 [models]
 opencode = "named-model"
+[providers.house-provider]
+head_timeout_ms = 1000
 "#,
     )
     .expect("write config");
@@ -1428,8 +1430,8 @@ opencode = "named-model"
             true,
         ),
         (
-            vec!["--provider", "unknown-provider", "config"],
-            "unknown-provider",
+            vec!["--provider", "house-provider", "config"],
+            "house-provider",
             "command_line",
             "",
             "default",
@@ -1643,13 +1645,20 @@ fn config_mutation_command(root: &camino::Utf8Path) -> Command {
     command
 }
 
+/// A folder as the configuration names it: resolved, without the prefix Windows
+/// puts before a resolved path.
+fn as_written(path: &camino::Utf8Path) -> String {
+    let resolved = path.canonicalize_utf8().expect("canonical directory");
+    rune_core::paths::display_path(resolved.as_str())
+}
+
 #[test]
 fn workspace_clear_reports_an_empty_list_and_persists_it() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = camino::Utf8Path::from_path(dir.path()).expect("utf8");
     let added = root.join("added");
     std::fs::create_dir(&added).expect("additional directory");
-    let added = added.canonicalize_utf8().expect("canonical directory");
+    let added = as_written(&added);
 
     for (args, expected) in [
         (vec!["add", added.as_str()], serde_json::json!([added])),
@@ -1697,14 +1706,13 @@ fn workspace_mutations_read_and_write_the_active_config() {
         let added = root.join("added");
         std::fs::create_dir(&existing).expect("existing directory");
         std::fs::create_dir(&added).expect("added directory");
-        let existing = existing.canonicalize_utf8().expect("canonical existing");
-        let added = added.canonicalize_utf8().expect("canonical added");
+        let (existing, added) = (as_written(&existing), as_written(&added));
         let mut original: toml::Table =
             toml::from_str("effort = 'high'\n[models]\nanthropic = 'saved-model'\n")
                 .expect("original config");
         original.insert(
             "additional_directories".to_owned(),
-            toml::Value::Array(vec![toml::Value::String(existing.to_string())]),
+            toml::Value::Array(vec![toml::Value::String(existing.clone())]),
         );
         rune_core::paths::create_dir_private(active_path.parent().expect("active parent"))
             .expect("private active parent");
@@ -1795,7 +1803,8 @@ fn a_workspace_directory_is_added_beside_the_comments() {
         assert!(out.status.success(), "{out:?}");
         std::fs::read_to_string(&path).expect("config")
     };
-    let literal = toml::Value::String(alpha.to_string());
+    // Written as a person would write it, without the prefix of a resolved path.
+    let literal = toml::Value::String(rune_core::paths::display_path(alpha.as_str()));
     assert_eq!(
         run(&["add", "alpha"]),
         before.replace(
@@ -2280,7 +2289,7 @@ fn models_explain_names_the_rule_for_each_setting() {
     let value: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid json");
     assert_eq!(value["provider"], "deepseek");
     assert_eq!(value["model"], "deepseek-flash");
-    assert_eq!(value["compat"].as_array().map(Vec::len), Some(17));
+    assert_eq!(value["compat"].as_array().map(Vec::len), Some(22));
     assert!(value["traits"].as_array().is_some_and(|rows| {
         rows.iter()
             .any(|row| row["field"] == "family" && row["value"] == "deepseek")
@@ -2320,7 +2329,7 @@ fn connecting_without_a_credential_fails_and_saves_nothing() {
     // and left with a selection that no request can use.
     let (out, dir) = connect_json(None);
     assert_eq!(out.status, Some(1), "stdout: {}", out.stdout);
-    assert!(out.stderr.contains("no credential"), "{}", out.stderr);
+    assert!(out.stderr.contains("no API key found"), "{}", out.stderr);
     assert!(out.stdout.is_empty(), "{}", out.stdout);
     assert!(
         !dir.path()
@@ -2354,7 +2363,7 @@ fn an_alias_or_a_number_connects_under_the_preset_name() {
             "https://api.moonshot.ai/v1",
         ),
         (
-            "4",
+            "5",
             "deepseek",
             "DEEPSEEK_API_KEY",
             "https://api.deepseek.com",
@@ -3396,7 +3405,11 @@ fn doctor_reports_a_refused_key() {
             .is_some_and(|detail| detail.contains("refused the key from $RUNE_DOCTOR_TEST_KEY")),
         "{report}"
     );
-    assert_eq!(provider["hint"], "run rune connect");
+    // The key is exported, and an exported key wins over a stored one.
+    assert_eq!(
+        provider["hint"],
+        "correct $RUNE_DOCTOR_TEST_KEY, or unset it and run rune connect"
+    );
     let _ = std::net::TcpStream::connect(("127.0.0.1", port))
         .and_then(|mut stream| stream.write_all(b"GET / HTTP/1.1\r\nx-stop: 1\r\n\r\n"));
     let _ = server.join();
@@ -3869,4 +3882,109 @@ fn agents_lists_profiles_and_roles_with_their_sources() {
     assert!(out.stdout.contains("Quick answers"), "{}", out.stdout);
     assert!(out.stdout.contains("scout"), "{}", out.stdout);
     assert!(out.stdout.contains("warning: "), "{}", out.stdout);
+}
+
+/// Runs `rune` in a folder of its own, which is also its profile.
+fn alone(dir: &std::path::Path, args: &[&str]) -> Output {
+    let output = Command::new(binary())
+        .isolated_env()
+        .args(args)
+        .env("HOME", dir)
+        .env("RUNE_HOME", dir.join("state"))
+        .env("RUNE_CONFIG", dir.join("config.toml"))
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("XDG_DATA_HOME", dir.join("data"))
+        .env("OPENAI_API_KEY", "fixture-key")
+        .current_dir(dir)
+        .output()
+        .expect("run binary");
+    Output {
+        status: output.status.code(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+#[test]
+fn words_and_values_a_command_cannot_use_are_refused() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    // The settings are written there, and only into a folder of the user's own.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("private");
+    }
+    for (args, said) in [
+        (&["limits", "set"][..], "`set`"),
+        (&["sessions", "frob"], "`frob`"),
+        (&["sessions", "--limit", "1000"], "from 1 to 100"),
+        (&["sessions", "--limit", "0"], "from 1 to 100"),
+        (&["config", "set", "theme", "zzz"], "zzz"),
+    ] {
+        let refused = alone(dir.path(), args);
+        assert_ne!(refused.status, Some(0), "{args:?}: {}", refused.stdout);
+        assert!(
+            refused.stderr.contains(said),
+            "{args:?}: {}",
+            refused.stderr
+        );
+    }
+    assert!(!dir.path().join("config.toml").exists());
+    for args in [
+        &["limits"][..],
+        &["sessions"],
+        &["sessions", "--limit", "100"],
+        &["config", "set", "theme", "dusk"],
+    ] {
+        let done = alone(dir.path(), args);
+        assert_eq!(done.status, Some(0), "{args:?}: {}", done.stderr);
+    }
+}
+
+#[test]
+fn auto_mode_is_said_to_run_what_it_runs_without_a_review() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    for action in ["skill:tidy", "subagent:run"] {
+        let args = ["permissions", "--explain", action];
+        let shown = alone(dir.path(), &args);
+        assert!(
+            shown.stdout.contains("in auto mode it runs without asking"),
+            "{}",
+            shown.stdout
+        );
+        let json = alone(dir.path(), &[&args[..], &["--json"]].concat());
+        let json: serde_json::Value = serde_json::from_str(&json.stdout).expect("JSON");
+        assert_eq!(json["auto"]["settled"], "runs", "{json}");
+    }
+    // Someone who wrote a rule to be asked is asked.
+    let rule = "[[permission.rules]]\ntool = 'subagent'\nmatch = '*'\ndecision = 'ask'\n";
+    std::fs::write(dir.path().join(".rune.toml"), rule).expect("project file");
+    let asks = alone(dir.path(), &["permissions", "--explain", "subagent:run"]);
+    assert!(asks.stdout.contains("asks first"), "{}", asks.stdout);
+    // The file is named as a person writes its path.
+    assert!(asks.stdout.contains(".rune.toml"), "{}", asks.stdout);
+    assert!(!asks.stdout.contains("\\\\?\\"), "{}", asks.stdout);
+}
+
+#[test]
+fn a_provider_named_for_one_run_comes_with_its_own_model() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let shown = alone(dir.path(), &["--provider", "openai", "auth", "--json"]);
+    let shown: serde_json::Value = serde_json::from_str(&shown.stdout).expect("JSON");
+    let preset = rune_net::providers::lookup("openai").and_then(|entry| entry.default_model);
+    assert!(preset.is_some());
+    assert_eq!(shown["model"].as_str(), preset, "{shown}");
+}
+
+#[cfg(windows)]
+#[test]
+fn the_sandbox_is_not_said_to_be_missing_from_windows() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let shown = alone(dir.path(), &["sandbox", "explain"]);
+    assert!(
+        !shown.stdout.contains("no supported sandbox"),
+        "{}",
+        shown.stdout
+    );
 }

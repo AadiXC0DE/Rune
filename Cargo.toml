@@ -83,12 +83,17 @@ jiff = { version = "0.2", default-features = false }
 
 # Hashing
 sha2 = "0.10"
+sha1 = "0.10"
 signal-hook = "0.3"
+# Checks who signed in. The TLS library links it already.
+ring = { version = "0.17", default-features = false, features = ["alloc"] }
 getrandom = "0.2"
 rustix = { version = "1", default-features = false, features = ["std"] }
 
 # Dev
-insta = { version = "1", features = ["json"] }
+# Without its colours, which pull in a second import of the console keyboard
+# functions on Windows: linked beside the first, a call to one crashes.
+insta = { version = "1", default-features = false, features = ["json"] }
 tempfile = "3"
 
 [workspace.lints.rust]

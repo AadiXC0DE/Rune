@@ -81,6 +81,19 @@ pub struct Usage {
     /// Reasoning tokens, counted separately where the provider does so.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_tokens: Option<u64>,
+    /// What the gateway says it charged, in millionths of a dollar, where its
+    /// documentation says it reports that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billed_micros: Option<u64>,
+    /// What this cost, in millionths of a dollar, each request priced by its own
+    /// size. Set by whoever sent the request and knows its price; never written
+    /// down with the counts, which are the provider's.
+    #[serde(skip)]
+    pub priced_micros: Option<u64>,
+    /// Whether these are the counts of several requests. Some prices rise with
+    /// the size of a request, which a sum no longer tells.
+    #[serde(skip)]
+    pub summed: bool,
 }
 
 impl Usage {
@@ -92,6 +105,8 @@ impl Usage {
             && self.cache_read_tokens.is_none()
             && self.cache_write_tokens.is_none()
             && self.reasoning_tokens.is_none()
+            && self.billed_micros.is_none()
+            && self.priced_micros.is_none()
     }
 
     /// Combines two reports by taking the larger value per field.
@@ -114,13 +129,17 @@ impl Usage {
             cache_read_tokens: max(self.cache_read_tokens, other.cache_read_tokens),
             cache_write_tokens: max(self.cache_write_tokens, other.cache_write_tokens),
             reasoning_tokens: max(self.reasoning_tokens, other.reasoning_tokens),
+            billed_micros: max(self.billed_micros, other.billed_micros),
+            priced_micros: max(self.priced_micros, other.priced_micros),
+            summed: self.summed || other.summed,
         }
     }
 
     /// Combines the reports of two separate requests by adding each field.
     ///
     /// Every request is billed on its own, so a turn of several steps costs the
-    /// sum of them. A count neither side reported stays absent.
+    /// sum of them. A count neither side reported stays absent. An amount is kept
+    /// only while every request has one: part of a sum is no sum.
     #[must_use]
     pub fn merge_sum(self, other: Self) -> Self {
         fn sum(a: Option<u64>, b: Option<u64>) -> Option<u64> {
@@ -130,12 +149,21 @@ impl Usage {
                 (None, None) => None,
             }
         }
+        let amount = |one: Option<u64>, two: Option<u64>| match (one, two) {
+            (Some(one), Some(two)) => Some(one.saturating_add(two)),
+            (one, None) if other.is_empty() => one,
+            (None, two) if self.is_empty() => two,
+            _ => None,
+        };
         Self {
             input_tokens: sum(self.input_tokens, other.input_tokens),
             output_tokens: sum(self.output_tokens, other.output_tokens),
             cache_read_tokens: sum(self.cache_read_tokens, other.cache_read_tokens),
             cache_write_tokens: sum(self.cache_write_tokens, other.cache_write_tokens),
             reasoning_tokens: sum(self.reasoning_tokens, other.reasoning_tokens),
+            billed_micros: amount(self.billed_micros, other.billed_micros),
+            priced_micros: amount(self.priced_micros, other.priced_micros),
+            summed: self.summed || other.summed || !(self.is_empty() || other.is_empty()),
         }
     }
 }
@@ -293,6 +321,12 @@ pub trait StreamReducer {
         None
     }
 
+    /// What the provider named as the reason, when it declined on policy grounds
+    /// and gave one.
+    fn refusal(&self) -> Option<String> {
+        None
+    }
+
     /// Checks that the stream ended cleanly.
     ///
     /// Called after the transport reports end of stream. A reducer that never
@@ -349,17 +383,46 @@ pub fn stream_failure(error: &serde_json::Value, fallback: &str) -> RuneError {
         .and_then(serde_json::Value::as_str)
         .or_else(|| error.as_str())
         .unwrap_or(fallback);
-    if is_transient_failure(error) {
-        return RuneError::new(ErrorCode::RequestRejected, message.to_owned());
-    }
     let code = ["code", "type"]
         .iter()
         .find_map(|key| error.get(*key).and_then(serde_json::Value::as_str));
+    if let Some((kind, hint)) = code.and_then(crate::chatgpt::meaning) {
+        return crate::error::NetError::new(kind, message)
+            .with_provider_code(code.unwrap_or_default())
+            .with_hint(hint)
+            .to_rune_error();
+    }
+    // Read first: a limit that is used up is often named as a rate limit too.
+    if let Some(limit) = crate::error::limit_in_stream(error, code, message) {
+        return limit.to_rune_error();
+    }
+    if is_transient_failure(error) {
+        return RuneError::new(ErrorCode::RequestRejected, message.to_owned());
+    }
     if crate::error::is_overflow(None, code, message) {
         return RuneError::new(ErrorCode::TooLarge, message.to_owned())
             .with_provider_code("context_overflow");
     }
+    if crate::error::is_policy(&format!("{} {message}", code.unwrap_or_default())) {
+        return crate::error::NetError::new(crate::FailureKind::ContentFiltered, message)
+            .with_hint(crate::error::refusal_hint(error))
+            .to_rune_error();
+    }
     RuneError::new(ErrorCode::InvalidField, message.to_owned())
+}
+
+/// The names in a map of content filters that stopped something, as
+/// `{"violence": {"filtered": true}}`.
+pub(crate) fn filtered(filters: &serde_json::Value) -> Option<String> {
+    let names: Vec<String> = filters
+        .as_object()?
+        .iter()
+        .filter(|(_, filter)| {
+            filter.get("filtered").and_then(serde_json::Value::as_bool) == Some(true)
+        })
+        .map(|(name, _)| name.replace('_', " "))
+        .collect();
+    (!names.is_empty()).then(|| names.join(", "))
 }
 
 /// Returns true when a reported failure names a transient condition.
@@ -457,6 +520,66 @@ mod tests {
         let merged = first.merge_max(second);
         assert_eq!(merged.input_tokens, Some(150));
         assert_eq!(merged.output_tokens, Some(10));
+    }
+
+    #[test]
+    fn a_limit_named_inside_a_stream_is_not_taken_for_a_short_one() {
+        let limit = stream_failure(
+            &serde_json::json!({"type": "rate_limit_error", "message": "Usage limit reached"}),
+            "failed",
+        );
+        assert!(crate::error::is_limit(&limit), "{limit}");
+        assert_eq!(limit.message(), "Usage limit reached");
+        let short = stream_failure(
+            &serde_json::json!({"type": "rate_limit_error", "message": "Slow down"}),
+            "failed",
+        );
+        assert_eq!(short.code(), ErrorCode::RequestRejected);
+    }
+
+    #[test]
+    fn a_charge_is_summed_only_while_every_request_reported_one() {
+        let billed = |micros| Usage {
+            input_tokens: Some(10),
+            billed_micros: micros,
+            ..Usage::default()
+        };
+        let both = billed(Some(3)).merge_sum(billed(Some(4)));
+        assert_eq!(both.billed_micros, Some(7));
+        assert_eq!(both.merge_sum(billed(None)).billed_micros, None);
+        // The empty total a sum starts from is not a request.
+        let started = Usage::default().merge_sum(billed(Some(3)));
+        assert_eq!(started.billed_micros, Some(3));
+        assert_eq!(started.merge_sum(Usage::default()).billed_micros, Some(3));
+        assert_eq!(
+            billed(Some(3)).merge_max(billed(Some(3))).billed_micros,
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn a_sum_knows_it_is_one_and_is_not_written_down() {
+        let request = Usage {
+            input_tokens: Some(10),
+            priced_micros: Some(4),
+            ..Usage::default()
+        };
+        // An empty total and a response without counts add no request.
+        let alone = Usage::default().merge_sum(request);
+        assert!(!alone.merge_sum(Usage::default()).summed);
+        assert!(!request.merge_max(request).summed);
+        let two = alone.merge_sum(request);
+        assert!(two.summed);
+        assert_eq!(two.priced_micros, Some(8));
+        let unpriced = Usage {
+            priced_micros: None,
+            ..request
+        };
+        assert_eq!(two.merge_sum(unpriced).priced_micros, None);
+        assert_eq!(
+            serde_json::to_string(&two).expect("written"),
+            r#"{"input_tokens":20}"#
+        );
     }
 
     #[test]

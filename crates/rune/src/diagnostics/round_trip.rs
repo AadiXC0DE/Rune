@@ -142,14 +142,6 @@ impl ProviderReport {
         )
     }
 
-    /// The first check that failed, when one did.
-    #[must_use]
-    pub fn first_failure(&self) -> Option<&RoundTripCheck> {
-        self.checks
-            .iter()
-            .find(|check| check.status == Status::Failed)
-    }
-
     /// The report as text, one check a line.
     #[must_use]
     pub fn render(&self) -> String {
@@ -176,20 +168,19 @@ pub fn estimate_line(settings: &Settings, paths: &Paths) -> String {
             };
             prices.cost_at(&usage, rune_net::transport::now_timestamp())
         })
-        .map_or_else(
-            || "unknown".to_owned(),
-            |micro| format!("${}", four_places(micro)),
+        .map_or_else(|| "unknown".to_owned(), rune_net::cost::short_dollars);
+    if rune_net::chatgpt::is_plan(settings.provider.as_str()) {
+        return format!(
+            "sending 2 short requests to {} ({}), {}",
+            settings.provider,
+            settings.model,
+            rune_net::chatgpt::COVERED
         );
+    }
     format!(
         "sending 2 short requests to {} ({}); estimated cost {estimate}",
         settings.provider, settings.model
     )
-}
-
-/// Millionths of a dollar as dollars with four decimal places.
-fn four_places(micro: u64) -> String {
-    let hundreds = micro.saturating_add(50) / 100;
-    format!("{}.{:04}", hundreds / 10_000, hundreds % 10_000)
 }
 
 /// Sends one short tool round trip to the configured provider and reports
@@ -222,7 +213,7 @@ pub fn provider_check(
                 .push(RoundTripCheck::not_applicable("reachable", "nothing sent"));
             report
                 .checks
-                .push(RoundTripCheck::failed("authenticated", err.message()));
+                .push(RoundTripCheck::failed("authenticated", with_hint(&err)));
             skip_rest(&mut report, settings, paths);
             return Ok(report);
         }
@@ -260,20 +251,30 @@ pub fn provider_check(
             replay: replay_field(settings),
         },
     );
-    let total = responses.iter().fold(Usage::default(), |mut total, usage| {
-        add_usage(&mut total, &usage.usage);
-        total
+    let total = responses.iter().fold(Usage::default(), |total, response| {
+        total.merge_sum(response.usage)
     });
-    report.cost_usd = crate::provider_setup::cached_prices(settings, paths)
-        .and_then(|prices| prices.cost_at(&total, rune_net::transport::now_timestamp()))
-        .map(rune_net::models_dev::dollars);
+    report.cost_usd = rune_net::models_dev::cost_of(
+        crate::provider_setup::cached_prices(settings, paths),
+        &total,
+        rune_net::transport::now_timestamp(),
+    )
+    .map(rune_net::models_dev::dollars);
     report.checks.push(limits_check(settings, paths));
     report.checks.push(RoundTripCheck::value(
         "cost",
-        report
-            .cost_usd
-            .as_ref()
-            .map_or_else(|| "unknown".to_owned(), |cost| format!("${cost}")),
+        report.cost_usd.as_ref().map_or_else(
+            || {
+                let plan = rune_net::chatgpt::is_plan(settings.provider.as_str());
+                if plan {
+                    rune_net::chatgpt::COVERED
+                } else {
+                    "unknown"
+                }
+                .to_owned()
+            },
+            |cost| format!("${cost}"),
+        ),
     ));
     Ok(report)
 }
@@ -294,6 +295,14 @@ struct Exchange<'a> {
     replay: Option<&'static str>,
 }
 
+/// What an error says, followed by what to do about it.
+fn with_hint(err: &RuneError) -> String {
+    match err.hint() {
+        Some(hint) => format!("{}; {hint}", err.message()),
+        None => err.message().to_owned(),
+    }
+}
+
 /// Fills in the checks the exchange decides.
 fn judge(report: &mut ProviderReport, exchange: &Exchange<'_>) {
     let checks = &mut report.checks;
@@ -306,7 +315,7 @@ fn judge(report: &mut ProviderReport, exchange: &Exchange<'_>) {
     if exchange.responses.is_empty() {
         if let Some(err) = refused {
             checks.push(RoundTripCheck::ok("reachable", ""));
-            checks.push(RoundTripCheck::failed("authenticated", err.message()));
+            checks.push(RoundTripCheck::failed("authenticated", with_hint(err)));
             push_rest_not_applicable(checks);
             return;
         }
@@ -330,7 +339,7 @@ fn judge(report: &mut ProviderReport, exchange: &Exchange<'_>) {
             format!("called {other} instead of {TOOL_NAME}"),
         ),
         (None, Some(err)) if first_failed => {
-            RoundTripCheck::failed("tool call parsed", err.message())
+            RoundTripCheck::failed("tool call parsed", with_hint(err))
         }
         (None, _) => RoundTripCheck::failed("tool call parsed", "no tool call"),
     });
@@ -359,7 +368,7 @@ fn judge(report: &mut ProviderReport, exchange: &Exchange<'_>) {
     });
     let mut total = Usage::default();
     for response in exchange.responses {
-        add_usage(&mut total, &response.usage);
+        total = total.merge_sum(response.usage);
     }
     checks.push(if total.is_empty() {
         RoundTripCheck::failed("usage reported", "no token counts in the responses")
@@ -445,19 +454,6 @@ fn replay_field(settings: &Settings) -> Option<&'static str> {
     }
 }
 
-fn add_usage(total: &mut Usage, usage: &Usage) {
-    let add = |total: &mut Option<u64>, value: Option<u64>| {
-        if let Some(value) = value {
-            *total = Some(total.unwrap_or_default().saturating_add(value));
-        }
-    };
-    add(&mut total.input_tokens, usage.input_tokens);
-    add(&mut total.output_tokens, usage.output_tokens);
-    add(&mut total.cache_read_tokens, usage.cache_read_tokens);
-    add(&mut total.cache_write_tokens, usage.cache_write_tokens);
-    add(&mut total.reasoning_tokens, usage.reasoning_tokens);
-}
-
 /// A turn host with one tool, no project context and tight limits.
 struct RoundTripHost {
     dialect: Box<dyn Provider>,
@@ -523,6 +519,40 @@ impl RoundTripHost {
 }
 
 impl Host for RoundTripHost {
+    // Two short requests with nothing around them: no conversation to keep, no
+    // hooks, no spending limit beyond the two.
+    rune_agent::host_without!(
+        fast_mode,
+        provider_order,
+        provider_strict,
+        prepare_request,
+        compact_now,
+        observed_overflow,
+        context_replaced,
+        compaction_abandoned,
+        pre_compact,
+        turn_end,
+        answer_note,
+        refused,
+        step_appendix,
+        journal,
+        step_results,
+        record_child_usage,
+        request_cut,
+        late_work,
+        host_refused,
+        check_spending,
+        step_cost,
+        other_providers,
+        pre_tool_outcome,
+        post_tool_effect,
+        tool_attachments,
+        accepts_images,
+        cache_key,
+        conversation,
+        temperature
+    );
+
     fn dialect(&self) -> &dyn Provider {
         self.dialect.as_ref()
     }
@@ -752,13 +782,5 @@ mod tests {
         assert_eq!(status(&report, "reachable").1, "failed: connection refused");
         assert_eq!(status(&report, "authenticated").0, Status::NotApplicable);
         assert_eq!(status(&report, "usage reported").0, Status::NotApplicable);
-    }
-
-    #[test]
-    fn the_estimate_has_four_decimal_places() {
-        assert_eq!(four_places(0), "0.0000");
-        assert_eq!(four_places(1_234), "0.0012");
-        assert_eq!(four_places(1_250_049), "1.2500");
-        assert_eq!(four_places(9_999_950), "10.0000");
     }
 }

@@ -48,6 +48,35 @@ fn a_misspelled_rule_leaves_a_deny_in_force() {
     assert!(!clock.contains("allowed"), "{clock}");
 }
 
+/// The usual way to make the folder is `mkdir`, which leaves it readable.
+#[cfg(unix)]
+#[test]
+fn a_setting_is_saved_in_a_folder_made_by_hand() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let root = tempfile::tempdir().expect("temporary directory");
+    let folder = root.path().join("config/rune");
+    std::fs::create_dir_all(&folder).expect("folder");
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let output = Command::new(env!("CARGO_BIN_EXE_rune"))
+        .isolated_env()
+        .env("HOME", root.path())
+        .env("RUNE_HOME", root.path().join("state"))
+        .env("XDG_CONFIG_HOME", root.path().join("config"))
+        .env("XDG_DATA_HOME", root.path().join("data"))
+        .env_remove("RUNE_CONFIG")
+        .current_dir(root.path())
+        .args(["config", "set", "effort", "low"])
+        .output()
+        .expect("run rune");
+    assert!(output.status.success(), "{output:?}");
+    assert!(folder.join("config.toml").is_file());
+    let mode = std::fs::metadata(&folder)
+        .expect("folder")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o700);
+}
+
 #[test]
 fn a_run_says_which_setting_was_not_understood() {
     let root = tempfile::tempdir().expect("temporary directory");

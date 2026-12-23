@@ -5,7 +5,7 @@ use serde_json::json;
 
 use crate::contract::{Activity, ExecutionContext, Tool, ToolOutput, validate_closed_arguments};
 use crate::mutation::{self, LiteralEdit, Occurrence};
-use crate::workspace::resolve;
+use crate::workspace::{resolve, shown_path};
 
 /// Replaces one or more exact runs of text atomically inside a file.
 #[derive(Clone, Copy, Debug, Default)]
@@ -122,11 +122,12 @@ impl Tool for EditFile {
         };
         let mut output = ToolOutput::success(format!(
             "Edited `{}` ({}, {}{relaxed})",
-            applied.path(),
+            shown_path(context, applied.path()),
             count_phrase(applied.replacements()),
             mutation::detail(&applied)
         ));
         output.diff = diff;
+        crate::edit_check::add_note(&mut output, &[applied], context);
         Ok(output)
     }
 }
@@ -909,5 +910,71 @@ mod tests {
             .expect_err("empty");
         assert_eq!(err.field(), Some("old_string"));
         assert_eq!(std::fs::read(&path).expect("read"), b"alpha\n");
+    }
+
+    #[test]
+    fn a_file_in_another_encoding_is_read_edited_and_kept_in_it() {
+        let utf16 =
+            |text: &str| -> Vec<u8> { text.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+        for (name, before, after) in [
+            (
+                "wide.txt",
+                utf16("\u{feff}héllo\r\nworld 日\r\n"),
+                utf16("\u{feff}héllo\r\nWORLD é\r\n"),
+            ),
+            (
+                "page.txt",
+                b"caf\xe9 \x93one\x94\r\nworld \x80\r\n".to_vec(),
+                b"caf\xe9 \x93one\x94\r\nWORLD \xe9\r\n".to_vec(),
+            ),
+        ] {
+            let (dir, context) = workspace();
+            let path = dir.path().join(name);
+            std::fs::write(&path, &before).expect("seed");
+            let registry = crate::inventory::builtin_default().expect("registry");
+            let call = |tool: &str, arguments: serde_json::Value| {
+                let output = registry.call(tool, &arguments, &context).expect("call");
+                assert!(!output.is_error, "{name} {tool}: {}", output.text);
+                output.text
+            };
+            // The model copies the line as it was shown.
+            let shown = call("read_file", json!({ "path": name }));
+            let line = shown
+                .lines()
+                .find_map(|line| {
+                    line.split_once('\t')
+                        .filter(|(_, text)| text.contains("world"))
+                })
+                .map(|(_, text)| text.to_owned())
+                .expect("the line");
+            call(
+                "edit_file",
+                json!({ "path": name, "old_string": line, "new_string": "WORLD é" }),
+            );
+            assert_eq!(std::fs::read(&path).expect("read"), after, "{name}");
+            // A whole file written over it keeps the encoding and the line
+            // endings too.
+            call("write_file", json!({ "path": name, "content": "é\n" }));
+            let whole = std::fs::read(&path).expect("read");
+            assert!(
+                whole == utf16("\u{feff}é\r\n") || whole == b"\xe9\r\n",
+                "{name}: {whole:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_character_a_code_page_lacks_is_refused_and_the_file_kept() {
+        let (dir, context) = workspace();
+        let path = dir.path().join("page.txt");
+        std::fs::write(&path, b"caf\xe9\n").expect("seed");
+        let error = EditFile
+            .call(
+                &json!({ "path": "page.txt", "old_string": "café", "new_string": "日本" }),
+                &context,
+            )
+            .expect_err("refused");
+        assert!(error.message().contains("has no `日`"), "{error}");
+        assert_eq!(std::fs::read(&path).expect("read"), b"caf\xe9\n");
     }
 }

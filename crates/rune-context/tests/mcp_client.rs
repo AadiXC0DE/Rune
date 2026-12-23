@@ -24,7 +24,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use rune_context::mcp::client::{Client, Credential, Expiry, FixedEnvironment, Variables};
+use rune_context::mcp::client::{
+    Client, Credential, Expiry, FixedEnvironment, OnFailure, Variables,
+};
 use rune_context::mcp::{ServerConfig, Transport};
 use rune_core::budget::{Budget, BudgetSet, LimitName};
 use rune_core::config::Layer;
@@ -254,6 +256,27 @@ fn requests_a_server_makes_during_a_call_are_answered() {
         .expect("called");
     assert_eq!(outcome.text, "answered");
     assert!(!outcome.is_error);
+    client.shutdown();
+}
+
+#[test]
+fn ordinary_lines_on_a_servers_output_are_skipped_and_noted() {
+    let fixture = Fixture::new("chatty");
+    let client = Client::new(&budget());
+    let report = client
+        .connect_all(&[fixture.config("fixture")])
+        .expect("connected");
+    assert!(report.is_complete(), "{report:?}");
+    let outcome = client
+        .call("mcp_fixture_greet", &json!({ "who": "world" }))
+        .expect("called");
+    assert_eq!(outcome.text, "hello from the fixture");
+    let warnings = client.server("fixture").expect("status").warnings;
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("fixture server v1 listening on stdio"),
+        "{warnings:?}"
+    );
     client.shutdown();
 }
 
@@ -1335,6 +1358,154 @@ fn a_server_that_has_not_answered_offers_its_cached_tools_until_it_does() {
     uncached.connect_all(&[config]).expect("connected");
     assert!(uncached.tools().is_empty());
     uncached.shutdown();
+}
+
+/// Starts a server that answers once `open` creates its gate.
+fn gated(cache: Option<&camino::Utf8Path>) -> (Fixture, std::path::PathBuf, Arc<Client>) {
+    let mut fixture = Fixture::new("gated");
+    let gate = fixture.directory.path().join("gate");
+    fixture.marker = Some(gate.to_string_lossy().into_owned());
+    let client = Arc::new(Client::new(&budget()));
+    if let Some(cache) = cache {
+        client.cache_tools_in(cache.to_owned());
+    }
+    (fixture, gate, client)
+}
+
+fn unexpected() -> OnFailure {
+    Arc::new(|failure, _| panic!("{failure:?}"))
+}
+
+#[test]
+fn a_started_server_is_waited_for_only_where_it_is_needed() {
+    let (fixture, gate, client) = gated(None);
+    let other = Fixture::new("standard");
+    let mut config = fixture.config("slow");
+    config.startup_timeout_ms = 60_000;
+    // Returns although the first server has not said a word.
+    client
+        .start(&[config, other.config("quick")], &unexpected())
+        .expect("started");
+    assert!(
+        client
+            .wait_started(Some("quick"), None, &|| false)
+            .is_empty()
+    );
+    let outcome = client
+        .call("mcp_quick_greet", &json!({ "who": "world" }))
+        .expect("called past the slow one");
+    assert_eq!(outcome.text, "hello from the fixture");
+    let slow = client.server("slow").expect("status");
+    assert!(slow.starting && !slow.connected, "{slow:?}");
+    assert!(client.awaits_listing());
+
+    // The wait ends with the server, and its tools have joined.
+    std::fs::write(&gate, "").expect("open the gate");
+    assert!(client.wait_started(None, None, &|| false).is_empty());
+    assert!(!client.awaits_listing());
+    let names: Vec<_> = client.tools().into_iter().map(|tool| tool.name).collect();
+    assert_eq!(
+        names,
+        [
+            "mcp_slow_greet",
+            "mcp_slow_ping",
+            "mcp_quick_greet",
+            "mcp_quick_ping"
+        ]
+    );
+    client.shutdown();
+}
+
+#[test]
+fn cached_tools_are_offered_at_once_and_a_call_waits_for_the_server() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let cache = camino::Utf8PathBuf::from_path_buf(directory.path().join("mcp-tools"))
+        .expect("utf8 cache path");
+    let (fixture, gate, client) = gated(Some(&cache));
+    let mut config = fixture.config("fixture");
+    config.startup_timeout_ms = 60_000;
+    std::fs::write(&gate, "").expect("open the gate");
+    client.connect_all(&[config.clone()]).expect("connected");
+    let listed = client.tools();
+    client.shutdown();
+    std::fs::remove_file(&gate).expect("close the gate");
+
+    let client = Arc::new(Client::new(&budget()));
+    client.cache_tools_in(cache);
+    client.start(&[config], &unexpected()).expect("started");
+    assert_eq!(client.tools(), listed);
+    assert!(!client.awaits_listing());
+    std::thread::scope(|scope| {
+        let call = scope.spawn(|| client.call("mcp_fixture_greet", &json!({ "who": "world" })));
+        std::fs::write(&gate, "").expect("open the gate");
+        let outcome = call.join().expect("caller").expect("called");
+        assert_eq!(outcome.text, "hello from the fixture");
+    });
+    let status = client.server("fixture").expect("status");
+    // One start served the call; none was thrown away.
+    assert!(status.connected && status.restarts == 0, "{status:?}");
+    client.shutdown();
+}
+
+#[test]
+fn a_server_that_fails_to_start_is_reported_before_the_wait_ends() {
+    let client = Arc::new(Client::new(&budget()));
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&told);
+    let report: OnFailure = Arc::new(move |failure, status| {
+        sink.lock()
+            .expect("lock")
+            .push((failure.server.clone(), status.unavailable));
+    });
+    client
+        .start(&[missing_config("gone")], &report)
+        .expect("started");
+    let failed = client.wait_started(Some("gone"), None, &|| false);
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(failed[0].error.code(), ErrorCode::TransportFailure);
+    assert_eq!(*told.lock().expect("lock"), [("gone".to_owned(), true)]);
+}
+
+#[test]
+fn a_server_that_is_gone_is_offered_from_the_cache_once_at_most() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let cache = camino::Utf8PathBuf::from_path_buf(directory.path().join("mcp-tools"))
+        .expect("utf8 cache path");
+    let config = missing_config("gone");
+    let tools = {
+        let fixture = Fixture::new("standard");
+        let client = Client::new(&budget());
+        client
+            .connect_all(&[fixture.config("gone")])
+            .expect("connected");
+        client.tools()
+    };
+    rune_context::mcp::cache::store(&cache, &config, &tools).expect("listing");
+    let quiet: OnFailure = Arc::new(|_, _| {});
+    for offered in [2, 0] {
+        let client = Arc::new(Client::new(&budget()));
+        client.cache_tools_in(cache.clone());
+        client
+            .start(std::slice::from_ref(&config), &quiet)
+            .expect("started");
+        let failed = client.wait_started(Some("gone"), None, &|| false);
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!(client.tools().len(), offered);
+    }
+}
+
+#[test]
+fn shutting_down_ends_a_server_that_is_still_starting() {
+    let (fixture, _gate, client) = gated(None);
+    let mut config = fixture.config("slow");
+    config.startup_timeout_ms = 60_000;
+    client.start(&[config], &unexpected()).expect("started");
+    client.shutdown();
+    // Far less than the minute the server would have been given, however long
+    // this machine takes to end a process.
+    client.wait_started(Some("slow"), None, &|| false);
+    let status = client.server("slow").expect("status");
+    assert!(!status.starting && !status.connected, "{status:?}");
 }
 
 // ---------------------------------------------------------------------------

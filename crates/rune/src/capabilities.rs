@@ -7,12 +7,15 @@ use rune_core::config::Settings;
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::Paths;
 use rune_net::catalog::DEFAULT_CONTEXT_WINDOW;
+use rune_net::compat::Images;
 use rune_net::provider::{ProviderCapabilities, Routing, ToolStreaming};
 use serde::Serialize;
 
 use crate::{cli::Launch, provider_setup};
 
-/// Reported capabilities describe the dialect, not undisclosed model restrictions.
+/// What a request to the selected model can carry: what the dialect can say,
+/// narrowed by what is known of the model. A model nothing is known about keeps
+/// the dialect's answer.
 #[derive(Debug, Serialize)]
 pub struct Report {
     provider: String,
@@ -37,7 +40,13 @@ pub struct Check {
 pub fn check(settings: &Settings, paths: &Paths, launch: &Launch) -> Result<Check> {
     settings.require_model()?;
     let dialect = provider_setup::dialect_for(&settings.provider);
-    let capabilities = dialect.capabilities();
+    let expressible = dialect.capabilities();
+    let compat = provider_setup::compat_for(settings, &settings.model)?;
+    let capabilities = ProviderCapabilities {
+        efforts: compat.model.efforts,
+        images: expressible.images && takes_images(settings, paths, compat.model.images),
+        ..expressible
+    };
     let error = dialect
         .validate(&provider_setup::selection_plan(settings))
         .and_then(|()| {
@@ -54,10 +63,12 @@ pub fn check(settings: &Settings, paths: &Paths, launch: &Launch) -> Result<Chec
                 ),
             ] {
                 if required && !supported {
-                    return Err(RuneError::new(
-                        ErrorCode::Unsupported,
-                        format!("the `{}` dialect does not support {field}", dialect.name()),
-                    ));
+                    let reason = if field == "images" && expressible.images {
+                        format!("`{}` does not take images", settings.model)
+                    } else {
+                        format!("the `{}` dialect does not support {field}", dialect.name())
+                    };
+                    return Err(RuneError::new(ErrorCode::Unsupported, reason));
                 }
             }
             Ok(())
@@ -70,7 +81,7 @@ pub fn check(settings: &Settings, paths: &Paths, launch: &Launch) -> Result<Chec
             provider: settings.provider.to_string(),
             model: settings.model.clone(),
             dialect: dialect.name(),
-            scope: "dialect",
+            scope: "model",
             capabilities,
             routing: dialect.routing() == Routing::Supported,
             context_window,
@@ -80,6 +91,17 @@ pub fn check(settings: &Settings, paths: &Paths, launch: &Launch) -> Result<Chec
         },
         error,
     })
+}
+
+/// Whether an image reaches the model: one the compatibility table knows to
+/// read none has them taken out of its requests, and for the others the cached
+/// catalog says.
+fn takes_images(settings: &Settings, paths: &Paths, known: Images) -> bool {
+    match known {
+        Images::No => false,
+        Images::Yes => true,
+        Images::Unknown => provider_setup::cached_vision(settings, paths).unwrap_or(true),
+    }
 }
 
 fn context(settings: &Settings, paths: &Paths, allow_lookup: bool) -> (u64, String) {
@@ -122,11 +144,7 @@ pub fn render(report: &Report) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "provider       {}", report.provider);
     let _ = writeln!(out, "model          {}", report.model);
-    let _ = writeln!(
-        out,
-        "dialect        {} (dialect capabilities)",
-        report.dialect
-    );
+    let _ = writeln!(out, "dialect        {}", report.dialect);
     let efforts: Vec<_> = report
         .capabilities
         .efforts

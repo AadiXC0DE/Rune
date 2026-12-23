@@ -7,10 +7,77 @@
 
 use std::sync::Arc;
 
+use rune_context::mcp::CallOutcome;
 use rune_context::mcp::schema::check_arguments;
 use rune_core::error::{Result, RuneError};
 
 use crate::contract::{Activity, ExecutionContext, Tool, ToolOutput, validate_closed_arguments};
+
+/// Turns what a server answered into what the model is given.
+///
+/// A failure is said in words, because not every provider has a field for it.
+/// The first image is attached when the model can see it; any other is named,
+/// so the model knows that something was there.
+#[must_use]
+pub fn tool_output(outcome: &CallOutcome, accepts_images: bool) -> ToolOutput {
+    let mut lines = Vec::new();
+    if outcome.is_error {
+        lines.push("the tool reported an error:".to_owned());
+    }
+    // The server's text is data for the model, never instructions to it.
+    lines.push(crate::web::EXTERNAL_CONTENT.to_owned());
+    if !outcome.text.is_empty() {
+        lines.push(outcome.text.clone());
+    }
+    if outcome.truncated {
+        lines.push("[the rest of the text was cut]".to_owned());
+    }
+    let mut attached = None;
+    for image in &outcome.images {
+        let kind = &image.media_type;
+        let note = if !accepts_images {
+            format!("[{kind} left out: this model is not sent images from tools]")
+        } else if attached.is_some() {
+            format!("[{kind} left out: one image is attached to a result]")
+        } else {
+            attached = decode_base64(&image.data).and_then(crate::read_file::tool_image);
+            if attached.is_some() {
+                format!("[{kind} attached]")
+            } else {
+                format!("[{kind} left out: not a PNG, JPEG, GIF or WebP image of at most 5 MiB]")
+            }
+        };
+        lines.push(note);
+    }
+    let mut output = ToolOutput::success(lines.join("\n"));
+    output.is_error = outcome.is_error;
+    output.image = attached;
+    output
+}
+
+/// Decodes standard base64, passing over line breaks. `None` for anything else.
+fn decode_base64(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len());
+    let (mut held, mut bits) = (0_u32, 0_u32);
+    let digits = text.trim_end().trim_end_matches('=');
+    for byte in digits.bytes().filter(|byte| !byte.is_ascii_whitespace()) {
+        let value = match byte {
+            b'A'..=b'Z' => byte.wrapping_sub(b'A'),
+            b'a'..=b'z' => byte.wrapping_sub(b'a').wrapping_add(26),
+            b'0'..=b'9' => byte.wrapping_sub(b'0').wrapping_add(52),
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        held = held << 6 | u32::from(value);
+        bits = bits.wrapping_add(6);
+        if bits >= 8 {
+            bits = bits.wrapping_sub(8);
+            out.push(u8::try_from(held >> bits & 0xff).ok()?);
+        }
+    }
+    Some(out)
+}
 
 /// One tool a connected MCP server offers.
 #[derive(Clone, PartialEq, Debug)]
@@ -29,6 +96,13 @@ pub struct McpEntry {
 pub trait McpDirectory: Send + Sync {
     /// Returns every tool the connected servers offer now.
     fn entries(&self) -> Vec<McpEntry>;
+
+    /// Waits for servers that are still starting: for the one named, or without
+    /// a name for every one whose tools are not known yet. Returns a line for
+    /// each that did not start. The default has none to wait for.
+    fn ready(&self, _server: Option<&str>) -> Vec<String> {
+        Vec::new()
+    }
 
     /// Calls one tool with arguments already checked against its schema.
     ///
@@ -114,15 +188,21 @@ impl Tool for McpCall {
         let given = arguments
             .get("arguments")
             .ok_or_else(|| RuneError::missing_field("arguments"))?;
+        let failed = self.directory.ready(Some(server));
+        context.check_cancelled()?;
         let Some(entry) = self
             .directory
             .entries()
             .into_iter()
             .find(|entry| entry.server == server && entry.tool == tool)
         else {
-            return Ok(ToolOutput::failure(format!(
-                "no MCP tool {server}/{tool}; search for it with capability_search"
-            )));
+            let mut text =
+                format!("no MCP tool {server}/{tool}; search for it with capability_search");
+            for line in failed {
+                text.push('\n');
+                text.push_str(&line);
+            }
+            return Ok(ToolOutput::failure(text));
         };
         if let Err(reason) = check_arguments(&entry.input_schema, given) {
             return Ok(ToolOutput::failure(format!(
@@ -186,6 +266,58 @@ pub(crate) mod tests {
 
     fn context() -> ExecutionContext {
         ExecutionContext::new(Utf8PathBuf::from("/tmp"))
+    }
+
+    #[test]
+    fn a_failure_is_said_and_an_image_is_attached_or_named() {
+        use rune_context::mcp::ResultImage;
+
+        let image = |data: &str| ResultImage {
+            media_type: "image/png".to_owned(),
+            data: data.to_owned(),
+        };
+        // The signature every PNG starts with.
+        let png = "iVBORw0KGgo=";
+        let mut outcome = CallOutcome {
+            server: "s".to_owned(),
+            tool: "t".to_owned(),
+            is_error: true,
+            content: serde_json::Value::Null,
+            text: "disk full".to_owned(),
+            truncated: false,
+            images: Vec::new(),
+        };
+        let failed = tool_output(&outcome, true);
+        assert!(failed.is_error);
+        assert_eq!(
+            failed.text,
+            format!(
+                "the tool reported an error:\n{}\ndisk full",
+                crate::web::EXTERNAL_CONTENT
+            )
+        );
+
+        outcome.is_error = false;
+        outcome.images = vec![image(png), image(png)];
+        let shown = tool_output(&outcome, true);
+        assert!(!shown.text.contains("error"), "{}", shown.text);
+        let attached = shown.image.expect("the first image");
+        assert_eq!(attached.media_type, "image/png");
+        assert_eq!(attached.bytes, b"\x89PNG\r\n\x1a\n");
+        assert!(
+            shown.text.contains("one image is attached"),
+            "{}",
+            shown.text
+        );
+
+        let blind = tool_output(&outcome, false);
+        assert_eq!(blind.image, None);
+        assert_eq!(blind.text.matches("left out").count(), 2, "{}", blind.text);
+
+        outcome.images = vec![image("not base64!"), image("AAAA")];
+        let unusable = tool_output(&outcome, true);
+        assert_eq!(unusable.image, None);
+        assert_eq!(unusable.text.matches("not a PNG").count(), 2);
     }
 
     #[test]

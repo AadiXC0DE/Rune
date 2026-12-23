@@ -253,6 +253,12 @@ impl Paths {
         self.state_root.join(names::CREDENTIALS_FILE)
     }
 
+    /// Path of the file with the sign-in to a ChatGPT plan.
+    #[must_use]
+    pub fn plan_sign_in_file(&self) -> Utf8PathBuf {
+        self.state_root.join("chatgpt.json")
+    }
+
     /// Path of the credential lock file.
     #[must_use]
     pub fn credentials_lock(&self) -> Utf8PathBuf {
@@ -305,12 +311,24 @@ impl Paths {
     /// Creates the state and data roots with restrictive permissions.
     ///
     /// Idempotent. Existing directories are verified rather than changed, so a
-    /// widened directory is reported instead of silently trusted.
+    /// widened directory is reported instead of silently trusted. The one
+    /// exception is described at [`Paths::ensure_config_root`].
     pub fn ensure_roots(&self) -> Result<()> {
-        for root in [&self.config_root, &self.state_root, &self.data_root] {
+        self.ensure_config_root()?;
+        for root in [&self.state_root, &self.data_root] {
             create_dir_private(root)?;
         }
         Ok(())
+    }
+
+    /// Creates the configuration root with restrictive permissions.
+    ///
+    /// People make this directory by hand, with the usual mode. When others
+    /// could only read it, it is closed to them and then used. It holds settings;
+    /// credentials and tokens are kept elsewhere, where any wider mode is refused.
+    pub fn ensure_config_root(&self) -> Result<()> {
+        close_readable_dir(&self.config_root);
+        create_dir_private(&self.config_root)
     }
 
     /// Returns true when a legacy directory exists and the new layout is unused.
@@ -381,6 +399,34 @@ pub fn plain_spelling(path: &str) -> Option<String> {
         }
     }
     Some(plain)
+}
+
+/// Why Windows would take a path for another file than it spells, or `None` when
+/// it would not: a device such as `nul` or `com1.txt`, a stream (`a:b`), or a
+/// name whose last dot or space it drops.
+#[must_use]
+pub fn windows_name_problem(path: &str) -> Option<String> {
+    let rest = path.strip_prefix("\\\\?\\").unwrap_or(path);
+    let drive = rest.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && rest.as_bytes().get(1) == Some(&b':');
+    let rest = if drive { &rest[2..] } else { rest };
+    rest.split(['/', '\\'])
+        .filter(|name| !matches!(*name, "" | "." | ".."))
+        .find_map(|name| {
+            if is_device_name(name) {
+                Some(format!("`{name}` is the name of a device on Windows"))
+            } else if name.contains(':') {
+                Some(format!(
+                    "`{name}` has a `:`, which on Windows names a hidden stream of a file"
+                ))
+            } else if name.ends_with(['.', ' ']) {
+                Some(format!(
+                    "`{name}` ends in a dot or a space, which Windows leaves out"
+                ))
+            } else {
+                None
+            }
+        })
 }
 
 /// True for the names Windows treats as devices in any folder, with or
@@ -524,13 +570,55 @@ pub fn create_dir_private(path: &Utf8Path) -> Result<()> {
             Ok(())
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir_all(path)?;
+            // Private from the start: another process of the same user may look at
+            // it between two steps, and would refuse a directory others can read.
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            set_dir_mode(&mut builder, DIR_MODE);
+            builder.create(path)?;
             set_mode(path, DIR_MODE)?;
             Ok(())
         }
         Err(err) => Err(err.into()),
     }
 }
+
+/// Creates one of Rune's directories when it is missing, for its owner alone.
+///
+/// Whatever writes there first decides the mode, and one that others can read is
+/// refused by the next part that keeps something private in it. One that exists is
+/// left as it is.
+pub fn create_missing_dir(path: &Utf8Path) -> Result<()> {
+    if std::fs::symlink_metadata(path).is_ok() {
+        return Ok(());
+    }
+    create_dir_private(path)
+}
+
+/// Clears the group and other bits of a directory that others could read but
+/// not write to. Nobody else could have put anything in it.
+///
+/// Anything else is left as it is, for [`create_dir_private`] to judge.
+#[cfg(unix)]
+fn close_readable_dir(path: &Utf8Path) {
+    use std::os::unix::fs::MetadataExt;
+
+    /// Bits that let someone else change what is in the directory.
+    const WRITABLE_BY_OTHERS: u32 = 0o022;
+
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    let mode = meta.mode() & 0o777;
+    if meta.is_dir() && mode & !DIR_MODE != 0 && mode & WRITABLE_BY_OTHERS == 0 {
+        // Only its owner can do this. When it fails the check reports the mode.
+        let _ = set_mode(path, mode & DIR_MODE);
+    }
+}
+
+/// Leaves directories alone on platforms without POSIX modes.
+#[cfg(not(unix))]
+fn close_readable_dir(_path: &Utf8Path) {}
 
 /// Verifies that a directory has no group or other bits set.
 ///
@@ -599,6 +687,22 @@ pub fn write_private_bytes(path: &Utf8Path, bytes: &[u8]) -> Result<()> {
 /// Closing it releases the lock, including after a process exits. The file must
 /// remain on disk so waiting writers all lock the same inode.
 pub fn lock_private(path: &Utf8Path) -> Result<std::fs::File> {
+    let file = open_lock(path)?;
+    file.lock()?;
+    Ok(file)
+}
+
+/// [`lock_private`], or `None` at once when another handle holds the lock.
+pub fn try_lock_private(path: &Utf8Path) -> Result<Option<std::fs::File>> {
+    let file = open_lock(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
+fn open_lock(path: &Utf8Path) -> Result<std::fs::File> {
     verify_replacement_target(path)?;
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
@@ -606,7 +710,6 @@ pub fn lock_private(path: &Utf8Path) -> Result<std::fs::File> {
     let file = options.open(path)?;
     verify_replacement_target(path)?;
     verify_mode(path, &file.metadata()?, FILE_MODE)?;
-    file.lock()?;
     Ok(file)
 }
 
@@ -768,6 +871,17 @@ fn set_mode(path: &Utf8Path, mode: u32) -> Result<()> {
 fn set_mode(_path: &Utf8Path, _mode: u32) -> Result<()> {
     Ok(())
 }
+
+/// Applies a creation mode to a directory builder.
+#[cfg(unix)]
+fn set_dir_mode(builder: &mut std::fs::DirBuilder, mode: u32) {
+    use std::os::unix::fs::DirBuilderExt;
+    builder.mode(mode);
+}
+
+/// Applies a creation mode to a directory builder.
+#[cfg(not(unix))]
+fn set_dir_mode(_builder: &mut std::fs::DirBuilder, _mode: u32) {}
 
 /// Applies a creation mode to an open options builder.
 #[cfg(unix)]
@@ -1106,18 +1220,87 @@ mod tests {
         }
     }
 
+    /// Makes a directory below `root` with exactly `mode`.
+    #[cfg(unix)]
+    fn directory_with_mode(root: &tempfile::TempDir, name: &str, mode: u32) -> Utf8PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = Utf8PathBuf::from_path_buf(root.path().join(name)).expect("utf8");
+        std::fs::create_dir(&path).expect("create");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        path
+    }
+
+    #[cfg(unix)]
+    fn mode_of(path: &Utf8Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).expect("meta").permissions().mode() & 0o777
+    }
+
+    /// Of two sessions started at once in a new home, one makes the folders and the
+    /// other looks at them meanwhile. It must never see one that others can read.
     #[cfg(unix)]
     #[test]
-    fn widened_directory_is_refused() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::TempDir::new().expect("tempdir");
-        let target = Utf8PathBuf::from_path_buf(dir.path().join("state")).expect("utf8");
-        std::fs::create_dir(&target).expect("create");
-        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    fn a_directory_is_private_from_the_moment_it_is_there() {
+        use std::os::unix::fs::MetadataExt as _;
+        let root = tempfile::tempdir().expect("tempdir");
+        let base = Utf8Path::from_path(root.path()).expect("UTF-8");
+        for round in 0..200 {
+            let path = base.join(format!("state-{round}"));
+            let ready = std::sync::Barrier::new(2);
+            let seen = std::thread::scope(|scope| {
+                let looking = scope.spawn(|| {
+                    ready.wait();
+                    loop {
+                        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                            return meta.mode() & 0o777;
+                        }
+                    }
+                });
+                ready.wait();
+                create_dir_private(&path).expect("created");
+                looking.join().expect("looked")
+            });
+            assert_eq!(seen, DIR_MODE, "round {round}: {seen:o}");
+        }
+    }
 
-        let err = create_dir_private(&target).expect_err("refused");
-        assert_eq!(err.code(), ErrorCode::UnsafePath);
-        assert!(err.detail().hint.is_some());
+    #[cfg(unix)]
+    #[test]
+    fn widened_directory_is_refused_and_left_as_it_was() {
+        for mode in [0o755, 0o750, 0o775, 0o777] {
+            let dir = tempfile::TempDir::new().expect("tempdir");
+            let target = directory_with_mode(&dir, "state", mode);
+
+            let err = create_dir_private(&target).expect_err("refused");
+            assert_eq!(err.code(), ErrorCode::UnsafePath, "{mode:o}");
+            assert!(err.detail().hint.is_some());
+            assert_eq!(mode_of(&target), mode);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_readable_configuration_directory_is_closed_to_others() {
+        let roots = |dir: &tempfile::TempDir, config: u32, state: u32| Paths {
+            config_root: directory_with_mode(dir, "config", config),
+            state_root: directory_with_mode(dir, "state", state),
+            data_root: directory_with_mode(dir, "data", 0o700),
+        };
+        for mode in [0o755, 0o750, 0o711] {
+            let dir = tempfile::TempDir::new().expect("tempdir");
+            let paths = roots(&dir, mode, 0o700);
+            paths.ensure_roots().expect("made by hand");
+            assert_eq!(mode_of(&paths.config_root), DIR_MODE, "{mode:o}");
+        }
+        // Others could have changed the first; the second holds credentials.
+        for (config, state) in [(0o775, 0o700), (0o757, 0o700), (0o700, 0o755)] {
+            let dir = tempfile::TempDir::new().expect("tempdir");
+            let paths = roots(&dir, config, state);
+            let err = paths.ensure_roots().expect_err("refused");
+            assert_eq!(err.code(), ErrorCode::UnsafePath, "{config:o} {state:o}");
+            assert_eq!(mode_of(&paths.config_root), config);
+            assert_eq!(mode_of(&paths.state_root), state);
+        }
     }
 
     #[cfg(unix)]

@@ -1,9 +1,14 @@
 //! Regular-expression and plain-text search with pagination, counts, and
 //! explicit truncation.
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::fmt::Write as _;
+use std::fs::File;
 use std::io::{BufRead, BufReader};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Mutex, PoisonError};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use rune_core::error::{ErrorCode, Result, RuneError};
@@ -35,6 +40,23 @@ const REGEX_METACHARACTERS: &[char] = &[
 /// Largest compiled regular expression, in bytes.
 const REGEX_SIZE_LIMIT: usize = 1 << 20;
 
+/// Most threads one search reads files with, and never more than the machine
+/// has processors.
+///
+/// Opening a file is what a first search waits for where a virus scanner reads
+/// each one before it is handed over: on such a machine 16 threads read a new
+/// tree about 1.7 times as fast as 8.
+const MAX_THREADS: usize = 16;
+
+/// Files read ahead of the first one whose findings are not in the report yet,
+/// for each thread. Bounds what waits for a slow file in front of it.
+const READ_AHEAD: usize = 4;
+
+/// Bytes of one file's findings, and of one of its lines, that a thread holds
+/// while files before it are still being read. A file that needs more is read
+/// when its turn comes, so only one file at a time ever takes more than this.
+const HELD_BYTES: usize = 64 * 1024;
+
 /// Searches file contents with a regular expression, or for plain text.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GrepFiles {
@@ -52,6 +74,68 @@ impl GrepFiles {
     #[must_use]
     pub const fn with_limits(limits: FileLimits) -> Self {
         Self { limits }
+    }
+
+    /// Runs a search with up to `threads` threads, reading each file through
+    /// `open`.
+    fn search(
+        &self,
+        arguments: &serde_json::Value,
+        context: &ExecutionContext,
+        threads: usize,
+        open: &Opener<'_>,
+    ) -> Result<ToolOutput> {
+        context.check_cancelled()?;
+        validate_closed_arguments(arguments, &self.input_schema())?;
+        let query = parse(self, arguments, context)?;
+        let include = match query.include.as_deref() {
+            Some(pattern) => Some(compile_glob_as("include", pattern)?),
+            None => None,
+        };
+
+        let normalised = roots(context);
+        let label = display_in(&normalised, &query.root);
+        let mut walker =
+            Walker::new(&query.root, self.limits.walk_files)?.without_private(context.workspace());
+        let mut report = Report::default();
+        let mut scanned = 0_usize;
+        let files = std::iter::from_fn(|| {
+            for entry in walker.by_ref() {
+                if scanned.is_multiple_of(CANCEL_CHECK_INTERVAL)
+                    && let Err(err) = context.check_cancelled()
+                {
+                    return Some(Err(err));
+                }
+                scanned = scanned.saturating_add(1);
+                if include
+                    .as_ref()
+                    .is_none_or(|include| include.is_match(&entry.relative))
+                {
+                    return Some(Ok(Candidate {
+                        display: display_in(&normalised, &entry.path),
+                        path: entry.path,
+                    }));
+                }
+            }
+            None
+        });
+        let search = Search {
+            query: &query,
+            context,
+            open,
+            page_full: AtomicBool::new(false),
+        };
+        search.run(files, threads, &mut report)?;
+        report.scanned = scanned;
+
+        context.check_cancelled()?;
+        Ok(ToolOutput::success(render(
+            &query,
+            &label,
+            &report,
+            &walker,
+            self.limits.output_cap(context),
+        )))
     }
 }
 
@@ -130,54 +214,230 @@ impl Tool for GrepFiles {
         arguments: &serde_json::Value,
         context: &ExecutionContext,
     ) -> Result<ToolOutput> {
-        context.check_cancelled()?;
-        validate_closed_arguments(arguments, &self.input_schema())?;
-        let query = parse(self, arguments, context)?;
-        let include = match query.include.as_deref() {
-            Some(pattern) => Some(compile_glob_as("include", pattern)?),
-            None => None,
-        };
+        // A platform without threads, such as a browser, reports no parallelism.
+        let threads = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZero::get)
+            .min(MAX_THREADS);
+        self.search(arguments, context, threads, &|path| {
+            File::open(path.as_std_path())
+        })
+    }
+}
 
-        let normalised = roots(context);
-        let label = display_in(&normalised, &query.root);
-        let mut walker = Walker::new(&query.root, self.limits.walk_files)?;
-        let mut report = Report::default();
+/// Opens a file for reading.
+type Opener<'a> = dyn Fn(&Utf8Path) -> std::io::Result<File> + Sync + 'a;
 
-        for entry in walker.by_ref() {
-            if report.scanned.is_multiple_of(CANCEL_CHECK_INTERVAL) {
-                context.check_cancelled()?;
-            }
-            report.scanned = report.scanned.saturating_add(1);
-            if let Some(include) = &include
-                && !include.is_match(&entry.relative)
-            {
-                continue;
-            }
-            let display = display_in(&normalised, &entry.path);
-            if let Err(err) = scan(
-                &entry.path,
-                &display,
-                &query,
-                report.matches,
-                &mut report,
-                context,
-            ) {
-                match err {
-                    ScanError::Binary => report.binary.push(display),
-                    ScanError::Unreadable(reason) => report.unreadable.push((display, reason)),
-                    ScanError::Cancelled(err) => return Err(err),
+/// One file to search.
+struct Candidate {
+    path: Utf8PathBuf,
+    /// The path as the model should see it.
+    display: String,
+}
+
+/// What one search shares between the threads that read files.
+struct Search<'a> {
+    query: &'a Query,
+    context: &'a ExecutionContext,
+    open: &'a Opener<'a>,
+    /// Whether the report holds every line it can show, so a file read from now
+    /// on is only counted.
+    page_full: AtomicBool,
+}
+
+/// What a thread found in a file whose place in the result is not known yet.
+enum Ahead {
+    /// The whole file was read, or could not be.
+    Read(std::result::Result<Found, ScanError>),
+    /// The file has to be read when its turn comes.
+    Later,
+}
+
+impl Search<'_> {
+    /// Searches `files`, folding what each holds into the report in order.
+    ///
+    /// Several threads read files, and this one lists them and adds their
+    /// findings to the report in the order they were listed, so a result does
+    /// not depend on which file was read first. Which lines of a file are on the
+    /// page depends on how many matches came before it, which a thread cannot
+    /// know, so it holds the lines a page starting before the file would show.
+    /// Where that is not what the page needs, the file is read again here.
+    ///
+    /// With one thread, or when none can be started, every file is read here.
+    fn run(
+        &self,
+        mut files: impl Iterator<Item = Result<Candidate>>,
+        threads: usize,
+        report: &mut Report,
+    ) -> Result<()> {
+        if threads < 2 {
+            return files.try_for_each(|file| self.read_now(&file?, report));
+        }
+        let ahead = threads.saturating_mul(READ_AHEAD);
+        // Declared outside the scope, which waits for the threads: they borrow
+        // the receiver and stop once the sender is gone.
+        let (jobs, waiting) = channel::<(usize, Candidate)>();
+        let waiting = Mutex::new(waiting);
+        std::thread::scope(|scope| {
+            let jobs = jobs;
+            let (done, results) = channel::<(usize, Candidate, Ahead)>();
+            let mut running = 0_usize;
+            // Files handed out and not in the report yet, the first one in front.
+            let mut held: VecDeque<Option<(Candidate, Ahead)>> = VecDeque::new();
+            let mut first = 0_usize;
+            loop {
+                while held.len() < ahead
+                    && let Some(file) = files.next()
+                {
+                    let file = file?;
+                    // One thread for each file up to the most there may be, so a
+                    // search of a few files starts only a few.
+                    if running < threads {
+                        let done = done.clone();
+                        let waiting = &waiting;
+                        let started = std::thread::Builder::new()
+                            .name("rune-search".to_owned())
+                            .spawn_scoped(scope, move || self.work(waiting, &done));
+                        if started.is_ok() {
+                            running = running.saturating_add(1);
+                        }
+                    }
+                    if running == 0 {
+                        self.read_now(&file, report)?;
+                        continue;
+                    }
+                    let index = first.saturating_add(held.len());
+                    held.push_back(None);
+                    let _ = jobs.send((index, file));
+                }
+                if held.is_empty() {
+                    return Ok(());
+                }
+                while !matches!(held.front(), Some(Some(_))) {
+                    let Ok((index, file, found)) = results.recv() else {
+                        return Err(RuneError::new(
+                            ErrorCode::Internal,
+                            "a search thread stopped early",
+                        ));
+                    };
+                    if let Some(slot) = held.get_mut(index.saturating_sub(first)) {
+                        *slot = Some((file, found));
+                    }
+                }
+                while let Some(Some((file, found))) = held.pop_front_if(|slot| slot.is_some()) {
+                    first = first.saturating_add(1);
+                    self.fold(&file, found, report)?;
                 }
             }
-        }
+        })
+    }
 
-        context.check_cancelled()?;
-        Ok(ToolOutput::success(render(
-            &query,
-            &label,
-            &report,
-            &walker,
-            self.limits.output_cap(context),
-        )))
+    /// Reads files as they are handed out, until there are no more.
+    fn work(
+        &self,
+        waiting: &Mutex<Receiver<(usize, Candidate)>>,
+        done: &Sender<(usize, Candidate, Ahead)>,
+    ) {
+        loop {
+            // The lock is held only while waiting for a file, never while one
+            // is read.
+            let job = waiting
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .recv();
+            let Ok((index, file)) = job else {
+                return;
+            };
+            // A panic here would leave the search waiting for this file. Read
+            // again in its turn, it panics where the caller handles it.
+            let found =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.read_ahead(&file)))
+                    .unwrap_or(Ahead::Later);
+            if done.send((index, file, found)).is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Reads a file before its turn, holding a bounded part of what it shows.
+    fn read_ahead(&self, file: &Candidate) -> Ahead {
+        let hold = Hold::Ahead {
+            lines: !self.page_full.load(Ordering::Relaxed),
+        };
+        match self.read(file, 0, hold) {
+            Err(ScanError::TooLong) => Ahead::Later,
+            read => Ahead::Read(read),
+        }
+    }
+
+    /// Reads a file in its turn and adds it to the report.
+    fn read_now(&self, file: &Candidate, report: &mut Report) -> Result<()> {
+        let skip = self.query.offset.saturating_sub(report.matches);
+        let read = self.read(file, skip, Hold::Page);
+        self.add(file, read, report)
+    }
+
+    /// Adds a file read ahead to the report, reading it again when what was
+    /// held is not what the page needs.
+    fn fold(&self, file: &Candidate, ahead: Ahead, report: &mut Report) -> Result<()> {
+        let Ahead::Read(mut read) = ahead else {
+            return self.read_now(file, report);
+        };
+        // What was held starts at the file's first match, so it is what the
+        // page shows only when the page starts before this file.
+        if let Ok(found) = &mut read
+            && !(found.complete && report.matches >= self.query.offset)
+        {
+            let on_the_page = self.query.mode == Mode::Matches
+                && found.matches > 0
+                && report.hits.len() < self.query.head_limit
+                && report.matches.saturating_add(found.matches) > self.query.offset;
+            if on_the_page {
+                return self.read_now(file, report);
+            }
+            found.hits.clear();
+        }
+        self.add(file, read, report)
+    }
+
+    /// Adds what one file held to the report.
+    fn add(
+        &self,
+        file: &Candidate,
+        read: std::result::Result<Found, ScanError>,
+        report: &mut Report,
+    ) -> Result<()> {
+        match read {
+            Ok(found) => report.add(found, &file.display, self.query),
+            Err(ScanError::Binary) => report.binary.push(file.display.clone()),
+            Err(ScanError::Unreadable(reason)) => {
+                report.unreadable.push((file.display.clone(), reason));
+            }
+            Err(ScanError::Cancelled(err)) => return Err(err),
+            // Only a file read ahead is given up on for its size.
+            Err(ScanError::TooLong) => {}
+        }
+        if report.hits.len() >= self.query.head_limit {
+            self.page_full.store(true, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// Searches one file whose first `skip` matches are before the page.
+    fn read(
+        &self,
+        file: &Candidate,
+        skip: usize,
+        hold: Hold,
+    ) -> std::result::Result<Found, ScanError> {
+        let display = &file.display;
+        self.context
+            .check_cancelled()
+            .map_err(ScanError::Cancelled)?;
+        let opened = (self.open)(&file.path).map_err(|err| {
+            ScanError::Unreadable(format!("`{display}` could not be read: {err}"))
+        })?;
+        let mut reader = BufReader::with_capacity(PROBE_BYTES, opened);
+        read_matches(&mut reader, display, self.query, skip, hold, self.context)
     }
 }
 
@@ -363,26 +623,42 @@ enum ScanError {
     Unreadable(String),
     /// Cancellation stops the entire search rather than skipping the file.
     Cancelled(RuneError),
+    /// A line is longer than a file read before its turn may hold.
+    TooLong,
 }
 
-/// Searches one file, folding whatever it found into the report.
-///
-/// Every line is examined so the counts stay exact, but only the entries inside
-/// the requested page are retained. That keeps memory proportional to the page
-/// rather than to the result, whatever `offset` is.
-fn scan(
-    path: &Utf8Path,
-    display: &str,
-    query: &Query,
-    base: usize,
-    report: &mut Report,
-    context: &ExecutionContext,
-) -> std::result::Result<(), ScanError> {
-    context.check_cancelled().map_err(ScanError::Cancelled)?;
-    let file = std::fs::File::open(path.as_std_path())
-        .map_err(|err| ScanError::Unreadable(format!("`{display}` could not be read: {err}")))?;
-    let mut reader = BufReader::with_capacity(PROBE_BYTES, file);
-    scan_reader(&mut reader, display, query, base, report, context)
+/// How much of what a file shows is held while it is read.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Hold {
+    /// Everything the page can show.
+    Page,
+    /// At most [`HELD_BYTES`], for a file read before its turn, or no line at
+    /// all when `lines` is false.
+    Ahead { lines: bool },
+}
+
+impl Report {
+    /// Adds what one file held, keeping only what the page can show.
+    fn add(&mut self, found: Found, display: &str, query: &Query) {
+        self.matches = self.matches.saturating_add(found.matches);
+        if found.matches > 0 {
+            let file_index = self.files;
+            self.files = self.files.saturating_add(1);
+            if query.mode == Mode::FilesWithMatches
+                && file_index >= query.offset
+                && self.named.len() < query.head_limit
+            {
+                self.named.push(display.to_owned());
+            }
+        }
+        // A page never exceeds head_limit, however many files contribute to it.
+        for hit in found.hits {
+            if self.hits.len() >= query.head_limit {
+                break;
+            }
+            self.hits.push(hit);
+        }
+    }
 }
 
 /// Scans buffered chunks with cancellation checks, including oversized lines.
@@ -390,14 +666,19 @@ fn scan(
 /// The plain-text matcher sees every byte of a line. A regular expression is
 /// tested on the retained head of the line, so only the first
 /// `MAX_MATCH_LINE_BYTES` of a longer line can match it.
-fn scan_reader<R: BufRead>(
+///
+/// Every line is examined so the counts stay exact, but only the entries inside
+/// the requested page are retained, the first `skip` matches being before it.
+/// That keeps memory proportional to the page rather than to the result,
+/// whatever `offset` is.
+fn read_matches<R: BufRead>(
     reader: &mut R,
     display: &str,
     query: &Query,
-    base: usize,
-    report: &mut Report,
+    skip: usize,
+    hold: Hold,
     context: &ExecutionContext,
-) -> std::result::Result<(), ScanError> {
+) -> std::result::Result<Found, ScanError> {
     context.check_cancelled().map_err(ScanError::Cancelled)?;
     let binary = reader.fill_buf().unwrap_or_default().contains(&0);
     context.check_cancelled().map_err(ScanError::Cancelled)?;
@@ -415,14 +696,16 @@ fn scan_reader<R: BufRead>(
         Pattern::Regex(_) => None,
     };
 
-    // Findings are staged locally and merged only when the whole file has been
-    // read, so a file rejected partway through leaves no trace in the report.
-    let context_lines = if query.mode == Mode::Matches {
-        query.context_lines
-    } else {
-        0
+    // Findings are staged here and added to the report only when the whole file
+    // has been read, so a file rejected partway through leaves no trace in it.
+    let mut listing = query.mode == Mode::Matches && hold != (Hold::Ahead { lines: false });
+    let context_lines = if listing { query.context_lines } else { 0 };
+    let mut found = Found {
+        complete: listing,
+        ..Found::default()
     };
-    let mut found = Found::default();
+    // Bytes held for a file read before its turn: its hits and context window.
+    let mut held = 0_usize;
     // The context window is a ring, so only context_lines lines are ever held.
     // Every line enters it, a match included, because a match can be the line
     // before the next one.
@@ -436,21 +719,31 @@ fn scan_reader<R: BufRead>(
 
     loop {
         let mut matching = literal.as_ref().map(LiteralMatcher::line);
+        let line_bytes = Cell::new(0_usize);
         let line = read_line_bounded_observed(
             reader,
             &mut buffer,
             MAX_MATCH_LINE_BYTES,
-            || context.check_cancelled(),
+            || {
+                context.check_cancelled().map_err(LineError::Failed)?;
+                if hold != Hold::Page && line_bytes.get() > HELD_BYTES {
+                    return Err(LineError::TooLong);
+                }
+                Ok(())
+            },
             |chunk| {
+                line_bytes.set(line_bytes.get().saturating_add(chunk.len()));
                 if let Some(matching) = &mut matching {
                     matching.feed(chunk);
                 }
             },
         )
-        .map_err(|err: RuneError| {
-            if err.code() == ErrorCode::Cancelled {
+        .map_err(|err| match err {
+            LineError::TooLong => ScanError::TooLong,
+            LineError::Failed(err) if err.code() == ErrorCode::Cancelled => {
                 ScanError::Cancelled(err)
-            } else {
+            }
+            LineError::Failed(err) => {
                 ScanError::Unreadable(format!("`{display}` could not be read: {}", err.message()))
             }
         })?;
@@ -480,19 +773,20 @@ fn scan_reader<R: BufRead>(
         let mut recorded = false;
         if matched {
             found.matches = found.matches.saturating_add(1);
-            // The index is this match's place in the whole result, which is
-            // what offset and head_limit select on.
-            let index = base.saturating_add(found.matches).saturating_sub(1);
-            recorded = query.mode == Mode::Matches
-                && index >= query.offset
-                && found.hits.len() < query.head_limit;
+            recorded = listing && found.matches > skip && found.hits.len() < query.head_limit;
         }
         if recorded {
-            let leading = recent
+            let leading: Vec<String> = recent
                 .iter()
                 .filter(|(line, _)| *line > shown_through)
                 .map(|(line, text)| format!("{line:>6}-{text}"))
                 .collect();
+            held = leading.iter().fold(
+                held.saturating_add(size_of::<Hit>())
+                    .saturating_add(display.len())
+                    .saturating_add(shown.len()),
+                |held, line| held.saturating_add(held_line(line)),
+            );
             found.hits.push(Hit {
                 file: display.to_owned(),
                 number,
@@ -507,39 +801,54 @@ fn scan_reader<R: BufRead>(
             // matches. A match left off the page opens no window of its own,
             // so nothing after it is shown as some earlier hit's context.
             if let Some(hit) = found.hits.last_mut() {
-                hit.trailing.push(format!("{number:>6}-{shown}"));
+                let line = format!("{number:>6}-{shown}");
+                held = held.saturating_add(held_line(&line));
+                hit.trailing.push(line);
                 shown_through = number;
             }
             trailing = trailing.saturating_sub(1);
         }
 
-        if context_lines > 0 {
+        if listing && context_lines > 0 {
+            held = held.saturating_add(held_line(&shown));
             recent.push_back((number, shown));
-            if recent.len() > context_lines {
-                let _ = recent.pop_front();
+            if recent.len() > context_lines
+                && let Some((_, dropped)) = recent.pop_front()
+            {
+                held = held.saturating_sub(held_line(&dropped));
             }
         }
+        if hold != Hold::Page && held > HELD_BYTES {
+            // The count is still worth finishing: by the time this file's turn
+            // comes, the page may be full without it.
+            listing = false;
+            found.complete = false;
+            found.hits = Vec::new();
+            recent = VecDeque::new();
+            trailing = 0;
+            held = 0;
+        }
     }
+    Ok(found)
+}
 
-    report.matches = report.matches.saturating_add(found.matches);
-    if found.matches > 0 {
-        let file_index = report.files;
-        report.files = report.files.saturating_add(1);
-        if query.mode == Mode::FilesWithMatches
-            && file_index >= query.offset
-            && report.named.len() < query.head_limit
-        {
-            report.named.push(display.to_owned());
-        }
+/// The bytes one held line takes.
+const fn held_line(line: &str) -> usize {
+    size_of::<String>().saturating_add(line.len())
+}
+
+/// Why a line could not be read.
+enum LineError {
+    /// The read failed or was cancelled.
+    Failed(RuneError),
+    /// The line is longer than a file read before its turn may hold.
+    TooLong,
+}
+
+impl From<std::io::Error> for LineError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Failed(err.into())
     }
-    // A page never exceeds head_limit, however many files contribute to it.
-    for hit in found.hits {
-        if report.hits.len() >= query.head_limit {
-            break;
-        }
-        report.hits.push(hit);
-    }
-    Ok(())
 }
 
 /// What one file contributed, staged until the file has been read in full.
@@ -549,6 +858,8 @@ struct Found {
     matches: usize,
     /// Hits to report, already limited to the page.
     hits: Vec<Hit>,
+    /// Whether `hits` holds every line of the page this file has.
+    complete: bool,
 }
 
 /// A streaming literal search. The prefix table bounds both memory and work
@@ -856,6 +1167,325 @@ mod tests {
     use crate::contract::Cancellation;
     use crate::workspace::fixture::{MATCH_FILES, MATCH_LINES, Repo, budget_with_list_entries};
 
+    /// Reads one file's lines into a report that already counts `base` matches.
+    fn scan_reader<R: BufRead>(
+        reader: &mut R,
+        display: &str,
+        query: &Query,
+        base: usize,
+        report: &mut Report,
+        context: &ExecutionContext,
+    ) -> std::result::Result<(), ScanError> {
+        let skip = query.offset.saturating_sub(base);
+        let found = read_matches(reader, display, query, skip, Hold::Page, context)?;
+        report.add(found, display, query);
+        Ok(())
+    }
+
+    /// Opens a file as a search does.
+    fn open(path: &Utf8Path) -> std::io::Result<File> {
+        File::open(path.as_std_path())
+    }
+
+    /// A tree whose files hold none, one, a few and very many matches, long
+    /// lines, a file too long to hold ahead, and files that are not text.
+    fn varied() -> Repo {
+        let repo = Repo::new();
+        for index in 0..100_usize {
+            let mut body = String::new();
+            for line in 0..index % 7 {
+                let _ = writeln!(body, "plain {line}\nmark {index} {line}\nMark again");
+            }
+            repo.write(&format!("tree/d{}/f{index:03}.txt", index % 9), &body);
+        }
+        // More than a thread holds for one file: by its matches, by its context
+        // and by one line, which holds a match past what is shown of it.
+        repo.write("tree/d3/many.txt", &"mark of many\n".repeat(3_000));
+        repo.write(
+            "tree/d4/wide.txt",
+            &format!("{0}\nmark\n{0}\n", "w".repeat(HELD_BYTES / 2)),
+        );
+        repo.write(
+            "tree/d5/long.txt",
+            &format!("mark\n{} mark\nmark\n", "x".repeat(3 * HELD_BYTES)),
+        );
+        repo.write_bytes("tree/d2/blob.bin", b"mark\0mark\n");
+        // Text at first, so the bytes that rule it out come after a match.
+        let mut late = b"mark\n".repeat(PROBE_BYTES);
+        late.push(0);
+        repo.write_bytes("tree/d6/late.bin", &late);
+        repo
+    }
+
+    #[test]
+    fn a_search_with_several_threads_answers_as_one_thread_does() {
+        let repo = varied();
+        let context = repo.context();
+        for (mode, context_lines) in [
+            ("matches", 0),
+            ("matches", 2),
+            ("files_with_matches", 0),
+            ("count", 0),
+        ] {
+            for (pattern, case_insensitive) in
+                [("mark", false), ("mark", true), (r"^mark \d", false)]
+            {
+                // The start, inside a file, either side of a file's first
+                // match, inside the long file, past it, past the end.
+                for offset in [0, 1, 7, 45, 46, 2_000, 3_100, 100_000] {
+                    for head_limit in [1, 1_000] {
+                        let arguments = serde_json::json!({
+                            "pattern": pattern,
+                            "path": "tree",
+                            "mode": mode,
+                            "case_insensitive": case_insensitive,
+                            "offset": offset,
+                            "head_limit": head_limit,
+                            "context_lines": context_lines,
+                        });
+                        let run = |threads| {
+                            GrepFiles::new()
+                                .search(&arguments, &context, threads, &open)
+                                .expect("search")
+                                .text
+                        };
+                        let alone = run(1);
+                        assert!(alone.contains("2 binary files skipped"), "{alone}");
+                        assert_eq!(run(8), alone, "{arguments}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pages_read_with_several_threads_join_into_the_whole_result() {
+        let repo = varied();
+        let context = repo.context();
+        let page = |offset: usize, head_limit: usize| {
+            let output = GrepFiles::new()
+                .search(
+                    &serde_json::json!({
+                        "pattern": "mark \\d", "path": "tree",
+                        "offset": offset, "head_limit": head_limit,
+                    }),
+                    &context,
+                    8,
+                    &open,
+                )
+                .expect("search");
+            output
+                .text
+                .lines()
+                .filter(|line| !line.starts_with('['))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let whole = page(0, 1_000);
+        assert!(whole.len() > 250, "{}", whole.len());
+        for size in [1_usize, 13, 50] {
+            let mut joined = Vec::new();
+            while joined.len() < whole.len() {
+                let next = page(joined.len(), size);
+                assert_eq!(next.len(), size.min(whole.len() - joined.len()));
+                joined.extend(next);
+            }
+            assert_eq!(joined, whole);
+        }
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_opened_is_reported_in_its_place() {
+        let repo = varied();
+        let context = repo.context();
+        let refusing = |path: &Utf8Path| {
+            if path.as_str().ends_with("7.txt") {
+                return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+            }
+            open(path)
+        };
+        let run = |threads| {
+            GrepFiles::new()
+                .search(
+                    &serde_json::json!({ "pattern": "mark", "path": "tree" }),
+                    &context,
+                    threads,
+                    &refusing,
+                )
+                .expect("search")
+                .text
+        };
+        let alone = run(1);
+        assert!(
+            alone.contains("[10 files could not be read: tree/d"),
+            "{alone}"
+        );
+        assert_eq!(run(8), alone);
+    }
+
+    /// Counts the files opened, and lets a test wait until enough are.
+    #[derive(Default)]
+    struct Opened {
+        count: Mutex<usize>,
+        more: std::sync::Condvar,
+    }
+
+    impl Opened {
+        /// Counts one more file and returns which one it is.
+        fn add(&self) -> usize {
+            let mut count = self.count.lock().expect("count");
+            *count = count.saturating_add(1);
+            self.more.notify_all();
+            *count
+        }
+
+        /// Waits until `wanted` files were opened. The limit is only there so
+        /// that a search which never opens them fails instead of hanging.
+        fn wait_for(&self, wanted: usize) {
+            let count = self.count.lock().expect("count");
+            let (_count, waited) = self
+                .more
+                .wait_timeout_while(count, std::time::Duration::from_mins(1), |count| {
+                    *count < wanted
+                })
+                .expect("count");
+            assert!(!waited.timed_out(), "only one file is read at a time");
+        }
+
+        fn total(&self) -> usize {
+            *self.count.lock().expect("count")
+        }
+    }
+
+    #[test]
+    fn files_are_read_while_a_slow_one_is_still_being_opened() {
+        let repo = varied();
+        let opened = Opened::default();
+        let most = 4 * READ_AHEAD;
+        // The first file opens only once every other file that may be read
+        // ahead of it was opened, so this ends only if threads read at once,
+        // and nothing past that bound is read before it.
+        let slow = |path: &Utf8Path| {
+            let _ = opened.add();
+            if path.as_str().ends_with("f000.txt") {
+                opened.wait_for(most);
+                assert_eq!(opened.total(), most);
+            }
+            open(path)
+        };
+        let arguments = serde_json::json!({ "pattern": "mark", "path": "tree", "mode": "count" });
+        let context = repo.context();
+        let found = GrepFiles::new()
+            .search(&arguments, &context, 4, &slow)
+            .expect("search");
+        let alone = GrepFiles::new()
+            .search(&arguments, &context, 1, &open)
+            .expect("search");
+        assert_eq!(found.text, alone.text);
+    }
+
+    #[test]
+    fn a_file_is_opened_once_unless_the_page_starts_inside_it() {
+        let repo = Repo::new();
+        for index in 0..100 {
+            repo.write(&format!("tree/f{index:03}.txt"), "mark\nmark\nmark\n");
+        }
+        let context = repo.context();
+        // Page starts: at the first file, between two files, inside one.
+        for (offset, again) in [(0, 0), (150, 0), (151, 1)] {
+            let opened = Opened::default();
+            let counting = |path: &Utf8Path| {
+                let _ = opened.add();
+                open(path)
+            };
+            let _ = GrepFiles::new()
+                .search(
+                    &serde_json::json!({
+                        "pattern": "mark", "path": "tree", "offset": offset, "head_limit": 1_000,
+                    }),
+                    &context,
+                    4,
+                    &counting,
+                )
+                .expect("search");
+            assert_eq!(opened.total(), 100 + again, "offset {offset}");
+        }
+    }
+
+    #[test]
+    fn cancelling_stops_every_thread_of_a_search() {
+        let repo = varied();
+        for threads in [1, 4] {
+            let context = repo.context();
+            let opened = Opened::default();
+            let cancelling = |path: &Utf8Path| {
+                if opened.add() == 10 {
+                    context.cancellation().cancel();
+                }
+                open(path)
+            };
+            let error = GrepFiles::new()
+                .search(
+                    &serde_json::json!({ "pattern": "mark", "path": "tree" }),
+                    &context,
+                    threads,
+                    &cancelling,
+                )
+                .expect_err("cancelled");
+            assert_eq!(error.code(), ErrorCode::Cancelled);
+            // Files already handed out may still be opened, and no others.
+            assert!(
+                opened.total() <= 10 + threads * READ_AHEAD,
+                "{}",
+                opened.total()
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_read_ahead_holds_a_bounded_part_of_what_it_shows() {
+        let repo = Repo::new();
+        let context = repo.context();
+        let ahead = |body: &str, arguments: &serde_json::Value| {
+            let query = parse(&GrepFiles::new(), arguments, &context).expect("query");
+            read_matches(
+                &mut BufReader::with_capacity(PROBE_BYTES, body.as_bytes()),
+                "large.txt",
+                &query,
+                0,
+                Hold::Ahead { lines: true },
+                &context,
+            )
+        };
+        let pattern = serde_json::json!({ "pattern": "mark" });
+
+        let few = ahead("mark\nother\nmark\n", &pattern).expect("read");
+        assert!(few.complete);
+        assert_eq!((few.matches, few.hits.len()), (2, 2));
+
+        // Too many hits: counted to the end, none held.
+        let line = format!("mark {}\n", "m".repeat(1_000));
+        let many = ahead(&line.repeat(200), &pattern).expect("read");
+        assert!(!many.complete);
+        assert_eq!((many.matches, many.hits.len()), (200, 0));
+
+        // Too much context before the first match.
+        let wide = format!("{}mark\n", format!("{}\n", "w".repeat(1_000)).repeat(200));
+        let wide = ahead(
+            &wide,
+            &serde_json::json!({ "pattern": "mark", "context_lines": 1_000 }),
+        )
+        .expect("read");
+        assert!(!wide.complete);
+        assert_eq!((wide.matches, wide.hits.len()), (1, 0));
+
+        // One line that is too long is given up on before it is read in full.
+        assert!(matches!(
+            ahead(&"x".repeat(2 * HELD_BYTES), &pattern),
+            Err(ScanError::TooLong)
+        ));
+    }
+
     /// Cancels at a known byte boundary without relying on thread scheduling.
     struct CancellingReader<R> {
         inner: R,
@@ -959,7 +1589,7 @@ mod tests {
             let mut reader = CancellingReader {
                 inner: BufReader::with_capacity(
                     PROBE_BYTES,
-                    std::fs::File::open(&query.root).expect("open"),
+                    File::open(&query.root).expect("open"),
                 ),
                 cancellation: context.cancellation(),
                 cancel_after: 3 * PROBE_BYTES,

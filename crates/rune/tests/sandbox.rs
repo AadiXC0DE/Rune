@@ -471,7 +471,13 @@ fn a_supported_backend_only_runs_its_probe_and_never_the_fixture_command() {
     let workspace = fixture.dir.path().join("workspace");
     assert!(!workspace.join("SHOULD_NOT_EXIST").exists());
     let probe = std::fs::read_to_string(workspace.join("probe.log")).expect("probe log");
-    assert_eq!(probe, "--ro-bind\n/\n/\n--proc\n/proc\n/bin/true\n");
+    // Between the two it covers the service sockets this machine has.
+    assert!(
+        probe.starts_with("--ro-bind\n/\n/\n--proc\n/proc\n") && probe.ends_with("\n/bin/true\n"),
+        "{probe}"
+    );
+    assert_eq!(probe.matches("/bin/true").count(), 1, "{probe}");
+    assert!(!probe.contains("SHOULD_NOT_EXIST"), "{probe}");
 }
 
 #[cfg(unix)]

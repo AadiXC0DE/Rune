@@ -55,7 +55,7 @@ impl Limits {
 /// Whole numbers keep the arithmetic exact and the type comparable; a price of
 /// $0.28 per million tokens is 280,000. A cache price that is not published is
 /// charged at the input price.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Prices {
     /// Uncached input.
     pub input: u64,
@@ -74,6 +74,32 @@ pub struct Prices {
     /// When the peak window runs; the other fields are the peak prices.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule: Option<PeakSchedule>,
+    /// Prices of a request whose prompt is longer than a size, shortest first.
+    /// They hold for the whole request, not only for what is over it.
+    #[serde(default, skip_serializing_if = "no_tier")]
+    pub tiers: [Option<Tier>; MAX_TIERS],
+}
+
+/// Most tiers kept for a model. No model the catalog lists has more.
+const MAX_TIERS: usize = 3;
+
+/// Prices of a request with a long prompt, in the same unit as [`Prices`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Tier {
+    /// The prompt, cached parts included, has more tokens than this.
+    pub over: u64,
+    /// Uncached input.
+    pub input: u64,
+    /// Output, reasoning included.
+    pub output: u64,
+    /// Input read from a prompt cache.
+    pub cache_read: Option<u64>,
+    /// Input written to a prompt cache.
+    pub cache_write: Option<u64>,
+}
+
+fn no_tier(tiers: &[Option<Tier>; MAX_TIERS]) -> bool {
+    tiers.iter().all(Option::is_none)
 }
 
 /// Prices charged outside the peak window, in the same unit as [`Prices`].
@@ -113,15 +139,49 @@ impl PeakSchedule {
     }
 }
 
+/// Returns what a request or a sum of them cost, in millionths of a dollar: what
+/// the gateway says it charged, else what each request was priced at when it was
+/// made, else an estimate from the published prices.
+///
+/// Absent when neither is known.
+#[must_use]
+pub fn cost_of(
+    prices: Option<Prices>,
+    usage: &crate::stream::Usage,
+    at: jiff::Timestamp,
+) -> Option<u64> {
+    usage
+        .billed_micros
+        .or(usage.priced_micros)
+        .or_else(|| prices?.cost_at(usage, at))
+}
+
 impl Prices {
     /// Returns the cost of one request's usage in millionths of a dollar.
     ///
     /// Absent when the usage reports no token counts. The input count is the
     /// whole prompt, so its cached parts are taken out and priced on their own.
+    /// A long prompt has the prices of its tier. A sum has the ordinary ones: it
+    /// can be over a size none of its requests was.
     #[must_use]
     pub fn cost(&self, usage: &crate::stream::Usage) -> Option<u64> {
         if usage.input_tokens.is_none() && usage.output_tokens.is_none() {
             return None;
+        }
+        let prompt = usage.input_tokens.unwrap_or_default();
+        if !usage.summed
+            && let Some(tier) = self.tiers.iter().flatten().rfind(|tier| prompt > tier.over)
+        {
+            return Self {
+                input: tier.input,
+                output: tier.output,
+                // The catalog leaves out few of these, and the ordinary price
+                // is then the only one it states.
+                cache_read: tier.cache_read.or(self.cache_read),
+                cache_write: tier.cache_write.or(self.cache_write),
+                ..Self::default()
+            }
+            .cost(usage);
         }
         let read = usage.cache_read_tokens.unwrap_or_default();
         let written = usage.cache_write_tokens.unwrap_or_default();
@@ -150,9 +210,7 @@ impl Prices {
                 input: off_peak.input,
                 output: off_peak.output,
                 cache_read: off_peak.cache_read,
-                cache_write: None,
-                off_peak: None,
-                schedule: None,
+                ..Self::default()
             }
             .cost(usage),
             _ => self.cost(usage),
@@ -181,6 +239,7 @@ const DEEPSEEK_PRICES: [(&[&str], Prices); 2] = [
                 cache_read: Some(3_000),
             }),
             schedule: Some(PeakSchedule::WeekdaysUtc0104And0610),
+            tiers: [None; MAX_TIERS],
         },
     ),
     (
@@ -196,6 +255,7 @@ const DEEPSEEK_PRICES: [(&[&str], Prices); 2] = [
                 cache_read: Some(22_000),
             }),
             schedule: Some(PeakSchedule::WeekdaysUtc0104And0610),
+            tiers: [None; MAX_TIERS],
         },
     ),
 ];
@@ -208,7 +268,12 @@ pub fn dollars(micro: u64) -> String {
 
 /// Reads a price in dollars per million tokens as millionths of a dollar.
 fn micro_price(value: Option<&serde_json::Value>) -> Option<u64> {
-    let dollars = value?.as_f64()?;
+    micros(value?.as_f64()?)
+}
+
+/// Returns an amount in dollars as millionths of a dollar, or `None` for one no
+/// price or charge can have.
+pub(crate) fn micros(dollars: f64) -> Option<u64> {
     if !dollars.is_finite() || dollars < 0.0 {
         return None;
     }
@@ -216,6 +281,32 @@ fn micro_price(value: Option<&serde_json::Value>) -> Option<u64> {
     // millionths loses nothing a bill would show.
     let micro = (dollars * 1_000_000.0).round();
     (micro <= 1e15).then_some(micro as u64)
+}
+
+/// Reads the prices of long prompts. An entry that is not about the size of the
+/// prompt, or lists no price, is left out.
+fn tiers_of(listed: Option<&serde_json::Value>) -> [Option<Tier>; MAX_TIERS] {
+    let mut read: Vec<Tier> = listed
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry["tier"]["type"] == "context")
+        .filter_map(|entry| {
+            Some(Tier {
+                over: entry["tier"]["size"].as_u64()?,
+                input: micro_price(entry.get("input"))?,
+                output: micro_price(entry.get("output"))?,
+                cache_read: micro_price(entry.get("cache_read")),
+                cache_write: micro_price(entry.get("cache_write")),
+            })
+        })
+        .collect();
+    read.sort_by_key(|tier| tier.over);
+    let mut tiers = [None; MAX_TIERS];
+    for (kept, tier) in tiers.iter_mut().zip(read) {
+        *kept = Some(tier);
+    }
+    tiers
 }
 
 /// Capacity for every model of one provider.
@@ -256,6 +347,18 @@ pub fn catalog_key(provider: &str) -> Option<&'static str> {
     crate::providers::lookup(provider).and_then(|entry| entry.models_dev_key)
 }
 
+/// Prices and capacity of the models Rune picks by itself, cut from the catalog
+/// by `cargo xtask prices`. Run that when a default model changes and before a
+/// release.
+const BUILT_IN: &str = include_str!("models.json");
+
+/// Returns what this build knows of one provider's models without any download:
+/// its default model and the one that reviews actions.
+#[must_use]
+pub fn built_in(key: &str) -> Option<ProviderLimits> {
+    parse(BUILT_IN, key)
+}
+
 /// Reads the capacity for one provider out of a catalog document.
 ///
 /// Returns `None` when the document is not the shape this reads or the provider
@@ -289,8 +392,8 @@ pub fn parse(body: &str, key: &str) -> Option<ProviderLimits> {
                 output,
                 cache_read: micro_price(cost.and_then(|c| c.get("cache_read"))),
                 cache_write: micro_price(cost.and_then(|c| c.get("cache_write"))),
-                off_peak: None,
-                schedule: None,
+                tiers: tiers_of(cost.and_then(|c| c.get("tiers"))),
+                ..Prices::default()
             }),
             _ => None,
         };
@@ -371,9 +474,7 @@ mod tests {
                 input: 280_000,
                 output: 1_100_000,
                 cache_read: Some(28_000),
-                cache_write: None,
-                off_peak: None,
-                schedule: None,
+                ..Prices::default()
             }
         );
         assert_eq!(limits.get("glm-5.3-flash").and_then(|l| l.prices), None);
@@ -385,9 +486,7 @@ mod tests {
             input: 280_000,
             output: 1_100_000,
             cache_read: Some(28_000),
-            cache_write: None,
-            off_peak: None,
-            schedule: None,
+            ..Prices::default()
         };
         let usage = crate::stream::Usage {
             input_tokens: Some(10_000),
@@ -400,6 +499,44 @@ mod tests {
         assert_eq!(prices.cost(&usage), Some(1_334));
         assert_eq!(dollars(1_334), "0.001334");
         assert_eq!(prices.cost(&crate::stream::Usage::default()), None);
+    }
+
+    #[test]
+    fn a_long_prompt_has_the_prices_of_its_own_size() {
+        // As the catalog lists it, the larger size first to show order is not
+        // relied on, and one entry about something else.
+        let doc = r#"{"p": {"models": {"m": { "cost": {
+            "input": 0.1, "output": 0.5, "cache_read": 0.01, "cache_write": 0.125,
+            "tiers": [
+                { "input": 1, "output": 5, "tier": { "type": "context", "size": 500000 } },
+                { "input": 9, "output": 9, "tier": { "type": "hour", "size": 1 } },
+                { "input": 0.5, "output": 2.5, "cache_read": 0.05, "cache_write": 0.625,
+                  "tier": { "type": "context", "size": 100000 } }
+            ] } } } } }"#;
+        let prices = parse(doc, "p")
+            .and_then(|limits| limits.get("m"))
+            .and_then(|limits| limits.prices)
+            .expect("prices");
+        let request = |input| crate::stream::Usage {
+            input_tokens: Some(input),
+            cache_read_tokens: Some(80_000),
+            cache_write_tokens: Some(10_000),
+            output_tokens: Some(1_000),
+            ..crate::stream::Usage::default()
+        };
+        // At the size: 10,000 at 0.10, 80,000 at 0.01, 10,000 at 0.125 and
+        // 1,000 out at 0.50. One token more moves all of it to the next prices.
+        assert_eq!(prices.cost(&request(100_000)), Some(3_550));
+        assert_eq!(prices.cost(&request(100_001)), Some(17_751));
+        // The largest size it is over counts, and a cache price that is not
+        // listed there is the ordinary one: 410,001 at 1, 800 and 1,250, 5,000.
+        assert_eq!(prices.cost(&request(500_001)), Some(417_051));
+        // Two short requests are no long one.
+        let two = request(90_000).merge_sum(request(90_000));
+        assert_eq!(prices.cost(&two), Some(5_100));
+        // Prices saved by an earlier version have no tiers.
+        let saved: Prices = serde_json::from_str(r#"{"input":1,"output":2}"#).expect("read");
+        assert!(no_tier(&saved.tiers));
     }
 
     #[test]

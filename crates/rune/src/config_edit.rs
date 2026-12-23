@@ -129,7 +129,8 @@ pub fn edit(path: &Utf8Path) -> Result<ExitCode> {
     let editor = editor_command();
     let mut words = editor.split_whitespace();
     let program = words.next().unwrap_or(DEFAULT_EDITOR);
-    let status = std::process::Command::new(program)
+    let file = rune_exec::session::program_file(program, std::env::var_os("PATH").as_deref());
+    let status = std::process::Command::new(file)
         .args(words)
         .arg(path.as_str())
         .status()
@@ -180,7 +181,12 @@ fn print_diagnostic(diagnostic: &Diagnostic) {
 
 fn create_parent(path: &Utf8Path) -> Result<()> {
     if let Some(parent) = path.parent().filter(|parent| !parent.as_str().is_empty()) {
-        rune_core::paths::create_dir_private(parent)?;
+        let paths = rune_core::paths::Paths::from_process();
+        if parent == paths.config_root {
+            paths.ensure_config_root()?;
+        } else {
+            rune_core::paths::create_dir_private(parent)?;
+        }
     }
     Ok(())
 }

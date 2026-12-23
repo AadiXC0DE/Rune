@@ -105,6 +105,13 @@ impl Cancellation {
         self.flag.load(Ordering::SeqCst)
     }
 
+    /// The flag itself, for something that watches a plain flag. It says
+    /// nothing of a parent.
+    #[must_use]
+    pub fn flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.flag)
+    }
+
     /// Clears the flag, for reuse across turns.
     pub fn reset(&self) {
         self.flag.store(false, Ordering::SeqCst);

@@ -291,7 +291,8 @@ fn check_file(paths: &rune_core::paths::Paths) -> camino::Utf8PathBuf {
     paths.state_root.join("update-check.json")
 }
 
-fn unix_now() -> u64 {
+/// Seconds since the epoch, by this machine's clock.
+pub fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs())

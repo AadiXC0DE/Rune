@@ -4,11 +4,12 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::Read as _;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use camino::Utf8Path;
 use rune_agent::steering::Cancellation;
-use rune_context::mcp::{Client, ProjectedTool, ServerConfig};
+use rune_context::mcp::{Client, Failure, OnFailure, ProjectedTool, ServerConfig, ServerStatus};
 use rune_context::mcp_trust::{self, Decision};
 use rune_core::budget::LimitName;
 use rune_core::config::{McpTools, Settings};
@@ -84,8 +85,8 @@ pub struct Configured {
     pub name: String,
     /// `user` or `project`.
     pub source: &'static str,
-    /// `disabled`, `needs login` or `failed: {error}`; `None` while the client
-    /// holds the server.
+    /// `disabled` or `failed: {error}`; `None` while the client holds the
+    /// server.
     pub state: Option<String>,
 }
 
@@ -156,13 +157,73 @@ fn all_entries(
     Ok(entries)
 }
 
-/// Connects user servers, then approved project servers, for the interactive
-/// host. User servers need no project trust. Offline mode excludes HTTP before
-/// resolving configuration or credentials.
+/// How long a session waits, before its first request, for servers whose tools
+/// have never been listed. Most answer within it and are then offered one by
+/// one; the tools of a slower one are found by search once it is up. A server
+/// seen before is never waited for: its cached tools are offered.
+const FIRST_LISTING_WAIT: Duration = Duration::from_secs(2);
+
+/// Takes a warning about a server that failed after the session began.
+pub type LateWarning = Box<dyn Fn(String) + Send + Sync>;
+
+/// Warnings of servers that fail while others are waited for, and where the
+/// later ones go.
+struct Warnings {
+    /// `None` once the session has taken what was collected.
+    early: Mutex<Option<Vec<String>>>,
+    late: LateWarning,
+}
+
+impl Warnings {
+    fn add(&self, warning: String) {
+        let mut early = self.early.lock().unwrap_or_else(PoisonError::into_inner);
+        match early.as_mut() {
+            Some(early) => early.push(warning),
+            None => (self.late)(warning),
+        }
+    }
+
+    fn take(&self) -> Vec<String> {
+        self.early
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .unwrap_or_default()
+    }
+}
+
+/// What the user is told of a server that did not start, and what helps.
+fn failure_warning(failure: &Failure, status: &ServerStatus, secrets: &mut [String]) -> String {
+    let message = redact(failure.error.message(), secrets);
+    let hint = if status.needs_login {
+        format!("; run rune mcp login {}", failure.server)
+    } else if status.unavailable {
+        "; it is unavailable for the rest of this session".to_owned()
+    } else if status.cached {
+        "; its cached tools are offered and the first call connects it".to_owned()
+    } else {
+        String::new()
+    };
+    format!(
+        "MCP server `{}`: {}: {message}{hint}",
+        failure.server,
+        failure.error.code(),
+    )
+}
+
+/// Starts user servers and approved project servers for a session. User
+/// servers need no project trust. Offline mode excludes HTTP before resolving
+/// configuration or credentials.
+///
+/// Servers start at the same time and the session does not wait for them, with
+/// two exceptions: a required server, whose failure is this function's, and one
+/// whose tools have never been listed, for a moment. A server that fails after
+/// this returns is told of through `late`.
 pub fn connect_interactive(
     settings: &Settings,
     paths: &Paths,
     workspace: &Utf8Path,
+    late: LateWarning,
 ) -> Result<Option<Connection>> {
     let workspace = trust::canonical_workspace(workspace);
     let mut warnings = Vec::new();
@@ -181,7 +242,10 @@ pub fn connect_interactive(
     let secrets = RefCell::new(Vec::new());
     let mut configs = Vec::new();
     let mut servers = Vec::new();
-    let client = Client::new(&settings.limits);
+    let client = Arc::new(Client::new(&settings.limits));
+    // The first listing may be the first thing ever saved, and a folder made on the
+    // way to another is not private, so the session would refuse it.
+    rune_core::paths::create_dir_private(&paths.state_root)?;
     client.cache_tools_in(paths.mcp_tools_dir());
     for (name, entry, source) in entries {
         let transport = transport_kind(&entry);
@@ -236,47 +300,42 @@ pub fn connect_interactive(
     if configs.is_empty() && warnings.is_empty() && servers.is_empty() {
         return Ok(None);
     }
-    let report = client.connect_all(&configs).map_err(|error| {
-        RuneError::new(
-            error.code(),
-            redact(error.message(), &mut secrets.borrow_mut()),
-        )
-    })?;
-    for failure in report.failed {
-        let message = redact(failure.error.message(), &mut secrets.borrow_mut());
-        if failure.error.code() == ErrorCode::AuthenticationRequired
-            && let Some(server) = servers
-                .iter_mut()
-                .find(|server| server.name == failure.server)
-        {
-            server.state = Some("needs login".to_owned());
+    let secrets = secrets.into_inner();
+    let collected = Arc::new(Warnings {
+        early: Mutex::new(Some(warnings)),
+        late,
+    });
+    let on_failure: OnFailure = {
+        let (collected, secrets) = (Arc::clone(&collected), secrets.clone());
+        Arc::new(move |failure: &Failure, status: &ServerStatus| {
+            collected.add(failure_warning(failure, status, &mut secrets.clone()));
+        })
+    };
+    client.start(&configs, &on_failure)?;
+    let never = || false;
+    for config in configs.iter().filter(|config| config.required) {
+        let failed = client.wait_started(Some(&config.name), None, &never);
+        if let Some(failure) = failed.into_iter().next() {
+            client.shutdown();
+            let message = redact(failure.error.message(), &mut secrets.clone());
+            return Err(RuneError::new(failure.error.code(), message));
         }
-        let status = client.server(&failure.server);
-        let hint = if failure.error.code() == ErrorCode::AuthenticationRequired {
-            format!("; run rune mcp login {}", failure.server)
-        } else if status.as_ref().is_some_and(|status| status.unavailable) {
-            "; it is unavailable for the rest of this session".to_owned()
-        } else if status
-            .as_ref()
-            .is_some_and(|status| status.cached && status.tools > 0)
-        {
-            "; its cached tools are offered and the first call connects it".to_owned()
-        } else {
-            String::new()
-        };
-        warnings.push(format!(
-            "MCP server `{}`: {}: {message}{hint}",
-            failure.server,
-            failure.error.code(),
-        ));
     }
+    let limit = match settings.mcp_tools {
+        // Every tool is offered by name, so every name has to be known.
+        McpTools::Eager => None,
+        McpTools::Auto => Some(FIRST_LISTING_WAIT),
+        McpTools::Deferred => Some(Duration::ZERO),
+    };
+    client.wait_started(None, limit, &never);
+    let mut warnings = collected.take();
     for status in client.status() {
         warnings.extend(status.warnings.into_iter().filter(|warning| {
             warning.starts_with("MCP server ") && warning.contains(" has no tool ")
         }));
     }
     Ok(Some(Connection {
-        client: Arc::new(client),
+        client,
         warnings,
         servers,
     }))
@@ -284,7 +343,7 @@ pub fn connect_interactive(
 
 /// Sends a stored login's token to an HTTP server.
 fn attach_login(client: &Client, name: &str, config: &ServerConfig, paths: &Paths) {
-    if config.transport.kind() != "http" {
+    if config.transport.kind() != "http" || config.transport.has_authorization() {
         return;
     }
     let directory = crate::mcp_oauth::directory(paths);
@@ -535,11 +594,12 @@ pub fn call(
         client.restrict_tools(name, tools);
     }
     attach_login(&client, name, &config, paths);
+    let own_token = config.transport.has_authorization();
     let report = client.connect_all(&[config]).map_err(|e| clean(&e))?;
     if let Some(failure) = report.failed.into_iter().next() {
         client.shutdown();
         let error = clean(&failure.error);
-        let hint = if failure.error.code() == ErrorCode::AuthenticationRequired {
+        let hint = if failure.error.code() == ErrorCode::AuthenticationRequired && !own_token {
             format!("run rune mcp login {name}")
         } else {
             error.hint().map_or_else(
@@ -591,6 +651,12 @@ impl Panel {
         Self { client, servers }
     }
 
+    /// The client behind the servers, when any could be connected.
+    #[must_use]
+    pub fn client(&self) -> Option<Arc<Client>> {
+        self.client.clone()
+    }
+
     /// One line per server: name, state, tool count and source.
     #[must_use]
     pub fn render(&self) -> String {
@@ -614,6 +680,11 @@ impl Panel {
             } else {
                 match &status {
                     Some(status) if status.connected => "connected".to_owned(),
+                    Some(status) if status.starting && status.cached => {
+                        "starting; offering cached tools".to_owned()
+                    }
+                    Some(status) if status.starting => "starting".to_owned(),
+                    Some(status) if status.needs_login => "needs login".to_owned(),
                     Some(status) if status.unavailable => format!(
                         "unavailable: {}",
                         status.last_error.as_deref().unwrap_or("gone")
@@ -628,7 +699,8 @@ impl Panel {
                     None => "failed: not connected".to_owned(),
                 }
             };
-            let tools = status.map_or(0, |status| status.tools);
+            let (tools, notes) =
+                status.map_or((0, Vec::new()), |status| (status.tools, status.warnings));
             if !out.is_empty() {
                 out.push('\n');
             }
@@ -637,6 +709,9 @@ impl Panel {
                 "{}  {state}  {tools} tools  ({})",
                 server.name, server.source
             );
+            for note in notes {
+                let _ = write!(out, "\n  {note}");
+            }
         }
         out
     }
@@ -737,6 +812,9 @@ pub fn is_eager(setting: McpTools, tools: &[ProjectedTool]) -> bool {
 
 /// Offers the connected tools to the model, deciding once how.
 ///
+/// While a server is starting whose tools are not known, `auto` finds tools by
+/// search: the tools a session offers may not grow later, and a search can.
+///
 /// Returns the client when its tools are advertised one by one, for the host
 /// to route them by name. Otherwise registers `mcp_call` and the MCP-aware
 /// `capability_search` over it and returns `None`; the registry then owns the
@@ -748,7 +826,8 @@ pub fn attach(
     catalog: Arc<dyn Catalog>,
     cancellation: Cancellation,
 ) -> Result<Option<Arc<Client>>> {
-    if is_eager(settings.mcp_tools, &client.tools()) {
+    let unlisted = settings.mcp_tools == McpTools::Auto && client.awaits_listing();
+    if !unlisted && is_eager(settings.mcp_tools, &client.tools()) {
         return Ok(Some(client));
     }
     let directory: Arc<dyn McpDirectory> = Arc::new(ClientDirectory(client, cancellation));
@@ -797,17 +876,10 @@ pub fn call_tool(
     cancellation.check()?;
     context.check_cancelled()?;
     match result {
-        // The server's text is data for the model, never instructions to it.
-        Ok(outcome) => Ok(ToolOutput {
-            produced_bytes: outcome.text.len() as u64,
-            text: format!("{}\n{}", rune_tools::web::EXTERNAL_CONTENT, outcome.text),
-            is_error: outcome.is_error,
-            plan_update: None,
-            full_text: None,
-            diff: None,
-            image: None,
-            check: None,
-        }),
+        Ok(outcome) => Ok(rune_tools::mcp_tools::tool_output(
+            &outcome,
+            context.accepts_images,
+        )),
         Err(error) if error.code() == ErrorCode::Cancelled => Err(error),
         Err(error) => Ok(ToolOutput::from_error(&error)),
     }
@@ -828,6 +900,14 @@ impl McpDirectory for ClientDirectory {
                 description: tool.description,
                 input_schema: tool.input_schema,
             })
+            .collect()
+    }
+
+    fn ready(&self, server: Option<&str>) -> Vec<String> {
+        self.0
+            .wait_started(server, None, &|| self.1.is_cancelled())
+            .into_iter()
+            .map(|failure| format!("MCP server {} did not start", failure.server))
             .collect()
     }
 
@@ -957,7 +1037,11 @@ fn transport_kind(entry: &Value) -> &str {
         })
 }
 
-fn project_entries(workspace: &Utf8Path, settings: &Settings) -> Result<BTreeMap<String, Value>> {
+/// The server declarations of the project file, as written, by name.
+pub fn project_entries(
+    workspace: &Utf8Path,
+    settings: &Settings,
+) -> Result<BTreeMap<String, Value>> {
     let Some(text) = mcp_trust::read_project_document(workspace)? else {
         return Ok(BTreeMap::new());
     };
@@ -1101,13 +1185,13 @@ pub fn run(
         _ => {
             return Err(RuneError::invalid_field(
                 "action",
-                "expected `rune mcp list`, `rune mcp check [server]`, `rune mcp call <server> <tool> [arguments-json]`, `rune mcp login <server>`, `rune mcp logout <server>`, or `rune mcp import claude-desktop <file>`",
+                "expected `rune mcp add <name> <url or command>`, `rune mcp remove <name>`, `rune mcp list`, `rune mcp check [server]`, `rune mcp call <server> <tool> [arguments-json]`, `rune mcp login <server>`, `rune mcp logout <server>`, or `rune mcp import claude-desktop <file>`",
             ));
         }
     };
     let workspace = trust::canonical_workspace(workspace);
     let mut report = Report {
-        workspace: workspace.to_string(),
+        workspace: rune_core::paths::display_path(workspace.as_str()),
         servers: Vec::new(),
         warnings: Vec::new(),
     };
@@ -1329,6 +1413,18 @@ fn inspect(name: &str, entry: &Value, source: &'static str, scope: Scope<'_>) ->
     server
 }
 
+/// Whether an `Authorization` header is written out rather than taken from the
+/// environment. It would be a token in a file that is copied and shared.
+#[must_use]
+pub fn is_literal_authorization(name: &str, value: &str) -> bool {
+    name.eq_ignore_ascii_case("authorization")
+        && mcp_trust::expand_template(value, Utf8Path::new(""), &|_| None).is_ok()
+}
+
+/// What is said about such a header.
+pub const LITERAL_AUTHORIZATION: &str = "an `Authorization` header takes its value from a variable \
+     without a default, as in `Bearer ${TOKEN}`; one that is written out is not accepted";
+
 fn resolve(
     name: &str,
     entry: &Value,
@@ -1336,26 +1432,40 @@ fn resolve(
     settings: &Settings,
     secrets: &RefCell<Vec<String>>,
 ) -> Result<ServerConfig> {
-    // Deserialization errors can quote the offending secret value. Report a
-    // fixed message for malformed configuration rather than copying that text.
-    let invalid = || {
+    // The reason names keys and never quotes a value, which may be a secret.
+    let invalid = |why: &str| {
         RuneError::new(
             ErrorCode::InvalidConfiguration,
-            "invalid MCP server declaration",
+            format!("invalid MCP server declaration: {why}"),
         )
     };
     if entry.get("type").is_some_and(|value| !value.is_string()) {
-        return Err(invalid());
+        return Err(invalid("`type` is not a string"));
     }
     for field in ["enabled", "required"] {
         if entry.get(field).is_some_and(|value| !value.is_boolean()) {
-            return Err(invalid());
+            return Err(invalid(&format!("`{field}` is not true or false")));
         }
     }
+    // A server of the user's comes before a project's of the same name.
+    let file = match &settings.user_config_path {
+        Some(file) if settings.mcp_servers.contains_key(name) => file.clone(),
+        _ => workspace.join(mcp_trust::PROJECT_FILE),
+    };
+    let file = rune_core::paths::display_path(file.as_str());
     let single = json!({"mcpServers": {name: entry}});
-    let declared = mcp_trust::parse_project_file(&single.to_string(), &workspace.join(".mcp.json"))
-        .map_err(|_| invalid())?;
-    let raw = declared.first().ok_or_else(invalid)?;
+    let declared = mcp_trust::parse_project_file(&single.to_string(), Utf8Path::new(&*file))
+        .map_err(|error| invalid(error.message()))?;
+    let raw = declared
+        .first()
+        .ok_or_else(|| invalid("it declares nothing"))?;
+    if raw
+        .headers
+        .iter()
+        .any(|(name, value)| is_literal_authorization(name, value))
+    {
+        return Err(invalid(LITERAL_AUTHORIZATION));
+    }
     secrets.borrow_mut().extend(raw.headers.values().cloned());
     secrets
         .borrow_mut()
@@ -1367,7 +1477,7 @@ fn resolve(
         }
         value
     };
-    let expanded = mcp_trust::expand_approved(raw, Decision::Approved, workspace, &env)?;
+    let mut expanded = mcp_trust::expand_approved(raw, Decision::Approved, workspace, &env)?;
     secrets
         .borrow_mut()
         .extend(expanded.headers.values().cloned());
@@ -1378,6 +1488,13 @@ fn resolve(
     if kind == "sse" {
         return Err(rune_context::mcp::client::legacy_sse(name));
     }
+    // Apart from the rest, which is parsed as a document.
+    let own = expanded
+        .headers
+        .keys()
+        .find(|name| name.eq_ignore_ascii_case("authorization"))
+        .cloned();
+    let authorization = own.and_then(|name| expanded.headers.remove(&name));
     let transport = match kind {
         "stdio" if entry.get("url").is_none() => json!({
             "transport": "stdio", "command": expanded.command, "environment": expanded.environment
@@ -1386,14 +1503,16 @@ fn resolve(
             let url = entry
                 .get("url")
                 .and_then(Value::as_str)
-                .ok_or_else(invalid)?;
+                .ok_or_else(|| invalid("a server of type http needs a `url`"))?;
             let url = mcp_trust::expand_template(url, workspace, &env)?;
             secrets.borrow_mut().push(url.clone());
             json!({"transport": "http", "url": url, "headers": expanded.headers})
         }
-        _ => return Err(invalid()),
+        "stdio" => return Err(invalid("a server of type stdio takes no `url`")),
+        "http" => return Err(invalid("a server of type http takes no `command`")),
+        _ => return Err(invalid("`type` is neither stdio nor http")),
     };
-    ServerConfig::parse(&json!({
+    let config = ServerConfig::parse(&json!({
         "name": name,
         "transport": transport,
         "required": entry.get("required").and_then(Value::as_bool).unwrap_or(false),
@@ -1401,7 +1520,11 @@ fn resolve(
         "operation_timeout_ms": settings.limits.get_bytes(LimitName::McpOperationTimeoutMs),
         "restart_limit": settings.limits.get_bytes(LimitName::McpRestartLimit),
     }))
-    .map_err(|_| invalid())
+    .and_then(|config| match authorization {
+        Some(value) => config.with_authorization(value),
+        None => Ok(config),
+    });
+    config.map_err(|error| invalid(error.message()))
 }
 
 fn redact(message: &str, secrets: &mut [String]) -> String {

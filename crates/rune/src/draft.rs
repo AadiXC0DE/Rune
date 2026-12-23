@@ -16,10 +16,52 @@ const MAX_DRAFT_BYTES: usize = 256 * 1024;
 /// What the session says when it brings a draft back.
 pub const RESTORED: &str = "restored the unsent draft from a session that did not exit cleanly";
 
+/// Most sessions of one workspace that keep a draft at the same time.
+const PLACES: usize = 16;
+
+/// Finds a place for the draft of a session that opens in `workspace`, and the
+/// draft of one that did not exit cleanly there, which is taken out of its file.
+///
+/// Every open session has a place of its own, held by a lock that ends with its
+/// process. So nobody takes the draft of a session that is still open.
+#[must_use]
+pub fn open(paths: &Paths, workspace: &Utf8Path) -> (Option<Autosave>, Option<String>) {
+    let first = path(paths, workspace);
+    if let Some(folder) = first.parent() {
+        let _ = rune_core::paths::create_missing_dir(folder);
+    }
+    let (mut place, mut left) = (None, None);
+    for number in 1..=PLACES {
+        let path = if number == 1 {
+            first.clone()
+        } else {
+            let name = first.file_stem().unwrap_or_default();
+            first.with_file_name(format!("{name}-{number}.txt"))
+        };
+        if place.is_some() && !path.exists() {
+            continue;
+        }
+        let lock = rune_core::paths::try_lock_private(&path.with_extension("lock"));
+        let Ok(Some(lock)) = lock else {
+            continue;
+        };
+        if left.is_none() {
+            left = take(&path);
+        }
+        if place.is_none() {
+            place = Some(Autosave {
+                _lock: Some(lock),
+                ..Autosave::new(path)
+            });
+        }
+    }
+    (place, left)
+}
+
 /// `<state root>/drafts/<first 16 hex digits of SHA-256 of the canonical
 /// workspace>.txt`, so drafts of two workspaces never meet.
 #[must_use]
-pub fn path(paths: &Paths, workspace: &Utf8Path) -> Utf8PathBuf {
+fn path(paths: &Paths, workspace: &Utf8Path) -> Utf8PathBuf {
     let canonical = std::fs::canonicalize(workspace)
         .ok()
         .and_then(|path| Utf8PathBuf::from_path_buf(path).ok())
@@ -34,8 +76,7 @@ pub fn path(paths: &Paths, workspace: &Utf8Path) -> Utf8PathBuf {
 }
 
 /// Takes the draft a session that did not exit cleanly left, removing the file.
-#[must_use]
-pub fn take(path: &Utf8Path) -> Option<String> {
+fn take(path: &Utf8Path) -> Option<String> {
     let text = std::fs::read_to_string(path).ok()?;
     let _ = std::fs::remove_file(path);
     (!text.is_empty()).then_some(text)
@@ -47,16 +88,19 @@ pub struct Autosave {
     path: Utf8PathBuf,
     last_written: Option<Instant>,
     last_text: String,
+    /// Keeps the place while the session is open.
+    _lock: Option<std::fs::File>,
 }
 
 impl Autosave {
     /// Saves to `path`.
     #[must_use]
-    pub const fn new(path: Utf8PathBuf) -> Self {
+    const fn new(path: Utf8PathBuf) -> Self {
         Self {
             path,
             last_written: None,
             last_text: String::new(),
+            _lock: None,
         }
     }
 
@@ -113,7 +157,7 @@ impl Autosave {
             return;
         }
         if let Some(parent) = self.path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            let _ = rune_core::paths::create_missing_dir(parent);
         }
         let _ = rune_core::paths::write_private_atomic(&self.path, text);
     }
@@ -164,6 +208,42 @@ mod tests {
         std::fs::write(&path, "left").expect("left");
         assert_eq!(take(&path).as_deref(), Some("left"));
         assert!(!path.exists());
+    }
+
+    /// The draft a closed session left. A process that another test starts just
+    /// then can hold on to the lock for a moment.
+    fn left_in(paths: &Paths, workspace: &Utf8Path) -> Option<String> {
+        let started = Instant::now();
+        loop {
+            let (_, left) = open(paths, workspace);
+            if left.is_some() || started.elapsed() > Duration::from_secs(30) {
+                return left;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn an_open_session_keeps_its_draft_and_a_closed_one_leaves_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = Paths::resolve(None, None, None, None, dir.path().to_str());
+        let work = Utf8Path::new("/work/one");
+        let (first, left) = open(&paths, work);
+        let mut first = first.expect("a place");
+        assert_eq!(left, None);
+        first.flush("the first draft");
+        let (second, left) = open(&paths, work);
+        let mut second = second.expect("a place of its own");
+        assert_eq!(left, None, "the first session is still open");
+        second.flush("the second draft");
+        assert_eq!(open(&paths, work).1, None);
+
+        // Dropped without a clean exit, as when the process ends.
+        drop(second);
+        assert_eq!(left_in(&paths, work).as_deref(), Some("the second draft"));
+        drop(first);
+        assert_eq!(left_in(&paths, work).as_deref(), Some("the first draft"));
+        assert_eq!(open(&paths, work).1, None, "each comes back once");
     }
 
     #[test]

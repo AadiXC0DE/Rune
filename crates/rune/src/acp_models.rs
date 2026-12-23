@@ -1,10 +1,15 @@
 //! What an editor session knows about the models of the configured provider.
 
 use rune_acp::models::{ModelProfile, Models};
-use rune_core::config::{Settings, provider_key};
+use rune_core::config::{Settings, parse_provider, provider_key};
 use rune_core::paths::Paths;
+use rune_net::cost::Tally;
+use rune_net::stream::Usage;
+use rune_session::usage::HelperKind;
 
+use crate::helper_usage::HelperUsage;
 use crate::provider_setup::CompatSource;
+use crate::spend::PriceBook;
 
 /// Describes models from the settings and the cached catalog, exactly as `ask`
 /// and the terminal do.
@@ -12,16 +17,21 @@ pub struct ConfiguredModels {
     settings: Settings,
     paths: Paths,
     compat: CompatSource,
+    /// Requests made outside a turn's own, waiting to be counted.
+    helpers: HelperUsage,
+    prices: PriceBook,
 }
 
 impl ConfiguredModels {
     /// Captures the provider and its settings.
     #[must_use]
-    pub fn new(settings: &Settings, paths: &Paths) -> Self {
+    pub fn new(settings: &Settings, paths: &Paths, helpers: HelperUsage) -> Self {
         Self {
             settings: settings.clone(),
             paths: paths.clone(),
             compat: CompatSource::from_settings(settings),
+            helpers,
+            prices: PriceBook::new(settings, paths),
         }
     }
 }
@@ -35,11 +45,71 @@ impl Models for ConfiguredModels {
             traits,
             context_window: limits.context_window,
             max_output: limits.max_output,
+            images: crate::provider_setup::cached_vision(
+                &Settings {
+                    model: model.to_owned(),
+                    ..self.settings.clone()
+                },
+                &self.paths,
+            )
+            .unwrap_or(false),
         }
+    }
+
+    fn cost(&self, provider: Option<&str>, model: &str, usage: &Usage) -> Option<u64> {
+        let provider = provider.unwrap_or_else(|| self.settings.provider.as_str());
+        self.prices.cost_now(provider, model, usage)
+    }
+
+    fn charge(&self, spent: &mut Tally, provider: Option<&str>, model: &str, usage: &Usage) {
+        let provider = provider.unwrap_or_else(|| self.settings.provider.as_str());
+        let cost = self.cost(Some(provider), model, usage);
+        spent.add(provider, model, usage, cost);
+    }
+
+    fn settle(&self, spent: &mut Tally) {
+        for (kind, model, usage) in self.helpers.drain() {
+            self.charge(spent, None, &model, &usage);
+            self.used(kind, None, &model, &usage, 1);
+        }
+        spent.settle(|provider, model, usage, at| self.prices.cost(provider, model, usage, at));
+    }
+
+    fn served_window(
+        &self,
+        host: &dyn rune_agent::turn::Host,
+        client: &dyn rune_net::fetch::Fetch,
+        plan: &rune_net::provider::RequestPlan,
+    ) -> Option<rune_agent::compaction::ServedWindow> {
+        crate::served_window::before_request(host, &self.settings, &self.paths, client, plan)
     }
 
     fn observed_overflow(&self, model: &str, tokens: u64) {
         let provider = provider_key(&self.settings.provider);
         crate::model_limits::record_observed(&self.paths, &provider, model, tokens);
+    }
+
+    fn used(
+        &self,
+        kind: HelperKind,
+        provider: Option<&str>,
+        model: &str,
+        usage: &Usage,
+        requests: u64,
+    ) {
+        let provider = provider.map_or_else(|| self.settings.provider.clone(), parse_provider);
+        let cost = self.prices.cost_now(provider.as_str(), model, usage);
+        if let Err(err) = crate::helper_usage::append_to_ledger(
+            &self.paths,
+            &provider,
+            kind,
+            model,
+            usage,
+            requests,
+            cost,
+        ) {
+            // Standard output carries the protocol.
+            eprintln!("rune: usage was not recorded: {err}");
+        }
     }
 }

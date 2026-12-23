@@ -22,6 +22,8 @@ fn undo_and_redo_restore_a_command_made_file() {
             r#"{"action": "run", "command": "echo x > made-by-command"}"#,
         ),
         Turn::text("Made."),
+        // The command changed files, so the turn is asked once to check them.
+        Turn::text("Nothing to check it with."),
     ]);
     let output = std::process::Command::new("python3")
         .args([
@@ -38,5 +40,5 @@ fn undo_and_redo_restore_a_command_made_file() {
         "terminal undo failed:\n{stdout}\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(provider.request_count(), 2);
+    assert_eq!(provider.request_count(), 3);
 }

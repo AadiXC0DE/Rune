@@ -311,8 +311,20 @@ pub fn suspend() {
     }
 }
 
+/// What a process that a signal ends does before it exits.
+static BEFORE_EXIT: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Runs `last` when a signal ends the process, before the terminal is put back.
+/// The first one given stays.
+pub fn before_exit(last: fn()) {
+    let _ = BEFORE_EXIT.set(last);
+}
+
 /// Starts the thread that puts the terminal back when the process is ended,
 /// hung up or paused, and turns it on again when resumed. Installed once.
+///
+/// An ended process exits at once, so nothing it holds is dropped. What must not
+/// be left out is given to [`before_exit`].
 pub fn install_signal_handlers() {
     #[cfg(unix)]
     {
@@ -340,6 +352,14 @@ pub fn install_signal_handlers() {
                                 request_redraw();
                             }
                             other => {
+                                // First, since the session still draws what
+                                // becomes of the commands that end here.
+                                if let Some(last) = BEFORE_EXIT.get() {
+                                    last();
+                                }
+                                // Held until the end, so that nothing is drawn
+                                // over what is put back.
+                                let _held = std::io::stdout().lock();
                                 restore();
                                 std::process::exit(128_i32.saturating_add(other));
                             }

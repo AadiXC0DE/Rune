@@ -1,0 +1,6 @@
+{
+  "config/limits.conf": "# How much one order may hold.\nmax_items = 5\nmax_weight_kg = 30\n",
+  "config/rates.conf": "# Whole percent.\ntax = 19\ndiscount = 50\n",
+  "notes.md": "# Notes\n\n- Orders are priced in cents.\n- Shipping is flat below the free limit.\n- Rates are whole percent.\n- A cart holds at most ten different items.\n- The check reads both files.\n",
+  "check.sh": "failed=0\ngrep -q '^max_items = 10$' config/limits.conf || { echo 'limits: max_items must be 10'; failed=1; }\ngrep -q '^discount = 5$' config/rates.conf || { echo 'rates: discount must be 5'; failed=1; }\nif [ $failed = 0 ]; then\n  echo \"test result: ok. 2 passed; 0 failed; 0 ignored\"\nelse\n  echo \"test result: FAILED. some checks failed\"; exit 1\nfi\n"
+}

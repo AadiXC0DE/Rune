@@ -1,9 +1,9 @@
 //! Local Ollama discovery. Inference uses the existing Chat Completions dialect.
 //!
-//! `/api/tags` supplies identifiers and `/api/show` supplies model windows.
+//! `/api/tags` supplies identifiers, `/api/show` the window a model can have and
+//! `/api/ps` the one it was loaded with.
 //! Only the selected endpoint is contacted; published catalogs are not used.
 
-use std::io::Read as _;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -12,8 +12,6 @@ use crate::catalog::{Catalog, ModelMetadata};
 use crate::error::{FailureKind, NetError, NetResult};
 use crate::fetch::{Fetch, FetchRequest};
 use crate::transport::Endpoint;
-
-const MAX_BODY_BYTES: u64 = 1024 * 1024;
 
 /// Imports a catalog from an Ollama endpoint whose base URL ends in `/v1`.
 ///
@@ -105,9 +103,26 @@ pub fn fetch_catalog(
         }
         catalog.models.push(model);
     }
+    // What is loaded now counts for more than what a model could take. A
+    // version that does not say leaves the details standing.
+    if let Ok(list) = request_json(
+        client,
+        endpoint,
+        FetchRequest::get(format!("{root}/api/ps")),
+        started,
+        timeout,
+    ) {
+        for model in &mut catalog.models {
+            if let Some(window) = running(&list, &model.id).and_then(loaded_window) {
+                model.context_window = Some(window);
+                model.context_source = Some(LOADED_SOURCE.to_owned());
+            }
+        }
+    }
     Ok(catalog)
 }
 
+/// Asks for one JSON document within what is left of the shared budget.
 fn request_json(
     client: &dyn Fetch,
     endpoint: &Endpoint,
@@ -115,56 +130,48 @@ fn request_json(
     started: Instant,
     timeout: Duration,
 ) -> NetResult<Value> {
-    let remaining = timeout.saturating_sub(started.elapsed());
-    if remaining.is_zero() {
-        return Err(NetError::new(
-            FailureKind::Timeout,
-            "Ollama discovery timed out",
-        ));
-    }
-    let mut request = endpoint.authenticate(
-        request
-            .with_header("accept", "application/json")
-            .with_timeout(Some(remaining))
-            .with_redirects(false),
-    )?;
-    for (name, value) in &endpoint.headers {
-        request = request.with_header(name, value);
-    }
-    let response = client.send(request)?;
-    let mut body = String::new();
-    response
-        .body
-        .take(MAX_BODY_BYTES.saturating_add(1))
-        .read_to_string(&mut body)
-        .map_err(|err| NetError::new(FailureKind::Decode, format!("Ollama response: {err}")))?;
-    if body.len() as u64 > MAX_BODY_BYTES {
-        return Err(NetError::new(
-            FailureKind::ProtocolViolation,
-            "Ollama discovery response exceeds one MiB",
-        ));
-    }
-    if response.status >= 400 {
-        return Err(NetError::classify_status(
-            response.status,
-            &crate::redact::redact(&body),
-        ));
-    }
-    if !(200..300).contains(&response.status) {
-        return Err(NetError::new(
-            FailureKind::ProtocolViolation,
-            "Ollama discovery requires a successful response without redirects",
-        ));
-    }
-    serde_json::from_str(&body).map_err(|err| {
-        NetError::new(
-            FailureKind::ProtocolViolation,
-            format!("Ollama JSON: {err}"),
-        )
+    crate::served::describe(
+        client,
+        endpoint,
+        request,
+        timeout.saturating_sub(started.elapsed()),
+        "Ollama's answer",
+        &|| false,
+    )
+}
+
+/// Where the window of a loaded model comes from.
+pub(crate) const LOADED_SOURCE: &str = "ollama:/api/ps:context_length";
+
+/// Returns the entry of `model` in the list of loaded models. A name without a
+/// tag means the tag `latest`.
+pub(crate) fn running<'a>(list: &'a Value, model: &str) -> Option<&'a Value> {
+    let full = |name: &str| {
+        let bare = name.rsplit('/').next().unwrap_or(name);
+        if bare.contains(':') {
+            name.to_owned()
+        } else {
+            format!("{name}:latest")
+        }
+    };
+    list.get("models")?.as_array()?.iter().find(|entry| {
+        ["name", "model"]
+            .iter()
+            .filter_map(|key| entry.get(*key).and_then(Value::as_str))
+            .any(|name| full(name) == full(model))
     })
 }
 
-fn context_window(show: &Value) -> (Option<u64>, String) {
+/// Returns the window a loaded model was given.
+pub(crate) fn loaded_window(entry: &Value) -> Option<u64> {
+    entry
+        .get("context_length")
+        .and_then(Value::as_u64)
+        .filter(|window| *window > 0)
+}
+
+/// Returns the window a model's details state, and the field that states it.
+pub(crate) fn context_window(show: &Value) -> (Option<u64>, String) {
     // A model's explicit num_ctx takes precedence over its architecture limit.
     if let Some(parameters) = show.get("parameters").and_then(Value::as_str) {
         for line in parameters.lines() {
@@ -275,6 +282,8 @@ mod tests {
                 200,
                 r#"{"parameters":"stop \"num_ctx 3\"\nnum_ctx 32768\n", "model_info":{"general.architecture":"qwen","qwen.context_length":131072}}"#,
             ),
+            // A version that cannot say what it loaded.
+            (404, "not found"),
         ]);
         let catalog = fetch_catalog(&fixture, &endpoint(), Duration::from_secs(5)).expect("import");
         assert_eq!(catalog.source, crate::catalog::CatalogSource::Endpoint);
@@ -297,12 +306,13 @@ mod tests {
         );
         assert!(crate::models_dev::catalog_key("ollama").is_none());
         let requests = fixture.requests.lock().expect("requests");
-        assert_eq!(requests.len(), 3);
+        assert_eq!(requests.len(), 4);
         assert_eq!(requests[0].method, Method::Get);
         assert!(requests[0].url.ends_with("/proxy/api/tags"));
         for (request, model) in requests
             .iter()
             .skip(1)
+            .take(2)
             .zip(["llama:latest", "team/qwen:8b"])
         {
             assert_eq!(request.method, Method::Post);
@@ -320,6 +330,28 @@ mod tests {
     }
 
     #[test]
+    fn a_loaded_model_lists_the_window_it_was_loaded_with() {
+        const SHOW: &str =
+            r#"{"model_info":{"general.architecture":"q","q.context_length":131072}}"#;
+        let fixture = Fixture::new(&[
+            (200, r#"{"models":[{"name":"a:latest"},{"name":"b:8b"}]}"#),
+            (200, SHOW),
+            (200, SHOW),
+            (
+                200,
+                r#"{"models":[{"name":"b:8b","model":"b:8b","context_length":4096}]}"#,
+            ),
+        ]);
+        let catalog = fetch_catalog(&fixture, &endpoint(), Duration::from_secs(5)).expect("import");
+        assert_eq!(catalog.models[0].context_window, Some(131_072));
+        assert_eq!(catalog.models[1].context_window, Some(4096));
+        assert_eq!(
+            catalog.models[1].context_source.as_deref(),
+            Some(LOADED_SOURCE)
+        );
+    }
+
+    #[test]
     fn missing_invalid_and_zero_windows_remain_unknown() {
         for show in [
             "{}",
@@ -331,6 +363,7 @@ mod tests {
             let fixture = Fixture::new(&[
                 (200, r#"{"models":[{"name":"unknown:latest"}]}"#),
                 (200, show),
+                (200, r#"{"models":[]}"#),
             ]);
             let catalog =
                 fetch_catalog(&fixture, &endpoint(), Duration::from_secs(5)).expect("import");
@@ -400,7 +433,7 @@ mod tests {
                 FailureKind::ProtocolViolation
             );
         }
-        let oversized = " ".repeat(MAX_BODY_BYTES as usize + 1);
+        let oversized = " ".repeat(1024 * 1024 + 1);
         let fixture = Fixture::new(&[(200, &oversized)]);
         assert_eq!(
             fetch_catalog(&fixture, &endpoint(), Duration::from_secs(5))

@@ -187,8 +187,95 @@ pub const GLOBAL_FLAGS: &[FlagSpec] = &[
         "dir",
         "Write each provider request and response, redacted, to this directory.",
     ),
+    flag(
+        "-p, --print",
+        "Run the prompt once and print the answer, like `rune ask`.",
+    ),
     flag("-h, --help", "Print help."),
     flag("-v, --version", "Print the version."),
+];
+
+// Flags every headless run takes.
+const OUTPUT_SCHEMA: FlagSpec = option(
+    "--output-schema",
+    "file",
+    "Make the final answer JSON that matches this JSON Schema. The provider enforces it where it can and Rune checks it either way, asking once more if it does not match. An answer that still does not match exits 4.",
+);
+
+const OUTPUT_FILE: FlagSpec = option(
+    "--output-file",
+    "path",
+    "Also write the final answer to this file.",
+);
+
+const MAX_STEPS: FlagSpec = option(
+    "--max-steps",
+    "n",
+    "Stop after this many model steps; the last one answers without tools. 0 means no limit.",
+);
+
+const TIMEOUT: FlagSpec = option(
+    "--timeout",
+    "seconds",
+    "Stop the run after this many seconds and report what it did.",
+);
+
+const MAX_COST: FlagSpec = option(
+    "--max-cost",
+    "usd",
+    "Stop the run once its estimated cost reaches this many dollars.",
+);
+
+/// Flags of the commands that print one answer to a prompt.
+const ANSWER_FLAGS: &[FlagSpec] = &[
+    flag("--json", "Print one JSON object instead of Markdown."),
+    flag(
+        "--jsonl",
+        "Stream bounded JSONL events (takes precedence over --json); the records are listed in REFERENCE.md under Headless runs.",
+    ),
+    OUTPUT_SCHEMA,
+    OUTPUT_FILE,
+    flag(
+        "--background",
+        "Start the run as a process of its own and return at once. `rune sessions` shows how it goes; closing the terminal does not end it.",
+    ),
+    flag("--no-save", "Do not create a session."),
+    option(
+        "--resume",
+        "id",
+        "Send the prompt to this saved session as its next message. `last` is the latest session in this workspace; a session open elsewhere is refused.",
+    ),
+    flag("--continue", "Same as `--resume last`. Also -c."),
+    option(
+        "--continue-turn",
+        "id",
+        "Continue the last turn of this saved session, which stopped before it finished, instead of sending a prompt. Calls that finished are not run again. `last` is the latest session in this workspace.",
+    ),
+    flag(
+        "--checkpoints",
+        "Snapshot the workspace before and after the turn so it can be restored with rune session restore.",
+    ),
+    option(
+        "--image",
+        "path",
+        "Attach a PNG, JPEG, GIF, or WebP file. Repeatable; 8 MiB total, at most 16 images.",
+    ),
+    MAX_STEPS,
+    TIMEOUT,
+    MAX_COST,
+    option(
+        "--goal",
+        "objective",
+        "Work toward this objective; it is added to the instructions.",
+    ),
+    flag(
+        "--judge",
+        "With --goal, check the result against the objective before finishing.",
+    ),
+    flag(
+        "--context-report",
+        "Add a context object to the JSON result: the last request's estimated tokens by part.",
+    ),
 ];
 
 /// Commands that start an interactive session rather than performing one action.
@@ -207,56 +294,16 @@ pub const RUN: &[CommandSpec] = &[
         aliases: &[],
         summary: "Run one bounded turn without an interactive session",
         usage: "rune ask [flags] <prompt>",
-        flags: &[
-            flag("--json", "Print one JSON object instead of Markdown."),
-            flag(
-                "--jsonl",
-                "Stream bounded JSONL events (takes precedence over --json); the records are listed in the README under Headless runs.",
-            ),
-            flag("--no-save", "Do not create a session."),
-            option(
-                "--continue-turn",
-                "id",
-                "Continue the last turn of this saved session, which stopped before it finished, instead of sending a prompt. Calls that finished are not run again. `last` is the latest session in this workspace.",
-            ),
-            flag(
-                "--checkpoints",
-                "Snapshot the workspace before and after the turn so it can be restored with rune session restore.",
-            ),
-            option(
-                "--image",
-                "path",
-                "Attach a PNG, JPEG, GIF, or WebP file. Repeatable; 8 MiB total, at most 16 images.",
-            ),
-            option(
-                "--max-steps",
-                "n",
-                "Stop after this many model steps; the last one answers without tools. 0 means no limit.",
-            ),
-            option(
-                "--timeout",
-                "seconds",
-                "Stop the run after this many seconds and report what it did.",
-            ),
-            option(
-                "--max-cost",
-                "usd",
-                "Stop the run once its estimated cost reaches this many dollars.",
-            ),
-            option(
-                "--goal",
-                "objective",
-                "Work toward this objective; it is added to the instructions.",
-            ),
-            flag(
-                "--judge",
-                "With --goal, check the result against the objective before finishing.",
-            ),
-            flag(
-                "--context-report",
-                "Add a context object to the JSON result: the last request's estimated tokens by part.",
-            ),
-        ],
+        flags: ANSWER_FLAGS,
+        requirements: Requirements::FULL,
+        supports_json: true,
+    },
+    CommandSpec {
+        name: "run",
+        aliases: &[],
+        summary: "Run a custom command without an interactive session",
+        usage: "rune run [flags] <name> [arguments]",
+        flags: ANSWER_FLAGS,
         requirements: Requirements::FULL,
         supports_json: true,
     },
@@ -290,11 +337,35 @@ pub const RUN: &[CommandSpec] = &[
                 "Same as `rune review`; reviews pending workspace changes with optional context.",
             ),
         ],
-        summary: "Review the pending changes in the workspace",
-        usage: "rune review [context]",
-        flags: &[],
+        summary: "Review pending changes, a branch, a commit or a pull request, changing nothing",
+        usage: "rune review [flags] [context]",
+        flags: &[
+            option(
+                "--base",
+                "ref",
+                "Review what this branch added since it left this branch or commit.",
+            ),
+            option(
+                "--branch",
+                "name",
+                "Review what this branch added since it left --base, or the default branch without one. HEAD is the current branch.",
+            ),
+            option("--commit", "rev", "Review one commit."),
+            flag("--staged", "Review what is staged."),
+            option(
+                "--pr",
+                "number",
+                "Review a pull request on GitHub, read with the gh command.",
+            ),
+            flag("--json", "Print one JSON object instead of Markdown."),
+            OUTPUT_SCHEMA,
+            OUTPUT_FILE,
+            MAX_STEPS,
+            TIMEOUT,
+            MAX_COST,
+        ],
         requirements: Requirements::FULL,
-        supports_json: false,
+        supports_json: true,
     },
     CommandSpec {
         name: "bench",
@@ -344,8 +415,23 @@ pub const RUN: &[CommandSpec] = &[
             ),
         ],
         summary: "Connect a model provider, choosing from a list",
-        usage: "rune connect [<name>] [--json]",
-        flags: &[flag("--json", "Emit JSON.")],
+        usage: "rune connect [<name> | brave | tavily] [--url <url>] [--plain-http] [--new-account] [--json]",
+        flags: &[
+            option(
+                "--url",
+                "url",
+                "Address of the server, with its version path, as in http://127.0.0.1:8000/v1.",
+            ),
+            flag(
+                "--plain-http",
+                "Accept an http:// address on your own network. Your key and your code are then sent unencrypted.",
+            ),
+            flag(
+                "--new-account",
+                "With chatgpt: sign in to another account in place of the one used before.",
+            ),
+            flag("--json", "Emit JSON."),
+        ],
         requirements: Requirements::CONFIG,
         supports_json: true,
     },
@@ -356,8 +442,8 @@ pub const SESSIONS: &[CommandSpec] = &[
     CommandSpec {
         name: "sessions",
         aliases: &[],
-        summary: "List sessions",
-        usage: "rune sessions [--all] [--search <text>] [--limit <n>] [--cursor <c>] | rune sessions prune --older-than <days> [--keep <n>] [--dry-run] [--json]",
+        summary: "List sessions and what each is doing",
+        usage: "rune sessions [--all] [--search <text>] [--limit <n>] [--cursor <c>] | rune sessions stop <id> | rune sessions prune --older-than <days> [--keep <n>] [--dry-run] [--json]",
         flags: &[
             flag("--all", "Include sessions from every workspace."),
             option(
@@ -389,8 +475,8 @@ pub const SESSIONS: &[CommandSpec] = &[
     CommandSpec {
         name: "session",
         aliases: &[],
-        summary: "Inspect, search, export, fork, migrate, or recover one session",
-        usage: "rune session <last|id> [--search <text> | --record <id|all>] [--json] | rune session --id <id> [--search <text> | --record <id|all>] [--json] | rune session export <last|id> [--html [path]] | rune session export --id <id> [--html [path]] | rune session fork <last|id> --at <seq> [--json] | rune session fork --id <id> --at <seq> [--json] | rune session migrate <id> | rune session recover <id> | rune session restore <last|id> --turn <n> [--dry-run] [--force] [--json]",
+        summary: "Inspect, search, export, fork, migrate, recover, or delete one session",
+        usage: "rune session <last|id> [--search <text> | --record <id|all>] [--json] | rune session output <last|id> [--json] | rune session --id <id> [--search <text> | --record <id|all>] [--json] | rune session export <last|id> [--html [path]] | rune session export --id <id> [--html [path]] | rune session fork <last|id> --at <seq> [--json] | rune session fork --id <id> --at <seq> [--json] | rune session migrate <id> | rune session recover <id> | rune session restore <last|id> (--turn <n> | --checkpoint <id>) [--dry-run] [--force] [--json] | rune session delete <id> [--dry-run] [--json]",
         flags: &[
             option(
                 "--id",
@@ -413,9 +499,14 @@ pub const SESSIONS: &[CommandSpec] = &[
                 "n",
                 "Restore the workspace to its state before this turn.",
             ),
+            option(
+                "--checkpoint",
+                "id",
+                "Restore the workspace to this checkpoint, by the id a run printed when it took it.",
+            ),
             flag(
                 "--dry-run",
-                "List the files a restore would change and change nothing.",
+                "List the files a restore would change, or the session a delete would remove, and change nothing.",
             ),
             flag(
                 "--force",
@@ -484,10 +575,10 @@ pub const ACCOUNT: &[CommandSpec] = &[
         name: "auth",
         aliases: &[alias(
             "logout",
-            "Same as `rune auth`; without an action, shows connection status. Use `rune auth logout` to remove the stored credential.",
+            "Same as `rune auth`; without an action, shows connection status. Use `rune auth logout` to remove the stored credential of the provider in use, or name another connection.",
         )],
         summary: "Show or manage stored credentials",
-        usage: "rune auth [status|logout] [--json]",
+        usage: "rune auth [status | logout [name]] [--json]",
         flags: &[flag("--json", "Emit JSON.")],
         requirements: Requirements::CONFIG,
         supports_json: true,
@@ -530,12 +621,24 @@ pub const ACCOUNT: &[CommandSpec] = &[
     CommandSpec {
         name: "mcp",
         aliases: &[],
-        summary: "Manage MCP servers: mcp list, mcp check, mcp call, mcp login, mcp logout, mcp import",
-        usage: "rune mcp list | check [server] | call <server> <tool> [arguments-json] | login <server> | logout <server> | import claude-desktop <file>",
-        flags: &[flag(
-            "--json",
-            "Emit JSON diagnostics without secrets. Call emits the tool result as {content, isError}. Import always emits full configuration JSON; save it as `.mcp.json` at the workspace root.",
-        )],
+        summary: "Manage MCP servers: mcp add, mcp remove, mcp list, mcp check, mcp call, mcp login, mcp logout, mcp import",
+        usage: "rune mcp list | check [server] | call <server> <tool> [arguments-json] | login <server> | logout <server> | import claude-desktop <file> | add <name> <url> | add <name> -- <command> [args...] | remove <name>",
+        flags: &[
+            option(
+                "--env",
+                "name=value",
+                "Set a variable for the server `mcp add` declares. A name alone refers to your variable of that name instead of storing its value. Repeatable.",
+            ),
+            option(
+                "--header",
+                "name:value",
+                "Send this header to the server `mcp add` declares by address. `${VAR}` in the value is read from your environment. Repeatable.",
+            ),
+            flag(
+                "--json",
+                "Emit JSON diagnostics without secrets. Call emits the tool result as {content, isError}. Import always emits full configuration JSON; save it as `.mcp.json` at the workspace root.",
+            ),
+        ],
         requirements: Requirements::NETWORK,
         supports_json: true,
     },
@@ -705,7 +808,10 @@ pub const MAINTENANCE: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "upgrade",
-        aliases: &[],
+        aliases: &[alias(
+            "update",
+            "Same as `rune upgrade`; installs the newest release.",
+        )],
         summary: "Replace the installed binary with a verified artifact",
         usage: "rune upgrade [--check] [--json] | rune upgrade --from <path> --checksum <hex> [--target <path>] [--json]",
         flags: &[
@@ -815,7 +921,9 @@ pub fn notes(name: &str) -> &'static str {
 Exit status:
   0    the model finished (stop_reason end_turn)
   1    the run failed: provider_error, refused, content_filter, stalled, or an error before the first request
+  2    a user_prompt hook blocked the prompt
   3    a limit ended the run and its output is usable: max_model_turns, max_output_tokens, time_limit, spend_limit, objective_token_budget
+  4    the answer does not match --output-schema
   130  interrupted by SIGINT
   143  stopped by SIGTERM or SIGHUP
 ",

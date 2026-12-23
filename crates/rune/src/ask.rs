@@ -22,6 +22,7 @@ use rune_core::config::{Layer, Settings};
 use rune_core::error::{ErrorCode, ErrorDetail, Result, RuneError};
 use rune_core::id::SessionId;
 use rune_core::paths::Paths;
+use rune_net::cost::{Cost, Tally};
 use rune_net::message::{ContentPart, ToolSpec};
 use rune_net::provider::Provider;
 use rune_net::stream::{FinishReason, Usage};
@@ -32,6 +33,8 @@ use rune_tools::{ExecutionContext, Registry, ToolOutput, inventory};
 use serde::Serialize;
 
 use crate::auto_review::{AutoReview, OpenCall, Verdict, held_reason};
+use crate::output_schema::OutputSchema;
+use crate::proof::{VerificationFacts, workspace_relative};
 
 /// Exit code for a successful run.
 pub const EXIT_OK: u8 = 0;
@@ -44,6 +47,9 @@ pub const EXIT_BLOCKED: u8 = 2;
 
 /// Exit status when a limit ended the run and its output is usable.
 pub const EXIT_LIMIT: u8 = 3;
+
+/// Exit status when the answer does not match the schema asked for.
+pub const EXIT_MISMATCH: u8 = 4;
 
 /// Exit status when SIGINT stopped the run.
 pub const EXIT_SIGINT: u8 = 130;
@@ -88,6 +94,12 @@ pub const MAX_STDIN_PROMPT_BYTES: usize = 8 * 1024 * 1024;
 pub struct Options {
     /// The prompt text.
     pub prompt: String,
+    /// What the user typed, when the prompt is text of the project's that it
+    /// stands for.
+    pub typed: Option<String>,
+    /// What was piped in beside the prompt, sent with it but kept apart from it:
+    /// it is material to work on, not the user's own words.
+    pub piped: Option<String>,
     /// Explicit local image paths to attach to the user prompt.
     pub images: Vec<std::path::PathBuf>,
     /// Emit one JSON object instead of Markdown.
@@ -120,60 +132,111 @@ pub struct Options {
     /// A saved session whose unfinished last turn this run continues, in
     /// place of a prompt.
     pub continue_turn: Option<SessionId>,
+    /// A saved session the prompt is sent to as its next message.
+    pub resume: Option<SessionId>,
+    /// The schema the final answer has to match.
+    pub output_schema: Option<OutputSchema>,
+    /// Where the final answer is written, besides standard output.
+    pub output_file: Option<camino::Utf8PathBuf>,
 }
 
-/// A saved session's unfinished turn, read before the run starts.
-struct Continuation {
+/// A saved session this run goes on with, held open so no other process writes
+/// to it between reading the conversation and adding to it.
+struct Resumed {
     /// The session continued.
     id: SessionId,
+    store: SessionStore,
     /// Its conversation, with interrupted calls answered as interrupted.
     history: History,
-    /// Where its last turn stopped.
-    unfinished: crate::continue_turn::Unfinished,
-    /// The prompt of that turn, which an implicit goal is taken from.
+    /// Number of the turn this run adds.
+    turn: u64,
+    /// Where its last turn stopped, when that turn is what the run finishes.
+    unfinished: Option<crate::continue_turn::Unfinished>,
+    /// The prompt of its last turn, which an implicit goal is taken from.
     prompt: String,
+    /// What of that prompt the user wrote themselves.
+    typed: String,
+    /// The objective it was given last.
+    objective: Option<String>,
 }
 
-impl Continuation {
-    /// Reads the session and refuses one whose last turn cannot be continued.
-    fn load(paths: &Paths, id: &SessionId) -> Result<Self> {
-        let state = crate::session_log::inspect(paths, id)?;
-        if let Some(parent) = &state.parent {
+impl Resumed {
+    /// Opens the session. With `unfinished` its last turn is what is continued,
+    /// and one that cannot be is refused.
+    fn open(paths: &Paths, id: &SessionId, unfinished: bool) -> Result<Self> {
+        if let Some(parent) = crate::session_log::inspect(paths, id)?.parent {
             return Err(RuneError::new(
                 ErrorCode::Unsupported,
                 format!("session `{id}` is a child of `{parent}` and cannot be continued"),
             )
             .with_hint("continue the session that created it"));
         }
-        let history = crate::session_log::history_from(&state);
-        let unfinished = crate::continue_turn::classify(&state, &history).map_err(|settled| {
-            RuneError::invalid_field(
-                "--continue-turn",
-                format!(
-                    "session `{id}` has no unfinished turn to continue: {}",
-                    settled.reason()
-                ),
-            )
-            .with_hint(format!(
-                "send a new message with `rune resume {id}`, or start a new run with `rune ask <prompt>`"
-            ))
-        })?;
-        let prompt = state
-            .events
-            .iter()
-            .rev()
-            .find_map(|frame| match &frame.event {
-                SessionEvent::UserMessage { text } => Some(text.clone()),
-                _ => None,
-            })
-            .unwrap_or_default();
+        let store = SessionStore::open(&paths.session_dir(id))?;
+        let state = store.read()?;
+        let mut history = crate::session_log::history_from(&state);
+        history.name_answers(&rune_session::origin::of_unnamed(store.dir()));
+        history.freeze_pins();
+        let unfinished = unfinished
+            .then(|| crate::continue_turn::classify(&state, &history))
+            .transpose()
+            .map_err(|settled| {
+                RuneError::invalid_field(
+                    "--continue-turn",
+                    format!(
+                        "session `{id}` has no unfinished turn to continue: {}",
+                        settled.reason()
+                    ),
+                )
+                .with_hint(format!(
+                    "send a new message with `rune ask --resume {id} <prompt>` or `rune resume {id}`"
+                ))
+            })?;
+        let newest = |pick: fn(&SessionEvent) -> Option<&String>| {
+            state
+                .events
+                .iter()
+                .rev()
+                .find_map(|frame| pick(&frame.event).cloned())
+        };
+        let prompt = newest(|event| match event {
+            SessionEvent::UserMessage { text } => Some(text),
+            _ => None,
+        });
+        let objective = newest(|event| match event {
+            SessionEvent::ObjectiveSet { objective }
+            | SessionEvent::ObjectiveBudgetSet { objective, .. } => Some(objective),
+            _ => None,
+        });
+        let stopped = unfinished.map_or(0, |unfinished| unfinished.turn);
         Ok(Self {
             id: *id,
+            turn: store.turns().max(stopped).saturating_add(1),
+            store,
             history,
             unfinished,
-            prompt,
+            prompt: prompt.unwrap_or_default(),
+            typed: crate::session_log::asked(&state.events).unwrap_or_default(),
+            objective,
         })
     }
+
+    /// The objective the session's instructions hold: one the model was told
+    /// about in a message is not in them.
+    fn opening_objective(&self) -> Option<String> {
+        self.objective.clone().filter(|objective| {
+            let told = objective_update(objective);
+            !self
+                .history
+                .turns()
+                .iter()
+                .any(|turn| turn.text().contains(&told))
+        })
+    }
+}
+
+/// How the model is told of an objective set after its instructions were sent.
+pub(crate) fn objective_update(objective: &str) -> String {
+    format!("Session objective: {objective}")
 }
 
 /// Appended to the prompt of a run nobody can answer.
@@ -182,21 +245,38 @@ pub const RUN_CONTEXT: &str = "<run_context>This is a non-interactive run. Nobod
 /// The same note for a read-only review, which changes nothing.
 pub const REVIEW_RUN_CONTEXT: &str = "<run_context>This is a non-interactive run. Nobody can answer questions or approve actions. When a choice is yours to make, choose and continue. When it is truly the user's, pick the most reasonable option, say which and why, and continue. End with what you found, how it was checked, and what remains.</run_context>";
 
-/// The text of a run's first user message: the prompt, then, when the run
-/// uses tools, the note that nobody can answer it.
+/// The note a run's user message ends with, when the run uses tools: nobody can
+/// answer it.
 ///
 /// The note is in the user turn rather than the system prompt so the system
 /// prompt stays the same as an interactive session's, cache prefix included.
-fn first_message(prompt: &str, tool_loop: bool, read_only: bool) -> String {
-    if !tool_loop {
-        return prompt.to_owned();
-    }
-    let note = if read_only {
+fn run_note(tool_loop: bool, read_only: bool) -> Option<&'static str> {
+    tool_loop.then_some(if read_only {
         REVIEW_RUN_CONTEXT
     } else {
         RUN_CONTEXT
-    };
-    format!("{prompt}\n\n{note}")
+    })
+}
+
+/// Tells the model what its answer has to be, whether or not the provider
+/// enforces it.
+fn schema_note(schema: &OutputSchema) -> String {
+    format!(
+        "<output_schema>A program reads your last message. Make it one JSON value that matches this JSON Schema, with no text around it and no code fence:\n{}</output_schema>",
+        schema.value()
+    )
+}
+
+/// Refuses an answer file that could not be written once the run has been paid for.
+fn check_output_file(path: &camino::Utf8Path) -> Result<()> {
+    let folder = path.parent().filter(|folder| !folder.as_str().is_empty());
+    if path.is_dir() || folder.is_some_and(|folder| !folder.is_dir()) {
+        return Err(RuneError::invalid_field(
+            "--output-file",
+            format!("`{path}` is not a file in a directory that exists"),
+        ));
+    }
+    Ok(())
 }
 
 fn warn_on_stderr(message: &str) {
@@ -394,22 +474,13 @@ enum JsonlEvent<'a> {
 struct HelperSpend {
     /// Usage of each helper, by its name in the JSON result.
     by_helper: std::collections::BTreeMap<String, Usage>,
-    /// Helper usage served by the run's own model, priced with its steps.
-    same_model: Usage,
-    /// Priced helper requests served by another model, in millionths of a dollar.
-    other_models_cost: u64,
 }
 
 impl HelperSpend {
     /// Adds one request.
-    fn add(&mut self, label: &str, usage: &Usage, cost: Option<u64>, same_model: bool) {
+    fn add(&mut self, label: &str, usage: &Usage) {
         let helper = self.by_helper.entry(label.replace(' ', "_")).or_default();
         *helper = helper.merge_sum(*usage);
-        if same_model {
-            self.same_model = self.same_model.merge_sum(*usage);
-        } else if let Some(cost) = cost {
-            self.other_models_cost = self.other_models_cost.saturating_add(cost);
-        }
     }
 
     /// Returns what every helper used.
@@ -621,7 +692,22 @@ pub struct ToolCallReport {
     /// polled a running command.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,
+    /// The id the model gave the call, as in the session and the JSONL records.
+    pub id: String,
+    /// What the call acts on, such as a path, a command or an address, without
+    /// secrets. Absent for a tool that acts on nothing named.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// How long the call ran. Absent when it did not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    /// Exit status of a command that ended during the call.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
 }
+
+/// Longest `target` of a call in the JSON result.
+const MAX_TARGET_BYTES: usize = 1024;
 
 /// The `action` argument of a call, when it is a short word.
 fn call_action(arguments: &str) -> Option<String> {
@@ -663,6 +749,13 @@ pub struct JsonResult {
     pub output: String,
     /// The completed final response, or an empty string.
     pub final_output: String,
+    /// The answer as a value, when it matches the schema it was asked for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub structured_output: Option<serde_json::Value>,
+    /// What keeps the answer from matching the schema. Absent when it matches
+    /// or none was asked for.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub schema_errors: Vec<String>,
     /// Process exit code this run will use.
     pub exit_code: i32,
     /// Why the run stopped, by its wire name; null when no model step started.
@@ -690,10 +783,17 @@ pub struct JsonResult {
     /// happened, so text written between calls keeps its place.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub narration: Vec<NarrationReport>,
-    /// Estimated cost in US dollars as a decimal string, from the published
-    /// prices of a cached model catalog. Absent when no price is known.
+    /// Estimated cost in US dollars as a decimal string, from the declared or
+    /// published prices. Absent when any request's cost is unknown, so it is
+    /// always the whole.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<String>,
+    /// Requests whose cost is unknown.
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub unpriced_requests: u64,
+    /// Requests that a plan covers, which have no cost.
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub plan_requests: u64,
     /// The last request's estimated tokens by part, with `--context-report`.
     /// Absent when no request was built.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -702,7 +802,8 @@ pub struct JsonResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub experiment: Option<String>,
     /// Whether a check ran after the last change to a file and how it ended:
-    /// `verified`, `checked`, `failed`, `unverified`, or `not_applicable` when
+    /// `verified`, `partial`, `checked`, `failed`, `unverified`, `unknown` when
+    /// a command's changes could not all be seen, or `not_applicable` when
     /// nothing changed. Absent when the run failed before finishing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verification: Option<&'static str>,
@@ -710,6 +811,9 @@ pub struct JsonResult {
     /// nothing changed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verification_facts: Option<VerificationFacts>,
+    /// The same as one line for a person.
+    #[serde(skip)]
+    pub proof: Option<String>,
     /// Whether any changed path looks like a test file. Absent when `verification` is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tests_modified: Option<bool>,
@@ -717,7 +821,8 @@ pub struct JsonResult {
     /// `verification` or `question_nudge`. Absent when there were none.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub notes: std::collections::BTreeMap<&'static str, u32>,
-    /// Files changed during the run, by the edit tools or by commands. Absent when `verification` is.
+    /// Files changed during the run, by the edit tools or by commands, without
+    /// ignored paths and build output. Absent when `verification` is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub changed_files: Option<u32>,
     /// What the harness did during the run, counted, for comparing runs.
@@ -815,51 +920,6 @@ fn is_zero_u64(value: &u64) -> bool {
     *value == 0
 }
 
-/// What a run's verification verdict rests on.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct VerificationFacts {
-    /// The latest check after the last change, when one ran.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub check: Option<CheckFact>,
-    /// Files changed after the latest check ran, relative to the workspace, or
-    /// every changed file when no check ran. Absent when empty.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub unchecked_files: Vec<String>,
-}
-
-impl VerificationFacts {
-    fn of(checks: &rune_agent::verify::CheckSummary, workspace: &camino::Utf8Path) -> Self {
-        Self {
-            check: checks.last_check.as_ref().map(|record| CheckFact {
-                command: record.command.clone(),
-                exit_code: record.exit_code,
-                passed: record.passed,
-                scope: if record.filtered { "filtered" } else { "full" },
-            }),
-            unchecked_files: checks
-                .unchecked_files
-                .iter()
-                .map(|path| workspace_relative(workspace, path))
-                .collect(),
-        }
-    }
-}
-
-/// One check as the verification verdict saw it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct CheckFact {
-    /// The command that ran.
-    pub command: String,
-    /// Exit status, when the command exited.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub exit_code: Option<i32>,
-    /// Whether the check passed.
-    pub passed: bool,
-    /// `full` when it ran the whole suite, `filtered` when it named tests,
-    /// files, a package or a filter.
-    pub scope: &'static str,
-}
-
 /// What the goal judge did during a run.
 #[derive(Clone, Debug, Serialize)]
 pub struct JudgeJson {
@@ -912,6 +972,8 @@ impl JsonResult {
         Self {
             output: String::new(),
             final_output: String::new(),
+            structured_output: None,
+            schema_errors: Vec::new(),
             exit_code,
             stop_reason: None,
             model: model.to_owned(),
@@ -925,10 +987,13 @@ impl JsonResult {
             repaired_calls: 0,
             narration: Vec::new(),
             cost_usd: None,
+            unpriced_requests: 0,
+            plan_requests: 0,
             context: None,
             experiment: None,
             verification: None,
             verification_facts: None,
+            proof: None,
             tests_modified: None,
             notes: std::collections::BTreeMap::new(),
             changed_files: None,
@@ -939,6 +1004,42 @@ impl JsonResult {
             error_code: Some(error.code()),
             error_detail: (!error.detail().is_empty()).then(|| error.detail().clone()),
         }
+    }
+
+    /// Holds a usable answer to the schema it was asked for. `text` is what the
+    /// model wrote last; one that does not match is no answer.
+    fn settle_schema(&mut self, schema: &OutputSchema, text: &str) {
+        match schema.check(text) {
+            Ok((json, value)) => {
+                json.clone_into(&mut self.final_output);
+                self.structured_output = Some(value);
+            }
+            Err(problems) => {
+                self.final_output.clear();
+                if [EXIT_OK, EXIT_LIMIT]
+                    .map(i32::from)
+                    .contains(&self.exit_code)
+                {
+                    self.fail(
+                        EXIT_MISMATCH,
+                        ErrorCode::OutputMismatch,
+                        format!(
+                            "the answer does not match the output schema: {}",
+                            problems.join("; ")
+                        ),
+                    );
+                }
+                self.schema_errors = problems;
+            }
+        }
+    }
+
+    /// Turns a finished run into a failed one.
+    fn fail(&mut self, exit_code: u8, code: ErrorCode, message: String) {
+        self.exit_code = i32::from(exit_code);
+        self.error = Some(message);
+        self.error_code = Some(code);
+        self.error_detail = None;
     }
 
     /// Renders the object as one line of JSON.
@@ -971,70 +1072,86 @@ pub fn read_stdin_prompt() -> Result<String> {
     Ok(String::from_utf8_lossy(&buffer).trim_end().to_owned())
 }
 
-/// Noninteractive composition of the shared agent loop and built-in tools.
-/// The instructions a run's requests open with, as built from disk.
-struct AskPrefix {
-    instructions: String,
-    /// Leading bytes of the instructions that are the same in every workspace.
-    stable_len: usize,
-    /// Instruction files below the workspace root, sent on first touch.
-    nested: Vec<rune_context::InstructionFile>,
-    /// Bytes of each section of `instructions`, without the map.
-    sizes: rune_agent::tokens::InstructionSizes,
-}
+/// How long standard input has to start before a prompt goes on without it.
+///
+/// A program that runs Rune and leaves the pipe open without writing to it
+/// must not hang the run.
+const PIPED_START: std::time::Duration = std::time::Duration::from_secs(1);
 
-impl AskPrefix {
-    /// Builds the instructions from the files on disk now.
-    fn build(
-        workspace: &camino::Utf8Path,
-        paths: &Paths,
-        settings: &Settings,
-        tools: &[String],
-        overlay: &'static str,
-    ) -> Self {
-        let tools: Vec<&str> = tools.iter().map(String::as_str).collect();
-        let base = rune_context::prompt::base_prompt_with(
-            workspace,
-            &paths.config_root,
-            &settings.limits,
-            &rune_context::prompt::PromptOptions {
-                variant: settings.experiments.prompt,
-                tools: &tools,
-                overlay: Some(overlay),
-                overlay_switch: settings.experiments.overlay,
-            },
-        );
-        let sizes = instruction_sizes(&base);
-        Self {
-            instructions: base.instructions,
-            stable_len: base.stable_len,
-            nested: base.nested,
-            sizes,
-        }
+/// Reads what was piped in beside a prompt given as an argument.
+///
+/// Nothing is read from a terminal. Once the first byte arrives the rest is
+/// waited for, however slow the program writing it is.
+pub fn read_piped_input() -> Result<Option<String>> {
+    use std::io::{IsTerminal as _, Read as _};
+
+    if std::io::stdin().is_terminal() {
+        return Ok(None);
     }
+    let (started, first) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
+        let mut input = std::io::stdin().lock();
+        let mut buffer = vec![0; 1];
+        let read = input.read(&mut buffer);
+        let _ = started.send(());
+        // A process started without a usable standard input has none to read.
+        if !matches!(read, Ok(1)) {
+            return Ok(Vec::new());
+        }
+        input
+            .take(MAX_STDIN_PROMPT_BYTES as u64)
+            .read_to_end(&mut buffer)?;
+        Ok(buffer)
+    });
+    if first.recv_timeout(PIPED_START).is_err() {
+        eprintln!(
+            "rune: nothing arrived on standard input, so the prompt goes without it; to wait for a slow program, let it write to a file first"
+        );
+        return Ok(None);
+    }
+    let buffer = reader.join().map_err(|_| {
+        RuneError::new(
+            ErrorCode::Internal,
+            "standard input could not be read to its end",
+        )
+    })??;
+    if buffer.len() > MAX_STDIN_PROMPT_BYTES {
+        return Err(
+            RuneError::too_large("standard input", buffer.len(), MAX_STDIN_PROMPT_BYTES).with_hint(
+                "name the file in the prompt instead, so the model reads the parts it needs",
+            ),
+        );
+    }
+    let text = String::from_utf8_lossy(&buffer).trim_end().to_owned();
+    Ok((!text.is_empty()).then_some(text))
 }
 
+/// Joins a prompt and what was piped in beside it.
+fn with_piped(prompt: &str, piped: Option<&str>) -> String {
+    piped.map_or_else(
+        || prompt.to_owned(),
+        |piped| format!("{prompt}\n\n<standard-input>\n{piped}\n</standard-input>"),
+    )
+}
+
+/// Noninteractive composition of the shared agent loop and built-in tools.
 struct AskHost<'a> {
     /// The reasoning effort sent, after the model's default and clamping.
     effort: rune_core::config::Effort,
     /// The cache routing key of every request of this run, taken from the
     /// first request's prefix.
     cache_key: std::sync::OnceLock<String>,
+    /// The name of this session for a gateway that routes by conversation.
+    conversation: String,
     settings: &'a Settings,
     /// State paths, where an overflow's bound is saved for later runs.
     paths: &'a Paths,
     /// The instructions as last built from disk: at the start of the run, and
     /// again after each compaction.
-    prefix: std::sync::Mutex<AskPrefix>,
-    /// What builds the instructions again.
-    prompt_tools: Vec<String>,
-    prompt_overlay: &'static str,
-    /// The instruction files the prompt was built from, to notice edits.
-    watched: std::sync::Mutex<crate::context_watch::Watched>,
-    /// The tools offered, fixed for the run so the prefix never moves.
+    prompt: crate::live_prompt::LivePrompt,
+    /// The tools of the run, fixed so the prefix never moves; an agent profile
+    /// leaves some of them out of the requests.
     tools: Vec<ToolSpec>,
-    /// The instructions with the repository map, fixed for the run.
-    mapped: rune_context::prompt::MappedInstructions,
     /// The last request `prepare_request` finished, kept for `--context-report`.
     last_plan: std::sync::Mutex<Option<rune_net::provider::RequestPlan>>,
     /// Whether the run reports its context, so `last_plan` is kept.
@@ -1054,12 +1171,14 @@ struct AskHost<'a> {
     limits: BudgetSet,
     steering: SteeringQueue,
     cancellation: Cancellation,
+    /// Set when the run's time limit is what cancelled it.
+    out_of_time: std::sync::Arc<std::sync::atomic::AtomicBool>,
     incomplete_tool_call: std::sync::atomic::AtomicBool,
     jsonl: bool,
     step: std::sync::atomic::AtomicU32,
     emit_error: std::sync::Mutex<Option<RuneError>>,
     /// The model's context window, which decides when the run compacts; zero when unknown.
-    window: rune_agent::compaction::Window,
+    window: std::sync::atomic::AtomicU64,
     /// Largest answer the model produces, when known.
     max_output: Option<u64>,
     /// Requests made outside the main loop, waiting to be counted.
@@ -1067,16 +1186,19 @@ struct AskHost<'a> {
     /// Settles an action no rule decides, in `auto` mode, since nobody can be
     /// asked during the run; none in any other mode.
     review: Option<AutoReview>,
+    /// What the main model used, until it is written to the ledger.
+    main_usage: crate::helper_usage::MainUsage,
     /// What helper requests used, which the turn's own usage does not count.
     helper_spend: std::sync::Mutex<HelperSpend>,
-    /// Tokens the run's children used, reported with the run's own.
-    child_usage: std::sync::Mutex<Usage>,
+    /// Tokens of the run's children and of requests that broke off, reported
+    /// with the run's own.
+    beside: std::sync::Mutex<Usage>,
     /// The run's step limit, when it is bounded.
     step_cap: Option<u64>,
     /// The request `prepare_request` serialized, for the loop to send.
     encoded_request: std::sync::Mutex<Option<String>>,
-    /// Prices of the model, when known, to estimate what the run spends.
-    prices: Option<rune_net::models_dev::Prices>,
+    /// Prices, to estimate what the run spends.
+    prices: crate::spend::PriceBook,
     /// Notes the harness added, counted by kind.
     notes: std::sync::Mutex<std::collections::BTreeMap<&'static str, u32>>,
     /// What the harness did, counted for the JSON result.
@@ -1085,30 +1207,170 @@ struct AskHost<'a> {
     vision: bool,
     /// Images tools returned, carried into every request.
     tool_images: crate::attachments::ToolImages,
-    /// Estimated spend so far in millionths of a dollar; unknown until a
-    /// priced response arrives.
-    spent: std::sync::Mutex<Option<u64>>,
+    /// What every request of the run has cost so far.
+    spent: std::sync::Mutex<Tally>,
     /// Spending limit in millionths of a dollar.
     spend_limit: Option<u64>,
     /// Calls of the current step that have a `tool_call` record.
     announced: std::sync::Mutex<std::collections::BTreeSet<String>>,
     /// The session, written as the run goes; absent with `--no-save`.
     log: Option<std::sync::Arc<LiveLog>>,
-    /// Workspace snapshots before and after the turn, with `--checkpoints`.
-    checkpoints: Option<crate::checkpoint::Checkpoints>,
+    /// Workspace snapshots: from before the turn with `--checkpoints`, else from
+    /// the first command that destroys what undo has to bring back.
+    checkpoints: std::sync::OnceLock<Option<crate::checkpoint::Checkpoints>>,
+    /// Whether a call that can change files has started.
+    changed: std::sync::atomic::AtomicBool,
     /// Whether a changing tool call already waited for the start snapshot.
     checkpoint_waited: std::sync::atomic::AtomicBool,
     /// The first failure to write the session, which stops the run.
     log_error: std::sync::Mutex<Option<RuneError>>,
     /// When `--timeout` ends the run, so a retry never waits past it.
     deadline: Option<std::time::Instant>,
-    /// The objective added to the instructions.
-    goal: Option<String>,
-    /// Whether the result is checked against the objective.
-    judge: bool,
+    /// The objective in the instructions.
+    objective: Option<String>,
+    /// The objective the result is checked against.
+    judged: Option<String>,
+    /// The schema the answer has to match, and the part a provider can enforce.
+    output_schema: Option<OutputSchema>,
+    enforced_schema: Option<std::sync::Arc<serde_json::Value>>,
+    /// Whether an answer that did not match was already sent back.
+    answer_returned: std::sync::atomic::AtomicBool,
+    /// How long each call ran, by its id. A provider may give an id again in a
+    /// later step, so an id has its times in order.
+    durations:
+        std::sync::Mutex<std::collections::BTreeMap<String, std::collections::VecDeque<u64>>>,
+}
+
+impl crate::auto_review::Keeper for AskHost<'_> {
+    fn keep(&self, files: &[String], command: &str) -> std::result::Result<(), String> {
+        let Some(log) = &self.log else {
+            return Err("a run with --no-save has no checkpoints".to_owned());
+        };
+        // Creating files destroys nothing, so it is no reason to start a
+        // snapshot of the whole workspace.
+        if files.is_empty() {
+            return if self.checkpoints().is_some() {
+                Ok(())
+            } else {
+                Err("this turn has no checkpoint so far".to_owned())
+            };
+        }
+        let checkpoints = self
+            .checkpoints
+            .get_or_init(|| start_checkpoints(self.paths, log))
+            .as_ref()
+            .ok_or("no checkpoint can be made here, which takes git and a repository")?;
+        let untouched = !self.changed.load(std::sync::atomic::Ordering::SeqCst);
+        let held = checkpoints.hold(log.turn, files, command, untouched, HOLD_WAIT)?;
+        if let crate::checkpoint::Held::Now(commit) = held {
+            self.emit(Event::Notice {
+                text: crate::checkpoint::taken_notice(&commit, command, log.id.as_str()),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl turn::LateWork for AskHost<'_> {
+    fn ready(&self) -> bool {
+        self.subagent
+            .as_ref()
+            .is_some_and(|bridge| bridge.has_arrivals())
+    }
+
+    fn take(&self) -> Vec<turn::Arrival> {
+        self.subagent.as_ref().map_or_else(Vec::new, |bridge| {
+            bridge.arrivals(self, self, &self.registry)
+        })
+    }
+
+    fn wait(&self) -> bool {
+        self.subagent
+            .as_ref()
+            .is_some_and(|bridge| bridge.wait_for_arrival(self))
+    }
+}
+
+impl crate::subagent::Home for AskHost<'_> {
+    fn run_in_copy(
+        &self,
+        tools: &Registry,
+        name: &str,
+        arguments: &serde_json::Value,
+        context: &ExecutionContext,
+    ) -> Result<ToolOutput> {
+        if name == "shell" {
+            self.note_unsandboxed();
+        }
+        let confined = self
+            .review
+            .as_ref()
+            .and_then(|review| review.confine(name, arguments, context));
+        tools.call(name, arguments, confined.as_ref().unwrap_or(context))
+    }
+
+    fn before_changes(&self, by: &str, existing: &[String], _files: &[String]) {
+        use crate::auto_review::Keeper as _;
+        if !existing.is_empty()
+            && let Err(why) = self.keep(existing, &format!("the changes of {by}"))
+        {
+            self.emit(Event::Notice {
+                text: format!("undo does not cover what {by} changed: {why}"),
+            });
+        }
+        self.wait_for_checkpoint();
+        self.changed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl AskHost<'_> {
+    /// Says once that commands run without a sandbox on Windows.
+    fn note_unsandboxed(&self) {
+        if let Some(notice) = crate::sandbox::windows_notice(self.settings, &self.paths.state_root)
+        {
+            let _ = writeln!(std::io::stderr(), "{notice}");
+        }
+    }
+
+    /// Waits once for the snapshot the turn started with, before a change.
+    fn wait_for_checkpoint(&self) {
+        if let Some(checkpoints) = self.checkpoints()
+            && !self
+                .checkpoint_waited
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+            && !checkpoints.wait_for_start(CHECKPOINT_WAIT)
+        {
+            let _ = writeln!(
+                std::io::stderr(),
+                "warning: checkpoint for turn 1 was not ready; restoring this turn may be incomplete"
+            );
+        }
+    }
+
+    /// The run's checkpoints, once there are any.
+    fn checkpoints(&self) -> Option<&crate::checkpoint::Checkpoints> {
+        self.checkpoints.get()?.as_ref()
+    }
+
+    /// Notes that a call which can change files is about to run.
+    fn note_change(&self, name: &str, arguments: &serde_json::Value) {
+        let reads = self
+            .registry
+            .get(name)
+            .is_some_and(rune_tools::Tool::is_read_only)
+            || name == "subagent"
+            || (name == "shell"
+                && arguments
+                    .get("command")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(rune_policy::checks::reads_only));
+        if !reads {
+            self.changed
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     /// Decides an action by the run's mode and rules alone, without a review.
     fn rules_decision(&self, name: &str, target: Option<&str>) -> (Outcome, String) {
         if self.read_only
@@ -1133,8 +1395,67 @@ impl AskHost<'_> {
         )
     }
 
-    /// Writes to the session log; the first failure stops the run, because a
-    /// run whose record is incomplete should not go on spending.
+    /// Saves what this session's requests open with, so a run that resumes it
+    /// sends the same bytes and reads the same cache.
+    fn save_prefix(&self) {
+        let Some(log) = self.log.as_ref().filter(|_| !self.read_only) else {
+            return;
+        };
+        let saved = self.prompt.saved(
+            self.settings.provider.as_str(),
+            &self.settings.model,
+            self.tools.clone(),
+        );
+        // A failure only costs a later run the cache.
+        if let Err(err) = crate::session_prefix::save(self.paths, &log.id, &saved) {
+            warn_on_stderr(&format!("the session prefix was not saved: {err}"));
+        }
+    }
+
+    /// The record of one call for the JSON result.
+    fn report_call(&self, result: &turn::CallResult) -> ToolCallReport {
+        let call = &result.call;
+        let duration = lock(&self.durations)
+            .get_mut(&call.id)
+            .and_then(std::collections::VecDeque::pop_front);
+        let arguments: serde_json::Value =
+            serde_json::from_str(&call.arguments).unwrap_or_default();
+        // A rule is about a fetch's host; a reader wants the address.
+        let address = (call.name == "web_fetch")
+            .then(|| arguments.get("url")?.as_str())
+            .flatten();
+        let target = address
+            .map(str::to_owned)
+            .or_else(|| self.tool_permission_target(&call.name, &arguments))
+            .map(|target| {
+                let target = rune_net::redact::redact_credentials(&target, &self.secrets());
+                let target = rune_net::redact::redact(&target);
+                cut_at_boundary(target.trim_end(), MAX_TARGET_BYTES).to_owned()
+            });
+        ToolCallReport {
+            name: call.name.clone(),
+            status: if result.output.is_error {
+                "error"
+            } else {
+                "success"
+            },
+            action: call_action(&call.arguments),
+            id: call.id.clone(),
+            target,
+            duration_ms: duration.filter(|_| result.executed),
+            exit_code: result
+                .output
+                .check
+                .as_ref()
+                .and_then(|check| check.exit_code),
+        }
+    }
+
+    /// Number of the turn this run is.
+    fn turn(&self) -> u64 {
+        self.log.as_ref().map_or(1, |log| log.turn)
+    }
+
     /// Runs `body` with what tool hooks need from this run.
     fn with_tool_hooks<T>(&self, body: impl FnOnce(&crate::hooks::ToolHooks<'_>) -> T) -> T {
         let session_id = self
@@ -1146,12 +1467,13 @@ impl AskHost<'_> {
             let _ = writeln!(std::io::stderr(), "warning: {message}");
         };
         let check = || self.context.check_cancelled();
+        let workspace = rune_agent::acting::workspace(self.context.workspace());
         body(&crate::hooks::ToolHooks {
             hooks: &self.settings.hooks,
             envelope: crate::hooks::Envelope {
                 session_id: &session_id,
-                cwd: self.context.workspace(),
-                turn: 1,
+                cwd: &workspace,
+                turn: self.turn(),
             },
             cancellation: &self.cancellation,
             check: &check,
@@ -1174,7 +1496,7 @@ impl AskHost<'_> {
             envelope: crate::hooks::Envelope {
                 session_id: &session_id,
                 cwd: self.context.workspace(),
-                turn: 1,
+                turn: self.turn(),
             },
             cancellation: &self.cancellation,
             warn: &warn_on_stderr,
@@ -1182,6 +1504,8 @@ impl AskHost<'_> {
         })
     }
 
+    /// Writes to the session log; the first failure stops the run, because a
+    /// run whose record is incomplete should not go on spending.
     fn log(&self, write: impl FnOnce(&LiveLog) -> Result<()>) {
         let Some(log) = &self.log else {
             return;
@@ -1233,34 +1557,76 @@ impl AskHost<'_> {
             let Some(label) = crate::helper_usage::label(kind) else {
                 continue;
             };
-            let cost = crate::helper_usage::cost(self.settings, self.paths, &model, &usage);
-            lock(&self.helper_spend).add(label, &usage, cost, model == self.settings.model);
-            if let Some(cost) = cost {
-                let mut spent = lock(&self.spent);
-                *spent = Some(spent.unwrap_or(0).saturating_add(cost));
-            }
+            let cost = self.add_spend(&model, &usage);
+            lock(&self.helper_spend).add(label, &usage);
             self.log(|log| log.usage(&usage));
-            if let Err(err) =
-                crate::helper_usage::append_to_ledger(self.paths, kind, &model, &usage, cost)
-            {
+            if let Err(err) = crate::helper_usage::append_to_ledger(
+                self.paths,
+                &self.settings.provider,
+                kind,
+                &model,
+                &usage,
+                1,
+                cost,
+            ) {
                 let _ = writeln!(std::io::stderr(), "usage was not recorded: {err}");
             }
         }
     }
 
-    /// Adds one request's estimated cost to the run's spend.
-    fn add_spend(&self, usage: &Usage) {
-        if let Some(cost) = self
-            .prices
-            .and_then(|prices| prices.cost_at(usage, rune_net::transport::now_timestamp()))
-        {
-            let mut spent = lock(&self.spent);
-            *spent = Some(spent.unwrap_or(0).saturating_add(cost));
+    /// Writes what the main model used so far to the ledger.
+    fn record_main_usage(&self) {
+        let (usage, requests) = self.main_usage.take();
+        self.record_in_ledger(&self.settings.model, &usage, requests);
+    }
+
+    /// Writes requests made for the user to the ledger, priced like the run.
+    ///
+    /// A ledger write must not end a run, so a failure is only reported.
+    fn record_in_ledger(&self, model: &str, usage: &Usage, requests: u64) {
+        let provider = &self.settings.provider;
+        let cost = self.prices.cost_now(provider.as_str(), model, usage);
+        if let Err(err) = crate::helper_usage::append_to_ledger(
+            self.paths,
+            provider,
+            rune_session::usage::HelperKind::Main,
+            model,
+            usage,
+            requests,
+            cost,
+        ) {
+            let _ = writeln!(std::io::stderr(), "usage was not recorded: {err}");
         }
+    }
+
+    /// Adds one request's estimated cost to the run's spend and returns it.
+    fn add_spend(&self, model: &str, usage: &Usage) -> Option<u64> {
+        let provider = self.settings.provider.as_str();
+        let cost = self.prices.cost_now(provider, model, usage);
+        lock(&self.spent).add(provider, model, usage, cost);
+        cost
+    }
+
+    /// Counts a request that is not among those of the turn's outcome.
+    fn count_beside(&self, model: &str, usage: &Usage) {
+        let mut total = lock(&self.beside);
+        *total = total.merge_sum(*usage);
+        drop(total);
+        self.add_spend(model, usage);
+        self.log(|log| log.usage(usage));
+    }
+
+    /// Returns what the run has cost, pricing what had no price before.
+    fn spend(&self) -> Cost {
+        let mut spent = lock(&self.spent);
+        spent.settle(|provider, model, usage, at| self.prices.cost(provider, model, usage, at));
+        spent.cost()
     }
 }
 
 impl Host for AskHost<'_> {
+    rune_agent::host_without!(refused, host_refused);
+
     fn dialect(&self) -> &dyn Provider {
         self.dialect.as_ref()
     }
@@ -1284,11 +1650,7 @@ impl Host for AskHost<'_> {
     }
 
     fn instructions(&self) -> String {
-        let mut instructions = self.mapped.get(
-            &lock(&self.prefix).instructions,
-            self.context.workspace(),
-            &map_limits(&self.limits, self.settings.experiments),
-        );
+        let mut instructions = self.prompt.instructions();
         // After everything fixed for the run, so a profile leaves the cached
         // front of the prompt as it was.
         if let Some(block) = self
@@ -1300,15 +1662,15 @@ impl Host for AskHost<'_> {
             instructions.push_str("\n\n");
             instructions.push_str(&block);
         }
-        if let Some(goal) = &self.goal {
+        if let Some(objective) = &self.objective {
             instructions.push_str("\n\nActive session objective:\n");
-            instructions.push_str(goal);
+            instructions.push_str(objective);
         }
         instructions
     }
 
     fn goal_judge(&self) -> Option<String> {
-        self.goal.clone().filter(|_| self.judge)
+        self.judged.clone()
     }
 
     fn lowest_effort(&self) -> rune_core::config::Effort {
@@ -1316,16 +1678,25 @@ impl Host for AskHost<'_> {
     }
 
     fn record_judge_usage(&self, usage: &Usage) {
-        self.add_spend(usage);
+        self.main_usage.add(*usage);
+        self.add_spend(&self.settings.model, usage);
         self.log(|log| log.usage(usage));
     }
 
     fn tools(&self) -> Vec<ToolSpec> {
-        self.tools.clone()
+        let mut tools = self.tools.clone();
+        crate::agent_profiles::filter_tools(
+            &mut tools,
+            self.settings
+                .agent
+                .as_ref()
+                .and_then(|agent| agent.tools.as_deref()),
+        );
+        tools
     }
 
     fn stable_instructions_len(&self) -> usize {
-        lock(&self.prefix).stable_len
+        self.prompt.stable_len()
     }
 
     fn step_appendix(
@@ -1333,46 +1704,16 @@ impl Host for AskHost<'_> {
         history: &History,
         results: &[turn::CallResult],
     ) -> Option<turn::Appendix> {
-        let workspace = self.context.workspace();
-        let lines: Vec<String> = lock(&self.watched)
-            .file_changes(workspace)
-            .into_iter()
-            .map(|(_, line)| line)
-            .collect();
-        let nested = lock(&self.prefix).nested.clone();
-        let mut appendix = crate::context_watch::scoped_rules(
-            history,
-            results,
-            &nested,
-            workspace,
-            &self.settings.limits,
-        )
-        .unwrap_or_default();
-        if !lines.is_empty() {
-            let update = turn::context_update(&lines);
-            appendix.text = if appendix.text.is_empty() {
-                update
-            } else {
-                format!("{update}\n{}", appendix.text)
-            };
+        let changed = self.prompt.file_changes();
+        if !changed.is_empty() {
+            // Told now, so a run that resumes this session does not repeat it.
+            self.save_prefix();
         }
-        (!appendix.text.is_empty()).then_some(appendix)
+        self.prompt.appendix(history, results, &changed)
     }
 
     fn instruction_sizes(&self) -> rune_agent::tokens::InstructionSizes {
-        let prefix = lock(&self.prefix);
-        let base = &prefix.instructions;
-        let mapped = self.mapped.get(
-            base,
-            self.context.workspace(),
-            &map_limits(&self.limits, self.settings.experiments),
-        );
-        // The map follows the base after a blank line.
-        let map = mapped.len().saturating_sub(base.len().saturating_add(2));
-        rune_agent::tokens::InstructionSizes {
-            map,
-            ..prefix.sizes
-        }
+        self.prompt.sizes()
     }
 
     fn tool_activity(&self, name: &str) -> Option<rune_tools::Activity> {
@@ -1392,7 +1733,7 @@ impl Host for AskHost<'_> {
     }
 
     fn context_window(&self) -> Option<u64> {
-        Some(self.window.0).filter(|window| *window > 0)
+        Some(self.window.load(std::sync::atomic::Ordering::Relaxed)).filter(|window| *window > 0)
     }
 
     fn fast_mode(&self) -> bool {
@@ -1423,13 +1764,25 @@ impl Host for AskHost<'_> {
         client: &dyn rune_net::fetch::Fetch,
     ) -> Result<()> {
         self.tool_images.hydrate(plan);
-        self.absorb_helper_usage();
+        plan.output_schema.clone_from(&self.enforced_schema);
         // Checked before compacting, whose summary request costs money too.
-        crate::spend::check(*lock(&self.spent), self.spend_limit, "run").map_err(|err| {
-            err.with_hint("raise it with --max-cost, or with session_spend_cents")
-        })?;
+        self.check_spending()?;
+        let served =
+            crate::served_window::before_request(self, self.settings, self.paths, client, plan);
+        if let Some(served) = &served {
+            self.window
+                .store(served.tokens, std::sync::atomic::Ordering::Relaxed);
+        }
+        let window = served.as_ref().map_or_else(
+            || rune_agent::compaction::Window(self.context_window().unwrap_or_default()),
+            rune_agent::compaction::ServedWindow::to_fit,
+        );
         let (_, encoded) =
-            rune_agent::compaction::auto_compact_encoded(history, plan, self, client, self.window)?;
+            rune_agent::compaction::auto_compact_encoded(history, plan, self, client, window)
+                .map_err(|err| match &served {
+                    Some(served) => served.explain(err),
+                    None => err,
+                })?;
         *lock(&self.encoded_request) = Some(encoded);
         if self.context_report {
             *lock(&self.last_plan) = Some(plan.clone());
@@ -1459,7 +1812,7 @@ impl Host for AskHost<'_> {
     #[cfg(not(target_family = "wasm"))]
     fn concurrent_tool_host(&self, name: &str) -> Option<&(dyn Host + Sync)> {
         // Independent reads in one reply run together, as in the session, and
-        // so do read-only children.
+        // so do children, who change files only in copies of their own.
         ((name == "subagent" && self.subagent.is_some()) || self.registry.get(name)?.is_read_only())
             .then_some(self)
     }
@@ -1469,11 +1822,20 @@ impl Host for AskHost<'_> {
         self.step_cap.map(|cap| cap.saturating_sub(taken))
     }
 
-    fn record_child_usage(&self, _model: &str, usage: &Usage) {
-        let mut total = lock(&self.child_usage);
-        *total = total.merge_sum(*usage);
-        drop(total);
-        self.add_spend(usage);
+    fn record_child_usage(&self, model: &str, usage: &Usage) {
+        self.record_in_ledger(model, usage, 1);
+        self.count_beside(model, usage);
+    }
+
+    fn request_cut(&self, usage: &Usage) {
+        self.main_usage.add(*usage);
+        self.count_beside(&self.settings.model, usage);
+    }
+
+    fn check_spending(&self) -> Result<()> {
+        self.absorb_helper_usage();
+        rune_agent::spend_limit::check(self.spend().known, self.spend_limit, "run")
+            .map_err(|err| err.with_hint("raise it with --max-cost, or with session_spend_cents"))
     }
 
     fn tool_attachments(&self, result: &turn::CallResult) -> Vec<ContentPart> {
@@ -1514,9 +1876,18 @@ impl Host for AskHost<'_> {
         *count = count.saturating_add(1);
     }
 
-    fn step_cost(&self, usage: &Usage) -> Option<u64> {
-        self.prices?
-            .cost_at(usage, rune_net::transport::now_timestamp())
+    fn other_providers(&self) -> Vec<String> {
+        let others = crate::connections::elsewhere(self.settings, self.paths);
+        others.into_iter().map(|other| other.provider).collect()
+    }
+
+    fn step_cost(&self, provider: Option<&str>, model: &str, usage: &Usage) -> Option<u64> {
+        let provider = provider.unwrap_or_else(|| self.settings.provider.as_str());
+        self.prices.cost_now(provider, model, usage)
+    }
+
+    fn conversation(&self) -> Option<String> {
+        Some(self.conversation.clone())
     }
 
     fn cache_key(&self) -> Option<String> {
@@ -1533,21 +1904,13 @@ impl Host for AskHost<'_> {
         lock(&self.encoded_request).take()
     }
 
-    fn context_replaced(&self, report: &rune_agent::compaction::CompactionReport) {
-        // The conversation's prefix changed, so the cache is already lost:
-        // this is where instructions read again from disk cost nothing extra,
-        // and the lines that said a file changed went with the old turns.
-        self.mapped.refresh();
-        let workspace = self.context.workspace();
-        *lock(&self.prefix) = AskPrefix::build(
-            workspace,
-            self.paths,
-            self.settings,
-            &self.prompt_tools,
-            self.prompt_overlay,
-        );
-        *lock(&self.watched) =
-            crate::context_watch::Watched::of(workspace, &self.paths.config_root);
+    fn context_replaced(
+        &self,
+        report: &rune_agent::compaction::CompactionReport,
+        _by: Option<&rune_agent::earlier::Earlier>,
+    ) {
+        self.prompt.rebuild();
+        self.save_prefix();
         self.helper_usage.record(
             rune_session::usage::HelperKind::Compaction,
             &self.settings.model,
@@ -1556,13 +1919,21 @@ impl Host for AskHost<'_> {
         self.absorb_helper_usage();
     }
 
-    fn compaction_abandoned(&self, usage: &Usage) {
+    fn compaction_abandoned(&self, usage: &Usage, _by: Option<&rune_agent::earlier::Earlier>) {
         self.helper_usage.record(
             rune_session::usage::HelperKind::Compaction,
             &self.settings.model,
             *usage,
         );
         self.absorb_helper_usage();
+    }
+
+    fn stopped_by(&self) -> &'static str {
+        if self.out_of_time.load(std::sync::atomic::Ordering::Relaxed) {
+            "the run's time limit"
+        } else {
+            "the user"
+        }
     }
 
     fn settles_cancellation(&self) -> bool {
@@ -1577,6 +1948,10 @@ impl Host for AskHost<'_> {
         })
     }
 
+    fn late_work(&self) -> Option<&dyn turn::LateWork> {
+        Some(self)
+    }
+
     fn journal(&self, entry: &turn::JournalEntry) {
         self.log(|log| log.append(vec![crate::session_log::journal_event(entry)]));
     }
@@ -1586,7 +1961,8 @@ impl Host for AskHost<'_> {
     }
 
     fn observe_response(&self, outcome: &StreamOutcome) {
-        self.add_spend(&outcome.usage);
+        self.main_usage.add(outcome.usage);
+        self.add_spend(&self.settings.model, &outcome.usage);
         {
             let mut counters = lock(&self.counters);
             if counters.first_input_tokens.is_none() {
@@ -1614,11 +1990,9 @@ impl Host for AskHost<'_> {
                     step,
                     finish: outcome.finish.map_or("stop", FinishReason::as_str),
                     usage: StepUsage::from(&outcome.usage),
-                    cost_usd: self
-                        .prices
-                        .and_then(|prices| {
-                            prices.cost_at(&outcome.usage, rune_net::transport::now_timestamp())
-                        })
+                    cost_usd: outcome
+                        .usage
+                        .priced_micros
                         .map(rune_net::models_dev::dollars),
                     ts: jsonl_timestamp(),
                 },
@@ -1656,6 +2030,12 @@ impl Host for AskHost<'_> {
                 kind.replace('_', " "),
                 delay.as_secs_f64()
             );
+        }
+        if let Event::ToolFinished { call, elapsed, .. } = &event {
+            lock(&self.durations)
+                .entry(call.id.clone())
+                .or_default()
+                .push_back(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
         }
         {
             let mut counters = lock(&self.counters);
@@ -1779,6 +2159,19 @@ impl Host for AskHost<'_> {
         self.with_event_hooks(|hooks| hooks.turn_end(text, continues))
     }
 
+    fn answer_note(&self, text: &str) -> Option<String> {
+        let problems = self.output_schema.as_ref()?.check(text).err()?;
+        let returned = self
+            .answer_returned
+            .swap(true, std::sync::atomic::Ordering::Relaxed);
+        (!returned).then(|| {
+            format!(
+                "<harness_check>Your last message does not match the output schema: {}. Write the whole answer again as one JSON value that matches it, with no text around it.</harness_check>",
+                problems.join("; ")
+            )
+        })
+    }
+
     fn pre_compact(&self, automatic: bool) {
         self.with_event_hooks(|hooks| {
             hooks.observe(
@@ -1802,6 +2195,7 @@ impl Host for AskHost<'_> {
         arguments: &serde_json::Value,
         context: &ExecutionContext,
     ) -> Result<ToolOutput> {
+        self.note_change(name, arguments);
         if let Some(client) = &self.mcp
             && client.tools().iter().any(|tool| tool.name == name)
         {
@@ -1810,30 +2204,24 @@ impl Host for AskHost<'_> {
         if name == "subagent"
             && let Some(subagent) = &self.subagent
         {
-            return subagent.call(self, &self.registry, arguments, context);
+            return subagent.call(self, self, &self.registry, arguments, context);
         }
-        if let Some(checkpoints) = &self.checkpoints
-            && self
-                .registry
-                .get(name)
-                .is_some_and(|tool| !tool.is_read_only())
-            && !self
-                .checkpoint_waited
-                .swap(true, std::sync::atomic::Ordering::SeqCst)
-            && !checkpoints.wait_for_start(CHECKPOINT_WAIT)
+        if self
+            .registry
+            .get(name)
+            .is_some_and(|tool| !tool.is_read_only())
         {
-            let _ = writeln!(
-                std::io::stderr(),
-                "warning: checkpoint for turn 1 was not ready; restoring this turn may be incomplete"
-            );
+            self.wait_for_checkpoint();
         }
-        if name == "shell"
-            && let Some(notice) =
-                crate::sandbox::windows_notice(self.settings, &self.paths.state_root)
-        {
-            let _ = writeln!(std::io::stderr(), "{notice}");
+        if name == "shell" {
+            self.note_unsandboxed();
         }
-        self.registry.call(name, arguments, context)
+        let confined = self
+            .review
+            .as_ref()
+            .and_then(|review| review.confine(name, arguments, context));
+        self.registry
+            .call(name, arguments, confined.as_ref().unwrap_or(context))
     }
 
     fn decide(&self, name: &str, target: Option<&str>) -> (Outcome, String) {
@@ -1850,17 +2238,24 @@ impl Host for AskHost<'_> {
         let Some(review) = self.review.as_ref().filter(|_| outcome == Outcome::Ask) else {
             return (outcome, reason);
         };
+        let copy = rune_agent::acting::context();
         let call = OpenCall {
             tool: name,
             target,
             arguments,
             rules: &self.rules,
             registry: &self.registry,
-            context: &self.context,
+            context: copy.as_ref().unwrap_or(&self.context),
+            paths: Some(self.paths),
+            keeper: if copy.is_some() && self.log.is_some() {
+                Ok(&crate::subagent::InCopy)
+            } else {
+                Ok(self)
+            },
         };
         let action = call.label();
         match review.settle(&call) {
-            Verdict::Routine(why) => (Outcome::Allow, why.to_owned()),
+            Verdict::Routine(why) => (Outcome::Allow, why),
             Verdict::Cleared => {
                 self.emit(Event::Notice {
                     text: format!("review cleared `{action}`"),
@@ -1926,12 +2321,16 @@ pub fn run(
     paths: &Paths,
     options: &Options,
 ) -> std::result::Result<JsonResult, RuneError> {
+    if let Some(path) = &options.output_file {
+        check_output_file(path)?;
+    }
     // A session with nothing to continue is a usage error, whatever the
     // provider setup.
-    let continuation = options
+    let mut resumed = options
         .continue_turn
         .as_ref()
-        .map(|id| Continuation::load(paths, id))
+        .or(options.resume.as_ref())
+        .map(|id| Resumed::open(paths, id, options.continue_turn.is_some()))
         .transpose()?;
     // Validate before touching the network so a missing credential or an
     // unselected model is reported immediately and names the remedy.
@@ -1941,16 +2340,51 @@ pub fn run(
     // who has not set an endpoint is told that rather than being told about a
     // credential for an endpoint that does not exist.
     let endpoint = crate::provider_setup::configured_endpoint(settings, paths)?;
+    let mut with_served_helpers = settings.clone();
+    for line in crate::connections::keep_served_helpers(&mut with_served_helpers, paths, false) {
+        warn_on_stderr(&line);
+    }
+    let settings = &with_served_helpers;
     let compat = crate::provider_setup::CompatSource::from_settings(settings);
     let effort = rune_net::compat::effective_effort(
         settings.effort,
         settings.source_of("effort") != Layer::Default,
         &compat.resolve(&settings.model).1,
     );
+    if settings.effort != rune_core::config::Effort::Auto && effort != settings.effort {
+        eprintln!(
+            "rune: effort {} is not accepted by {}; using {effort}",
+            settings.effort, settings.model
+        );
+    }
 
+    // A spending limit cannot be kept without prices, so only then does the run
+    // wait for the published list, and only when nothing here states them.
+    // A gateway that says what it charged needs no price list to be stopped.
+    if options.max_cost_cents.is_some() && rune_net::chatgpt::is_plan(settings.provider.as_str()) {
+        return Err(RuneError::invalid_field(
+            "--max-cost",
+            "`--max-cost` does not apply to a ChatGPT plan: the plan covers the requests and they have no price",
+        )
+        .with_hint("leave it out and bound the run with --max-steps or --timeout, or use a provider with an API key"));
+    }
+    let billed = compat.resolve(&settings.model).0.billed_cost;
+    if options.max_cost_cents.is_some()
+        && !billed
+        && crate::provider_setup::find_prices(settings, paths).is_none()
+    {
+        return Err(RuneError::invalid_field(
+            "--max-cost",
+            format!(
+                "`--max-cost` needs prices for `{}`, and none are known",
+                settings.model
+            ),
+        )
+        .with_hint("declare prices for the model under [models.<provider>] in config.toml; the published list was not reached or does not have it"));
+    }
     crate::provider_setup::refresh_catalog_in_background(settings, paths);
-    // Read from configuration and the cache only, so a run never waits on the
-    // network for its limits.
+    // Read from configuration and what is on this machine only, so a run never
+    // waits on the network for its limits.
     let model_limits = crate::model_limits::resolve(settings, paths, &settings.model, None);
 
     let attachments = crate::attachments::Attachments::read(&options.images)?;
@@ -1963,17 +2397,6 @@ pub fn run(
             Budget::Bounded(cents),
             Layer::CommandLine,
         )?;
-    }
-    let prices = crate::provider_setup::cached_prices(settings, paths);
-    if options.max_cost_cents.is_some() && prices.is_none() {
-        return Err(RuneError::invalid_field(
-            "--max-cost",
-            format!(
-                "`--max-cost` needs prices for `{}`, and none are known",
-                settings.model
-            ),
-        )
-        .with_hint("declare prices for the model under [models.<provider>] in config.toml, or run rune models once while online to cache the catalog"));
     }
     let spend_limit = limits
         .get(LimitName::SessionSpendCents)
@@ -2022,7 +2445,7 @@ pub fn run(
             &rune_tools::FileLimits::from_budget(&limits),
             &limits,
             &paths.managed_skills_dir(),
-            crate::web_client::backends(settings),
+            crate::web_client::backends(settings, paths),
             std::sync::Arc::new(rune_tools::ask_user::Unavailable),
             std::sync::Arc::clone(&catalog),
             crate::vision_client::backend(settings, paths, Some(helper_usage.clone()))?,
@@ -2057,7 +2480,8 @@ pub fn run(
         let connection = if options.read_only {
             None
         } else {
-            crate::mcp::connect_interactive(settings, paths, &workspace)?
+            let late = Box::new(|warning: String| warn_on_stderr(&warning));
+            crate::mcp::connect_interactive(settings, paths, &workspace, late)?
         };
         let mcp = match connection {
             Some(connection) => {
@@ -2092,10 +2516,11 @@ pub fn run(
     let mut with_project_hooks = settings.clone();
     with_project_hooks.hooks.extend(project_hooks.hooks);
     let settings = &with_project_hooks;
-    let session_id = match &continuation {
-        Some(continuation) => continuation.id,
+    let session_id = match &resumed {
+        Some(resumed) => resumed.id,
         None => options.session_id.unwrap_or_else(SessionId::generate),
     };
+    let unfinished = resumed.as_ref().and_then(|resumed| resumed.unfinished);
     let event_hooks = crate::hooks::Detached {
         hooks: settings.hooks.clone(),
         session_id: if options.no_save {
@@ -2104,12 +2529,12 @@ pub fn run(
             session_id.to_string()
         },
         cwd: crate::current_workspace()?,
-        turn: 1,
+        turn: resumed.as_ref().map_or(1, |resumed| resumed.turn),
         credential: endpoint.credential.clone(),
     };
     event_hooks.observe(
         rune_core::config::HookEvent::SessionStart,
-        &crate::hooks::payload("resumed", false),
+        &crate::hooks::payload("resumed", resumed.is_some()),
         &warn_on_stderr,
     );
     // Every way out of the run from here runs its `session_end` hooks.
@@ -2117,13 +2542,19 @@ pub fn run(
         hooks: &event_hooks,
         reason: "error",
     };
-    let mut prompt_text = options.prompt.clone();
+    // Masked before a hook, the record or anything else is given it.
+    let workspace = crate::current_workspace()?;
+    let mut prompt_text = rune_core::secrets::mask_message(&workspace, &options.prompt);
+    let mut typed = options.typed.as_ref().map_or_else(
+        || prompt_text.clone(),
+        |typed| rune_core::secrets::mask_message(&workspace, typed),
+    );
     // A continued turn sends no new prompt, so no prompt hook runs for it.
-    let hook_context = match continuation.as_ref().map_or_else(
+    let hook_context = match unfinished.as_ref().map_or_else(
         || {
             event_hooks
                 .events(&cancellation, &warn_on_stderr)
-                .user_prompt(&options.prompt)
+                .user_prompt(&prompt_text)
         },
         |_| crate::hooks::PromptOutcome::Send(None),
     ) {
@@ -2134,7 +2565,8 @@ pub fn run(
             context,
         } => {
             eprintln!("rune: hook {by} rewrote the prompt");
-            prompt_text = prompt;
+            typed = turn::words_left(&typed, &prompt_text, &prompt);
+            prompt_text = rune_core::secrets::mask_message(&workspace, &prompt);
             context
         }
         crate::hooks::PromptOutcome::Blocked { hook, reason } => {
@@ -2151,42 +2583,18 @@ pub fn run(
             ));
         }
     };
-    let prompt = match &hook_context {
-        Some(context) => format!("{prompt_text}\n\n{context}"),
-        None => prompt_text.clone(),
-    };
-    let (mut history, unfinished, continued_prompt) = if let Some(continuation) = continuation {
-        (
-            continuation.history,
-            Some(continuation.unfinished),
-            Some(continuation.prompt),
-        )
-    } else {
-        let mut history = History::new();
-        let mut parts = vec![ContentPart::Text {
-            text: first_message(
-                &prompt,
-                options.tool_loop && settings.experiments.run_note,
-                options.read_only,
-            ),
-        }];
-        parts.extend(attachments.parts());
-        if options.tool_loop
-            && settings.experiments.snapshot
-            && let Some(block) = crate::workspace_snapshot::render(&crate::current_workspace()?)
-        {
-            parts.push(ContentPart::Text {
-                text: format!("\n\n{block}"),
-            });
-        }
-        history.prepend(rune_net::message::Role::User, parts);
-        (history, None, None)
-    };
+    // Kept apart from `prompt_text`, which stands for what the user asked.
+    let sent_text = rune_core::secrets::mask_message(
+        &workspace,
+        &with_piped(&prompt_text, options.piped.as_deref()),
+    );
     let mut context = ExecutionContext::new(crate::current_workspace()?)
         .with_offline(settings.offline)
         .with_allow_unsandboxed(settings.allow_unsandboxed)
         .with_environment(crate::provider_setup::command_environment(settings))
         .with_network(settings.shell_network)
+        .with_hosts(crate::sandbox::hosts(settings)?)
+        .with_edit_checks()
         .with_cache_roots(crate::sandbox::cache_paths(settings));
     context
         .additional_roots
@@ -2204,67 +2612,147 @@ pub fn run(
         })
         .collect();
     let prompt_tools: Vec<String> = offered.iter().map(|name| (*name).to_owned()).collect();
-    let prompt_overlay = compat.resolve(&settings.model).1.prompt_overlay;
-    let prefix = AskPrefix::build(
-        context.workspace(),
-        paths,
+    let mut opening = crate::live_prompt::LivePrompt::new(
         settings,
-        &prompt_tools,
-        prompt_overlay,
+        paths,
+        context.workspace(),
+        &settings.limits,
+        prompt_tools,
+        compat.resolve(&settings.model).1.prompt_overlay,
     );
     if let Some(client) = &mcp {
         crate::mcp::append_tools(&mut tools, client)?;
     }
-    crate::agent_profiles::filter_tools(
-        &mut tools,
-        settings
-            .agent
-            .as_ref()
-            .and_then(|agent| agent.tools.as_deref()),
-    );
-    let (goal, judge) = match &options.goal {
-        Some(goal) => (Some(goal.clone()), options.judge),
-        None if settings.experiments.goal_judge && options.tool_loop && !options.read_only => (
-            Some(
-                continued_prompt
-                    .clone()
-                    .unwrap_or_else(|| prompt_text.clone()),
-            ),
-            true,
-        ),
-        None => (None, false),
+    // The same provider and model go on with the bytes the session was started
+    // with; what changed on disk since is told in the new message instead.
+    let saved_prefix = resumed
+        .as_ref()
+        .and_then(|resumed| crate::session_prefix::load(paths, &resumed.id))
+        .filter(|saved| {
+            saved.fits(settings.provider.as_str(), &settings.model, |name| {
+                tools.iter().any(|tool| tool.name == name) || registry.get(name).is_some()
+            })
+        });
+    let mut save_prefix = saved_prefix.is_none();
+    if let Some(saved) = saved_prefix {
+        tools = opening.go_on_with(saved);
+    }
+    // The prompt of the turn that runs, which is what the user asked for.
+    let asked = match &resumed {
+        Some(resumed) if unfinished.is_some() => resumed.prompt.clone(),
+        _ => prompt_text.clone(),
     };
+    if let Some(resumed) = resumed.as_ref().filter(|_| unfinished.is_some()) {
+        typed.clone_from(&resumed.typed);
+    }
+    let implicit_goal = settings.experiments.goal_judge && options.tool_loop && !options.read_only;
+    let judged = match &options.goal {
+        Some(goal) => options.judge.then(|| goal.clone()),
+        None => implicit_goal.then(|| asked.clone()),
+    };
+    // What the instructions say stays as it was in a resumed session, where a
+    // new objective arrives with the message.
+    let mut new_objective = options.goal.clone();
+    let objective = match &resumed {
+        None => options.goal.clone().or_else(|| judged.clone()),
+        Some(resumed) => {
+            new_objective = new_objective.filter(|goal| resumed.objective.as_ref() != Some(goal));
+            let opening = resumed.opening_objective();
+            if unfinished.is_some() {
+                new_objective.clone().or(opening).or_else(|| judged.clone())
+            } else {
+                opening
+            }
+        }
+    };
+    // What follows the user's words in their message, each part journaled apart
+    // from them so a later resume rebuilds the same message.
+    let mut notes: Vec<String> = hook_context.into_iter().collect();
+    if resumed.is_some() && unfinished.is_none() {
+        let mut updates: Vec<String> = new_objective
+            .iter()
+            .map(|goal| objective_update(goal))
+            .collect();
+        let told = updates.len();
+        updates.extend(opening.news());
+        save_prefix |= updates.len() > told;
+        if !updates.is_empty() {
+            notes.push(turn::context_update(&updates));
+        }
+    }
+    if unfinished.is_none() {
+        notes.extend(
+            run_note(
+                options.tool_loop && settings.experiments.run_note,
+                options.read_only,
+            )
+            .map(str::to_owned),
+        );
+        notes.extend(options.output_schema.as_ref().map(schema_note));
+    }
+    let mut history = resumed
+        .as_mut()
+        .map_or_else(History::new, |resumed| std::mem::take(&mut resumed.history));
+    let at = u64::try_from(history.len()).unwrap_or(u64::MAX);
+    if unfinished.is_none() {
+        let mut text = sent_text.clone();
+        for note in &notes {
+            text.push_str("\n\n");
+            text.push_str(note);
+        }
+        let mut parts = vec![ContentPart::Text { text }];
+        parts.extend(attachments.parts());
+        if resumed.is_none()
+            && options.tool_loop
+            && settings.experiments.snapshot
+            && let Some(block) = crate::workspace_snapshot::render(&crate::current_workspace()?)
+        {
+            parts.push(ContentPart::Text {
+                text: format!("\n\n{block}"),
+            });
+        }
+        history.push_user_parts(parts);
+    }
+    let conversation = rune_net::providers::conversation_named(session_id.as_str());
     let log = if options.no_save {
         None
-    } else if let Some(unfinished) = &unfinished {
-        Some(std::sync::Arc::new(LiveLog::resume(
-            paths,
-            session_id,
-            unfinished.turn,
-        )?))
     } else {
-        Some(std::sync::Arc::new(LiveLog::open(
-            paths,
-            session_id,
-            &prompt_text,
-        )?))
+        let log = match resumed {
+            Some(resumed) => LiveLog::resume(
+                resumed,
+                new_objective.as_deref(),
+                unfinished
+                    .is_none()
+                    .then_some((sent_text.as_str(), typed.as_str())),
+            )?,
+            None => LiveLog::open(
+                paths,
+                session_id,
+                (&sent_text, &typed),
+                settings.session_titles,
+                new_objective.as_deref(),
+            )?,
+        };
+        Some(std::sync::Arc::new(log))
     };
     let host = AskHost {
-        goal,
-        judge,
+        enforced_schema: options
+            .output_schema
+            .as_ref()
+            .and_then(|schema| rune_net::schema::enforceable(schema.value()))
+            .map(std::sync::Arc::new),
+        output_schema: options.output_schema.clone(),
+        answer_returned: std::sync::atomic::AtomicBool::new(false),
+        durations: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+        objective,
+        judged,
         effort,
         cache_key: std::sync::OnceLock::new(),
+        conversation,
         settings,
         paths,
-        prefix: std::sync::Mutex::new(prefix),
-        prompt_tools,
-        prompt_overlay,
-        watched: std::sync::Mutex::new(crate::context_watch::Watched::of(
-            context.workspace(),
-            &paths.config_root,
-        )),
+        prompt: opening,
         tools,
-        mapped: rune_context::prompt::MappedInstructions::default(),
         last_plan: std::sync::Mutex::new(None),
         context_report: options.context_report,
         dialect,
@@ -2278,11 +2766,12 @@ pub fn run(
         context,
         steering: SteeringQueue::from_limits(&limits),
         cancellation,
+        out_of_time: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         incomplete_tool_call: std::sync::atomic::AtomicBool::new(false),
         jsonl: options.jsonl,
         step: std::sync::atomic::AtomicU32::new(0),
         emit_error: std::sync::Mutex::new(None),
-        window: rune_agent::compaction::Window(model_limits.context_window.unwrap_or_default()),
+        window: std::sync::atomic::AtomicU64::new(model_limits.context_window.unwrap_or_default()),
         max_output: model_limits.max_output,
         review: if settings.permission_mode == rune_core::config::PermissionMode::Auto
             && !options.read_only
@@ -2292,7 +2781,7 @@ pub fn run(
             let review = AutoReview::new(reviewer, &limits);
             // The prompt alone: what a hook or the harness added to the first
             // message is not something the user asked for.
-            review.begin_turn(continued_prompt.as_deref().unwrap_or(&prompt_text));
+            review.begin_turn(&typed);
             if let Some(goal) = &options.goal {
                 review.add_message(goal);
             }
@@ -2301,22 +2790,24 @@ pub fn run(
             None
         },
         helper_usage,
+        main_usage: crate::helper_usage::MainUsage::default(),
         helper_spend: std::sync::Mutex::new(HelperSpend::default()),
-        child_usage: std::sync::Mutex::new(Usage::default()),
+        beside: std::sync::Mutex::new(Usage::default()),
         step_cap,
         encoded_request: std::sync::Mutex::new(None),
-        prices,
+        prices: crate::spend::PriceBook::new(settings, paths),
         notes: std::sync::Mutex::new(std::collections::BTreeMap::new()),
         counters: std::sync::Mutex::new(RunCounters::default()),
         vision: crate::provider_setup::cached_vision(settings, paths).unwrap_or(false),
         tool_images: crate::attachments::ToolImages::default(),
-        spent: std::sync::Mutex::new(None),
+        spent: std::sync::Mutex::default(),
         spend_limit,
         announced: std::sync::Mutex::new(std::collections::BTreeSet::new()),
-        checkpoints: options
-            .checkpoints
-            .then(|| log.as_ref().and_then(|log| start_checkpoints(paths, log)))
-            .flatten(),
+        checkpoints: match log.as_ref().filter(|_| options.checkpoints) {
+            Some(log) => std::sync::OnceLock::from(start_checkpoints(paths, log)),
+            None => std::sync::OnceLock::new(),
+        },
+        changed: std::sync::atomic::AtomicBool::new(false),
         checkpoint_waited: std::sync::atomic::AtomicBool::new(false),
         log,
         log_error: std::sync::Mutex::new(None),
@@ -2331,29 +2822,20 @@ pub fn run(
         let _ = writeln!(std::io::stderr(), "warning: {notice}");
     }
     // The session log keeps the user's prompt; the notes are journaled apart.
-    // A continued session already holds its own.
-    if let Some(context) = hook_context {
+    for text in notes {
         host.journal(&turn::JournalEntry::Note {
-            at: 0,
+            at,
             placement: turn::NotePlacement::PromptSuffix,
-            text: context,
+            text,
         });
     }
-    if options.tool_loop && settings.experiments.run_note && unfinished.is_none() {
-        let note = if options.read_only {
-            REVIEW_RUN_CONTEXT
-        } else {
-            RUN_CONTEXT
-        };
-        host.journal(&turn::JournalEntry::Note {
-            at: 0,
-            placement: turn::NotePlacement::PromptSuffix,
-            text: note.to_owned(),
-        });
+    if save_prefix {
+        host.save_prefix();
     }
     let watchdog = options.timeout.map(|limit| {
         Watchdog::start(
             limit,
+            std::sync::Arc::clone(&host.out_of_time),
             host.cancellation.clone(),
             host.context.cancellation(),
         )
@@ -2379,23 +2861,35 @@ pub fn run(
             tools.cancel();
         })?
     };
-    // Files a command changes are seen by comparing the repository status
-    // before and after the run; outside a repository only tool changes count.
+    // `rune sessions stop` asks for the same.
+    let listener = host.log.as_ref().map(|log| {
+        let (run, tools) = (host.cancellation.clone(), host.context.cancellation());
+        let dir = paths.session_dir(&log.id);
+        crate::background::Listener::start(&dir, move || {
+            run.cancel();
+            tools.cancel();
+        })
+    });
     let workspace = host.context.workspace().to_owned();
-    let status_before = options
-        .tool_loop
-        .then(|| rune_tools::git_diff::status_entries(&workspace, STATUS_LIMIT))
-        .flatten();
-    let turn_number = host.log.as_ref().map_or(1, |log| log.turn);
-    if let Some(checkpoints) = &host.checkpoints {
+    let turn_number = host.turn();
+    if let Some(checkpoints) = host.checkpoints() {
         checkpoints.turn_started(turn_number);
     }
     // A continued turn starts with one note naming where it stopped; the
     // calls that finished before are in the history and are not run again.
     if let Some(unfinished) = &unfinished {
         crate::continue_turn::begin(&mut history, &host, unfinished.stop);
+        if let Some(schema) = &options.output_schema {
+            turn::push_user_note(&mut history, &host, "output_schema", &schema_note(schema));
+        }
     }
-    let outcome = turn::run_turn(&mut history, &host);
+    let outcome = crate::subagent::run_turn(
+        &mut history,
+        &host,
+        &host,
+        &host.registry,
+        host.subagent.as_deref(),
+    );
     // Whatever ended the run, nothing it started keeps running.
     host.registry.shutdown();
     // A run has no terminal to keep responsive, and ends right after this, so
@@ -2415,21 +2909,18 @@ pub fn run(
         ),
         &warn_on_stderr,
     );
-    let command_changes = status_before
-        .map(|before| changed_by_commands(&workspace, &before))
-        .unwrap_or_default();
     let timed_out = watchdog.is_some_and(Watchdog::finish);
     let signal = shutdown.received();
-    let outcome = match (signal, outcome) {
+    let asked = listener.and_then(crate::background::Listener::finish);
+    let stopped = signal.map(crate::shutdown::stopped_by).or(asked);
+    let outcome = match (stopped, outcome) {
         // The cancellation was the signal's; a run that finished as it
         // arrived keeps its own ending.
-        (Some(signal), Ok(mut outcome)) if outcome.stop_reason == StopReason::Cancelled => {
-            outcome.error = Some(crate::shutdown::stopped_by(signal));
+        (Some(stopped), Ok(mut outcome)) if outcome.stop_reason == StopReason::Cancelled => {
+            outcome.error = Some(stopped);
             Ok(outcome)
         }
-        (Some(signal), Err(err)) if err.code() == ErrorCode::Cancelled => {
-            Err(crate::shutdown::stopped_by(signal))
-        }
+        (Some(stopped), Err(err)) if err.code() == ErrorCode::Cancelled => Err(stopped),
         (_, outcome) => outcome,
     };
     // The signal that stopped the run, which decides its exit code.
@@ -2458,25 +2949,30 @@ pub fn run(
         }
         (_, outcome) => outcome,
     };
+    let saved = host.log.as_ref().map(|log| &log.id);
+    let outcome = crate::limit_reached::explain(outcome, settings, paths, saved);
     host.absorb_helper_usage();
+    // Before anything below can return: a run that fails has spent all the same.
+    host.record_main_usage();
+    // The log says nothing of a run that ends here, so the session's list does.
+    let failed = |error: RuneError| {
+        if let Some(log) = &host.log {
+            lock(&log.store).activity().failed(&error);
+        }
+        error
+    };
     if let Some(error) = lock(&host.emit_error).take() {
-        return Err(error);
+        return Err(failed(error));
     }
     if let Some(error) = lock(&host.log_error).take() {
-        return Err(error);
+        return Err(failed(error));
     }
-    let outcome = outcome?;
+    let outcome = outcome.map_err(failed)?;
     // Helper requests are billed too, so they are part of what the run used.
     let helpers = lock(&host.helper_spend);
-    let child_usage = *lock(&host.child_usage);
-    let usage = outcome
-        .usage
-        .merge_sum(helpers.total())
-        .merge_sum(child_usage);
-    let priced_at_run_rates = outcome
-        .usage
-        .merge_sum(helpers.same_model)
-        .merge_sum(child_usage);
+    let beside = *lock(&host.beside);
+    let usage = outcome.usage.merge_sum(helpers.total()).merge_sum(beside);
+    let cost = host.spend();
     // A turn that failed after a completed request still reports its usage,
     // steps and calls, with the failure as the error.
     let error = if let Some(error) = outcome.error.clone() {
@@ -2512,15 +3008,8 @@ pub fn run(
     let tool_calls = outcome
         .calls
         .iter()
-        .map(|call| ToolCallReport {
-            name: call.call.name.clone(),
-            status: if call.output.is_error {
-                "error"
-            } else {
-                "success"
-            },
-            action: call_action(&call.call.arguments),
-        })
+        .filter(|call| !call.is_arrival())
+        .map(|call| host.report_call(call))
         .collect();
     let narration = outcome
         .narration
@@ -2545,8 +3034,8 @@ pub fn run(
         .collect();
     let session_id = match &host.log {
         Some(log) => {
-            log.finish(error.as_ref())?;
-            if let Some(checkpoints) = &host.checkpoints {
+            log.finish(error.as_ref()).map_err(failed)?;
+            if let Some(checkpoints) = host.checkpoints() {
                 checkpoints.turn_finished(turn_number);
             }
             log.id.to_string()
@@ -2555,16 +3044,18 @@ pub fn run(
     };
 
     session_end.reason = "exit";
-    Ok(JsonResult {
+    let mut result = JsonResult {
+        structured_output: None,
+        schema_errors: Vec::new(),
         // A run stopped by one of its bounds has a usable partial answer.
         // The answer is usable when the run finished, a limit ended it, or a
         // signal stopped it; after a failure it is only the raw `output`.
         final_output: if matches!(exit_code, EXIT_OK | EXIT_LIMIT | EXIT_SIGINT | EXIT_SIGTERM) {
-            outcome.text.clone()
+            outcome.answer.clone()
         } else {
             String::new()
         },
-        output: outcome.text,
+        output: outcome.answer,
         exit_code: i32::from(exit_code),
         stop_reason: Some(outcome.stop_reason.as_str()),
         model: settings.model.clone(),
@@ -2577,19 +3068,19 @@ pub fn run(
         tool_calls,
         repaired_calls: outcome.repaired_calls,
         narration,
-        cost_usd: crate::provider_setup::cached_prices(settings, paths)
-            .and_then(|prices| {
-                prices.cost_at(&priced_at_run_rates, rune_net::transport::now_timestamp())
-            })
-            .map(|cost| cost.saturating_add(helpers.other_models_cost))
-            .map(rune_net::models_dev::dollars),
+        cost_usd: cost.whole().map(rune_net::models_dev::dollars),
+        unpriced_requests: cost.unpriced,
+        plan_requests: cost.covered,
         context: lock(&host.last_plan).take().and_then(|plan| {
             rune_agent::tokens::context_breakdown(
                 host.dialect(),
                 &plan,
                 host.instruction_sizes(),
                 history.anchor(),
-                rune_agent::tokens::ceiling(host.window.0, &host.limits),
+                rune_agent::tokens::ceiling(
+                    host.context_window().unwrap_or_default(),
+                    &host.limits,
+                ),
             )
             .ok()
         }),
@@ -2598,20 +3089,23 @@ pub fn run(
         verification_facts: (error.is_none()
             && outcome.verification != rune_agent::verify::Verification::NotApplicable)
             .then(|| VerificationFacts::of(&outcome.checks, &workspace)),
-        tests_modified: error.is_none().then(|| {
-            outcome.checks.tests_modified
-                || command_changes
-                    .iter()
-                    .any(|path| rune_agent::verify::is_test_path(path))
-        }),
+        proof: error
+            .is_none()
+            .then(|| {
+                crate::proof::line(
+                    outcome.verification,
+                    &VerificationFacts::of(&outcome.checks, &workspace),
+                )
+            })
+            .flatten(),
+        tests_modified: error.is_none().then_some(outcome.checks.tests_modified),
         changed_files: error.is_none().then(|| {
-            let mut changed: std::collections::BTreeSet<String> = outcome
+            let changed: std::collections::BTreeSet<String> = outcome
                 .checks
                 .changed_files
                 .iter()
                 .map(|path| workspace_relative(&workspace, path))
                 .collect();
-            changed.extend(command_changes.iter().cloned());
             u32::try_from(changed.len()).unwrap_or(u32::MAX)
         }),
         stall_notes: outcome.checks.stall_notes,
@@ -2630,40 +3124,23 @@ pub fn run(
             .as_ref()
             .filter(|error| !error.detail().is_empty())
             .map(|error| error.detail().clone()),
-    })
-}
-
-/// How long one repository status snapshot may take before it is given up.
-const STATUS_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
-
-/// Returns the workspace-relative paths whose repository status entry is new
-/// or different since `before`, or nothing when a snapshot cannot be taken.
-fn changed_by_commands(
-    workspace: &camino::Utf8Path,
-    before: &std::collections::BTreeMap<String, String>,
-) -> Vec<String> {
-    let Some(after) = rune_tools::git_diff::status_entries(workspace, STATUS_LIMIT) else {
-        return Vec::new();
     };
-    // Status paths are relative to the repository root.
-    let Some(prefix) =
-        rune_tools::git_diff::git_output(workspace, &["rev-parse", "--show-prefix"], STATUS_LIMIT)
-    else {
-        return Vec::new();
-    };
-    let prefix = prefix.trim_end_matches('\n');
-    after
-        .into_iter()
-        .filter(|(path, status)| before.get(path) != Some(status))
-        .filter_map(|(path, _)| path.strip_prefix(prefix).map(str::to_owned))
-        .collect()
-}
-
-/// Returns a path an edit tool named, relative to the workspace.
-fn workspace_relative(workspace: &camino::Utf8Path, path: &str) -> String {
-    let path = camino::Utf8Path::new(path);
-    let relative = path.strip_prefix(workspace).unwrap_or(path).as_str();
-    relative.trim_start_matches("./").to_owned()
+    if let Some(schema) = &options.output_schema
+        && exit_code != EXIT_FAILURE
+    {
+        result.settle_schema(schema, &outcome.text);
+    }
+    if let Some(path) = &options.output_file
+        && !result.final_output.is_empty()
+        && let Err(err) = std::fs::write(path, format!("{}\n", result.final_output.trim_end()))
+    {
+        result.fail(
+            EXIT_FAILURE,
+            ErrorCode::IoFailure,
+            format!("the answer could not be written to `{path}`: {err}"),
+        );
+    }
+    Ok(result)
 }
 
 /// Sends each request on a helper thread, so a cancellation is noticed while
@@ -2733,12 +3210,12 @@ impl Watchdog {
     /// set, which stops the provider stream and any running tool.
     fn start(
         limit: std::time::Duration,
+        fired: std::sync::Arc<std::sync::atomic::AtomicBool>,
         run: Cancellation,
         tools: rune_tools::contract::Cancellation,
     ) -> Self {
         use std::sync::atomic::Ordering;
         let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let started = std::time::Instant::now();
         let thread = {
             let done = std::sync::Arc::clone(&done);
@@ -2779,6 +3256,10 @@ impl Watchdog {
 /// Longest a changing tool call waits for the start snapshot.
 const CHECKPOINT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Longest a command waits for snapshots before it, when undo has to be able to
+/// take it back. Nobody can be asked instead, so it is given time.
+const HOLD_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Starts the snapshot worker for a saved run in a git workspace.
 fn start_checkpoints(
     paths: &Paths,
@@ -2788,22 +3269,10 @@ fn start_checkpoints(
         let _ = writeln!(std::io::stderr(), "warning: {line}");
     });
     let workspace = crate::current_workspace().ok()?;
-    let shadow = match crate::checkpoint::Shadow::open(paths, &workspace) {
-        Ok(shadow) => shadow?,
-        Err(error) => {
-            notify(format!("checkpoint failed: {}", error.message()));
-            return None;
-        }
-    };
     let sink = std::sync::Arc::clone(log);
     let record: crate::checkpoint::Record =
         std::sync::Arc::new(move |event| sink.append(vec![event]));
-    Some(crate::checkpoint::Checkpoints::start(
-        shadow,
-        log.id.to_string(),
-        record,
-        notify,
-    ))
+    crate::checkpoint::open(paths, &workspace, log.id.as_str(), record, notify).0
 }
 
 /// The session of a run, written while it happens.
@@ -2822,35 +3291,61 @@ struct LiveLog {
 
 impl LiveLog {
     /// Creates the session and records what the run starts from.
-    fn open(paths: &Paths, id: SessionId, prompt: &str) -> Result<Self> {
+    ///
+    /// `titled` names the session from the prompt, as `session_titles` asks.
+    fn open(
+        paths: &Paths,
+        id: SessionId,
+        prompt: (&str, &str),
+        titled: bool,
+        objective: Option<&str>,
+    ) -> Result<Self> {
         let workspace = crate::current_workspace()?;
         let store = SessionStore::create(paths, &id)?;
-        store.append_unsynced([
-            SessionEvent::WorkspaceSet {
-                workspace: rune_policy::trust::canonical_workspace(&workspace).to_string(),
-            },
-            SessionEvent::TitleSet {
-                title: crate::session_log::derive_title(prompt),
-            },
-            SessionEvent::UserMessage {
-                text: prompt.to_owned(),
-            },
-            SessionEvent::TurnStarted { turn: 1 },
-        ])?;
-        Ok(Self {
-            store: std::sync::Mutex::new(store),
-            id,
-            turn: 1,
-            warning: std::sync::Mutex::new(None),
-        })
+        let mut events = vec![SessionEvent::WorkspaceSet {
+            workspace: rune_policy::trust::canonical_workspace(&workspace).to_string(),
+        }];
+        if titled {
+            events.push(SessionEvent::TitleSet {
+                title: crate::session_log::derive_title(prompt.0),
+            });
+        }
+        Self::begin(store, id, 1, events, objective, Some(prompt))
     }
 
-    /// Opens a saved session to continue the unfinished turn `stopped`; the
-    /// continuation is written as the turn after it.
-    fn resume(paths: &Paths, id: SessionId, stopped: u64) -> Result<Self> {
-        let store = SessionStore::open(&paths.session_dir(&id))?;
-        let turn = store.turns().max(stopped).saturating_add(1);
-        store.append_unsynced([SessionEvent::TurnStarted { turn }])?;
+    /// Goes on with a saved session: with `prompt` as its next message, or,
+    /// without one, with the turn that stopped. Either is written as a turn
+    /// after its last.
+    fn resume(
+        resumed: Resumed,
+        objective: Option<&str>,
+        prompt: Option<(&str, &str)>,
+    ) -> Result<Self> {
+        let (store, id, turn) = (resumed.store, resumed.id, resumed.turn);
+        Self::begin(store, id, turn, Vec::new(), objective, prompt)
+    }
+
+    /// Writes what a turn starts from, after `events`. Of the message in `prompt`
+    /// the second part is what the user wrote.
+    fn begin(
+        store: SessionStore,
+        id: SessionId,
+        turn: u64,
+        mut events: Vec<SessionEvent>,
+        objective: Option<&str>,
+        prompt: Option<(&str, &str)>,
+    ) -> Result<Self> {
+        events.extend(objective.map(|objective| SessionEvent::ObjectiveSet {
+            objective: objective.to_owned(),
+        }));
+        if let Some((text, typed)) = prompt {
+            let (text, typed) = (text.to_owned(), typed.to_owned());
+            let whole = text == typed;
+            events.push(SessionEvent::UserMessage { text });
+            events.extend((!whole).then_some(SessionEvent::Typed { text: typed }));
+        }
+        events.push(SessionEvent::TurnStarted { turn });
+        store.append_unsynced(events)?;
         Ok(Self {
             store: std::sync::Mutex::new(store),
             id,
@@ -2866,14 +3361,12 @@ impl LiveLog {
     /// Records one turn of the conversation: an assistant message with its
     /// calls, or the results of those calls.
     fn message(&self, turn: &rune_agent::history::Turn) -> Result<()> {
-        self.append(crate::session_log::message_events(turn, 1)?)
+        self.append(crate::session_log::message_events(turn, self.turn)?)
     }
 
     /// Records a completed response and its usage.
     fn response(&self, outcome: &StreamOutcome) -> Result<()> {
-        let (parts, _) = turn::assistant_parts(outcome);
-        let mut message = rune_agent::history::Turn::assistant(0, parts);
-        message.replay.clone_from(&outcome.replay);
+        let (message, _) = turn::answer_turn(outcome);
         if !message.parts.is_empty() {
             self.message(&message)?;
         }
@@ -2882,14 +3375,8 @@ impl LiveLog {
 
     /// Records the usage of one request; a request with no counts adds none.
     fn usage(&self, usage: &Usage) -> Result<()> {
-        if let (Some(input_tokens), Some(output_tokens)) = (usage.input_tokens, usage.output_tokens)
-        {
-            self.append(vec![SessionEvent::UsageRecorded {
-                input_tokens,
-                output_tokens,
-            }])?;
-        }
-        Ok(())
+        rune_session::conversation::usage_event(usage)
+            .map_or(Ok(()), |event| self.append(vec![event]))
     }
 
     /// Records a call's result.
@@ -2952,13 +3439,20 @@ pub fn report(result: &JsonResult, options: &Options) -> Result<u8> {
     if let Some(error) = &result.error {
         let mut stderr = std::io::stderr().lock();
         let _ = writeln!(stderr, "rune: {error}");
+        if let Some(hint) = result
+            .error_detail
+            .as_ref()
+            .and_then(|detail| detail.hint.as_ref())
+        {
+            let _ = writeln!(stderr, "hint: {hint}");
+        }
     }
     // Scripts read the facts from the JSON; a person at a terminal gets them
     // in one quiet line under the answer.
     if !options.jsonl
         && !options.json
         && std::io::IsTerminal::is_terminal(&std::io::stderr())
-        && let Some(line) = verification_line(result)
+        && let Some(line) = &result.proof
     {
         let plain = std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
         let mut stderr = std::io::stderr().lock();
@@ -2970,67 +3464,6 @@ pub fn report(result: &JsonResult, options: &Options) -> Result<u8> {
     }
 
     Ok(code)
-}
-
-/// One line saying what the run's verification verdict rests on, or `None`
-/// when nothing changed or the run failed.
-fn verification_line(result: &JsonResult) -> Option<String> {
-    use std::fmt::Write as _;
-    const SHOWN_FILES: usize = 3;
-    const SHOWN_COMMAND: usize = 60;
-    let verdict = result.verification?;
-    let facts = result.verification_facts.as_ref()?;
-    let command = |check: &CheckFact| {
-        let mut shown: String = check.command.chars().take(SHOWN_COMMAND).collect();
-        if check.command.chars().count() > SHOWN_COMMAND {
-            shown.push_str("...");
-        }
-        shown
-    };
-    let files = || {
-        let mut shown = facts
-            .unchecked_files
-            .iter()
-            .take(SHOWN_FILES)
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-            .join(", ");
-        let rest = facts.unchecked_files.len().saturating_sub(SHOWN_FILES);
-        if rest > 0 {
-            let _ = write!(shown, " and {rest} more");
-        }
-        shown
-    };
-    let line = match (verdict, &facts.check) {
-        ("verified", Some(check)) => {
-            format!(
-                "verified: `{}` passed after the last change",
-                command(check)
-            )
-        }
-        ("partial", Some(check)) => format!(
-            "partly verified: `{}` passed but ran only part of the suite",
-            command(check)
-        ),
-        ("failed", Some(check)) => match check.exit_code {
-            Some(code) => format!(
-                "not verified: `{}` failed with exit {code} after the last change",
-                command(check)
-            ),
-            None => format!(
-                "not verified: `{}` failed after the last change",
-                command(check)
-            ),
-        },
-        ("checked", _) => {
-            "not verified: no test ran after the last change, though a command exited 0".to_owned()
-        }
-        _ if facts.unchecked_files.is_empty() => {
-            "not verified: nothing checked the last change".to_owned()
-        }
-        _ => format!("not verified: nothing checked {} after it changed", files()),
-    };
-    Some(line)
 }
 
 #[cfg(test)]
@@ -3074,15 +3507,9 @@ mod tests {
 
     #[test]
     fn review_uses_the_read_only_note() {
-        assert_eq!(
-            first_message("check it", true, true),
-            format!("check it\n\n{REVIEW_RUN_CONTEXT}")
-        );
-        assert_eq!(
-            first_message("fix it", true, false),
-            format!("fix it\n\n{RUN_CONTEXT}")
-        );
-        assert_eq!(first_message("plain", false, false), "plain");
+        assert_eq!(run_note(true, true), Some(REVIEW_RUN_CONTEXT));
+        assert_eq!(run_note(true, false), Some(RUN_CONTEXT));
+        assert_eq!(run_note(false, false), None);
     }
 
     #[test]
@@ -3161,7 +3588,7 @@ mod tests {
             is_error: false,
         }]);
         let saved = SessionId::generate();
-        let log = LiveLog::open(&paths, saved, "lookup").expect("open");
+        let log = LiveLog::open(&paths, saved, ("lookup", "lookup"), true, None).expect("open");
         for turn in history.turns().iter().skip(1) {
             log.message(turn).expect("message");
         }
@@ -3398,67 +3825,6 @@ mod tests {
         }
     }
 
-    fn check(command: &str, passed: bool, filtered: bool, exit_code: i32) -> Option<CheckFact> {
-        Some(CheckFact {
-            command: command.to_owned(),
-            exit_code: Some(exit_code),
-            passed,
-            scope: if filtered { "filtered" } else { "full" },
-        })
-    }
-
-    #[test]
-    fn the_verification_line_says_what_the_verdict_rests_on() {
-        let facts = |check, unchecked: &[&str]| {
-            Some(VerificationFacts {
-                check,
-                unchecked_files: unchecked.iter().map(|path| (*path).to_owned()).collect(),
-            })
-        };
-        let line = |verification, facts| verification_line(&verdict(verification, facts));
-        assert_eq!(
-            line("verified", facts(check("cargo test", true, false, 0), &[])).as_deref(),
-            Some("verified: `cargo test` passed after the last change")
-        );
-        assert_eq!(
-            line(
-                "partial",
-                facts(check("pytest -k parse", true, true, 0), &[])
-            )
-            .as_deref(),
-            Some("partly verified: `pytest -k parse` passed but ran only part of the suite")
-        );
-        assert_eq!(
-            line("failed", facts(check("npm test", false, false, 1), &[])).as_deref(),
-            Some("not verified: `npm test` failed with exit 1 after the last change")
-        );
-        assert_eq!(
-            line("checked", facts(None, &["a.py"])).as_deref(),
-            Some("not verified: no test ran after the last change, though a command exited 0")
-        );
-        assert_eq!(
-            line(
-                "unverified",
-                facts(None, &["a.py", "b.py", "c.py", "d.py", "e.py"])
-            )
-            .as_deref(),
-            Some("not verified: nothing checked a.py, b.py, c.py and 2 more after it changed")
-        );
-        let long = "x".repeat(80);
-        assert_eq!(
-            line("verified", facts(check(&long, true, false, 0), &[])),
-            Some(format!(
-                "verified: `{}...` passed after the last change",
-                "x".repeat(60)
-            ))
-        );
-        // Nothing changed, or the run failed: no line.
-        assert_eq!(line("not_applicable", None), None);
-        let failed =
-            JsonResult::failure("m", "auto", &RuneError::new(ErrorCode::Internal, "boom"), 1);
-        assert_eq!(verification_line(&failed), None);
-    }
-
     #[test]
     fn verification_facts_name_the_check_and_what_it_never_saw() {
         let summary = rune_agent::verify::CheckSummary {
@@ -3502,6 +3868,8 @@ mod tests {
         let result = JsonResult {
             output: "hi".to_owned(),
             final_output: "hi".to_owned(),
+            structured_output: None,
+            schema_errors: Vec::new(),
             exit_code: 0,
             stop_reason: Some("end_turn"),
             model: "m".to_owned(),
@@ -3515,10 +3883,13 @@ mod tests {
             repaired_calls: 0,
             narration: Vec::new(),
             cost_usd: None,
+            unpriced_requests: 0,
+            plan_requests: 0,
             context: None,
             experiment: None,
             verification: Some("not_applicable"),
             verification_facts: None,
+            proof: None,
             tests_modified: Some(false),
             notes: std::collections::BTreeMap::new(),
             changed_files: Some(0),
@@ -3544,12 +3915,10 @@ mod tests {
             ..Usage::default()
         };
         let mut spend = HelperSpend::default();
-        spend.add("compaction", &usage(100), None, true);
-        spend.add("image analysis", &usage(20), Some(7), false);
-        spend.add("image analysis", &usage(30), Some(5), false);
+        spend.add("compaction", &usage(100));
+        spend.add("image analysis", &usage(20));
+        spend.add("image analysis", &usage(30));
         assert_eq!(spend.total().input_tokens, Some(150));
-        assert_eq!(spend.same_model.input_tokens, Some(100));
-        assert_eq!(spend.other_models_cost, 12);
 
         let mut result =
             JsonResult::failure("m", "auto", &RuneError::new(ErrorCode::Internal, "x"), 1);
@@ -3570,14 +3939,18 @@ mod tests {
     #[test]
     fn a_tool_call_report_carries_a_name_and_status() {
         let report = ToolCallReport {
-            name: "read_file".to_owned(),
+            name: "update_plan".to_owned(),
             status: "success",
             action: None,
+            id: "c1".to_owned(),
+            target: None,
+            duration_ms: None,
+            exit_code: None,
         };
         let json = serde_json::to_value(&report).expect("serialize");
         assert_eq!(
             json,
-            serde_json::json!({"name": "read_file", "status": "success"})
+            serde_json::json!({"name": "update_plan", "status": "success", "id": "c1"})
         );
     }
 

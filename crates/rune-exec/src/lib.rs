@@ -8,8 +8,9 @@
 // Unsafe code is denied rather than forbidden, so that the one call that needs
 // it can say so where it is written. Child limits and a controlling tty are set
 // between fork and exec, which is `CommandExt::pre_exec`, and that is
-// unsafe by its own contract. Windows file moves and job objects have separate
-// documented FFI boundaries in rename.rs and job.rs. Everywhere else the
+// unsafe by its own contract. Windows file moves, job objects and detached
+// starts have separate documented FFI boundaries in rename.rs, job.rs,
+// detach.rs and container/system.rs. Everywhere else the
 // denial applies.
 #![deny(unsafe_code)]
 // Tests assert by panicking. The guards that forbid panicking apply to the
@@ -22,14 +23,29 @@ mod keeper;
 mod pty;
 
 #[cfg(windows)]
+mod container;
+#[cfg(windows)]
 mod job;
 #[cfg(windows)]
 mod rename;
 #[cfg(windows)]
 pub use rename::rename_no_replace;
 
+/// Runs this process as a step of a sandbox and ends it, when its arguments
+/// say it is one. The program passed to
+/// [`sandbox::choose_windows_container`] or [`network::Hosts::new`] calls this
+/// before anything else.
+pub fn run_container_step() {
+    #[cfg(windows)]
+    container::run_step();
+    #[cfg(target_os = "linux")]
+    network::run_step();
+}
+
 pub mod command;
+pub mod detach;
 pub mod disk;
+pub mod network;
 pub mod sandbox;
 pub mod session;
 

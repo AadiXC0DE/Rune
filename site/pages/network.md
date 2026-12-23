@@ -8,11 +8,14 @@ service. Everything below happens because you configured it or because a model t
 | Destination | When | What is sent | Turn it off |
 |---|---|---|---|
 | The model provider you configured | Each model request | Prompts, the conversation, the files and command output the model reads, your key | `offline = true` (a loopback endpoint still works) |
-| `lite.duckduckgo.com` | The model calls `web_search` | The search query | `web_tools = false`, `RUNE_WEB_TOOLS=false`, or offline |
+| `auth.openai.com`, `api.openai.com` | You continue with ChatGPT: signing in, renewing the sign-in about once an hour while it is used, signing out | What the sign-in needs (see below), a random number that stands for this installation, the sign-in's own tokens | Do not connect `chatgpt`; `rune auth logout chatgpt`; offline |
+| `lite.duckduckgo.com` | The model calls `web_search` and there is no search key | The search query | `web_tools = false`, `RUNE_WEB_TOOLS=false`, or offline |
+| `api.search.brave.com` or `api.tavily.com` | The model calls `web_search` and you gave a key for that service; `rune connect brave` or `rune connect tavily` | The search query, the domains to keep or leave out, your key | `rune auth logout brave` or `tavily`, unset its variable, or as above |
 | The URL the model names | The model calls `web_fetch`, after you approve its domain | A GET request for that URL | `web_tools = false`, `RUNE_WEB_TOOLS=false`, or offline |
-| `api.github.com`, `github.com` | Interactive sessions, at most once a day; `rune upgrade` | A GET request with Rune's version in the user agent | `auto_upgrade = "off"`, `RUNE_AUTO_UPGRADE=off`, or offline |
+| `api.github.com`, `github.com` | Interactive sessions, at most once a day; `rune upgrade`; `rune doctor` | A GET request with Rune's version in the user agent | `auto_upgrade = "off"` or `RUNE_AUTO_UPGRADE=off` for the daily check and `rune doctor`; offline for all of them |
 | `models.dev` | No cached catalog, or the cache is a day old | A GET request for the public catalog | `model_catalog = false`, offline, or a provider the catalog does not describe |
 | MCP servers you configured | Starting, checking or calling an approved server | Tool calls and their arguments, and the server's credentials | Disable or remove the server; offline skips remote servers |
+| GitHub, through its own `gh` tool | You run `rune review --pr <number>` | What `gh pr view` and `gh pr diff` ask for, with the account `gh` is signed in to | Review a branch with `--branch`; refused offline |
 | `rune.heyaadi.com`, `github.com` | You run an install script | Requests for the script, the archive and `SHA256SUMS` | Install from a downloaded archive or from source |
 
 Requests use the proxy named by `https_proxy`, `all_proxy` or `http_proxy` (or their upper-case
@@ -23,14 +26,17 @@ program and its version and nothing about you.
 
 ## Model providers
 
-Rune talks to one provider: the one you connected with `rune connect` or named in the
-configuration. A fresh install has none and contacts no provider. The presets point at these
+Rune talks to the provider you chose in a session, connected with `rune connect` or named in the
+configuration. If you connected several, opening the `/model` list asks each of them for its
+models, with its own key; everything else goes to the one in use. A fresh install has none and
+contacts no provider. The presets point at these
 hosts:
 
 | Preset | Host |
 |---|---|
 | `anthropic` | `api.anthropic.com` |
 | `openai` | `api.openai.com` |
+| `chatgpt` | `api.openai.com`, and `auth.openai.com` for the sign-in |
 | `gemini` | `generativelanguage.googleapis.com` |
 | `deepseek` | `api.deepseek.com` |
 | `zai` | `api.z.ai` |
@@ -53,13 +59,16 @@ contacts them otherwise.
 What the provider receives: the system prompt, the conversation, every tool result the model reads
 (file contents, command output, fetched pages), images you attach or ask the `vision` tool to read,
 and your key in a request header. The active key, and the credential variables withheld from
-commands, are replaced with `[redacted credential]` in tool output before it is sent. All of these go to the same configured
+commands, are replaced with `[redacted credential]` in tool output before it is sent. Keys of a
+known shape, private keys and the secret values of your `.env` files are replaced by a mark that
+names them (`mask_secrets`, on by default). All of these go to the same configured
 endpoint:
 
 - Each turn of a session, `rune ask`, `rune rpc` and `rune acp`.
 - Helper requests: subagents, conversation compaction, the reviewing model in `auto` mode
   (`review_model`) and image analysis (`vision_model`).
-- `rune models`, `rune connect` and the first start, which ask the endpoint for its model list.
+- `rune models`, `rune connect`, `rune doctor` and the first start, which ask the endpoint for its
+  model list.
   No provider is contacted before you pick it. To know which local model servers are running, the
   first start opens a connection to their usual loopback ports and closes it without sending
   anything.
@@ -72,12 +81,43 @@ To stop all provider traffic, set `offline = true`, pass `--offline` or set `RUN
 A provider at a loopback address (`127.0.0.1`, `localhost` or `::1`) is still reached offline, so a
 local model keeps working.
 
+## Signing in with ChatGPT
+
+Nothing here happens until you choose `chatgpt`. `rune connect chatgpt`, or the same in a session,
+then does this:
+
+1. Rune opens a one-time listener on `127.0.0.1`, for at most 10 minutes, and your browser on it. The
+   listener sends the browser on to `auth.openai.com` with Rune's name, a random number made once for
+   this installation, and one-time values that tie the answer to this sign-in. What you type there
+   Rune never sees.
+2. The browser comes back to the listener with a one-time code. Rune sends the code to
+   `auth.openai.com` and receives the tokens, and reads the public keys there to check them.
+3. Rune asks `api.openai.com` for the models of your plan.
+
+Model requests then go to `api.openai.com` with the access token in place of a key. The token lasts an
+hour: before a request that needs a new one, Rune sends the refresh token to `auth.openai.com`.
+`rune auth logout chatgpt` asks `auth.openai.com` where to end a sign-in and ends it there.
+
+Rune names `chatgpt.com/settings/usage` as the page that shows what is used of your plan. It never
+contacts `chatgpt.com`.
+
 ## Web search
 
 The web tools are on by default. When the model calls `web_search`, Rune sends one GET request to
 `lite.duckduckgo.com` with the query in the URL and reads the results page. It runs without asking.
-The search page needs no key and receives no other data from Rune. A project file cannot turn the
-web tools on or off; only your user configuration can.
+The search page needs no key and receives no other data from Rune. It refuses requests it takes for
+automated ones; Rune does not disguise itself, reports the refusal, and does not offer `web_search`
+in sessions started within a day of it.
+
+With a key for Brave Search or Tavily, from `rune connect brave`, `rune connect tavily`,
+`BRAVE_API_KEY` or `TAVILY_API_KEY`, the query goes to that service instead and the search page is
+not contacted. The key is sent in a request header. Connecting makes one search to check the key.
+
+`rune connect` names `api-dashboard.search.brave.com` and `app.tavily.com` as the pages where you make
+a key, and `rune review --pr` names `cli.github.com` as the page to install `gh` from. Rune opens
+none of them.
+
+A project file cannot turn the web tools on or off; only your user configuration can.
 
 Turn it off with `web_tools = false` in the user configuration, `RUNE_WEB_TOOLS=false`, or offline
 mode, which removes both web tools.
@@ -101,10 +141,12 @@ release is named once. With `auto_upgrade = "install"`, the session downloads it
 when it ends (GitHub serves the files from its download hosts under `githubusercontent.com`),
 checks it against the release's `SHA256SUMS`, and replaces the binary.
 
-`rune upgrade` and `rune upgrade --check` make the same requests when you run them. `rune ask`,
+`rune upgrade` and `rune upgrade --check` ask for the latest release when you run them,
+whatever `auto_upgrade` says. `rune doctor` asks too, unless `auto_upgrade` is off or it runs
+offline. `rune ask`,
 `rune rpc`, `rune acp` and the libraries never check.
 
-Turn it off with `auto_upgrade = "off"` (or `false`) in the user configuration,
+Turn the daily check and that of `rune doctor` off with `auto_upgrade = "off"` (or `false`) in the user configuration,
 `RUNE_AUTO_UPGRADE=off`, or offline mode. Offline, `rune upgrade` refuses to download a
 release.
 
@@ -128,8 +170,8 @@ fetches the catalog. Offline mode skips every catalog download and uses only the
 
 ## MCP servers
 
-Rune connects only to the MCP servers declared in your configuration or in a project's `.mcp.json`,
-and a project's servers only after you approve the project. A disabled server is never contacted.
+Rune connects only to the MCP servers declared in your configuration, in a project's `.mcp.json` or
+by the editor that runs it, and to a project's servers only after you approve the project. A disabled server is never contacted.
 
 - A local server (stdio) is a program Rune starts on this machine. What it contacts is up to that
   program.
@@ -168,16 +210,16 @@ Offline mode blocks:
 - the update check and `rune upgrade`;
 - catalog downloads;
 - remote MCP servers;
-- network access for sandboxed commands and command tools, overriding `--network` and
-  `shell_network = true`.
+- network access for sandboxed commands and command tools, overriding `--network`,
+  `shell_network = true` and `network_hosts`.
 
 It does not block:
 
 - a provider at a loopback address;
 - local MCP servers, which run as you outside the sandbox;
 - hooks you configured, which run as you outside the sandbox;
-- commands run without a sandbox (`--allow-unsandboxed`, `allow_unsandboxed = true`, and Windows,
-  which has no sandbox backend).
+- commands run without a sandbox (`--allow-unsandboxed`, `allow_unsandboxed = true`, and Windows
+  unless `sandbox = "windows"` is set).
 
 Offline mode is enforced where Rune makes each request; it is not a filter on the whole process. To
 isolate local MCP servers or unsandboxed commands, use an operating system or container network
@@ -185,7 +227,23 @@ restriction.
 
 ## Commands the model runs
 
-Sandboxed commands (macOS and Linux) have no network access unless you allow it with `--network`,
+Sandboxed commands have no network access unless you allow it with `--network`,
 `RUNE_NETWORK=1`, `shell_network = true` or `/network on`. Permission modes never grant it. When
 network access is allowed, or a command runs without a sandbox, it can reach whatever it chooses;
 those connections are the command's, not Rune's.
+
+`network_hosts` in the user configuration names the only hosts such commands may reach instead. Rune
+then makes the connection for the command: it checks the name, looks it up, checks that it does not
+lead to this machine or a private network, and passes the bytes on without opening encrypted
+connections. A host you did not list is never looked up. The names of four package managers stand for
+their registries, which Rune contacts only when a command asks for them:
+
+| Name | Hosts |
+|---|---|
+| `npm` | `registry.npmjs.org` |
+| `cargo` | `index.crates.io`, `static.crates.io`; on Windows also `ocsp.globalsign.com` and `crl.globalsign.com`, which cargo asks whether the registry's certificate was revoked |
+| `pip` | `pypi.org`, `files.pythonhosted.org` |
+| `go` | `proxy.golang.org`, `sum.golang.org` |
+
+In a session you are asked about any other host a command failed to reach. Offline mode allows none of
+them.

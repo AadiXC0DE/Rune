@@ -309,15 +309,32 @@ with tempfile.TemporaryDirectory(prefix="rune-r070-") as directory:
         terminal.close()
 
     # Piped accessible input uses the same transcript without terminal controls.
-    piped = subprocess.run(
+    # Each answer follows its question: a line from before it is the next prompt.
+    piped = subprocess.Popen(
         [sys.argv[1], "--accessible", "--permission-mode", "ask"],
-        input=b"question\nyes\n2\n/exit\n", stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        cwd=root, env=environment, timeout=15,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        cwd=root, env=environment,
     )
-    assert piped.returncode == 0, piped.stderr
-    assert b"Assistant: TOOL_REPLY" in piped.stdout
-    assert b"\x1b" not in piped.stdout + piped.stderr
-    assert b"\r" not in piped.stdout
+    watchdog = threading.Timer(30, piped.kill)
+    watchdog.start()
+    printed = b""
+    for line, shown in [
+        (b"question\n", b"type y to run once"),
+        (b"yes\n", b"Answer: enter an option number"),
+        (b"2\n", b"Assistant: TOOL_REPLY"),
+    ]:
+        piped.stdin.write(line)
+        piped.stdin.flush()
+        while shown not in printed:
+            more = piped.stdout.readline()
+            assert more, (printed, piped.stderr.read())
+            printed += more
+    rest, piped_errors = piped.communicate(b"/exit\n")
+    watchdog.cancel()
+    printed += rest
+    assert piped.returncode == 0, piped_errors
+    assert b"\x1b" not in printed + piped_errors
+    assert b"\r" not in printed
     resumed_alias = subprocess.run(
         [sys.argv[1], "--accessible", "--resume-picker"],
         input=b"", stdout=subprocess.PIPE, stderr=subprocess.PIPE,

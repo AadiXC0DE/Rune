@@ -5,160 +5,15 @@
 
 mod support;
 use support::CommandExt as _;
+#[path = "support/editor.rs"]
+mod editor;
+use editor::{Editor, TIMEOUT};
 
-use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{Receiver, channel};
-use std::time::Duration;
+use std::process::Command;
 
+use rune_testkit::routes::{Reply, RouteServer};
 use rune_testkit::scripted::{ScriptedProvider, Turn};
 use serde_json::{Value, json};
-
-const TIMEOUT: Duration = Duration::from_secs(30);
-
-/// A running `rune acp` that allows every permission request once.
-struct Editor {
-    child: Child,
-    input: ChildStdin,
-    frames: Receiver<Value>,
-    /// The title of each tool call the client was asked about.
-    asked: Vec<String>,
-    /// The identifier of each of those calls, then of each call that ran.
-    asked_ids: Vec<Value>,
-    ran_ids: Vec<Value>,
-}
-
-impl Editor {
-    fn start(root: &Path, provider: &ScriptedProvider, user_config: &str) -> Self {
-        Self::start_with(root, provider, user_config, &[])
-    }
-
-    /// Starts the server with these variables added to the fixture's own.
-    fn start_with(
-        root: &Path,
-        provider: &ScriptedProvider,
-        user_config: &str,
-        variables: &[(&str, &str)],
-    ) -> Self {
-        let config = root.join("config.toml");
-        std::fs::write(&config, user_config).expect("user configuration");
-        let mut command = Command::new(env!("CARGO_BIN_EXE_rune"));
-        command.isolated_env().with_external_programs();
-        // Windows has no command sandbox, so its default is what is tested
-        // there. Elsewhere a host without one must not decide this test.
-        #[cfg(not(windows))]
-        command.env("RUNE_ALLOW_UNSANDBOXED", "1");
-        let mut child = command
-            .env("HOME", root)
-            .env("RUNE_HOME", root.join("state"))
-            .env("RUNE_CONFIG", &config)
-            .env("XDG_CONFIG_HOME", root.join("config"))
-            .env("XDG_DATA_HOME", root.join("data"))
-            .env("RUNE_PROVIDER", "chat_completions")
-            .env("RUNE_BASE_URL", provider.base_url())
-            .env("RUNE_MODEL", "fixture-model")
-            .env("RUNE_API_KEY_ENV", "RUNE_ACP_TEST_KEY")
-            .env("RUNE_ACP_TEST_KEY", "fixture-key")
-            .envs(variables.iter().copied())
-            .current_dir(root)
-            .arg("acp")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .expect("editor server");
-        let input = child.stdin.take().expect("stdin");
-        let output = child.stdout.take().expect("stdout");
-        let (sender, frames) = channel();
-        std::thread::spawn(move || {
-            for line in BufReader::new(output).lines().map_while(Result::ok) {
-                let frame = serde_json::from_str(&line).expect("protocol frame");
-                if sender.send(frame).is_err() {
-                    break;
-                }
-            }
-        });
-        let mut editor = Self {
-            child,
-            input,
-            frames,
-            asked: Vec::new(),
-            asked_ids: Vec::new(),
-            ran_ids: Vec::new(),
-        };
-        editor.call(1, "initialize", &json!({"protocolVersion": 1}));
-        editor
-    }
-
-    fn send(&mut self, frame: &Value) {
-        writeln!(self.input, "{frame}").expect("write frame");
-        self.input.flush().expect("flush frame");
-    }
-
-    fn call(&mut self, id: u64, method: &str, params: &Value) -> Value {
-        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
-        loop {
-            let frame = self.frames.recv_timeout(TIMEOUT).expect("a frame in time");
-            let update = &frame["params"]["update"];
-            if update["sessionUpdate"] == "tool_call" {
-                self.ran_ids.push(update["toolCallId"].clone());
-            }
-            if frame["method"] == "session/request_permission" {
-                self.asked_ids
-                    .push(frame["params"]["toolCall"]["toolCallId"].clone());
-                let title = &frame["params"]["toolCall"]["title"];
-                self.asked.push(title.as_str().expect("title").to_owned());
-                self.send(&json!({
-                    "jsonrpc": "2.0",
-                    "id": frame["id"],
-                    "result": {"outcome": {"outcome": "selected", "optionId": "allow_once"}},
-                }));
-            } else if frame["id"] == id {
-                assert!(frame.get("error").is_none(), "{frame}");
-                return frame["result"].clone();
-            }
-        }
-    }
-
-    fn open(&mut self, workspace: &Path) -> Value {
-        let params = json!({"cwd": workspace, "mcpServers": []});
-        self.call(2, "session/new", &params)["sessionId"].clone()
-    }
-
-    /// Reopens a stored session, as an editor does after it was closed.
-    fn load(&mut self, session: &Value, workspace: &Path) {
-        let params = json!({"sessionId": session, "cwd": workspace, "mcpServers": []});
-        self.call(2, "session/load", &params);
-    }
-
-    /// Sends a prompt and returns once the tool call of this title is running.
-    fn prompt_until(&mut self, id: u64, session: &Value, title: &str) {
-        let params = json!({"sessionId": session, "prompt": [{"type": "text", "text": "go"}]});
-        self.send(
-            &json!({"jsonrpc": "2.0", "id": id, "method": "session/prompt", "params": params}),
-        );
-        loop {
-            let frame = self.frames.recv_timeout(TIMEOUT).expect("a frame in time");
-            let update = &frame["params"]["update"];
-            if update["sessionUpdate"] == "tool_call" && update["title"] == title {
-                return;
-            }
-        }
-    }
-
-    fn prompt(&mut self, id: u64, session: &Value) {
-        let params = json!({"sessionId": session, "prompt": [{"type": "text", "text": "go"}]});
-        self.call(id, "session/prompt", &params);
-    }
-}
-
-impl Drop for Editor {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
 
 fn shell(id: &str, command: &str) -> Turn {
     let arguments = json!({"action": "run", "command": command});
@@ -194,8 +49,11 @@ fn an_editor_session_applies_shipped_and_configured_rules_and_runs_what_is_appro
         ),
         shell("list", "ls"),
         shell("denied", "mkdir refused"),
-        shell("asked", "mkdir made"),
+        // Every sandbox leaves this to the reviewer, and it leaves it to the user.
+        shell("asked", "echo more >> notes.txt"),
+        Turn::text("caution: FIXTURE_HOLD"),
         Turn::text("done"),
+        Turn::text("nothing checks it"),
     ]);
     let mut editor = Editor::start(
         root.path(),
@@ -206,7 +64,11 @@ fn an_editor_session_applies_shipped_and_configured_rules_and_runs_what_is_appro
     editor.prompt(3, &session);
 
     let results = results(&provider);
-    assert_eq!(editor.asked, ["Running mkdir made"], "{results:?}");
+    assert_eq!(
+        editor.asked,
+        ["Running echo more >> notes.txt"],
+        "{results:?}"
+    );
     assert!(results[0].contains("note text"), "{results:?}");
     assert!(workspace.join("new.txt").is_file(), "{results:?}");
     assert!(results[2].contains("notes.txt"), "{results:?}");
@@ -220,7 +82,8 @@ fn an_editor_session_applies_shipped_and_configured_rules_and_runs_what_is_appro
         editor.ran_ids
     );
     // The approved command ran, on a host without a sandbox too.
-    assert!(workspace.join("made").is_dir(), "{results:?}");
+    let notes = std::fs::read_to_string(workspace.join("notes.txt")).expect("notes");
+    assert!(notes.contains("more"), "{results:?}");
 }
 
 #[test]
@@ -259,11 +122,31 @@ fn conversation(provider: &ScriptedProvider) -> Vec<Value> {
     body["messages"].as_array().expect("messages").clone()
 }
 
+/// Another name of `folder` that an editor may use: a link to it, or on Windows
+/// the same name in capitals.
+fn another_name(folder: &std::path::Path) -> std::path::PathBuf {
+    #[cfg(unix)]
+    {
+        let link = folder.with_file_name("link");
+        std::os::unix::fs::symlink(folder, &link).expect("link");
+        link
+    }
+    #[cfg(windows)]
+    folder.with_file_name("PROJECT")
+}
+
+/// Under any name of its folder, a session opens with the bytes it was saved with.
 #[test]
 fn a_reopened_session_holds_the_conversation_it_had() {
+    reopens(std::path::Path::to_path_buf);
+    reopens(another_name);
+}
+
+fn reopens(name: fn(&std::path::Path) -> std::path::PathBuf) {
     let root = tempfile::tempdir().expect("temporary directory");
     let workspace = root.path().join("project");
     std::fs::create_dir(&workspace).expect("workspace");
+    let workspace = name(&workspace);
     std::fs::write(workspace.join("notes.txt"), "note text\n").expect("notes");
     let provider = ScriptedProvider::start(vec![
         Turn::call("read", "read_file", r#"{"path":"notes.txt"}"#),
@@ -313,7 +196,7 @@ fn a_session_killed_during_a_command_can_be_continued() {
     let mut editor = Editor::start(root.path(), &provider, config);
     let session = editor.open(&workspace);
     editor.prompt_until(3, &session, "Running sleep 20");
-    drop(editor);
+    editor.kill();
 
     let mut editor = Editor::start(root.path(), &provider, config);
     editor.load(&session, &workspace);
@@ -395,4 +278,275 @@ fn an_editor_shapes_each_providers_requests_as_a_headless_run_does() {
         assert!(output.status.success(), "{preset}: {output:?}");
         assert_eq!(shape(&edited), shape(&headless), "{preset}");
     }
+}
+
+#[test]
+fn instruction_files_are_sent_to_an_editor_session_unless_turned_off() {
+    for (setting, expected) in [("", true), ("context = false\n", false)] {
+        let root = tempfile::tempdir().expect("temporary directory");
+        let workspace = root.path().join("project");
+        std::fs::create_dir(&workspace).expect("workspace");
+        std::fs::write(workspace.join("AGENTS.md"), "Use tabs everywhere.\n").expect("rules");
+        let provider = ScriptedProvider::start(vec![Turn::text("done")]);
+        let mut editor = Editor::start(root.path(), &provider, setting);
+        let session = editor.open(&workspace);
+        editor.prompt(3, &session);
+        let body = provider.requests().remove(0).body;
+        assert_eq!(body.contains("Use tabs everywhere."), expected, "{body}");
+    }
+}
+
+#[test]
+fn an_editor_session_keeps_inside_the_window_ollama_loaded() {
+    let server = RouteServer::start(|asked| match asked.path.as_str() {
+        "/api/ps" => Reply::json(&json!({"models":[{"name":"qwen3:8b","context_length":1024}]})),
+        "/api/chat" => Reply::json(&json!({"done": true})),
+        _ => Reply::chat(&["done"], &json!({})),
+    });
+    let root = tempfile::tempdir().expect("temporary directory");
+    let workspace = root.path().join("project");
+    std::fs::create_dir(&workspace).expect("workspace");
+    let base = format!("{}/v1", server.address());
+    let unused = ScriptedProvider::start(Vec::new());
+    let mut editor = Editor::start_with(
+        root.path(),
+        &unused,
+        "",
+        &[
+            ("RUNE_PROVIDER", "ollama"),
+            ("RUNE_BASE_URL", &base),
+            ("RUNE_MODEL", "qwen3:8b"),
+        ],
+    );
+    let session = editor.open(&workspace);
+    let params = json!({"sessionId": session, "prompt": [{"type": "text", "text": "go"}]});
+    editor.send(&json!({"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": params}));
+    let mut frames = String::new();
+    loop {
+        let frame = editor
+            .frames
+            .recv_timeout(TIMEOUT)
+            .expect("a frame in time");
+        frames.push_str(&frame.to_string());
+        if frame["id"] == 3 {
+            break;
+        }
+    }
+    assert!(frames.contains("1024-token window Ollama"), "{frames}");
+    assert_eq!(server.lines(), ["POST /api/chat", "GET /api/ps"]);
+}
+
+#[test]
+fn an_edit_that_breaks_a_file_says_so_in_its_result() {
+    let provider = ScriptedProvider::start(vec![
+        Turn::call(
+            "w",
+            "write_file",
+            r#"{"path": "a.toml", "content": "a = 1\nb = \n"}"#,
+        ),
+        Turn::text("Done."),
+        Turn::text("Nothing to run."),
+    ]);
+    let root = tempfile::tempdir().expect("root");
+    let work = root.path().join("work");
+    std::fs::create_dir(&work).expect("workspace");
+    let mut editor = Editor::start(root.path(), &provider, "");
+    let session = editor.open(&work);
+    editor.prompt(3, &session);
+    let body = &provider.requests()[1].body;
+    assert!(
+        body.contains("`a.toml` has a syntax error since this edit: line 2: "),
+        "{body}"
+    );
+}
+
+#[test]
+fn an_editor_session_stops_at_the_spending_limit() {
+    // Each request costs $0.00105, so the tenth passes one cent.
+    let usage = json!({"prompt_tokens": 100, "completion_tokens": 5});
+    let server = RouteServer::start(move |asked| {
+        let read = asked.body.matches("\"role\":\"tool\"").count();
+        Reply::events(&[
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+                "index":0,"id":format!("c{read}"),"type":"function",
+                "function":{"name":"read_file","arguments":format!(r#"{{"path":"f{read}.txt"}}"#)}
+            }]}}]}),
+            json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+            json!({"choices":[],"usage":usage}),
+        ])
+    });
+    let root = tempfile::tempdir().expect("temporary directory");
+    for index in 0..30 {
+        std::fs::write(root.path().join(format!("f{index}.txt")), "text\n").expect("file");
+    }
+    let unused = ScriptedProvider::start(Vec::new());
+    let mut editor = Editor::start_with(
+        root.path(),
+        &unused,
+        "limits = { session_spend_cents = 1, max_agent_steps = 30 }\n[models.chat_completions]\n\
+         id = 'fixture-model'\nprices = { input = 10000000, output = 10000000 }\n",
+        &[("RUNE_BASE_URL", &format!("{}/v1", server.address()))],
+    );
+    let sent = || {
+        let lines = server.lines();
+        lines
+            .iter()
+            .filter(|line| line.starts_with("POST /v1/chat"))
+            .count()
+    };
+    let session = editor.open(root.path());
+    let params = json!({"sessionId": session, "prompt": [{"type": "text", "text": "go"}]});
+    let answer = editor.answer_to(3, "session/prompt", &params);
+    let error = answer["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        error.contains("this session has spent about $0.010500"),
+        "{answer}"
+    );
+    assert_eq!(sent(), 10);
+    // The next prompt is refused before anything is sent.
+    let answer = editor.answer_to(4, "session/prompt", &params);
+    assert!(answer.get("error").is_some(), "{answer}");
+    assert_eq!(sent(), 10);
+    // Another session has its own limit.
+    let session = editor.open(root.path());
+    let params = json!({"sessionId": session, "prompt": [{"type": "text", "text": "go"}]});
+    editor.answer_to(5, "session/prompt", &params);
+    assert!(sent() > 10);
+}
+
+#[test]
+fn a_subagent_of_an_editor_session_counts_toward_its_limit() {
+    let usage = json!({"prompt_tokens": 100, "completion_tokens": 5});
+    let server = RouteServer::start(move |asked| {
+        let read = asked.body.matches("\"role\":\"tool\"").count();
+        let child = asked
+            .body
+            .contains("\"role\":\"user\",\"content\":\"CHILD TASK\"");
+        let (name, arguments) = if child {
+            ("read_file", format!(r#"{{"path":"f{read}.txt"}}"#))
+        } else {
+            (
+                "subagent",
+                r#"{"action":"run","task":"CHILD TASK"}"#.to_owned(),
+            )
+        };
+        Reply::events(&[
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+                "index":0,"id":format!("c{read}"),"type":"function",
+                "function":{"name":name,"arguments":arguments}
+            }]}}]}),
+            json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+            json!({"choices":[],"usage":usage}),
+        ])
+    });
+    let root = tempfile::tempdir().expect("temporary directory");
+    for index in 0..30 {
+        std::fs::write(root.path().join(format!("f{index}.txt")), "text\n").expect("file");
+    }
+    let unused = ScriptedProvider::start(Vec::new());
+    let mut editor = Editor::start_with(
+        root.path(),
+        &unused,
+        "limits = { session_spend_cents = 1 }\n[models.chat_completions]\n\
+         id = 'fixture-model'\nprices = { input = 10000000, output = 10000000 }\n",
+        &[("RUNE_BASE_URL", &format!("{}/v1", server.address()))],
+    );
+    let session = editor.open(root.path());
+    let params = json!({"sessionId": session, "prompt": [{"type": "text", "text": "go"}]});
+    let answer = editor.answer_to(3, "session/prompt", &params);
+    let error = answer["error"]["message"].as_str().unwrap_or_default();
+    assert!(error.contains("this session has spent"), "{answer}");
+    let sent = server
+        .lines()
+        .iter()
+        .filter(|line| line.starts_with("POST /v1/chat"))
+        .count();
+    assert_eq!(sent, 10);
+}
+
+#[test]
+fn the_sessions_of_an_editor_do_not_wait_for_each_other() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let on = |text: &str, turn: Turn| Turn {
+        match_text: Some(text.to_owned()),
+        ..turn
+    };
+    let provider = ScriptedProvider::start(vec![
+        on("the first one", shell("held", "ls")),
+        on("the first one", Turn::text("first done")),
+        on("the second one", Turn::text("second done")),
+    ]);
+    let mut editor = Editor::start(root.path(), &provider, "permission_mode = 'ask'\n");
+    let first = editor.open(root.path());
+    let second = editor.open(root.path());
+    editor.holds = true;
+    let params = json!({"sessionId": first, "prompt": [{"type": "text", "text": "the first one"}]});
+    editor.send(&json!({"jsonrpc": "2.0", "id": 10, "method": "session/prompt", "params": params}));
+    // The first turn waits for the user meanwhile.
+    editor.wait_until_asked();
+    let state = editor.call(11, "_rune/session/state", &json!({"sessionId": first}));
+    assert_eq!(state["running"], true);
+    let state = editor.call(12, "_rune/session/state", &json!({"sessionId": second}));
+    assert_eq!(state["running"], false);
+    let ended = editor.say(13, &second, "the second one");
+    assert_eq!(ended["stopReason"], "end_turn");
+    assert!(editor.text("agent_message_chunk").contains("second done"));
+    // A cancel reaches the session it names and no other.
+    editor.call(14, "session/cancel", &json!({"sessionId": second}));
+    editor.answer_held();
+    let ended = editor.answer_of(10);
+    assert_eq!(ended["result"]["stopReason"], "end_turn", "{ended}");
+    assert!(editor.text("agent_message_chunk").contains("first done"));
+}
+
+/// An editor that is ended ends the server with a signal, and what the server
+/// started would otherwise keep its port and go on writing.
+#[cfg(unix)]
+#[test]
+fn a_command_ends_with_a_server_that_a_signal_ends() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let workspace = root.path().join("project");
+    std::fs::create_dir(&workspace).expect("workspace");
+    let provider = ScriptedProvider::start(vec![shell(
+        "serve",
+        "while echo >> beat; do sleep 0.05; done",
+    )]);
+    let mut editor = Editor::start_args(
+        root.path(),
+        &provider,
+        "",
+        &[],
+        &[
+            "--permission-mode",
+            "full-access",
+            "--allow-unsandboxed",
+            "acp",
+        ],
+    );
+    let session = editor.open(&workspace);
+    editor.send(&json!({
+        "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+        "params": {"sessionId": session, "prompt": [{"type": "text", "text": "serve"}]},
+    }));
+    let started = std::time::Instant::now();
+    // It grows for as long as the command runs.
+    let beat = workspace.join("beat");
+    while !beat.exists() {
+        assert!(started.elapsed() < TIMEOUT, "the command did not start");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let ended = Command::new("kill")
+        .args(["-TERM", &editor.id().to_string()])
+        .status()
+        .expect("kill");
+    assert!(ended.success());
+    assert_eq!(editor.wait().code(), Some(143));
+    let size = || std::fs::metadata(&beat).expect("beat").len();
+    let last = size();
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let outlived = size() != last;
+    // A command that did ends here, when it cannot write any more.
+    std::fs::remove_file(&beat).expect("removed");
+    std::fs::create_dir(&beat).expect("in its place");
+    assert!(!outlived, "the command outlived the server");
 }

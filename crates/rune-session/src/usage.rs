@@ -120,6 +120,11 @@ pub struct UsageRecord {
     pub created_at_ms: i64,
     /// Model that served the request.
     pub model: String,
+    /// Provider the request went to, absent in records written before it was
+    /// kept. A model has a price only at a provider, so this is what lets a
+    /// request be priced after it was made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
     /// Input tokens, absent when the provider reported none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input_tokens: Option<u64>,
@@ -163,6 +168,7 @@ impl UsageRecord {
         Self {
             created_at_ms,
             model: model.into(),
+            provider: None,
             input_tokens: None,
             output_tokens: None,
             cache_read_tokens: None,
@@ -639,7 +645,7 @@ impl Ledger {
             .parent()
             .filter(|parent| !parent.as_str().is_empty())
         {
-            std::fs::create_dir_all(parent)?;
+            paths::create_missing_dir(parent)?;
         }
         match std::fs::symlink_metadata(&self.path) {
             Ok(meta) => check_ledger_file(&self.path, &meta)?,
@@ -671,7 +677,7 @@ impl LockGuard {
     /// takes no lock, so a report never delays recording.
     fn acquire(path: &Utf8Path) -> Result<Self> {
         if let Some(parent) = path.parent().filter(|parent| !parent.as_str().is_empty()) {
-            std::fs::create_dir_all(parent)?;
+            paths::create_missing_dir(parent)?;
         }
         if let Ok(meta) = std::fs::symlink_metadata(path) {
             check_ledger_file(path, &meta)?;
@@ -706,7 +712,7 @@ impl Drop for LockGuard {
 /// Writes the rewritten ledger, fsynced, before it replaces the ledger.
 fn write_rewrite(path: &Utf8Path, body: &str) -> Result<()> {
     if let Some(parent) = path.parent().filter(|parent| !parent.as_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
+        paths::create_missing_dir(parent)?;
     }
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(true);

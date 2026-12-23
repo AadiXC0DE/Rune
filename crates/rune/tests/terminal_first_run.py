@@ -57,24 +57,8 @@ class Provider(http.server.BaseHTTPRequestHandler):
         try:
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             messages = request["messages"]
-            checking = any(
-                "current_directory tool" in str(message.get("content"))
-                for message in messages
-                if message.get("role") == "user"
-            )
-            usage = ("data: " + json.dumps({"choices": [], "usage": {
-                "prompt_tokens": 40, "completion_tokens": 4,
-            }}) + "\n\n").encode()
-            if checking and messages[-1].get("role") == "tool":
-                body = chunk({"content": "done"}) + chunk({}, "stop") + usage + b"data: [DONE]\n\n"
-            elif checking:
-                call = {"index": 0, "id": "call_1", "type": "function",
-                        "function": {"name": "current_directory", "arguments": "{}"}}
-                body = (chunk({"tool_calls": [call]}) + chunk({}, "tool_calls") + usage
-                        + b"data: [DONE]\n\n")
-            else:
-                prompts.append(messages[-1]["content"])
-                body = chunk({"content": "INIT-ANSWERED"}) + chunk({}, "stop") + b"data: [DONE]\n\n"
+            prompts.append(messages[-1]["content"])
+            body = chunk({"content": "INIT-ANSWERED"}) + chunk({}, "stop") + b"data: [DONE]\n\n"
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Content-Length", str(len(body)))
@@ -168,29 +152,48 @@ with tempfile.TemporaryDirectory(prefix="rune-first-run-") as directory:
         assert drain_wait(child, master, 15, transcript) == 0
         os.close(master)
 
+    def walk(child, master, transcript, target):
+        """Moves down the card until the row that starts with target is highlighted."""
+        begin = len(transcript)
+        for _ in range(40):
+            if f"> {target}".encode() in transcript[begin:]:
+                return
+            mark = len(transcript)
+            os.write(master, b"\x1b[B")
+            wait_for(child, master, transcript, "\x1b[?25h", mark)
+        raise AssertionError(f"never reached {target}:\n" + transcript.decode(errors="replace"))
+
+    def choose_own_service(child, master, transcript, port):
+        """Chooses the row for a service of one's own and gives its address and key."""
+        wait_for(child, master, transcript, "connect a model provider to start")
+        walk(child, master, transcript, "more")
+        begin = len(transcript)
+        os.write(master, b"\r")
+        wait_for(child, master, transcript, "\x1b[?25h", begin)
+        walk(child, master, transcript, "chat_completions")
+        os.write(master, b"\r")
+        wait_for(child, master, transcript, "address of the service, as in https://host/v1")
+        url = f"http://127.0.0.1:{port}/v1"
+        os.write(master, url.encode())
+        wait_for(child, master, transcript, url)
+        os.write(master, b"\r")
+        wait_for(child, master, transcript, "paste your API key for chat_completions")
+        begin = len(transcript)
+        os.write(master, b"fixture-key")
+        wait_for(child, master, transcript, "(hidden, 11 characters)", begin)
+        begin = len(transcript)
+        os.write(master, b"\r")
+        return begin
+
     if scenario == "first":
         child, master, transcript = start()
         try:
-            wait_for(child, master, transcript, "esc leaves without changing anything.")
-            wait_for(child, master, transcript, "choose a provider")
-            time.sleep(0.2)
-            os.write(master, b"chat")
-            wait_for(child, master, transcript, "chat_completions")
-            time.sleep(0.2)
-            os.write(master, b"\r")
-            wait_for(child, master, transcript, "endpoint (as in https://host/v1)")
-            time.sleep(0.2)
-            os.write(master, f"http://127.0.0.1:{server.server_port}/v1\r".encode())
-            wait_for(child, master, transcript, "(hidden):")
-            begin = len(transcript)
-            os.write(master, b"fixture-key\r")
+            wait_for(child, master, transcript, "session ")
+            begin = choose_own_service(child, master, transcript, server.server_port)
             wait_for(child, master, transcript, "choose a model from chat_completions", begin)
-            assert b"fixture-key" not in transcript, "the key was echoed"
-            time.sleep(0.2)
+            assert b"fixture-key" not in transcript, "the key was drawn"
             os.write(master, b"\r")
-            wait_for(child, master, transcript, "with one short tool call", begin)
-            wait_for(child, master, transcript, "ok: first-fixture answered and called a tool", begin)
-            wait_for(child, master, transcript, "/ commands", begin)
+            wait_for(child, master, transcript, "this session uses first-fixture", begin)
             assert authorizations and authorizations[-1] == "Bearer fixture-key", authorizations
             begin = len(transcript)
             os.write(master, b"/status\r")
@@ -203,12 +206,10 @@ with tempfile.TemporaryDirectory(prefix="rune-first-run-") as directory:
     elif scenario == "ready":
         child, master, transcript = start()
         try:
-            wait_for(child, master, transcript, "press enter for the first one")
-            wait_for(child, master, transcript, "> ready       anthropic  ANTHROPIC_API_KEY is set")
+            wait_for(child, master, transcript, "> anthropic   ANTHROPIC_API_KEY is set")
             assert tunnels == [], tunnels
-            time.sleep(0.2)
             os.write(master, b"\r")
-            wait_for(child, master, transcript, "model     claude-sonnet-5-6")
+            wait_for(child, master, transcript, "this session uses claude-sonnet-5-6")
             wait_for(child, master, transcript, "the built-in default")
             wait_for(child, master, transcript, "/ commands")
             assert tunnels and tunnels[0] == "api.anthropic.com:443", tunnels
@@ -250,26 +251,15 @@ with tempfile.TemporaryDirectory(prefix="rune-first-run-") as directory:
         child, master, transcript = start()
         before = config_file.read_text()
         try:
-            wait_for(child, master, transcript, "choose a provider")
-            time.sleep(0.2)
-            os.write(master, b"chat")
-            wait_for(child, master, transcript, "chat_completions")
-            time.sleep(0.2)
-            os.write(master, b"\r")
-            wait_for(child, master, transcript, "endpoint (as in https://host/v1)")
-            time.sleep(0.2)
-            os.write(master, f"http://127.0.0.1:{port}/v1\r".encode())
-            wait_for(child, master, transcript, "(hidden):")
-            begin = len(transcript)
-            os.write(master, b"fixture-key\r")
+            begin = choose_own_service(child, master, transcript, port)
             wait_for(child, master, transcript, "chat_completions did not list its models", begin)
-            wait_for(child, master, transcript, "choose a provider", begin)
-            time.sleep(0.2)
+            wait_for(child, master, transcript, "up/down choose, enter connect", begin)
+            begin = len(transcript)
             os.write(master, b"\x1b")
-            assert drain_wait(child, master, 15, transcript) == 0
+            wait_for(child, master, transcript, "\x1b[?25h", begin)
+            quit(child, master, transcript)
             assert config_file.read_text() == before, "a failed connection was saved"
             assert not (root / "state" / "credentials.json").exists()
-            os.close(master)
         finally:
             if child.poll() is None:
                 child.kill()
@@ -278,13 +268,17 @@ with tempfile.TemporaryDirectory(prefix="rune-first-run-") as directory:
         child, master, transcript = start()
         before = config_file.read_text()
         try:
-            wait_for(child, master, transcript, "choose a provider")
-            time.sleep(0.2)
+            wait_for(child, master, transcript, "esc not now")
+            begin = len(transcript)
             os.write(master, b"\x1b")
-            assert drain_wait(child, master, 15, transcript) == 0
+            wait_for(child, master, transcript, "\x1b[?25h", begin)
+            # The session is still there, and leaves only when it is told to.
+            begin = len(transcript)
+            os.write(master, b"/status\r")
+            wait_for(child, master, transcript, "permissions", begin)
+            quit(child, master, transcript)
             assert config_file.read_text() == before, "esc changed the configuration"
             assert not (root / "state" / "credentials.json").exists()
-            os.close(master)
         finally:
             if child.poll() is None:
                 child.kill()

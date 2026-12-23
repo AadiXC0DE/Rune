@@ -3,7 +3,9 @@
 //! An artifact is only installed when its checksum matches a value supplied with
 //! it, so a tampered or truncated download is refused before it can replace
 //! anything. Replacement is staged beside the target and renamed over it, so the
-//! old binary is either wholly replaced or wholly kept, never half of each.
+//! old binary is either wholly replaced or wholly kept, never half of each. On
+//! Windows a running program is renamed out of the way for that, and deleted when
+//! Rune next starts.
 //! Each staging file has a unique name and is created exclusively, so an
 //! existing file or symlink cannot redirect the write.
 //!
@@ -283,14 +285,64 @@ pub fn install(target: &Utf8Path, artifact: &Artifact, expected: &str) -> Result
         return Err(err);
     }
 
-    std::fs::rename(&staged, target).map_err(|err| {
+    put_in_place(&staged, target).map_err(|err| {
         let _ = std::fs::remove_file(&staged);
         RuneError::new(
             ErrorCode::PermissionDenied,
             format!("`{target}` could not be replaced: {err}"),
         )
-        .with_hint("check that the directory is writable and the binary is not running")
+        .with_hint("check that the directory is writable")
     })
+}
+
+/// Most replaced programs kept beside the new one, while each still runs.
+const REPLACED_KEPT: u8 = 4;
+
+/// Where a program that Windows would not replace while it runs is moved to.
+fn replaced_paths(target: &Utf8Path) -> impl Iterator<Item = Utf8PathBuf> {
+    (1..=REPLACED_KEPT).map(move |number| format!("{target}.replaced-{number}").into())
+}
+
+/// Moves `staged` to `target`.
+///
+/// Windows neither writes over nor deletes the file of a running program, but
+/// lets it be renamed. So there the old program steps aside first, and comes
+/// back when the new one cannot take its place.
+fn put_in_place(staged: &Utf8Path, target: &Utf8Path) -> std::io::Result<()> {
+    let refused = match std::fs::rename(staged, target) {
+        Err(err) if cfg!(windows) => err,
+        done => return done,
+    };
+    let Some(aside) = step_aside(target) else {
+        return Err(refused);
+    };
+    std::fs::rename(staged, target).map_err(|err| match std::fs::rename(&aside, target) {
+        Ok(()) => err,
+        Err(_) => std::io::Error::new(
+            err.kind(),
+            format!("{err}; the old program is now {aside}, rename it back by hand"),
+        ),
+    })
+}
+
+/// Renames the program at `target` to a free name beside it, and returns that.
+fn step_aside(target: &Utf8Path) -> Option<Utf8PathBuf> {
+    if !std::fs::symlink_metadata(target).is_ok_and(|found| found.is_file()) {
+        return None;
+    }
+    // A name still taken by a running program refuses the rename.
+    replaced_paths(target).find(|aside| std::fs::rename(target, aside).is_ok())
+}
+
+/// Deletes the programs an upgrade replaced while they ran, except one that
+/// still runs, which a later start deletes. Windows only: nothing is left
+/// behind elsewhere.
+pub fn delete_replaced(target: &Utf8Path) {
+    if cfg!(windows) {
+        for path in replaced_paths(target) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 /// Creates an owned staging file beside the target, retrying name collisions.
@@ -357,19 +409,37 @@ fn set_executable(_file: &std::fs::File) -> Result<()> {
     Ok(())
 }
 
-/// Removes the binary at `target`.
+/// What became of a program that was to be removed.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Removal {
+    /// Nothing was there.
+    Absent,
+    /// It is gone.
+    Removed,
+    /// It runs no more from its place, but Windows keeps its file, renamed to
+    /// this, for as long as it runs.
+    Left(Utf8PathBuf),
+}
+
+/// Removes the binary at `target`, and what upgrades left beside it.
 ///
-/// Reports whether a file was there, so a caller can distinguish a removal from
-/// a path that was already empty.
-pub fn remove_binary(target: &Utf8Path) -> Result<bool> {
+/// Reports what was there and what is left, so a caller says what happened.
+pub fn remove_binary(target: &Utf8Path) -> Result<Removal> {
+    delete_replaced(target);
     match std::fs::remove_file(target) {
-        Ok(()) => Ok(true),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Ok(()) => Ok(Removal::Removed),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Removal::Absent),
+        Err(_)
+            if cfg!(windows)
+                && let Some(aside) = step_aside(target) =>
+        {
+            Ok(Removal::Left(aside))
+        }
         Err(err) => Err(RuneError::new(
             ErrorCode::PermissionDenied,
             format!("`{target}` could not be removed: {err}"),
         )
-        .with_hint("check that the directory is writable and the binary is not running")),
+        .with_hint("check that the directory is writable")),
     }
 }
 
@@ -430,6 +500,7 @@ pub fn check_removable_state(
         paths.usage_file(),
         paths.history_file(),
         paths.credentials_file(),
+        paths.plan_sign_in_file(),
         paths.logs_dir(),
         paths.models_cache_file(),
         paths.mcp_tools_dir(),
@@ -733,10 +804,21 @@ mod tests {
     fn removing_a_binary_reports_whether_one_was_there() {
         let (_dir, root) = artifact_dir();
         let target = root.join("rune");
-        assert!(!remove_binary(&target).expect("checked"));
+        assert_eq!(remove_binary(&target).expect("checked"), Removal::Absent);
         std::fs::write(&target, b"binary").expect("write");
-        assert!(remove_binary(&target).expect("removed"));
+        assert_eq!(remove_binary(&target).expect("removed"), Removal::Removed);
         assert!(!target.exists());
+    }
+
+    #[test]
+    fn a_program_that_cannot_be_replaced_is_back_in_its_place() {
+        let (_dir, root) = artifact_dir();
+        let target = root.join("rune");
+        std::fs::write(&target, b"old").expect("seeded");
+        // Nothing was staged, so neither rename can work.
+        assert!(put_in_place(&root.join("absent"), &target).is_err());
+        assert_eq!(std::fs::read(&target).expect("read"), b"old");
+        assert_eq!(std::fs::read_dir(&root).expect("entries").count(), 1);
     }
 
     #[test]

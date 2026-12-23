@@ -594,6 +594,8 @@ pub struct TerminalOutput;
 impl std::io::Write for TerminalOutput {
     #[cfg(unix)]
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        // Whoever puts the terminal back for good holds this lock from then on.
+        let _turn = std::io::stdout().lock();
         rustix::io::write(rustix::stdio::stdout(), buf).map_err(std::io::Error::from)
     }
 

@@ -18,7 +18,7 @@ mkdir -p "$results"
 failed=0
 for repository in "$@"; do
     name="$(basename "$repository")"
-    (cd "$repository" && rune --permission-mode auto ask --json --max-steps 40 --timeout 600 "$prompt") \
+    (cd "$repository" && rune --permission-mode auto ask --json --max-steps 40 --timeout 600 "$prompt" </dev/null) \
         > "$results/$name.json"
     status=$?
     echo "$name: exit $status"

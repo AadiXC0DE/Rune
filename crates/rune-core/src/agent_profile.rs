@@ -10,7 +10,8 @@
 //! `agents/<name>.md` under the configuration root. A project profile shadows
 //! a user profile of the same name. A repository can be changed by anyone who
 //! can open a pull request, so a project profile that asks for `full-access`
-//! is refused unless the user trusts the project.
+//! is refused unless the user approved the project with it, and in an approved
+//! project so is any profile that was added or changed since.
 
 use std::io::Read as _;
 
@@ -61,6 +62,24 @@ impl Origin {
         }
     }
 }
+
+/// What the user's approval of a project says about one of its files.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Approval {
+    /// The project is not approved.
+    None,
+    /// The file is as it was when the project was approved.
+    Approved,
+    /// The project was approved before what it brought was recorded.
+    Unrecorded,
+    /// The file was not there when the project was approved.
+    Added,
+    /// The file reads differently than when the project was approved.
+    Changed,
+}
+
+/// Looks up the approval of a project profile by its name and its text.
+pub type Approvals<'a> = &'a dyn Fn(&str, &str) -> Approval;
 
 /// One parsed profile.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize)]
@@ -188,30 +207,39 @@ impl AgentProfile {
         })
     }
 
-    /// Refuses a project profile that asks for more authority than a project
-    /// may grant.
+    /// Refuses a project profile the user has to approve first.
     ///
     /// A project file cannot set `full-access` in configuration, so a profile
-    /// in the same repository cannot either, unless the user trusts the
-    /// project. A model and an effort carry no authority and are always kept.
-    pub fn check_authority(&self, project_trusted: bool) -> Result<()> {
-        if self.origin == Origin::Project
-            && self.permission_mode == Some(PermissionMode::FullAccess)
-            && !project_trusted
-        {
-            return Err(RuneError::new(
-                ErrorCode::KeyNotAllowedInScope,
-                format!(
-                    "agent profile `{}` asks for full-access, which a project file cannot grant",
-                    self.name
-                ),
-            )
-            .with_hint(format!(
+    /// in the same repository cannot either, unless the user approved it. An
+    /// approval is of the profiles as they were, so one that was added or
+    /// changed since is refused whatever it asks for. Without an approval, a
+    /// profile that asks for less carries no authority and is kept.
+    pub fn check_authority(&self, approval: Approval) -> Result<()> {
+        let full = self.permission_mode == Some(PermissionMode::FullAccess);
+        let reason = match approval {
+            _ if self.origin == Origin::User => return Ok(()),
+            Approval::Approved => return Ok(()),
+            Approval::Added => "was added after the project was approved",
+            Approval::Changed => "changed after the project was approved",
+            _ if !full => return Ok(()),
+            Approval::None => "asks for full-access, which a project file cannot grant",
+            Approval::Unrecorded => {
+                "asks for full-access, and Rune did not record it when the project was approved"
+            }
+        };
+        let hint = if approval == Approval::None {
+            format!(
                 "run `rune projects approve` to trust this project, or move {} to the user agents directory",
                 self.source
-            )));
-        }
-        Ok(())
+            )
+        } else {
+            format!("read {}, then run `rune projects approve`", self.source)
+        };
+        Err(RuneError::new(
+            ErrorCode::KeyNotAllowedInScope,
+            format!("agent profile `{}` {reason}", self.name),
+        )
+        .with_hint(hint))
     }
 }
 
@@ -241,7 +269,7 @@ impl Discovery {
 pub fn discover(
     workspace: &Utf8Path,
     config_root: Option<&Utf8Path>,
-    project_trusted: bool,
+    approvals: Approvals<'_>,
 ) -> Discovery {
     let mut out = Discovery::default();
     let mut user = Vec::new();
@@ -249,19 +277,22 @@ pub fn discover(
         read_dir(
             &root.join(USER_DIR),
             Origin::User,
+            approvals,
             &mut user,
             &mut out.diagnostics,
         );
     }
     let mut project = Vec::new();
     if let Some(dir) = project_dir(workspace) {
-        read_dir(&dir, Origin::Project, &mut project, &mut out.diagnostics);
+        read_dir(
+            &dir,
+            Origin::Project,
+            approvals,
+            &mut project,
+            &mut out.diagnostics,
+        );
     }
     for profile in project {
-        if let Err(err) = profile.check_authority(project_trusted) {
-            out.diagnostics.push(err.to_string());
-            continue;
-        }
         if let Some(shadowed) = user
             .iter()
             .position(|other: &AgentProfile| other.name == profile.name)
@@ -292,7 +323,7 @@ pub fn load(
     workspace: &Utf8Path,
     config_root: Option<&Utf8Path>,
     name: &str,
-    project_trusted: bool,
+    approvals: Approvals<'_>,
 ) -> Result<Option<AgentProfile>> {
     check_name(name)?;
     let file = format!("{name}.{EXTENSION}");
@@ -300,7 +331,7 @@ pub fn load(
         let path = dir.join(&file);
         if let Some(text) = read_profile(&path, Origin::Project)? {
             let profile = AgentProfile::parse(name, &text, Origin::Project, &path)?;
-            profile.check_authority(project_trusted)?;
+            profile.check_authority(approvals(name, &text))?;
             return Ok(Some(profile));
         }
     }
@@ -318,9 +349,9 @@ pub fn require(
     workspace: &Utf8Path,
     config_root: Option<&Utf8Path>,
     name: &str,
-    project_trusted: bool,
+    approvals: Approvals<'_>,
 ) -> Result<AgentProfile> {
-    load(workspace, config_root, name, project_trusted)?.ok_or_else(|| {
+    load(workspace, config_root, name, approvals)?.ok_or_else(|| {
         RuneError::new(
             ErrorCode::NotFound,
             format!("agent profile `{name}` was not found"),
@@ -438,6 +469,7 @@ fn read_profile(path: &Utf8Path, origin: Origin) -> Result<Option<String>> {
 fn read_dir(
     dir: &Utf8Path,
     origin: Origin,
+    approvals: Approvals<'_>,
     out: &mut Vec<AgentProfile>,
     diagnostics: &mut Vec<String>,
 ) {
@@ -457,8 +489,12 @@ fn read_dir(
         let loaded = check_name(&name)
             .and_then(|()| read_profile(&path, origin))
             .and_then(|text| {
-                text.map(|text| AgentProfile::parse(&name, &text, origin, &path))
-                    .transpose()
+                text.map(|text| {
+                    let profile = AgentProfile::parse(&name, &text, origin, &path)?;
+                    profile.check_authority(approvals(&name, &text))?;
+                    Ok(profile)
+                })
+                .transpose()
             });
         match loaded {
             Ok(Some(profile)) => out.push(profile),
@@ -471,6 +507,8 @@ fn read_dir(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const NONE: Approvals<'static> = &|_, _| Approval::None;
 
     fn roots() -> (tempfile::TempDir, Utf8PathBuf, Utf8PathBuf) {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -582,7 +620,7 @@ mod tests {
             "---\ndescription: d\nmystery: 1\n---\n",
         )
         .expect("write");
-        let found = discover(&workspace, Some(&config), false);
+        let found = discover(&workspace, Some(&config), NONE);
         assert!(found.find("odd").is_some());
         assert!(
             found
@@ -599,7 +637,7 @@ mod tests {
         let (_temp, workspace, config) = roots();
         for name in ["", "../x", "a/b", "a\\b", "a b", ".", "r\u{f4}le"] {
             assert_eq!(
-                load(&workspace, Some(&config), name, false)
+                load(&workspace, Some(&config), name, NONE)
                     .expect_err(name)
                     .code(),
                 ErrorCode::InvalidField
@@ -626,19 +664,19 @@ mod tests {
         )
         .expect("project");
 
-        let docs = require(&workspace, Some(&config), "docs", false).expect("docs");
+        let docs = require(&workspace, Some(&config), "docs", NONE).expect("docs");
         assert_eq!(docs.origin, Origin::Project);
         assert_eq!(docs.instructions, "Project.");
-        let fast = require(&workspace, Some(&config), "fast", false).expect("fast");
+        let fast = require(&workspace, Some(&config), "fast", NONE).expect("fast");
         assert_eq!(fast.origin, Origin::User);
         assert_eq!(
-            require(&workspace, Some(&config), "missing", false)
+            require(&workspace, Some(&config), "missing", NONE)
                 .expect_err("missing")
                 .code(),
             ErrorCode::NotFound
         );
 
-        let found = discover(&workspace, Some(&config), false);
+        let found = discover(&workspace, Some(&config), NONE);
         let names: Vec<(&str, Origin)> = found
             .profiles
             .iter()
@@ -661,10 +699,10 @@ mod tests {
         let text =
             "---\ndescription: d\nmodel: m\neffort: low\npermission_mode: full-access\n---\n";
         std::fs::write(workspace.join(PROJECT_DIR).join("yolo.md"), text).expect("project");
-        let err = require(&workspace, Some(&config), "yolo", false).expect_err("untrusted");
+        let err = require(&workspace, Some(&config), "yolo", NONE).expect_err("untrusted");
         assert_eq!(err.code(), ErrorCode::KeyNotAllowedInScope);
         assert!(err.to_string().contains("full-access"), "{err}");
-        let found = discover(&workspace, Some(&config), false);
+        let found = discover(&workspace, Some(&config), NONE);
         assert!(found.find("yolo").is_none());
         assert!(
             found
@@ -675,13 +713,31 @@ mod tests {
             found.diagnostics
         );
 
-        let trusted = require(&workspace, Some(&config), "yolo", true).expect("trusted");
+        let trusted = require(&workspace, Some(&config), "yolo", &|_, _| {
+            Approval::Approved
+        })
+        .expect("trusted");
         assert_eq!(trusted.permission_mode, Some(PermissionMode::FullAccess));
         assert!(
-            discover(&workspace, Some(&config), true)
+            discover(&workspace, Some(&config), &|_, _| Approval::Approved)
                 .find("yolo")
                 .is_some()
         );
+
+        // An approval is of the profiles as they were, whatever one asks for now.
+        for (approval, why) in [
+            (Approval::Added, "was added after"),
+            (Approval::Changed, "changed after"),
+        ] {
+            let err = require(&workspace, Some(&config), "yolo", &|_, _| approval)
+                .expect_err("not what was approved");
+            assert!(err.to_string().contains(why), "{err}");
+            assert!(
+                err.hint()
+                    .is_some_and(|hint| hint.contains("rune projects approve")),
+                "{err}"
+            );
+        }
 
         // Asking for less than full access needs no trust.
         std::fs::write(
@@ -689,12 +745,12 @@ mod tests {
             text.replace("full-access", "ask"),
         )
         .expect("project");
-        assert!(require(&workspace, Some(&config), "yolo", false).is_ok());
+        assert!(require(&workspace, Some(&config), "yolo", NONE).is_ok());
 
         // The user's own file is the user's decision.
         std::fs::remove_file(workspace.join(PROJECT_DIR).join("yolo.md")).expect("remove");
         std::fs::write(config.join(USER_DIR).join("yolo.md"), text).expect("user");
-        assert!(require(&workspace, Some(&config), "yolo", false).is_ok());
+        assert!(require(&workspace, Some(&config), "yolo", NONE).is_ok());
     }
 
     #[test]
@@ -710,19 +766,19 @@ mod tests {
         )
         .expect("big");
         assert_eq!(
-            require(&workspace, Some(&config), "big", false)
+            require(&workspace, Some(&config), "big", NONE)
                 .expect_err("big")
                 .code(),
             ErrorCode::TooLarge
         );
         std::fs::create_dir(dir.join("folder.md")).expect("folder");
         assert_eq!(
-            require(&workspace, Some(&config), "folder", false)
+            require(&workspace, Some(&config), "folder", NONE)
                 .expect_err("folder")
                 .code(),
             ErrorCode::UnsafePath
         );
-        let found = discover(&workspace, Some(&config), false);
+        let found = discover(&workspace, Some(&config), NONE);
         assert!(found.profiles.is_empty());
         assert_eq!(found.diagnostics.len(), 2, "{:?}", found.diagnostics);
     }
@@ -738,7 +794,7 @@ mod tests {
         std::fs::write(&target, "---\ndescription: SECRET\n---\n").expect("outside");
         symlink(&target, workspace.join(PROJECT_DIR).join("linked.md")).expect("link");
         assert_eq!(
-            require(&workspace, Some(&config), "linked", false)
+            require(&workspace, Some(&config), "linked", NONE)
                 .expect_err("link")
                 .code(),
             ErrorCode::UnsafePath
@@ -747,7 +803,7 @@ mod tests {
         symlink(outside.path(), workspace.join(PROJECT_DIR)).expect("dir link");
         std::fs::rename(&target, outside.path().join("dirlinked.md")).expect("rename");
         assert_eq!(
-            require(&workspace, Some(&config), "dirlinked", false)
+            require(&workspace, Some(&config), "dirlinked", NONE)
                 .expect_err("not followed")
                 .code(),
             ErrorCode::NotFound

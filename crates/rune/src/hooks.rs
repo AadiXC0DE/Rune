@@ -47,6 +47,39 @@ pub fn run(
 /// The legacy variable a converted hook also receives, with its value.
 type Legacy = (&'static str, String);
 
+/// The exit status that refuses a call or a prompt, whatever `on_error` says.
+///
+/// A script that only checks something can answer without printing JSON.
+const BLOCK_STATUS: i32 = 2;
+
+/// Builds the refusal of a hook that exited with [`BLOCK_STATUS`], for the
+/// events a hook can refuse. The reason is the one in its JSON reply, else what
+/// it printed.
+fn refusal(hook: &Hook, process: &Process) -> Option<Value> {
+    let decision = match hook.event {
+        HookEvent::PreTool => "deny",
+        HookEvent::UserPrompt => "block",
+        _ => return None,
+    };
+    let printed = String::from_utf8_lossy(&process.stdout().since(0).bytes).into_owned();
+    let given = serde_json::from_str::<Value>(&printed)
+        .ok()
+        .and_then(|reply| Some(reply.get("reason")?.as_str()?.to_owned()));
+    let reason = given
+        .or_else(|| last_line(process.stderr()))
+        .or_else(|| last_line(process.stdout()))
+        .unwrap_or_else(|| format!("hook exited with status {BLOCK_STATUS}"));
+    Some(serde_json::json!({ "decision": decision, "reason": reason }))
+}
+
+/// Returns the last line a hook wrote, shortened to one a person reads.
+fn last_line(buffer: &rune_exec::session::Buffer) -> Option<String> {
+    const LONGEST: usize = 300;
+    let written = String::from_utf8_lossy(&buffer.since(0).bytes).into_owned();
+    let line = written.lines().rev().find(|line| !line.trim().is_empty())?;
+    Some(line.trim().chars().take(LONGEST).collect())
+}
+
 fn run_with(
     hook: &Hook,
     envelope: &Envelope<'_>,
@@ -126,11 +159,19 @@ fn run_with(
             .min(Duration::from_millis(250)),
     );
     check()?;
+    if exit.status() == Some(BLOCK_STATUS)
+        && let Some(reply) = refusal(hook, &process)
+    {
+        return Ok(Some(reply));
+    }
     if !exit.is_success() {
-        return Err(RuneError::new(
-            ErrorCode::PermissionDenied,
-            format!("hook {}", exit.describe()),
-        ));
+        let mut problem = format!("hook {}", exit.describe());
+        // What it wrote says why, which its exit status does not.
+        if let Some(said) = last_line(process.stderr()) {
+            problem.push_str(": ");
+            problem.push_str(&said);
+        }
+        return Err(RuneError::new(ErrorCode::PermissionDenied, problem));
     }
     // A hook converted from `post_tool_hook` only observes, as before.
     if hook.legacy && hook.event == HookEvent::PostTool {
@@ -218,11 +259,11 @@ impl ToolHooks<'_> {
                 ("RUNE_PRE_TOOL_CALL", old.to_string())
             });
             let reply = run_with(hook, &self.envelope, payload, legacy, &|| self.check()).and_then(
-                |reply| {
-                    let reply = reply.ok_or_else(|| {
-                        RuneError::new(ErrorCode::ProtocolViolation, "hook gave no decision")
-                    })?;
-                    Ok(serde_json::from_value::<PreToolReply>(reply)?)
+                // A hook with nothing to say has nothing against the call.
+                |reply| match reply {
+                    None => Ok(PreToolReply::Allow),
+                    Some(Value::Object(fields)) if fields.is_empty() => Ok(PreToolReply::Allow),
+                    Some(reply) => Ok(serde_json::from_value::<PreToolReply>(reply)?),
                 },
             );
             match reply {
@@ -433,10 +474,12 @@ impl EventHooks<'_> {
 
     /// Runs every `user_prompt` hook in order. The first block wins; context
     /// from every hook is kept, in configuration order. A hook may rewrite the
-    /// prompt, and each later hook is given the rewritten text.
+    /// prompt, and each later hook is given the rewritten text. A key in it is
+    /// masked, as it is for the model.
     pub fn user_prompt(&self, prompt: &str) -> PromptOutcome {
         let mut blocks = Vec::new();
-        let mut current = prompt.to_owned();
+        let prompt = rune_core::secrets::mask_typed(prompt);
+        let mut current = prompt.clone().into_owned();
         let mut rewritten_by: Option<String> = None;
         for hook in self.of(HookEvent::UserPrompt) {
             let mut payload = Map::new();
@@ -671,7 +714,36 @@ pub fn redact(text: &str, credential: &str) -> String {
     } else {
         text.replace(credential, "[redacted]")
     };
-    rune_net::redact::redact(&text)
+    // Among them the tokens of a sign-in, which are not the same all session.
+    let known = rune_net::redact::known_secrets("", &[]);
+    rune_net::redact::redact(&rune_net::redact::redact_credentials(&text, &known))
+}
+
+/// Whether a field of this lower-case name holds a secret.
+///
+/// `token` ends the name of one. Anywhere else it counts tokens, as in
+/// `max_tokens` and `input_tokens`, unless what it holds is text.
+fn names_a_secret(key: &str, value: &Value) -> bool {
+    fn holds_text(value: &Value) -> bool {
+        match value {
+            Value::String(_) => true,
+            Value::Array(values) => values.iter().any(holds_text),
+            _ => false,
+        }
+    }
+    [
+        "api_key",
+        "api-key",
+        "apikey",
+        "authorization",
+        "secret",
+        "credential",
+        "password",
+    ]
+    .iter()
+    .any(|name| key.contains(name))
+        || key.ends_with("token")
+        || (key.contains("token") && holds_text(value))
 }
 
 // Structured results can carry short secrets in nested fields. Redact those
@@ -681,19 +753,7 @@ fn redact_value(value: &mut Value, credential: &str) {
         Value::Object(fields) => {
             for (key, value) in fields {
                 let key = key.to_ascii_lowercase();
-                if [
-                    "api_key",
-                    "api-key",
-                    "apikey",
-                    "authorization",
-                    "token",
-                    "secret",
-                    "credential",
-                    "password",
-                ]
-                .iter()
-                .any(|name| key.contains(name))
-                {
+                if names_a_secret(&key, value) {
                     *value = Value::String("[redacted]".to_owned());
                 } else {
                     redact_value(value, credential);
@@ -1384,5 +1444,35 @@ mod tests {
             }
         }
         assert!(parsed > 500, "only {parsed} variants parsed as JSON");
+    }
+
+    #[test]
+    fn token_counts_reach_a_hook_and_tokens_do_not() {
+        let mut value = serde_json::json!({
+            "max_tokens": 4096,
+            "usage": {"input_tokens": 11, "output_tokens": 2, "total_tokens": null},
+            "tokens": {"cached": 5},
+            "token": "abc",
+            "accessToken": "abc",
+            "token_id": "abc",
+            "old_tokens": ["abc"],
+            "otp_token": 123_456,
+            "password": "abc",
+        });
+        redact_value(&mut value, "");
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "max_tokens": 4096,
+                "usage": {"input_tokens": 11, "output_tokens": 2, "total_tokens": null},
+                "tokens": {"cached": 5},
+                "token": "[redacted]",
+                "accessToken": "[redacted]",
+                "token_id": "[redacted]",
+                "old_tokens": "[redacted]",
+                "otp_token": "[redacted]",
+                "password": "[redacted]",
+            })
+        );
     }
 }

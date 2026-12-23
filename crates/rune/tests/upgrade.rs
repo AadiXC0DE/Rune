@@ -535,3 +535,136 @@ fn upgrade_check_reports_without_writing() {
     );
     assert_eq!(std::fs::read(&target).expect("kept"), b"original");
 }
+
+/// A copy of the program in a folder of its own, with the state it uses.
+#[cfg(windows)]
+struct Installed(tempfile::TempDir);
+
+#[cfg(windows)]
+impl Installed {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join("bin")).expect("folder");
+        let installed = Self(dir);
+        std::fs::copy(env!("CARGO_BIN_EXE_rune"), installed.program()).expect("a copy");
+        installed
+    }
+
+    fn program(&self) -> std::path::PathBuf {
+        self.0.path().join("bin").join(MEMBER)
+    }
+
+    /// The names in the program's folder.
+    fn files(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(self.0.path().join("bin"))
+            .expect("folder")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let root = self.0.path();
+        let mut command = Command::new(self.program());
+        command
+            .args(args)
+            .env("HOME", root)
+            .env("RUNE_HOME", root.join("state"))
+            .env("RUNE_CONFIG", root.join("config.toml"))
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("XDG_DATA_HOME", root.join("data"));
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command(args).output().expect("run the copy")
+    }
+
+    /// Upgrades the program from itself, without naming a target.
+    fn upgrade_to(&self, bytes: &[u8]) -> Output {
+        let source = self.0.path().join("release.artifact");
+        std::fs::write(&source, bytes).expect("write release");
+        self.run(&[
+            "upgrade",
+            "--from",
+            source.to_str().expect("UTF-8"),
+            "--checksum",
+            &checksum(bytes),
+        ])
+    }
+}
+
+/// The program with something after its end, which Windows does not read.
+#[cfg(windows)]
+fn next_version() -> Vec<u8> {
+    let mut bytes = std::fs::read(env!("CARGO_BIN_EXE_rune")).expect("program");
+    bytes.extend_from_slice(b"the next version");
+    bytes
+}
+
+#[test]
+#[cfg(windows)]
+fn a_running_program_upgrades_itself_and_a_later_start_deletes_the_old_one() {
+    let installed = Installed::new();
+    let next = next_version();
+    let output = installed.upgrade_to(&next);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(std::fs::read(installed.program()).expect("program"), next);
+    assert_eq!(installed.files(), ["rune.exe", "rune.exe.replaced-1"]);
+
+    let started = installed.run(&["limits"]);
+    assert!(started.status.success(), "{started:?}");
+    assert_eq!(installed.files(), ["rune.exe"]);
+}
+
+#[test]
+#[cfg(windows)]
+fn an_old_program_that_still_runs_is_kept_until_it_has_ended() {
+    let installed = Installed::new();
+    // An editor's server, which runs until its input ends.
+    let mut running = installed
+        .command(&["acp"])
+        .env("RUNE_PROVIDER", "chat_completions")
+        .env("RUNE_BASE_URL", "http://127.0.0.1:1/v1")
+        .env("RUNE_MODEL", "m")
+        .env("RUNE_API_KEY_ENV", "FIXTURE_KEY")
+        .env("FIXTURE_KEY", "k")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("a session");
+    for _ in 0..2 {
+        let output = installed.upgrade_to(&next_version());
+        assert!(output.status.success(), "{output:?}");
+    }
+    assert!(running.try_wait().expect("state").is_none(), "it ended");
+    let started = installed.run(&["limits"]);
+    assert!(started.status.success(), "{started:?}");
+    assert_eq!(installed.files(), ["rune.exe", "rune.exe.replaced-1"]);
+
+    drop(running.stdin.take());
+    running.wait().expect("ended");
+    installed.run(&["limits"]);
+    assert_eq!(installed.files(), ["rune.exe"]);
+}
+
+#[test]
+#[cfg(windows)]
+fn uninstall_takes_the_running_program_from_its_place_and_says_what_is_left() {
+    let installed = Installed::new();
+    let program = installed.program();
+    let output = installed.run(&["uninstall", "--target", program.to_str().expect("UTF-8")]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(!program.exists());
+    assert_eq!(installed.files(), ["rune.exe.replaced-1"]);
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(said.contains("rune.exe.replaced-1"), "{said}");
+    assert!(said.contains("delete that file"), "{said}");
+}

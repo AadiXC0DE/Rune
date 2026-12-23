@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
+use camino::Utf8Path;
 use rune_agent::history::History;
 use rune_core::error::{Result, RuneError};
 use rune_net::message::{ContentPart, ImageRef, Message};
@@ -21,6 +22,10 @@ pub(crate) const MAX_SESSION_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 #[derive(Default)]
 pub(crate) struct Prompt {
     pub text: String,
+    /// The part of the text the person wrote, without the files they attached.
+    pub typed: String,
+    /// Which parts are such files, and what the client calls each.
+    attached: Vec<(usize, String)>,
     parts: Vec<ContentPart>,
     data: BTreeMap<u64, Arc<str>>,
 }
@@ -45,13 +50,13 @@ impl Prompt {
                         RpcError::invalid_params(format!("`prompt[{index}].text` must be a string"))
                     })?;
                     prompt.push_text(text);
+                    append(&mut prompt.typed, text);
                 }
                 Some("resource") => {
-                    if let Some(text) = block
-                        .get("resource")
-                        .and_then(|resource| resource.get("text"))
-                        .and_then(Value::as_str)
-                    {
+                    let field = |name: &str| block.get("resource")?.get(name)?.as_str();
+                    if let Some(text) = field("text") {
+                        let name = field("uri").unwrap_or_default().to_owned();
+                        prompt.attached.push((prompt.parts.len(), name));
                         prompt.push_text(text);
                     }
                 }
@@ -135,19 +140,46 @@ impl Prompt {
                 )));
             }
             "[Image attached]".clone_into(&mut prompt.text);
+            if prompt.attached.is_empty() {
+                prompt.typed.clone_from(&prompt.text);
+            }
         }
         Ok(prompt)
     }
 
-    fn push_text(&mut self, text: &str) {
-        if !self.text.is_empty() {
-            self.text.push_str("\n\n");
+    /// Replaces the secrets of the attached files, before the prompt is sent,
+    /// recorded or shown. What the person typed is masked where it is recorded.
+    pub fn mask_attached(&mut self, workspace: &Utf8Path) {
+        for (index, name) in &self.attached {
+            if let Some(ContentPart::Text { text }) = self.parts.get_mut(*index) {
+                *text = rune_core::secrets::mask_attached(workspace, name, text);
+            }
         }
-        self.text.push_str(text);
+        let mut whole = String::new();
+        for part in &self.parts {
+            if let ContentPart::Text { text } = part {
+                append(&mut whole, text);
+            }
+        }
+        if !self.attached.is_empty() && !whole.trim().is_empty() {
+            self.text = whole;
+        }
+    }
+
+    fn push_text(&mut self, text: &str) {
+        append(&mut self.text, text);
         self.parts.push(ContentPart::Text {
             text: text.to_owned(),
         });
     }
+}
+
+/// Adds a block of a prompt to the text before it.
+fn append(whole: &mut String, text: &str) {
+    if !whole.is_empty() {
+        whole.push_str("\n\n");
+    }
+    whole.push_str(text);
 }
 
 /// The images a session's prompts attached, kept for the life of the session.
@@ -222,6 +254,33 @@ impl SessionImages {
             state.data.insert(image.id, Arc::clone(data));
         }
         Ok(parts)
+    }
+
+    /// Takes in an image a tool returned and gives the part that follows the
+    /// tool's result. The oldest images make room for it.
+    pub fn attach(&self, image: &rune_tools::contract::ToolImage) -> ContentPart {
+        let encoded = rune_tools::contract::base64_encode(&image.bytes);
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut held: usize = state.data.values().map(|data| data.len()).sum();
+        while held.saturating_add(encoded.len()) > MAX_SESSION_IMAGE_BYTES {
+            let Some((_, oldest)) = state.data.pop_first() else {
+                break;
+            };
+            held = held.saturating_sub(oldest.len());
+        }
+        state.issued = state.issued.saturating_add(1);
+        let id = state.issued;
+        state.data.insert(id, Arc::from(encoded));
+        ContentPart::Image {
+            image: ImageRef {
+                id,
+                media_type: image.media_type.to_owned(),
+                encoded_bytes: image.bytes.len() as u64,
+            },
+        }
     }
 
     /// Supplies the bytes of every image the request holds.

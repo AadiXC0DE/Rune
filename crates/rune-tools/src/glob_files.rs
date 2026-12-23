@@ -98,7 +98,8 @@ impl Tool for GlobFiles {
 
         let mut matches: Vec<String> = Vec::new();
         let mut total = 0_usize;
-        let mut walker = Walker::new(&search_root, limits.walk_files)?;
+        let mut walker =
+            Walker::new(&search_root, limits.walk_files)?.without_private(context.workspace());
 
         for entry in walker.by_ref() {
             if total.is_multiple_of(CANCEL_CHECK_INTERVAL) {

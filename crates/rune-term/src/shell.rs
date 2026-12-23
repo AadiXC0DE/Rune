@@ -223,6 +223,13 @@ pub trait InputSource {
     /// Returns the next line, or `None` at end of input.
     fn next_line(&mut self) -> Result<Option<String>>;
 
+    /// Returns the answer to a question that was just shown: the next line to
+    /// arrive. Lines put back were typed before it, so they answer nothing and
+    /// stay for [`Self::next_line`].
+    fn next_answer(&mut self) -> Result<Option<String>> {
+        self.next_line()
+    }
+
     /// Returns a line if one arrives within `timeout`, without waiting longer.
     ///
     /// A source that can only block reports `Nothing` after sleeping, so a
@@ -255,22 +262,30 @@ pub enum Polled {
 /// timeout while it does other work.
 ///
 /// Standard input cannot be read with a timeout, and an accessible session
-/// has to notice `/cancel` while a turn runs. The thread reads until the input
-/// ends; an ended input is remembered, so later reads report the end at once.
+/// has to notice `/cancel` while a turn runs. A line is read only once someone
+/// has asked for one: a read left waiting between two questions would take the
+/// answer to a question asked some other way, and would echo a key typed at a
+/// prompt that hides it. An ended input is remembered, so later reads report
+/// the end at once.
 #[derive(Debug)]
 pub struct LineChannel {
+    /// Asks the thread for one more line.
+    wanted: std::sync::mpsc::Sender<()>,
     lines: std::sync::mpsc::Receiver<std::io::Result<String>>,
+    /// Whether a line was asked for and has not arrived.
+    waiting: bool,
     /// Lines put back, read before anything newer.
     held: std::collections::VecDeque<String>,
     ended: bool,
 }
 
 impl LineChannel {
-    /// Starts reading `reader` on its own thread.
+    /// Starts a thread that reads `reader` a line at a time, as asked.
     pub fn spawn<R: BufRead + Send + 'static>(mut reader: R) -> Self {
         let (send, lines) = std::sync::mpsc::channel();
+        let (wanted, asked) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            loop {
+            while asked.recv().is_ok() {
                 let mut line = String::new();
                 match reader.read_line(&mut line) {
                     Ok(0) => break,
@@ -287,22 +302,40 @@ impl LineChannel {
             }
         });
         Self {
+            wanted,
             lines,
+            waiting: false,
             held: std::collections::VecDeque::new(),
             ended: false,
+        }
+    }
+
+    /// Asks for a line unless one is already on its way.
+    fn ask(&mut self) {
+        if !self.waiting {
+            // A thread that has ended is noticed by the receive that follows.
+            let _ = self.wanted.send(());
+            self.waiting = true;
         }
     }
 }
 
 impl InputSource for LineChannel {
     fn next_line(&mut self) -> Result<Option<String>> {
-        if let Some(line) = self.held.pop_front() {
-            return Ok(Some(line));
+        match self.held.pop_front() {
+            Some(line) => Ok(Some(line)),
+            None => self.next_answer(),
         }
+    }
+
+    fn next_answer(&mut self) -> Result<Option<String>> {
         if self.ended {
             return Ok(None);
         }
-        match self.lines.recv() {
+        self.ask();
+        let received = self.lines.recv();
+        self.waiting = false;
+        match received {
             Ok(Ok(line)) => Ok(Some(line)),
             Ok(Err(err)) => {
                 self.ended = true;
@@ -319,8 +352,12 @@ impl InputSource for LineChannel {
         if self.ended {
             return Ok(Polled::End);
         }
+        self.ask();
         match self.lines.recv_timeout(timeout) {
-            Ok(Ok(line)) => Ok(Polled::Line(line)),
+            Ok(Ok(line)) => {
+                self.waiting = false;
+                Ok(Polled::Line(line))
+            }
             Ok(Err(err)) => {
                 self.ended = true;
                 Err(err.into())
@@ -554,6 +591,31 @@ mod tests {
             channel.poll_line(Duration::from_secs(60)).expect("poll"),
             Polled::End
         );
+    }
+
+    /// Counts the reads made of it.
+    struct Counting(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl std::io::Read for Counting {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            buf[..2].copy_from_slice(b"x\n");
+            Ok(2)
+        }
+    }
+
+    #[test]
+    fn a_line_channel_reads_nothing_nobody_asked_for() {
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut channel = LineChannel::spawn(std::io::BufReader::new(Counting(
+            std::sync::Arc::clone(&reads),
+        )));
+        for expected in 1..=3 {
+            assert_eq!(channel.next_line().expect("read"), Some("x\n".to_owned()));
+            // The thread waits for the next request, so between two of them
+            // the input belongs to whoever else asks.
+            assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), expected);
+        }
     }
 
     #[test]

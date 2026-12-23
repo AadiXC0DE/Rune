@@ -52,7 +52,7 @@
     },
     "exit_code": 0,
     "error_code": null,
-    "final_output": "It cannot pass.",
+    "final_output": "Two explanations: the check ignores a.txt, or it always fails.\n\nIt cannot pass.",
     "requests": 5,
     "request_contains": [
       {

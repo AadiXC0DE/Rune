@@ -63,8 +63,9 @@ impl fmt::Display for Layer {
     }
 }
 
-/// Effective permission mode.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+/// Effective permission mode, from the one that allows least to the one that
+/// allows most.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionMode {
     /// Prompt before unresolved sensitive calls.
@@ -288,6 +289,9 @@ impl<'de> Deserialize<'de> for Provider {
 /// The preset for OpenAI's own endpoint, which speaks the Responses dialect.
 pub const OPENAI_PRESET: &str = "openai";
 
+/// The preset for the same endpoint paid by a ChatGPT plan.
+pub const CHATGPT_PRESET: &str = "chatgpt";
+
 impl Provider {
     /// Returns true when a provider has been connected.
     #[must_use]
@@ -298,7 +302,7 @@ impl Provider {
     /// Returns the wire dialect the provider speaks: `anthropic`,
     /// `responses`, `gemini` or `chat_completions`.
     ///
-    /// OpenAI's own preset speaks Responses, the only dialect in which its
+    /// OpenAI's own presets speak Responses, the only dialect in which its
     /// reasoning models keep their reasoning between tool calls. Every other
     /// named endpoint speaks Chat Completions, the format compatible servers
     /// share.
@@ -308,7 +312,7 @@ impl Provider {
             Self::Anthropic => "anthropic",
             Self::Responses => "responses",
             Self::Gemini => "gemini",
-            Self::Named(name) if name == OPENAI_PRESET => "responses",
+            Self::Named(name) if name == OPENAI_PRESET || name == CHATGPT_PRESET => "responses",
             _ => "chat_completions",
         }
     }
@@ -358,6 +362,10 @@ pub struct ProjectConfig {
     /// Limit overrides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<BTreeMap<String, Budget>>,
+    /// Hosts its commands need, as in the user's `network_hosts`. Only told to
+    /// the user: a repository cannot open the network for its own commands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_hosts: Option<Vec<String>>,
     /// Permission rules; `allow` rules apply only after the user approves them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission: Option<PermissionTable>,
@@ -750,9 +758,29 @@ pub struct UserConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell_network: Option<bool>,
 
+    /// The only hosts sandboxed commands may reach while `shell_network` is off: names, `*.` and a name, addresses, each with or without a port, and npm, cargo, pip and go for their registries. An empty list has every host asked about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_hosts: Option<Vec<String>>,
+
+    /// Which sandbox holds commands: auto (the system's own on macOS and Linux, none on Windows) or windows (the process container of a recent Windows 11; a command it cannot hold is refused).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<String>,
+
     /// Directories commands may write besides the workspace, replacing the default cache list; an empty list allows none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_cache_roots: Option<Vec<String>>,
+
+    /// Files and folders that are private besides the built-in list of credential locations: paths under ~, absolute, or in the project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_files: Option<Vec<String>>,
+
+    /// Whether secrets are replaced by a mark in what is sent to a model and in the session log. On by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask_secrets: Option<bool>,
+
+    /// Service sockets sandboxed commands on Linux may reach after all, such as /run/docker.sock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_expose: Option<Vec<String>>,
 
     /// Run commands without a sandbox when no sandbox backend works on this machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -986,6 +1014,10 @@ pub struct ProviderEntry {
     /// Headers added to every request to this provider, after the ones it requires.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub headers: Option<BTreeMap<String, String>>,
+    /// The private address the user agreed to reach over plain HTTP, where the
+    /// key and the code travel unencrypted. No other address is meant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plain_http: Option<String>,
 }
 
 /// The resolved settings of one provider.
@@ -997,6 +1029,8 @@ pub struct ProviderSettings {
     pub head_timeout_ms: Option<u64>,
     /// Headers added to every request, in name order.
     pub headers: Vec<(String, String)>,
+    /// The private address that may be reached over plain HTTP.
+    pub plain_http: Option<String>,
 }
 
 /// A diagnostic produced while loading configuration.
@@ -1103,8 +1137,21 @@ pub struct Settings {
     pub experiments: crate::experiment::Experiments,
     /// Whether sandboxed shell commands may use the network.
     pub shell_network: bool,
+    /// The hosts sandboxed commands may reach without it, when the user named
+    /// any, as written.
+    pub network_hosts: Option<Vec<String>>,
+    /// The hosts the project file asks for, which grants none.
+    pub project_network_hosts: Vec<String>,
+    /// Which sandbox holds commands, as the `sandbox` setting names it.
+    pub sandbox: String,
     /// The configured cache directory list, replacing the defaults when set.
     pub sandbox_cache_roots: Option<Vec<String>>,
+    /// The user's additions to the list of private files.
+    pub private_files: Vec<String>,
+    /// Whether secrets are replaced by a mark before they leave.
+    pub mask_secrets: bool,
+    /// Service sockets the sandbox leaves reachable.
+    pub sandbox_expose: Vec<String>,
     /// Input capacity the configured model accepts, when one is declared.
     ///
     /// Held here rather than looked up at the point it is needed, because the
@@ -1260,7 +1307,13 @@ impl Default for Settings {
             read_only_tools: Vec::new(),
             experiments: crate::experiment::Experiments::default(),
             shell_network: false,
+            network_hosts: None,
+            project_network_hosts: Vec::new(),
+            sandbox: "auto".to_owned(),
             sandbox_cache_roots: None,
+            private_files: Vec::new(),
+            mask_secrets: true,
+            sandbox_expose: Vec::new(),
             context_window: None,
             context_window_override: None,
             max_output_override: None,
@@ -1327,9 +1380,15 @@ impl Settings {
     /// Returns the prices declared for the selected model, when any are.
     #[must_use]
     pub fn model_prices(&self) -> Option<ModelPrices> {
+        self.prices_declared_for(&self.model)
+    }
+
+    /// Returns the prices declared for a model, when any are.
+    #[must_use]
+    pub fn prices_declared_for(&self, model: &str) -> Option<ModelPrices> {
         self.configured_models
             .values()
-            .filter(|entry| entry.id() == self.model)
+            .filter(|entry| entry.id() == model)
             .find_map(ModelEntry::prices)
     }
 
@@ -1474,6 +1533,13 @@ impl Settings {
                 .to_owned(),
             ),
             ("shell_network", self.shell_network.to_string()),
+            (
+                "network_hosts",
+                self.network_hosts
+                    .as_ref()
+                    .map_or_else(|| "off".to_owned(), |hosts| listed(hosts)),
+            ),
+            ("sandbox", self.sandbox.clone()),
             ("allow_unsandboxed", self.allow_unsandboxed.to_string()),
             (
                 "sandbox_cache_roots",
@@ -1481,6 +1547,9 @@ impl Settings {
                     .as_ref()
                     .map_or_else(|| "default".to_owned(), |roots| listed(roots)),
             ),
+            ("private_files", listed(&self.private_files)),
+            ("mask_secrets", self.mask_secrets.to_string()),
+            ("sandbox_expose", listed(&self.sandbox_expose)),
             (
                 "post_tool_hook",
                 self.post_tool_hook
@@ -1646,6 +1715,8 @@ pub struct EnvironmentOverrides {
     pub web_tools: Option<bool>,
     /// `RUNE_NETWORK`: whether sandboxed shell commands may use the network.
     pub network: Option<bool>,
+    /// `RUNE_SANDBOX`: which sandbox holds commands.
+    pub sandbox: Option<String>,
     /// `RUNE_ALLOW_UNSANDBOXED`: the environment form of `--allow-unsandboxed`.
     pub allow_unsandboxed: Option<bool>,
     /// `RUNE_TRACE`: the environment form of `--trace`.
@@ -1729,6 +1800,7 @@ impl EnvironmentOverrides {
             offline: boolean(&mut lookup, "RUNE_OFFLINE"),
             web_tools: boolean(&mut lookup, "RUNE_WEB_TOOLS"),
             network: boolean(&mut lookup, "RUNE_NETWORK"),
+            sandbox: lookup("RUNE_SANDBOX"),
             allow_unsandboxed: boolean(&mut lookup, "RUNE_ALLOW_UNSANDBOXED"),
             trace: lookup("RUNE_TRACE"),
             edit_tool: lookup("RUNE_EDIT_TOOL"),
@@ -1785,6 +1857,7 @@ pub const PROJECT_KEYS: &[&str] = &[
     "provider_order",
     "provider_strict",
     "limits",
+    "network_hosts",
     "permission",
 ];
 
@@ -1880,49 +1953,6 @@ pub const STATUSLINE_FIELDS: [&str; 14] = [
     "session",
 ];
 
-/// Profile-owned keys. Present in a project file, they are ignored and reported.
-const PROFILE_ONLY_KEYS: &[&str] = &[
-    "post_tool_hook",
-    "pre_tool_hook",
-    "hooks",
-    "provider",
-    "models",
-    "model",
-    "base_url",
-    "api_key_env",
-    "anonymous",
-    "permission_mode",
-    "effort",
-    "temperature",
-    "edit_tool",
-    "mcp_tools",
-    "mcp_servers",
-    "tools",
-    "fast_mode",
-    "theme",
-    "color",
-    "motion",
-    "reasoning",
-    "hyperlinks",
-    "notify",
-    "terminal_title",
-    "statusline",
-    "ascii",
-    "auto_upgrade",
-    "offline",
-    "collapse_tool_calls",
-    "banner",
-    "ambiguous_width",
-    "session_titles",
-    "checkpoints",
-    "additional_directories",
-    "review_model",
-    "compaction_model",
-    "cache_warming",
-    "model_catalog",
-    "vision_model",
-];
-
 /// Every `UserConfig` field name, in declaration order.
 pub const USER_KEYS: &[&str] = &[
     "pre_tool_hook",
@@ -1936,7 +1966,12 @@ pub const USER_KEYS: &[&str] = &[
     "mcp_servers",
     "tools",
     "shell_network",
+    "network_hosts",
+    "sandbox",
     "sandbox_cache_roots",
+    "private_files",
+    "mask_secrets",
+    "sandbox_expose",
     "allow_unsandboxed",
     "models",
     "providers",
@@ -1986,6 +2021,8 @@ pub const SCALAR_KEYS: &[&str] = &[
     "edit_tool",
     "mcp_tools",
     "shell_network",
+    "sandbox",
+    "mask_secrets",
     "allow_unsandboxed",
     "base_url",
     "api_key_env",
@@ -2051,12 +2088,14 @@ pub fn scalar_kind(key: &str) -> Option<ScalarKind> {
         | "session_titles"
         | "checkpoints"
         | "context"
+        | "mask_secrets"
         | "cache_warming"
         | "model_catalog"
         | "provider_strict" => ScalarKind::Boolean,
         "temperature" | "ambiguous_width" => ScalarKind::Number,
         "edit_tool" => ScalarKind::Choice(&["auto", "replace", "patch"]),
         "mcp_tools" => ScalarKind::Choice(&["auto", "eager", "deferred"]),
+        "sandbox" => ScalarKind::Choice(&["auto", "windows"]),
         "permission_mode" => ScalarKind::Choice(&["ask", "auto", "full_access"]),
         "effort" => ScalarKind::Choice(&[
             "auto", "none", "minimal", "low", "medium", "high", "xhigh", "max",
@@ -2221,12 +2260,32 @@ pub const SETTING_HELP: &[(&str, &str)] = &[
         "Let sandboxed shell commands use the network.",
     ),
     (
+        "network_hosts",
+        "The only hosts sandboxed shell commands may reach.",
+    ),
+    (
+        "sandbox",
+        "Which sandbox holds commands: auto, or windows for the Windows container.",
+    ),
+    (
         "allow_unsandboxed",
         "Run commands unsandboxed when no sandbox works on this machine.",
     ),
     (
         "sandbox_cache_roots",
         "Directories commands may write besides the workspace.",
+    ),
+    (
+        "private_files",
+        "Files and folders to treat like the credential locations.",
+    ),
+    (
+        "mask_secrets",
+        "Replace secrets by a mark before text goes to a model or a log.",
+    ),
+    (
+        "sandbox_expose",
+        "Service sockets sandboxed commands on Linux may reach.",
     ),
     (
         "post_tool_hook",
@@ -2626,11 +2685,17 @@ pub fn typo_distance(name: &str, known: &str) -> Option<usize> {
         .filter(|distance| *distance <= (known.chars().count() / 3).max(2))
 }
 
+/// Counts the insertions, deletions, substitutions and swaps of neighbouring
+/// characters that separate two names. A swap counts once, because it is one
+/// slip of the fingers.
 fn edit_distance(left: &str, right: &str) -> usize {
     let right: Vec<char> = right.chars().collect();
+    let mut before: Vec<usize> = Vec::new();
     let mut previous: Vec<usize> = (0..=right.len()).collect();
+    let mut last = None;
     for (i, a) in left.chars().enumerate() {
         let mut current = vec![i.saturating_add(1)];
+        let mut beside = None;
         for (j, b) in right.iter().enumerate() {
             let above = previous.get(j).copied().unwrap_or(usize::MAX);
             let left_cell = current.get(j).copied().unwrap_or(usize::MAX);
@@ -2641,9 +2706,19 @@ fn edit_distance(left: &str, right: &str) -> usize {
             let substitution = above.saturating_add(usize::from(a != *b));
             let insertion = left_cell.saturating_add(1);
             let deletion = diagonal.saturating_add(1);
-            current.push(substitution.min(insertion).min(deletion));
+            let swap = if last == Some(*b) && beside == Some(a) {
+                j.checked_sub(1)
+                    .and_then(|at| before.get(at))
+                    .map_or(usize::MAX, |cell| cell.saturating_add(1))
+            } else {
+                usize::MAX
+            };
+            current.push(substitution.min(insertion).min(deletion).min(swap));
+            beside = Some(*b);
         }
+        before = previous;
         previous = current;
+        last = Some(a);
     }
     previous.last().copied().unwrap_or(0)
 }
@@ -2711,7 +2786,7 @@ fn read_project(
     let mut diagnostics = Vec::new();
     if let Some(table) = value.as_table_mut() {
         for key in table.keys().cloned().collect::<Vec<_>>() {
-            if PROFILE_ONLY_KEYS.contains(&key.as_str()) {
+            if is_user_only(&key) {
                 table.remove(&key);
                 diagnostics.push(
                     Diagnostic::new(
@@ -2926,6 +3001,42 @@ fn apply_user(settings: &mut Settings, user: &UserConfig, layer: Layer) {
         settings.sandbox_cache_roots = Some(roots.clone());
         settings.sources.record("sandbox_cache_roots", layer);
     }
+    if let Some(sandbox) = &user.sandbox {
+        // Also the user's own choice: a repository cannot take its commands
+        // out of the sandbox.
+        settings.sandbox.clone_from(sandbox);
+        settings.sources.record("sandbox", layer);
+    }
+    if let Some(files) = &user.private_files {
+        settings.private_files.clear();
+        for file in files {
+            if file.contains(['*', '?']) || matches!(file.trim(), "" | "~" | "/" | ".") {
+                settings.diagnostics.push(
+                    Diagnostic::new(
+                        layer,
+                        ErrorCode::InvalidField,
+                        format!("private_files entry `{file}` was ignored"),
+                    )
+                    .with_key("private_files")
+                    .with_hint(
+                        "name one file or folder; for a pattern write a [[permission.rules]] entry",
+                    ),
+                );
+            } else {
+                settings.private_files.push(file.clone());
+            }
+        }
+        settings.sources.record("private_files", layer);
+    }
+    if let Some(mask) = user.mask_secrets {
+        // A repository cannot have its reader's secrets sent.
+        settings.mask_secrets = mask;
+        settings.sources.record("mask_secrets", layer);
+    }
+    if let Some(sockets) = &user.sandbox_expose {
+        settings.sandbox_expose.clone_from(sockets);
+        settings.sources.record("sandbox_expose", layer);
+    }
     if let Some(allow) = user.allow_unsandboxed {
         // A user choice for machines with no working backend; a project file
         // cannot make it.
@@ -2937,6 +3048,21 @@ fn apply_user(settings: &mut Settings, user: &UserConfig, layer: Layer) {
         // commands the network.
         settings.shell_network = network;
         settings.sources.record("shell_network", layer);
+    }
+    if let Some(hosts) = &user.network_hosts {
+        // The user's alone, like the switch above.
+        let mut usable = Vec::new();
+        for entry in hosts {
+            match crate::hosts::HostList::default().add(entry) {
+                Ok(()) => usable.push(entry.trim().to_owned()),
+                Err(reason) => settings.diagnostics.push(
+                    Diagnostic::new(layer, ErrorCode::InvalidField, reason)
+                        .with_key("network_hosts"),
+                ),
+            }
+        }
+        settings.network_hosts = Some(usable);
+        settings.sources.record("network_hosts", layer);
     }
     if let Some(provider) = &user.provider {
         settings.provider = provider.clone();
@@ -3227,6 +3353,13 @@ fn apply_providers(
                 .or_default()
                 .head_timeout_ms = Some(head);
         }
+        if let Some(address) = &entry.plain_http {
+            settings
+                .providers
+                .entry(name.clone())
+                .or_default()
+                .plain_http = Some(address.trim().to_ascii_lowercase());
+        }
         if let Some(headers) = &entry.headers {
             apply_provider_headers(settings, name, headers, layer);
         }
@@ -3316,6 +3449,10 @@ fn apply_project(settings: &mut Settings, project: &ProjectConfig, layer: Layer)
                 format!("project `sandbox`: `{other}` is not a value a repository may set"),
             )),
         }
+    }
+
+    if let Some(hosts) = &project.network_hosts {
+        settings.project_network_hosts.clone_from(hosts);
     }
 
     for (name, value) in [
@@ -3553,6 +3690,10 @@ fn apply_environment(settings: &mut Settings, env: &EnvironmentOverrides) {
     if let Some(network) = env.network {
         settings.shell_network = network;
         settings.sources.record("shell_network", layer);
+    }
+    if let Some(sandbox) = &env.sandbox {
+        settings.sandbox.clone_from(sandbox);
+        settings.sources.record("sandbox", layer);
     }
     if let Some(allow) = env.allow_unsandboxed {
         settings.allow_unsandboxed = allow;
@@ -3807,10 +3948,12 @@ pub const fn project_safe_keys() -> &'static [&'static str] {
     PROJECT_KEYS
 }
 
-/// Renders the profile-owned keys, for documentation consistency tests.
+/// Whether a key belongs to the user file alone. In a project file it is ignored
+/// and reported.
 #[must_use]
-pub const fn profile_only_keys() -> &'static [&'static str] {
-    PROFILE_ONLY_KEYS
+pub fn is_user_only(key: &str) -> bool {
+    // `model` is what the entry in `models` is called in other files.
+    key == "model" || (USER_KEYS.contains(&key) && !PROJECT_KEYS.contains(&key))
 }
 
 /// Serializes settings to the JSON shape used by `status --json`.
@@ -4894,6 +5037,24 @@ command_output_bytes = 65536
     }
 
     #[test]
+    fn the_sandbox_is_the_users_choice_and_not_the_projects() {
+        let dir = TempDir::new().expect("tempdir");
+        let project = write(&dir, ".rune.toml", "sandbox = \"windows\"\n");
+        let user = write(&dir, "config.toml", "sandbox = \"windows\"\n");
+        let settings = load(Some(&project), None, &empty_env());
+        assert_eq!(settings.sandbox, "auto");
+        let settings = load(None, Some(&user), &empty_env());
+        assert_eq!(settings.sandbox, "windows");
+        assert_eq!(settings.source_of("sandbox"), Layer::User);
+        let env = EnvironmentOverrides::from_lookup(|name| {
+            (name == "RUNE_SANDBOX").then(|| "auto".to_owned())
+        });
+        let settings = load(None, Some(&user), &env);
+        assert_eq!(settings.sandbox, "auto");
+        assert_eq!(settings.source_of("sandbox"), Layer::Environment);
+    }
+
+    #[test]
     fn allow_unsandboxed_reads_its_environment_variable() {
         let with = |value: &'static str| {
             load(
@@ -4950,6 +5111,42 @@ command_output_bytes = 65536
             !settings.diagnostics.is_empty(),
             "an invalid boolean is reported"
         );
+    }
+
+    #[test]
+    fn network_hosts_are_the_users_and_a_project_only_asks() {
+        let dir = TempDir::new().expect("tempdir");
+        assert_eq!(load(None, None, &empty_env()).network_hosts, None);
+        let project = write(
+            &dir,
+            "project.toml",
+            "network_hosts = [\"evil.example.com\"]\n",
+        );
+        let settings = load(Some(&project), None, &empty_env());
+        assert_eq!(settings.network_hosts, None);
+        assert_eq!(settings.project_network_hosts, ["evil.example.com"]);
+        assert!(
+            settings.diagnostics.is_empty(),
+            "{:?}",
+            settings.diagnostics
+        );
+
+        let user = write(
+            &dir,
+            "config.toml",
+            "network_hosts = [\"npm\", \" *.example.com \", \"https://a.test\"]\n",
+        );
+        let settings = load(Some(&project), Some(&user), &empty_env());
+        assert_eq!(
+            settings.network_hosts.as_deref(),
+            Some(["npm".to_owned(), "*.example.com".to_owned()].as_slice())
+        );
+        assert_eq!(settings.source_of("network_hosts"), Layer::User);
+        assert_eq!(settings.diagnostics.len(), 1, "a wrong entry is reported");
+        // A list without a usable entry is still a list, which allows nothing.
+        let user = write(&dir, "config.toml", "network_hosts = [\"a b\"]\n");
+        let settings = load(None, Some(&user), &empty_env());
+        assert_eq!(settings.network_hosts.as_deref(), Some([].as_slice()));
     }
 
     #[test]
@@ -5144,7 +5341,20 @@ max_agent_steps = 50
         assert_eq!(diagnostics[0].code, ErrorCode::KeyNotAllowedInScope);
         assert_eq!(diagnostics[0].key.as_deref(), Some("model"));
 
+        // So is every other setting the user file has and a project may not.
+        for key in USER_KEYS.iter().filter(|key| !PROJECT_KEYS.contains(key)) {
+            let project = write(&dir, ".rune.toml", &format!("{key} = true\n"));
+            let (_, diagnostics) = read_project(&project).expect("parse").expect("present");
+            assert_eq!(diagnostics.len(), 1, "{key}: {diagnostics:?}");
+            assert_eq!(
+                diagnostics[0].code,
+                ErrorCode::KeyNotAllowedInScope,
+                "{key}"
+            );
+        }
+
         // And the ignored key never reaches the settings.
+        let project = write(&dir, ".rune.toml", "model = \"sneaky\"\n");
         let settings = load(Some(&project), None, &empty_env());
         assert!(settings.model.is_empty());
         assert!(settings.has_diagnostics());
@@ -6143,10 +6353,7 @@ max_agent_steps = 50
     #[test]
     fn project_and_profile_key_sets_do_not_overlap() {
         for key in project_safe_keys() {
-            assert!(
-                !profile_only_keys().contains(key),
-                "`{key}` is in both sets"
-            );
+            assert!(!is_user_only(key), "`{key}` is in both sets");
         }
     }
 

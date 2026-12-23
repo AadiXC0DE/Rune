@@ -48,6 +48,9 @@ pub trait CommandExt {
 
 impl CommandExt for Command {
     fn isolated_env(&mut self) -> &mut Self {
+        // Not what the test runner happens to have: a pipe nobody writes to would
+        // be waited for. A test with input sets its own.
+        self.stdin(std::process::Stdio::null());
         // A debug build reads the release lookup's address from here, and an
         // address that is not http fails before any connection is attempted.
         self.env_clear()
@@ -57,6 +60,52 @@ impl CommandExt for Command {
 
     fn with_external_programs(&mut self) -> &mut Self {
         self.env("PATH", std::env::var_os("PATH").unwrap_or_default())
+    }
+}
+
+/// Types these lines to a session that reads whole lines, and returns what it
+/// printed once it ended. A line that is `y` or `n` answers an approval, so it is
+/// typed once the next one is shown.
+pub fn answered(mut child: std::process::Child, input: &str) -> std::process::Output {
+    use std::io::{BufRead as _, Read as _, Write as _};
+
+    let mut typed = child.stdin.take().expect("standard input");
+    let output = std::io::BufReader::new(child.stdout.take().expect("standard output"));
+    let mut errors = child.stderr.take().expect("standard error");
+    let (sender, lines) = std::sync::mpsc::channel();
+    let printed = std::thread::spawn(move || {
+        for line in output.split(b'\n').map_while(Result::ok) {
+            let _ = sender.send([line, vec![b'\n']].concat());
+        }
+    });
+    let failed = std::thread::spawn(move || {
+        let mut text = Vec::new();
+        let _ = errors.read_to_end(&mut text);
+        text
+    });
+    let mut stdout = Vec::new();
+    for line in input.split_inclusive('\n') {
+        if matches!(line.trim(), "y" | "n") {
+            loop {
+                let shown = lines
+                    .recv_timeout(std::time::Duration::from_secs(60))
+                    .expect("an approval to answer");
+                stdout.extend_from_slice(&shown);
+                if String::from_utf8_lossy(&shown).contains("type y to run once") {
+                    break;
+                }
+            }
+        }
+        typed.write_all(line.as_bytes()).expect("typed");
+        typed.flush().expect("typed");
+    }
+    drop(typed);
+    printed.join().expect("the output was read");
+    stdout.extend(lines.try_iter().flatten());
+    std::process::Output {
+        status: child.wait().expect("ended"),
+        stdout,
+        stderr: failed.join().expect("the errors were read"),
     }
 }
 

@@ -91,6 +91,8 @@ struct Client {
     tool_calls: Vec<Value>,
     /// The result to answer a host tool call with; none leaves it unanswered.
     tool_answer: Option<Value>,
+    /// A file the client writes when a host tool is called.
+    tool_writes: Option<std::path::PathBuf>,
 }
 
 impl Client {
@@ -107,6 +109,7 @@ impl Client {
             approval: Approval::Once,
             tool_calls: Vec::new(),
             tool_answer: Some(json!({"content": [{"type": "text", "text": "host says hi"}]})),
+            tool_writes: None,
         }
     }
 
@@ -172,6 +175,9 @@ impl Client {
         if frame.get("method").and_then(Value::as_str) == Some("_rune/tool/call") {
             self.tool_calls.push(frame.clone());
             let id = frame.get("id").cloned().expect("the request carries an id");
+            if let Some(path) = &self.tool_writes {
+                std::fs::write(path, "written by the client").expect("write");
+            }
             let result = self.tool_answer.clone()?;
             return Some(json!({"jsonrpc": "2.0", "id": id, "result": result}));
         }
@@ -514,12 +520,13 @@ fn advertised_images_reach_the_selected_model_in_every_acp_dialect() {
     for dialect in [
         Dialect::ChatCompletions,
         Dialect::Responses,
+        Dialect::ChatGpt,
         Dialect::Anthropic,
         Dialect::Gemini,
     ] {
         let script = match dialect {
             Dialect::ChatCompletions => Script::text("seen"),
-            Dialect::Responses => Script::Frames(vec![r#"{"type":"response.completed","response":{"status":"completed","output":[]}}"#.to_owned()]),
+            Dialect::Responses | Dialect::ChatGpt => Script::Frames(vec![r#"{"type":"response.completed","response":{"status":"completed","output":[]}}"#.to_owned()]),
             Dialect::Anthropic => Script::Frames(vec![
                 r#"{"type":"message_start","message":{"id":"msg","usage":{"input_tokens":10}}}"#.to_owned(),
                 r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}"#.to_owned(),
@@ -568,7 +575,7 @@ fn advertised_images_reach_the_selected_model_in_every_acp_dialect() {
             assert_eq!(body["model"], selected);
         }
         let messages = match dialect {
-            Dialect::Responses => &body["input"],
+            Dialect::Responses | Dialect::ChatGpt => &body["input"],
             Dialect::Gemini => &body["contents"],
             _ => &body["messages"],
         };
@@ -591,7 +598,7 @@ fn advertised_images_reach_the_selected_model_in_every_acp_dialect() {
                     content[index]["image_url"]["url"],
                     format!("data:image/gif;base64,{image}")
                 ),
-                Dialect::Responses => assert_eq!(
+                Dialect::Responses | Dialect::ChatGpt => assert_eq!(
                     content[index]["image_url"],
                     format!("data:image/gif;base64,{image}")
                 ),
@@ -802,6 +809,16 @@ fn malformed_image_blocks_reject_the_whole_prompt_before_provider_or_session_cha
     );
 }
 
+/// What the model is given for text an MCP server answered with.
+#[cfg(unix)]
+fn from_server(text: &str) -> String {
+    format!(
+        "{}
+{text}",
+        rune_tools::web::EXTERNAL_CONTENT
+    )
+}
+
 // The stdio MCP fixture is a shell script.
 #[cfg(unix)]
 #[test]
@@ -845,9 +862,14 @@ fn requested_stdio_mcp_is_advertised_callable_and_isolated_by_session() {
             "type": "object", "properties": {"who": {"type": "string"}}, "required": [],
         })
     );
-    assert!(body["messages"].as_array().expect("messages").iter().any(
-        |message| message["tool_call_id"] == "greeting" && message["content"] == "hello first"
-    ));
+    assert!(
+        body["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .any(|message| message["tool_call_id"] == "greeting"
+                && message["content"] == from_server("hello first"))
+    );
     assert_eq!(
         harness.client().approvals.len(),
         1,
@@ -896,7 +918,7 @@ fn requested_stdio_mcp_is_advertised_callable_and_isolated_by_session() {
             .expect("messages")
             .iter()
             .any(|message| message["tool_call_id"] == "other"
-                && message["content"] == "hello second")
+                && message["content"] == from_server("hello second"))
     );
     harness
         .client()
@@ -946,14 +968,15 @@ fn loaded_and_resumed_sessions_connect_the_requested_stdio_servers() {
         .client()
         .call(5, "session/prompt", &prompt(&session, "fail greeting"));
     let body = harness.mock.last_body().expect("provider request");
-    assert!(
-        body["messages"]
-            .as_array()
-            .expect("messages")
-            .iter()
-            .any(|message| message["tool_call_id"] == "failed"
-                && message["content"] == "fixture failure")
-    );
+    assert!(body["messages"].as_array().expect("messages").iter().any(
+        |message| message["tool_call_id"] == "failed"
+            && message["content"]
+                == format!(
+                    "error: the tool reported an error:
+{}",
+                    from_server("fixture failure")
+                )
+    ));
     assert!(
         harness
             .client()
@@ -979,9 +1002,14 @@ fn loaded_and_resumed_sessions_connect_the_requested_stdio_servers() {
         .client()
         .call(8, "session/prompt", &prompt(&session, "resumed greeting"));
     let body = harness.mock.last_body().expect("resumed provider request");
-    assert!(body["messages"].as_array().expect("messages").iter().any(
-        |message| message["tool_call_id"] == "resumed" && message["content"] == "hello resumed"
-    ));
+    assert!(
+        body["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .any(|message| message["tool_call_id"] == "resumed"
+                && message["content"] == from_server("hello resumed"))
+    );
 }
 
 // The stdio MCP fixture is a shell script.
@@ -1998,6 +2026,32 @@ fn a_host_tool_is_offered_called_and_answered_by_the_client() {
             .contains("host says hi"),
         "{finished:?}"
     );
+}
+
+#[test]
+fn files_a_tool_changed_are_asked_about_as_in_every_host() {
+    let mut harness = Harness::start(
+        vec![
+            Script::tool_call("h1", "close_ticket", "{}"),
+            Script::text("Closed it."),
+            Script::text("Nothing can check that."),
+        ],
+        PermissionMode::Ask,
+    );
+    let written = harness.root.path().join("workspace").join("ticket.txt");
+    let opened = open_with_tools(&mut harness, &host_tool_list());
+    let session = opened["result"]["sessionId"]
+        .as_str()
+        .expect("a session id")
+        .to_owned();
+    harness.client().tool_writes = Some(written);
+    harness
+        .client()
+        .request(3, "session/prompt", &prompt(&session, "close it"));
+    let answered = harness.client().response(3);
+    assert_eq!(answered["result"]["stopReason"], "end_turn", "{answered}");
+    let last = harness.mock.last_body().expect("request").to_string();
+    assert!(last.contains("nothing has run since the last"), "{last}");
 }
 
 #[test]

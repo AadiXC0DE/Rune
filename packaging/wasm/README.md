@@ -4,7 +4,7 @@ Rune's turn loop, compiled to WebAssembly, in a browser tab or in Node. The
 loop, the file tools, the permission rules and the provider dialects are the
 code the native binary runs; this package gives them an in-memory workspace,
 sends model requests through a `fetch` you pass, and offers your own tools
-beside the built-in ones. The module is about 2.2 MiB.
+beside the built-in ones. The module is about 2.6 MiB.
 
 ```js
 import { createAgent } from '@rune-sh/web';

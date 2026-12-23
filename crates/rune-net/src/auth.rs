@@ -271,6 +271,9 @@ pub fn default_variables(provider: &str) -> &'static [&'static str] {
         "mistral" => &["MISTRAL_API_KEY"],
         "openrouter" => &["OPENROUTER_API_KEY"],
         "vercel" | "ai-gateway" => &["AI_GATEWAY_API_KEY"],
+        // Web search services, whose keys are kept with the providers'.
+        "brave" => &["BRAVE_API_KEY"],
+        "tavily" => &["TAVILY_API_KEY"],
         _ => &[],
     }
 }
@@ -490,7 +493,7 @@ pub fn missing_credential_error(provider: &str, configured_variable: Option<&str
 
     RuneError::new(
         ErrorCode::AuthenticationRequired,
-        format!("no credential found for provider `{provider}`"),
+        format!("no API key found for provider `{provider}`"),
     )
     .with_hint(format!(
         "checked {}; run `rune connect {provider}` to store one",

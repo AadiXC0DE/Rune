@@ -162,9 +162,19 @@ pub struct Endpoint {
     pub headers: Vec<(String, String)>,
     /// Whether outbound requests are refused, except to a loopback host.
     pub offline: bool,
+    /// The private address the user agreed to reach over plain HTTP, when they
+    /// did. See [`validate_url_agreed`].
+    pub plain_http: Option<String>,
     /// Where each request and its response are recorded, when tracing is on.
     pub trace: Option<std::sync::Arc<TraceSink>>,
+    /// Asked for the credential before each request, for one that runs out and
+    /// is replaced while the endpoint is in use. `credential` is then only the
+    /// first of them.
+    pub renewed: Option<CurrentCredential>,
 }
+
+/// Returns the credential to use now.
+pub type CurrentCredential = std::sync::Arc<dyn Fn() -> Result<String> + Send + Sync>;
 
 impl fmt::Debug for Endpoint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -188,7 +198,9 @@ impl fmt::Debug for Endpoint {
                     .collect::<Vec<_>>(),
             )
             .field("offline", &self.offline)
+            .field("plain_http", &self.plain_http)
             .field("trace", &if self.trace.is_some() { "on" } else { "off" })
+            .field("renewed", &self.renewed.is_some())
             .finish()
     }
 }
@@ -196,7 +208,14 @@ impl fmt::Debug for Endpoint {
 impl Endpoint {
     /// Builds an explicitly anonymous loopback endpoint without a credential.
     pub fn anonymous(base_url: impl Into<String>) -> Result<Self> {
-        let endpoint = Self::new(base_url, "").with_auth(AuthStyle::Anonymous);
+        Self::anonymous_agreed(base_url, None)
+    }
+
+    /// Builds an anonymous endpoint that may also be the private address the
+    /// user agreed to reach over plain HTTP.
+    pub fn anonymous_agreed(base_url: impl Into<String>, plain_http: Option<&str>) -> Result<Self> {
+        let mut endpoint = Self::new(base_url, "").with_auth(AuthStyle::Anonymous);
+        endpoint.plain_http = plain_http.map(str::to_owned);
         endpoint.validate()?;
         Ok(endpoint)
     }
@@ -210,7 +229,9 @@ impl Endpoint {
             auth: AuthStyle::Bearer,
             headers: Vec::new(),
             offline: false,
+            plain_http: None,
             trace: None,
+            renewed: None,
         }
     }
 
@@ -248,11 +269,11 @@ impl Endpoint {
     pub fn validate(&self) -> Result<()> {
         use rune_core::error::RuneError;
 
-        validate_url(&self.base_url)?;
+        validate_url_agreed(&self.base_url, self.plain_http.as_deref())?;
         if self.auth == AuthStyle::Anonymous {
-            let lower = self.base_url.trim().to_ascii_lowercase();
-            let rest = lower.split_once("://").map_or("", |(_, rest)| rest);
-            if !is_loopback_host(host_of(rest)) {
+            let agreed =
+                self.plain_http.is_some() && self.plain_http == private_http_host(&self.base_url);
+            if !is_loopback_url(&self.base_url) && !agreed {
                 return Err(RuneError::invalid_field(
                     "anonymous",
                     "anonymous endpoints must use a loopback host",
@@ -276,7 +297,14 @@ impl Endpoint {
             })?;
             Ok(request)
         } else {
-            Ok(request.with_header(self.auth.header(), self.auth.value(&self.credential)))
+            let value = match &self.renewed {
+                Some(current) => {
+                    let credential = current().map_err(NetError::from_rune_error)?;
+                    self.auth.value(&credential)
+                }
+                None => self.auth.value(&self.credential),
+            };
+            Ok(request.with_header(self.auth.header(), value))
         }
     }
 
@@ -293,6 +321,13 @@ impl Endpoint {
 /// thing a local server provides. The authority must contain a host. Control
 /// characters are refused even at the boundaries, before trimming whitespace.
 pub fn validate_url(url: &str) -> Result<()> {
+    validate_url_agreed(url, None)
+}
+
+/// [`validate_url`], also accepting plain HTTP to the private address `agreed`,
+/// which the user allowed for this connection knowing that nothing sent there
+/// is encrypted.
+pub fn validate_url_agreed(url: &str, agreed: Option<&str>) -> Result<()> {
     use rune_core::error::{ErrorCode, RuneError};
 
     if url.chars().any(char::is_control) {
@@ -318,14 +353,26 @@ pub fn validate_url(url: &str) -> Result<()> {
     let rest = if let Some(rest) = lower.strip_prefix("https://") {
         rest
     } else if let Some(rest) = lower.strip_prefix("http://") {
-        if !is_loopback_host(host_of(rest)) {
+        let private = private_http_host(trimmed);
+        if private.is_some() && private.as_deref() == agreed {
+            rest
+        } else if let Some(host) = private {
             return Err(RuneError::invalid_field(
                 "base_url",
-                "plain HTTP is only accepted for a loopback address",
+                format!("plain HTTP to {host} would send your key and your code unencrypted"),
+            )
+            .with_hint(
+                "use an https:// URL, or accept that for this connection with `rune connect NAME --url URL --plain-http`",
+            ));
+        } else if is_loopback_host(host_of(rest)) {
+            rest
+        } else {
+            return Err(RuneError::invalid_field(
+                "base_url",
+                "plain HTTP is only accepted for a loopback address, or for a private one such as 192.168.1.20 when you agree",
             )
             .with_hint("use an https:// URL, or a local endpoint"));
         }
-        rest
     } else {
         return Err(RuneError::invalid_field(
             "base_url",
@@ -381,6 +428,36 @@ pub(crate) fn is_loopback_host(host: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "::1")
 }
 
+/// Returns the address a plain HTTP URL names when it is one on a private
+/// network: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 or fc00::/7.
+///
+/// Only a written address counts. A name can stand for a private address now
+/// and a public one at the next request. Link-local and shared provider
+/// addresses do not count: other people's machines answer there too.
+#[must_use]
+pub fn private_http_host(url: &str) -> Option<String> {
+    let lower = url.trim().to_ascii_lowercase();
+    let host = host_of(lower.strip_prefix("http://")?);
+    is_private_host(host).then(|| host.to_owned())
+}
+
+fn is_private_host(host: &str) -> bool {
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(address)) => address.is_private(),
+        Ok(std::net::IpAddr::V6(address)) => address.is_unique_local(),
+        Err(_) => false,
+    }
+}
+
+/// Returns true when a URL names this machine or an address on a private
+/// network, where a model server is one the user runs.
+#[must_use]
+pub fn is_own_network_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    let host = host_of(lower.split_once("://").map_or("", |(_, rest)| rest));
+    is_loopback_host(host) || is_private_host(host)
+}
+
 /// Returns true when a URL names a loopback host.
 ///
 /// Offline mode still reaches a model server on this machine, so the offline
@@ -401,8 +478,12 @@ pub struct StreamOutcome {
     pub usage: crate::stream::Usage,
     /// Provider state to store with the assistant message.
     pub replay: Option<String>,
+    /// The `dialect:model` that answered, once whoever asked has noted it.
+    pub origin: Option<String>,
     /// Normalized stop reason.
     pub finish: Option<crate::stream::FinishReason>,
+    /// What the provider named as the reason, when it declined on policy grounds.
+    pub refusal: Option<String>,
     /// Whether this is what arrived before the stream was cut.
     pub interrupted: bool,
 }
@@ -586,6 +667,11 @@ fn with_bounds<Any>(
     }
     if let Some(head_timeout) = request.head_timeout {
         config = config.timeout_recv_response(Some(head_timeout));
+    }
+    // A proxy would be handed what the user agreed to send across their own
+    // network and no further.
+    if private_http_host(&request.url).is_some() {
+        config = config.proxy(None);
     }
     if !request.follow_redirects {
         // No redirect is followed, and the redirect response is returned.
@@ -791,6 +877,7 @@ pub fn stream_completion_encoded(
         FetchRequest::post(url, encoded.into_bytes())
             .with_head_timeout(Some(timeouts.head))
             .with_timeout(timeouts.total)
+            .with_redirects(false)
             .with_header("content-type", "application/json")
             .with_header("accept", "text/event-stream"),
     )?;
@@ -803,19 +890,22 @@ pub fn stream_completion_encoded(
         .map(|(name, value)| (name.to_owned(), value))
         .chain(endpoint.headers.iter().cloned())
     {
+        // A process can hold several conversations, and each goes by its own name.
+        let value = match &plan.conversation {
+            Some(name) if value == crate::providers::conversation_id() => name.clone(),
+            _ => value,
+        };
         request = request.with_header(name, value);
     }
 
     let mut trace = begin_trace(endpoint, &request);
     let started = Instant::now();
-    #[cfg(not(target_family = "wasm"))]
-    let response = interrupt::send_cancellable(client, request, cancel)?;
-    #[cfg(target_family = "wasm")]
-    let response = client.send(request)?;
+    let response = send(client, request, cancel)?;
     if let Some(entry) = trace.as_mut() {
         entry.status(response.status);
     }
     check_request_timeout(started, timeouts.total)?;
+    refuse_redirect(response.status)?;
 
     if response.status >= 400 {
         // The finer `retry-after-ms` wins when both are sent.
@@ -841,6 +931,14 @@ pub fn stream_completion_encoded(
         check_request_timeout(started, timeouts.total)?;
         let sanitized = redact::redact(&text);
         let mut error = NetError::classify_status(response.status, &sanitized);
+        let retry_after = retry_after.or_else(|| {
+            let limited = matches!(
+                error.kind(),
+                FailureKind::RateLimited | FailureKind::QuotaExceeded | FailureKind::PlanInactive
+            );
+            let body = limited.then(|| serde_json::from_str(&text).ok())??;
+            crate::error::reset_in(&body, now_timestamp())
+        });
         if error.hint().is_none() {
             error = error.with_hint(format!(
                 "provider `{}` rejected the request",
@@ -855,6 +953,9 @@ pub fn stream_completion_encoded(
         if let Some(verdict) = should_retry {
             error = error.with_should_retry(verdict);
         }
+        if provider.reasoning_source() == crate::chatgpt::NAME {
+            error = crate::chatgpt::explained(error, &text);
+        }
         return Err(error);
     }
 
@@ -868,6 +969,23 @@ pub fn stream_completion_encoded(
         observe,
         trace,
     )
+}
+
+/// Sends a request that `cancel` can interrupt while its answer is awaited.
+pub(crate) fn send(
+    client: &dyn Fetch,
+    request: FetchRequest,
+    cancel: &dyn Fn() -> bool,
+) -> NetResult<crate::fetch::FetchResponse> {
+    #[cfg(not(target_family = "wasm"))]
+    return interrupt::send_cancellable(client, request, cancel);
+    #[cfg(target_family = "wasm")]
+    {
+        if cancel() {
+            return Err(cancelled());
+        }
+        client.send(request)
+    }
 }
 
 /// Records a request about to be sent, when the endpoint is traced.
@@ -1050,13 +1168,37 @@ fn fetch_over(
     timeout: Duration,
     follow_redirects: bool,
 ) -> NetResult<Fetched> {
-    let response = client.send(
+    send_for_tool(
+        client,
         FetchRequest::get(url)
             .with_header("user-agent", TOOL_USER_AGENT)
             .with_header("accept", accept)
             .with_timeout(Some(timeout))
             .with_redirects(follow_redirects),
-    )?;
+    )
+}
+
+/// Sends one request to a service's API for a tool and holds the answer,
+/// whatever its status.
+///
+/// The request names this program and never follows a redirect: it may carry a
+/// key in a header, which belongs to the address it was made for and no other.
+#[cfg(not(target_family = "wasm"))]
+pub fn call_service(request: FetchRequest) -> NetResult<Fetched> {
+    validate_url(&request.url)
+        .map_err(|err| NetError::new(FailureKind::InvalidRequest, err.message().to_owned()))?;
+    send_for_tool(
+        &UreqFetch::new(),
+        request
+            .with_header("user-agent", TOOL_USER_AGENT)
+            .with_redirects(false),
+    )
+}
+
+/// Performs one bounded request and holds its body.
+#[cfg(not(target_family = "wasm"))]
+fn send_for_tool(client: &dyn Fetch, request: FetchRequest) -> NetResult<Fetched> {
+    let response = client.send(request)?;
 
     let mut body = Vec::new();
     // One byte past the bound, so an oversized body is refused rather than
@@ -1080,30 +1222,21 @@ fn fetch_over(
     })
 }
 
-/// Searches the web through an HTML results endpoint.
+/// Asks an HTML results endpoint for a query.
 ///
-/// Returns the page rather than parsed results, because parsing belongs with the
-/// tool that defines what a result is. What lives here is the request, so this
-/// module remains the only place that opens a connection.
+/// Returns the answer as it came, status included, rather than parsed results:
+/// what a result is, and which answers are a refusal, belongs with the tool.
+/// What lives here is the request, so this module remains the only place that
+/// opens a connection.
 #[cfg(not(target_family = "wasm"))]
-pub fn search_html(query: &str, endpoint: &str, timeout: Duration) -> NetResult<String> {
+pub fn search_html(query: &str, endpoint: &str, timeout: Duration) -> NetResult<Fetched> {
     let escaped = percent_encode_query(query);
     let separator = if endpoint.contains('?') { '&' } else { '?' };
-    let url = format!("{endpoint}{separator}q={escaped}");
-    let fetched = fetch_url(
-        &url,
+    fetch_url(
+        &format!("{endpoint}{separator}q={escaped}"),
         "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
         timeout,
-    )?;
-    if fetched.status >= 400 {
-        return Err(NetError::new(
-            FailureKind::Network,
-            format!("the search endpoint returned HTTP {}", fetched.status),
-        )
-        .with_status(fetched.status)
-        .with_hint("the endpoint may be rate limiting or refusing this client"));
-    }
-    Ok(String::from_utf8_lossy(&fetched.body).into_owned())
+    )
 }
 
 /// Escapes a query for a URL.
@@ -1252,6 +1385,24 @@ fn next_page(listing: &serde_json::Value) -> Option<String> {
     text("nextPageToken").map(|token| format!("pageToken={}", percent_encode_query(token)))
 }
 
+/// Refuses an answer that sends the request on.
+///
+/// A redirect is followed with the headers of the request, and for several
+/// providers the key is in one that nothing takes off on the way. It was given for
+/// the configured address, so it goes to no other.
+fn refuse_redirect(status: u16) -> NetResult<()> {
+    if !(300..400).contains(&status) {
+        return Ok(());
+    }
+    Err(NetError::new(
+        FailureKind::InvalidRequest,
+        format!("the endpoint answered HTTP {status} and sends requests on to another address"),
+    )
+    .with_hint(
+        "Rune does not send a key on; set base_url to the address the provider names in its documentation",
+    ))
+}
+
 /// Fetches one page of a model listing.
 fn list_page(
     client: &dyn Fetch,
@@ -1261,7 +1412,9 @@ fn list_page(
     timeout: Duration,
 ) -> NetResult<String> {
     let mut request = endpoint.authenticate(
-        FetchRequest::get(endpoint.url_for(path)).with_header("accept", "application/json"),
+        FetchRequest::get(endpoint.url_for(path))
+            .with_redirects(false)
+            .with_header("accept", "application/json"),
     )?;
     for (name, value) in provider
         .extra_headers()
@@ -1277,6 +1430,7 @@ fn list_page(
     let request = request.with_timeout(Some(timeout));
     let trace = begin_trace(endpoint, &request);
     let response = client.send(request)?;
+    refuse_redirect(response.status)?;
 
     let text = read_bounded_text(response.body, MAX_LISTING_BYTES);
     if let Some(mut entry) = trace {
@@ -1285,12 +1439,17 @@ fn list_page(
         entry.finish();
     }
     if response.status >= 400 {
-        return Err(
-            NetError::classify_status(response.status, &redact::redact(&text)).with_hint(format!(
+        let mut error = NetError::classify_status(response.status, &redact::redact(&text));
+        if error.hint().is_none() {
+            error = error.with_hint(format!(
                 "provider `{}` refused to list its models",
                 provider.name()
-            )),
-        );
+            ));
+        }
+        if provider.reasoning_source() == crate::chatgpt::NAME {
+            error = crate::chatgpt::explained(error, &text);
+        }
+        return Err(error);
     }
     Ok(text)
 }
@@ -1633,7 +1792,9 @@ impl<'a> StreamState<'a> {
             events,
             usage: self.reducer.usage(),
             replay: self.reducer.replay(),
+            origin: None,
             finish: None,
+            refusal: None,
             interrupted: false,
         };
         err.with_partial(partial)
@@ -1671,6 +1832,7 @@ impl<'a> StreamState<'a> {
         self.outcome.finish = Some(self.reducer.finish().map_err(NetError::from)?);
         self.outcome.usage = self.reducer.usage();
         self.outcome.replay = self.reducer.replay();
+        self.outcome.refusal = self.reducer.refusal();
         Ok(std::mem::take(&mut self.outcome))
     }
 }
@@ -2930,6 +3092,35 @@ mod tests {
         );
     }
 
+    /// A key in a header of its own is not taken off by whatever follows a
+    /// redirect, so none is followed.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_key_is_not_sent_on_to_where_an_endpoint_points() {
+        let (target, hits) = counting_endpoint();
+        for status in [301, 302, 307, 308] {
+            let base = answering_endpoint(format!(
+                "HTTP/1.1 {status} Moved\r\nlocation: {target}/v1/models\r\n\
+                 content-length: 0\r\nconnection: close\r\n\r\n"
+            ));
+            let endpoint = Endpoint::new(base, "a-secret-key");
+            let error = list_models(
+                &UreqFetch::new(),
+                &endpoint,
+                &crate::anthropic::Anthropic,
+                Duration::from_secs(5),
+            )
+            .expect_err("not followed");
+            assert!(error.message().contains(&status.to_string()), "{error}");
+            assert!(
+                error.hint().is_some_and(|hint| hint.contains("base_url")),
+                "{error:?}"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
     #[cfg(not(target_family = "wasm"))]
     #[derive(Debug)]
     struct ChangingResolver {
@@ -3298,6 +3489,55 @@ mod tests {
         ] {
             validate_url(url).unwrap_or_else(|err| panic!("rejected {url}: {err}"));
         }
+    }
+
+    #[test]
+    fn plain_http_needs_a_private_address_and_the_user_s_agreement_to_it() {
+        for (url, host) in [
+            ("http://192.168.1.20:11434/v1", "192.168.1.20"),
+            ("HTTP://10.0.0.7/v1", "10.0.0.7"),
+            ("http://172.31.255.1", "172.31.255.1"),
+            ("http://[fd12:3456::1]:8000/v1", "fd12:3456::1"),
+        ] {
+            let refused = validate_url(url).expect_err(url);
+            assert!(refused.message().contains("unencrypted"), "{refused}");
+            assert!(
+                refused
+                    .hint()
+                    .is_some_and(|hint| hint.contains("--plain-http")),
+                "{refused}"
+            );
+            validate_url_agreed(url, Some(host)).expect(url);
+            validate_url_agreed(url, Some("192.168.9.9")).expect_err("another address");
+            Endpoint::anonymous(url).expect_err("not agreed");
+            Endpoint::anonymous_agreed(url, Some(host)).expect(url);
+        }
+        // Agreement changes nothing for an address anyone else could answer at.
+        for (url, host) in [
+            ("http://example.com/v1", "example.com"),
+            ("http://8.8.8.8/v1", "8.8.8.8"),
+            ("http://172.32.0.1/v1", "172.32.0.1"),
+            ("http://100.64.0.1/v1", "100.64.0.1"),
+            ("http://169.254.169.254/v1", "169.254.169.254"),
+            ("http://0.0.0.0/v1", "0.0.0.0"),
+            ("http://homeserver.local/v1", "homeserver.local"),
+            (
+                "http://192.168.1.20.example.com/v1",
+                "192.168.1.20.example.com",
+            ),
+            ("http://192.168.1.20.example.com/v1", "192.168.1.20"),
+            ("http://192.168.1.20@example.com/v1", "192.168.1.20"),
+            ("http://example.com/192.168.1.20", "192.168.1.20"),
+            ("http://[::ffff:192.168.1.20]/v1", "::ffff:192.168.1.20"),
+            ("http://[fe80::1]/v1", "fe80::1"),
+            ("http://[2001:db8::1]/v1", "2001:db8::1"),
+        ] {
+            validate_url_agreed(url, Some(host)).expect_err(url);
+            Endpoint::anonymous_agreed(url, Some(host)).expect_err(url);
+        }
+        // Without encryption between, an anonymous server elsewhere stays out.
+        Endpoint::anonymous_agreed("https://192.168.1.20/v1", Some("192.168.1.20"))
+            .expect_err("a secure private address takes no consent");
     }
 
     #[test]

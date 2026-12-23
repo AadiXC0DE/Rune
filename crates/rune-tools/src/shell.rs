@@ -7,6 +7,7 @@
 //! `timeout_ms` has its group killed at that deadline, whether or not a call is
 //! still waiting on it.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -22,11 +23,14 @@ use crate::contract::{
     Activity, BackgroundTask, CheckRun, ExecutionContext, Tool, ToolOutput,
     validate_closed_arguments,
 };
+use crate::hosts::tell_refused;
 use crate::workspace::{
     FileLimits, bool_arg, head_and_tail_split, resolve, string_arg, truncate_to_bytes, usize_arg,
 };
 use rune_exec::command::Exit;
-use rune_exec::session::{Input, Leftovers, POLL_INTERVAL, Process, SpawnOptions, Streams};
+use rune_exec::session::{
+    Input, Leftovers, POLL_INTERVAL, Position, Process, SpawnOptions, Streams,
+};
 use sha2::{Digest as _, Sha256};
 
 /// Yield window a `run` uses when none is requested.
@@ -285,10 +289,10 @@ struct Session {
     id: String,
     command: String,
     process: Process,
-    seen: Mutex<(usize, usize)>,
+    seen: Mutex<Position>,
     input: Input,
-    /// Whether the sandbox kept this command off the network.
-    network_denied: bool,
+    /// What the sandbox kept this command from.
+    held: Held,
     /// The deadline the command was given, in milliseconds.
     timeout_ms: Option<u64>,
     /// Interactions in a row that sent nothing and saw no new output.
@@ -310,10 +314,10 @@ impl Session {
     }
 
     /// Retained output bytes the model has not read yet. Standard error shares
-    /// the standard output stream, whose position is the first of `seen`.
+    /// the standard output stream.
     fn unread(&self) -> usize {
-        let read = lock(&self.seen).0;
-        self.process.stdout().totals().0.saturating_sub(read)
+        let unseen = self.process.stdout().unseen(*lock(&self.seen));
+        unseen.head.len().saturating_add(unseen.newest.len())
     }
 }
 
@@ -323,9 +327,9 @@ impl Session {
         id: String,
         command: String,
         process: Process,
-        seen: (usize, usize),
+        seen: Position,
         input: Input,
-        network_denied: bool,
+        held: Held,
     ) -> Self {
         let _ = lock(&COMMANDS).insert(id.clone(), command.clone());
         Self {
@@ -334,7 +338,7 @@ impl Session {
             process,
             seen: Mutex::new(seen),
             input,
-            network_denied,
+            held,
             timeout_ms: None,
             idle_polls: AtomicU32::new(0),
             started: Instant::now(),
@@ -504,7 +508,20 @@ impl Shell {
 
         // The start happens outside the map lock, because a command that runs
         // for its whole yield window would otherwise hold every other call up.
-        let (process, network_denied) = start(&command, cwd.as_deref(), cap, context, input)?;
+        if bool_arg(arguments, OUTSIDE_SANDBOX)?.unwrap_or(false) && !context.outside_sandbox {
+            return Err(RuneError::new(
+                ErrorCode::PermissionDenied,
+                "running outside the sandbox needs the user's own answer",
+            ));
+        }
+        // The answer was about this command. Input would run others.
+        if context.outside_sandbox && input != Input::Closed {
+            return Err(RuneError::invalid_field(
+                "interactive",
+                "a command outside the sandbox takes no input",
+            ));
+        }
+        let (process, held) = start(&command, cwd.as_deref(), cap, context, input)?;
         if let Some(timeout) = timeout {
             process
                 .kill_after(Duration::from_millis(timeout))
@@ -515,6 +532,16 @@ impl Shell {
             && err.code() == ErrorCode::Cancelled
         {
             process.terminate(true);
+            process.drain_output(DRAIN_WINDOW);
+            let (text, _, _) = observe(
+                &process,
+                &command,
+                STOPPED,
+                &mut Position::default(),
+                cap,
+                None,
+            );
+            return Err(stopped(text));
         }
         if let Some(exit) = waited? {
             process.drain_output(DRAIN_WINDOW);
@@ -528,10 +555,11 @@ impl Shell {
                 &process,
                 &command,
                 &state,
-                &mut (0, 0),
+                &mut Position::default(),
                 cap,
                 Some(&self.runs),
             );
+            tell_refused(&mut text, exit.is_success(), &process, context);
             self.keep_leftovers(Leftover::Run(process), &mut text);
             if !exit.is_success()
                 && let Some(note) = dialect_note(rune_exec::command::shell().1, &text)
@@ -541,7 +569,7 @@ impl Shell {
             if null_note {
                 push_line(&mut text, NULL_REDIRECT_NOTE);
             }
-            let mut output = finish(text, exit, network_denied);
+            let mut output = finish(text, exit, held);
             output.full_text = full_text;
             output.check = check.map(|check| with_exit(check, exit));
             return Ok(output);
@@ -556,12 +584,12 @@ impl Shell {
             seconds(u64::try_from(window.as_millis()).unwrap_or(u64::MAX)),
             ended_by(process.id())
         );
-        let mut seen = (0, 0);
+        let mut seen = Position::default();
         let (mut text, _, _) = observe(&process, &command, &state, &mut seen, cap, None);
         if null_note {
             push_line(&mut text, NULL_REDIRECT_NOTE);
         }
-        let mut session = Session::new(id.clone(), command, process, seen, input, network_denied);
+        let mut session = Session::new(id.clone(), command, process, seen, input, held);
         session.timeout_ms = timeout;
         session.owner = context.owner().map(Arc::from);
         let session = Arc::new(session);
@@ -613,7 +641,7 @@ impl Shell {
         // answers straight away satisfies the wait rather than being waited on
         // for the whole window.
         let baseline = produced(&session.process);
-        let unread = lock(&session.seen).0;
+        let unread = *lock(&session.seen);
         let mut matched = None;
         let interaction = (|| {
             if let Some((rows, cols)) = dimensions {
@@ -671,6 +699,23 @@ impl Shell {
                 session.process.terminate(true);
                 let _ = lock(&self.state).sessions.remove(&id);
             }
+            if err.code() == ErrorCode::Cancelled {
+                let state = if session.process.is_running() {
+                    format!("session {id} is still running")
+                } else {
+                    STOPPED.to_owned()
+                };
+                let mut seen = lock(&session.seen);
+                let (text, _, _) = observe(
+                    &session.process,
+                    &session.command,
+                    &state,
+                    &mut seen,
+                    cap,
+                    None,
+                );
+                return Err(stopped(text));
+            }
             return Err(err);
         }
         let ended = session.process.exit();
@@ -722,7 +767,8 @@ impl Shell {
             let _ = lock(&self.state).sessions.remove(&id);
             self.keep_leftovers(Leftover::Session(Arc::clone(&held)), &mut text);
             let exit = session.judged_exit(exit);
-            let mut output = finish(text, exit, session.network_denied);
+            tell_refused(&mut text, exit.is_success(), &session.process, context);
+            let mut output = finish(text, exit, session.held);
             output.check = check.map(|check| with_exit(check, exit));
             return Ok(output);
         }
@@ -848,6 +894,23 @@ impl Tool for Shell {
             .is_some_and(|session| session.visible_to(context.owner()))
     }
 
+    fn owns_process(&self, process: u32, context: &ExecutionContext) -> bool {
+        let state = lock(&self.state);
+        state
+            .sessions
+            .values()
+            .filter(|session| session.visible_to(context.owner()))
+            .any(|session| session.process.owns(process))
+            || state.leftovers.iter().any(|leftover| {
+                // A command that finished in its call has no owner on record.
+                let own = match leftover {
+                    Leftover::Run(_) => context.owner().is_none(),
+                    Leftover::Session(session) => session.visible_to(context.owner()),
+                };
+                own && leftover.process().owns(process)
+            })
+    }
+
     fn background_tail(&self, id: &str, lines: usize) -> Option<String> {
         let session = lock(&self.state).sessions.get(id).cloned()?;
         let tail = session
@@ -890,7 +953,7 @@ impl Tool for Shell {
     }
 
     fn input_schema(&self) -> serde_json::Value {
-        serde_json::json!({
+        let mut schema = serde_json::json!({
             "type": "object",
             "properties": {
                 "action": {
@@ -899,29 +962,25 @@ impl Tool for Shell {
                 },
                 "command": {
                     "type": "string",
-                    "description": "Required by `run`.",
+                    "description": "For `run`.",
                 },
                 "cwd": {
                     "type": "string",
-                    "description": "Defaults to the workspace root.",
+                    "description": "Default: workspace root.",
                 },
                 "interactive": {
                     "type": "boolean",
-                    "description": "Keep standard input open.",
+                    "description": "Keep stdin open.",
                 },
                 "pty": {
                     "type": "boolean",
-                    "description": "Linux only: run under a terminal.",
+                    "description": "Run in a terminal; Linux only.",
                 },
                 "rows": {
                     "type": "integer",
-                    "minimum": 1,
-                    "maximum": 65535,
                 },
                 "cols": {
                     "type": "integer",
-                    "minimum": 1,
-                    "maximum": 65535,
                 },
                 "session_id": {
                     "type": "string",
@@ -929,19 +988,17 @@ impl Tool for Shell {
                 },
                 "chars": {
                     "type": "string",
-                    "description": "Input to send, newline included.",
+                    "description": "Input, newline included.",
                 },
                 "yield_time_ms": {
                     "type": "integer",
-                    "minimum": 0,
                     "maximum": MAX_YIELD_MS,
                     "description": "Wait before returning.",
                 },
                 "timeout_ms": {
                     "type": "integer",
-                    "minimum": 1,
                     "maximum": MAX_TIMEOUT_MS,
-                    "description": "Kill the command after this long.",
+                    "description": "Kill it after this long.",
                 },
                 "wait_for": {
                     "type": "string",
@@ -950,7 +1007,7 @@ impl Tool for Shell {
                 "until": {
                     "type": "string",
                     "enum": ["output", "exit"],
-                    "description": "`exit`: wait for the command to end, not for new output.",
+                    "description": "`exit`: wait until it ends.",
                 },
                 "force": {
                     "type": "boolean",
@@ -959,7 +1016,15 @@ impl Tool for Shell {
             },
             "required": ["action"],
             "additionalProperties": false,
-        })
+        });
+        // Offered only where there is a sandbox the user can let one command out of.
+        if rune_exec::sandbox::windows_container_chosen() {
+            schema["properties"][OUTSIDE_SANDBOX] = serde_json::json!({
+                "type": "boolean",
+                "description": "Ask the user to run this one command outside the sandbox.",
+            });
+        }
+        schema
     }
 
     fn activity(&self) -> Activity {
@@ -1103,12 +1168,93 @@ pub fn sandbox_policy(context: &ExecutionContext) -> rune_exec::SandboxPolicy {
         (context.external_access || context.network) && !context.offline,
     )
     .with_cache_roots(context.cache_roots.clone())
+    .with_read_roots(context.read_roots.clone())
+}
+
+/// The sandbox that would hold a `run` call with these arguments: it confines
+/// the command's writes, has no network for it, not even hosts the user named,
+/// and hides every credential.
+///
+/// `None` when any of that is not confirmed for this very command, by building
+/// what would be started. Whoever relies on the answer runs the command in a
+/// context that does not allow it without a sandbox, so that a sandbox that
+/// fails by then refuses the command instead of leaving it out.
+#[must_use]
+pub fn holding_sandbox(
+    arguments: &serde_json::Value,
+    context: &ExecutionContext,
+) -> Option<&'static str> {
+    held_by(&*rune_exec::detect(), arguments, context)
+}
+
+/// [`holding_sandbox`] for a given backend.
+fn held_by(
+    backend: &dyn rune_exec::Sandbox,
+    arguments: &serde_json::Value,
+    context: &ExecutionContext,
+) -> Option<&'static str> {
+    let policy = sandbox_policy(context);
+    if !context.sandboxed
+        || context.outside_sandbox
+        || policy.network
+        || context.holds_to_hosts()
+        || !backend.support().is_full()
+        || !policy.hides_every_credential()
+    {
+        return None;
+    }
+    let command = string_arg(arguments, "command").ok().flatten()?;
+    let cwd = match string_arg(arguments, "cwd").ok()? {
+        Some(raw) => resolve(context, raw).ok()?.path,
+        None => context.workspace.clone(),
+    };
+    let input = if bool_arg(arguments, "pty").ok()?.unwrap_or(false) {
+        Input::Pty { rows: 24, cols: 80 }
+    } else {
+        Input::Closed
+    };
+    let environment =
+        rune_exec::command_environment(&context.environment, matches!(input, Input::Pty { .. }));
+    let prepared = rune_exec::command::prepare_shell(command, &cwd, None, environment).ok()?;
+    let strict = context.fork().with_allow_unsandboxed(false);
+    let wrapped = confined(&prepared, &policy, &strict, input, backend).ok()?;
+    (wrapped.argv != prepared.argv).then(|| backend.name())
 }
 
 /// Added once to a failed command's output when the sandbox kept it off the
 /// network and its output looks like a failed connection.
 pub const NETWORK_NOTICE: &str =
     "[commands in this run have no network access; the user can allow it with --network]";
+
+/// The argument that asks to run a command outside the Windows container.
+pub const OUTSIDE_SANDBOX: &str = "outside_sandbox";
+
+/// Added to a failed command's output when the Windows container may be why.
+pub const CONTAINER_NOTICE: &str = "[this command ran in the Windows sandbox, which hides and refuses \
+     files outside the project, junctions and hard links; if it needs one of these, run it \
+     again with outside_sandbox: true, and the user is asked]";
+
+/// What a refusal by the Windows container prints, in the same tools.
+const CONTAINER_REFUSALS: &[&str] = &[
+    "is denied",
+    "permission denied",
+    "operation not permitted",
+    "eperm",
+    "eacces",
+    "winerror 5]",
+    // PowerShell and bash, about a path they may not look at.
+    "cannot find path",
+    ": is a directory",
+];
+
+/// What the sandbox kept a command from.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Held {
+    /// It has no network.
+    network_denied: bool,
+    /// It runs in the Windows container.
+    contained: bool,
+}
 
 /// What a failed connection prints, in the tools agents run most.
 const NETWORK_FAILURES: &[&str] = &[
@@ -1119,7 +1265,18 @@ const NETWORK_FAILURES: &[&str] = &[
     "eai_again",
     "network is unreachable",
     "failed to connect",
+    // PowerShell.
+    "unable to connect to the remote server",
+    "remote name could not be resolved",
 ];
+
+/// Whether output reads like that of a failed connection.
+pub(crate) fn looks_disconnected(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    NETWORK_FAILURES
+        .iter()
+        .any(|failure| lower.contains(failure))
+}
 
 /// Returns the command to run, wrapped by `backend` unless the context says no
 /// sandbox applies.
@@ -1134,7 +1291,7 @@ fn confined(
     input: Input,
     backend: &dyn rune_exec::Sandbox,
 ) -> Result<rune_exec::PreparedCommand> {
-    if !context.sandboxed {
+    if !context.sandboxed || context.outside_sandbox {
         return Ok(prepared.clone());
     }
     if matches!(input, Input::Pty { .. }) {
@@ -1156,7 +1313,7 @@ fn start(
     cap: usize,
     context: &ExecutionContext,
     input: Input,
-) -> Result<(Process, bool)> {
+) -> Result<(Process, Held)> {
     let workspace = cwd.unwrap_or(&context.workspace);
     // The shell tool exists to run shell commands, so its input always goes to a
     // shell: routing a bare word to direct argv would break builtins such as
@@ -1179,6 +1336,10 @@ fn start(
         },
     )
     .map_err(|err| {
+        // A refusal by the sandbox says what to do about it.
+        if err.code() == ErrorCode::Unsupported {
+            return err;
+        }
         let hint = match cwd {
             Some(cwd) => format!("the command starts in `{cwd}`"),
             None => String::from("the command starts in the workspace root"),
@@ -1192,16 +1353,28 @@ fn start(
 ///
 /// Every command a tool runs goes through here, so a command tool is confined
 /// by the same sandbox and sees the same environment as a shell command.
-/// Returns the process and whether the sandbox keeps it off the network.
+/// Returns the process and what the sandbox keeps it from.
 pub(crate) fn spawn(
     prepared: &rune_exec::PreparedCommand,
     cap: usize,
     context: &ExecutionContext,
     input: Input,
     options: SpawnOptions,
-) -> Result<(Process, bool)> {
+) -> Result<(Process, Held)> {
     let workspace = &prepared.cwd;
-    let policy = sandbox_policy(context);
+    let mut policy = sandbox_policy(context);
+    let mut environment = Cow::Borrowed(&prepared.environment);
+    let gate = match &context.hosts {
+        Some(hosts)
+            if context.sandboxed && !context.outside_sandbox && context.holds_to_hosts() =>
+        {
+            let gate = hosts.gate()?;
+            gate.way().name_in(environment.to_mut());
+            policy = policy.with_gate(gate.way().clone());
+            Some(gate)
+        }
+        _ => None,
+    };
     // Reaching outside the workspace and skipping the sandbox are different
     // questions, so the second is read from its own field rather than borrowed
     // from the first. A context that is not unconfined still goes through the
@@ -1210,7 +1383,11 @@ pub(crate) fn spawn(
     let wrapped = confined(prepared, &policy, context, input, &*backend)?;
     // Only a command the sandbox actually confines without network can blame
     // a failed connection on it; the unsandboxed fallback had network.
-    let network_denied = context.sandboxed && !policy.network && backend.support().is_full();
+    let confined = context.sandboxed && !context.outside_sandbox && backend.holds_commands();
+    let held = Held {
+        network_denied: confined && !policy.network && gate.is_none(),
+        contained: confined && rune_exec::sandbox::windows_container_chosen(),
+    };
 
     // The working directory is the resolved workspace, which is the path the
     // sandbox rule was built from. Starting in the path as written would leave
@@ -1234,12 +1411,12 @@ pub(crate) fn spawn(
         &wrapped.argv,
         Some(start_in.as_std_path()),
         cap,
-        &prepared.environment,
+        &environment,
         input,
         options,
     )
     .map_err(RuneError::from)
-    .map(|process| (process, network_denied))
+    .map(|process| (process.with_gate(gate), held))
 }
 
 /// Returns the total bytes both streams have produced.
@@ -1265,21 +1442,22 @@ fn observe(
     process: &Process,
     command: &str,
     state: &str,
-    seen: &mut (usize, usize),
+    seen: &mut Position,
     cap: usize,
     runs: Option<&Mutex<BTreeMap<String, String>>>,
 ) -> (String, Option<String>, Option<CheckRun>) {
     // Standard error shares the standard output pipe, so this one stream holds
     // everything in the order the command wrote it.
-    let stdout = process.stdout().since(seen.0);
-    // An ended command is observed for the last time, so the newest bytes of a
-    // stream that outgrew its head follow that head, once.
+    let unseen = process.stdout().unseen(*seen);
     let exit = process.exit();
-    let mut body = String::from_utf8_lossy(&stdout.bytes).into_owned();
+    let mut body = String::from_utf8_lossy(&unseen.head).into_owned();
     let mut full = None;
     let mut check = None;
+    // What a command prints once its retained start is full follows it, each
+    // part once: a server says there what the last request did.
+    push_newest(&mut body, &unseen.newest, unseen.skipped);
+    let mut body = crate::plain_output::plain(body);
     if let Some(exit) = exit {
-        push_tail(&mut body, process.stdout());
         check = Some(with_exit(check_run(&body), exit));
         // A finished test run leads with its verdict, which the cut below
         // always keeps, because the start of the output survives it.
@@ -1304,15 +1482,13 @@ fn observe(
             }
         }
     }
-    seen.0 = stdout.next;
+    *seen = unseen.next;
 
-    // A capture that stopped at the cap says so, because the bytes the command
-    // printed and the bytes retained are then different numbers, and only the
-    // pair makes the shortfall visible. The comparison is the retained head
-    // against total production; what a caller has not yet read says nothing
-    // about the capture.
+    // Output that was not kept says so, because the bytes the command printed
+    // and the bytes retained are then different numbers, and only the pair makes
+    // the shortfall visible.
     let (retained, total) = process.stdout().totals();
-    let note = if total > retained as u64 {
+    let note = if unseen.skipped > 0 {
         format!(
             "[output capture stopped after {retained} bytes, the command produced {total} bytes]"
         )
@@ -1378,14 +1554,20 @@ fn with_exit(check: CheckRun, exit: Exit) -> CheckRun {
 /// Appends a stream's newest bytes past its retained head, with the gap.
 pub(crate) fn push_tail(body: &mut String, stream: &rune_exec::Buffer) {
     let (tail, skipped) = stream.tail();
-    if tail.is_empty() {
+    push_newest(body, &tail, skipped);
+}
+
+fn push_newest(body: &mut String, newest: &[u8], skipped: u64) {
+    if newest.is_empty() {
         return;
     }
     if !body.is_empty() && !body.ends_with('\n') {
         body.push('\n');
     }
-    let _ = writeln!(body, "[{skipped} bytes not retained]");
-    body.push_str(&String::from_utf8_lossy(&tail));
+    if skipped > 0 {
+        let _ = writeln!(body, "[{skipped} bytes not retained]");
+    }
+    body.push_str(&String::from_utf8_lossy(newest));
 }
 
 /// Renders the command, the bytes it produced, and the state it ended in.
@@ -1477,6 +1659,14 @@ pub(crate) fn marker(kept: usize, total: usize, cap: usize) -> String {
     format!("\n[output truncated: {kept} of {total} bytes retained, the cap is {cap} bytes]\n")
 }
 
+/// State of a command that was ended because its call was cancelled.
+const STOPPED: &str = "stopped before it finished";
+
+/// The error of a cancelled call, carrying what the command had printed.
+pub(crate) fn stopped(output: String) -> RuneError {
+    RuneError::new(ErrorCode::Cancelled, "the tool call was cancelled").with_observed(output)
+}
+
 /// Returns the error for a session id the tool does not hold.
 fn unknown_session(state: &State, id: &str, owner: Option<&str>) -> RuneError {
     let known = state
@@ -1499,17 +1689,25 @@ fn unknown_session(state: &State, id: &str, owner: Option<&str>) -> RuneError {
 /// Marks a finished result as a failure when the command did not succeed.
 /// Builds a command's result; a failure that looks like a blocked connection
 /// from a command kept off the network says how the user can allow it.
-fn finish(mut text: String, exit: Exit, network_denied: bool) -> ToolOutput {
+/// One the Windows container may have refused says how to ask for a way out.
+fn finish(mut text: String, exit: Exit, held: Held) -> ToolOutput {
     if exit.is_success() {
         return ToolOutput::success(text);
     }
     let lower = text.to_ascii_lowercase();
-    if network_denied
-        && NETWORK_FAILURES
+    // Compared without spaces: PowerShell breaks a message where its line is
+    // full, which a long path moves into the middle of these words.
+    let bare = |text: &str| -> String { text.split_whitespace().collect() };
+    let refused = held.contained && {
+        let said = bare(&lower);
+        CONTAINER_REFUSALS
             .iter()
-            .any(|failure| lower.contains(failure))
-        && !text.contains(NETWORK_NOTICE)
-    {
+            .any(|refusal| said.contains(&bare(refusal)))
+    };
+    if refused && !text.contains(CONTAINER_NOTICE) {
+        push_line(&mut text, CONTAINER_NOTICE);
+    }
+    if held.network_denied && looks_disconnected(&text) && !text.contains(NETWORK_NOTICE) {
         if !text.ends_with('\n') {
             text.push('\n');
         }
@@ -1519,7 +1717,7 @@ fn finish(mut text: String, exit: Exit, network_denied: bool) -> ToolOutput {
 }
 
 /// Appends `line` to `text` on a line of its own.
-fn push_line(text: &mut String, line: &str) {
+pub(crate) fn push_line(text: &mut String, line: &str) {
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
     }
@@ -1791,7 +1989,7 @@ const WAIT_ENDED: &str = "[wait_for: the command ended without a match]";
 fn wait_for_match(
     process: &Process,
     window: Duration,
-    unread: usize,
+    unread: Position,
     pattern: &regex::Regex,
     context: &ExecutionContext,
 ) -> Result<bool> {
@@ -1825,13 +2023,12 @@ fn wait_for_match(
 /// The newest output past `unread`: the retained head the caller has not
 /// read, then the newest bytes kept past the head, at most
 /// [`WAIT_SCAN_BYTES`] in all.
-fn unread_text(process: &Process, unread: usize) -> String {
-    let head = process.stdout().since(unread).bytes;
-    let (newest, _) = process.stdout().tail();
-    let mut bytes = head;
-    if !newest.is_empty() {
+fn unread_text(process: &Process, unread: Position) -> String {
+    let unseen = process.stdout().unseen(unread);
+    let mut bytes = unseen.head;
+    if !unseen.newest.is_empty() {
         bytes.push(b'\n');
-        bytes.extend_from_slice(&newest);
+        bytes.extend_from_slice(&unseen.newest);
     }
     let start = bytes.len().saturating_sub(WAIT_SCAN_BYTES);
     String::from_utf8_lossy(bytes.get(start..).unwrap_or_default()).into_owned()
@@ -2104,7 +2301,6 @@ mod tests {
     }
 
     /// Polls a condition until it holds or the deadline passes.
-    #[cfg(unix)]
     fn wait_until(mut condition: impl FnMut() -> bool, timeout: Duration) -> bool {
         let deadline = Instant::now().checked_add(timeout);
         loop {
@@ -2745,6 +2941,91 @@ mod tests {
         }
     }
 
+    /// The home directory decides which credentials there are to hide, and
+    /// only Unix hosts have a sandbox that looks for them there.
+    #[cfg(unix)]
+    #[test]
+    fn a_sandbox_holds_a_command_only_when_all_of_it_is_confirmed() {
+        use rune_exec::{LinuxSandbox, NullSandbox, Support};
+
+        let (_dir, context) = workspace();
+        let context = ExecutionContext::new(context.workspace.clone());
+        let full = LinuxSandbox::with_helper("/fixture/bwrap".into());
+        let run = serde_json::json!({ "action": "run", "command": "mkdir d" });
+        assert_eq!(held_by(&full, &run, &context), Some("namespaces"));
+        // The setting that lets a host without a sandbox run commands does not
+        // stand in for one.
+        let lenient = context.fork().with_allow_unsandboxed(true);
+        assert_eq!(held_by(&full, &run, &lenient), Some("namespaces"));
+        assert_eq!(held_by(&NullSandbox, &run, &lenient), None);
+        let partial = LinuxSandbox::with_support(Support::Partial {
+            reason: "fixture".to_owned(),
+        });
+        assert_eq!(held_by(&partial, &run, &lenient), None);
+        let online = context.fork().with_network(true);
+        assert_eq!(held_by(&full, &run, &online), None);
+        // A host the user listed is still one a command can send things to.
+        let hosts = rune_exec::network::Hosts::new(
+            rune_core::hosts::HostList::default(),
+            "/fixture/rune".into(),
+            &|_| None,
+        );
+        let listed = context.fork().with_hosts(Some(Arc::new(hosts)));
+        assert_eq!(held_by(&full, &run, &listed), None);
+        let offline = listed.with_offline(true);
+        assert_eq!(held_by(&full, &run, &offline), Some("namespaces"));
+        assert_eq!(held_by(&full, &run, &context.fork().unconfined()), None);
+        let missing = serde_json::json!({ "action": "run", "command": "ls", "cwd": "/nowhere/x" });
+        assert_eq!(held_by(&full, &missing, &context), None);
+    }
+
+    #[test]
+    fn only_a_process_of_its_own_commands_is_owned() {
+        let tool = Shell::default();
+        let (_dir, context) = workspace();
+        let started = text(
+            &tool,
+            &context,
+            &serde_json::json!({
+                "action": "run",
+                "command": long_sleep(),
+                "yield_time_ms": 0,
+            }),
+        );
+        let (id, _) = running(&started);
+        let process = lock(&tool.state)
+            .sessions
+            .get(&id)
+            .expect("a session")
+            .process
+            .id();
+        assert!(tool.owns_process(process, &context));
+        assert!(!tool.owns_process(std::process::id(), &context));
+        // One tool can serve several conversations.
+        assert!(!tool.owns_process(process, &context.fork().with_owner("another")));
+        stop(&tool, &context, &id);
+        assert!(!tool.owns_process(process, &context));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_process_a_command_forked_is_owned_with_it() {
+        let tool = Shell::default();
+        let (_dir, context) = workspace();
+        let started = text(
+            &tool,
+            &context,
+            &serde_json::json!({
+                "action": "run",
+                "command": fork_and_wait(),
+                "yield_time_ms": 200,
+            }),
+        );
+        let (id, _) = running(&started);
+        let child = forked_pid(&tool, &context, &id, &started);
+        assert!(tool.owns_process(child.parse().expect("a number"), &context));
+    }
+
     #[test]
     fn the_schema_names_the_three_actions_and_requires_one() {
         let schema = Shell::default().input_schema();
@@ -2950,6 +3231,26 @@ mod tests {
         assert!(
             observed.contains("a  b c"),
             "the spacing did not survive: {observed}"
+        );
+    }
+
+    #[test]
+    fn a_result_holds_no_carriage_returns_and_only_the_end_of_a_progress_line() {
+        let (_dir, context) = workspace();
+        let command = spelled(
+            r"printf 'start\r\n\rloading 1%%\rloading 50%%\rloading 100%%\r\nstop\r\n'",
+            "[Console]::Out.Write(\"start`r`n`rloading 1%`rloading 50%`rloading 100%`r`nstop`r`n\")",
+            // cmd.exe ends its own lines with both, and cannot print one alone.
+            "echo start& echo loading 100%& echo stop",
+        );
+        let observed = text(
+            &Shell::default(),
+            &context,
+            &serde_json::json!({ "action": "run", "command": command }),
+        );
+        assert!(
+            observed.ends_with("\nstart\nloading 100%\nstop\n[exited with status 0]\n"),
+            "{observed:?}"
         );
     }
 
@@ -3689,6 +3990,62 @@ mod tests {
         let _ = stop(&tool, &context, &id);
     }
 
+    /// A server prints more in a session than is kept of its start. What it says
+    /// to a request is then still told, and told once.
+    #[cfg(unix)]
+    #[test]
+    fn a_running_command_is_heard_after_its_retained_start_is_full() {
+        let tool = shell(4, TEST_CAP);
+        let (_dir, context) = workspace();
+        let started = text(
+            &tool,
+            &context,
+            &serde_json::json!({
+                "action": "run",
+                "command": format!(
+                    "{}; echo waiting; while read line; do echo \"answer to $line\"; done",
+                    numbered_lines(2000)
+                ),
+                "interactive": true,
+                "yield_time_ms": 2_000,
+            }),
+        );
+        let (id, _group) = running(&started);
+        let ask = |request: serde_json::Value| {
+            let mut arguments = serde_json::json!({
+                "action": "interact", "session_id": id, "yield_time_ms": 10_000,
+            });
+            for (key, value) in request.as_object().expect("fields") {
+                arguments[key] = value.clone();
+            }
+            text(&tool, &context, &arguments)
+        };
+        let first = ask(serde_json::json!({ "chars": "one
+", "wait_for": "answer to one" }));
+        assert!(
+            first.contains(
+                "answer to one
+"
+            ),
+            "{first}"
+        );
+        let second = ask(serde_json::json!({ "chars": "two
+", "wait_for": "answer to two" }));
+        assert!(
+            second.contains(
+                "answer to two
+"
+            ),
+            "{second}"
+        );
+        assert!(!second.contains("answer to one"), "{second}");
+        assert!(!second.contains("not retained"), "{second}");
+        // What was read cannot end a later wait.
+        let old = ask(serde_json::json!({ "wait_for": "answer to two", "yield_time_ms": 200 }));
+        assert!(!old.contains(WAIT_MATCHED), "{old}");
+        let _ = stop(&tool, &context, &id);
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_finished_test_run_leads_with_its_counts() {
@@ -4268,25 +4625,84 @@ mod tests {
     #[test]
     fn a_name_resolution_failure_names_the_network_flag() {
         let text = "curl: (6) Could not resolve host: example.com".to_owned();
-        let denied = finish(text.clone(), Exit::Code(6), true);
+        let offline = Held {
+            network_denied: true,
+            contained: false,
+        };
+        let denied = finish(text.clone(), Exit::Code(6), offline);
         assert!(denied.is_error);
         assert!(denied.text.ends_with(NETWORK_NOTICE), "{}", denied.text);
         assert_eq!(denied.text.matches(NETWORK_NOTICE).count(), 1);
         assert!(
-            !finish(text.clone(), Exit::Code(6), false)
+            !finish(text.clone(), Exit::Code(6), Held::default())
                 .text
                 .contains(NETWORK_NOTICE)
         );
         assert!(
-            !finish(text, Exit::Code(0), true)
+            !finish(text, Exit::Code(0), offline)
                 .text
                 .contains(NETWORK_NOTICE)
         );
         assert!(
-            !finish("ordinary failure".to_owned(), Exit::Code(1), true)
+            !finish("ordinary failure".to_owned(), Exit::Code(1), offline)
                 .text
                 .contains(NETWORK_NOTICE)
         );
+    }
+
+    #[test]
+    fn a_command_the_container_may_have_refused_says_how_to_ask() {
+        let contained = Held {
+            network_denied: true,
+            contained: true,
+        };
+        for refusal in [
+            "Access is denied.",
+            "Access to the path 'C:\\a\\new.txt' is \ndenied.",
+            "bash: /c/x: Permission denied",
+            "Error: EPERM: operation not permitted, symlink 'a' -> 'b'",
+            "cat : Cannot find path 'x' because it does not exist.",
+        ] {
+            let result = |exit, held| finish(refusal.to_owned(), Exit::Code(exit), held).text;
+            let said = result(1, contained);
+            assert_eq!(
+                said,
+                format!(
+                    "{refusal}
+{CONTAINER_NOTICE}"
+                )
+            );
+            // Not after a success, and not where no container held it.
+            assert_eq!(result(0, contained), refusal);
+            assert_eq!(result(1, Held::default()), refusal);
+        }
+        let other = finish("2 tests failed".to_owned(), Exit::Code(1), contained);
+        assert_eq!(other.text, "2 tests failed");
+    }
+
+    #[test]
+    fn the_way_out_is_offered_only_where_there_is_a_container() {
+        // No test process chooses it, so this is what every other system sees.
+        let schema = Shell::default().input_schema();
+        assert!(schema["properties"].get(OUTSIDE_SANDBOX).is_none());
+        let (_dir, context) = workspace();
+        let arguments = serde_json::json!({
+            "action": "run", "command": "echo x", OUTSIDE_SANDBOX: true,
+        });
+        assert!(Shell::default().call(&arguments, &context).is_err());
+    }
+
+    #[test]
+    fn a_command_let_out_takes_no_further_input() {
+        let (_dir, context) = workspace();
+        let context = context.with_outside_sandbox(true);
+        let arguments = serde_json::json!({
+            "action": "run", "command": "echo x", "interactive": true,
+        });
+        let error = Shell::default()
+            .call(&arguments, &context)
+            .expect_err("refused");
+        assert_eq!(error.field(), Some("interactive"), "{error}");
     }
 
     #[test]
@@ -4685,6 +5101,65 @@ mod tests {
             wait_until(|| !alive(pid), Duration::from_secs(1)),
             "process {pid} still runs after the cancelled call returned"
         );
+    }
+
+    #[test]
+    fn a_cancelled_call_carries_what_the_command_printed_until_then() {
+        let tool = Shell::default();
+        // Cancels `call` once the command has printed, and returns its error.
+        let cancelled = |context: ExecutionContext, arguments: serde_json::Value| {
+            let tail = Arc::new(Mutex::new(Vec::new()));
+            let context = context.with_live_tail(Arc::clone(&tail));
+            std::thread::scope(|scope| {
+                let call = scope.spawn(|| tool.call(&arguments, &context));
+                let printed = wait_until(|| !lock(&tail).is_empty(), Duration::from_secs(20));
+                context.cancellation().cancel();
+                assert!(printed, "the command printed");
+                call.join()
+                    .expect("the call thread")
+                    .expect_err("the call was cancelled")
+            })
+        };
+        let command = spelled(
+            "echo half way; sleep 30",
+            "Write-Output 'half way'; Start-Sleep 30",
+            "echo half way& ping -n 30 127.0.0.1 > nul",
+        );
+        let (_dir, context) = workspace();
+        let err = cancelled(
+            context,
+            serde_json::json!({ "action": "run", "command": command }),
+        );
+        assert_eq!(err.code(), ErrorCode::Cancelled);
+        let output = err.detail().observed.as_deref().expect("the output");
+        assert!(output.starts_with(&format!("$ {command}")), "{output}");
+        assert!(output.contains("half way"), "{output}");
+        assert!(
+            output.ends_with("[stopped before it finished]\n"),
+            "{output}"
+        );
+
+        // A wait that is stopped leaves the session running, and says so.
+        let (_dir, context) = workspace();
+        let started = text(
+            &tool,
+            &context,
+            &serde_json::json!({ "action": "run", "command": command, "yield_time_ms": 0 }),
+        );
+        let (id, _) = running(&started);
+        let (_other, waiting) = workspace();
+        let err = cancelled(
+            waiting,
+            serde_json::json!({
+                "action": "interact", "session_id": id, "until": "exit", "yield_time_ms": 25_000,
+            }),
+        );
+        let output = err.detail().observed.as_deref().expect("the output");
+        assert!(
+            output.contains(&format!("[session {id} is still running]")),
+            "{output}"
+        );
+        assert!(stop(&tool, &context, &id).contains("[session"));
     }
 
     #[test]

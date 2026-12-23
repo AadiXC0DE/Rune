@@ -3,7 +3,10 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use camino::{Utf8Path, Utf8PathBuf};
 use rune_core::error::{ErrorCode, Result, RuneError};
+use rune_core::git_index::Repository;
+use rune_core::private_files::{Below, PrivateFiles};
 use rune_exec::command::{Exit, minimal_environment};
 use rune_exec::session::{Input, POLL_INTERVAL, Process, Reading};
 
@@ -16,6 +19,66 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_PATHS: usize = 16;
 const UNTRACKED_BYTES: usize = 16 * 1024;
 const UNTRACKED_SHOWN: usize = 20;
+
+/// The user's private files in the repository of a workspace, which no diff
+/// shows a model: it would show what they hold.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeftOut {
+    root: Utf8PathBuf,
+    below: Below,
+}
+
+impl LeftOut {
+    /// The private files as the user has them configured now.
+    #[must_use]
+    pub fn of(workspace: &Utf8Path) -> Self {
+        let root = Repository::find(workspace).map_or_else(|| workspace.to_owned(), |it| it.root);
+        Self {
+            below: PrivateFiles::current().below(workspace, &root),
+            root,
+        }
+    }
+
+    /// Whether the repository can hold none, so that nothing has to be left out.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.below.relative().is_empty()
+    }
+
+    /// Whether a file, named from the top of the repository, is one of them.
+    #[must_use]
+    pub fn holds(&self, path: &str) -> bool {
+        self.below.holds(&self.root.join(path))
+    }
+
+    /// Pathspecs that take them out of what other pathspecs name.
+    #[must_use]
+    pub fn excluded(&self) -> Vec<String> {
+        self.pathspecs("top,exclude,icase,literal")
+    }
+
+    /// Pathspecs that name them and nothing else, to count them.
+    #[must_use]
+    pub fn only(&self) -> Vec<String> {
+        self.pathspecs("top,icase,literal")
+    }
+
+    fn pathspecs(&self, magic: &str) -> Vec<String> {
+        let paths = self.below.relative().iter();
+        paths.map(|path| format!(":({magic}){path}")).collect()
+    }
+
+    /// Says how many were left out: `2 private files were left out`.
+    #[must_use]
+    pub fn note(count: usize) -> String {
+        let (files, were) = if count == 1 {
+            ("file", "was")
+        } else {
+            ("files", "were")
+        };
+        format!("{count} private {files} {were} left out")
+    }
+}
 
 /// Inspects tracked changes under the workspace without staging or editing them.
 #[derive(Clone, Copy, Debug, Default)]
@@ -97,7 +160,20 @@ impl Tool for GitDiff {
             .with_hint("increase max_bytes and the host output budget"));
         }
         let workspace = resolve(context, ".")?.path;
-        let pathspecs = pathspecs(arguments, context, &workspace)?;
+        let mut pathspecs = pathspecs(arguments, context, &workspace)?;
+        let private = LeftOut::of(&workspace);
+        let literal = private.is_empty();
+        let everything = pathspecs == ["."];
+        if !literal {
+            if pathspecs.is_empty() {
+                pathspecs.push(".".to_owned());
+            }
+            pathspecs = pathspecs
+                .iter()
+                .map(|path| format!(":(literal){path}"))
+                .chain(private.excluded())
+                .collect();
+        }
         let started = Instant::now();
         let environment = environment();
 
@@ -159,7 +235,9 @@ impl Tool for GitDiff {
                 }
             ));
         }
-        argv.push("--literal-pathspecs".to_owned());
+        if literal {
+            argv.push("--literal-pathspecs".to_owned());
+        }
         let mut untracked_argv = argv.clone();
         argv.extend(
             [
@@ -181,11 +259,12 @@ impl Tool for GitDiff {
         if staged {
             argv.push("--cached".to_owned());
         }
+        let mut left_argv = argv.clone();
         argv.push("--".to_owned());
         argv.extend(pathspecs.iter().cloned());
         let diff = inspect(&argv, &workspace, cap, &environment, context, started)?;
         let failed = !diff.exit.is_success();
-        let untracked = if failed {
+        let mut untracked = if failed {
             String::new()
         } else {
             untracked_argv.extend(
@@ -205,6 +284,27 @@ impl Tool for GitDiff {
                 _ => String::new(),
             }
         };
+        if !failed && !literal && everything {
+            left_argv.extend(["--name-only", "-z", "--"].map(str::to_owned));
+            left_argv.extend(private.only());
+            let left = inspect(
+                &left_argv,
+                &workspace,
+                UNTRACKED_BYTES,
+                &environment,
+                context,
+                started,
+            )?;
+            let count = left
+                .stdout
+                .bytes
+                .split(|byte| *byte == 0)
+                .count()
+                .saturating_sub(1);
+            if count > 0 {
+                untracked = format!("[{}]\n{untracked}", LeftOut::note(count));
+            }
+        }
         Ok(render(
             label,
             if failed { &diff.stderr } else { &diff.stdout },
@@ -219,7 +319,7 @@ impl Tool for GitDiff {
 fn pathspecs(
     arguments: &serde_json::Value,
     context: &ExecutionContext,
-    workspace: &camino::Utf8Path,
+    workspace: &Utf8Path,
 ) -> Result<Vec<String>> {
     let entries: &[serde_json::Value] = match arguments.get("paths") {
         None | Some(serde_json::Value::Null) => &[],
@@ -331,7 +431,7 @@ const OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 /// Runs `git` with the inspection environment and returns standard output, or `None` on
 /// any failure or when `limit` passes (the process group is stopped).
 #[must_use]
-pub fn git_output(workspace: &camino::Utf8Path, args: &[&str], limit: Duration) -> Option<String> {
+pub fn git_output(workspace: &Utf8Path, args: &[&str], limit: Duration) -> Option<String> {
     let started = Instant::now();
     let mut argv = base_argv();
     argv.extend(args.iter().map(|arg| (*arg).to_owned()));
@@ -361,38 +461,6 @@ pub fn git_output(workspace: &camino::Utf8Path, args: &[&str], limit: Duration) 
     String::from_utf8(process.stdout().since(0).bytes).ok()
 }
 
-/// `git status --porcelain=v1 -z --untracked-files=all` entries as (path, status) pairs.
-///
-/// Paths are relative to the repository root, and a rename is listed under its new
-/// path. A path changed before a snapshot and changed again afterwards keeps the
-/// same entry, so comparing two snapshots does not see the second change.
-#[must_use]
-pub fn status_entries(
-    workspace: &camino::Utf8Path,
-    limit: Duration,
-) -> Option<BTreeMap<String, String>> {
-    let output = git_output(
-        workspace,
-        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
-        limit,
-    )?;
-    let mut entries = BTreeMap::new();
-    let mut fields = output.split('\0');
-    while let Some(field) = fields.next() {
-        if field.is_empty() {
-            continue;
-        }
-        let status = field.get(..2)?;
-        let path = field.get(3..)?;
-        // A rename or copy is followed by the path it came from.
-        if status.starts_with(['R', 'C']) {
-            let _ = fields.next();
-        }
-        entries.insert(path.to_owned(), status.to_owned());
-    }
-    Some(entries)
-}
-
 struct Inspection {
     stdout: Reading,
     stderr: Reading,
@@ -401,7 +469,7 @@ struct Inspection {
 
 fn inspect(
     argv: &[String],
-    workspace: &camino::Utf8Path,
+    workspace: &Utf8Path,
     cap: usize,
     environment: &BTreeMap<String, String>,
     context: &ExecutionContext,
@@ -502,6 +570,7 @@ fn render(label: &str, reading: &Reading, cap: usize, failed: bool, untracked: &
         diff: None,
         image: None,
         check: None,
+        changes: None,
     }
 }
 
@@ -510,7 +579,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::process::{Command, Output};
 
-    use camino::Utf8Path;
+    use Utf8Path;
     use serde_json::json;
 
     use super::*;
@@ -573,58 +642,6 @@ mod tests {
         let mut files = BTreeMap::new();
         visit(root, root, &mut files);
         files
-    }
-
-    #[test]
-    fn status_entries_lists_new_modified_and_renamed_paths() {
-        let directory = tempfile::tempdir().expect("fixture directory");
-        let root = Utf8Path::from_path(directory.path()).expect("UTF-8 root");
-        git(root, &["init", "-q"]);
-        for file in ["kept.txt", "edited.txt", "moved.txt"] {
-            std::fs::write(root.join(file), format!("{file}\n")).expect("fixture file");
-        }
-        git(root, &["add", "."]);
-        git(
-            root,
-            &[
-                "-c",
-                "user.name=Fixture",
-                "-c",
-                "user.email=fixture@example.com",
-                "commit",
-                "-q",
-                "-m",
-                "fixture",
-            ],
-        );
-        std::fs::write(root.join("edited.txt"), "changed\n").expect("edit");
-        git(root, &["mv", "moved.txt", "renamed.txt"]);
-        std::fs::create_dir(root.join("new")).expect("new directory");
-        std::fs::write(root.join("new/made.txt"), "made\n").expect("new file");
-
-        let entries = status_entries(root, Duration::from_secs(10)).expect("a status");
-        let expected: BTreeMap<String, String> = [
-            ("edited.txt", " M"),
-            ("new/made.txt", "??"),
-            ("renamed.txt", "R "),
-        ]
-        .into_iter()
-        .map(|(path, status)| (path.to_owned(), status.to_owned()))
-        .collect();
-        assert_eq!(entries, expected);
-        assert_eq!(
-            git_output(
-                root,
-                &["rev-parse", "--show-prefix"],
-                Duration::from_secs(10)
-            )
-            .as_deref(),
-            Some("\n")
-        );
-
-        let plain = tempfile::tempdir().expect("plain directory");
-        let plain = Utf8Path::from_path(plain.path()).expect("UTF-8 root");
-        assert_eq!(status_entries(plain, Duration::from_secs(10)), None);
     }
 
     #[test]

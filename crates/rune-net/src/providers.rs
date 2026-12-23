@@ -18,6 +18,8 @@ pub enum CredentialKind {
     ApiKey,
     /// An explicitly selected local provider, without a credential.
     AnonymousLoopback,
+    /// A sign-in in the browser, renewed for as long as it is used.
+    SignIn,
 }
 
 /// One provider a user can connect.
@@ -38,11 +40,11 @@ pub struct KnownProvider {
     pub credential: CredentialKind,
     /// Whether the provider speaks a dialect this build implements.
     pub implemented: bool,
-    /// Headers every request to this provider must carry.
+    /// Headers every request to this provider carries.
     ///
-    /// A gateway that routes by conversation needs one, and refuses a request
-    /// without it rather than falling back to something slower, so it is part
-    /// of connecting rather than an optimization.
+    /// A gateway that routes by conversation needs one to keep a conversation
+    /// where its prompt cache is, and one of them refuses a request without it,
+    /// so it is part of connecting rather than an optimization.
     pub required_headers: &'static [(&'static str, &'static str)],
     /// Small model the provider publishes, used to review actions in `auto`
     /// mode when requests go to `base_url` itself.
@@ -94,18 +96,35 @@ impl ProviderGroup {
     }
 }
 
-/// A required header value that stands for the conversation: the endpoint
-/// builder replaces it with [`conversation_id`], so a gateway that routes and
-/// caches by it sees one stable value for each Rune process instead of one
-/// value shared by every user. Sessions a single process hosts share it.
+/// A header value that stands for the conversation. The endpoint is built with
+/// [`conversation_id`] in its place, and a request that names its own
+/// conversation carries that instead.
 pub const CONVERSATION: &str = "{conversation}";
 
-/// A random identifier for this process, the same on every request it makes.
+/// A random identifier for this process, the same on every request it makes
+/// that belongs to no conversation of its own.
 /// Not derived from anything about the user or the workspace.
 #[must_use]
 pub fn conversation_id() -> &'static str {
     static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     ID.get_or_init(|| format!("rune-{}", rune_core::id::SessionId::generate().as_str()))
+}
+
+/// The name a gateway sees for a conversation, made from the session's own.
+///
+/// The same for the whole session, also after it is resumed, and different for
+/// every other. The session name itself is not sent: it names files here.
+#[must_use]
+pub fn conversation_named(session: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+    use std::fmt::Write as _;
+
+    let digest = Sha256::digest(format!("rune conversation {session}"));
+    let mut name = String::from("rune-");
+    for byte in digest.iter().take(16) {
+        let _ = write!(name, "{byte:02x}");
+    }
+    name
 }
 
 impl KnownProvider {
@@ -121,6 +140,7 @@ impl KnownProvider {
         match self.credential {
             CredentialKind::ApiKey => "API key",
             CredentialKind::AnonymousLoopback => "no credential (loopback only)",
+            CredentialKind::SignIn => "sign-in in the browser",
         }
     }
 }
@@ -134,7 +154,7 @@ impl KnownProvider {
 pub const KNOWN_PROVIDERS: &[KnownProvider] = &[
     KnownProvider {
         name: "anthropic",
-        summary: "an Anthropic API key (Claude models)",
+        summary: "a Claude API key, from Anthropic",
         base_url: Some("https://api.anthropic.com"),
         key_variable: Some("ANTHROPIC_API_KEY"),
         credential: CredentialKind::ApiKey,
@@ -155,6 +175,20 @@ pub const KNOWN_PROVIDERS: &[KnownProvider] = &[
         required_headers: &[],
         review_model: Some("gpt-6-luna"),
         default_model: Some("gpt-6.1-sol"),
+        models_dev_key: Some("openai"),
+        group: ProviderGroup::Direct,
+    },
+    KnownProvider {
+        name: crate::chatgpt::NAME,
+        summary: "a ChatGPT Plus or Pro plan: Continue with ChatGPT",
+        base_url: Some("https://api.openai.com/v1"),
+        key_variable: None,
+        credential: CredentialKind::SignIn,
+        implemented: true,
+        required_headers: &[],
+        review_model: None,
+        default_model: Some("gpt-6.1-sol"),
+        // For context windows. Its prices are for requests with a key.
         models_dev_key: Some("openai"),
         group: ProviderGroup::Direct,
     },
@@ -269,7 +303,7 @@ pub const KNOWN_PROVIDERS: &[KnownProvider] = &[
         key_variable: Some("OPENROUTER_API_KEY"),
         credential: CredentialKind::ApiKey,
         implemented: true,
-        required_headers: &[],
+        required_headers: &[("x-session-id", CONVERSATION)],
         review_model: None,
         default_model: Some("anthropic/claude-sonnet-5.5"),
         models_dev_key: Some("openrouter"),
@@ -282,7 +316,7 @@ pub const KNOWN_PROVIDERS: &[KnownProvider] = &[
         key_variable: Some("AI_GATEWAY_API_KEY"),
         credential: CredentialKind::ApiKey,
         implemented: true,
-        required_headers: &[],
+        required_headers: &[("x-session-id", CONVERSATION)],
         review_model: None,
         default_model: Some("anthropic/claude-sonnet-5.5"),
         models_dev_key: Some("vercel"),
@@ -295,7 +329,10 @@ pub const KNOWN_PROVIDERS: &[KnownProvider] = &[
         key_variable: Some("OPENCODE_API_KEY"),
         credential: CredentialKind::ApiKey,
         implemented: true,
-        required_headers: &[("user-agent", USER_AGENT)],
+        required_headers: &[
+            ("user-agent", USER_AGENT),
+            ("x-opencode-session", CONVERSATION),
+        ],
         review_model: None,
         default_model: Some("kimi-k3.1-pro"),
         models_dev_key: Some("opencode"),
@@ -373,6 +410,24 @@ pub const KNOWN_PROVIDERS: &[KnownProvider] = &[
         group: ProviderGroup::Local,
     },
 ];
+
+/// The providers a person who is new to this most likely has, in the order they
+/// are offered. The rest of the table is one step further, so a first choice is
+/// short enough to read.
+pub const COMMON_PROVIDERS: [&str; 7] = [
+    "anthropic",
+    "openai",
+    crate::chatgpt::NAME,
+    "gemini",
+    "openrouter",
+    "deepseek",
+    "ollama",
+];
+
+/// Returns the entries of [`COMMON_PROVIDERS`].
+pub fn common() -> impl Iterator<Item = &'static KnownProvider> {
+    COMMON_PROVIDERS.iter().filter_map(|name| lookup(name))
+}
 
 /// Agent name sent when a provider asks its clients to identify themselves.
 ///
@@ -467,6 +522,73 @@ pub fn key_variable(name: &str) -> Option<&'static str> {
         .or_else(|| crate::auth::default_variables(name).first().copied())
 }
 
+/// Selects the wire dialect used for this provider's requests and diagnostics.
+#[must_use]
+pub fn dialect_for(provider: &Provider) -> Box<dyn crate::provider::Provider> {
+    match provider.dialect() {
+        "anthropic" => Box::new(crate::anthropic::Anthropic),
+        "responses" if crate::chatgpt::is_plan(provider.as_str()) => Box::new(crate::chatgpt::Plan),
+        "responses" => Box::new(crate::responses::Responses),
+        "gemini" => Box::new(crate::gemini::Gemini),
+        _ => Box::new(crate::chat_completions::ChatCompletions),
+    }
+}
+
+/// Returns how a provider expects its credential to be presented.
+///
+/// Anthropic reads the key from its own header and refuses a bearer token for
+/// it. Gemini uses `x-goog-api-key`; other dialects take a bearer token.
+#[must_use]
+pub const fn auth_style(provider: &Provider) -> crate::transport::AuthStyle {
+    match provider {
+        Provider::Anthropic => crate::transport::AuthStyle::ApiKeyHeader,
+        Provider::Gemini => crate::transport::AuthStyle::GoogleApiKeyHeader,
+        _ => crate::transport::AuthStyle::Bearer,
+    }
+}
+
+/// Builds the endpoint a request is sent to, with the headers its provider needs.
+///
+/// A provider that routes by conversation or asks its clients to identify
+/// themselves states that in the provider table, so the headers are applied here
+/// rather than at each call site. A caller that builds its own endpoint would
+/// otherwise reach the provider without them and be refused. The credential is
+/// presented the way [`auth_style`] says, for the same reason. The user's
+/// `configured` headers follow, so a value for a required name replaces it.
+#[must_use]
+pub fn endpoint(
+    provider: &Provider,
+    base_url: &str,
+    credential: &str,
+    offline: bool,
+    configured: &[(String, String)],
+) -> crate::transport::Endpoint {
+    let name = provider.as_str();
+    let mut endpoint = crate::transport::Endpoint::new(base_url.to_owned(), credential.to_owned())
+        .with_auth(auth_style(provider))
+        .offline(offline);
+    for (header, value) in lookup(name)
+        .map(|entry| entry.required_headers)
+        .unwrap_or_default()
+    {
+        if !configured
+            .iter()
+            .any(|(own, _)| own.eq_ignore_ascii_case(header))
+        {
+            let value = if *value == CONVERSATION {
+                conversation_id()
+            } else {
+                value
+            };
+            endpoint = endpoint.with_header(*header, value);
+        }
+    }
+    for (header, value) in configured {
+        endpoint = endpoint.with_header(header.clone(), value.clone());
+    }
+    endpoint
+}
+
 /// Renders the providers a user can connect.
 ///
 /// Each line names the provider and what it needs, so a user can choose without
@@ -501,6 +623,8 @@ pub fn render_choices() -> String {
         );
         let second = if entry.group == ProviderGroup::Local {
             Some("no key needed (loopback only)".to_owned())
+        } else if entry.credential == CredentialKind::SignIn {
+            Some("no key needed, you sign in in the browser".to_owned())
         } else {
             let mut needs = Vec::new();
             if entry.base_url.is_none() {
@@ -518,9 +642,51 @@ pub fn render_choices() -> String {
     out.trim_end().to_owned()
 }
 
+/// Renders the providers most people have, each with the number it is chosen
+/// by. The number is the position in the whole table, so it means the same
+/// provider in the short list, the full one and on the command line.
+#[must_use]
+pub fn render_common() -> String {
+    use std::fmt::Write as _;
+
+    let width = common().map(|entry| entry.name.len()).max().unwrap_or(0);
+    let mut out = String::new();
+    for entry in common() {
+        let number = KNOWN_PROVIDERS
+            .iter()
+            .position(|known| known.name == entry.name)
+            .unwrap_or_default()
+            .saturating_add(1);
+        let _ = writeln!(
+            out,
+            "{number:>3}. {:<width$}  {}",
+            entry.name, entry.summary
+        );
+    }
+    out.trim_end().to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_short_list_names_real_entries_by_their_own_numbers() {
+        assert_eq!(common().count(), COMMON_PROVIDERS.len());
+        let rendered = render_common();
+        for entry in common() {
+            let number = KNOWN_PROVIDERS
+                .iter()
+                .position(|known| known.name == entry.name)
+                .expect("listed")
+                + 1;
+            assert!(
+                rendered.contains(&format!("{number}. {}", entry.name)),
+                "{rendered}"
+            );
+            assert!(render_choices().contains(&format!("{number}. {}", entry.name)));
+        }
+    }
 
     #[test]
     fn every_named_provider_is_unique_and_implemented() {
@@ -617,15 +783,29 @@ mod tests {
     }
 
     #[test]
-    fn the_subscription_tier_asks_to_be_routed_by_conversation() {
-        let entry = lookup("opencode-go").expect("known");
-        assert!(
-            entry
+    fn each_gateway_gets_the_session_header_it_documents_and_nobody_else_one() {
+        for entry in KNOWN_PROVIDERS {
+            let expected = match entry.name {
+                "opencode" | "opencode-go" => Some("x-opencode-session"),
+                "openrouter" | "vercel" => Some("x-session-id"),
+                _ => None,
+            };
+            let sent = entry
                 .required_headers
                 .iter()
-                .any(|(name, _)| *name == "x-opencode-session"),
-            "the subscription tier refuses a request without a session header"
-        );
+                .find(|(_, value)| *value == CONVERSATION)
+                .map(|(name, _)| *name);
+            assert_eq!(sent, expected, "{}", entry.name);
+        }
+    }
+
+    #[test]
+    fn a_conversation_is_named_the_same_after_a_resume_and_hides_the_session() {
+        let name = conversation_named("abc123");
+        assert_eq!(name, conversation_named("abc123"));
+        assert_ne!(name, conversation_named("abc124"));
+        assert!(!name.contains("abc123"), "{name}");
+        assert!(name.len() <= 256, "{name}");
     }
 
     #[test]
@@ -724,10 +904,6 @@ mod tests {
         }
     }
 
-    /// Every id of the published catalog's entries for the presets, cut down to
-    /// the models named here; refresh it together with a `default_model`.
-    const CATALOG: &str = include_str!("../tests/fixtures/models_dev/presets.json");
-
     #[test]
     fn every_preset_with_known_models_has_a_default_that_calls_tools() {
         for entry in KNOWN_PROVIDERS {
@@ -738,13 +914,16 @@ mod tests {
             let model = entry
                 .default_model
                 .unwrap_or_else(|| panic!("{} has no default model", entry.name));
-            let listed = crate::models_dev::parse(CATALOG, key)
-                .unwrap_or_else(|| panic!("the catalog has no {key}"));
-            let described = listed
-                .get(model)
-                .unwrap_or_else(|| panic!("{key} does not list {model}"));
-            assert_eq!(described.tools, Some(true), "{key} {model}");
-            assert!(described.context.is_some(), "{key} {model}");
+            let listed = crate::models_dev::built_in(key)
+                .unwrap_or_else(|| panic!("the built-in table has no {key}"));
+            for model in [Some(model), entry.review_model].into_iter().flatten() {
+                let described = listed.get(model).unwrap_or_else(|| {
+                    panic!("no {key} {model} in the built-in table; run cargo xtask prices")
+                });
+                assert_eq!(described.tools, Some(true), "{key} {model}");
+                assert!(described.context.is_some(), "{key} {model}");
+                assert!(described.prices.is_some(), "{key} {model}");
+            }
         }
     }
 
@@ -777,7 +956,7 @@ mod tests {
     #[test]
     fn choices_are_grouped_and_numbered() {
         let rendered = render_choices();
-        assert_eq!(KNOWN_PROVIDERS.len(), 18);
+        assert_eq!(KNOWN_PROVIDERS.len(), 19);
         let lines: Vec<&str> = rendered.lines().collect();
         let headings = [
             "Direct from the model vendor",
@@ -797,24 +976,24 @@ mod tests {
         assert!(at.windows(2).all(|pair| pair[0] < pair[1]), "{rendered}");
 
         assert!(
-            rendered.contains("  1. anthropic    an Anthropic API key (Claude models)\n"),
+            rendered.contains("  1. anthropic    a Claude API key, from Anthropic\n"),
             "{rendered}"
         );
         assert!(
             rendered.contains(&format!("\n{}needs ANTHROPIC_API_KEY\n", " ".repeat(18))),
             "{rendered}"
         );
-        assert!(rendered.contains("\n  4. deepseek "), "{rendered}");
-        assert!(rendered.contains("\n 11. openrouter   "), "{rendered}");
+        assert!(rendered.contains("\n  5. deepseek "), "{rendered}");
+        assert!(rendered.contains("\n 12. openrouter   "), "{rendered}");
         assert!(
-            rendered.contains("\n 15. chat_completions  the address"),
+            rendered.contains("\n 16. chat_completions  the address"),
             "{rendered}"
         );
         assert!(
-            rendered.contains("\n 16. ollama       Ollama running"),
+            rendered.contains("\n 17. ollama       Ollama running"),
             "{rendered}"
         );
-        assert!(rendered.contains("\n 18. llamacpp "), "{rendered}");
+        assert!(rendered.contains("\n 19. llamacpp "), "{rendered}");
 
         for (position, entry) in KNOWN_PROVIDERS.iter().enumerate() {
             let prefix = format!("{:>3}. {} ", position.saturating_add(1), entry.name);

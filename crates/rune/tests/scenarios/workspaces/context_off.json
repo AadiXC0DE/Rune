@@ -1,0 +1,6 @@
+{
+  ".rune.toml": "context = false\n",
+  "AGENTS.md": "Use tabs everywhere.\n",
+  "a/AGENTS.md": "Use tabs in a.\n",
+  "a/x.txt": "first\n"
+}

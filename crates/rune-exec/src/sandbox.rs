@@ -23,11 +23,11 @@
 //! - Linux builds a mount and network namespace through the `bwrap` helper. The
 //!   helper restricts the process tree as a whole, which is the every-thread
 //!   guarantee an in-process restriction would have to ask for explicitly.
-//! - Windows has no backend. A Seatbelt profile cannot name a Windows path, and
-//!   `bwrap` is a Linux helper, so [`detect`] returns [`NullSandbox`], which
-//!   refuses a command unless `allow_unsandboxed` is passed. The refusal names
-//!   the operating system rather than inventing a restriction, because there is
-//!   no Windows sandbox to fall back to.
+//! - Windows has a process container, which the user has to choose
+//!   ([`choose_windows_container`]) because it needs a recent Windows and some
+//!   tools do not work in it yet. Once chosen it is the only way a command
+//!   runs. Until then [`detect`] returns [`NullSandbox`], which refuses a
+//!   command unless `allow_unsandboxed` is passed.
 
 use std::fmt::Write as _;
 use std::process::{Command, Output, Stdio};
@@ -35,8 +35,10 @@ use std::process::{Command, Output, Stdio};
 use camino::{Utf8Path, Utf8PathBuf};
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::Paths;
+use rune_core::private_files::PrivateFiles;
 
 use crate::command::PreparedCommand;
+use crate::network::Way;
 
 /// The flag a caller passes to run a command with no sandbox.
 pub const UNSANDBOXED_OVERRIDE: &str = "--allow-unsandboxed";
@@ -57,32 +59,12 @@ const NULL_DEVICE: &str = "/dev/null";
 /// Device paths the Seatbelt profile permits a command to write.
 const WRITABLE_DEVICES: [&str; 4] = ["/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty"];
 
-/// Locations under the home directory that hold credentials.
+/// Rune's own directories at their default places under the home directory.
 ///
-/// A sandboxed command has no business reading any of these, so each backend
-/// hides them from the command it starts. Rune's own configuration and state
-/// directories are named at their default locations, and the locations this
-/// process actually resolves are added to them, so a variable that moves the
-/// credential file widens what is hidden without ever narrowing it.
-///
-/// The entries are relative: the home directory is resolved once and each is
-/// joined onto it, and an entry that is not present is skipped, since a rule
-/// about a path that does not exist is noise in a Seatbelt profile and an error
-/// in a `bwrap` mount.
-pub const CREDENTIAL_PATHS: [&str; 12] = [
-    ".ssh",
-    ".aws",
-    ".azure",
-    ".config/gcloud",
-    ".config/gh",
-    ".git-credentials",
-    ".netrc",
-    ".gnupg",
-    ".docker/config.json",
-    ".kube/config",
-    ".config/rune",
-    ".local/state/rune",
-];
+/// Hidden whole from a sandboxed command, beside the private files every other
+/// part of Rune knows too. The places this process actually resolves are added,
+/// so a variable that moves them widens what is hidden without narrowing it.
+const RUNE_DIRECTORIES: [&str; 2] = [".config/rune", ".local/state/rune"];
 
 /// Paths inside every repository under a writable root that stay read-only.
 ///
@@ -91,6 +73,19 @@ pub const CREDENTIAL_PATHS: [&str; 12] = [
 /// `git status`. A command able to write either would reach past the sandbox
 /// the next time anyone used git in that repository.
 pub const PROTECTED_REPOSITORY_PATHS: [&str; 2] = [".git/config", ".git/hooks"];
+
+/// What the Windows container leaves open, one statement each. Everything that
+/// reports that sandbox says these.
+pub const NOT_PROTECTED: [&str; 8] = [
+    "everything in the project, uncommitted work included, can be changed and deleted",
+    "so can every folder you add, package caches included",
+    "most of your registry settings can be read, with every variable saved in Windows (an API key saved with setx too)",
+    "the clipboard can be read and changed",
+    "installed programs, the tool folders on PATH and your git configuration can be read",
+    "with the network on, every host can be reached, with the databases and servers on this machine",
+    "what a command leaves in the project, such as a build script, has your full rights once you run it",
+    "Rune's own file tools, hooks and MCP servers run outside it",
+];
 
 /// Profile the macOS probe runs: it denies every write and nothing else.
 const PROBE_PROFILE: &str = "(version 1)(allow default)(deny file-write*)";
@@ -106,8 +101,10 @@ const PROBE_NAMESPACE_PROGRAM: &str = "/bin/true";
 pub enum Support {
     /// The backend restricts every process the command starts.
     Full,
-    /// The backend runs, but part of the process tree would stay unrestricted.
-    /// A caller has to fail closed: a partial restriction is a false promise.
+    /// The backend runs, but part of the process tree would stay unrestricted,
+    /// or it leaves more open than the others do. Nothing may rely on it as a
+    /// sandbox, and a backend that cannot hold a command fails closed; one that
+    /// can says so with [`Sandbox::holds_commands`].
     Partial {
         /// What cannot be restricted.
         reason: String,
@@ -145,12 +142,19 @@ pub struct SandboxPolicy {
     pub writable_roots: Vec<Utf8PathBuf>,
     /// Whether the command is granted network access.
     pub network: bool,
+    /// The one place it can connect to when it is not, a proxy that reaches
+    /// the hosts the user named.
+    pub gate: Option<Way>,
     /// Tool cache directories that are writable too, such as `~/.cache`.
     ///
     /// Writable like the other roots, with credentials still masked inside
     /// them, but not searched for nested repositories: a cache is not a
     /// source tree, and walking one before every command would be slow.
     pub cache_roots: Vec<Utf8PathBuf>,
+    /// Directories elsewhere that commands may read, for the backend that
+    /// allows reading folder by folder. The others allow it everywhere but in
+    /// the credential locations.
+    pub read_roots: Vec<Utf8PathBuf>,
 }
 
 impl SandboxPolicy {
@@ -161,8 +165,24 @@ impl SandboxPolicy {
             workspace,
             writable_roots,
             network,
+            gate: None,
             cache_roots: Vec::new(),
+            read_roots: Vec::new(),
         }
+    }
+
+    /// Lets the command connect to this gate and to nothing else.
+    #[must_use]
+    pub fn with_gate(mut self, gate: Way) -> Self {
+        self.gate = Some(gate);
+        self
+    }
+
+    /// Adds directories commands may read but not write.
+    #[must_use]
+    pub fn with_read_roots(mut self, roots: Vec<Utf8PathBuf>) -> Self {
+        self.read_roots = roots;
+        self
     }
 
     /// Adds tool cache directories commands may write.
@@ -193,7 +213,7 @@ impl SandboxPolicy {
 
     /// Resolves the same roots and exceptions used to build backend rules.
     pub fn resolved_paths(&self) -> Result<PolicyPaths> {
-        self.paths_with(&existing_credential_paths())
+        self.paths_with(&existing_credential_paths(&self.workspace))
     }
 
     fn paths_with(&self, credentials: &[Utf8PathBuf]) -> Result<PolicyPaths> {
@@ -206,7 +226,9 @@ impl SandboxPolicy {
         Ok(PolicyPaths {
             protected_paths,
             credential_paths: masked_paths(credentials, &writable_roots),
+            service_sockets: service_sockets(&writable_roots),
             writable_roots,
+            readable_roots: Vec::new(),
         })
     }
 
@@ -218,7 +240,25 @@ impl SandboxPolicy {
                 .map(|path| resolve(path, "a writable path"))
                 .collect::<Result<Vec<_>>>()?,
         );
-        Ok(masked_paths(&existing_credential_paths(), &writable))
+        Ok(masked_paths(
+            &existing_credential_paths(&self.workspace),
+            &writable,
+        ))
+    }
+
+    /// Whether a command under this policy has every credential location on
+    /// this host hidden from it.
+    ///
+    /// One that contains a directory the command works in is left visible, and
+    /// without a home directory nothing says where they are.
+    #[must_use]
+    pub fn hides_every_credential(&self) -> bool {
+        home_directory().is_some()
+            && self.credential_paths().is_ok_and(|hidden| {
+                existing_credential_paths(&self.workspace)
+                    .iter()
+                    .all(|path| hidden.iter().any(|covered| path.starts_with(covered)))
+            })
     }
 }
 
@@ -231,6 +271,11 @@ pub struct PolicyPaths {
     pub protected_paths: Vec<Utf8PathBuf>,
     /// Existing credential locations masked by the backend.
     pub credential_paths: Vec<Utf8PathBuf>,
+    /// The only other places a command can read, for a backend that hides
+    /// everything it does not name. Empty where reading is open.
+    pub readable_roots: Vec<Utf8PathBuf>,
+    /// Sockets of host services covered on Linux, when the helper can.
+    pub service_sockets: Vec<Utf8PathBuf>,
 }
 
 /// A way to restrict what a command can reach.
@@ -244,6 +289,30 @@ pub trait Sandbox {
 
     /// Reports what this host can enforce.
     fn support(&self) -> Support;
+
+    /// Whether a command this backend wraps runs under its restriction. A
+    /// partial backend may hold one too, and says what it leaves open.
+    fn holds_commands(&self) -> bool {
+        self.support().is_full()
+    }
+
+    /// Whether a command with a gate reaches that and nothing else, or why
+    /// not. A command that has one is refused where this fails.
+    fn holds_to_gate(&self) -> std::result::Result<(), String> {
+        if self.support().is_full() {
+            return Ok(());
+        }
+        Err(self
+            .support()
+            .reason()
+            .unwrap_or("no sandbox works here")
+            .to_owned())
+    }
+
+    /// Returns what this command could reach under the policy.
+    fn paths(&self, _prepared: &PreparedCommand, policy: &SandboxPolicy) -> Result<PolicyPaths> {
+        policy.resolved_paths()
+    }
 
     /// Returns writable scratch directories added by this backend.
     /// These are separate from host workspace grants.
@@ -292,7 +361,50 @@ pub fn detect() -> Box<dyn Sandbox> {
     if cfg!(target_os = "linux") {
         return Box::new(LinuxSandbox::detect());
     }
+    #[cfg(windows)]
+    if windows_container_chosen() {
+        return Box::new(crate::container::WindowsContainer);
+    }
     Box::new(NullSandbox)
+}
+
+/// Runs every command of this process in the Windows container from now on.
+///
+/// `helper` is this program, which holds each command as a second process, and
+/// `folder` the one contained commands keep temporary files and packages in.
+/// Other systems have their own sandbox and ignore the choice.
+pub fn choose_windows_container(helper: Utf8PathBuf, folder: Utf8PathBuf) {
+    #[cfg(windows)]
+    crate::container::choose(helper, folder);
+    #[cfg(not(windows))]
+    let _ = (helper, folder);
+}
+
+/// Whether commands run in the Windows container or not at all.
+#[must_use]
+pub fn windows_container_chosen() -> bool {
+    #[cfg(windows)]
+    {
+        crate::container::chosen()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// What to tell the user about the shell of the Windows container, when it is
+/// not the one commands would run in without it.
+#[must_use]
+pub fn windows_container_shell_note() -> Option<&'static str> {
+    #[cfg(windows)]
+    {
+        crate::container::shell_note()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
 }
 
 /// Cache directories under the home directory that build tools write.
@@ -388,8 +500,8 @@ pub fn cache_roots(
     let protected: Vec<Utf8PathBuf> = home.as_ref().map_or_else(Vec::new, |home| {
         PROTECTED_HOME_DIRECTORIES
             .iter()
-            .chain(CREDENTIAL_PATHS.iter())
             .map(|relative| home.join(relative))
+            .chain(credential_locations(home))
             .collect()
     });
     let mut roots: Vec<CacheRoot> = Vec::new();
@@ -471,6 +583,11 @@ pub fn guidance(support: &Support) -> Option<String> {
     if support.is_full() {
         return None;
     }
+    #[cfg(windows)]
+    if windows_container_chosen() {
+        return matches!(support, Support::Unsupported { .. })
+            .then(|| crate::container::UNAVAILABLE_HINT.to_owned());
+    }
     let linux = cfg!(target_os = "linux");
     let os_release = if linux {
         std::fs::read_to_string("/etc/os-release").unwrap_or_default()
@@ -506,7 +623,7 @@ fn guidance_with(
                 .to_owned(),
         ),
         ("windows", _) => Some(
-            "Windows has no command sandbox in this version; commands run under the permission mode only, with --allow-unsandboxed or allow_unsandboxed = true (the Windows default)"
+            "no sandbox was chosen; commands run under the permission mode only, with --allow-unsandboxed or allow_unsandboxed = true (the Windows default). Set sandbox = \"windows\" to run them in the Windows container"
                 .to_owned(),
         ),
         ("linux", Support::Unsupported { .. }) => Some(format!(
@@ -514,7 +631,7 @@ fn guidance_with(
             install_command(os_release)
         )),
         ("linux", Support::Partial { .. }) => Some(if apparmor.map(str::trim) == Some("1") {
-            "Ubuntu's AppArmor blocks unprivileged user namespaces for bwrap; add the AppArmor profile from the README section \"Linux sandbox\" or run sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0".to_owned()
+            "Ubuntu's AppArmor blocks unprivileged user namespaces for bwrap; add the AppArmor profile in REFERENCE.md under Linux sandbox or run sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0".to_owned()
         } else if container {
             container_hint()
         } else {
@@ -606,6 +723,21 @@ fn unavailable_with(backend: &str, support: &Support, container: bool) -> RuneEr
     })
 }
 
+/// The error for a command that nothing here can hold to the hosts the user
+/// named. Running it would open every host.
+#[must_use]
+pub fn not_held(reason: &str) -> RuneError {
+    RuneError::new(
+        ErrorCode::Unsupported,
+        format!("the command was not run: nothing here can hold it to network_hosts: {reason}"),
+    )
+    .with_hint(if cfg!(windows) && !windows_container_chosen() {
+        "set sandbox = \"windows\" to run commands in the Windows container, or remove network_hosts; --network lets commands reach every host for one run"
+    } else {
+        "--network lets commands reach every host for one run; without network_hosts they run as before"
+    })
+}
+
 /// Returns the error for a path the backend cannot express a rule about.
 fn unresolved(path: &Utf8Path, what: &str) -> RuneError {
     RuneError::new(
@@ -630,52 +762,114 @@ fn resolve(path: &Utf8Path, what: &str) -> Result<Utf8PathBuf> {
 /// point the profile is built rather than being carried on the policy. A policy
 /// that named its own home would let a caller move what is hidden.
 fn home_directory() -> Option<Utf8PathBuf> {
-    let home = std::env::var("HOME")
-        .ok()
-        .filter(|value| !value.is_empty())?;
-    let path = Utf8PathBuf::from(home);
-    path.is_dir().then_some(path)
+    rune_core::paths::home_directory().filter(|path| path.is_dir())
 }
 
-/// Returns the credential paths that exist under a home directory.
-///
-/// Each is resolved to the location the kernel sees, so a rule about it covers
-/// the same bytes a command would open. That resolution is what makes the rule
-/// match: a sandbox rule names a resolved path, and a rule about the spelling a
-/// path was built from matches nothing. A path that is not present is skipped,
-/// since it holds nothing to protect, and a rule about it is either dead weight
-/// or, on Linux, a mount that cannot be created.
-fn credential_paths_under(home: &Utf8Path) -> Vec<Utf8PathBuf> {
-    CREDENTIAL_PATHS
-        .iter()
-        .map(|relative| home.join(relative))
-        .filter(|path| path.exists())
-        .filter_map(|path| path.canonicalize_utf8().ok())
+/// Where credentials lie under a home directory: the private files every part
+/// of Rune knows, and Rune's own directories.
+fn credential_locations(home: &Utf8Path) -> Vec<Utf8PathBuf> {
+    PrivateFiles::new(Some(home), &[])
+        .locations(home)
+        .into_iter()
+        .map(|location| location.path)
+        .chain(RUNE_DIRECTORIES.map(|relative| home.join(relative)))
         .collect()
 }
 
-/// Returns the credential paths that exist on this host.
+/// Resolves the paths that exist to the location the kernel sees.
 ///
-/// The fixed locations are joined to the home directory. Rune's own roots are
-/// added where this process resolves them, because `RUNE_HOME` and the XDG
-/// variables move the credential file, and a mask that stayed at the default
-/// would leave the moved file readable. The credential file is named on its own
-/// as well, so it stays hidden even when its directory cannot be.
-fn existing_credential_paths() -> Vec<Utf8PathBuf> {
-    let mut paths = home_directory().map_or_else(Vec::new, |home| credential_paths_under(&home));
-    let own = Paths::from_process();
-    let credentials_file = own.credentials_file();
-    for path in [own.config_root, own.state_root, credentials_file] {
+/// That resolution is what makes a rule match: a sandbox rule names a resolved
+/// path, and a rule about the spelling a path was built from matches nothing. A
+/// path that is not present is skipped, since it holds nothing to protect, and a
+/// rule about it is either dead weight or, on Linux, a mount that cannot be
+/// created.
+fn existing(paths: impl IntoIterator<Item = Utf8PathBuf>) -> Vec<Utf8PathBuf> {
+    let mut found = Vec::new();
+    for path in paths {
         // A root built from an unset home is relative, and would resolve
         // against whatever directory this process happens to be in.
-        if !path.is_absolute() {
-            continue;
-        }
-        if let Ok(resolved) = path.canonicalize_utf8()
-            && !paths.contains(&resolved)
+        if path.is_absolute()
+            && let Ok(resolved) = path.canonicalize_utf8()
+            && !found.contains(&resolved)
         {
-            paths.push(resolved);
+            found.push(resolved);
         }
+    }
+    found
+}
+
+/// Returns the credential paths that exist on this host, for a command that
+/// works in `workspace`: the private files, with what the user added to them,
+/// and Rune's own directories where this process resolves them and at their
+/// defaults.
+fn existing_credential_paths(workspace: &Utf8Path) -> Vec<Utf8PathBuf> {
+    let own = Paths::from_process();
+    existing(
+        home_directory()
+            .iter()
+            .flat_map(|home| credential_locations(home))
+            .chain(
+                PrivateFiles::current()
+                    .locations(workspace)
+                    .into_iter()
+                    .map(|location| location.path),
+            )
+            .chain([own.config_root, own.state_root]),
+    )
+}
+
+/// The sockets of host services a command on Linux is kept from: whoever can
+/// reach one acts through the service, outside the sandbox. One in a directory
+/// the command works in stays visible, as a credential there does.
+#[cfg(target_os = "linux")]
+fn service_sockets(writable: &[Utf8PathBuf]) -> Vec<Utf8PathBuf> {
+    let user = rustix::process::getuid().as_raw();
+    masked_paths(&existing(PrivateFiles::current().sockets(user)), writable)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn service_sockets(_writable: &[Utf8PathBuf]) -> Vec<Utf8PathBuf> {
+    Vec::new()
+}
+
+/// Appends the mounts that hide each path. The mask is the same kind of node as
+/// what it covers.
+fn push_masks(argv: &mut Vec<String>, paths: &[Utf8PathBuf]) {
+    for path in paths {
+        if path.is_dir() {
+            // A directory is covered by an empty filesystem, which hides
+            // everything under it in one operation.
+            argv.extend(["--tmpfs".to_owned(), path.to_string()]);
+        } else {
+            // A single file cannot take a tmpfs, because that would turn it
+            // into a directory and change what the path is. It is covered by
+            // the null device instead, which carries no data. Read-only, so the
+            // mask cannot be replaced by a write.
+            argv.extend([
+                "--ro-bind".to_owned(),
+                NULL_DEVICE.to_owned(),
+                path.to_string(),
+            ]);
+        }
+    }
+}
+
+/// [`existing_credential_paths`] for the Windows container: `home` is found by
+/// the variables Windows sets, and `more` are places only Windows has.
+#[cfg(windows)]
+pub(crate) fn credential_paths_on_windows(
+    workspace: &Utf8Path,
+    home: Option<&Utf8Path>,
+    more: &[&str],
+) -> Vec<Utf8PathBuf> {
+    let mut paths = existing_credential_paths(workspace);
+    if let Some(home) = home {
+        paths.extend(existing(credential_locations(home)));
+        paths.extend(
+            more.iter()
+                .map(|relative| home.join(relative))
+                .filter(|path| path.exists()),
+        );
     }
     paths
 }
@@ -687,7 +881,10 @@ fn existing_credential_paths() -> Vec<Utf8PathBuf> {
 /// entry for the same secret still applies. A location inside another masked
 /// directory is left out too, since the directory already hides it and a
 /// second mount inside an emptied directory has nothing to cover.
-fn masked_paths(credentials: &[Utf8PathBuf], writable: &[Utf8PathBuf]) -> Vec<Utf8PathBuf> {
+pub(crate) fn masked_paths(
+    credentials: &[Utf8PathBuf],
+    writable: &[Utf8PathBuf],
+) -> Vec<Utf8PathBuf> {
     let reachable: Vec<&Utf8PathBuf> = credentials
         .iter()
         .filter(|credential| !writable.iter().any(|root| root.starts_with(credential)))
@@ -714,7 +911,7 @@ fn masked_paths(credentials: &[Utf8PathBuf], writable: &[Utf8PathBuf]) -> Vec<Ut
 /// exist, but leaves source files writable and creates no host directories.
 /// Discovery includes nested repositories and fails closed if a source
 /// directory cannot be inspected. Symlinks and Git metadata are not traversed.
-fn protected_paths(writable: &[Utf8PathBuf]) -> Result<Vec<Utf8PathBuf>> {
+pub(crate) fn protected_paths(writable: &[Utf8PathBuf]) -> Result<Vec<Utf8PathBuf>> {
     let mut paths = Vec::new();
     let mut pending = writable.to_vec();
     let mut visited = std::collections::BTreeSet::new();
@@ -866,16 +1063,23 @@ impl Sandbox for NullSandbox {
 
     fn support(&self) -> Support {
         Support::Unsupported {
-            reason: format!("{} has no supported sandbox backend", std::env::consts::OS),
+            reason: if cfg!(windows) {
+                "windows commands have no sandbox until `sandbox` chooses one".to_owned()
+            } else {
+                format!("{} has no supported sandbox backend", std::env::consts::OS)
+            },
         }
     }
 
     fn wrap(
         &self,
         prepared: &PreparedCommand,
-        _policy: &SandboxPolicy,
+        policy: &SandboxPolicy,
         allow_unsandboxed: bool,
     ) -> Result<PreparedCommand> {
+        if policy.gate.is_some() {
+            return Err(not_held("commands have no sandbox"));
+        }
         if allow_unsandboxed {
             return Ok(prepared.clone());
         }
@@ -932,7 +1136,7 @@ impl MacSandbox {
     ///   contains a credential path, which is the case when the home directory
     ///   itself is the workspace, would re-grant the very path that was denied.
     pub fn profile(policy: &SandboxPolicy) -> Result<String> {
-        Self::profile_with(policy, &existing_credential_paths())
+        Self::profile_with(policy, &existing_credential_paths(&policy.workspace))
     }
 
     /// Returns the generated profile for a policy and an explicit credential
@@ -981,6 +1185,13 @@ impl MacSandbox {
         }
         if !policy.network {
             let _ = writeln!(profile, "(deny network*)");
+            if let Some(gate) = &policy.gate {
+                let _ = writeln!(
+                    profile,
+                    "(allow network-outbound (remote ip \"localhost:{}\"))",
+                    gate.port
+                );
+            }
         }
         Ok(profile)
     }
@@ -1013,6 +1224,9 @@ impl Sandbox for MacSandbox {
         allow_unsandboxed: bool,
     ) -> Result<PreparedCommand> {
         if !self.support.is_full() {
+            if let Some(reason) = self.support.reason().filter(|_| policy.gate.is_some()) {
+                return Err(not_held(reason));
+            }
             if allow_unsandboxed {
                 return Ok(prepared.clone());
             }
@@ -1065,6 +1279,9 @@ fn probe_seatbelt() -> Support {
 pub struct LinuxSandbox {
     support: Support,
     helper: Option<Utf8PathBuf>,
+    /// Whether the helper can cover the sockets of host services. One before
+    /// 0.5 cannot mount over anything but a plain file.
+    hides_sockets: bool,
 }
 
 impl LinuxSandbox {
@@ -1072,8 +1289,18 @@ impl LinuxSandbox {
     #[must_use]
     pub fn detect() -> Self {
         let helper = find_on_path(NAMESPACE_HELPER);
-        let support = probe_namespaces(helper.as_deref());
-        Self { support, helper }
+        let mut masks = Vec::new();
+        push_masks(&mut masks, &service_sockets(&[]));
+        let mut support = probe_namespaces(helper.as_deref(), &masks);
+        let hides_sockets = support.is_full();
+        if !hides_sockets && !masks.is_empty() {
+            support = probe_namespaces(helper.as_deref(), &[]);
+        }
+        Self {
+            support,
+            helper,
+            hides_sockets,
+        }
     }
 
     /// Builds a backend with a known probe result.
@@ -1082,6 +1309,7 @@ impl LinuxSandbox {
         Self {
             support,
             helper: None,
+            hides_sockets: true,
         }
     }
 
@@ -1095,6 +1323,7 @@ impl LinuxSandbox {
         Self {
             support: Support::Full,
             helper: Some(helper),
+            hides_sockets: true,
         }
     }
 
@@ -1103,6 +1332,7 @@ impl LinuxSandbox {
         helper: &Utf8Path,
         prepared: &PreparedCommand,
         policy: &SandboxPolicy,
+        hides_sockets: bool,
     ) -> Result<Vec<String>> {
         let mut argv = vec![
             helper.as_str().to_owned(),
@@ -1133,6 +1363,16 @@ impl LinuxSandbox {
             String::from("/tmp"),
         ]);
         let paths = policy.resolved_paths()?;
+        // Everything outside the temporary directory can be read already.
+        for root in &policy.read_roots {
+            if let Ok(resolved) = resolve(root, "a readable directory")
+                && resolved.starts_with("/tmp")
+            {
+                argv.push(String::from("--ro-bind"));
+                argv.push(resolved.as_str().to_owned());
+                argv.push(resolved.into_string());
+            }
+        }
         let writable = &paths.writable_roots;
         for resolved in writable {
             argv.push(String::from("--bind"));
@@ -1149,24 +1389,26 @@ impl LinuxSandbox {
         // The credential locations are covered last, so the mask is the rule
         // that applies to a path a writable bind would otherwise expose, which
         // is the case when the home directory is itself the workspace.
-        for credential in &paths.credential_paths {
-            if credential.is_dir() {
-                // A directory is covered by an empty filesystem, which hides
-                // everything under it in one operation.
-                argv.push(String::from("--tmpfs"));
-                argv.push(credential.as_str().to_owned());
-            } else {
-                // A single file cannot take a tmpfs, because that would turn it
-                // into a directory and change what the path is. It is covered
-                // by the null device instead, which is the same kind of node and
-                // carries no data. Read-only, so the mask cannot be replaced by
-                // a write.
-                argv.push(String::from("--ro-bind"));
-                argv.push(String::from(NULL_DEVICE));
-                argv.push(credential.as_str().to_owned());
+        push_masks(&mut argv, &paths.credential_paths);
+        if hides_sockets {
+            push_masks(&mut argv, &paths.service_sockets);
+        }
+        let mut inside = Vec::new();
+        if let Some(gate) = policy.gate.as_ref().filter(|_| !policy.network) {
+            let Some(socket) = &gate.socket else {
+                return Err(not_held("its gate has no socket"));
+            };
+            // The folder of the socket is in the host's own `/tmp`, which is
+            // hidden above, so only these two are there. Last, so that nothing
+            // covers them again.
+            let program = socket.with_file_name("rune");
+            for (from, to) in [(&gate.program, &program), (socket, socket)] {
+                argv.extend(["--ro-bind".to_owned(), from.to_string(), to.to_string()]);
             }
+            inside = Way::step(&program, socket);
         }
         argv.push(String::from("--"));
+        argv.extend(inside);
         argv.extend(prepared.argv.iter().cloned());
         Ok(argv)
     }
@@ -1219,6 +1461,9 @@ impl Sandbox for LinuxSandbox {
         allow_unsandboxed: bool,
     ) -> Result<PreparedCommand> {
         if !self.support.is_full() {
+            if let Some(reason) = self.support.reason().filter(|_| policy.gate.is_some()) {
+                return Err(not_held(reason));
+            }
             if allow_unsandboxed {
                 return Ok(prepared.clone());
             }
@@ -1230,13 +1475,14 @@ impl Sandbox for LinuxSandbox {
             return Err(unavailable(self.name(), &self.support));
         };
         Ok(PreparedCommand {
-            argv: Self::argv(&helper, prepared, policy)?,
+            argv: Self::argv(&helper, prepared, policy, self.hides_sockets)?,
             ..prepared.clone()
         })
     }
 }
 
-/// Looks the sandbox helper up, refusing any copy a repository could supply.
+/// Looks a program up, such as the sandbox helper, refusing any copy a
+/// repository could supply.
 ///
 /// The helper runs outside the sandbox it builds, so a program named `bwrap`
 /// in the workspace would run with the user's full authority the moment a
@@ -1244,7 +1490,7 @@ impl Sandbox for LinuxSandbox {
 /// directory are searched: a relative entry such as `.` names whatever
 /// directory Rune runs in. The rest of `PATH` is the user's own, so it
 /// decides as it does in their shell.
-fn find_on_path(program: &str) -> Option<Utf8PathBuf> {
+pub(crate) fn find_on_path(program: &str) -> Option<Utf8PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let cwd = std::env::current_dir().ok();
     let home = rune_core::paths::home_directory();
@@ -1281,21 +1527,16 @@ fn find_helper(
 /// A helper that is installed but cannot build a namespace has to be told apart
 /// from an absent one: the command would still run, with whatever restriction
 /// the host happened to allow.
-fn probe_namespaces(helper: Option<&Utf8Path>) -> Support {
+fn probe_namespaces(helper: Option<&Utf8Path>, masks: &[String]) -> Support {
     let Some(helper) = helper else {
         return Support::Unsupported {
             reason: "the bubblewrap helper (bwrap) is not installed".to_owned(),
         };
     };
     match Command::new(helper.as_str())
-        .args([
-            "--ro-bind",
-            "/",
-            "/",
-            "--proc",
-            "/proc",
-            PROBE_NAMESPACE_PROGRAM,
-        ])
+        .args(["--ro-bind", "/", "/", "--proc", "/proc"])
+        .args(masks)
+        .arg(PROBE_NAMESPACE_PROGRAM)
         .stdin(Stdio::null())
         .output()
     {
@@ -1361,6 +1602,12 @@ mod tests {
         (dir, home)
     }
 
+    /// Every credential location, relative to the home directory.
+    fn credential_names() -> Vec<&'static str> {
+        use rune_core::private_files::{HOME_DIRECTORIES, HOME_FILES};
+        [HOME_DIRECTORIES, HOME_FILES, &RUNE_DIRECTORIES].concat()
+    }
+
     fn no_variables(_: &str) -> Option<String> {
         None
     }
@@ -1412,13 +1659,14 @@ mod tests {
     #[test]
     fn cache_roots_never_include_credential_paths() {
         // Every entry exists, as a directory, so only the protection refuses it.
-        let directories: Vec<&str> = CREDENTIAL_PATHS
+        let names = credential_names();
+        let directories: Vec<&str> = names
             .iter()
             .copied()
             .chain([".ssh/keys", ".config/rune/cache", ".cache"])
             .collect();
         let (_dir, home) = home_with(&directories);
-        let configured: Vec<String> = CREDENTIAL_PATHS
+        let configured: Vec<String> = names
             .iter()
             .map(|path| format!("~/{path}"))
             .chain(["~/.ssh/keys".to_owned(), "~/.config/rune/cache".to_owned()])
@@ -1429,7 +1677,7 @@ mod tests {
         assert!(roots.is_empty(), "{roots:?}");
         let (defaults, _) = cache_roots(None, Some(&home), &variables);
         assert!(
-            defaults.iter().all(|root| !CREDENTIAL_PATHS
+            defaults.iter().all(|root| !names
                 .iter()
                 .any(|path| root.path.starts_with(home.join(path)))),
             "{defaults:?}"
@@ -1652,7 +1900,7 @@ mod tests {
             guidance_with("linux", &refused, "ID=ubuntu\n", Some("1\n"), false).expect("guidance");
         assert_eq!(
             blocked,
-            "Ubuntu's AppArmor blocks unprivileged user namespaces for bwrap; add the AppArmor profile from the README section \"Linux sandbox\" or run sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0"
+            "Ubuntu's AppArmor blocks unprivileged user namespaces for bwrap; add the AppArmor profile in REFERENCE.md under Linux sandbox or run sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0"
         );
         assert_eq!(
             guidance_with("linux", &refused, "ID=ubuntu\n", Some("0\n"), false).as_deref(),
@@ -1683,7 +1931,7 @@ mod tests {
         let guidance = guidance_with("windows", &support, "", None, false).expect("guidance");
         assert_eq!(
             guidance,
-            "Windows has no command sandbox in this version; commands run under the permission mode only, with --allow-unsandboxed or allow_unsandboxed = true (the Windows default)"
+            "no sandbox was chosen; commands run under the permission mode only, with --allow-unsandboxed or allow_unsandboxed = true (the Windows default). Set sandbox = \"windows\" to run them in the Windows container"
         );
         #[cfg(windows)]
         {
@@ -1839,8 +2087,8 @@ mod tests {
         let (_guard, policy, _credentials, _paths) = reported_paths_fixture();
         let prepared =
             prepare("echo fixture", &policy.workspace, None, environment()).expect("prepare");
-        let argv =
-            LinuxSandbox::argv(Utf8Path::new("/fixture/bwrap"), &prepared, &policy).expect("argv");
+        let argv = LinuxSandbox::argv(Utf8Path::new("/fixture/bwrap"), &prepared, &policy, true)
+            .expect("argv");
         let host_paths = policy.resolved_paths().expect("host paths");
         for path in &host_paths.writable_roots {
             assert!(
@@ -2096,6 +2344,100 @@ mod tests {
         assert!(!wrapped.argv.contains(&String::from("--unshare-net")));
     }
 
+    #[test]
+    fn what_cannot_hold_a_command_to_its_gate_refuses_it() {
+        let (_dir, dir) = tempdir();
+        let prepared = prepare("echo hello", dir.as_path(), None, environment()).expect("prepare");
+        let policy = policy(dir.as_path()).with_gate(Way::through(4711));
+        let half = || Support::Partial {
+            reason: "half of it".to_owned(),
+        };
+        let backends: [Box<dyn Sandbox>; 3] = [
+            Box::new(NullSandbox),
+            Box::new(LinuxSandbox::with_support(half())),
+            Box::new(MacSandbox::with_support(half())),
+        ];
+        for backend in backends {
+            assert!(backend.holds_to_gate().is_err(), "{}", backend.name());
+            // Running it freely would open every host.
+            for allow_unsandboxed in [false, true] {
+                let error = backend
+                    .wrap(&prepared, &policy, allow_unsandboxed)
+                    .expect_err("refused");
+                assert!(error.message().contains("network_hosts"), "{error}");
+                assert!(error.hint().is_some_and(|hint| hint.contains("--network")));
+            }
+        }
+    }
+
+    // The text only: whether the system follows it is seen where it runs.
+    #[cfg(unix)]
+    #[test]
+    fn the_seatbelt_profile_leaves_a_gate_as_the_only_way_out() {
+        let (_dir, dir) = tempdir();
+        let profile = |policy: &SandboxPolicy| MacSandbox::profile(policy).expect("profile");
+        let gate = policy(dir.as_path()).with_gate(Way::through(4711));
+        let text = profile(&gate);
+        let about_network: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("network"))
+            .collect();
+        // The last rule that matches decides.
+        assert_eq!(
+            about_network,
+            [
+                "(deny network*)",
+                "(allow network-outbound (remote ip \"localhost:4711\"))"
+            ]
+        );
+        let open = SandboxPolicy {
+            network: true,
+            ..gate
+        };
+        assert!(!profile(&open).contains("network"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_linux_argv_keeps_its_own_network_and_puts_the_gate_in_it() {
+        let (_dir, dir) = tempdir();
+        let sandbox = LinuxSandbox::with_helper(Utf8PathBuf::from("/usr/bin/bwrap"));
+        let prepared = prepare("echo hello", dir.as_path(), None, environment()).expect("prepare");
+        let hosts = crate::network::Hosts::new(
+            rune_core::hosts::HostList::default(),
+            "/fixture/rune".into(),
+            &|_| None,
+        );
+        let gate = crate::network::Gate::open(
+            &std::sync::Arc::new(hosts),
+            rune_core::hosts::HostList::default(),
+        )
+        .expect("a gate");
+        let policy = policy(dir.as_path()).with_gate(gate.way().clone());
+        let argv = sandbox.wrap(&prepared, &policy, false).expect("wrap").argv;
+        assert!(argv.contains(&"--unshare-net".to_owned()));
+        let separator = argv.iter().position(|arg| arg == "--").expect("separator");
+        let socket = gate.way().socket.clone().expect("a socket");
+        let program = socket.with_file_name("rune");
+        assert_eq!(
+            argv[separator.saturating_sub(6)..separator],
+            [
+                "--ro-bind",
+                "/fixture/rune",
+                program.as_str(),
+                "--ro-bind",
+                socket.as_str(),
+                socket.as_str()
+            ]
+        );
+        let inside = &argv[separator.saturating_add(1)..];
+        assert_eq!(
+            inside[..4],
+            [program.as_str(), "__relay", "run", socket.as_str()]
+        );
+        assert_eq!(inside[4..], prepared.argv);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn a_full_backend_without_a_helper_refuses() {
@@ -2113,7 +2455,7 @@ mod tests {
 
     #[test]
     fn an_absent_namespace_helper_is_reported_by_name() {
-        let support = probe_namespaces(None);
+        let support = probe_namespaces(None, &[]);
         assert!(!support.is_full());
         assert!(
             support
@@ -2237,7 +2579,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     fn credential_home() -> (TempDir, Utf8PathBuf) {
         let (dir, home) = tempdir();
-        for relative in CREDENTIAL_PATHS {
+        for relative in credential_names() {
             let path = home.join(relative);
             if let Some((parent, _)) = relative.rsplit_once('/') {
                 std::fs::create_dir_all(home.join(parent)).expect("credential parent");
@@ -2253,7 +2595,7 @@ mod tests {
     /// Returns a profile over a fixture home rather than this process's own.
     #[cfg(target_os = "macos")]
     fn profile_for(home: &Utf8Path, workspace: &Utf8Path) -> String {
-        MacSandbox::profile_with(&policy(workspace), &credential_paths_under(home))
+        MacSandbox::profile_with(&policy(workspace), &existing(credential_locations(home)))
             .expect("profile")
     }
 
@@ -2262,10 +2604,10 @@ mod tests {
     fn a_profile_denies_reads_of_the_credential_locations() {
         let (_home_guard, home) = credential_home();
         let (_workspace_guard, workspace) = tempdir();
-        let credentials = credential_paths_under(&home);
+        let credentials = existing(credential_locations(&home));
         assert_eq!(
             credentials.len(),
-            CREDENTIAL_PATHS.len(),
+            credential_locations(&home).len(),
             "the fixture did not produce every credential path: {credentials:?}"
         );
         let policy = policy(workspace.as_path());
@@ -2339,7 +2681,7 @@ mod tests {
         let (_guard, home) = tempdir();
         std::fs::create_dir(home.join(".ssh")).expect("ssh directory");
         let expected = home.join(".ssh").canonicalize_utf8().expect("resolved");
-        assert_eq!(credential_paths_under(&home), vec![expected]);
+        assert_eq!(existing(credential_locations(&home)), vec![expected]);
     }
 
     #[cfg(target_os = "linux")]
@@ -2468,7 +2810,7 @@ mod tests {
             .strip_prefix("/home/u")
             .expect("the default state root is under the home directory");
         assert!(
-            CREDENTIAL_PATHS.contains(&state.as_str()),
+            credential_names().contains(&state.as_str()),
             "`{state}` holds the credential file and is not masked"
         );
     }
@@ -2567,8 +2909,8 @@ mod tests {
         assert_eq!(paths.protected_paths.len(), repositories.len() * 2);
         let prepared =
             prepare("echo fixture", &policy.workspace, None, environment()).expect("prepare");
-        let argv =
-            LinuxSandbox::argv(Utf8Path::new("/fixture/bwrap"), &prepared, &policy).expect("argv");
+        let argv = LinuxSandbox::argv(Utf8Path::new("/fixture/bwrap"), &prepared, &policy, true)
+            .expect("argv");
         let last_writable_bind = argv.iter().rposition(|arg| arg == "--bind").expect("bind");
         for protected in &paths.protected_paths {
             let read_only = argv

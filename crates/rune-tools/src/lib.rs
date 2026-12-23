@@ -5,17 +5,22 @@
 
 pub mod apply_patch;
 pub mod ask_user;
+pub mod changes;
 pub mod command_tool;
 pub mod contract;
 pub mod create_directory;
+mod edit_check;
 pub mod edit_file;
+mod encoding;
 pub mod git_diff;
 pub mod glob_files;
 pub mod grep_files;
+pub mod hosts;
 pub mod inventory;
 pub mod matching;
 pub mod mcp_tools;
 pub mod mutation;
+mod plain_output;
 pub mod preview;
 pub mod read_file;
 pub mod read_tool_result;

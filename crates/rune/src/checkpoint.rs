@@ -13,7 +13,7 @@ use std::time::Duration;
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_session::event::{Boundary, RestoreDirection, SessionEvent};
 pub use rune_session::shadow::{
-    ChangeKind, FileChange, Shadow, Snapshot, remove_session, store_size,
+    ChangeKind, FileChange, NotHeld, Shadow, Snapshot, remove_session, store_size,
 };
 
 /// Largest a workspace's checkpoint store may grow before old sessions are removed.
@@ -28,6 +28,8 @@ pub struct CheckpointRecord {
     pub boundary: Boundary,
     pub snapshot: Snapshot,
     pub complete: bool,
+    /// The command it was taken before, for one in the middle of a turn.
+    pub before: Option<String>,
 }
 
 impl CheckpointRecord {
@@ -40,6 +42,7 @@ impl CheckpointRecord {
             parent: self.snapshot.parent.clone(),
             skipped: self.snapshot.skipped.clone(),
             complete: self.complete,
+            before: self.before.clone(),
         }
     }
 }
@@ -69,8 +72,16 @@ pub struct Timeline {
     /// Turns whose start and end trees differ, oldest first.
     changed: Vec<u64>,
     undone: BTreeSet<u64>,
-    /// Turn and saved commit of each undo not yet redone, oldest first.
-    redo: Vec<(u64, String)>,
+    /// Each step back not yet redone, oldest first.
+    redo: Vec<Undone>,
+}
+
+/// One step back: the turns it took back, oldest first, and the commit that
+/// holds the files as they were before it.
+#[derive(Clone, Debug)]
+struct Undone {
+    turns: Vec<u64>,
+    saved: String,
 }
 
 impl Timeline {
@@ -86,6 +97,31 @@ impl Timeline {
     /// Takes one event into account; events of other kinds are ignored.
     pub fn apply(&mut self, event: &SessionEvent) {
         match event {
+            // Taken in the middle of a turn: what the turn did is still told by
+            // its start and end.
+            SessionEvent::WorkspaceCheckpoint {
+                turn,
+                tree,
+                complete,
+                before: Some(_),
+                ..
+            } => {
+                if !self.starts.contains_key(turn) {
+                    let start = match &self.current {
+                        Some(current) => TurnStart {
+                            tree: current.clone(),
+                            complete: true,
+                        },
+                        None => TurnStart {
+                            tree: tree.clone(),
+                            complete: *complete,
+                        },
+                    };
+                    self.starts.insert(*turn, start);
+                }
+                self.trees.push((*turn, tree.clone()));
+                self.current = Some(tree.clone());
+            }
             SessionEvent::WorkspaceCheckpoint {
                 turn,
                 boundary,
@@ -137,25 +173,52 @@ impl Timeline {
                 turn,
                 direction,
                 target,
-                ..
+                saved,
             } => {
                 match direction {
-                    RestoreDirection::Undo => {
-                        self.undone.insert(*turn);
-                        if let SessionEvent::Restored { saved, .. } = event {
-                            self.redo.push((*turn, saved.clone()));
+                    RestoreDirection::Undo => self.took_back(vec![*turn], saved),
+                    RestoreDirection::Redo => {
+                        self.undone.remove(turn);
+                        for turn in self.redo.pop().map(|step| step.turns).unwrap_or_default() {
+                            self.undone.remove(&turn);
                         }
                     }
-                    RestoreDirection::Redo => {
-                        self.redo.pop();
-                        self.undone.remove(turn);
+                    // Going back to before a turn takes back every turn from it
+                    // on. A checkpoint in the middle of one takes back a part,
+                    // which is no step of its own here.
+                    RestoreDirection::Turn => {
+                        let before = self.before_turn(*turn);
+                        if before.is_some_and(|before| before.tree == *target) {
+                            let turns = self
+                                .changed
+                                .iter()
+                                .copied()
+                                .filter(|changed| changed >= turn && !self.undone.contains(changed))
+                                .collect();
+                            self.took_back(turns, saved);
+                        }
                     }
-                    RestoreDirection::Turn => {}
                 }
                 self.current = Some(target.clone());
             }
             _ => {}
         }
+    }
+
+    /// Notes a step back over `turns`, if there were any.
+    fn took_back(&mut self, turns: Vec<u64>, saved: &str) {
+        if !turns.is_empty() {
+            self.undone.extend(&turns);
+            self.redo.push(Undone {
+                turns,
+                saved: saved.to_owned(),
+            });
+        }
+    }
+
+    /// Whether `turn` changed files.
+    pub fn changed_files(&self, turn: u64) -> bool {
+        self.changed.contains(&turn)
     }
 
     /// Turn and start tree of the newest turn that changed files and is not undone.
@@ -171,14 +234,10 @@ impl Timeline {
             })
     }
 
-    /// Turn and saved commit of the newest undo not yet redone.
+    /// Last turn and saved commit of the newest step back not yet redone.
     pub fn redo_target(&self) -> Option<(u64, String)> {
-        self.redo.last().cloned()
-    }
-
-    /// The start checkpoint recorded for a turn.
-    pub fn turn_start(&self, turn: u64) -> Option<&TurnStart> {
-        self.starts.get(&turn)
+        let step = self.redo.last()?;
+        Some((*step.turns.last()?, step.saved.clone()))
     }
 
     /// The tree the workspace held before `turn`: its start checkpoint, or the
@@ -209,6 +268,9 @@ pub struct RestoreRequest {
     pub turn: u64,
     pub target: String,
     pub direction: RestoreDirection,
+    /// Set when `target` is a checkpoint asked for by its id and not the state
+    /// before the turn, which may be the one thing that is not known.
+    pub by_id: bool,
 }
 
 /// What a restore did.
@@ -246,6 +308,7 @@ pub fn restore_to(
     record: &Record,
 ) -> Result<RestoreReport> {
     if request.direction != RestoreDirection::Redo
+        && !request.by_id
         && timeline
             .before_turn(request.turn)
             .is_some_and(|start| !start.complete)
@@ -272,7 +335,7 @@ pub fn restore_to(
     };
     if dry_run {
         return Ok(RestoreReport::Done(as_turn(
-            shadow.diff(&before, &request.target)?,
+            shadow.restoring(&before, &request.target)?,
         )));
     }
     let saved = shadow.commit(session, "before restore", before.clone(), skipped)?;
@@ -288,6 +351,139 @@ pub fn restore_to(
     Ok(RestoreReport::Done(changes))
 }
 
+/// Which restore a command asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestoreAsk {
+    Undo,
+    UndoConfirm,
+    Redo,
+    RedoConfirm,
+}
+
+/// Undoes or redoes through a session's checkpoints, or previews an undo.
+///
+/// Returns what to show the user, and what to tell the model when files changed.
+pub fn undo_or_redo(
+    checkpoints: &Checkpoints,
+    ask: RestoreAsk,
+    dry_run: bool,
+) -> (Vec<String>, Option<String>) {
+    let mut update = None;
+    let redo = matches!(ask, RestoreAsk::Redo | RestoreAsk::RedoConfirm);
+    let outcome = checkpoints.restore(
+        |timeline| {
+            let found = if redo {
+                timeline.redo_target()
+            } else {
+                timeline.undo_target()
+            };
+            Ok(found.map(|(turn, target)| RestoreRequest {
+                turn,
+                target,
+                direction: if redo {
+                    RestoreDirection::Redo
+                } else {
+                    RestoreDirection::Undo
+                },
+                by_id: false,
+            }))
+        },
+        matches!(ask, RestoreAsk::UndoConfirm | RestoreAsk::RedoConfirm),
+        dry_run,
+    );
+    let lines = match outcome {
+        Ok(None) if redo => vec!["nothing to redo".to_owned()],
+        Ok(None) => vec!["nothing to undo: no turn in this session changed files".to_owned()],
+        Ok(Some((_, RestoreReport::OutsideChanges(changes)))) => {
+            outside_change_lines(&changes, redo)
+        }
+        Ok(Some((request, RestoreReport::Done(changes)))) => {
+            let turn = request.turn;
+            let heading = if dry_run {
+                format!("undo preview: going back to before turn {turn} would")
+            } else if redo {
+                update = Some(format!(
+                    "Files were restored to their state after turn {turn}."
+                ));
+                format!("restored the workspace to after turn {turn}")
+            } else {
+                update = Some(format!(
+                    "Files were restored to their state before turn {turn}."
+                ));
+                format!("restored the workspace to before turn {turn}")
+            };
+            let line = |change: &FileChange| {
+                if redo {
+                    change.line()
+                } else {
+                    change.undo_line(!dry_run)
+                }
+            };
+            std::iter::once(heading)
+                .chain(changes.iter().map(line))
+                .collect()
+        }
+        Err(err) => error_lines(&err),
+    };
+    (lines, update)
+}
+
+/// What precedes the files a restore would replace although no turn changed them.
+pub const OUTSIDE_CHANGES: &str =
+    "these files changed outside this session since the last checkpoint:";
+
+/// The lines shown when files changed outside the session since its last checkpoint,
+/// with the command that goes ahead with the undo or the `redo` all the same.
+pub fn outside_change_lines(changes: &[FileChange], redo: bool) -> Vec<String> {
+    let mut lines = vec![OUTSIDE_CHANGES.to_owned()];
+    lines.extend(changes.iter().map(FileChange::line));
+    lines.push(
+        if redo {
+            "run /redo confirm to go ahead anyway, which replaces these changes"
+        } else {
+            "run /undo confirm to restore anyway (a snapshot of the current state is kept, so /redo brings it back)"
+        }
+        .to_owned(),
+    );
+    lines
+}
+
+/// An error and its hint, one line each.
+pub fn error_lines(err: &RuneError) -> Vec<String> {
+    let mut lines = vec![err.to_string()];
+    if let Some(hint) = err.hint() {
+        lines.push(format!("hint: {hint}"));
+    }
+    lines
+}
+
+/// Starts the checkpoints of a session in a workspace, or says with `true` that
+/// there is no repository to take them in.
+pub fn open(
+    paths: &rune_core::paths::Paths,
+    workspace: &camino::Utf8Path,
+    session: &str,
+    record: Record,
+    notify: Notify,
+) -> (Option<Checkpoints>, bool) {
+    match Shadow::open(paths, workspace) {
+        Ok(Some(shadow)) => (
+            Some(Checkpoints::start(
+                shadow,
+                session.to_owned(),
+                record,
+                notify,
+            )),
+            false,
+        ),
+        Ok(None) => (None, true),
+        Err(error) => {
+            notify(format!("checkpoint failed: {}", error.message()));
+            (None, false)
+        }
+    }
+}
+
 /// One snapshot the worker is asked to take.
 struct Job {
     turn: u64,
@@ -297,6 +493,8 @@ struct Job {
 /// What the worker publishes to the threads that wait on it.
 #[derive(Default)]
 struct State {
+    /// The session snapshots are taken for.
+    session: String,
     /// Turn of the latest start snapshot asked for.
     requested: u64,
     /// Turn of the latest start snapshot taken.
@@ -304,6 +502,8 @@ struct State {
     /// Turns whose start snapshot was not ready when a change began.
     late: BTreeSet<u64>,
     latest: Option<CheckpointRecord>,
+    /// Whether a snapshot was asked for, rather than only the preparation.
+    asked: bool,
     /// Jobs sent and jobs finished, so a restore can wait for the queue to drain.
     sent: u64,
     done: u64,
@@ -321,13 +521,68 @@ impl Shared {
     }
 }
 
+/// Which checkpoint holds the files a command is about to change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Held {
+    /// The one from before the turn.
+    AtStart,
+    /// One taken just now, by its commit.
+    Now(String),
+}
+
+/// Characters of a commit id shown and accepted for a checkpoint.
+pub const SHORT_ID: usize = 10;
+
+/// Finds a session's checkpoint by the start of its id, and returns its turn
+/// and tree.
+pub fn by_id(events: &[SessionEvent], id: &str) -> Result<(u64, String)> {
+    /// Shorter ids are too easily another's.
+    const LEAST: usize = 7;
+    let mut found: Option<(u64, &str, &str)> = None;
+    for event in events {
+        if let SessionEvent::WorkspaceCheckpoint {
+            turn, tree, commit, ..
+        } = event
+            && id.len() >= LEAST
+            && commit.starts_with(id)
+        {
+            if found.is_some_and(|(_, _, other)| other != commit) {
+                return Err(RuneError::invalid_field(
+                    "checkpoint",
+                    format!("`{id}` is the start of more than one checkpoint; give more of it"),
+                ));
+            }
+            found = Some((*turn, tree, commit));
+        }
+    }
+    found
+        .map(|(turn, tree, _)| (turn, tree.to_owned()))
+        .ok_or_else(|| {
+            RuneError::new(
+                ErrorCode::NotFound,
+                format!("this session has no checkpoint `{id}`"),
+            )
+            .with_hint("a run prints the id when it takes one; it has at least 7 characters")
+        })
+}
+
+/// Says that a checkpoint was taken before a command, and how to go back to it.
+pub fn taken_notice(commit: &str, command: &str, session: &str) -> String {
+    let id = commit.get(..SHORT_ID).unwrap_or(commit);
+    let shown: String = command.chars().take(80).collect();
+    format!(
+        "checkpoint {id} taken before `{shown}`; to go back: \
+         rune session restore {session} --checkpoint {id}"
+    )
+}
+
 /// Takes snapshots on one background thread, in the order asked.
 pub struct Checkpoints {
-    sender: Option<Sender<Job>>,
+    /// None asks only that the store is brought up to date.
+    sender: Option<Sender<Option<Job>>>,
     shared: Arc<Shared>,
     worker: Option<JoinHandle<()>>,
     shadow: Arc<Mutex<Shadow>>,
-    session: String,
     record: Record,
 }
 
@@ -356,14 +611,16 @@ impl Checkpoints {
         delay: Duration,
     ) -> Self {
         let shared = Arc::new(Shared {
-            state: Mutex::new(State::default()),
+            state: Mutex::new(State {
+                session,
+                ..State::default()
+            }),
             ready: Condvar::new(),
         });
-        let (sender, receiver) = mpsc::channel::<Job>();
+        let (sender, receiver) = mpsc::channel::<Option<Job>>();
         let worker_shared = Arc::clone(&shared);
         let shadow = Arc::new(Mutex::new(shadow));
         let worker_shadow = Arc::clone(&shadow);
-        let worker_session = session.clone();
         let worker_record = Arc::clone(&record);
         let worker = std::thread::Builder::new()
             .name("rune-checkpoints".to_owned())
@@ -375,16 +632,15 @@ impl Checkpoints {
                         std::thread::sleep(delay);
                     }
                     let shadow = worker_shadow.lock().unwrap_or_else(PoisonError::into_inner);
-                    let mut outcome = take(
-                        &shadow,
-                        &worker_session,
-                        &worker_record,
-                        &worker_shared,
-                        &job,
-                    );
-                    if outcome.is_ok() && job.boundary == Boundary::End && !capped {
+                    let session = worker_shared.lock().session.clone();
+                    let mut outcome = match &job {
+                        Some(job) => take(&shadow, &session, &worker_record, &worker_shared, job),
+                        None => shadow.stage().map(|_| ()),
+                    };
+                    let ends = job.is_some_and(|job| job.boundary == Boundary::End);
+                    if outcome.is_ok() && ends && !capped {
                         capped = true;
-                        outcome = shadow.enforce_cap(&worker_session, STORE_CAP);
+                        outcome = shadow.enforce_cap(&session, STORE_CAP);
                     }
                     drop(shadow);
                     {
@@ -410,14 +666,55 @@ impl Checkpoints {
             shared,
             worker,
             shadow,
-            session,
             record,
         }
     }
 
-    /// Starts from the checkpoints and restores a resumed session already recorded.
-    pub fn seed(&self, timeline: Timeline) {
-        self.shared.lock().timeline = timeline;
+    /// Goes on for `session`, from the checkpoints and restores it recorded.
+    ///
+    /// Turn numbers start over or repeat in another session, so nothing known
+    /// of the one before may answer for them. Only the files can carry over:
+    /// with `same_files`, what the workspace was last known to hold.
+    pub fn follow(&self, session: &str, mut timeline: Timeline, same_files: bool) {
+        let mut state = self.shared.lock();
+        if same_files && state.timeline.current.is_some() {
+            timeline.current = state.timeline.current.take();
+        }
+        session.clone_into(&mut state.session);
+        state.timeline = timeline;
+        // The next turn records its start even when no file changed since, and
+        // is waited for although an earlier session counted further.
+        state.latest = None;
+        state.late.clear();
+        state.requested = 0;
+        if self.worker.is_some() {
+            state.started = 0;
+        }
+    }
+
+    /// Waits until the snapshots asked for are written, so none of them is
+    /// recorded in a session opened next.
+    pub fn settle(&self) {
+        self.wait_idle(RESTORE_WAIT);
+    }
+
+    fn session(&self) -> String {
+        self.shared.lock().session.clone()
+    }
+
+    /// Goes on for session `id` from what its log holds, so that the turns of an
+    /// earlier run can be undone. `same_files` says that the session goes on from
+    /// the files as they are.
+    pub fn follow_log(
+        &self,
+        paths: &rune_core::paths::Paths,
+        id: &rune_core::id::SessionId,
+        same_files: bool,
+    ) {
+        let events: Vec<SessionEvent> = rune_session::store::load_read_only(&paths.session_dir(id))
+            .map(|log| log.events.into_iter().map(|frame| frame.event).collect())
+            .unwrap_or_default();
+        self.follow(id.as_str(), Timeline::from_events(&events), same_files);
     }
 
     /// The session's checkpoints and restores so far.
@@ -459,7 +756,7 @@ impl Checkpoints {
         };
         let report = restore_to(
             &shadow,
-            &self.session,
+            &self.session(),
             &mut timeline,
             &request,
             force,
@@ -468,6 +765,12 @@ impl Checkpoints {
         )?;
         self.shared.lock().timeline = timeline;
         Ok(Some((request, report)))
+    }
+
+    /// Starts storing the project in the background, before any turn needs it.
+    /// The first time that reads every file git does not hold already.
+    pub fn prepare(&self) {
+        self.queue(None);
     }
 
     /// Queues the start snapshot of `turn`.
@@ -498,6 +801,86 @@ impl Checkpoints {
         false
     }
 
+    /// Makes sure a checkpoint of `turn` holds each of `files` exactly as it is
+    /// now, taking one before the command `before` when none does yet.
+    ///
+    /// `untouched` says that nothing in the turn has changed a file so far. A
+    /// first checkpoint is then also the state the turn started from.
+    /// Waits at most `wait` for snapshots still being written. An error says why
+    /// the files are not held, in words that follow a colon.
+    pub fn hold(
+        &self,
+        turn: u64,
+        files: &[String],
+        before: &str,
+        untouched: bool,
+        wait: Duration,
+    ) -> std::result::Result<Held, String> {
+        /// Longest command kept in the record of a checkpoint.
+        const COMMAND_CHARS: usize = 200;
+        let failed =
+            |error: &RuneError| format!("no checkpoint could be made ({})", error.message());
+        if !self.wait_idle(wait) {
+            return Err("the checkpoint of this turn is not ready yet".to_owned());
+        }
+        let shadow = self.shadow.lock().unwrap_or_else(PoisonError::into_inner);
+        let start = self
+            .timeline()
+            .before_turn(turn)
+            .filter(|start| start.complete);
+        if let Some(start) = &start
+            && shadow
+                .first_not_held(&start.tree, files)
+                .map_err(|error| failed(&error))?
+                .is_none()
+        {
+            return Ok(Held::AtStart);
+        }
+        let (tree, skipped) = shadow.stage().map_err(|error| failed(&error))?;
+        if let Some(NotHeld { file, listed }) = shadow
+            .first_not_held(&tree, files)
+            .map_err(|error| failed(&error))?
+        {
+            // A repository without a commit is listed as a folder.
+            let left_out = |skipped: &String| {
+                *skipped == file || (skipped.ends_with('/') && file.starts_with(skipped))
+            };
+            return Err(if skipped.iter().any(left_out) {
+                format!("`{file}` is too large for a checkpoint or cannot be read for one")
+            } else if shadow.leaves_out(&file) {
+                format!("`{file}` is a private file, which no checkpoint holds")
+            } else if listed {
+                format!("git would store `{file}` changed, so no checkpoint holds it as it is")
+            } else {
+                format!("git ignores `{file}`, so no checkpoint holds it")
+            });
+        }
+        let snapshot = shadow
+            .commit(
+                &self.session(),
+                &format!("turn {turn} middle"),
+                tree,
+                skipped,
+            )
+            .map_err(|error| failed(&error))?;
+        let commit = snapshot.commit.clone();
+        let checkpoint = CheckpointRecord {
+            turn,
+            // A version that does not know of these takes it for an end, which
+            // the turn's real end then replaces.
+            boundary: Boundary::End,
+            snapshot,
+            complete: untouched || start.is_some(),
+            before: Some(before.chars().take(COMMAND_CHARS).collect()),
+        };
+        let event = checkpoint.event();
+        (self.record)(event.clone()).map_err(|error| failed(&error))?;
+        let mut state = self.shared.lock();
+        state.timeline.apply(&event);
+        state.latest = Some(checkpoint);
+        Ok(Held::Now(commit))
+    }
+
     /// Queues the end snapshot of `turn`.
     pub fn turn_finished(&self, turn: u64) {
         self.send(turn, Boundary::End);
@@ -510,9 +893,14 @@ impl Checkpoints {
     }
 
     fn send(&self, turn: u64, boundary: Boundary) {
+        self.queue(Some(Job { turn, boundary }));
+    }
+
+    fn queue(&self, job: Option<Job>) {
         if let Some(sender) = &self.sender {
             let mut state = self.shared.lock();
-            if sender.send(Job { turn, boundary }).is_ok() {
+            state.asked |= job.is_some();
+            if sender.send(job).is_ok() {
                 state.sent = state.sent.saturating_add(1);
             }
         }
@@ -520,9 +908,13 @@ impl Checkpoints {
 }
 
 impl Drop for Checkpoints {
-    /// Waits for the queued snapshots, so the end of the last turn is kept.
+    /// Waits for the queued snapshots, so the end of the last turn is kept. When
+    /// there was no turn nothing is lost, so whoever leaves again does not wait.
     fn drop(&mut self) {
         self.sender.take();
+        if !self.shared.lock().asked {
+            return;
+        }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -548,6 +940,9 @@ fn take(shadow: &Shadow, session: &str, record: &Record, shared: &Shared, job: &
             state
                 .latest
                 .as_ref()
+                // The end of a turn is recorded even when nothing changed since
+                // a checkpoint in its middle: only the end tells what it did.
+                .filter(|record| record.before.is_none())
                 .map(|record| record.snapshot.tree.clone()),
         )
     };
@@ -566,6 +961,7 @@ fn take(shadow: &Shadow, session: &str, record: &Record, shared: &Shared, job: &
         boundary: job.boundary,
         snapshot,
         complete,
+        before: None,
     };
     let event = checkpoint.event();
     record(event.clone())?;
@@ -658,6 +1054,7 @@ mod tests {
             parent: None,
             skipped: Vec::new(),
             complete: true,
+            before: None,
         }
     }
 
@@ -695,6 +1092,81 @@ mod tests {
         assert_eq!(timeline.redo_target(), Some((3, "saved-3".to_owned())));
         assert_eq!(timeline.undo_target(), Some((1, "t0".to_owned())));
         assert_eq!(timeline.current(), Some("saved-1"));
+    }
+
+    /// A checkpoint taken before a command in the middle of a turn.
+    fn middle(turn: u64, tree: &str, complete: bool) -> SessionEvent {
+        SessionEvent::WorkspaceCheckpoint {
+            turn,
+            boundary: Boundary::End,
+            tree: tree.to_owned(),
+            commit: format!("commit-{tree}"),
+            parent: None,
+            skipped: Vec::new(),
+            complete,
+            before: Some("rm a.txt".to_owned()),
+        }
+    }
+
+    #[test]
+    fn a_checkpoint_in_the_middle_of_a_turn_leaves_its_start_and_its_end() {
+        let mut timeline =
+            Timeline::from_events(&[checkpoint(1, Boundary::Start, "t0"), middle(1, "t1", true)]);
+        assert_eq!(timeline.before_turn(1).expect("start").tree, "t0");
+        assert_eq!(timeline.current(), Some("t1"));
+        assert_eq!(timeline.undo_target(), None, "the turn is not over");
+        // Back where it started, so there is nothing to undo.
+        timeline.apply(&checkpoint(1, Boundary::End, "t0"));
+        assert_eq!(timeline.undo_target(), None);
+        // A turn whose start repeated the last checkpoint recorded none.
+        timeline.apply(&middle(2, "t2", true));
+        timeline.apply(&checkpoint(2, Boundary::End, "t3"));
+        assert_eq!(timeline.undo_target(), Some((2, "t0".to_owned())));
+
+        // Without one from before the turn it is the start, unless something
+        // had changed by then.
+        for complete in [true, false] {
+            let timeline = Timeline::from_events(&[middle(1, "t1", complete)]);
+            let start = timeline.before_turn(1).expect("start");
+            assert_eq!((start.tree.as_str(), start.complete), ("t1", complete));
+        }
+    }
+
+    #[test]
+    fn the_end_of_a_turn_is_recorded_after_a_checkpoint_in_its_middle() {
+        if !git_present() {
+            return;
+        }
+        let fixture = fixture();
+        let (checkpoints, id) = worker(&fixture, Duration::ZERO);
+        checkpoints.turn_started(1);
+        std::fs::write(
+            fixture.workspace.join("new.txt"),
+            "x
+",
+        )
+        .expect("file");
+        let wait = Duration::from_secs(60);
+        assert!(checkpoints.wait_idle(wait));
+        let hold = |file: &str| checkpoints.hold(1, &[file.to_owned()], "rm x", false, wait);
+        std::fs::write(
+            fixture.workspace.join("new.txt"),
+            "changed
+",
+        )
+        .expect("file");
+        assert_eq!(hold("a.txt"), Ok(Held::AtStart));
+        assert!(matches!(hold("new.txt"), Ok(Held::Now(_))));
+        assert!(hold("missing.txt").is_err());
+        checkpoints.turn_finished(1);
+        assert!(checkpoints.wait_idle(wait));
+        assert_eq!(checkpoints.timeline().undo_target().expect("a change").0, 1);
+        drop(checkpoints);
+        let last = recorded(&fixture, &id).pop().expect("events");
+        assert!(
+            matches!(last, SessionEvent::WorkspaceCheckpoint { before: None, .. }),
+            "{last:?}"
+        );
     }
 
     #[test]
@@ -850,5 +1322,37 @@ mod tests {
             "{notices:?}"
         );
         assert!(recorded(&fixture, &id).is_empty());
+    }
+
+    #[test]
+    fn a_store_is_filled_before_a_turn_asks_and_nobody_waits_for_it_to_leave() {
+        if !git_present() {
+            return;
+        }
+        let fixture = fixture();
+        let shadow = open(&fixture);
+        let index = shadow.git_dir().join("rune-index");
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&events);
+        let checkpoints = Checkpoints::start(
+            shadow,
+            "s1".to_owned(),
+            Arc::new(move |event| {
+                recorded.lock().expect("events").push(event);
+                Ok(())
+            }),
+            Arc::new(|_| {}),
+        );
+        checkpoints.prepare();
+        assert!(checkpoints.wait_idle(Duration::from_secs(60)));
+        assert!(index.exists());
+        assert!(events.lock().expect("events").is_empty());
+        assert_eq!(checkpoints.timeline().current(), None);
+        // With the store held by someone else, the next one cannot finish.
+        let held = rune_core::paths::lock_private(&index.with_file_name("rune-lock"))
+            .expect("the store's lock");
+        checkpoints.prepare();
+        drop(checkpoints);
+        drop(held);
     }
 }

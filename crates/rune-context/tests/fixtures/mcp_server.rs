@@ -38,6 +38,13 @@ fn main() {
         return;
     }
 
+    // Greets on the stream the protocol uses, before and between messages, in
+    // text, in JSON that is no message, and in bytes that are not UTF-8.
+    let chatty = scenario == "chatty";
+    if chatty {
+        println!("fixture server v1 listening on stdio");
+    }
+
     if scenario == "recover-startup"
         && marker
             .as_ref()
@@ -117,6 +124,9 @@ fn main() {
             );
             continue;
         }
+        if chatty {
+            let _ = output.write_all(b"{\"level\":\"info\",\"message\":\"request\"}\n\xff\xfe\n");
+        }
         match respond(&scenario, &request, marker.as_deref()) {
             Reply::Result(result) => {
                 send(
@@ -176,7 +186,17 @@ fn respond(scenario: &str, request: &Value, marker: Option<&str>) -> Reply {
             }
             standard(method)
         }
-        "grouped" | "asks-back" => standard(method),
+        // Does not answer until the marker file is there, for as long as it
+        // takes, so a test decides when the server is up.
+        "gated" => {
+            while method == "initialize"
+                && !marker.is_some_and(|marker| std::path::Path::new(marker).exists())
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            standard(method)
+        }
+        "grouped" | "asks-back" | "chatty" => standard(method),
         "paged" => paged(request, method),
         "mixed" => match method {
             "initialize" => Reply::Result(json!({ "protocolVersion": "2025-11-25" })),

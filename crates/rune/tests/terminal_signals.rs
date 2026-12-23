@@ -45,6 +45,12 @@ fn a_hang_up_restores_the_terminal() {
     ended_by("hup");
 }
 
+/// It leads a process group of its own, which the terminal does not hang up.
+#[test]
+fn a_hang_up_ends_the_command_that_runs() {
+    ended_by("command");
+}
+
 #[test]
 fn an_interrupt_signal_restores_the_terminal() {
     ended_by("int");

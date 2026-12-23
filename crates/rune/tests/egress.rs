@@ -80,11 +80,13 @@ fn send(endpoint: &Endpoint, dialect: &dyn Dialect) -> Result<(), rune_core::err
         compat: rune_net::compat::EndpointCompat::default(),
         traits: rune_net::compat::ModelTraits::default(),
         cache_key: None,
+        conversation: None,
         reasoning_summary: true,
         sampling: rune_net::compat::Sampling::default(),
         origin: String::new(),
         cache_markers: rune_net::provider::MarkerPolicy::Full,
         stable_instructions_len: 0,
+        output_schema: None,
     };
     rune_net::transport::stream_completion(
         &rune_net::transport::agent(),
@@ -178,7 +180,20 @@ fn no_crate_constructs_a_network_client_outside_the_transport() {
     // The remote MCP transports hold their own client because they keep a
     // session open across requests. CLI list/check connects them only online;
     // the library client itself has no offline setting.
-    let allowed = [root.join("crates/rune-context/src/mcp/client.rs")];
+    // The gate opens connections for a sandboxed command, to the hosts the
+    // user named; what is beside it only passes bytes on inside the sandbox, or
+    // tries this machine's own ports.
+    let allowed = [
+        root.join("crates/rune-context/src/mcp/client.rs"),
+        root.join("crates/rune-exec/src/network/gate.rs"),
+        root.join("crates/rune-exec/src/network/relay.rs"),
+        root.join("crates/rune-exec/src/container/gate.rs"),
+        // Tests, and servers of the test kit waking themselves to stop.
+        root.join("crates/rune-exec/src/network/tests.rs"),
+        root.join("crates/rune-testkit/src/mock.rs"),
+        root.join("crates/rune-testkit/src/routes.rs"),
+        root.join("crates/rune-testkit/src/scripted.rs"),
+    ];
     let mut offenders = Vec::new();
 
     for crate_entry in std::fs::read_dir(root.join("crates"))
@@ -218,6 +233,7 @@ fn no_crate_constructs_a_network_client_outside_the_transport() {
                     "ureq::agent()",
                     "ureq::Agent::new_with_defaults",
                     "std::net::TcpStream",
+                    "TcpStream::connect",
                 ] {
                     if shipped.contains(needle) {
                         offenders.push(format!("{}: {needle}", path.display()));

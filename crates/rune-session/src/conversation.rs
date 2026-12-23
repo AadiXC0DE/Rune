@@ -92,6 +92,19 @@ pub fn journal_entry(event: &SessionEvent) -> Option<JournalEntry> {
     }
 }
 
+/// What a request used, or `None` when the provider reported no count. One count
+/// without the other, as of a request that was cut off, is kept with none for
+/// the other.
+#[must_use]
+pub fn usage_event(usage: &rune_net::stream::Usage) -> Option<SessionEvent> {
+    (usage.input_tokens.is_some() || usage.output_tokens.is_some()).then(|| {
+        SessionEvent::UsageRecorded {
+            input_tokens: usage.input_tokens.unwrap_or(0),
+            output_tokens: usage.output_tokens.unwrap_or(0),
+        }
+    })
+}
+
 /// Encodes one history message without flattening provider response boundaries.
 ///
 /// `shown` turns the reply's text into what a reader of the log may be shown.
@@ -270,7 +283,8 @@ pub fn history_from_events(frames: &[EventFrame]) -> History {
                     });
                 }
             }
-            SessionEvent::AssistantDelta { .. }
+            SessionEvent::Typed { .. }
+            | SessionEvent::AssistantDelta { .. }
             | SessionEvent::AssistantReset { .. }
             | SessionEvent::TurnStarted { .. }
             | SessionEvent::TurnFinished { .. }

@@ -352,17 +352,27 @@ impl Tool for CapabilitySearch {
             }
         }
 
+        // A server still starting is waited for here, where its tools are asked
+        // for, and not at the start of the run.
+        let failed = self
+            .mcp
+            .as_ref()
+            .map(|directory| directory.ready(None))
+            .unwrap_or_default();
+        context.check_cancelled()?;
         let tools = self
             .mcp
             .as_ref()
             .map(|directory| matching_mcp_tools(directory.entries(), &terms))
             .unwrap_or_default();
         if matches.is_empty() && tools.is_empty() {
-            return Ok(ToolOutput::success(if self.mcp.is_some() {
+            let nothing = if self.mcp.is_some() {
                 format!("no skill or MCP tool matches `{query}`")
             } else {
                 format!("no skill matches `{query}`")
-            }));
+            };
+            let lines: Vec<String> = std::iter::once(nothing).chain(failed).collect();
+            return Ok(ToolOutput::success(lines.join("\n")));
         }
 
         let mut out = String::new();
@@ -378,6 +388,9 @@ impl Tool for CapabilitySearch {
         }
         if !tools.is_empty() {
             self.write_mcp_tools(&mut out, &tools);
+        }
+        for line in failed {
+            let _ = writeln!(out, "{line}");
         }
         Ok(ToolOutput::success(out.trim_end().to_owned()))
     }

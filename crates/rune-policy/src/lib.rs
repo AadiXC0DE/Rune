@@ -8,10 +8,14 @@ pub mod checks;
 pub mod command;
 pub mod command_line;
 pub mod command_pattern;
+mod contained;
 pub mod decision;
+pub mod effects;
+pub mod reach;
 pub mod review;
 pub mod rules;
 pub mod settings;
+mod text_tools;
 pub mod trust;
 
 pub use approval::{ApprovalOutcome, Grants, Prompt, Resolution, Scope, SessionGrant};

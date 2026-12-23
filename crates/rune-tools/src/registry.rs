@@ -60,6 +60,14 @@ impl Registry {
         self.tools.insert(tool.name().to_owned(), tool);
     }
 
+    /// Removes a tool and hands it over, with whatever it holds.
+    ///
+    /// A host that rebuilds its registry uses it to keep the shell, whose
+    /// running commands would otherwise end with the old registry.
+    pub fn take(&mut self, name: &str) -> Option<Box<dyn Tool>> {
+        self.tools.remove(name)
+    }
+
     /// Returns a tool by name.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&dyn Tool> {

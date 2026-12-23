@@ -199,9 +199,11 @@ Idle prompt and menus:
   Esc           close a path menu first; otherwise clear the idle draft
 
 Permission and question menus:
+{}
   Up / Down     select an option without editing the draft
   Enter         confirm the selected option
-  Esc / Ctrl-C / Ctrl-D  cancel the turn, preserving the draft and caret
+  Esc           cancel the turn at a question; at a permission it denies
+  Ctrl-C / Ctrl-D  cancel the turn, preserving the draft and caret
 
 Interrupting:
   Esc           with an empty draft, stop the running turn now;
@@ -226,6 +228,7 @@ Paste:
   are removed. Terminals without bracketed paste send ordinary keys.{}",
         rows(&[Context::Editor]),
         rows(&[Context::Turn]),
+        rows(&[Context::Approval]),
         crate::shell::ESCAPE_CANCEL_WINDOW.as_millis(),
         rows(&[Context::Viewer]),
         WINDOWS_QUIRKS,
@@ -479,7 +482,22 @@ pub struct KeyReader {
     images_allowed: bool,
     /// Whether an image paste was refused since the session last asked.
     image_refused: bool,
+    /// Whether the plain side arrows are reported instead of moving the caret.
+    side_keys: bool,
+    /// The side arrow pressed since the last look, while they are reported.
+    side: Option<Side>,
     burst: Burst,
+    /// An Escape still to be reported: the second of two read as one.
+    escape_owed: bool,
+}
+
+/// A plain left or right arrow, for a menu that gives them a meaning.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Side {
+    /// The left arrow.
+    Left,
+    /// The right arrow.
+    Right,
 }
 
 impl KeyReader {
@@ -524,7 +542,10 @@ impl KeyReader {
                 || std::env::var_os("RUNE_PASTE_BURST").is_some_and(|value| value == "1"),
             images_allowed: true,
             image_refused: false,
+            side_keys: false,
+            side: None,
             burst: Burst::default(),
+            escape_owed: false,
         }
     }
 
@@ -543,7 +564,10 @@ impl KeyReader {
             burst_enabled: false,
             images_allowed: true,
             image_refused: false,
+            side_keys: false,
+            side: None,
             burst: Burst::default(),
+            escape_owed: false,
         }
     }
 
@@ -631,6 +655,19 @@ impl KeyReader {
         let refused = self.image_refused;
         self.image_refused = false;
         refused
+    }
+
+    /// Says whether the plain side arrows belong to an open menu. While they
+    /// do they leave the caret alone, and [`Self::take_side`] tells which was
+    /// pressed.
+    pub const fn set_side_keys(&mut self, on: bool) {
+        self.side_keys = on;
+        self.side = None;
+    }
+
+    /// Returns the side arrow pressed since the last call, once.
+    pub const fn take_side(&mut self) -> Option<Side> {
+        self.side.take()
     }
 
     /// Replaces the paste chip at or before the caret with its text, as one
@@ -769,10 +806,13 @@ impl KeyReader {
         if !self.active {
             return KeyAction::Ignored;
         }
+        if std::mem::take(&mut self.escape_owed) {
+            return self.apply(KeyCode::Esc.into());
+        }
         // Polled rather than blocking, so a resumed process redraws without
         // waiting for a key.
         let queued = self.queued();
-        loop {
+        let pair = loop {
             if crate::modes::redraw_pending() {
                 return KeyAction::Ignored;
             }
@@ -781,17 +821,20 @@ impl KeyReader {
             } else {
                 REDRAW_POLL
             };
-            if crossterm::event::poll(wait).unwrap_or(true) {
-                break;
+            match poll_event(wait) {
+                Ok(Polled::Nothing) => {}
+                Ok(Polled::Event { two_bytes }) => break two_bytes,
+                Err(_) => break false,
             }
             if self.burst.active() {
                 self.end_burst();
                 return KeyAction::Ignored;
             }
-        }
-        let Ok(event) = crossterm::event::read() else {
+        };
+        let Ok(event) = read_event() else {
             return KeyAction::Ignored;
         };
+        let event = self.split_escapes(event, pair);
         self.handle_at(event, Instant::now(), queued)
             .unwrap_or(KeyAction::Ignored)
     }
@@ -805,13 +848,16 @@ impl KeyReader {
         if !self.active {
             return None;
         }
+        if std::mem::take(&mut self.escape_owed) {
+            return Some(self.apply(KeyCode::Esc.into()));
+        }
         let queued = self.queued();
         let wait = if self.burst.active() {
             timeout.min(BURST_IDLE)
         } else {
             timeout
         };
-        if !crossterm::event::poll(wait).unwrap_or(false) {
+        let Ok(Polled::Event { two_bytes }) = poll_event(wait) else {
             let idle = self
                 .burst
                 .last
@@ -821,11 +867,24 @@ impl KeyReader {
                 return Some(KeyAction::Ignored);
             }
             return None;
-        }
-        let Ok(event) = crossterm::event::read() else {
+        };
+        let Ok(event) = read_event() else {
             return None;
         };
+        let event = self.split_escapes(event, two_bytes);
         self.handle_at(event, Instant::now(), queued)
+    }
+
+    /// Makes two presses of an Escape that stands for two: the second is
+    /// reported by the next read. A Windows console names them Alt with Escape.
+    fn split_escapes(&mut self, event: Event, two_bytes: bool) -> Event {
+        let one = Event::Key(KeyCode::Esc.into());
+        self.escape_owed = if cfg!(windows) {
+            event == Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::ALT))
+        } else {
+            two_bytes && event == one
+        };
+        if self.escape_owed { one } else { event }
     }
 
     /// Returns whether an event is already waiting, which means it arrived
@@ -853,7 +912,7 @@ impl KeyReader {
         if !self.active || !crossterm::event::poll(timeout).unwrap_or(false) {
             return None;
         }
-        let event = crossterm::event::read().ok()?;
+        let event = read_event().ok()?;
         self.choice_event(event)
     }
 
@@ -895,8 +954,9 @@ impl KeyReader {
         if !self.active {
             return;
         }
+        self.escape_owed = false;
         while crossterm::event::poll(Duration::ZERO).unwrap_or(false) {
-            match crossterm::event::read() {
+            match read_event() {
                 Ok(event) => self.note_focus(&event),
                 Err(_) => break,
             }
@@ -909,7 +969,7 @@ impl KeyReader {
         if !self.active || !crossterm::event::poll(timeout).unwrap_or(false) {
             return None;
         }
-        let event = crossterm::event::read().ok()?;
+        let event = read_event().ok()?;
         self.note_focus(&event);
         Some(if typing {
             search_event(&self.keymap, &event)
@@ -1207,6 +1267,14 @@ impl KeyReader {
                 self.composer.delete_forward();
                 KeyAction::Ignored
             }
+            (KeyCode::Left, false, false) if self.side_keys => {
+                self.side = Some(Side::Left);
+                KeyAction::Ignored
+            }
+            (KeyCode::Right, false, false) if self.side_keys => {
+                self.side = Some(Side::Right);
+                KeyAction::Ignored
+            }
             (KeyCode::Left, _, _) => {
                 self.composer.move_left();
                 KeyAction::Ignored
@@ -1259,6 +1327,67 @@ impl Default for KeyReader {
     }
 }
 
+/// What a wait for the next terminal event ended with.
+enum Polled {
+    /// The time passed without one.
+    Nothing,
+    /// One is ready to be read.
+    Event {
+        /// It came from a read that took exactly two bytes. When it is a plain
+        /// Escape, those were two Escape bytes, which the key library reports
+        /// as one key: any other second byte would have made another key.
+        two_bytes: bool,
+    },
+}
+
+/// Waits up to `timeout` for a terminal event.
+///
+/// On Unix it waits on the terminal itself, so the bytes can be counted before
+/// the key library takes them. Only a read that empties the terminal counts:
+/// events the library still held leave the count as it was. Two bytes and no
+/// more, because Option with an arrow also begins with two Escape bytes on
+/// some terminals.
+#[cfg(unix)]
+fn poll_event(timeout: Duration) -> std::io::Result<Polled> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let started = Instant::now();
+    let stdin = rustix::stdio::stdin();
+    let waiting = || rustix::io::ioctl_fionread(stdin).unwrap_or(0);
+    // Once the terminal has bytes, or cannot be waited on here, the rest of
+    // the wait is the library's: the bytes may be only part of a key.
+    let mut handed_over = false;
+    loop {
+        let before = waiting();
+        let left = timeout.saturating_sub(started.elapsed());
+        let wait = if handed_over { left } else { Duration::ZERO };
+        if crossterm::event::poll(wait)? {
+            return Ok(Polled::Event {
+                two_bytes: before == 2 && waiting() == 0,
+            });
+        }
+        if left.is_zero() || handed_over {
+            return Ok(Polled::Nothing);
+        }
+        // Short, because a new window size is an event this wait does not see.
+        let wait = Timespec::try_from(left.min(REDRAW_POLL)).ok();
+        let mut fds = [PollFd::new(&stdin, PollFlags::IN)];
+        handed_over = !matches!(
+            poll(&mut fds, wait.as_ref()),
+            Ok(0) | Err(rustix::io::Errno::INTR)
+        );
+    }
+}
+
+/// Waits up to `timeout` for a terminal event. The console reports each press.
+#[cfg(not(unix))]
+fn poll_event(timeout: Duration) -> std::io::Result<Polled> {
+    Ok(if crossterm::event::poll(timeout)? {
+        Polled::Event { two_bytes: false }
+    } else {
+        Polled::Nothing
+    })
+}
+
 /// Restores key input even when spawning or reading the editor fails.
 struct TerminalSuspension(bool);
 
@@ -1309,6 +1438,32 @@ pub enum SecretStep {
     End,
     /// Control-C was pressed.
     Interrupt,
+}
+
+/// Reads the next terminal event, as the keyboard layout means it.
+fn read_event() -> std::io::Result<Event> {
+    crossterm::event::read().map(|event| as_typed(event, cfg!(windows)))
+}
+
+/// A character typed with `AltGr`, without the modifiers that made it.
+///
+/// The Windows console reports `AltGr` as Control with Alt, beside the character
+/// the layout gives: `@` on a German keyboard, a letter with a tail on a Polish
+/// one. Both would make it a key binding. A plain letter or digit with the two is
+/// a binding, since no layout needs `AltGr` for those.
+fn as_typed(event: Event, windows: bool) -> Event {
+    let both = KeyModifiers::CONTROL | KeyModifiers::ALT;
+    match event {
+        Event::Key(mut key)
+            if windows
+                && key.modifiers.contains(both)
+                && matches!(key.code, KeyCode::Char(c) if !c.is_ascii_alphanumeric()) =>
+        {
+            key.modifiers.remove(both);
+            Event::Key(key)
+        }
+        other => other,
+    }
 }
 
 /// Applies one terminal event to a secret being read.
@@ -1382,7 +1537,7 @@ pub fn read_secret(prompt: &str) -> std::io::Result<Option<String>> {
     }
     let mut secret = String::new();
     loop {
-        match secret_event(&mut secret, crossterm::event::read()?) {
+        match secret_event(&mut secret, read_event()?) {
             SecretStep::Continue => {}
             SecretStep::Submit => return Ok(Some(secret)),
             SecretStep::End => return Ok(None),
@@ -1461,6 +1616,34 @@ mod tests {
 
     fn control(c: char) -> KeyEvent {
         KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+    }
+
+    /// `AltGr` with a key, as the Windows console reports it.
+    #[test]
+    fn what_a_layout_needs_altgr_for_is_typed() {
+        let altgr = |c| {
+            let modifiers = KeyModifiers::CONTROL | KeyModifiers::ALT;
+            Event::Key(KeyEvent::new(KeyCode::Char(c), modifiers))
+        };
+        let mut reader = KeyReader::new();
+        let mut secret = String::new();
+        let typed = "@{[\\|~\u{20ac}\u{105}\u{15b}";
+        for c in typed.chars() {
+            reader.handle(as_typed(altgr(c), true));
+            secret_event(&mut secret, as_typed(altgr(c), true));
+            assert_eq!(
+                reader.choice_event(as_typed(altgr(c), true)),
+                Some(ChoiceKey::Char(c))
+            );
+        }
+        assert_eq!(reader.line(), typed);
+        assert_eq!(secret, typed);
+        // A letter is a binding, or nothing, and elsewhere the two keys are what
+        // they are.
+        assert_eq!(as_typed(altgr('w'), true), altgr('w'));
+        assert_eq!(as_typed(altgr('@'), false), altgr('@'));
+        let control = Event::Key(KeyEvent::new(KeyCode::Char('_'), KeyModifiers::CONTROL));
+        assert_eq!(as_typed(control.clone(), true), control);
     }
 
     #[test]
@@ -1732,7 +1915,10 @@ mod tests {
             burst_enabled: false,
             images_allowed: true,
             image_refused: false,
+            side_keys: false,
+            side: None,
             burst: Burst::default(),
+            escape_owed: false,
         }
     }
 
@@ -1740,6 +1926,26 @@ mod tests {
         for c in text.chars() {
             reader.apply(key(KeyCode::Char(c)));
         }
+    }
+
+    #[test]
+    fn a_menu_can_take_the_side_arrows() {
+        let mut reader = reader();
+        typed(&mut reader, "ab");
+        reader.apply(key(KeyCode::Left));
+        assert_eq!(reader.column(), 1, "the arrow moves the caret");
+        assert_eq!(reader.take_side(), None);
+
+        reader.set_side_keys(true);
+        assert_eq!(reader.apply(key(KeyCode::Left)), KeyAction::Ignored);
+        assert_eq!(reader.column(), 1, "the caret moved behind the menu");
+        assert_eq!(reader.take_side(), Some(Side::Left));
+        assert_eq!(reader.take_side(), None, "one press counts once");
+        reader.apply(key(KeyCode::Right));
+        reader.set_side_keys(false);
+        assert_eq!(reader.take_side(), None);
+        reader.apply(key(KeyCode::Right));
+        assert_eq!(reader.column(), 2);
     }
 
     #[test]

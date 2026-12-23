@@ -59,8 +59,8 @@ pub const BUILTINS: &[Builtin] = &[
     },
     Builtin {
         name: "rewind",
-        arguments: "",
-        summary: "go back to before an earlier message",
+        arguments: "[<n> [conversation|files|both]]",
+        summary: "take the conversation, the files or both back to before a message",
     },
     Builtin {
         name: "permissions",
@@ -123,13 +123,18 @@ pub const BUILTINS: &[Builtin] = &[
         summary: "pin a user constraint across compaction, or list current pins",
     },
     Builtin {
+        name: "btw",
+        arguments: "<question>",
+        summary: "ask about the conversation on the side, leaving nothing in it",
+    },
+    Builtin {
         name: "undo",
         arguments: "[preview|confirm]",
         summary: "restore the files of the last turn that changed them, or preview it",
     },
     Builtin {
         name: "redo",
-        arguments: "",
+        arguments: "[confirm]",
         summary: "put back what the last /undo restored",
     },
     Builtin {

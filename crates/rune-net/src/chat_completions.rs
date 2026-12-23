@@ -9,7 +9,8 @@ use rune_core::error::{Result, RuneError};
 use rune_core::id::ToolCallId;
 
 use crate::compat::{
-    CacheMarkers, EmptyContent, Family, ReasoningReplay, SchemaRules, ThinkingFormat, shape_call_id,
+    CacheMarkers, EmptyContent, Family, GatewayCaching, ReasoningReplay, SchemaRules,
+    ThinkingFormat, clamp_effort, efforts_of, shape_call_id,
 };
 use crate::message::{ContentPart, Message, Role};
 use crate::provider::{MarkerPolicy, Provider, RequestPlan};
@@ -17,6 +18,7 @@ use crate::stream::{
     FinishReason, Limit, StreamReducer, Usage, incomplete_stream, protocol_violation,
     stream_failure,
 };
+use crate::think::{Piece, Splitter};
 
 /// Dialect name.
 pub const NAME: &str = "chat_completions";
@@ -74,7 +76,12 @@ impl Provider for ChatCompletions {
     }
 
     fn reducer_for(&self, plan: &RequestPlan) -> Box<dyn StreamReducer> {
-        Box::new(Reducer::new().with_done_marker(plan.compat.needs_done_marker))
+        Box::new(
+            Reducer::new()
+                .with_done_marker(plan.compat.needs_done_marker)
+                .with_thinking_tags(plan.compat.thinking_tags)
+                .with_billed_cost(plan.compat.billed_cost),
+        )
     }
 
     fn build_request(&self, plan: &RequestPlan) -> Result<serde_json::Value> {
@@ -192,8 +199,36 @@ impl Provider for ChatCompletions {
             );
         }
 
-        if let Some(options) = crate::provider::provider_options(plan) {
-            body.insert("provider".to_owned(), options);
+        if compat.output_schema
+            && let Some((schema, strict)) = plan.openai_output_schema()
+        {
+            body.insert(
+                "response_format".to_owned(),
+                serde_json::json!({ "type": "json_schema", "json_schema": {
+                    "name": crate::provider::OUTPUT_SCHEMA_NAME,
+                    "strict": strict,
+                    "schema": schema,
+                }}),
+            );
+        }
+
+        let routing = crate::provider::provider_options(plan);
+        if compat.gateway_caching == GatewayCaching::Vercel {
+            let mut gateway = match routing {
+                Some(serde_json::Value::Object(routing)) => routing,
+                _ => serde_json::Map::new(),
+            };
+            if plan.cache_markers != MarkerPolicy::None {
+                gateway.insert("caching".to_owned(), serde_json::json!("auto"));
+            }
+            if !gateway.is_empty() {
+                body.insert(
+                    "providerOptions".to_owned(),
+                    serde_json::json!({ "gateway": gateway }),
+                );
+            }
+        } else if let Some(routing) = routing {
+            body.insert("provider".to_owned(), routing);
         }
 
         if compat.prompt_cache_key {
@@ -547,15 +582,23 @@ fn encode_tool_messages(message: &Message, plan: &RequestPlan) -> Vec<serde_json
                 content,
                 is_error,
             } => {
+                // The dialect has no field for a failure, and a strict server
+                // refuses one it does not know, so the text says it.
+                let content = if *is_error {
+                    format!("error: {content}")
+                } else {
+                    content.clone()
+                };
                 let mut result = serde_json::json!({
                     "role": "tool",
                     "content": content,
                     "tool_call_id": shape_call_id(id.as_str(), plan.compat.tool_call_id),
-                    // The compatible-server ecosystem reads a failure from this
-                    // field rather than from the text, and the text is still
-                    // sent so a server that ignores the field loses nothing.
-                    "is_error": is_error,
                 });
+                if plan.compat.tool_result_is_error
+                    && let Some(result) = result.as_object_mut()
+                {
+                    result.insert("is_error".to_owned(), serde_json::json!(is_error));
+                }
                 if plan.compat.tool_result_name
                     && let Some(result) = result.as_object_mut()
                 {
@@ -622,13 +665,21 @@ fn insert_thinking(body: &mut serde_json::Map<String, serde_json::Value>, plan: 
             }
         }
         ThinkingFormat::Zai => {
-            // GLM-5.3 cannot turn thinking off, so it stays enabled there.
-            let thinking = if effort == Effort::None && !id.contains("glm-5.3") {
+            let accepted = efforts_of(Family::Glm, &id);
+            // GLM-5.3 and later cannot turn thinking off, so it stays enabled.
+            let thinking = if effort == Effort::None && accepted.contains(&Effort::None) {
                 serde_json::json!({ "type": "disabled" })
             } else {
                 serde_json::json!({ "type": "enabled", "clear_thinking": false })
             };
             body.insert("thinking".to_owned(), thinking);
+            // Only the models with more than an on and an off read a level.
+            if accepted.contains(&Effort::Max)
+                && !matches!(effort, Effort::Auto | Effort::None)
+                && let Some(level) = effort_wire(clamp_effort(effort, accepted))
+            {
+                body.insert("reasoning_effort".to_owned(), serde_json::json!(level));
+            }
         }
         ThinkingFormat::MiniMax => {
             body.insert("reasoning_split".to_owned(), serde_json::json!(true));
@@ -637,7 +688,9 @@ fn insert_thinking(body: &mut serde_json::Map<String, serde_json::Value>, plan: 
                 Effort::Minimal => Some("low"),
                 other => effort_wire(other),
             };
-            if let Some(level) = level.filter(|_| id.contains("m3.1-flash")) {
+            if let Some(level) =
+                level.filter(|_| efforts_of(Family::MiniMax, &id).contains(&Effort::Max))
+            {
                 body.insert("reasoning_effort".to_owned(), serde_json::json!(level));
             }
         }
@@ -732,6 +785,8 @@ pub struct Reducer {
     content: String,
     usage: Usage,
     finish_reason: Option<FinishReason>,
+    /// The content filters that stopped the answer, where a host names them.
+    refusal: Option<String>,
     saw_terminal: bool,
     saw_done: bool,
     /// Whether the endpoint must end the stream with `[DONE]`.
@@ -747,6 +802,10 @@ pub struct Reducer {
     reasoning_details: Vec<serde_json::Value>,
     /// The field reasoning first arrived in.
     observed_field: Option<&'static str>,
+    /// Takes thinking out of the content, when the endpoint may leave it there.
+    splitter: Option<Splitter>,
+    /// Whether the usage report states what the gateway charged.
+    billed_cost: bool,
 }
 
 impl Default for Reducer {
@@ -765,6 +824,7 @@ impl Reducer {
             content: String::new(),
             usage: Usage::default(),
             finish_reason: None,
+            refusal: None,
             saw_terminal: false,
             saw_done: false,
             needs_done_marker: false,
@@ -774,6 +834,8 @@ impl Reducer {
             reasoning: String::new(),
             reasoning_details: Vec::new(),
             observed_field: None,
+            splitter: None,
+            billed_cost: false,
         }
     }
 
@@ -791,6 +853,43 @@ impl Reducer {
         self
     }
 
+    /// Sets whether content that opens with a thinking tag holds thinking.
+    #[must_use]
+    pub fn with_thinking_tags(mut self, tags: bool) -> Self {
+        self.splitter = tags.then(Splitter::default);
+        self
+    }
+
+    /// Sets whether the usage report states what the gateway charged.
+    #[must_use]
+    pub fn with_billed_cost(mut self, billed: bool) -> Self {
+        self.billed_cost = billed;
+        self
+    }
+
+    /// Emits a piece of the content as what it is.
+    fn push_piece(
+        &mut self,
+        piece: Piece,
+        out: &mut Vec<crate::stream::ProviderEvent>,
+    ) -> Result<()> {
+        match piece {
+            Piece::Answer(delta) => {
+                out.push(crate::stream::ProviderEvent::TextDelta { delta });
+                Ok(())
+            }
+            Piece::Thinking(text) => self.push_reasoning(&text, out),
+        }
+    }
+
+    /// Emits what was held back in case it was the start of a tag.
+    fn release_held(&mut self, out: &mut Vec<crate::stream::ProviderEvent>) -> Result<()> {
+        match self.splitter.as_mut().and_then(Splitter::finish) {
+            Some(piece) => self.push_piece(piece, out),
+            None => Ok(()),
+        }
+    }
+
     /// Applies one decoded frame.
     fn apply_frame(
         &mut self,
@@ -806,7 +905,10 @@ impl Reducer {
         }
 
         if let Some(usage) = value.get("usage").filter(|usage| !usage.is_null()) {
-            let parsed = parse_usage(usage);
+            let mut parsed = parse_usage(usage);
+            if self.billed_cost {
+                parsed.billed_micros = billed_micros(usage);
+            }
             self.usage = self.usage.merge_max(parsed);
             out.push(crate::stream::ProviderEvent::Usage(parsed));
         }
@@ -848,6 +950,11 @@ impl Reducer {
             self.finish_reason = Some(map_finish_reason(reason));
             self.saw_terminal = true;
         }
+        if let Some(filters) = choice.get("content_filter_results")
+            && let Some(names) = crate::stream::filtered(filters)
+        {
+            self.refusal = Some(names);
+        }
 
         Ok(())
     }
@@ -877,7 +984,8 @@ impl Reducer {
                 "the stream used the deprecated function_call field",
             ));
         }
-        if delta.get("audio").is_some() {
+        // A field present and null carries nothing.
+        if delta.get("audio").is_some_and(|audio| !audio.is_null()) {
             return Err(protocol_violation("the stream carried audio content"));
         }
 
@@ -942,15 +1050,21 @@ impl Reducer {
                     self.limits.max_content_bytes,
                 ));
             }
-            out.push(crate::stream::ProviderEvent::TextDelta {
-                delta: content.to_owned(),
-            });
+            let pieces = match &mut self.splitter {
+                Some(splitter) => splitter.push(content),
+                None => vec![Piece::Answer(content.to_owned())],
+            };
+            for piece in pieces {
+                self.push_piece(piece, out)?;
+            }
         }
 
         if let Some(calls) = delta
             .get("tool_calls")
             .and_then(serde_json::Value::as_array)
+            .filter(|calls| !calls.is_empty())
         {
+            self.release_held(out)?;
             for call in calls {
                 self.apply_tool_call(call, out)?;
             }
@@ -1140,6 +1254,7 @@ impl Reducer {
     /// that started is closed whatever the reason, and a turn that made calls
     /// is reported as one.
     fn close_turn(&mut self, out: &mut Vec<crate::stream::ProviderEvent>) -> Result<()> {
+        self.release_held(out)?;
         self.close_tool_calls(out)?;
         if self.finish_reason == Some(FinishReason::Stop) && self.has_started_calls() {
             self.finish_reason = Some(FinishReason::ToolCalls);
@@ -1264,6 +1379,7 @@ impl StreamReducer for Reducer {
     }
 
     fn salvage(&mut self, out: &mut Vec<crate::stream::ProviderEvent>) {
+        let _ = self.release_held(out);
         for slot in &mut self.calls {
             if !slot.started || slot.ended {
                 continue;
@@ -1282,6 +1398,10 @@ impl StreamReducer for Reducer {
             });
             slot.ended = true;
         }
+    }
+
+    fn refusal(&self) -> Option<String> {
+        self.refusal.clone()
     }
 
     fn finish(&self) -> Result<FinishReason> {
@@ -1341,7 +1461,25 @@ fn parse_usage(value: &serde_json::Value) -> Usage {
             .get("completion_tokens_details")
             .and_then(|details| details.get("reasoning_tokens"))
             .and_then(serde_json::Value::as_u64),
+        ..Usage::default()
     }
+}
+
+/// Reads what a gateway says a request cost, in millionths of a dollar.
+///
+/// OpenRouter's `cost` is only its own share when the user's key for the vendor
+/// was used, so what the vendor charges is added then.
+fn billed_micros(usage: &serde_json::Value) -> Option<u64> {
+    let dollars = |value: &serde_json::Value| {
+        value
+            .as_f64()
+            .filter(|dollars| dollars.is_finite() && *dollars >= 0.0)
+    };
+    let mut total = dollars(usage.get("cost")?)?;
+    if usage.get("is_byok").and_then(serde_json::Value::as_bool) == Some(true) {
+        total += dollars(usage.pointer("/cost_details/upstream_inference_cost")?)?;
+    }
+    crate::models_dev::micros(total)
 }
 
 /// Maps a dialect finish reason onto the normalized one.
@@ -1700,7 +1838,6 @@ mod tests {
                 "role": "tool",
                 "content": "contents",
                 "tool_call_id": "call_1",
-                "is_error": false,
             }])
         );
     }
@@ -2292,6 +2429,72 @@ mod tests {
     }
 
     #[test]
+    fn a_charge_is_read_only_where_the_gateway_documents_it() {
+        let charged = |billed: bool, usage: &str| {
+            let mut reducer = Reducer::new().with_billed_cost(billed);
+            let frame = format!(r#"{{"choices":[],"usage":{usage}}}"#);
+            reducer.apply(Some(&frame), &mut Vec::new()).expect("usage");
+            reducer.usage().billed_micros
+        };
+        let plain = r#"{"prompt_tokens":9,"cost":0.0041234}"#;
+        assert_eq!(charged(true, plain), Some(4123));
+        assert_eq!(charged(false, plain), None);
+        assert_eq!(charged(true, r#"{"cost":0}"#), Some(0));
+        // The gateway's fee and the vendor's own bill.
+        assert_eq!(
+            charged(
+                true,
+                r#"{"cost":0.001,"is_byok":true,"cost_details":{"upstream_inference_cost":0.02}}"#
+            ),
+            Some(21_000)
+        );
+        for unknown in [
+            r#"{"cost":0.001,"is_byok":true}"#,
+            r#"{"cost":-1}"#,
+            r#"{"cost":{"total":1}}"#,
+            r#"{"prompt_tokens":9}"#,
+        ] {
+            assert_eq!(charged(true, unknown), None, "{unknown}");
+        }
+    }
+
+    #[test]
+    fn a_vercel_gateway_is_asked_to_cache_and_told_the_routing_where_it_reads_it() {
+        let mut plan = default_body_plan();
+        plan.provider_order = vec!["bedrock".to_owned()];
+        let plain = ChatCompletions.build_request(&plan).expect("body");
+        assert_eq!(plain["provider"], serde_json::json!({"order": ["bedrock"]}));
+        assert!(plain.get("providerOptions").is_none(), "{plain}");
+
+        plan.compat.gateway_caching = GatewayCaching::Vercel;
+        let body = ChatCompletions.build_request(&plan).expect("body");
+        assert_eq!(
+            body["providerOptions"],
+            serde_json::json!({"gateway": {"order": ["bedrock"], "caching": "auto"}})
+        );
+        assert!(body.get("provider").is_none(), "{body}");
+
+        // A request that shares no prefix would pay for a cache nobody reads.
+        plan.provider_order.clear();
+        plan.cache_markers = MarkerPolicy::None;
+        let body = ChatCompletions.build_request(&plan).expect("body");
+        assert!(body.get("providerOptions").is_none(), "{body}");
+    }
+
+    #[test]
+    fn a_null_audio_field_is_ignored() {
+        let mut reducer = Reducer::new();
+        let mut events = Vec::new();
+        reducer
+            .apply(
+                Some(r#"{"choices":[{"index":0,"delta":{"content":"hi","audio":null}}]}"#),
+                &mut events,
+            )
+            .expect("nothing was carried");
+        assert!(!events.is_empty());
+    }
+
+    #[test]
     fn an_audio_delta_is_rejected() {
         let mut reducer = Reducer::new();
         let mut events = Vec::new();
@@ -2357,6 +2560,16 @@ mod tests {
             reducer.finish().expect("finished"),
             FinishReason::ContentFilter
         );
+        assert_eq!(reducer.refusal(), None);
+    }
+
+    #[test]
+    fn a_content_filter_names_what_it_stopped() {
+        let (_, reducer) = reduce(&[
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"content_filter","content_filter_results":{"hate":{"filtered":false,"severity":"safe"},"self_harm":{"filtered":true,"severity":"high"}}}]}"#,
+            "[DONE]",
+        ]);
+        assert_eq!(reducer.refusal().as_deref(), Some("self harm"));
     }
 
     #[test]
@@ -2584,7 +2797,7 @@ mod tests {
     }
 
     /// The body a default plan produced before the endpoint table shaped it.
-    const TODAYS_BODY: &str = r#"{"model":"test/model","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"system","content":"be helpful"},{"role":"user","content":"start"},{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a\"}"}}]},{"role":"tool","content":"contents","tool_call_id":"call_1","is_error":false},{"role":"user","content":"thanks"}],"tools":[{"type":"function","function":{"name":"read_file","description":"Read a file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}],"tool_choice":"auto","parallel_tool_calls":true,"reasoning_effort":"high","max_tokens":1024}"#;
+    const TODAYS_BODY: &str = r#"{"model":"test/model","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"system","content":"be helpful"},{"role":"user","content":"start"},{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a\"}"}}]},{"role":"tool","content":"contents","tool_call_id":"call_1"},{"role":"user","content":"thanks"}],"tools":[{"type":"function","function":{"name":"read_file","description":"Read a file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}],"tool_choice":"auto","parallel_tool_calls":true,"reasoning_effort":"high","max_tokens":1024}"#;
 
     fn shaped(change: impl FnOnce(&mut crate::compat::EndpointCompat)) -> serde_json::Value {
         let mut plan = default_body_plan();
@@ -2628,6 +2841,26 @@ mod tests {
         });
         assert_eq!(body["max_completion_tokens"], 1024);
         assert!(body.get("max_tokens").is_none(), "{body}");
+    }
+
+    #[test]
+    fn a_failed_result_is_marked_in_its_text_and_in_a_field_only_on_request() {
+        let encoded = |field: bool, is_error: bool| {
+            let mut plan = tool_turn(vec![ContentPart::ToolResult {
+                id: ToolCallId::new("call_1").expect("id"),
+                name: "shell".to_owned(),
+                content: "exit 1".to_owned(),
+                is_error,
+            }]);
+            plan.compat.tool_result_is_error = field;
+            ChatCompletions.build_request(&plan).expect("build")["messages"][0].clone()
+        };
+        let failed = encoded(false, true);
+        assert_eq!(failed["content"], "error: exit 1");
+        assert!(failed.get("is_error").is_none(), "{failed}");
+        assert_eq!(encoded(false, false)["content"], "exit 1");
+        assert_eq!(encoded(true, true)["is_error"], true);
+        assert_eq!(encoded(true, false)["is_error"], false);
     }
 
     #[test]
@@ -2889,6 +3122,26 @@ mod tests {
         }
         let off = thinking_body("zai", None, "glm-5", Effort::None);
         assert_eq!(off["thinking"], serde_json::json!({ "type": "disabled" }));
+    }
+
+    #[test]
+    fn glm_reads_a_level_from_5_2_on() {
+        for (model, effort, level) in [
+            ("glm-5.2", Effort::Low, Some("high")),
+            ("glm-5.2", Effort::None, None),
+            ("glm-5.3", Effort::Low, Some("low")),
+            ("glm-5.4", Effort::Medium, Some("high")),
+            ("glm-5.4", Effort::Max, Some("max")),
+            ("glm-5.4", Effort::Auto, None),
+        ] {
+            let body = thinking_body("zai", None, model, effort);
+            assert_eq!(
+                body.get("reasoning_effort")
+                    .and_then(serde_json::Value::as_str),
+                level,
+                "{model} {effort}"
+            );
+        }
     }
 
     #[test]

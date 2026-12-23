@@ -150,12 +150,32 @@ fn startup_shows_the_prompt() {
     assert!(screen.contains("console-fixture"), "{screen}");
 }
 
+/// The console reports `AltGr` as Control with Alt, beside the character. These
+/// are the key events themselves, as a German and a Polish keyboard give them.
 #[test]
-fn a_first_start_takes_an_exported_key_on_enter() {
+fn what_needs_altgr_is_typed() {
     let fixture = Fixture::new(Vec::new());
-    // Offline, so the made-up key goes nowhere.
-    let config = fixture.path("config").join("rune").join("config.toml");
-    std::fs::write(&config, "auto_upgrade = false\noffline = true # for now\n").expect("config");
+    let mut console = fixture.spawn(&[], 100, 30);
+    expect_screen(&mut console, "/ commands");
+    // The virtual key, its scan code and the character.
+    for (key, scan, character) in [
+        (0x51, 0x10, '@'),
+        (0x37, 0x08, '{'),
+        (0xDB, 0x0C, '\\'),
+        (0x41, 0x1E, '\u{105}'),
+    ] {
+        for down in [1, 0] {
+            // Left Control and right Alt.
+            let event = format!("\x1b[{key};{scan};{};{down};9;1_", u32::from(character));
+            console.write(event.as_bytes()).expect("key");
+        }
+    }
+    console.write(b"end").expect("text");
+    expect_screen(&mut console, "@{\\\u{105}end");
+}
+
+/// The environment of a machine where nothing is connected yet.
+fn unconnected(fixture: &Fixture) -> Vec<(&'static str, String)> {
     let mut environment = fixture.environment();
     environment.retain(|(name, _)| {
         !matches!(
@@ -163,22 +183,94 @@ fn a_first_start_takes_an_exported_key_on_enter() {
             "RUNE_PROVIDER" | "RUNE_BASE_URL" | "RUNE_MODEL" | "RUNE_API_KEY_ENV"
         )
     });
+    environment
+}
+
+/// Moves down the card to the row that starts with `target` and takes it, with
+/// a draft on the prompt row above.
+fn take_row(console: &mut ConPty, target: &str) {
+    for _ in 0..30 {
+        let screen = console
+            .wait_until("a highlighted row", WAIT, |screen| {
+                prompt_rows(screen).len() == 2
+            })
+            .unwrap_or_else(|message| panic!("{message}"));
+        let row = prompt_rows(&screen)[1].to_owned();
+        if row.starts_with(&format!("> {target}")) {
+            console.write(b"\r").expect("enter");
+            return;
+        }
+        console.write(b"\x1b[B").expect("down");
+        console
+            .wait_until("the next row", WAIT, |screen| {
+                prompt_rows(screen).get(1).is_some_and(|now| *now != row)
+            })
+            .unwrap_or_else(|message| panic!("{message}"));
+    }
+    panic!("never reached {target}");
+}
+
+#[test]
+fn a_first_start_takes_an_exported_key_on_enter() {
+    let fixture = Fixture::new(Vec::new());
+    // Offline, so the made-up key goes nowhere.
+    let config = fixture.path("config").join("rune").join("config.toml");
+    std::fs::write(&config, "auto_upgrade = false\noffline = true # for now\n").expect("config");
+    let mut environment = unconnected(&fixture);
     environment.push(("ANTHROPIC_API_KEY", String::from("fixture-key")));
     let binary = env!("CARGO_BIN_EXE_rune");
     let mut console = fixture.spawn_in(&[binary], &environment, 100, 24);
-    expect_screen(
-        &mut console,
-        "> ready       anthropic  ANTHROPIC_API_KEY is set",
+    let screen = expect_screen(&mut console, "> anthropic   ANTHROPIC_API_KEY is set");
+    assert!(
+        screen.contains("session "),
+        "no session behind it:\n{screen}"
     );
-    std::thread::sleep(Duration::from_millis(300));
     console.write(b"\r").expect("enter");
-    expect_screen(&mut console, "session ");
+    expect_screen(&mut console, "this session uses claude-sonnet-5-6");
     let saved = std::fs::read_to_string(&config).expect("config");
     assert!(saved.contains("offline = true # for now"), "{saved}");
     assert!(
         saved.contains("anthropic = \"claude-sonnet-5-6\""),
         "{saved}"
     );
+}
+
+#[test]
+fn a_question_typed_before_connecting_is_answered_after_it() {
+    let fixture = Fixture::new(vec![Turn::text("ANSWERED-AFTER-CONNECTING")]);
+    let binary = env!("CARGO_BIN_EXE_rune");
+    let mut console = fixture.spawn_in(&[binary], &unconnected(&fixture), 100, 30);
+    expect_screen(&mut console, "connect a model provider to start");
+    submit(&mut console, "what does this do?");
+    expect_screen(&mut console, "your message is kept");
+    // Escape puts the card away, never the message or the session.
+    console.write(b"\x1b").expect("escape");
+    console
+        .wait_until("the card to be gone", WAIT, |screen| {
+            !screen.contains("esc not now") && prompt_rows(screen) == ["> what does this do?"]
+        })
+        .unwrap_or_else(|message| panic!("{message}"));
+    console.write(b"\r").expect("enter");
+    expect_screen(&mut console, "your message is kept");
+    take_row(&mut console, "more");
+    console
+        .wait_until("the rest of the list", WAIT, |screen| {
+            !screen.contains("every other provider")
+        })
+        .unwrap_or_else(|message| panic!("{message}"));
+    take_row(&mut console, "chat_completions");
+    expect_screen(&mut console, "address of the service");
+    submit(&mut console, &fixture.provider.base_url());
+    expect_screen(&mut console, "paste your API key");
+    console.write(b"fixture-key").expect("key");
+    expect_screen(&mut console, "(hidden, 11 characters)");
+    // Enter right behind the key would be taken for the end of a paste.
+    std::thread::sleep(Duration::from_millis(300));
+    console.write(b"\r").expect("enter");
+    let screen = expect_screen(&mut console, "ANSWERED-AFTER-CONNECTING");
+    assert!(!screen.contains("fixture-key"), "{screen}");
+    submit(&mut console, "/quit");
+    assert_eq!(console.wait_exit(WAIT), Some(0));
 }
 
 #[test]
@@ -189,6 +281,37 @@ fn a_streamed_answer_appears() {
     submit(&mut console, "hello");
     expect_screen(&mut console, "STREAMED_ANSWER_TEXT");
     assert_eq!(fixture.provider.request_count(), 1);
+}
+
+#[test]
+fn a_question_on_the_side_is_answered_during_a_turn_and_between_turns() {
+    let aside = |matching: &str, answer: &str| Turn {
+        match_text: Some(matching.to_owned()),
+        ..Turn::text(answer)
+    };
+    let fixture = Fixture::new(vec![
+        // Long enough to ask in; asked later, the question is answered too.
+        Turn {
+            delay_ms: 3_000,
+            ..Turn::text("THE_TURN_IS_DONE")
+        },
+        aside("while it runs?", "ANSWERED_MEANWHILE"),
+        aside("and now?", "ANSWERED_AFTER"),
+    ]);
+    let mut console = fixture.spawn(&[], 100, 30);
+    expect_screen(&mut console, "session ");
+    submit(&mut console, "hello");
+    expect_screen(&mut console, "thinking");
+    submit(&mut console, "/btw while it runs?");
+    expect_screen(&mut console, "ANSWERED_MEANWHILE");
+    expect_screen(&mut console, "THE_TURN_IS_DONE");
+
+    submit(&mut console, "/btw and now?");
+    expect_screen(&mut console, "ANSWERED_AFTER");
+    // The prompt is free again.
+    console.write(b"next draft").expect("type");
+    expect_screen(&mut console, "> next draft");
+    assert_eq!(fixture.provider.request_count(), 3);
 }
 
 #[test]
@@ -225,6 +348,42 @@ fn an_approval_can_be_answered() {
     );
 }
 
+/// Leaving the sandbox is a question of its own, also where nothing else is
+/// asked, and yes runs that one command outside.
+#[test]
+fn a_command_leaves_the_sandbox_only_with_a_yes() {
+    // Beside the workspace, where the sandbox lets nothing be written.
+    let beside = tempfile::tempdir().expect("tempdir");
+    let written = beside.path().join("written.txt");
+    let command = format!("echo x > '{}'", written.display());
+    let call = serde_json::json!({
+        "action": "run", "command": command, "outside_sandbox": true,
+    });
+    let fixture = Fixture::new(vec![
+        Turn::call("shell-1", "shell", &call.to_string()),
+        Turn::text("OUTSIDE_DONE"),
+        Turn::text("OUTSIDE_DONE"),
+    ]);
+    let mut environment = fixture.environment();
+    environment.push(("RUNE_SANDBOX", String::from("windows")));
+    let argv = [
+        env!("CARGO_BIN_EXE_rune"),
+        "--permission-mode",
+        "full-access",
+    ];
+    let mut console = fixture.spawn_in(&argv, &environment, 100, 30);
+    expect_screen(&mut console, "session ");
+    submit(&mut console, "run it");
+    expect_screen(&mut console, "run this command outside the sandbox?");
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(!written.exists(), "ran before the answer");
+    console.write(b"y").expect("yes");
+    std::thread::sleep(Duration::from_millis(400));
+    console.write(b"\r").expect("confirm");
+    expect_screen(&mut console, "OUTSIDE_DONE");
+    assert!(written.exists());
+}
+
 #[test]
 fn a_large_paste_becomes_a_chip() {
     let fixture = Fixture::new(Vec::new());
@@ -240,6 +399,58 @@ fn a_large_paste_becomes_a_chip() {
     let screen = expect_screen(&mut console, "[pasted #1:");
     assert!(!screen.contains("pasted line 2"), "{screen}");
     assert_eq!(fixture.provider.request_count(), 0, "the paste was sent");
+}
+
+/// Waits until a draft that holds `text` is saved.
+fn saved_draft(fixture: &Fixture, text: &str) {
+    let started = std::time::Instant::now();
+    loop {
+        let drafts = std::fs::read_dir(fixture.path("state").join("drafts"));
+        let found = drafts.into_iter().flatten().flatten().any(|entry| {
+            std::fs::read_to_string(entry.path()).is_ok_and(|draft| draft.contains(text))
+        });
+        if found {
+            return;
+        }
+        assert!(started.elapsed() < WAIT, "{text:?} was not saved");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn a_draft_stays_with_its_session_and_comes_back_with_what_was_pasted() {
+    let fixture = Fixture::new(Vec::new());
+    let mut first = fixture.spawn(&[], 100, 30);
+    expect_screen(&mut first, "session ");
+    first.write(b"see ").expect("type");
+    expect_screen(&mut first, "> see");
+    std::thread::sleep(Duration::from_millis(300));
+    let pasted = (1..=40).fold(String::new(), |mut pasted, line| {
+        let _ = write!(pasted, "pasted line {line}\r");
+        pasted
+    });
+    first.write(pasted.as_bytes()).expect("paste");
+    expect_screen(&mut first, "[pasted #1:");
+    saved_draft(&fixture, "pasted line 40");
+
+    // A second session in the folder has nothing to do with that draft.
+    let mut second = fixture.spawn(&[], 100, 30);
+    let screen = second
+        .wait_until("an empty prompt", WAIT, |screen| {
+            screen.contains("session ") && prompt_rows(screen) == [">"]
+        })
+        .unwrap_or_else(|message| panic!("{message}"));
+    assert!(!screen.contains("restored the unsent draft"), "{screen}");
+    second.write(b"another").expect("type");
+    saved_draft(&fixture, "another");
+    saved_draft(&fixture, "pasted line 40");
+
+    // The first ends without leaving, as when its window is closed.
+    drop(first);
+    let mut third = fixture.spawn(&[], 100, 50);
+    let screen = expect_screen(&mut third, "restored the unsent draft");
+    assert!(!screen.contains("[pasted #1"), "{screen}");
+    expect_screen(&mut third, "pasted line 40");
 }
 
 #[test]
@@ -482,9 +693,7 @@ fn a_running_child_shows_a_chip_and_ctrl_x_can_stop_it() {
     // s asks for one line and queues it for the child.
     console.write(b"s").expect("steer");
     expect_screen(&mut console, "steer child-1: one line");
-    console.write(b"look only at src").expect("type");
-    std::thread::sleep(Duration::from_millis(300));
-    console.write(b"\r").expect("send");
+    submit(&mut console, "look only at src");
     expect_screen(&mut console, "steering queued for child-1");
     let stopped = std::time::Instant::now();
     console.write(b"k").expect("stop");
@@ -534,4 +743,94 @@ fn an_accessible_session_announces_a_child_in_lines() {
     let screen = expect_screen(&mut console, "Notice: agent child-1 finished (");
     expect_screen(&mut console, "PARENT_DONE");
     assert!(!screen.contains("1 agent"), "{screen}");
+}
+
+#[test]
+fn two_escapes_that_arrive_together_open_the_rewind_list() {
+    let fixture = Fixture::new(vec![Turn::text("Noted.")]);
+    let mut console = fixture.spawn(&[], 100, 24);
+    expect_screen(&mut console, "/ commands");
+    submit(&mut console, "remember this");
+    console
+        .wait_until("the end of the turn", WAIT, |screen| {
+            screen.contains("Noted.") && screen.contains("/ commands")
+        })
+        .unwrap_or_else(|message| panic!("{message}"));
+    console.write(b"\x1b\x1b").expect("escape twice");
+    expect_screen(&mut console, "rewind to before which message?");
+}
+
+/// A child process that is ended with the test, however the test ends.
+struct Ended(std::process::Child);
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn an_open_session_list_follows_what_the_sessions_do() {
+    let fixture = Fixture::new(vec![Turn {
+        delay_ms: 120_000,
+        ..Turn::text("too late")
+    }]);
+    let mut run = Ended(
+        std::process::Command::new(env!("CARGO_BIN_EXE_rune"))
+            .args(["ask", "count the files"])
+            .env_clear()
+            .envs(fixture.environment())
+            .current_dir(fixture.root.path())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("run"),
+    );
+    // Opened perhaps before the run has a session: it shows once it has.
+    let mut console = fixture.spawn(&["-r"], 44, 20);
+    let shown = expect_screen(&mut console, "working  count the files");
+    assert!(!shown.contains("turns"), "no room for them: {shown}");
+    console.write(b"\r").expect("enter");
+    expect_screen(&mut console, "open in `rune ask`: still working");
+
+    run.0.kill().expect("kill");
+    run.0.wait().expect("wait");
+    // No key is pressed: the list notices by itself.
+    expect_screen(&mut console, "stopped  count the files");
+    expect_screen(&mut console, "Rune was closed before it finished");
+    console.write(b"\x03").expect("leave");
+    assert_eq!(console.wait_exit(WAIT), Some(0));
+}
+
+#[test]
+fn ctrl_x_in_the_session_list_stops_a_run() {
+    let fixture = Fixture::new(vec![Turn {
+        delay_ms: 120_000,
+        ..Turn::text("too late")
+    }]);
+    let mut run = Ended(
+        std::process::Command::new(env!("CARGO_BIN_EXE_rune"))
+            .args(["ask", "count the files"])
+            .env_clear()
+            .envs(fixture.environment())
+            .current_dir(fixture.root.path())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("run"),
+    );
+    let mut console = fixture.spawn(&["-r"], 80, 20);
+    expect_screen(&mut console, "working  count the files");
+    expect_screen(&mut console, "ctrl-x stops it");
+    console.write(b"\t").expect("tab");
+    expect_screen(&mut console, "sessions in every workspace");
+    console.write(b"\x18").expect("ctrl-x");
+    expect_screen(&mut console, "stopped  count the files");
+    run.0.wait().expect("the run ended by itself");
+    // At rest it opens like any other session.
+    console.write(b"\r").expect("enter");
+    expect_screen(&mut console, "session ");
 }

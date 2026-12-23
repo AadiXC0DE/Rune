@@ -3,12 +3,15 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used, clippy::panic))]
 
+pub mod acting;
 pub mod compaction;
+pub mod earlier;
 pub mod history;
 pub mod ledger;
 pub mod prune;
 pub mod repair;
 pub mod retry;
+pub mod spend_limit;
 pub mod steering;
 pub mod subagent;
 pub mod subagent_role;
@@ -17,6 +20,7 @@ pub mod text_calls;
 pub mod tokens;
 pub mod turn;
 pub mod verify;
+pub mod without;
 
 pub use compaction::{CompactionStats, Plan, Trigger};
 pub use history::{History, JournalQueue, Turn};

@@ -17,6 +17,7 @@ import time
 
 
 requests = []
+released = threading.Event()
 
 
 class Provider(http.server.BaseHTTPRequestHandler):
@@ -30,6 +31,9 @@ class Provider(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         requests.append(request)
+        if "take your time" in json.dumps(request["messages"][-1]):
+            released.wait(60)
+            return
         # `ask` appends a note that the run is non-interactive; match the prompt.
         prompt = request["messages"][-1]["content"].split("\n\n<run_context>")[0]
         choices = [
@@ -168,6 +172,33 @@ with tempfile.TemporaryDirectory(prefix="rune-picker-") as directory:
         capture("resumed")
         assert len(requests) == 3, "choosing a session must not send a request"
         stop()
+
+        # The open list follows another run without a key being pressed.
+        launch("-r")
+        wait_for("sessions in this workspace")
+        slow = subprocess.Popen(
+            [sys.argv[1], "ask", "take your time"], cwd=root, env=environment,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            wait_for("take your time")
+            drain()
+            # The highlight stayed on the session it was on.
+            os.write(master, b"\x1b[A")
+            send(b"\r", "open in `rune ask`: still working")
+            capture("picker-working")
+        finally:
+            slow.kill()
+            slow.wait(timeout=10)
+            released.set()
+        wait_for("Rune was closed before it finished")
+        capture("picker-stopped")
+        os.write(master, b"\x03")
+        assert drain_wait(child, master, 10, transcript) == 0
+        os.close(master)
+        master = None
+        child = None
+        requests.pop()
 
         launch()
         wait_for("/ commands")

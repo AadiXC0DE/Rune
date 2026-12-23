@@ -348,6 +348,12 @@ fn flags_json(json: &mut Json, flags: &[FlagSpec]) {
 /// so the reference reads the same whichever machine generated it.
 const PLATFORM_DEFAULTS: &[(&str, &str)] = &[("allow_unsandboxed", "false (true on Windows)")];
 
+/// Settings whose variable is not `RUNE_` and the name of the setting.
+const OTHER_VARIABLES: &[(&str, &str)] = &[
+    ("shell_network", "RUNE_NETWORK"),
+    ("additional_directories", "RUNE_ADDITIONAL_DIRS"),
+];
+
 /// Writes every setting with its type, default, help line and the variable
 /// that overrides it.
 ///
@@ -371,7 +377,13 @@ fn settings_json(json: &mut Json) {
             Some(ScalarKind::Choice(names)) => format!("one of {}", names.join(", ")),
             None => structured_type(key).unwrap_or_default().to_owned(),
         };
-        let variable = format!("RUNE_{}", key.to_ascii_uppercase());
+        let variable = OTHER_VARIABLES
+            .iter()
+            .find(|(name, _)| name == key)
+            .map_or_else(
+                || format!("RUNE_{}", key.to_ascii_uppercase()),
+                |(_, variable)| (*variable).to_owned(),
+            );
         json.item();
         json.open('{');
         json.text("key", key);
@@ -422,7 +434,10 @@ fn structured_type(key: &str) -> Option<&'static str> {
         "model" => "string, in the models table under the provider's name",
         "context_window" => "number, in the models table entry of the model",
         "statusline"
+        | "network_hosts"
         | "sandbox_cache_roots"
+        | "private_files"
+        | "sandbox_expose"
         | "additional_directories"
         | "provider_order"
         | "shell_env"

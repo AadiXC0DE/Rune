@@ -9,11 +9,13 @@ use rune_testkit::scripted::{ScriptedCall, Turn};
 
 const SCENARIOS: &[&str] = &[
     "fix_one_file",
+    "ten_steps",
     "three_test_runs",
     "repeat_read",
     "run_counters",
     "text_tool_call",
     "compaction_keeps_instructions",
+    "context_off",
     "compaction_latest_instructions",
     "quoted_syntax",
     "cut_after_tool_call",
@@ -63,6 +65,7 @@ const SCENARIOS: &[&str] = &[
     "stall_same_file",
     "checkpoint_same_prefix",
     "nested_rules",
+    "nested_rules_edited",
     "cache_long_ask",
     "cache_skill",
     "cache_edited_agents",
@@ -203,6 +206,28 @@ fn nested_rules() {
     let report = run_scenario("nested_rules");
     let third = &report.requests[2].body;
     assert_eq!(third.matches("Use tabs in a.").count(), 1, "{third}");
+}
+
+#[test]
+fn nested_rules_edited() {
+    // Rules are sent as they read when their directory is first touched, and
+    // stay as they were sent.
+    let report = run_scenario("nested_rules_edited");
+    let rules = r#"applies-to=\"a/\">\nUse spaces in a.\n</scoped-rules>"#;
+    let second = &report.requests[1].body;
+    assert_eq!(second.matches(rules).count(), 1, "{second}");
+    let third = &report.requests[2].body;
+    assert_eq!(third.matches("<scoped-rules").count(), 1, "{third}");
+}
+
+#[test]
+fn context_off() {
+    // Neither the root file nor one below it is sent, before or after a tool
+    // touches its directory.
+    let report = run_scenario("context_off");
+    for request in &report.requests {
+        assert!(!request.body.contains("Use tabs"), "{}", request.body);
+    }
 }
 
 #[test]

@@ -13,6 +13,7 @@
 //!   exhausted retry/objective budget or consecutive identical failure cap stops it.
 //! - Finalization happens exactly once, so a session cannot record a turn twice.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
@@ -20,6 +21,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use rune_core::budget::{BudgetSet, LimitName, window_result_bytes};
 use rune_core::config::{Effort, PermissionMode};
 use rune_core::error::{ErrorCode, Result, RuneError};
+use rune_core::secrets;
 use rune_net::compat::{EndpointCompat, ModelTraits};
 use rune_net::fetch::Fetch;
 use rune_net::message::{ContentPart, Message, ToolSpec};
@@ -28,7 +30,9 @@ use rune_net::stream::{FinishReason, Usage};
 use rune_net::transport::{self, Endpoint, StreamOutcome};
 use rune_policy::decision::Outcome;
 use rune_policy::rules::RuleSet;
+use rune_tools::changes::Watcher;
 use rune_tools::contract::{Activity, ExecutionContext, ToolOutput};
+use rune_tools::hosts::HostAnswer;
 use rune_tools::{Registry, Tool};
 
 use crate::history::History;
@@ -159,6 +163,45 @@ pub struct CallResult {
     pub output: ToolOutput,
     /// Whether the call was allowed to run.
     pub executed: bool,
+}
+
+/// Work that ended after the call that started it had been answered.
+#[derive(Clone, Debug)]
+pub struct Arrival {
+    /// The name the model knows it by.
+    pub name: String,
+    /// What came of it.
+    pub output: ToolOutput,
+}
+
+/// Work that goes on beside the turn that started it.
+pub trait LateWork {
+    /// Whether some of it has ended and waits for [`Self::take`].
+    fn ready(&self) -> bool;
+
+    /// Takes in what has ended since, one record for each, whose output is what
+    /// the model is told and says which files were changed. Called on the turn's
+    /// thread before a request is built, when no tool runs, so files may be
+    /// changed here.
+    fn take(&self) -> Vec<Arrival>;
+
+    /// Waits until some of it has ended, a message for this turn has come in or
+    /// the turn was cancelled. False at once when nothing is running and nothing
+    /// has ended.
+    fn wait(&self) -> bool;
+}
+
+/// The arguments of the call an [`Arrival`] is recorded as in a turn's calls,
+/// where it stands for the changes it made. The model never sent such a call.
+const ARRIVED: &str = r#"{"action":"result"}"#;
+
+impl CallResult {
+    /// Whether this records work that ended later rather than a call the model
+    /// made.
+    #[must_use]
+    pub fn is_arrival(&self) -> bool {
+        self.call.arguments == ARRIVED
+    }
 }
 
 /// Everything the loop reports as it runs.
@@ -322,6 +365,9 @@ update_plan and explain it. The user will leave plan mode to carry it out.</plan
 
 /// Everything the loop needs from its host.
 ///
+/// A part without a default is one a host may leave out, but not forget: it
+/// writes the part or names it in [`host_without`](crate::host_without).
+///
 /// The loop owns no product state: sessions, credentials, and presentation all
 /// arrive through this trait, which is what lets the same loop serve the command
 /// line, an editor, and a test.
@@ -391,22 +437,16 @@ pub trait Host {
     }
 
     /// Returns the reasoning effort to request.
-    fn effort(&self) -> Effort {
-        Effort::Auto
-    }
+    fn effort(&self) -> Effort;
 
     /// Returns the largest answer the model is known to produce, if known.
-    fn max_output_tokens(&self) -> Option<u64> {
-        None
-    }
+    fn max_output_tokens(&self) -> Option<u64>;
 
     /// Returns the model's context window in tokens, if known.
     ///
     /// A known window lowers the per-result cap to a share of it, so a model
     /// with a small window is not handed results that crowd out the rest.
-    fn context_window(&self) -> Option<u64> {
-        None
-    }
+    fn context_window(&self) -> Option<u64>;
 
     /// Returns the model that summarizes a conversation too large for its
     /// own model, when one is configured.
@@ -437,41 +477,35 @@ pub trait Host {
     fn fetch(&self) -> Box<dyn Fetch>;
 
     /// Returns whether fast mode is requested.
-    fn fast_mode(&self) -> bool {
-        false
-    }
+    fn fast_mode(&self) -> bool;
 
     /// Returns the upstream provider preference.
-    fn provider_order(&self) -> Vec<String> {
-        Vec::new()
-    }
+    fn provider_order(&self) -> Vec<String>;
 
     /// Returns whether requests are restricted to that preference.
-    fn provider_strict(&self) -> bool {
-        false
-    }
+    fn provider_strict(&self) -> bool;
 
     /// Returns how requests for this model are shaped.
-    fn compat(&self, _model: &str) -> (EndpointCompat, ModelTraits) {
-        (EndpointCompat::default(), ModelTraits::default())
-    }
+    fn compat(&self, model: &str) -> (EndpointCompat, ModelTraits);
 
     /// Prepares context immediately before sending a model request.
     ///
-    /// A host may compact history and update the plan's messages. The default
-    /// leaves both unchanged, so context policy remains the host's decision.
+    /// A host may compact history and update the plan's messages. Context policy
+    /// is its decision.
     fn prepare_request(
         &self,
-        _history: &mut History,
-        _plan: &mut RequestPlan,
-        _client: &dyn Fetch,
-    ) -> Result<()> {
-        Ok(())
-    }
+        history: &mut History,
+        plan: &mut RequestPlan,
+        client: &dyn Fetch,
+    ) -> Result<()>;
 
     /// Observes a completed provider response before recording or executing it.
     /// Hosts may retain finish metadata needed by their output contract.
-    fn observe_response(&self, _outcome: &StreamOutcome) {}
+    fn observe_response(&self, outcome: &StreamOutcome);
+
+    /// Counts a request that failed or was stopped after the provider had
+    /// reported what it used, which it charges for as for an answer.
+    fn request_cut(&self, usage: &Usage);
 
     /// Returns the request body `prepare_request` serialized, when it
     /// serialized the plan exactly as it left it, so the loop sends that text
@@ -488,54 +522,61 @@ pub trait Host {
     /// the rejected one did.
     fn compact_now(
         &self,
-        _history: &mut History,
-        _client: &dyn Fetch,
-        _reason: CompactReason,
-    ) -> Result<bool> {
-        Ok(false)
-    }
+        history: &mut History,
+        client: &dyn Fetch,
+        reason: CompactReason,
+    ) -> Result<bool>;
 
     /// Called when `model` rejected a request of an estimated `tokens` input
     /// tokens as too long, so a host can remember the bound for later runs.
-    fn observed_overflow(&self, _model: &str, _tokens: u64) {}
+    fn observed_overflow(&self, model: &str, tokens: u64);
 
     /// Called after a summary is accepted and before it replaces earlier turns.
     fn before_compaction(&self, _history: &History) {}
 
     /// Called before a summary request is built; `automatic` is false for a
     /// compaction the user asked for.
-    fn pre_compact(&self, _automatic: bool) {}
+    fn pre_compact(&self, automatic: bool);
 
     /// Called when a turn is about to end by itself, with its final text and
     /// how many times it was already continued. A hook name and message ask
-    /// the model to go on. The default lets the turn end.
-    fn turn_end(&self, _text: &str, _continues: u32) -> Option<(String, String)> {
-        None
-    }
+    /// the model to go on.
+    fn turn_end(&self, text: &str, continues: u32) -> Option<(String, String)>;
+
+    /// Called last when a turn is about to end by itself. A note asks the
+    /// model to write its final text again. A host that asks for no
+    /// particular form takes any text.
+    fn answer_note(&self, text: &str) -> Option<String>;
 
     /// Called after earlier turns were replaced, before the request is rebuilt.
     ///
     /// The report carries the summary request's usage, which no other path
-    /// records, so a host that counts usage adds it here.
-    fn context_replaced(&self, _report: &crate::compaction::CompactionReport) {}
+    /// records, so a host that counts usage adds it here. `by` is the model that
+    /// wrote the summary when the conversation was leaving that one, which
+    /// another provider may serve at another price; otherwise the host's own did.
+    fn context_replaced(
+        &self,
+        report: &crate::compaction::CompactionReport,
+        by: Option<&crate::earlier::Earlier>,
+    );
 
     /// Called with the usage of summary requests whose compaction failed, which
-    /// no report carries, so the host can still count what they cost.
-    fn compaction_abandoned(&self, _usage: &Usage) {}
+    /// no report carries, so the host can still count what they cost. `by` is as
+    /// in [`Host::context_replaced`].
+    fn compaction_abandoned(&self, usage: &Usage, by: Option<&crate::earlier::Earlier>);
 
-    /// Returns what to append to this step's last tool result. Called once per step after
-    /// every result is final. The default appends nothing.
     /// Called once for each note the harness adds to a turn, by kind:
-    /// `last_step`, `interrupted`, `output_limit`, `continue`,
+    /// `last_step`, `interrupted`, `output_limit`, `continue`, `child_result`,
     /// `question_nudge`, `check_failed`, `verification`, `hook_continue`,
     /// `judge_continue`, `tests_changed`, `stall` or `repeat`. Lets a run
     /// count what it was told.
     fn note_added(&self, _kind: &'static str) {}
 
     /// Whether a turn that changed lines of existing tests is asked, once,
-    /// to put them back unless the task asked for the change.
+    /// to put them back unless the task asked for the change. True by default,
+    /// so that every host says the same of the same change.
     fn guards_tests(&self) -> bool {
-        false
+        true
     }
 
     /// Whether a turn that changed files and checked them is asked, once,
@@ -550,49 +591,50 @@ pub trait Host {
         false
     }
 
-    /// The cost of `usage` in millionths of a dollar, when the model's prices
-    /// are known.
-    fn step_cost(&self, _usage: &Usage) -> Option<u64> {
-        None
-    }
+    /// The cost in millionths of a dollar of one request that just ended, when
+    /// the prices of its model are known. Asked for each response, because a
+    /// long prompt has other prices than a short one, and kept on its usage.
+    /// `provider` names the one that served it when that is another than the one
+    /// in use.
+    fn step_cost(&self, provider: Option<&str>, model: &str, usage: &Usage) -> Option<u64>;
 
-    fn step_appendix(&self, _history: &History, _results: &[CallResult]) -> Option<Appendix> {
-        None
-    }
+    /// Returns what to append to this step's last tool result. Called once per step after
+    /// every result is final.
+    fn step_appendix(&self, history: &History, results: &[CallResult]) -> Option<Appendix>;
 
-    /// Called as each history change a resume must repeat happens. The default
-    /// journals nothing.
-    fn journal(&self, _entry: &JournalEntry) {}
+    /// Called as each history change a resume must repeat happens.
+    fn journal(&self, entry: &JournalEntry);
 
     /// Called once per step with that step's results exactly as the history
     /// will hold them, after hooks, the appendix and the meter line, and
     /// before the next request. A host that keeps a session writes them here,
-    /// so a run killed later still has every step it completed. The default
-    /// records nothing.
-    fn step_results(&self, _results: &[CallResult]) {}
+    /// so a run killed later still has every step it completed.
+    fn step_results(&self, results: &[CallResult]);
+
+    /// The other providers the user could go on with right now, by name. When a
+    /// limit of the one in use lasts longer than a turn waits at once and there
+    /// is another, the turn ends and says so instead of waiting it out.
+    fn other_providers(&self) -> Vec<String>;
+
+    /// Work that calls leave running after they were answered, for a host whose
+    /// tools do so.
+    fn late_work(&self) -> Option<&dyn LateWork>;
+
+    /// Asks the user whether a command may reach `host`, a name with its port,
+    /// after a call with these arguments was refused it. The command of a subagent
+    /// runs apart from its parent's calls and is asked about here.
+    fn host_refused(&self, host: &str, arguments: &serde_json::Value) -> HostAnswer;
 
     /// Records delegated provider usage without adding child conversation events.
-    fn record_child_usage(&self, _model: &str, _usage: &Usage) {}
+    fn record_child_usage(&self, model: &str, usage: &Usage);
+
+    /// Refuses more spending once this host's limit is reached. A subagent asks
+    /// its parent before each of its own requests; a host checks its own turns
+    /// in `prepare_request`.
+    fn check_spending(&self) -> Result<()>;
 
     /// Reports an event.
     fn emit(&self, event: Event);
-
-    /// Runs a user-authorized veto hook after all policy checks, before execution.
-    ///
-    /// Called once on the turn thread for each eligible call, including concurrent
-    /// reads and retained-result reads. Returning a veto or an error prevents
-    /// execution and preserves the matching error result. The default allows
-    /// the call to continue. Hosts must bound external hook execution themselves.
-    fn pre_tool(&self, _call: &PreparedCall) -> Result<Option<HookVeto>> {
-        Ok(None)
-    }
-
-    /// Observes each finalized result once on the turn thread, in request order.
-    ///
-    /// Includes refused calls, concurrent reads, and retained-result reads after
-    /// result budgets are applied. Hosts must redact data and bound external
-    /// execution. This notification cannot change the tool result.
-    fn post_tool(&self, _result: &CallResult) {}
 
     /// Credential values to replace in tool output before the model, the
     /// journal or a hook sees it: the active key and the values of the
@@ -604,18 +646,21 @@ pub trait Host {
         )
     }
 
-    /// Runs pre-tool hooks for a call; the default maps `pre_tool`.
-    fn pre_tool_outcome(&self, call: &PreparedCall) -> Result<PreToolOutcome> {
-        Ok(self
-            .pre_tool(call)?
-            .map_or(PreToolOutcome::Allow, PreToolOutcome::Veto))
-    }
+    /// Runs the user's hooks after all policy checks, before execution.
+    ///
+    /// Called once on the turn thread for each eligible call, including concurrent
+    /// reads and retained-result reads. A veto or an error prevents execution and
+    /// is what the model is told. Hosts must bound external hook execution
+    /// themselves.
+    fn pre_tool_outcome(&self, call: &PreparedCall) -> Result<PreToolOutcome>;
 
-    /// Runs post-tool hooks for a result; the default calls `post_tool` and changes nothing.
-    fn post_tool_effect(&self, result: &CallResult) -> Option<PostToolEffect> {
-        self.post_tool(result);
-        None
-    }
+    /// Runs the user's hooks on each finalized result, once on the turn thread, in
+    /// request order, and returns what they change.
+    ///
+    /// Includes refused calls, concurrent reads, and retained-result reads after
+    /// result budgets are applied. Hosts must redact data and bound external
+    /// execution.
+    fn post_tool_effect(&self, result: &CallResult) -> Option<PostToolEffect>;
 
     /// Executes a tool call, after policy has allowed it.
     fn execute(&self, name: &str, arguments: &serde_json::Value) -> Result<ToolOutput>;
@@ -658,6 +703,20 @@ pub trait Host {
         )
     }
 
+    /// Resolves the user's own decision to run one command outside the sandbox
+    /// they chose. As with private-network access, no rule, mode or review
+    /// stands in for it, and a host that cannot ask refuses.
+    fn decide_outside_sandbox(
+        &self,
+        _command: Option<&str>,
+        _arguments: &serde_json::Value,
+    ) -> (Outcome, String) {
+        (
+            Outcome::Deny,
+            "only the user can allow it, and nothing here can ask them".to_owned(),
+        )
+    }
+
     /// Executes with the per-call authority resolved by the loop.
     /// Hosts running web or plan tools must pass this context to their implementation.
     fn execute_with_context(
@@ -671,6 +730,13 @@ pub trait Host {
 
     /// Returns the execution context for this turn.
     fn context(&self) -> ExecutionContext;
+
+    /// The directory whose files tell what a command or a tool of the host's
+    /// own changed. None when the host does not say where its tools work, so
+    /// what they change is unknown.
+    fn changes_workspace(&self) -> Option<Utf8PathBuf> {
+        Some(self.context().workspace().to_owned())
+    }
 
     /// Returns the limits in force.
     fn limits(&self) -> BudgetSet {
@@ -696,15 +762,19 @@ pub trait Host {
     fn steering(&self) -> &SteeringQueue;
 
     /// Returns the retry policy for a step allowed `max_attempts` requests.
-    fn retry_policy(&self, max_attempts: usize) -> RetryPolicy {
-        RetryPolicy::interactive(max_attempts)
-    }
+    fn retry_policy(&self, max_attempts: usize) -> RetryPolicy;
 
     /// Returns true when a cancelled turn should end with
     /// [`StopReason::Cancelled`] and the work done so far, rather than with a
     /// `Cancelled` error.
     fn settles_cancellation(&self) -> bool {
         false
+    }
+
+    /// Who or what the model is told ended a call that was cancelled. The
+    /// user, unless the host knows better.
+    fn stopped_by(&self) -> &'static str {
+        "the user"
     }
 
     /// Called when one request attempt has ended, successfully or not, so a
@@ -720,29 +790,24 @@ pub trait Host {
     }
 
     /// Returns parts recorded right after a call's result, such as images a
-    /// host tool produced. Called once per result, in request order. The
-    /// default has none.
-    fn tool_attachments(&self, _result: &CallResult) -> Vec<ContentPart> {
-        Vec::new()
-    }
+    /// host tool produced. Called once per result, in request order.
+    fn tool_attachments(&self, result: &CallResult) -> Vec<ContentPart>;
 
     /// Returns true when the model can see an image a tool attaches to its
-    /// result. The default is false, so tools describe images instead.
-    fn accepts_images(&self) -> bool {
-        false
-    }
+    /// result. Otherwise tools describe images instead.
+    fn accepts_images(&self) -> bool;
 
     /// The provider's own time to wait for a reply's first byte, in
-    /// milliseconds, over the `provider_head_timeout_ms` limit. None by default.
-    fn provider_head_timeout_ms(&self) -> Option<u64> {
-        None
-    }
+    /// milliseconds, over the `provider_head_timeout_ms` limit.
+    fn provider_head_timeout_ms(&self) -> Option<u64>;
 
-    /// The cache routing key every request of the session carries. None by
-    /// default, so each request derives one from its own prefix.
-    fn cache_key(&self) -> Option<String> {
-        None
-    }
+    /// The cache routing key every request of the session carries. Without one
+    /// each request derives it from its own prefix.
+    fn cache_key(&self) -> Option<String>;
+
+    /// The name a gateway that routes by conversation sees for this one.
+    /// Without one the process stands for it.
+    fn conversation(&self) -> Option<String>;
 
     /// Whether a reply that ends on a question is told once that nobody can
     /// answer, as in a headless run. False by default.
@@ -751,10 +816,7 @@ pub trait Host {
     }
 
     /// The sampling temperature the user chose, over the model's default.
-    /// None by default.
-    fn temperature(&self) -> Option<f64> {
-        None
-    }
+    fn temperature(&self) -> Option<f64>;
 
     /// Steps this run may still take, when its step limit is bounded. None by
     /// default.
@@ -776,6 +838,10 @@ pub trait Host {
     /// Called with the usage of each judge request, which reaches no other
     /// per-request record. The turn's usage includes it as well.
     fn record_judge_usage(&self, _usage: &Usage) {}
+
+    /// Called when a turn ends because the provider declined on policy grounds,
+    /// with the category when it named one.
+    fn refused(&self, category: Option<&str>);
 }
 
 /// The lowest effort both the model and the dialect accept, or `Auto`.
@@ -816,11 +882,7 @@ fn meter_line(meter: &Meter) -> String {
         parts.push(tokens.join(" "));
     }
     if let Some(cost) = meter.cost {
-        parts.push(format!(
-            "${}.{:04}",
-            cost / 1_000_000,
-            (cost % 1_000_000) / 100
-        ));
+        parts.push(rune_net::cost::short_dollars(cost));
     }
     let tenths = meter.elapsed.as_secs() / 6;
     parts.push(format!("{}.{} min", tenths / 10, tenths % 10));
@@ -914,6 +976,33 @@ pub fn context_update(lines: &[String]) -> String {
     block
 }
 
+/// What is left of a person's words in a prompt a hook changed from `before` to
+/// `after`, for whoever judges what that person asked for.
+///
+/// What the hook added is not theirs, and what it took out was not to be passed
+/// on: then it is the words up to the change and those after it.
+#[must_use]
+pub fn words_left(typed: &str, before: &str, after: &str) -> String {
+    // A hook is given the prompt masked.
+    let (typed, before) = (secrets::mask_typed(typed), secrets::mask_typed(before));
+    if !before.contains(&*typed) || after.contains(&*typed) {
+        return typed.into_owned();
+    }
+    let words =
+        |text: &str| -> Vec<String> { text.split_whitespace().map(str::to_owned).collect() };
+    let (typed, after) = (words(&typed), words(after));
+    let same = |(one, other): &(&String, &String)| one == other;
+    let head = typed.iter().zip(&after).take_while(same).count();
+    let (rest, left) = (&typed[head..], &after[head..]);
+    let tail = rest.iter().rev().zip(left.iter().rev());
+    let tail = rest.len().saturating_sub(tail.take_while(same).count());
+    format!(
+        "{} [...] {}",
+        typed[..head].join(" "),
+        rest[tail..].join(" ")
+    )
+}
+
 /// One entry of what a turn said and did, in the order it happened.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Narration {
@@ -928,8 +1017,12 @@ pub enum Narration {
 pub struct TurnOutcome {
     /// How the turn ended.
     pub stop_reason: StopReason,
-    /// Assistant text produced across every step.
+    /// Assistant text of the last step.
     pub text: String,
+    /// The turn's answer: `text`, after the answer the turn had already given
+    /// when it was asked to check its work, because what follows such a
+    /// question reports the check and not the change.
+    pub answer: String,
     /// Text and tool calls across every step, in order.
     pub narration: Vec<Narration>,
     /// Reasoning the model produced, kept apart from its answer.
@@ -1291,6 +1384,8 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
     let timeouts =
         transport::RequestTimeouts::from_settings(&limits, host.provider_head_timeout_ms());
 
+    secrets::remember_credentials(&host.secrets());
+    secrets::learn_project(host.context().workspace());
     let instructions = host.instructions();
     history.set_instructions(instructions);
     crate::prune::unload_skills(history, host);
@@ -1315,11 +1410,15 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
     // The latest step's answer, kept so a turn stopped at the step limit still
     // returns what the model said in its last step.
     let mut text = String::new();
+    // The answer given before a note asked about finished work.
+    let mut explained = String::new();
     let mut narration: Vec<Narration> = Vec::new();
     let mut judge: Option<JudgeReport> = None;
     // The judge's last reason, normalized, and how many times in a row it came.
     let mut judge_reason = String::new();
     let mut judge_same: u32 = 0;
+    // What commands change, compared beside the requests that follow them.
+    let mut watcher = Watcher::new(host.changes_workspace().as_deref(), verify::is_test_path);
 
     // Ends the turn with what it has so far. The two-argument form ends it on
     // a failure, counting only the requests that completed.
@@ -1331,6 +1430,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
             settle!(@end $reason, completed, Some($error))
         }};
         (@end $reason:expr, $steps:expr, $error:expr) => {{
+            record_changes(&mut watcher, &mut calls, history);
             let stop_reason = $reason;
             let steps = $steps;
             host.emit(Event::Finished {
@@ -1341,6 +1441,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
             });
             return Ok(TurnOutcome {
                 stop_reason,
+                answer: with_check(&explained, &text),
                 text,
                 narration,
                 reasoning,
@@ -1386,8 +1487,10 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
             None
         };
         if let Some(stop_reason) = stop_reason {
+            record_changes(&mut watcher, &mut calls, history);
             let outcome = TurnOutcome {
                 stop_reason,
+                answer: with_check(&explained, &text),
                 text,
                 narration,
                 reasoning,
@@ -1412,8 +1515,16 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
         }
 
         // Drain steering before building the request, so the model sees the
-        // latest guidance in the same turn rather than the next one.
-        apply_steering(history, steering, Boundary::Model, host);
+        // latest guidance in the same turn rather than the next one. What it
+        // asks for replaces the answer given so far.
+        if apply_steering(history, steering, Boundary::Model, host) {
+            explained.clear();
+        }
+        // The same way, so what earlier messages said is never written again.
+        if let Some(late) = host.late_work().filter(|late| late.ready()) {
+            take_arrivals(late, history, host, &mut calls, &mut watcher);
+            explained.clear();
+        }
 
         let last_step = step_limit > 0
             && u64::from(steps).saturating_add(1) == step_limit
@@ -1455,6 +1566,9 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
             }
             Err(err) => fail!(err),
         };
+
+        // Everything below judges the calls so far by the files they changed.
+        record_changes(&mut watcher, &mut calls, history);
 
         // A local server that failed to parse a call hands it back as text;
         // read it as the call it is rather than ending the turn on it.
@@ -1517,17 +1631,13 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
 
         // Record the assistant turn, including any replay state the provider
         // requires on the next request.
-        let (parts, pending_calls) = assistant_parts(&outcome);
-        let recorded = !parts.is_empty() || !pending_calls.is_empty();
+        let (answer, pending_calls) = answer_turn(&outcome);
+        let recorded = !answer.parts.is_empty() || !pending_calls.is_empty();
         if recorded {
             // The replay value travels with the turn that produced it, because
             // a later request must send it back unchanged and must not inherit
             // it from an earlier turn.
-            history.push_assistant_with_replay(
-                parts,
-                outcome.replay.clone(),
-                Some(request_origin(host)),
-            );
+            history.push_assistant_with_replay(answer.parts, answer.replay, answer.origin);
         }
 
         if pending_calls.is_empty() {
@@ -1549,6 +1659,15 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
             // arrived at.
             if !last_step && !steering.is_empty() && host.objective_tokens_remaining() != Some(0) {
                 apply_steering(history, steering, Boundary::Finalizing, host);
+                explained.clear();
+                continue;
+            }
+            // A turn does not end over work it left running: the next step
+            // begins with the result, or with what the user said meanwhile.
+            if !last_step
+                && host.objective_tokens_remaining() != Some(0)
+                && host.late_work().is_some_and(LateWork::wait)
+            {
                 continue;
             }
             // A reply cut off before any answer is asked for once more, shorter.
@@ -1611,6 +1730,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                     let rewritten = verify::rewritten_tests(&calls);
                     if !rewritten.is_empty() {
                         tests_noted = true;
+                        explained = with_check(&explained, &text);
                         push_note(
                             history,
                             host,
@@ -1626,6 +1746,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                     && let Some(record) = verify::summarize(&calls, stall_noted).last_check
                 {
                     failure_noted = true;
+                    explained = with_check(&explained, &text);
                     push_note(history, host, "check_failed", &check_failed_note(&record));
                     host.emit(Event::VerificationRequested);
                     continue;
@@ -1635,6 +1756,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                     && let Some(record) = verify::summarize(&calls, stall_noted).last_check
                 {
                     reminders = reminders.saturating_sub(1);
+                    explained = with_check(&explained, &text);
                     push_user_note(
                         history,
                         host,
@@ -1646,6 +1768,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                 }
                 if verdict == Verification::Unverified && reminders > 0 {
                     reminders = reminders.saturating_sub(1);
+                    explained = with_check(&explained, &text);
                     push_user_note(history, host, "verification", VERIFICATION_REMINDER);
                     host.emit(Event::VerificationRequested);
                     continue;
@@ -1658,6 +1781,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                     )
                 {
                     contract_noted = true;
+                    explained = with_check(&explained, &text);
                     push_user_note(history, host, "contract", CONTRACT_NOTE);
                     host.emit(Event::VerificationRequested);
                     continue;
@@ -1672,6 +1796,10 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                         "hook_continue",
                         &hook_continue_note(&name, &message),
                     );
+                    continue;
+                }
+                if let Some(note) = host.answer_note(&text) {
+                    push_user_note(history, host, "output_schema", &note);
                     continue;
                 }
             }
@@ -1692,6 +1820,9 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                     FinishReason::ProviderError => StopReason::ProviderFailure,
                 }
             };
+            if matches!(reason, StopReason::Refused | StopReason::ContentFilter) {
+                host.refused(outcome.refusal.as_deref());
+            }
             // The judge sees a turn that is about to end by itself. It never
             // runs on the last step the run allows.
             if reason == StopReason::Completed
@@ -1757,6 +1888,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                 // otherwise be dropped with the turn.
                 if !steering.is_empty() && host.objective_tokens_remaining() != Some(0) {
                     apply_steering(history, steering, Boundary::Finalizing, host);
+                    explained.clear();
                     continue;
                 }
             }
@@ -1768,6 +1900,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
             });
             return Ok(TurnOutcome {
                 stop_reason: reason,
+                answer: with_check(&explained, &text),
                 text,
                 narration,
                 reasoning,
@@ -1830,8 +1963,11 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                 &limits,
                 &calls,
                 &mut repaired,
+                &mut watcher,
             )
         };
+        // Started once the calls are done, so it takes no time from them.
+        watcher.warm();
 
         // The next request shows a repaired call as it ran, next to its
         // result. A call beside signed reasoning is left as the model sent
@@ -1886,7 +2022,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                 step: steps,
                 context: last_request.input_tokens,
                 usage,
-                cost: host.step_cost(&usage),
+                cost: usage.billed_micros.or(usage.priced_micros),
                 elapsed: started.elapsed(),
             }));
         }
@@ -1947,6 +2083,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
         // A provider error with tool calls in flight still ends the turn after
         // the results are recorded, so nothing is lost.
         if finish == FinishReason::ProviderError {
+            record_changes(&mut watcher, &mut calls, history);
             host.emit(Event::Finished {
                 reason: StopReason::ProviderFailure,
                 usage,
@@ -1955,6 +2092,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
             });
             return Ok(TurnOutcome {
                 stop_reason: StopReason::ProviderFailure,
+                answer: with_check(&explained, &text),
                 text,
                 narration,
                 reasoning,
@@ -1973,8 +2111,69 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
 
         // Drain steering that arrived during the successful request, then
         // continue so the next step sees it.
-        if steering_arrived {
-            apply_steering(history, steering, Boundary::AfterFailure, host);
+        if steering_arrived && apply_steering(history, steering, Boundary::AfterFailure, host) {
+            explained.clear();
+        }
+    }
+}
+
+/// Joins an answer and what a later check of it reported. A reply that says
+/// the first again stands alone.
+fn with_check(answer: &str, report: &str) -> String {
+    if answer.trim().is_empty() || report.contains(answer.trim()) {
+        return report.to_owned();
+    }
+    if report.trim().is_empty() {
+        return answer.to_owned();
+    }
+    format!("{}\n\n{}", answer.trim_end(), report.trim_start())
+}
+
+/// Tells the model of work that ended since the last request, each as a user
+/// turn of its own, and records the files it changed.
+fn take_arrivals(
+    late: &dyn LateWork,
+    history: &mut History,
+    host: &dyn Host,
+    calls: &mut Vec<CallResult>,
+    watcher: &mut Watcher,
+) {
+    // Its changes are not the last command's.
+    record_changes(watcher, calls, history);
+    let arrivals = late.take();
+    let cap = host.limits().get_usize(LimitName::MaxToolResultBytes);
+    for Arrival { name, output } in arrivals {
+        note_brought_back(watcher, host, &output);
+        let output = redact_output(output, host);
+        let text = bound_result(output.render(), cap);
+        push_user_note(
+            history,
+            host,
+            "child_result",
+            &format!("<child_result name=\"{name}\">\n{text}\n</child_result>"),
+        );
+        let result = CallResult {
+            call: PreparedCall {
+                id: name,
+                name: "subagent".to_owned(),
+                arguments: ARRIVED.to_owned(),
+            },
+            output,
+            executed: true,
+        };
+        history.ledger_mut().record(&result);
+        calls.push(result);
+    }
+}
+
+/// Adds the finished comparisons to the calls they were made for, waiting for
+/// the one still running. The history already holds the results, which say
+/// nothing of this, so no earlier message changes.
+fn record_changes(watcher: &mut Watcher, calls: &mut [CallResult], history: &mut History) {
+    for (id, changes) in watcher.take() {
+        if let Some(call) = calls.iter_mut().rev().find(|call| call.call.id == id) {
+            call.output.changes = Some(Box::new(changes));
+            history.ledger_mut().record_changes(call);
         }
     }
 }
@@ -2139,6 +2338,8 @@ fn kept_from_cut(err: &rune_net::error::NetError) -> Option<StreamOutcome> {
         events,
         usage: partial.usage,
         replay: partial.replay.clone(),
+        origin: None,
+        refusal: None,
         finish: Some(finish),
         interrupted: true,
     })
@@ -2146,7 +2347,7 @@ fn kept_from_cut(err: &rune_net::error::NetError) -> Option<StreamOutcome> {
 
 /// The `dialect:model` a request goes to, recorded with the turn it produces.
 fn request_origin(host: &dyn Host) -> String {
-    format!("{}:{}", host.dialect().name(), host.model())
+    format!("{}:{}", host.dialect().reasoning_source(), host.model())
 }
 
 /// Builds the next request from `history` as the loop sends it, before the
@@ -2189,6 +2390,7 @@ pub fn request_plan(host: &dyn Host, history: &mut History) -> RequestPlan {
     plan.provider_order = host.provider_order();
     plan.provider_strict = host.provider_strict();
     plan.cache_key = host.cache_key();
+    plan.conversation = host.conversation();
     plan.reasoning_summary = !history.reasoning_summary_refused();
     plan
 }
@@ -2249,6 +2451,8 @@ fn stream_with_retry(
         if let Some(text) = extra_user {
             plan.messages.push(Message::user(text));
             plan.tool_choice = ToolChoice::None;
+            // The schema is of the turn's answer, not of what is asked here.
+            plan.output_schema = None;
         }
         if let Some(effort) = effort_override {
             plan.effort = effort;
@@ -2271,9 +2475,13 @@ fn stream_with_retry(
         // while it is being produced rather than once the response has ended.
         // A retry re-sends the request, so the host is told the step restarted
         // and the partial text of the failed attempt is dropped.
+        let mut reported = Usage::default();
         let mut observe = |event: &rune_net::stream::ProviderEvent| {
             accounting.observe(event);
             match event {
+                rune_net::stream::ProviderEvent::Usage(usage) => {
+                    reported = reported.merge_max(*usage);
+                }
                 rune_net::stream::ProviderEvent::TextDelta { delta } if !quiet => {
                     host.emit(Event::TextDelta {
                         delta: delta.clone(),
@@ -2318,9 +2526,15 @@ fn stream_with_retry(
             }
             other => other,
         };
+        if response.is_err() && !reported.is_empty() {
+            reported.priced_micros = host.step_cost(None, &plan.model, &reported);
+            host.request_cut(&reported);
+        }
         accounting.finish(host, response.as_ref().ok().map(|outcome| outcome.usage))?;
         match response {
-            Ok(outcome) => {
+            Ok(mut outcome) => {
+                outcome.usage.priced_micros = host.step_cost(None, &plan.model, &outcome.usage);
+                outcome.origin = Some(plan.origin);
                 if attempt > 1 {
                     host.emit(Event::ProviderRetryFinished { step });
                 }
@@ -2374,13 +2588,25 @@ fn stream_with_retry(
                     return Err(err.to_rune_error().with_hint(OVERFLOW_HINT));
                 }
                 let delay = match retry_policy.decide(&mut retry_state, &err) {
+                    Decision::Wait(delay)
+                        if retry::outlasts(&err, delay) && !host.other_providers().is_empty() =>
+                    {
+                        return Err(rune_net::error::as_limit(err.to_rune_error()));
+                    }
                     Decision::Wait(delay) => delay,
                     Decision::Stop => return Err(err.to_rune_error()),
                     Decision::TooLong(requested) => {
                         let seconds = requested.as_millis().div_ceil(1000);
-                        return Err(err.to_rune_error().with_hint(format!(
+                        let hint = format!(
                             "the provider asked to wait {seconds} s, longer than this run allows"
-                        )));
+                        );
+                        let failed = err.to_rune_error();
+                        return Err(if retry::outlasts(&err, retry::LASTING) {
+                            rune_net::error::as_limit(failed)
+                        } else {
+                            failed
+                        }
+                        .with_hint(hint));
                     }
                 };
                 check_objective_budget(host)?;
@@ -2583,6 +2809,7 @@ fn execute_batch(
     limits: &BudgetSet,
     previous: &[CallResult],
     repaired: &mut Vec<(String, Resolved)>,
+    watcher: &mut Watcher,
 ) -> (Vec<CallResult>, Option<(PreparedCall, String)>) {
     let mut results = Vec::with_capacity(calls.len());
     let mut cancelled = false;
@@ -2628,6 +2855,14 @@ fn execute_batch(
     #[cfg(target_family = "wasm")]
     let parallel_prefix = 0;
 
+    // A child may bring changes back, which are not the last command's.
+    #[cfg(not(target_family = "wasm"))]
+    if calls[..parallel_prefix]
+        .iter()
+        .any(|call| call.name == "subagent")
+    {
+        watcher.settle();
+    }
     #[cfg(not(target_family = "wasm"))]
     for group in parallel_groups(&calls[..parallel_prefix], width) {
         let group_results = std::thread::scope(|scope| {
@@ -2681,14 +2916,14 @@ fn execute_batch(
                         let name = call.name.clone();
                         let worker = scope.spawn(move || {
                             let started = Instant::now();
-                            let execution = (|| {
+                            let execution = caught(&name, || {
                                 let executor = executor.ok_or_else(|| {
                                     RuneError::new(ErrorCode::Internal, "read executor disappeared")
                                 })?;
                                 executor.cancellation().check()?;
                                 context.check_cancelled()?;
                                 executor.execute_with_context(&name, &arguments, &context)
-                            })();
+                            });
                             (execution, started.elapsed())
                         });
                         (call, note, worker)
@@ -2705,10 +2940,9 @@ fn execute_batch(
                 .map(|pending| match pending {
                     Err(result) => result,
                     Ok((call, note, worker)) => {
-                        let (execution, elapsed) = match worker.join() {
-                            Ok(finished) => finished,
-                            Err(payload) => std::panic::resume_unwind(payload),
-                        };
+                        let (execution, elapsed) = worker.join().unwrap_or_else(|payload| {
+                            (Err(panicked(&call.name, payload.as_ref())), Duration::ZERO)
+                        });
                         let result = finish_call(&call, host, execution, elapsed, &mut cancelled);
                         with_note(result, note.as_deref())
                     }
@@ -2716,6 +2950,7 @@ fn execute_batch(
                 .collect::<Vec<_>>()
         });
         for result in group_results {
+            note_brought_back(watcher, host, &result.output);
             retain_result(
                 result,
                 host,
@@ -2762,6 +2997,7 @@ fn execute_batch(
                     cap,
                     tool_cap,
                     repaired,
+                    watcher,
                 )
             });
         retain_result(
@@ -3445,7 +3681,7 @@ fn prepare_call(
         *cancelled = true;
         return Err(CallResult {
             call: call.clone(),
-            output: ToolOutput::failure("not run: the turn was cancelled"),
+            output: ToolOutput::failure(format!("not run: {} stopped the turn", host.stopped_by())),
             executed: false,
         });
     }
@@ -3581,8 +3817,8 @@ fn heredoc_patch(resolved: &Resolved) -> Option<String> {
 /// The result for a call that needed an approval nothing in the session could give.
 ///
 /// When a line ran several commands it names the one that held the call: the
-/// one only a person may approve, else the one no rule covers. It also says
-/// what to do instead,
+/// one only a person may approve, with the reason, else the one no rule covers.
+/// It also says what to do instead,
 /// including not editing project files, such as a test script, to get a
 /// command past the rules.
 fn unapproved_text(tool: &str, action: &str, reason: &str) -> String {
@@ -3602,9 +3838,13 @@ fn unapproved_text(tool: &str, action: &str, reason: &str) -> String {
         .map_or_else(String::new, |(why, part)| {
             format!(" (the part {why} is `{part}`)")
         });
+    let why = reason
+        .split_once(rune_policy::review::NEEDS_A_PERSON)
+        .and_then(|(_, rest)| rest.strip_prefix(": "))
+        .map_or_else(String::new, |why| format!(" The reason: {why}."));
     format!(
         "`{tool}` was not run: no rule allows `{action}`{part}, and this session has no way \
-         to ask for approval. Do not send it again in another form. Continue with the tools \
+         to ask for approval.{why} Do not send it again in another form. Continue with the tools \
          and commands this session allows, or tell the user what to run or which rule to add. \
          Do not change project files to get a command through."
     )
@@ -3643,6 +3883,23 @@ fn authorize(
     let activity = host
         .tool_activity(&call.name)
         .unwrap_or_else(|| infer_activity(&call.name));
+
+    // A command or an outside tool would take a mark for the value, or write the
+    // mark where the value was.
+    if matches!(Writes::of(call, host), Writes::Anything)
+        && let Some(mark) = secrets::mark_in(&arguments)
+    {
+        let output = ToolOutput::from_error(&secrets::refusal(&mark));
+        host.emit(Event::ToolDenied {
+            call: call.clone(),
+            reason: output.text.clone(),
+        });
+        return Err(CallResult {
+            call: call.clone(),
+            output,
+            executed: false,
+        });
+    }
 
     let target = host.tool_permission_target(&call.name, &arguments);
     // A patch is decided path by path, each as the edit or write it makes.
@@ -3784,6 +4041,27 @@ fn authorize(
             });
         }
     }
+    let outside_sandbox = call.name == "shell"
+        && arguments
+            .get(rune_tools::shell::OUTSIDE_SANDBOX)
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+    if outside_sandbox {
+        let (outcome, reason) = host.decide_outside_sandbox(target.as_deref(), &arguments);
+        if outcome != Outcome::Allow {
+            host.emit(Event::ToolDenied {
+                call: call.clone(),
+                reason: reason.clone(),
+            });
+            return Err(CallResult {
+                call: call.clone(),
+                output: ToolOutput::failure(format!(
+                    "running outside the sandbox was not approved: {reason}"
+                )),
+                executed: false,
+            });
+        }
+    }
     let outcome = if rewritten {
         Ok(PreToolOutcome::Allow)
     } else {
@@ -3811,7 +4089,10 @@ fn authorize(
             *cancelled = true;
             return Err(CallResult {
                 call: call.clone(),
-                output: ToolOutput::failure("not run: the turn was cancelled"),
+                output: ToolOutput::failure(format!(
+                    "not run: {} stopped the turn",
+                    host.stopped_by()
+                )),
                 executed: false,
             });
         }
@@ -3833,11 +4114,14 @@ fn authorize(
         *cancelled = true;
         return Err(CallResult {
             call: call.clone(),
-            output: ToolOutput::failure("not run: the turn was cancelled"),
+            output: ToolOutput::failure(format!("not run: {} stopped the turn", host.stopped_by())),
             executed: false,
         });
     }
-    let mut context = host.context().with_private_network_access(private_access);
+    let mut context = host
+        .context()
+        .with_private_network_access(private_access)
+        .with_outside_sandbox(outside_sandbox);
     // Tools cut their own output to the result cap, so what they keep is what
     // the model is shown.
     let output_cap = context.max_output_bytes.min(tool_cap);
@@ -3856,7 +4140,7 @@ fn authorize(
                 host.decide_quietly("read_file", Some(path)) == Outcome::Allow
             }));
     }
-    if call.name == "read_file" {
+    if call.name == "read_file" || call.name.starts_with("mcp_") {
         context = context.with_accepts_images(host.accepts_images());
     }
 
@@ -3932,6 +4216,7 @@ fn execute_call(
     output_cap: usize,
     tool_cap: usize,
     repaired: &mut Vec<(String, Resolved)>,
+    watcher: &mut Watcher,
 ) -> CallResult {
     let Cleared {
         call,
@@ -3952,6 +4237,12 @@ fn execute_call(
                 (raw, path, before)
             })
             .collect();
+    let writes = Writes::of(&call, host);
+    match writes {
+        Writes::Nothing => {}
+        Writes::Named => watcher.settle(),
+        Writes::Anything => watcher.begin(),
+    }
     // Retained output is owned by the history rather than the host. Supply
     // that store only after advertisement and policy checks have passed.
     let started = Instant::now();
@@ -3964,11 +4255,10 @@ fn execute_call(
                 .with_result_store(history.shared_result_store()),
         )
     } else {
-        host.execute_with_context(
-            &call.name,
-            &arguments,
-            &context.with_live_plan(history.shared_live_plan()),
-        )
+        let context = context.with_live_plan(history.shared_live_plan());
+        caught(&call.name, || {
+            host.execute_with_context(&call.name, &arguments, &context)
+        })
     };
     let execution = execution.map(|mut output| {
         if !output.is_error {
@@ -3976,8 +4266,93 @@ fn execute_call(
         }
         output
     });
-    let result = finish_call(&call, host, execution, started.elapsed(), cancelled);
+    let elapsed = started.elapsed();
+    match writes {
+        Writes::Nothing => {}
+        Writes::Named => {
+            let paths: Vec<Utf8PathBuf> = verify::named_paths(&call)
+                .iter()
+                .map(|raw| resolved_path(host, raw))
+                .collect();
+            watcher.touched(&paths);
+            if let Ok(output) = &execution {
+                note_brought_back(watcher, host, output);
+            }
+        }
+        Writes::Anything => watcher.end(&call.id),
+    }
+    let result = finish_call(&call, host, execution, elapsed, cancelled);
     with_note(result, note.as_deref())
+}
+
+/// Runs a tool, turning a panic in it into a failed call.
+///
+/// One broken tool must not end the turn: the model is told and can go another
+/// way. A build that aborts on a panic ends the process before this matters.
+fn caught(name: &str, run: impl FnOnce() -> Result<ToolOutput>) -> Result<ToolOutput> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
+        .unwrap_or_else(|payload| Err(panicked(name, payload.as_ref())))
+}
+
+/// The error a call that panicked fails with.
+fn panicked(name: &str, payload: &(dyn std::any::Any + Send)) -> RuneError {
+    let message = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or("no message");
+    RuneError::new(
+        ErrorCode::Internal,
+        format!("the tool `{name}` stopped on an internal error: {message}"),
+    )
+    .with_hint("the call may have done part of its work; check before repeating it")
+}
+
+/// Which files a call can change, as far as its arguments tell.
+#[derive(Clone, Copy)]
+enum Writes {
+    /// None: it reads, asks or fetches.
+    Nothing,
+    /// The ones it names, or that its result does.
+    Named,
+    /// Any, so they have to be compared.
+    Anything,
+}
+
+impl Writes {
+    fn of(call: &PreparedCall, host: &dyn Host) -> Self {
+        if verify::names_paths(&call.name) {
+            return Self::Named;
+        }
+        let activity = host
+            .tool_activity(&call.name)
+            .unwrap_or_else(|| infer_activity(&call.name));
+        // A child says itself what it changed.
+        if activity == Activity::Delegate {
+            return Self::Named;
+        }
+        let reads = call.name == "shell"
+            && shell_run_command(&call.arguments)
+                .is_some_and(|command| rune_policy::checks::reads_only(&command));
+        if activity == Activity::Execute && !reads {
+            Self::Anything
+        } else {
+            Self::Nothing
+        }
+    }
+}
+
+/// Takes the files a child changed in the project as they are now, so the next
+/// command is not taken to have changed them.
+fn note_brought_back(watcher: &mut Watcher, host: &dyn Host, output: &ToolOutput) {
+    if let Some(changes) = &output.changes {
+        let paths: Vec<Utf8PathBuf> = changes
+            .files
+            .iter()
+            .map(|raw| resolved_path(host, raw))
+            .collect();
+        watcher.touched(&paths);
+    }
 }
 
 /// After a successful change, records what the model now knows of each path
@@ -4030,23 +4405,87 @@ fn note_changes(
     output.text.push_str(&notice);
 }
 
+/// What the model is told of a call that was stopped: by whom, and what it had
+/// printed by then, which a tool passes on as the error's observed value.
+fn stopped_output(by: &str, printed: Option<&str>) -> ToolOutput {
+    ToolOutput::failure(
+        match printed.map(str::trim_end).filter(|text| !text.is_empty()) {
+            Some(printed) => format!(
+                "{by} stopped this call before it finished. Its output until then:\n{printed}"
+            ),
+            None => format!("{by} stopped this call before it finished"),
+        },
+    )
+}
+
 /// Reports execution and preserves a cancellation for calls still pending.
-/// Replaces known credential values in what a tool returned.
-fn redact_output(mut output: ToolOutput, secrets: &[String]) -> ToolOutput {
-    if secrets.is_empty() {
-        return output;
-    }
+/// Replaces the credentials of this process and the project's secrets in what a
+/// tool returned, once, before anything else sees it.
+fn redact_output(mut output: ToolOutput, host: &dyn Host) -> ToolOutput {
+    let credentials = host.secrets();
     let redact = |text: &mut String| {
-        if let std::borrow::Cow::Owned(clean) = rune_net::redact::redact_credentials(text, secrets)
+        if let std::borrow::Cow::Owned(clean) =
+            rune_net::redact::redact_credentials(text, &credentials)
         {
+            *text = clean;
+        }
+        if let std::borrow::Cow::Owned(clean) = secrets::mask(text) {
             *text = clean;
         }
     };
     redact(&mut output.text);
-    if let Some(full) = output.full_text.as_mut() {
-        redact(full);
+    for text in [&mut output.full_text, &mut output.diff]
+        .into_iter()
+        .flatten()
+    {
+        redact(text);
     }
     output
+}
+
+/// Commands left running that read a `.env` file, by the session their later
+/// output is asked for with.
+static SHOWS_SETTINGS: std::sync::Mutex<BTreeSet<String>> = std::sync::Mutex::new(BTreeSet::new());
+
+/// Learns the secrets of the files a call read, which its output may show in
+/// part or without their names.
+fn learn_secrets(call: &PreparedCall, host: &dyn Host, execution: &Result<ToolOutput>) {
+    let shown = match execution {
+        Ok(output) => output.full_text.as_deref().unwrap_or(&output.text),
+        Err(error) => error.detail().observed.as_deref().unwrap_or_default(),
+    };
+    let paged = call.name == "read_file" && call.arguments.contains("start_line");
+    let continued = call.arguments.contains("session_id");
+    if !paged && !continued && !call.arguments.contains(".env") && !shown.contains(".env") {
+        return;
+    }
+    let context = host.context();
+    let arguments: serde_json::Value = serde_json::from_str(&call.arguments).unwrap_or_default();
+    let text = |key: &str| arguments.get(key).and_then(serde_json::Value::as_str);
+    let mut sessions = SHOWS_SETTINGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut shows = text("session_id").is_some_and(|id| sessions.contains(id));
+    let directory = context.workspace().join(text("cwd").unwrap_or_default());
+    for words in ["path", "command", "input", "chars"]
+        .into_iter()
+        .filter_map(text)
+    {
+        shows |= secrets::names_env_file(words);
+        secrets::learn_named(&directory, words);
+    }
+    if shows && call.name == "shell" {
+        let left = crate::ledger::session_mentions(shown);
+        sessions.extend(left.into_iter().filter(|(_, runs)| *runs).map(|(id, _)| id));
+    }
+    drop(sessions);
+    secrets::learn_named(context.workspace(), shown);
+    if shows || secrets::names_env_file(shown) {
+        secrets::learn_shown(shown);
+    }
+    if paged && let Some(path) = text("path") {
+        secrets::learn_key_file(&resolved_path(host, path));
+    }
 }
 
 fn finish_call(
@@ -4056,18 +4495,22 @@ fn finish_call(
     elapsed: Duration,
     cancelled: &mut bool,
 ) -> CallResult {
+    learn_secrets(call, host, &execution);
     let output = match execution {
-        Ok(output) => redact_output(output, &host.secrets()),
+        Ok(output) => redact_output(output, host),
         Err(err) if matches!(err.code(), ErrorCode::Cancelled) => {
             *cancelled = true;
             return CallResult {
                 call: call.clone(),
-                output: ToolOutput::failure("the call was cancelled"),
+                output: redact_output(
+                    stopped_output(host.stopped_by(), err.detail().observed.as_deref()),
+                    host,
+                ),
                 executed: false,
             };
         }
         // Preserve the diagnostic even when the host bypasses the registry.
-        Err(err) => ToolOutput::from_error(&err),
+        Err(err) => redact_output(ToolOutput::from_error(&err), host),
     };
     if !output.is_error
         && let Some(update) = &output.plan_update
@@ -4183,7 +4626,7 @@ fn bound_result(content: String, remaining: usize) -> String {
 /// Reasoning is kept, so a provider that requires its own reasoning replayed
 /// is never sent a conversation with the thinking removed.
 #[must_use]
-pub fn assistant_parts(outcome: &StreamOutcome) -> (Vec<ContentPart>, Vec<PreparedCall>) {
+fn assistant_parts(outcome: &StreamOutcome) -> (Vec<ContentPart>, Vec<PreparedCall>) {
     let tool_calls = outcome.tool_calls();
     let mut parts: Vec<ContentPart> = Vec::new();
     let mut pending_calls = Vec::new();
@@ -4220,6 +4663,20 @@ pub fn assistant_parts(outcome: &StreamOutcome) -> (Vec<ContentPart>, Vec<Prepar
         }
     }
     (coalesce_text(parts), pending_calls)
+}
+
+/// Builds the assistant turn of a response, as the conversation and every saved
+/// session hold it, and the calls it asked for.
+///
+/// What the provider wants back travels with who wrote it: without that a
+/// conversation read from its log would send it to any other provider.
+#[must_use]
+pub fn answer_turn(outcome: &StreamOutcome) -> (crate::history::Turn, Vec<PreparedCall>) {
+    let (parts, calls) = assistant_parts(outcome);
+    let mut answer = crate::history::Turn::assistant(0, parts);
+    answer.replay.clone_from(&outcome.replay);
+    answer.origin.clone_from(&outcome.origin);
+    (answer, calls)
 }
 
 /// The placeholder assistant turn for a reply cut off before any answer.
@@ -4285,29 +4742,36 @@ fn apply_steering(
     queue: &SteeringQueue,
     boundary: Boundary,
     host: &dyn Host,
-) {
+) -> bool {
     let drained = queue.drain(boundary);
     if drained.is_empty() {
-        return;
+        return false;
     }
-    let text = crate::steering::render_steering(&drained);
+    let mut text = crate::steering::render_steering(&drained);
+    secrets::mask_typed_in(&mut text);
     history.push_user(text.clone());
     host.emit(Event::SteeringApplied {
         boundary,
         count: drained.len(),
         text,
     });
+    true
 }
 
 /// Returns the effective outcome for a call given the permission mode.
 ///
-/// Full access resolves everything to allow. The other modes leave the rule
-/// evaluation alone, because the rules are the user's expression of intent.
+/// Full access asks nothing and holds to none of the shipped rules, but a
+/// refusal someone wrote is what they want in every mode. The other modes leave
+/// the rule evaluation alone, because the rules are the user's expression of
+/// intent.
 #[must_use]
-pub fn effective_outcome(mode: PermissionMode, decided: Outcome) -> Outcome {
+pub fn effective_outcome(
+    mode: PermissionMode,
+    decision: &rune_policy::decision::Decision,
+) -> Outcome {
     match mode {
-        PermissionMode::FullAccess => Outcome::Allow,
-        _ => decided,
+        PermissionMode::FullAccess if !decision.is_written_refusal() => Outcome::Allow,
+        _ => decision.outcome,
     }
 }
 
@@ -4365,7 +4829,7 @@ pub fn decide_call(
     let fallback = rune_policy::decision::mode_default(mode);
     let target = target.unwrap_or("");
     let decision = rules.evaluate(name, target, fallback);
-    let outcome = effective_outcome(mode, decision.outcome);
+    let outcome = effective_outcome(mode, &decision);
     (outcome, decision.explain())
 }
 
@@ -4379,9 +4843,37 @@ pub fn decide_call_in_workspace(
     workspace: &Utf8Path,
 ) -> (Outcome, String) {
     let fallback = rune_policy::decision::mode_default(mode);
+    // A command of a child runs in the child's copy and names files there. The
+    // paths of its other calls are given as the project's.
+    let copy = (name == "shell").then(|| crate::acting::workspace(workspace));
+    let workspace = copy.as_deref().unwrap_or(workspace);
     let decision = rules.evaluate_in_workspace(name, target.unwrap_or(""), fallback, workspace);
-    let outcome = effective_outcome(mode, decision.outcome);
+    let outcome = effective_outcome(mode, &decision);
     (outcome, decision.explain())
+}
+
+/// Resolves private-network access for a fetch by the rules alone; what they
+/// leave open is `Ask`, for the user to decide.
+///
+/// Only a rule naming this authority at a layer the user controls can grant it.
+/// Broad web grants and project rules cannot.
+#[must_use]
+pub fn private_network_by_rules(rules: &RuleSet, target: Option<&str>) -> (Outcome, String) {
+    let mut naming = RuleSet::new();
+    for rule in rules.rules() {
+        if rule.tool == "web_fetch_private"
+            && (rule.outcome != Outcome::Allow || rule.layer >= rune_policy::decision::Layer::User)
+        {
+            naming.push(rule.clone());
+        }
+    }
+    let target = target.unwrap_or("web_fetch_private");
+    let decision = naming.evaluate("web_fetch_private", target, Outcome::Ask);
+    let reason = format!(
+        "private-network access for this fetch and its redirects; {}",
+        decision.explain()
+    );
+    (decision.outcome, reason)
 }
 
 /// Signature of a message the loop appends when a step limit is reached.
@@ -4632,22 +5124,25 @@ mod tests {
     }
 
     #[test]
-    fn full_access_resolves_every_outcome_to_allow() {
-        assert_eq!(
-            effective_outcome(PermissionMode::FullAccess, Outcome::Deny),
-            Outcome::Allow
-        );
-        assert_eq!(
-            effective_outcome(PermissionMode::FullAccess, Outcome::Ask),
-            Outcome::Allow
-        );
-    }
-
-    #[test]
-    fn other_modes_leave_the_rule_outcome_alone() {
-        for mode in [PermissionMode::Ask, PermissionMode::Auto] {
-            assert_eq!(effective_outcome(mode, Outcome::Deny), Outcome::Deny);
-            assert_eq!(effective_outcome(mode, Outcome::Allow), Outcome::Allow);
+    fn full_access_holds_to_a_written_refusal_and_to_nothing_else() {
+        use rune_policy::decision::Layer;
+        for (outcome, layer, expected) in [
+            (Outcome::Deny, Layer::User, Outcome::Deny),
+            (Outcome::Deny, Layer::Project, Outcome::Deny),
+            (Outcome::Deny, Layer::Session, Outcome::Deny),
+            (Outcome::Deny, Layer::Default, Outcome::Allow),
+            (Outcome::Ask, Layer::User, Outcome::Allow),
+            (Outcome::Ask, Layer::Default, Outcome::Allow),
+        ] {
+            let decision = rune_policy::decision::Decision::matched(outcome, layer, "rule");
+            assert_eq!(
+                effective_outcome(PermissionMode::FullAccess, &decision),
+                expected,
+                "{outcome} at the {layer} layer"
+            );
+            for mode in [PermissionMode::Ask, PermissionMode::Auto] {
+                assert_eq!(effective_outcome(mode, &decision), outcome);
+            }
         }
     }
 
@@ -4679,15 +5174,22 @@ mod tests {
     }
 
     #[test]
-    fn full_access_overrides_a_deny_rule() {
+    fn a_written_deny_holds_in_full_access_for_the_calls_it_names() {
         let mut rules = RuleSet::new();
         rules.push(rune_policy::rules::Rule::deny(
             "*",
-            "*",
+            "git push*",
             rune_policy::decision::Layer::User,
         ));
-        let (outcome, _) = decide_call(&rules, PermissionMode::FullAccess, "shell", Some("ls"));
-        assert_eq!(outcome, Outcome::Allow);
+        for (command, expected) in [
+            ("git push origin", Outcome::Deny),
+            ("cd work && git push", Outcome::Deny),
+            ("git status", Outcome::Allow),
+        ] {
+            let (outcome, reason) =
+                decide_call(&rules, PermissionMode::FullAccess, "shell", Some(command));
+            assert_eq!(outcome, expected, "{command}: {reason}");
+        }
     }
 
     #[test]

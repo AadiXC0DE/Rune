@@ -10,6 +10,7 @@ use rune_core::error::{ErrorCode, Result, RuneError};
 use crate::contract::{
     Activity, ExecutionContext, Tool, ToolImage, ToolOutput, validate_closed_arguments,
 };
+use crate::encoding::{decode, utf16};
 use crate::workspace::{
     FileLimits, SUMMARY_RESERVE_BYTES, display_path, join_capped, read_line_bounded_checked,
     resolve, string_arg, truncate_line, usize_arg,
@@ -149,6 +150,15 @@ impl Tool for ReadFile {
             )));
         }
         let content = classify(&probe);
+        // One small enough to be edited is read as the text it is.
+        let editable = size <= crate::mutation::MAX_TOTAL_BYTES as u64;
+        if utf16(&probe).is_some()
+            && editable
+            && let Some(output) =
+                self.decoded(&display, &resolved.path, start_line, count, context)?
+        {
+            return Ok(output);
+        }
         if content == Content::Binary {
             return Ok(ToolOutput::failure(format!(
                 "`{display}` is binary ({size} bytes), so its bytes were not returned as text. \
@@ -176,9 +186,59 @@ impl Tool for ReadFile {
             )));
         }
         window.lossy |= content == Content::Lossy;
-        let (body, footer) = render(&display, size, &window, self.limits.line_bytes);
+        if window.lossy
+            && editable
+            && let Some(output) =
+                self.decoded(&display, &resolved.path, start_line, count, context)?
+        {
+            return Ok(output);
+        }
+        let note = if window.lossy {
+            " [not valid UTF-8: shown with replacement characters; edit it with a command, not \
+             edit_file]"
+        } else {
+            ""
+        };
+        let (body, footer) = render(&display, size, note, &window, self.limits.line_bytes);
         context.check_cancelled()?;
         Ok(ToolOutput::success(join_capped(body, &footer, cap)))
+    }
+}
+
+impl ReadFile {
+    /// Reads a whole file that is not UTF-8 and shows the lines asked for, or
+    /// returns `None` when it is not text.
+    fn decoded(
+        &self,
+        display: &str,
+        path: &Utf8Path,
+        start_line: usize,
+        count: usize,
+        context: &ExecutionContext,
+    ) -> Result<Option<ToolOutput>> {
+        let mut bytes = Vec::new();
+        open(display, path)?.read_to_end(&mut bytes)?;
+        let Some((text, encoding)) = decode(&bytes) else {
+            return Ok(None);
+        };
+        let cap = self.limits.output_cap(context);
+        let window = collect(
+            &mut text.trim_start_matches('\u{feff}').as_bytes(),
+            start_line,
+            count,
+            self.limits.line_bytes,
+            cap.saturating_sub(SUMMARY_RESERVE_BYTES),
+            context,
+        )?;
+        let size = bytes.len() as u64;
+        let (body, footer) = render(
+            display,
+            size,
+            encoding.note(),
+            &window,
+            self.limits.line_bytes,
+        );
+        Ok(Some(ToolOutput::success(join_capped(body, &footer, cap))))
     }
 }
 
@@ -441,15 +501,16 @@ fn decodes(bytes: &[u8], cut: bool) -> bool {
 }
 
 /// Renders the window body and the footer that states what was left out.
-fn render(display: &str, size: u64, window: &Window, line_bytes: usize) -> (String, String) {
-    let mut body = format!("{display}: {} lines, {size} bytes", window.total);
-    if window.lossy {
-        body.push_str(
-            " [not valid UTF-8: shown with replacement characters; edit it with a command, not \
-             edit_file]",
-        );
-    }
-    body.push('\n');
+///
+/// `note` says what the lines are read as, when that is not UTF-8.
+fn render(
+    display: &str,
+    size: u64,
+    note: &str,
+    window: &Window,
+    line_bytes: usize,
+) -> (String, String) {
+    let mut body = format!("{display}: {} lines, {size} bytes{note}\n", window.total);
     for (number, text) in &window.lines {
         let _ = writeln!(body, "{number:>NUMBER_WIDTH$}\t{text}");
     }
@@ -500,6 +561,15 @@ fn render(display: &str, size: u64, window: &Window, line_bytes: usize) -> (Stri
         );
     }
     (body, footer)
+}
+
+/// The image these bytes are, when it is one a model can be sent.
+pub(crate) fn tool_image(bytes: Vec<u8>) -> Option<ToolImage> {
+    let format = image_format(&bytes)?;
+    (bytes.len() as u64 <= MAX_ATTACHED_IMAGE_BYTES).then(|| ToolImage {
+        media_type: format.media_type(),
+        bytes,
+    })
 }
 
 /// The image formats recognised by magic bytes.
@@ -984,7 +1054,7 @@ mod tests {
     }
 
     #[test]
-    fn latin1_text_is_shown_with_replacement_characters() {
+    fn text_in_a_code_page_is_read_as_what_it_is() {
         let repo = Repo::new();
         repo.write_bytes("data/latin1.txt", b"caf\xe9\nplain\n");
         let output = ReadFile::default()
@@ -996,17 +1066,13 @@ mod tests {
         assert!(!output.is_error, "{}", output.text);
         assert!(
             output.text.starts_with(
-                "data/latin1.txt: 2 lines, 11 bytes [not valid UTF-8: shown with replacement \
-                 characters; edit it with a command, not edit_file]\n"
+                "data/latin1.txt: 2 lines, 11 bytes [not UTF-8: read as Windows-1252; an edit \
+                 keeps the encoding and every other byte]\n"
             ),
             "{}",
             output.text
         );
-        assert!(
-            output.text.contains("     1\tcaf\u{FFFD}\n"),
-            "{}",
-            output.text
-        );
+        assert!(output.text.contains("     1\tcafé\n"), "{}", output.text);
         assert!(output.text.contains("     2\tplain"), "{}", output.text);
     }
 
@@ -1027,7 +1093,7 @@ mod tests {
         assert!(
             output
                 .text
-                .contains("2001 lines, 20005 bytes [not valid UTF-8"),
+                .contains("2001 lines, 20005 bytes [not UTF-8: read as Windows-1252"),
             "{}",
             output.text
         );
@@ -1041,7 +1107,7 @@ mod tests {
                 &repo.context(),
             )
             .expect("call");
-        assert!(!output.text.contains("not valid UTF-8"), "{}", output.text);
+        assert!(!output.text.contains("not UTF-8"), "{}", output.text);
     }
 
     #[test]

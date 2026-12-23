@@ -10,18 +10,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rune_core::error::{ErrorCode, Result, RuneError};
+use rune_core::paths::Paths;
 use rune_tools::inventory::WebBackends;
 use rune_tools::web::{FetchBackend, Fetched, SearchBackend, SearchFilters, SearchResult};
 
-/// Longest a search may take.
-const SEARCH_TIMEOUT: Duration = Duration::from_secs(20);
+use crate::search_service::{self, Service};
 
-/// The endpoint used for a keyless search.
-///
-/// A hosted search API needs an account and a key before the tool can be used at
-/// all, which is a tool most people never enable. This endpoint answers an HTML
-/// results page and needs neither.
-const SEARCH_ENDPOINT: &str = "https://lite.duckduckgo.com/lite/";
+/// The host of the search page that needs no key.
+const SEARCH_PAGE: &str = "https://lite.duckduckgo.com";
+
+/// How long a refusal by the search page counts against offering the tool. The
+/// page refuses by network and by rate, and both can change within a day.
+const REFUSAL_STANDS: Duration = Duration::from_hours(24);
 
 /// Fetches a URL over the network.
 #[derive(Debug, Default)]
@@ -66,19 +66,61 @@ impl FetchBackend for NetworkFetch {
     }
 }
 
-/// Searches the web through an HTML results endpoint.
+/// Searches the web: with the service the user has a key for, and through the
+/// keyless search page otherwise.
 #[derive(Debug)]
 pub struct NetworkSearch {
-    endpoint: String,
-    timeout: Duration,
+    paths: Paths,
+    /// Decided once, because the tools a session offers may not change while it
+    /// runs: they lead every request the provider caches.
+    offered: bool,
 }
 
-impl Default for NetworkSearch {
-    fn default() -> Self {
+impl NetworkSearch {
+    /// Builds the backend, offering it unless there is no key and the page
+    /// refused Rune within the last day.
+    #[must_use]
+    pub fn new(paths: &Paths) -> Self {
         Self {
-            endpoint: SEARCH_ENDPOINT.to_owned(),
-            timeout: SEARCH_TIMEOUT,
+            paths: paths.clone(),
+            offered: search_service::configured(paths).is_some() || refused_ago(paths).is_none(),
         }
+    }
+
+    fn search_page(
+        &self,
+        query: &str,
+        filters: &SearchFilters,
+        max: usize,
+    ) -> Result<Vec<SearchResult>> {
+        let endpoint = search_service::address(SEARCH_PAGE, "/lite/");
+        let page =
+            rune_net::transport::search_html(query, &endpoint, search_service::SEARCH_TIMEOUT)
+                .map_err(|err| err.to_rune_error())?;
+        let text = String::from_utf8_lossy(&page.body);
+        if is_refusal(page.status, &text) {
+            record_refusal(&self.paths);
+            return Err(RuneError::new(
+                ErrorCode::RequestRejected,
+                "the search service refused this request because it looks automated; that says \
+                 nothing about whether results exist, and another search now would be refused too",
+            )
+            .with_hint(format!(
+                "tell the user that web search needs a key here: `rune connect {}` or `rune \
+                 connect {}` stores one, and the next search uses it. A page whose address is \
+                 known can still be read with web_fetch",
+                Service::Brave.name(),
+                Service::Tavily.name(),
+            )));
+        }
+        if page.status != 200 {
+            return Err(RuneError::new(
+                ErrorCode::TransportFailure,
+                format!("the search page answered HTTP {}", page.status),
+            ));
+        }
+        clear_refusal(&self.paths);
+        Ok(rune_tools::web::parse_results(&text, filters, max))
     }
 }
 
@@ -89,20 +131,53 @@ impl SearchBackend for NetworkSearch {
         filters: &SearchFilters,
         max: usize,
     ) -> Result<Vec<SearchResult>> {
-        let page = rune_net::transport::search_html(query, &self.endpoint, self.timeout)
-            .map_err(|err| err.to_rune_error())?;
-        let results = rune_tools::web::parse_results(&page, filters, max);
-        if results.is_empty() {
-            // An empty page and a refused request look the same to a caller, so
-            // the distinction is stated rather than reported as success.
-            return Err(RuneError::new(
-                ErrorCode::NotFound,
-                format!("no results were found for `{query}`"),
-            )
-            .with_hint("try fewer or more general terms"));
+        // Looked up for each search, so a key stored after a refusal is used
+        // without starting a new session.
+        match search_service::configured(&self.paths) {
+            Some((service, key)) => service.search(key.expose().trim(), query, filters, max),
+            None => self.search_page(query, filters, max),
         }
-        Ok(results)
     }
+
+    fn is_configured(&self) -> bool {
+        self.offered
+    }
+}
+
+/// Whether the search page turned the request away instead of answering it.
+///
+/// It does so with a challenge for a person to solve, sent with a status that
+/// is a success: 202, not an error.
+fn is_refusal(status: u16, page: &str) -> bool {
+    matches!(status, 202 | 401 | 403 | 418 | 429) || page.contains("anomaly-modal")
+}
+
+/// When the search page last refused Rune.
+fn refusal_file(paths: &Paths) -> camino::Utf8PathBuf {
+    paths.state_root.join("web-search-refused.json")
+}
+
+/// Notes a refusal for later sessions. One that cannot be written costs them a
+/// refused search, not this one its error.
+fn record_refusal(paths: &Paths) {
+    let record = serde_json::json!({ "refused_at": crate::upgrade::unix_now() });
+    let _ = rune_core::paths::create_dir_private(&paths.state_root).and_then(|()| {
+        rune_core::paths::write_private_atomic(&refusal_file(paths), &record.to_string())
+    });
+}
+
+fn clear_refusal(paths: &Paths) {
+    let _ = std::fs::remove_file(refusal_file(paths));
+}
+
+/// How long ago the search page refused Rune, while that still counts.
+#[must_use]
+pub fn refused_ago(paths: &Paths) -> Option<Duration> {
+    let text = std::fs::read_to_string(refusal_file(paths)).ok()?;
+    let record: serde_json::Value = serde_json::from_str(&text).ok()?;
+    // A time ahead of the clock is one nothing can be concluded from.
+    let ago = crate::upgrade::unix_now().checked_sub(record.get("refused_at")?.as_u64()?)?;
+    Some(Duration::from_secs(ago)).filter(|ago| *ago < REFUSAL_STANDS)
 }
 
 /// Builds the clients the web tools run on, when the run may reach the network.
@@ -110,13 +185,13 @@ impl SearchBackend for NetworkSearch {
 /// Returns `None` when the run is offline or the web tools are not enabled, so
 /// the registry keeps both tools refusing every call.
 #[must_use]
-pub fn backends(settings: &rune_core::config::Settings) -> Option<WebBackends> {
+pub fn backends(settings: &rune_core::config::Settings, paths: &Paths) -> Option<WebBackends> {
     if settings.offline || !settings.web_tools {
         return None;
     }
     Some(WebBackends {
         fetch: Arc::new(NetworkFetch),
-        search: Arc::new(NetworkSearch::default()),
+        search: Arc::new(NetworkSearch::new(paths)),
     })
 }
 
@@ -129,6 +204,14 @@ mod tests {
     use rune_core::config::{EnvironmentOverrides, Settings, load};
     use rune_policy::decision::Outcome;
     use rune_tools::contract::ExecutionContext;
+
+    fn paths_in(root: &Utf8Path) -> Paths {
+        Paths {
+            config_root: root.join("config"),
+            state_root: root.join("state"),
+            data_root: root.join("data"),
+        }
+    }
 
     #[test]
     fn a_hostname_resolving_to_loopback_is_refused_before_http() {
@@ -153,6 +236,7 @@ mod tests {
     fn a_fixture_fetch_is_refused_with_the_web_tools_off() {
         let dir = tempfile::tempdir().expect("tempdir");
         let workspace = Utf8Path::from_path(dir.path()).expect("utf8 path");
+        let paths = paths_in(workspace);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fixture");
         listener.set_nonblocking(true).expect("nonblocking fixture");
         let url = format!("http://{}/fixture", listener.local_addr().expect("address"));
@@ -171,12 +255,12 @@ mod tests {
                 .outcome,
             Outcome::Deny
         );
-        assert!(backends(&settings).is_none());
+        assert!(backends(&settings, &paths).is_none());
         let registry = rune_tools::inventory::builtin_with_web(
             &rune_tools::workspace::FileLimits::default(),
             &settings.limits,
             workspace,
-            backends(&settings),
+            backends(&settings, &paths),
         )
         .expect("registry");
         // Even a caller that already permitted the tool cannot bypass the setting.
@@ -219,7 +303,7 @@ mod tests {
             &rune_tools::workspace::FileLimits::default(),
             &settings.limits,
             workspace,
-            backends(&settings),
+            backends(&settings, &paths),
         )
         .expect("registry");
         let error = registry
@@ -294,16 +378,21 @@ mod tests {
 
     #[test]
     fn an_offline_run_gets_no_clients() {
+        let paths = paths_in(Utf8Path::new("/nonexistent/rune-web"));
         let settings = Settings {
             web_tools: true,
             offline: true,
             ..Settings::default()
         };
-        assert!(backends(&settings).is_none(), "offline reached the network");
+        assert!(
+            backends(&settings, &paths).is_none(),
+            "offline reached the network"
+        );
     }
 
     #[test]
     fn a_run_without_the_web_tools_gets_no_clients() {
+        let paths = paths_in(Utf8Path::new("/nonexistent/rune-web"));
         // The setting is the switch: a default run must not be able to fetch,
         // whatever the policy layer would have said.
         let settings = Settings {
@@ -311,20 +400,43 @@ mod tests {
             offline: false,
             ..Settings::default()
         };
-        assert!(backends(&settings).is_none());
+        assert!(backends(&settings, &paths).is_none());
     }
 
     #[test]
     fn an_enabled_run_gets_both_clients() {
+        let paths = paths_in(Utf8Path::new("/nonexistent/rune-web"));
         let settings = Settings {
             web_tools: true,
             offline: false,
             ..Settings::default()
         };
-        let built = backends(&settings).expect("clients");
+        let built = backends(&settings, &paths).expect("clients");
         // Both are present, so neither tool is left refusing.
         let _ = &built.fetch;
         let _ = &built.search;
+    }
+
+    #[test]
+    fn a_refusal_counts_for_a_day() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = paths_in(Utf8Path::from_path(dir.path()).expect("utf8 path"));
+        assert_eq!(refused_ago(&paths), None);
+        record_refusal(&paths);
+        assert!(refused_ago(&paths).is_some());
+        let now = crate::upgrade::unix_now();
+        for (refused_at, counts) in [
+            (now.saturating_sub(23 * 3600), true),
+            (now.saturating_sub(25 * 3600), false),
+            (now.saturating_add(3600), false),
+        ] {
+            let record = serde_json::json!({ "refused_at": refused_at }).to_string();
+            std::fs::write(refusal_file(&paths), record).expect("record");
+            assert_eq!(refused_ago(&paths).is_some(), counts, "{refused_at}");
+        }
+        record_refusal(&paths);
+        clear_refusal(&paths);
+        assert_eq!(refused_ago(&paths), None);
     }
 
     #[test]
@@ -342,7 +454,10 @@ mod tests {
         // cannot catch the endpoint changing its markup. This reaches the real
         // one, and is ignored by default because the suite must not need the
         // network.
-        let backend = NetworkSearch::default();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend = NetworkSearch::new(&paths_in(
+            Utf8Path::from_path(dir.path()).expect("utf8 path"),
+        ));
         let results = backend
             .search("rust programming language", &SearchFilters::default(), 3)
             .expect("the live search ran");

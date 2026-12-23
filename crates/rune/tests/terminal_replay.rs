@@ -522,7 +522,19 @@ fn shell_tail_grids() {
 
 #[test]
 fn edit_diff_grids() {
-    let actual = event_replay("edit");
+    // A call of a second or more shows its time, which an edit takes only on a
+    // machine that is busy.
+    let actual: String = event_replay("edit")
+        .split_inclusive('\n')
+        .map(|row| match row.strip_suffix(" · <t>|\n") {
+            Some(row) if row.contains("edit_file") => {
+                let (call, counts) = row.rsplit_once("  ").expect("counts at the end");
+                let call = call.trim_end();
+                format!("{call:<w$}{counts}|\n", w = 82 - counts.chars().count())
+            }
+            _ => row.to_owned(),
+        })
+        .collect();
     compare_grid("edit.grid", &actual);
     let rows = stage_rows(&actual, "edit-finished");
     let call = rows

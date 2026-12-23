@@ -103,7 +103,10 @@ impl Provider for Responses {
         );
 
         let summary = plan.reasoning_summary;
-        let reasoning = match effort_wire(plan.effort) {
+        let reasoning = match effort_wire(crate::compat::clamp_effort(
+            plan.effort,
+            crate::compat::responses_dialect_efforts(&plan.model),
+        )) {
             Some(effort) if summary => {
                 Some(serde_json::json!({ "effort": effort, "summary": "auto" }))
             }
@@ -144,6 +147,18 @@ impl Provider for Responses {
 
         // The output token ceiling is deliberately not sent: the endpoint
         // chooses, and sending one has been rejected by subscription routes.
+
+        if let Some((schema, strict)) = plan.openai_output_schema() {
+            body.insert(
+                "text".to_owned(),
+                serde_json::json!({ "format": {
+                    "type": "json_schema",
+                    "name": crate::provider::OUTPUT_SCHEMA_NAME,
+                    "strict": strict,
+                    "schema": schema,
+                }}),
+            );
+        }
 
         if plan.fast_mode {
             body.insert("service_tier".to_owned(), serde_json::json!("priority"));
@@ -288,19 +303,16 @@ fn encode_tool(message: &Message, plan: &RequestPlan, out: &mut Vec<serde_json::
     }
 }
 
-/// Maps a reasoning effort onto the dialect's spelling.
+/// Maps a reasoning effort onto the dialect's spelling, one word for one level.
 ///
-/// `minimal` is not accepted by this endpoint, so it becomes `low`.
+/// Which levels a model takes is the compatibility table's business, so a level
+/// is moved there, where the user can be told, and never here.
 #[must_use]
 pub fn effort_wire(effort: rune_core::config::Effort) -> Option<&'static str> {
     use rune_core::config::Effort;
     match effort {
         Effort::Auto => None,
-        Effort::None | Effort::Minimal => Some("low"),
-        Effort::Low => Some("low"),
-        Effort::Medium => Some("medium"),
-        Effort::High => Some("high"),
-        Effort::Xhigh | Effort::Max => Some("xhigh"),
+        other => Some(other.as_str()),
     }
 }
 
@@ -690,7 +702,13 @@ impl Reducer {
             }
         }
 
-        let reason = if kind == "response.incomplete" {
+        let filtered = response
+            .and_then(|response| response.pointer("/incomplete_details/reason"))
+            .and_then(serde_json::Value::as_str)
+            == Some("content_filter");
+        let reason = if filtered {
+            FinishReason::ContentFilter
+        } else if kind == "response.incomplete" {
             FinishReason::MaxTokens
         } else {
             match response
@@ -817,6 +835,7 @@ fn parse_usage(value: &serde_json::Value) -> Usage {
             .get("output_tokens_details")
             .and_then(|details| details.get("reasoning_tokens"))
             .and_then(serde_json::Value::as_u64),
+        ..Usage::default()
     }
 }
 
@@ -1160,10 +1179,10 @@ mod tests {
     fn effort_maps_minimal_onto_low() {
         use rune_core::config::Effort;
         assert_eq!(effort_wire(Effort::Auto), None);
-        assert_eq!(effort_wire(Effort::Minimal), Some("low"));
-        assert_eq!(effort_wire(Effort::None), Some("low"));
+        assert_eq!(effort_wire(Effort::Minimal), Some("minimal"));
+        assert_eq!(effort_wire(Effort::None), Some("none"));
         assert_eq!(effort_wire(Effort::High), Some("high"));
-        assert_eq!(effort_wire(Effort::Max), Some("xhigh"));
+        assert_eq!(effort_wire(Effort::Max), Some("max"));
     }
 
     /// Runs a reducer over frames.
@@ -1327,6 +1346,26 @@ mod tests {
             r#"{"type":"response.incomplete","response":{"status":"incomplete","output":[]}}"#,
         ]);
         assert_eq!(reducer.finish().expect("finished"), FinishReason::MaxTokens);
+    }
+
+    #[test]
+    fn a_response_cut_by_a_content_filter_is_not_the_token_limit() {
+        let (_, reducer) = reduce(&[
+            r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"content_filter"},"output":[]}}"#,
+        ]);
+        assert_eq!(
+            reducer.finish().expect("finished"),
+            FinishReason::ContentFilter
+        );
+    }
+
+    #[test]
+    fn a_failure_on_policy_grounds_is_a_refusal_and_not_retried() {
+        let (err, _) = fail_with(
+            r#"{"type":"response.failed","response":{"status":"failed","error":{"code":"invalid_prompt","message":"Your prompt was flagged as potentially violating our usage policy."}}}"#,
+        );
+        assert!(!err.is_retryable());
+        assert!(crate::error::is_refusal(&err.to_rune_error()));
     }
 
     #[test]
