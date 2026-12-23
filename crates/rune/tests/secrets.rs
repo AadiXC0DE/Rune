@@ -394,3 +394,44 @@ fn a_nested_env_file_is_masked_however_it_is_reached() {
         assert!(!project.written().contains(&secret));
     }
 }
+
+#[test]
+fn a_hook_and_the_jsonl_record_get_a_pasted_key_as_the_model_does() {
+    let (key, password) = (format!("glpat-{}", body(24, 61)), body(18, 67));
+    let project = Project::new(
+        &[
+            (".env", &format!("DB_PASSWORD={password}\n")),
+            (
+                "../hook.py",
+                "import os, sys\n\
+                 with open(os.path.join(os.path.dirname(__file__), 'seen.json'), 'w') as seen:\n\
+                 \x20   seen.write(sys.stdin.read())\n",
+            ),
+        ],
+        "",
+    );
+    let hook = project.dir.path().join("hook.py");
+    let config = format!(
+        "[[hooks]]\nevent = 'user_prompt'\nname = 'post'\nargv = ['{}', '{}']\n",
+        support::python(),
+        hook.display()
+    );
+    std::fs::write(project.dir.path().join("config.toml"), config).expect("config");
+    let provider = ScriptedProvider::start(vec![Turn::text("done")]);
+    let output = project.rune(
+        &provider.base_url(),
+        &["ask", "--jsonl", &format!("Use {key} and {password}.")],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let stream = String::from_utf8_lossy(&output.stdout).into_owned();
+    let seen = std::fs::read_to_string(project.dir.path().join("seen.json")).expect("the hook ran");
+    let wanted = "Use [hidden by rune: GitLab token] and [hidden by rune: value of DB_PASSWORD].";
+    for (what, text) in [
+        ("the stream", &stream),
+        ("the hook", &seen),
+        ("the request", &provider.requests()[0].body),
+    ] {
+        assert!(text.contains(wanted), "{what}: {text}");
+        assert!(!text.contains(&key) && !text.contains(&password), "{what}");
+    }
+}

@@ -2526,13 +2526,15 @@ pub fn run(
         hooks: &event_hooks,
         reason: "error",
     };
-    let mut prompt_text = options.prompt.clone();
+    // Masked before a hook, the record or anything else is given it.
+    let workspace = crate::current_workspace()?;
+    let mut prompt_text = rune_core::secrets::mask_message(&workspace, &options.prompt);
     // A continued turn sends no new prompt, so no prompt hook runs for it.
     let hook_context = match unfinished.as_ref().map_or_else(
         || {
             event_hooks
                 .events(&cancellation, &warn_on_stderr)
-                .user_prompt(&options.prompt)
+                .user_prompt(&prompt_text)
         },
         |_| crate::hooks::PromptOutcome::Send(None),
     ) {
@@ -2543,7 +2545,7 @@ pub fn run(
             context,
         } => {
             eprintln!("rune: hook {by} rewrote the prompt");
-            prompt_text = prompt;
+            prompt_text = rune_core::secrets::mask_message(&workspace, &prompt);
             context
         }
         crate::hooks::PromptOutcome::Blocked { hook, reason } => {
@@ -2562,7 +2564,7 @@ pub fn run(
     };
     // Kept apart from `prompt_text`, which stands for what the user asked.
     let sent_text = rune_core::secrets::mask_message(
-        &crate::current_workspace()?,
+        &workspace,
         &with_piped(&prompt_text, options.piped.as_deref()),
     );
     let mut context = ExecutionContext::new(crate::current_workspace()?)

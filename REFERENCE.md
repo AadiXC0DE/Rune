@@ -2736,7 +2736,8 @@ the mark, and `edit_file`, `write_file` and `apply_patch` put the value back, on
 that file holds it already or you typed it in this conversation. An edit that cannot tell
 which value a mark stands for is refused, and so is a command that has a mark in it.
 
-Text is masked once, as it enters the conversation, so what was sent never changes.
+Text is masked once, as it enters the conversation, so what was sent never changes. A
+`user_prompt` hook and the `prompt` record of `--jsonl` get your message masked too.
 `mask_secrets = false` in the user configuration turns this off.
 
 ### Safety review

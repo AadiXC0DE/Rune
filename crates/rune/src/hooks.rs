@@ -474,10 +474,12 @@ impl EventHooks<'_> {
 
     /// Runs every `user_prompt` hook in order. The first block wins; context
     /// from every hook is kept, in configuration order. A hook may rewrite the
-    /// prompt, and each later hook is given the rewritten text.
+    /// prompt, and each later hook is given the rewritten text. A key in it is
+    /// masked, as it is for the model.
     pub fn user_prompt(&self, prompt: &str) -> PromptOutcome {
         let mut blocks = Vec::new();
-        let mut current = prompt.to_owned();
+        let prompt = rune_core::secrets::mask_typed(prompt);
+        let mut current = prompt.clone().into_owned();
         let mut rewritten_by: Option<String> = None;
         for hook in self.of(HookEvent::UserPrompt) {
             let mut payload = Map::new();

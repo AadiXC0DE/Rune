@@ -355,6 +355,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
   settings that the next project's commands obey.
 - Undo gave a file only you could read to everyone on the machine, and took a group's
   right to write away. A file comes back with the permissions it had.
+- A `user_prompt` hook and the `prompt` record of `rune ask --jsonl` got a key in your
+  message as you typed it. They get it masked.
 - On Linux and macOS, two sessions started at the same moment in a new home could have one
   of them refused, because it saw a folder of the other before that was private.
 - An editor that changed to a model of another provider right after an answer could be
