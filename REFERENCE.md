@@ -3108,7 +3108,8 @@ settings of that folder and the flags `rune acp` was started with, the tools,
 skills, subagents and MCP servers beside those the editor brings (one the editor brings
 replaces a configured one of the same name), the permission rules, and the instruction files, those of a
 folder once a tool works in it. `session/list` takes a `cwd` and
-lists the sessions of every way of running Rune there. A client that says
+lists the sessions of every way of running Rune there. `session/delete` removes one, with
+the children its turns started; a session another process has open stays. A client that says
 it can show a form (`elicitation.form`) is asked what the model wants to know with
 `ask_user_question`, and waited for as for an approval; any other client's model is not
 offered that tool. In `auto` mode
@@ -3317,7 +3318,8 @@ ACP clients must send an `initialize` request with an integer `protocolVersion`.
 Rune supports version 1 and returns `protocolVersion: 1`, its `agentInfo`,
 `agentCapabilities`, and an `authMethods` list, which is empty once a provider is
 connected. It advertises session
-loading, listing, resuming, and closing; text and embedded context prompts;
+loading, listing, resuming, closing and deleting, and additional directories; text,
+linked and embedded context prompts;
 and MCP servers over stdio, HTTP and SSE. Image support follows the configured dialect's image
 capability. Chat Completions, Responses, Anthropic, and Gemini accept inline
 image blocks with `data` containing standard base64 and `mimeType` set to

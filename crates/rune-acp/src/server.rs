@@ -33,6 +33,7 @@ use rune_context::mcp::Client;
 use rune_core::budget::{BudgetSet, LimitName};
 use rune_core::config::{Effort, PermissionMode};
 use rune_core::error::{ErrorCode, Result, RuneError};
+use rune_core::id::SessionId;
 use rune_core::paths::Paths;
 use rune_net::catalog::Catalog;
 use rune_net::compat::{EndpointCompat, ModelTraits};
@@ -727,6 +728,7 @@ impl<W: Write + Send + 'static> Server<W> {
             | "session/load"
             | "session/resume"
             | "session/close"
+            | "session/delete"
             | "session/list"
             | "session/set_config_option"
             | "session/set_mode"
@@ -749,6 +751,7 @@ impl<W: Write + Send + 'static> Server<W> {
             "session/load" => self.load_session(params).map(Some),
             "session/resume" => self.resume_session(params).map(Some),
             "session/close" => self.close_session(params).map(Some),
+            "session/delete" => self.delete_session(params).map(Some),
             "session/list" => self.list_sessions(params).map(Some),
             "session/set_config_option" => self.set_config_option(params).map(Some),
             "session/set_mode" => self.set_mode(params).map(Some),
@@ -790,40 +793,8 @@ impl<W: Write + Send + 'static> Server<W> {
             .and_then(Value::as_str)
             .unwrap_or("unknown");
         self.note(format_args!("client `{client}` opened a connection"));
-        Ok(json!({
-            "protocolVersion": PROTOCOL_VERSION,
-            "agentCapabilities": {
-                "loadSession": true,
-                "promptCapabilities": {
-                    "image": self.config.dialect.provider().capabilities().images,
-                    "audio": false,
-                    "embeddedContext": true,
-                },
-                "mcpCapabilities": { "http": true, "sse": true },
-                "sessionCapabilities": {
-                    "close": {},
-                    "list": {},
-                    "resume": {},
-                },
-            },
-            "agentInfo": {
-                "name": "rune",
-                "version": env!("CARGO_PKG_VERSION"),
-                "title": "Rune",
-            },
-            "authMethods": [],
-            // Extensions beyond ACP, named under the leading underscore the
-            // protocol reserves for them.
-            "_meta": {
-                "rune": {
-                    "tools": true,
-                    "toolCallMethod": crate::host_tools::CALL_METHOD,
-                    "steer": true,
-                    "state": true,
-                    "fork": true,
-                },
-            },
-        }))
+        let images = self.config.dialect.provider().capabilities().images;
+        Ok(welcome(images, &json!([])))
     }
 
     /// Answers `session/new`.
@@ -1075,6 +1046,34 @@ impl<W: Write + Send + 'static> Server<W> {
         }
         self.lock_sessions()?
             .close(&id)
+            .map_err(|err| RpcError::from_rune(&err))?;
+        Ok(json!({}))
+    }
+
+    /// Answers `session/delete`, for an open session as for a stored one. A client
+    /// that opens a session only to read the models removes it this way.
+    fn delete_session(&self, params: &Value) -> std::result::Result<Value, RpcError> {
+        let id = string_field(params, "sessionId")?;
+        let key = id
+            .parse::<SessionId>()
+            .map_err(|err| RpcError::from_rune(&err))?;
+        self.cancel_session(&id);
+        // Its log is written until the turn has ended.
+        let ended = self.active.lock().is_ok_and(|turns| {
+            self.settled
+                .wait_timeout_while(turns, SHUTDOWN_GRACE, |turns| turns.contains_key(&id))
+                .is_ok_and(|(turns, _)| !turns.contains_key(&id))
+        });
+        if !ended {
+            return Err(RpcError::invalid_request(format!(
+                "session `{id}` has a turn that does not stop"
+            ))
+            .with_data(json!({"code": "turn_running"})));
+        }
+        if self.lock_sessions()?.get(&id).is_ok() {
+            self.close_session(params)?;
+        }
+        rune_session::store::delete(&self.config.paths, &key)
             .map_err(|err| RpcError::from_rune(&err))?;
         Ok(json!({}))
     }
@@ -1497,6 +1496,46 @@ impl<W: Write + Send + 'static> Server<W> {
             Self::end_setup(&id, &setup);
         }
     }
+}
+
+/// What the server says of itself in answer to `initialize`.
+pub(crate) fn welcome(images: bool, auth_methods: &Value) -> Value {
+    json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "agentCapabilities": {
+            "loadSession": true,
+            "promptCapabilities": {
+                "image": images,
+                "audio": false,
+                "embeddedContext": true,
+            },
+            "mcpCapabilities": { "http": true, "sse": true },
+            "sessionCapabilities": {
+                "additionalDirectories": {},
+                "close": {},
+                "delete": {},
+                "list": {},
+                "resume": {},
+            },
+        },
+        "agentInfo": {
+            "name": "rune",
+            "version": env!("CARGO_PKG_VERSION"),
+            "title": "Rune",
+        },
+        "authMethods": auth_methods,
+        // Extensions beyond ACP, named under the leading underscore the
+        // protocol reserves for them.
+        "_meta": {
+            "rune": {
+                "tools": true,
+                "toolCallMethod": crate::host_tools::CALL_METHOD,
+                "steer": true,
+                "state": true,
+                "fork": true,
+            },
+        },
+    })
 }
 
 /// Runs one turn, then every prompt that was queued behind it.

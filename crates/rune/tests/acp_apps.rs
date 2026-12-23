@@ -312,6 +312,53 @@ fn native(path: &Path) -> String {
     path.to_str().expect("text").to_owned()
 }
 
+/// The option of this category among the ones a session has.
+fn option<'a>(state: &'a Value, category: &str) -> &'a Value {
+    state["configOptions"]
+        .as_array()
+        .expect("options")
+        .iter()
+        .find(|option| option["category"] == category)
+        .unwrap_or_else(|| panic!("no {category}: {state}"))
+}
+
+fn choose(editor: &mut Editor, id: u64, session: &Value, option: &str, value: &str) -> Value {
+    let params = json!({"sessionId": session, "configId": option, "value": value});
+    editor.call(id, "session/set_config_option", &params)
+}
+
+/// The look an application takes at an agent before it offers it: a session it
+/// opens to read the models and options, and removes again.
+#[test]
+fn an_application_that_only_looks_leaves_no_session_behind() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let provider = ScriptedProvider::start(Vec::new());
+    let mut app = application(root.path(), &provider);
+    let abilities = &app.welcome["agentCapabilities"]["sessionCapabilities"];
+    for name in ["list", "resume", "close", "delete", "additionalDirectories"] {
+        assert!(abilities[name].is_object(), "{name}: {abilities}");
+    }
+    let params = json!({"cwd": root.path(), "mcpServers": []});
+    let opened = app.call(2, "session/new", &params);
+    let session = opened["sessionId"].clone();
+    let model = option(&opened, "model")["currentValue"].clone();
+    assert_eq!(model, "fixture-model");
+    assert_eq!(option(&opened, "thought_level")["currentValue"], "auto");
+    assert_eq!(option(&opened, "mode")["currentValue"], "auto");
+    assert_eq!(opened["modes"]["currentModeId"], "auto");
+    choose(&mut app, 3, &session, "model", "fixture-model");
+    let listed = app.call(4, "session/list", &json!({"cwd": root.path()}));
+    assert_eq!(listed["sessions"][0]["sessionId"], session);
+    app.call(5, "session/delete", &json!({"sessionId": session}));
+    // Once more is no error, as the protocol asks.
+    app.call(6, "session/delete", &json!({"sessionId": session}));
+    let listed = app.call(7, "session/list", &json!({"cwd": root.path()}));
+    assert_eq!(listed["sessions"], json!([]));
+    let kept = std::fs::read_dir(root.path().join("state/sessions")).expect("sessions");
+    assert_eq!(kept.count(), 0);
+    assert_eq!(provider.request_count(), 0);
+}
+
 /// An application has an agent write titles and commit messages, in an empty
 /// folder, and reads the whole answer as the text.
 #[test]
@@ -338,6 +385,7 @@ fn what_an_application_has_written_for_it_is_the_answer_alone() {
     let title = notice["title"].as_str().expect("a title");
     assert!(title.contains("are not approved"), "{notice}");
     assert_eq!(notice["severity"], "info");
+    app.call(4, "session/delete", &json!({"sessionId": session}));
 }
 
 /// Another application shows the history the server sends it, names the message it
