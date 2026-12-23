@@ -230,8 +230,12 @@ fn a_background_run_goes_on_by_itself() {
     assert_eq!(working["title"], "take your time");
     assert_eq!(working["open_in"], "ask");
     held.release();
-    let done = home.once(&id, "done");
-    assert_eq!(done["pid"], Value::Null);
+    // Its turn is over a moment before its process is.
+    let asked = Instant::now();
+    while home.once(&id, "done")["pid"] != Value::Null {
+        assert!(asked.elapsed() < WAIT, "the run did not end");
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let said = home.run(&["session", "output", &id]);
     assert_eq!(stdout(&said).trim(), "Still here.");
 }
