@@ -208,6 +208,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - In the Rust SDK `Agent::with_effort`, `with_max_output_tokens` and `with_temperature`
   choose how the model answers, and requests are shaped for the model: a thinking model
   gets its thinking back, and one that takes an effort is not sent a budget it refuses.
+- The C library takes `allowUnsandboxed` and `limits` when it is opened, so a program can
+  bound the steps of a turn or refuse commands that no sandbox holds.
 
 ### Changed
 

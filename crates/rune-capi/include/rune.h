@@ -91,6 +91,10 @@ typedef void (*RuneCallback)(void *user, const char *frame_json);
  *                    error. Protocol messages never go there.
  *   "instructions"   host instructions added to every turn.
  *   "contextWindow"  usable context size of the model, in tokens.
+ *   "allowUnsandboxed"  whether commands may run on a machine without a
+ *                    sandbox. On Windows they may unless this is false.
+ *   "limits"         an object of limits by the names `rune limits` lists, each
+ *                    a number or "off", such as {"max_agent_steps": 50}.
  */
 RuneHandle *rune_open(const char *options_json);
 

@@ -3055,7 +3055,7 @@ can pick Rune as its coding agent; see its README.
 `crates/rune-capi` builds a shared and a static library (`rune_capi`) that run
 the same server in process, for hosts in C, C#, Swift, Go, Zig, or Python
 through `ctypes`. The interface is JSON in and JSON out: `rune_open` takes the
-endpoint, key, model, workspace and mode as one JSON object, `rune_send` hands
+endpoint, key, model, workspace, mode and limits as one JSON object, `rune_send` hands
 the server one JSON-RPC message, and a callback set with `rune_set_callback`
 receives every message the server writes, on a Rune thread. The protocol is the
 one below, so a host answers `_rune/tool/call` and `session/request_permission`

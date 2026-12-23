@@ -1,8 +1,11 @@
 //! The settings `rune_open` accepts, as one JSON object.
 
+use std::collections::BTreeMap;
+
 use camino::Utf8PathBuf;
 use rune_acp::{Dialect, ServerConfig};
-use rune_core::config::{Effort, PermissionMode};
+use rune_core::budget::{BudgetSet, LimitName};
+use rune_core::config::{Effort, Layer, PermissionMode, apply_limit_string};
 use rune_core::paths::Paths;
 use rune_net::transport::{AuthStyle, Endpoint};
 use serde::Deserialize;
@@ -45,6 +48,13 @@ pub struct Options {
     /// Usable context size of the model, reported in usage updates.
     #[serde(default)]
     pub context_window: Option<u64>,
+    /// Whether commands may run where the machine has no sandbox; the server's
+    /// default when absent.
+    #[serde(default)]
+    pub allow_unsandboxed: Option<bool>,
+    /// Limits by name, as `rune limits` lists them: a number, or `"off"`.
+    #[serde(default)]
+    pub limits: BTreeMap<String, serde_json::Value>,
 }
 
 impl Options {
@@ -105,8 +115,80 @@ impl Options {
         if let Some(tokens) = self.context_window {
             config = config.with_context_window(tokens);
         }
+        if let Some(allowed) = self.allow_unsandboxed {
+            config.allow_unsandboxed = allowed;
+        }
+        if !self.limits.is_empty() {
+            let limits = limits(&self.limits)?;
+            config = config
+                .with_limits(limits)
+                .map_err(|err| format!("options_json: {err}"))?;
+        }
+        leaves_out(&config);
         Ok(config)
     }
+}
+
+/// Reads limits by name.
+fn limits(given: &BTreeMap<String, serde_json::Value>) -> Result<BudgetSet, String> {
+    let mut limits = BudgetSet::new();
+    for (name, value) in given {
+        if name == LimitName::SessionSpendCents.as_str() {
+            return Err(format!(
+                "options_json: `{name}` needs prices, which the library does not have"
+            ));
+        }
+        let text = value
+            .as_str()
+            .map_or_else(|| value.to_string(), str::to_owned);
+        let mut problems = Vec::new();
+        apply_limit_string(&mut limits, name, &text, Layer::CommandLine, &mut problems);
+        if let Some(problem) = problems.first() {
+            return Err(format!("options_json: limits: {}", problem.message));
+        }
+    }
+    Ok(limits)
+}
+
+/// Says what a program that embeds the library goes without. Every part is
+/// named, so one added to the server is an error here until it is offered above
+/// or said to be left out.
+const fn leaves_out(config: &ServerConfig) {
+    let ServerConfig {
+        // From the options.
+        paths: _,
+        workspace: _,
+        endpoint: _,
+        dialect: _,
+        model: _,
+        instructions: _,
+        instruction_loader: _,
+        mode: _,
+        effort: _,
+        limits: _,
+        log_file: _,
+        context_window: _,
+        allow_unsandboxed: _,
+        // Built in. The program adds its own with `_meta.rune.tools`.
+        registry: _,
+        // The library reads no configuration file, so there are no rules, hooks,
+        // skills, servers or reviewer of the user's: the program is asked about
+        // each action, and decides.
+        rules: _,
+        extras: _,
+        // One provider, whose prices and models only the program knows.
+        provider: _,
+        models: _,
+        requests: _,
+        // Every session has the settings the library was opened with.
+        session_setup: _,
+        // Commands keep to the workspace, the minimal environment and no network.
+        additional_roots: _,
+        environment: _,
+        network: _,
+        hosts: _,
+        cache_roots: _,
+    } = config;
 }
 
 #[cfg(test)]
@@ -133,6 +215,8 @@ mod tests {
             "stateDir": path,
             "instructions": "be brief",
             "contextWindow": 1234,
+            "allowUnsandboxed": !cfg!(windows),
+            "limits": {"max_agent_steps": 7, "list_entries": "off"},
         });
         let config = Options::parse(&json.to_string())
             .unwrap()
@@ -144,6 +228,10 @@ mod tests {
         assert_eq!(config.model, "m");
         assert_eq!(config.instructions, "be brief");
         assert_eq!(config.context_window, 1234);
+        assert_eq!(config.allow_unsandboxed, !cfg!(windows));
+        let limit = |name| config.limits.get(name).value();
+        assert_eq!(limit(LimitName::MaxAgentSteps), Some(7));
+        assert_eq!(limit(LimitName::ListEntries), None);
         assert_eq!(
             config.paths.state_root,
             Utf8PathBuf::from(&path).join("state")
@@ -195,6 +283,14 @@ mod tests {
             (
                 serde_json::json!({"baseUrl": "u", "model": "m", "workspace": "relative"}),
                 "workspace `relative`",
+            ),
+            (
+                serde_json::json!({"baseUrl": "u", "model": "m", "workspace": path, "limits": {"steps": 1}}),
+                "`steps` is not a known limit",
+            ),
+            (
+                serde_json::json!({"baseUrl": "u", "model": "m", "workspace": path, "limits": {"session_spend_cents": 1}}),
+                "needs prices",
             ),
             (
                 serde_json::json!({"baseUrl": " ", "model": "m", "workspace": path}),
