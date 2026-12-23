@@ -1037,7 +1037,11 @@ fn transport_kind(entry: &Value) -> &str {
         })
 }
 
-fn project_entries(workspace: &Utf8Path, settings: &Settings) -> Result<BTreeMap<String, Value>> {
+/// The server declarations of the project file, as written, by name.
+pub fn project_entries(
+    workspace: &Utf8Path,
+    settings: &Settings,
+) -> Result<BTreeMap<String, Value>> {
     let Some(text) = mcp_trust::read_project_document(workspace)? else {
         return Ok(BTreeMap::new());
     };

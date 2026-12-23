@@ -2433,6 +2433,12 @@ fn run_projects(
             approve_project_rules(paths, &canonical, &project, launch, output)?;
             // The servers are approved as defined now; a changed definition
             // needs this command again before it starts.
+            let servers = mcp::project_entries(&canonical, &project)?;
+            if !output.json {
+                for line in project_trust::held_servers(paths, &canonical, &servers)? {
+                    println!("{line}");
+                }
+            }
             let mut approvals = project_trust::load(paths)?;
             approvals.approve_servers(
                 &canonical,
@@ -2493,6 +2499,7 @@ fn run_projects(
         }
         print_project_hooks(paths, &canonical, &project_hooks)?;
         print_project_rules(paths, &canonical, &project)?;
+        print_project_servers(paths, &canonical, &project)?;
         print_project_files(paths, &canonical)?;
         let known = store.entries();
         if known.is_empty() {
@@ -2551,6 +2558,31 @@ fn print_project_rules(paths: &Paths, workspace: &Utf8Path, project: &Settings) 
         println!("project allow rules: not approved");
         for rule in permissions::project_allow_rules(project) {
             println!("{}", project_rule_line(rule));
+        }
+    }
+    Ok(())
+}
+
+/// Prints whether the project's MCP servers are approved, listing those that
+/// are not.
+fn print_project_servers(paths: &Paths, workspace: &Utf8Path, project: &Settings) -> Result<()> {
+    let servers = match mcp::project_entries(workspace, project) {
+        Ok(servers) => servers,
+        Err(error) => {
+            println!("project MCP servers: none can be used, {}", error.message());
+            return Ok(());
+        }
+    };
+    if servers.is_empty() {
+        return Ok(());
+    }
+    let held = project_trust::held_servers(paths, workspace, &servers)?;
+    if held.is_empty() {
+        println!("project MCP servers: approved");
+    } else {
+        println!("project MCP servers: not approved");
+        for line in held {
+            println!("{line}");
         }
     }
     Ok(())

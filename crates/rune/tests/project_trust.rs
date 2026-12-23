@@ -298,3 +298,49 @@ fn a_project_approved_before_its_tools_were_recorded_says_so_once() {
     assert!(!shown.contains("approve"), "{shown}");
     assert!(tools.contains(&"one".to_owned()), "{tools:?}");
 }
+
+#[test]
+fn status_and_approve_show_the_servers_that_wait() {
+    let project = Project::new();
+    let declare = |argument: &str| {
+        let servers = json!({
+            "docs": {"command": "docs-server", "args": [argument, "${DOCS_TOKEN}"]},
+            "web": {"type": "http", "url": "https://mcp.example.com/v1"},
+        });
+        project.write(".mcp.json", &json!({"mcpServers": servers}).to_string());
+    };
+    assert!(!project.works(&["projects", "status"]).contains("MCP"));
+    declare("--one");
+    let status = project.works(&["projects", "status"]);
+    for line in [
+        "project MCP servers: not approved
+",
+        "  docs: docs-server --one ${DOCS_TOKEN}
+",
+        "  web: https://mcp.example.com/v1
+",
+    ] {
+        assert!(status.contains(line), "{line}: {status}");
+    }
+    let approved = project.works(&["projects", "approve", "--yes"]);
+    assert!(approved.contains("  docs: docs-server --one"), "{approved}");
+    let status = project.works(&["projects", "status"]);
+    assert!(
+        status.contains(
+            "project MCP servers: approved
+"
+        ),
+        "{status}"
+    );
+    declare("--two");
+    let status = project.works(&["projects", "status"]);
+    assert!(status.contains("  docs: docs-server --two"), "{status}");
+    assert!(
+        status.contains(
+            "(changed)
+"
+        ),
+        "{status}"
+    );
+    assert!(!status.contains("  web:"), "{status}");
+}

@@ -363,6 +363,50 @@ impl Files {
     }
 }
 
+/// The MCP servers a project declares that are not approved as they are now, one
+/// line each, for the user to review. `entries` are the declarations as written,
+/// so a variable shows as its name.
+pub fn held_servers(
+    paths: &Paths,
+    workspace: &Utf8Path,
+    entries: &BTreeMap<String, serde_json::Value>,
+) -> Result<Vec<String>> {
+    let approvals = load(paths)?;
+    Ok(entries
+        .iter()
+        .filter(|(name, entry)| {
+            !approvals.server_approved(workspace, name, &definition_digest(entry))
+        })
+        .map(|(name, entry)| {
+            let text = |key: &str| entry.get(key).and_then(serde_json::Value::as_str);
+            let starts = text("url").map_or_else(
+                || {
+                    let arguments = entry.get("args").and_then(serde_json::Value::as_array);
+                    text("command")
+                        .into_iter()
+                        .chain(
+                            arguments
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|part| part.as_str()),
+                        )
+                        .map(shown)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                },
+                visible,
+            );
+            let changed = approvals.server_recorded(workspace, name);
+            let approval = if changed {
+                Approval::Changed
+            } else {
+                Approval::None
+            };
+            format!("  {}: {starts}{}", visible(name), mark(approval))
+        })
+        .collect())
+}
+
 const fn mark(approval: Approval) -> &'static str {
     match approval {
         Approval::Added => " (new)",

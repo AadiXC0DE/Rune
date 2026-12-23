@@ -323,7 +323,7 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - A command tool or an agent profile a repository adds or changes after you approved the
   project needs a new approval, as its hooks, rules and MCP servers did. A session, `rune
   ask` and `rune doctor` name what is left out, and `rune projects status` and `approve` show
-  what each would run. A project approved before this version needs `rune projects approve`
+  what each would run, MCP servers too. A project approved before this version needs `rune projects approve`
   once more for its tools, which is said at the start.
 - No built-in rule lets a command read around in your home directory any more where no
   sandbox hides your keys: `grep -r key ~`, `cat ~/.*/credentials` or `cat ../other/.env`
