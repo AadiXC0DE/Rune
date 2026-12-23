@@ -185,10 +185,10 @@ fn a_conversation_that_fits_moves_as_it_is() {
     assert!(there[0].body.contains("some words of file 0"));
 }
 
-#[test]
-fn helper_models_of_the_provider_left_behind_are_not_asked_of_the_next() {
-    let first = server(0);
-    let second = RouteServer::start(|asked| {
+/// A server whose model changes a file with a command, which a reviewer sees
+/// first, and then ends its turn.
+fn marking_server() -> RouteServer {
+    RouteServer::start(|asked| {
         let reply = |text: &str| Reply::chat(&[text], &json!({}));
         if asked.path != "/v1/chat/completions" {
             return Reply::missing();
@@ -206,7 +206,12 @@ fn helper_models_of_the_provider_left_behind_are_not_asked_of_the_next() {
             }]}}]}),
             json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
         ])
-    });
+    })
+}
+
+#[test]
+fn helper_models_of_the_provider_left_behind_are_not_asked_of_the_next() {
+    let (first, second) = (server(0), marking_server());
     let home = Home::new(
         &first,
         &second,
@@ -233,6 +238,30 @@ fn helper_models_of_the_provider_left_behind_are_not_asked_of_the_next() {
         chats(&second).iter().all(|asked| model(asked) == "small"),
         "{shown}"
     );
+}
+
+#[test]
+fn a_run_without_a_session_sets_aside_helper_models_left_behind_too() {
+    let (first, second) = (server(0), marking_server());
+    let home = Home::new(&first, &second, "review_model = 'large'");
+    home.session("/model small\n/quit\n");
+    let output = home
+        .command()
+        .args(["ask", "add a mark"])
+        .output()
+        .expect("rune ask");
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        said.contains("review_model large is not known to be served by second"),
+        "{said}"
+    );
+    let asked = chats(&second);
+    assert!(
+        asked.iter().any(|asked| !asked.body.contains("\"tools\"")),
+        "nothing was reviewed: {said}"
+    );
+    assert!(asked.iter().all(|asked| model(asked) == "small"), "{said}");
+    assert!(chats(&first).is_empty());
 }
 
 fn option(state: &Value, id: &str) -> Value {

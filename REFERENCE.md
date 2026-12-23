@@ -299,7 +299,8 @@ all of them:
   conversation is longer than the new model can read, the earlier model summarizes it
   first, with your next message.
 - `review_model`, `compaction_model` and `vision_model` are used where the provider is
-  known to serve them. After a move, one it did not list is set aside and named.
+  known to serve them. After a move, one it did not list is set aside and named. So is
+  one left over from an earlier provider when a session, an editor or `rune ask` starts.
 - The choice applies at once and is saved, per provider, for the next session.
 - The last row adds a provider.
 

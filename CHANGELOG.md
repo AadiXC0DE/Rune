@@ -212,7 +212,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
   delivers them together, so rewinding and interrupting no longer need another try.
 - After a session moved to another provider, `review_model`, `compaction_model` and
   `vision_model` still named models of the one it left, and each request to them failed.
-  One the new provider is not known to serve is set aside, and Rune says so.
+  One the new provider is not known to serve is set aside, and Rune says so. `rune ask`
+  does the same with one left over from an earlier provider.
 - Two sessions of one editor work at the same time. The second waited for the first's
   turn to end, an open approval included.
 - On Linux and macOS the very first session refused to start when an MCP server was

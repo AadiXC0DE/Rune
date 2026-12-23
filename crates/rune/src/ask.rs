@@ -2275,6 +2275,11 @@ pub fn run(
     // who has not set an endpoint is told that rather than being told about a
     // credential for an endpoint that does not exist.
     let endpoint = crate::provider_setup::configured_endpoint(settings, paths)?;
+    let mut with_served_helpers = settings.clone();
+    for line in crate::connections::keep_served_helpers(&mut with_served_helpers, paths, false) {
+        warn_on_stderr(&line);
+    }
+    let settings = &with_served_helpers;
     let compat = crate::provider_setup::CompatSource::from_settings(settings);
     let effort = rune_net::compat::effective_effort(
         settings.effort,
