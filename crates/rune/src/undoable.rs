@@ -615,6 +615,8 @@ impl Place<'_> {
                     return Err(too_many());
                 }
             }
+            // In the order the shell gives them, whatever order the disk has.
+            next.sort_unstable();
             found = next;
         }
         Ok(found)
