@@ -16,6 +16,8 @@ use crate::approval::is_command_tool;
 use crate::command::{does_more_than_read, is_reader, program_name};
 use crate::command_line::{self, Command};
 use crate::decision::{ConsideredRule, Decision, Layer, Outcome};
+use crate::effects::{Dialect, reads_alike};
+use crate::reach::Reach;
 
 /// One permission rule.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -455,6 +457,10 @@ fn normalize_file_path(path: &Utf8Path) -> Utf8PathBuf {
 #[derive(Clone, Debug, Default)]
 pub struct RuleSet {
     rules: Vec<Rule>,
+    /// How the shell reads a line, when it is not a POSIX one.
+    other_shell: Option<Dialect>,
+    /// What a shipped rule does not let a command read.
+    reach: Option<Reach>,
 }
 
 impl RuleSet {
@@ -462,6 +468,26 @@ impl RuleSet {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Says which shell runs the commands. The rules read a line as a POSIX
+    /// shell does; for another one they allow only what it reads the same way.
+    #[must_use]
+    pub fn for_shell(mut self, program: &str) -> Self {
+        self.other_shell = match Dialect::of(program) {
+            Some(Dialect::Posix) => None,
+            // One this crate does not follow is taken for the stricter one.
+            other => Some(other.unwrap_or(Dialect::Cmd)),
+        };
+        self
+    }
+
+    /// Leaves commands that may read beyond `reach` to whoever judges what no
+    /// rule covers. A rule someone wrote still allows them.
+    #[must_use]
+    pub fn within(mut self, reach: Reach) -> Self {
+        self.reach = Some(reach);
+        self
     }
 
     /// Returns true when no rules are configured.
@@ -529,7 +555,7 @@ impl RuleSet {
         workspace: Option<&Utf8Path>,
     ) -> Decision {
         if is_command_tool(tool) {
-            return self.evaluate_line(tool, target, fallback);
+            return self.evaluate_line(tool, target, fallback, workspace);
         }
         let paths = workspace
             .filter(|_| is_file_path_tool(tool))
@@ -545,8 +571,23 @@ impl RuleSet {
         }
     }
 
+    /// Takes back the first rule equal to `rule`, and says whether there was one.
+    pub fn remove(&mut self, rule: &Rule) -> bool {
+        let position = self.rules.iter().position(|kept| kept == rule);
+        if let Some(position) = position {
+            self.rules.remove(position);
+        }
+        position.is_some()
+    }
+
     /// Evaluates a command line.
-    fn evaluate_line(&self, tool: &str, line: &str, fallback: Outcome) -> Decision {
+    fn evaluate_line(
+        &self,
+        tool: &str,
+        line: &str,
+        fallback: Outcome,
+        workspace: Option<&Utf8Path>,
+    ) -> Decision {
         let exact = line.trim();
         // A rule that names the whole line was written about exactly this line,
         // so the line is judged as written.
@@ -569,8 +610,20 @@ impl RuleSet {
         let mut refused: Option<&Rule> = None;
         let mut asked: Option<&Rule> = None;
         let mut allowed: Vec<&Rule> = Vec::new();
-        let mut unmatched: Option<&str> = None;
-        for command in &commands {
+        let mut unmatched: Option<String> = None;
+        if self
+            .other_shell
+            .is_some_and(|shell| !reads_alike(line, shell))
+        {
+            unmatched = Some("this shell may read the line another way than the rules do".into());
+        }
+        // A backslash, which this reading drops, separates folders in the other
+        // shells.
+        let as_paths = self
+            .other_shell
+            .map(|_| command_line::split(&line.replace('\\', "/")))
+            .filter(|same| same.len() == commands.len());
+        for (at, command) in commands.iter().enumerate() {
             let spelled = Spellings::of(command);
             let (best, seen) = self.best(tool, |rule| rule.matches_command(&spelled, line));
             if considered.is_empty() {
@@ -587,9 +640,29 @@ impl RuleSet {
                 Some((rule, Outcome::Ask)) => {
                     asked.get_or_insert(rule);
                 }
-                Some((rule, Outcome::Allow)) => allowed.push(rule),
+                Some((rule, Outcome::Allow)) => {
+                    let shipped = rule.layer == Layer::Default;
+                    let paths = as_paths
+                        .as_ref()
+                        .and_then(|commands| commands.get(at))
+                        .unwrap_or(command);
+                    let strays =
+                        self.reach
+                            .as_ref()
+                            .zip(workspace)
+                            .is_some_and(|(reach, workspace)| {
+                                shipped && reach.may_enter_home(paths, workspace)
+                            });
+                    if strays {
+                        unmatched.get_or_insert_with(|| {
+                            format!("`{}` may read files in your home directory", command.raw)
+                        });
+                    } else {
+                        allowed.push(rule);
+                    }
+                }
                 None => {
-                    unmatched.get_or_insert(command.raw.as_str());
+                    unmatched.get_or_insert_with(|| format!("no rule matched `{}`", command.raw));
                 }
             }
         }
@@ -598,22 +671,16 @@ impl RuleSet {
             entry.reason = (!entry.matched)
                 .then(|| "pattern did not match any command the line runs".to_owned());
         }
-        let unmatched_decision = |command: &str| {
-            Decision::default_for(
-                fallback,
-                Layer::Default,
-                format!("no rule matched `{command}`"),
-            )
-        };
+        let unmatched_decision = |why: String| Decision::default_for(fallback, Layer::Default, why);
 
         let decision = if let Some(rule) = refused {
             Decision::matched(Outcome::Deny, rule.layer, rule.render())
-        } else if let Some(command) = unmatched.filter(|_| fallback == Outcome::Deny) {
-            unmatched_decision(command)
+        } else if let Some(why) = unmatched.clone().filter(|_| fallback == Outcome::Deny) {
+            unmatched_decision(why)
         } else if let Some(rule) = asked {
             Decision::matched(Outcome::Ask, rule.layer, rule.render())
-        } else if let Some(command) = unmatched {
-            unmatched_decision(command)
+        } else if let Some(why) = unmatched {
+            unmatched_decision(why)
         } else {
             let mut renders: Vec<String> = Vec::new();
             for rule in &allowed {
@@ -1131,6 +1198,31 @@ mod tests {
                 .outcome,
             Outcome::Allow
         );
+    }
+
+    #[test]
+    fn taking_back_a_rule_leaves_the_rest_as_strict_as_before() {
+        let (home, workspace) = if cfg!(windows) {
+            ("C:/Users/ada", "C:/Users/ada/app")
+        } else {
+            ("/home/ada", "/home/ada/app")
+        };
+        let mine = Rule::allow("shell", "docker ps", Layer::User);
+        let mut rules = RuleSet::new()
+            .for_shell("cmd.exe")
+            .within(Reach::new(Utf8Path::new(home), []));
+        rules.push(Rule::allow("shell", "cat *", Layer::Default));
+        rules.push(mine.clone());
+        rules.push(mine.clone());
+        assert!(rules.remove(&mine));
+        assert_eq!(rules.len(), 2, "one of the two");
+        assert!(rules.remove(&mine));
+        assert!(!rules.remove(&mine));
+        for line in ["cat ~/.netrc", "cat 'a & del b'"] {
+            let decision =
+                rules.evaluate_in_workspace("shell", line, Outcome::Ask, Utf8Path::new(workspace));
+            assert_eq!(decision.outcome, Outcome::Ask, "{line}: {decision:?}");
+        }
     }
 
     #[test]

@@ -1265,7 +1265,9 @@ arguments: {"action":"run","command":"rm -rf build"}
             ("sed -n 1p a.txt", "rule", "rule"),
             ("awk '{print}' a.txt", "rule", "rule"),
             ("awk -F: '$3 > 5 {print $1}' a.txt", "rule", "rule"),
-            ("FOO=1 ls", "rule", "rule"),
+            ("LANG=C ls", "rule", "rule"),
+            // It may be a name that some program reads as a program to start.
+            ("FOO=1 ls", "review", "review"),
             ("LC_ALL=C sort a.txt | uniq -c", "rule", "rule"),
             ("timeout 5 ls", "rule", "rule"),
             ("timeout 60 cargo test", "rule", "rule"),
@@ -1335,7 +1337,8 @@ arguments: {"action":"run","command":"rm -rf build"}
             ("git checkout -b topic", "review", "sandbox"),
             ("git stash", "review", "sandbox"),
             ("black .", "review", "sandbox"),
-            ("prettier --write .", "review", "sandbox"),
+            // It loads the project's configuration, which is a program.
+            ("prettier --write .", "review", "review"),
             // Code whose words do not say what it does.
             ("python t.py", "review", "review"),
             ("python -c 'print(1)'", "review", "review"),

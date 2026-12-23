@@ -163,7 +163,30 @@ pub fn rules_for(settings: &Settings, extra: &RuleSet) -> RuleSet {
     for rule in extra.rules() {
         rules.push(rule.clone());
     }
-    rules
+    let rules = rules.for_shell(&rune_exec::shell().0);
+    match readable(settings) {
+        Some(reach) => rules.within(reach),
+        None => rules,
+    }
+}
+
+/// What a shipped rule lets commands read where no sandbox hides the user's
+/// private files from them; `None` where one does.
+fn readable(settings: &Settings) -> Option<rune_policy::reach::Reach> {
+    static HIDDEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *HIDDEN.get_or_init(|| rune_exec::detect().support().is_full()) {
+        return None;
+    }
+    let home = rune_core::paths::home_directory()?;
+    let temporary = Utf8PathBuf::from_path_buf(std::env::temp_dir()).ok();
+    let open = settings
+        .additional_directories
+        .iter()
+        .cloned()
+        .chain(temporary)
+        .chain((!cfg!(windows)).then(|| Utf8PathBuf::from("/tmp")))
+        .filter(|open| !home.starts_with(open));
+    Some(rune_policy::reach::Reach::new(&home, open))
 }
 
 /// Where a configured rule came from.
@@ -452,6 +475,24 @@ fn private_shell_rules(rules: &mut RuleSet, private: &PrivateFiles) {
     for pattern in private.mentions() {
         rules.push(Rule::ask("shell", pattern, Layer::Default));
     }
+    // These print whole files of the project without naming one.
+    if private.in_project() {
+        for command in [
+            "git diff",
+            "git diff *",
+            "git show",
+            "git show *",
+            "git stash show*",
+            "git log* -p*",
+            "git log* --pa*",
+            "git log* -u*",
+            "git log* -U*",
+            "git log* -L*",
+            "git log* --cc*",
+        ] {
+            rules.push(Rule::ask("shell", command, Layer::Default));
+        }
+    }
 }
 
 /// Files and directories whose contents a program runs on its own: git hooks
@@ -630,6 +671,21 @@ pub fn rows(rules: &RuleSet) -> Vec<Row> {
         .collect()
 }
 
+/// Evaluates an action where a session with these settings would run it.
+fn as_run(
+    rules: &RuleSet,
+    settings: &Settings,
+    tool: &str,
+    target: &str,
+    fallback: Outcome,
+) -> Decision {
+    let current = || Utf8PathBuf::from_path_buf(std::env::current_dir().ok()?).ok();
+    match settings.workspace.clone().or_else(current) {
+        Some(workspace) => rules.evaluate_in_workspace(tool, target, fallback, &workspace),
+        None => rules.evaluate(tool, target, fallback),
+    }
+}
+
 /// Reports what a specific action would decide and where the deciding rule
 /// came from.
 #[must_use]
@@ -641,7 +697,7 @@ pub fn explain(
     target: &str,
 ) -> String {
     let fallback = rune_policy::decision::mode_default(mode);
-    let decision = rules.evaluate(tool, target, fallback);
+    let decision = as_run(rules, settings, tool, target, fallback);
     let outcome = rune_agent::turn::effective_outcome(mode, decision.outcome);
     let source = source_text(source_of(&configured(settings), &decision));
     match outcome {
@@ -671,7 +727,7 @@ pub fn explain_json(
     target: &str,
 ) -> serde_json::Value {
     let fallback = rune_policy::decision::mode_default(mode);
-    let decision = rules.evaluate(tool, target, fallback);
+    let decision = as_run(rules, settings, tool, target, fallback);
     let outcome = rune_agent::turn::effective_outcome(mode, decision.outcome);
     let (source, source_path) = match source_of(&configured(settings), &decision) {
         Some(RuleSource::UserFile(path)) => ("user", Some(path.to_string())),
@@ -1259,6 +1315,10 @@ mod tests {
             "Get-ChildItem -Force",
             "Get-Content package.json",
             "dir /b",
+            "sort -t o -k2 a.txt",
+            "fd -tx",
+            "fd -e txt",
+            "git ls-remote --exit-code origin",
         ] {
             assert!(decide(command).contains(": allowed"), "{}", decide(command));
         }
@@ -1272,6 +1332,17 @@ mod tests {
             "date -s 2026-01-01",
             "env FOO=1 python build.py",
             "node --version build.js",
+            "sort -uo a a",
+            "sort --outp=a b",
+            "sort --compress-prog=./x a",
+            "fd -e db -x rm",
+            "fd . -Hx rm",
+            "fd . --exec-batch rm",
+            "rg --hostname-bin=./x --hyperlink-format=file://{host}{path} y",
+            "git ls-remote --upload-pack=./x .",
+            "git ls-remote --upload-p ./x .",
+            "git diff --outp=x",
+            "date -us 2026-01-01",
             "git branch -D main",
             "git push",
             "cd src && rm -rf build",
@@ -1288,6 +1359,53 @@ mod tests {
         assert!(
             !explain(&ask, &settings, PermissionMode::Ask, "shell", "echo hi")
                 .contains(": allowed")
+        );
+    }
+
+    /// To PowerShell and `cmd.exe` a backslash is part of a path and hides no
+    /// quote, so what looks like one command to the rules can be two.
+    #[test]
+    fn a_line_another_shell_reads_differently_is_not_allowed() {
+        let powershell = builtin_rules(&PermissionMode::Auto).for_shell("powershell.exe");
+        let cmd = builtin_rules(&PermissionMode::Auto).for_shell("cmd.exe");
+        let decide = |rules: &RuleSet, line: &str| rules.evaluate("shell", line, Outcome::Ask);
+        for line in [
+            r#"Get-ChildItem "C:\work\"; Remove-Item -Recurse -Force "C:\work\tmp\""#,
+            r#"Write-Output "a\"; Remove-Item src #""#,
+            "Write-Output @{a=Remove-Item src}",
+            "Write-Output (Remove-Item src)",
+            "Get-Content a`; Remove-Item b",
+        ] {
+            let decision = decide(&powershell, line);
+            assert_eq!(decision.outcome, Outcome::Ask, "{line}: {decision:?}");
+        }
+        for line in [
+            r#"echo "a\" & del /q notes.txt & rem ""#,
+            "echo 'a & del /q notes.txt'",
+            "echo a^",
+        ] {
+            let decision = decide(&cmd, line);
+            assert_eq!(decision.outcome, Outcome::Ask, "{line}: {decision:?}");
+        }
+        for (rules, line) in [
+            (&powershell, r"Get-ChildItem -Force C:\work\app"),
+            (
+                &powershell,
+                r#"Get-Content "C:\my work\a.txt" | Select-String 'a b'"#,
+            ),
+            (&powershell, "git status; git log --oneline -5"),
+            (&cmd, r"dir /b C:\work"),
+            (&cmd, "git status && git diff"),
+        ] {
+            let decision = decide(rules, line);
+            assert_eq!(decision.outcome, Outcome::Allow, "{line}: {decision:?}");
+        }
+        // A rule someone wrote about exactly this line still stands.
+        let mut written = powershell;
+        written.push(Rule::allow("shell", "Write-Output (Get-Date)", Layer::User));
+        assert_eq!(
+            decide(&written, "Write-Output (Get-Date)").outcome,
+            Outcome::Allow
         );
     }
 
@@ -1444,7 +1562,8 @@ mod tests {
         for (line, outcome) in [
             ("sed -n 1,5p a.txt", Outcome::Allow),
             ("awk '{print $1}' a.txt | sort", Outcome::Allow),
-            ("FOO=1 ls", Outcome::Allow),
+            ("LANG=C ls", Outcome::Allow),
+            ("FOO=1 ls", Outcome::Ask),
             ("timeout 5 ls", Outcome::Allow),
             ("timeout 60 cargo test", Outcome::Allow),
             ("sed -i s/a/b/ a.txt", Outcome::Ask),

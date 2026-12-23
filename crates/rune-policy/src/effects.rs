@@ -42,6 +42,36 @@ impl Dialect {
     }
 }
 
+/// Whether PowerShell and `cmd.exe` take `line` apart as this crate does.
+///
+/// It reads a line as a POSIX shell. There a backslash hides the quote after
+/// it, and here it is part of a path: `dir "C:\a\"; del b` is one command to the
+/// one and two to the other. So only a line without anything the two read
+/// differently is one a rule may allow.
+pub(crate) fn reads_alike(line: &str, dialect: Dialect) -> bool {
+    let mut characters = line.chars().peekable();
+    while let Some(character) = characters.next() {
+        let alike = match character {
+            '\\' => match characters.peek() {
+                // A pair, as before the name of a server.
+                Some('\\') => characters.next().is_some(),
+                Some(next) => next.is_alphanumeric() || matches!(next, '.' | '_' | '-' | '~'),
+                None => true,
+            },
+            // No quote to `cmd.exe`, which then ends the command at an `&`.
+            '\'' => dialect == Dialect::PowerShell,
+            '"' | ' ' | '\t' | '\n' | '\r' => true,
+            '_' | '.' | '-' | '/' | ':' | ',' | '=' | '+' | '~' | '*' | '?' | '|' | '&' | ';'
+            | '<' | '>' | '!' => true,
+            other => other.is_alphanumeric(),
+        };
+        if !alike {
+            return false;
+        }
+    }
+    true
+}
+
 /// A path a command names.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Operand {
@@ -147,7 +177,7 @@ fn step(command: &Command) -> Step {
         .filter(|files| read && files.iter().all(|file| !file.pattern));
     Step {
         raw: command.raw.clone(),
-        bare: read.then(|| command.without_redirections()),
+        bare: read.then(|| command.bare.clone()),
         program: read.then(|| posix_effect(&words)).flatten(),
         redirected,
         consequence: consequence(command),

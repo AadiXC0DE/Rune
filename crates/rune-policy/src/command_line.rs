@@ -68,8 +68,12 @@ pub struct Command {
     pub needs_exact: bool,
     /// How each of `words` was written.
     pub(crate) shapes: Vec<Shape>,
+    /// The command as written with its redirections cut out.
+    pub(crate) bare: String,
     /// The files its redirections write.
     pub(crate) writes: Vec<Word>,
+    /// The files its redirections read.
+    pub(crate) reads: Vec<Word>,
     /// True when part of the command was not read: a here-document, whose body
     /// is input and not commands, or a quotation without its end.
     pub(crate) unread: bool,
@@ -198,30 +202,6 @@ impl Command {
         words
     }
 
-    /// Returns the command without its redirections, each word quoted so that
-    /// it is read back as it is.
-    #[must_use]
-    pub fn without_redirections(&self) -> String {
-        let mut line = String::new();
-        for word in self.argv() {
-            if !line.is_empty() {
-                line.push(' ');
-            }
-            let plain = !word.is_empty()
-                && word
-                    .chars()
-                    .all(|letter| letter.is_ascii_alphanumeric() || "_-./=:,+@%".contains(letter));
-            if plain {
-                line.push_str(word);
-            } else {
-                line.push('\'');
-                line.push_str(&word.replace('\'', "'\\''"));
-                line.push('\'');
-            }
-        }
-        line
-    }
-
     /// Returns the form an allow rule is matched against, with a program named
     /// from a system directory reduced to its name.
     #[must_use]
@@ -299,19 +279,33 @@ fn timeout_prefix(words: &[String]) -> Option<usize> {
     }
 }
 
-/// Parts of a variable's name that say a program acts on it: where it looks for
-/// programs, libraries or settings, or what else it starts.
-const ACTED_ON: &[&str] = &[
-    "ARGS", "ASKPASS", "BROWSER", "COMMAND", "CONFIG", "DIR", "EDITOR", "ENV", "FILE", "FLAGS",
-    "HOME", "HOOK", "INIT", "LIB", "LOAD", "OPEN", "OPT", "PAGER", "PATH", "PLUGIN", "PROXY",
-    "ROOT", "RC", "SHELL", "STARTUP", "WRAPPER",
+/// Variables that change how a program prints, counts or finds the time, and
+/// never what it starts or loads. Any other one stays part of the command, since
+/// nearly every tool has one that names a program: `RUSTFMT`, `VISUAL`, `CC`.
+const HARMLESS_VARIABLES: &[&str] = &[
+    "CARGO_INCREMENTAL",
+    "CARGO_TERM_COLOR",
+    "CI",
+    "CLICOLOR",
+    "CLICOLOR_FORCE",
+    "COLUMNS",
+    "DEBUG",
+    "FORCE_COLOR",
+    "LANG",
+    "LANGUAGE",
+    "LINES",
+    "NODE_ENV",
+    "NO_COLOR",
+    "PORT",
+    "PYTHONDONTWRITEBYTECODE",
+    "PYTHONIOENCODING",
+    "PYTHONUNBUFFERED",
+    "PYTHONUTF8",
+    "RUST_BACKTRACE",
+    "RUST_LOG",
+    "TERM",
+    "TZ",
 ];
-
-/// Starts of names that belong to a loader, a shell or git, which act on many.
-const ACTED_ON_FAMILIES: &[&str] = &["BASH", "DYLD_", "GCONV_", "GIT_", "LD_", "LESS", "MALLOC_"];
-
-/// Single names a shell acts on.
-const ACTED_ON_NAMES: &[&str] = &["IFS", "PS1", "PS2", "PS4", "PROMPT_COMMAND", "SHELLOPTS"];
 
 /// Whether a word assigns a variable that is not known to change what a
 /// program does beyond its own output, such as `LC_ALL=C` or `NO_COLOR=1`.
@@ -320,11 +314,7 @@ fn is_harmless_assignment(word: &str) -> bool {
         return false;
     };
     let name = name.to_ascii_uppercase();
-    !ACTED_ON_NAMES.contains(&name.as_str())
-        && !ACTED_ON_FAMILIES
-            .iter()
-            .any(|family| name.starts_with(family))
-        && !ACTED_ON.iter().any(|part| name.contains(part))
+    name.starts_with("LC_") || HARMLESS_VARIABLES.contains(&name.as_str())
 }
 
 /// Splits a command line into the commands it runs, nested ones included.
@@ -444,6 +434,8 @@ enum Redirect {
     Duplicate,
     /// Reads the target, which changes nothing.
     Input,
+    /// Hands the target on as text.
+    Text,
     /// A here-document, whose body this reader does not follow.
     HereDocument,
 }
@@ -456,7 +448,7 @@ impl Redirect {
             Self::Duplicate => {
                 target != "-" && !target.chars().all(|character| character.is_ascii_digit())
             }
-            Self::Input => false,
+            Self::Input | Self::Text => false,
             Self::HereDocument => true,
         }
     }
@@ -473,6 +465,11 @@ struct Pending {
     in_word: bool,
     redirect: Option<Redirect>,
     writes: Vec<Word>,
+    reads: Vec<Word>,
+    /// Where the redirection being read starts.
+    redirect_at: usize,
+    /// Where each redirection starts and ends.
+    cuts: Vec<(usize, usize)>,
     needs_exact: bool,
     unread: bool,
     opens_group: bool,
@@ -489,6 +486,9 @@ impl Pending {
             in_word: false,
             redirect: None,
             writes: Vec::new(),
+            reads: Vec::new(),
+            redirect_at: start,
+            cuts: Vec::new(),
             needs_exact: false,
             unread: false,
             opens_group: false,
@@ -511,7 +511,8 @@ impl Pending {
         self.push(character);
     }
 
-    fn end_word(&mut self) {
+    /// Ends the word being read, which `at` follows.
+    fn end_word(&mut self, at: usize) {
         if !self.in_word {
             return;
         }
@@ -519,9 +520,12 @@ impl Pending {
         let shape = std::mem::take(&mut self.shape);
         self.in_word = false;
         if let Some(redirect) = self.redirect.take() {
+            self.cuts.push((self.redirect_at, at));
             if redirect.writes_to(&word) {
                 self.needs_exact = true;
                 self.writes.push(Word { text: word, shape });
+            } else if redirect == Redirect::Input {
+                self.reads.push(Word { text: word, shape });
             }
         } else {
             self.words.push(word);
@@ -615,7 +619,7 @@ impl Parser {
                 }
                 '#' if !pending.in_word => self.comment(),
                 ' ' | '\t' | '\r' => {
-                    pending.end_word();
+                    pending.end_word(self.pos);
                     self.advance(1);
                 }
                 other => {
@@ -659,7 +663,7 @@ impl Parser {
 
     /// Records the command read so far, and any command line it hands on.
     fn finish(&mut self, mut pending: Pending, end: usize) {
-        pending.end_word();
+        pending.end_word(end);
         if pending.redirect.is_some() {
             pending.needs_exact = true;
             pending.unread = true;
@@ -672,17 +676,28 @@ impl Parser {
             return;
         }
         let start = pending.start.min(end);
-        let raw = self.chars[start..end]
-            .iter()
-            .collect::<String>()
-            .trim()
-            .to_owned();
+        let written = |from: usize, to: usize| -> String {
+            let text = self.chars.get(from..to).unwrap_or_default();
+            text.iter().collect::<String>().trim().to_owned()
+        };
+        let raw = written(start, end);
+        let mut kept: Vec<String> = Vec::new();
+        let mut from = start;
+        for &(cut, after) in pending.cuts.iter().chain(&[(end, end)]) {
+            let part = written(from, cut);
+            if !part.is_empty() {
+                kept.push(part);
+            }
+            from = after;
+        }
         let command = Command {
             raw,
             words: pending.words,
             needs_exact: pending.needs_exact,
             shapes: pending.shapes,
+            bare: kept.join(" "),
             writes: pending.writes,
+            reads: pending.reads,
             unread: pending.unread,
             opens_group: pending.opens_group,
         };
@@ -788,6 +803,7 @@ impl Parser {
     }
 
     fn redirect(&mut self, pending: &mut Pending) {
+        let mut start = self.pos;
         // A descriptor number written against the operator belongs to it.
         if pending.in_word
             && !pending.word.is_empty()
@@ -796,14 +812,16 @@ impl Parser {
                 .chars()
                 .all(|character| character.is_ascii_digit())
         {
+            start = start.saturating_sub(pending.word.chars().count());
             pending.word.clear();
             pending.shape = Shape::default();
             pending.in_word = false;
         } else {
-            pending.end_word();
+            pending.end_word(start);
         }
+        pending.redirect_at = start;
         let (redirect, length) = match (self.peek(0), self.peek(1), self.peek(2)) {
-            (Some('<'), Some('<'), Some('<')) => (Redirect::Input, 3),
+            (Some('<'), Some('<'), Some('<')) => (Redirect::Text, 3),
             (Some('<'), Some('<'), Some('-')) => (Redirect::HereDocument, 3),
             (Some('<'), Some('<'), _) => (Redirect::HereDocument, 2),
             (Some('<'), Some('&'), _) => (Redirect::Input, 2),
@@ -1002,14 +1020,18 @@ mod tests {
     fn what_stands_before_a_program_is_passed_over_when_it_changes_nothing() {
         let stripped = |line: &str| split(line)[0].stripped().argv().join(" ");
         for (line, expected) in [
-            ("FOO=1 ls", "ls"),
+            ("LANG=C ls", "ls"),
             ("LC_ALL=C NO_COLOR=1 sort a", "sort a"),
             ("timeout 5 ls", "ls"),
             ("timeout -k 5 -s KILL 1.5m ls -l", "ls -l"),
-            ("FOO=1 timeout --signal=INT 10s ls", "ls"),
+            ("CI=1 timeout --signal=INT 10s ls", "ls"),
             ("if timeout 5 ls", "ls"),
             // These say what runs, or are read by what runs.
             ("PATH=/tmp ls", "PATH=/tmp ls"),
+            // Nor is a name nobody here knows: it may name a program.
+            ("FOO=1 ls", "FOO=1 ls"),
+            ("RUSTFMT=./x cargo fmt", "RUSTFMT=./x cargo fmt"),
+            ("VISUAL=./x git commit", "VISUAL=./x git commit"),
             ("LD_PRELOAD=x ls", "LD_PRELOAD=x ls"),
             ("GIT_PAGER=x git log", "GIT_PAGER=x git log"),
             ("RIPGREP_CONFIG_PATH=x rg a", "RIPGREP_CONFIG_PATH=x rg a"),
@@ -1035,11 +1057,17 @@ mod tests {
         for (line, expected) in [
             ("cargo test > out.txt 2>&1", "cargo test"),
             ("grep 'a b' f >> out", "grep 'a b' f"),
-            ("echo it\\'s '' > out", "echo 'it'\\''s' ''"),
+            ("echo it\\'s '' > out", "echo it\\'s ''"),
+            // A quote would keep the shell from putting anything in its place.
+            (">out cat ~/a*  <\"$HOME/b c\" $X", "cat ~/a* $X"),
+            ("cat 2>/dev/null a 1>&2", "cat a"),
+            ("cat a <<< \"b c\"", "cat a"),
         ] {
-            let bare = split(line)[0].without_redirections();
-            assert_eq!(bare, expected, "{line}");
-            assert_eq!(split(&bare)[0].words, split(line)[0].words, "{line}");
+            let command = split(line).swap_remove(0);
+            assert_eq!(command.bare, expected, "{line}");
+            let again = split(&command.bare).swap_remove(0);
+            assert_eq!(again.words, command.words, "{line}");
+            assert_eq!(again.shapes, command.shapes, "{line}");
         }
     }
 

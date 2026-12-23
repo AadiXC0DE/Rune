@@ -2238,9 +2238,12 @@ status`, `git rev-parse`, `cd`, a toolchain's `--version` and their PowerShell
 spellings, and `sed` and `awk` when the program they are given only prints), the
 project's own test, build and lint commands, and file edits inside
 the workspace; a built-in rule never covers a command that writes through a flag,
-an output operand or a redirection. It looks past `timeout` with its limit, and for
-a reading command past variables no program acts on, as in `LC_ALL=C sort`; one such
-as `PATH` or `GIT_PAGER` keeps the command from being covered. A file edit still asks, in every mode but
+an output operand or a redirection, or that starts a program, as `fd -x` does. It looks
+past `timeout` with its limit, and for a reading command past variables known to be
+harmless, as in `LC_ALL=C sort`; any other, such as `PATH`, `GIT_PAGER` or a name Rune
+does not know, keeps the command from being covered. In PowerShell and `cmd.exe` it covers
+only lines those shells split as Rune does, so one with `$`, a parenthesis or a quote
+after a backslash asks. A file edit still asks, in every mode but
 `full_access`, where the file is one a program later runs on its own: anything
 under `.git/`, `.github/workflows/`, `.husky/`, `.vscode/` or `.idea/`,
 `.gitlab-ci.yml`, `.envrc`, `.mcp.json`, `.rune.toml`, and other coding agents'
@@ -2274,6 +2277,13 @@ private_files = ["~/vault", "deploy/secrets", ".env"]
 - The file tools and commands ask before they touch one, and in `auto` mode the
   safety reviewer is told that the call names a private file.
 - A sandboxed command cannot read or write it.
+- Without a sandbox that hides them, a command can also read one it does not name, as
+  `grep -r key ~` or `cat ~/.*/credentials` does. So no built-in rule covers a command that
+  may read in your home directory outside the project, `additional_directories`, the
+  temporary folder and downloaded packages; it asks, or is reviewed in `auto` mode. When
+  your list has a path in the project, `git diff`, `git show` and `git log -p` ask as well.
+  A search of the project itself (`grep -r key .`) as a command does not, and prints what
+  it finds there; `grep_files` leaves private files out.
 - `grep_files`, `glob_files` and `git_diff` pass it over and say so.
 - No checkpoint holds it, so undo does not bring it back, and a command that would
   remove it asks.
@@ -2356,8 +2366,8 @@ rule that asks about the line, yours or a built-in one, comes first.
   command, with writes confined, no network, no `network_hosts` and every credential location hidden
   (never the Windows sandbox, which leaves more open),
   commands that only add run without a review, and so do `git add`, `git commit`, `git
-  stash`, a new branch or tag, and formatters such as `cargo fmt`, `black` and
-  `prettier`. Such a command does not run if the sandbox fails after all. Scripts, build
+  stash`, a new branch or tag, and formatters such as `cargo fmt` and `black`, but not
+  `prettier`, whose configuration can be a program. Such a command does not run if the sandbox fails after all. Scripts, build
   targets and package scripts are still reviewed, since their words do not say what they
   do to files no checkpoint holds.
 

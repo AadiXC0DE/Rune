@@ -258,6 +258,55 @@ fn reading_any_private_file_is_asked_about_and_the_reviewer_is_told() {
     assert!(result(&requests, "c0").contains(NEEDLE));
 }
 
+/// A command can read a private file without naming one: by walking the home
+/// folder, with a pattern, or through git.
+#[test]
+fn a_command_that_may_read_a_private_file_unnamed_is_reviewed() {
+    let mut home = Fixture::new();
+    // Beside the project, where a home folder with other projects in it is.
+    let beside = home.dir.path().join("home");
+    std::fs::rename(&home.home, &beside).expect("moved");
+    home.home = beside;
+    home.git(&["add", "deploy", "plain.txt"]);
+    home.git(&["commit", "-qm", "start"]);
+    std::fs::write(home.work().join("deploy/secrets/inside"), "changed needle").expect("change");
+    let run = |command: &str| ("shell", json!({"action": "run", "command": command}));
+    for line in [
+        "grep -rn needle ~",
+        "cat ~/.*/inside",
+        "cat ~/.a?s/inside",
+        "cat ~/.AWS/inside",
+        "cat ../home/.netrc",
+        "cd ~ && cat .*/inside",
+        "git diff",
+        "git show",
+        "git log -p",
+        "git log -1 --patch",
+    ] {
+        let requests = home.ask(&[run(line)], true);
+        let reviewed = requests
+            .iter()
+            .filter(|body| body.get("tools").is_none())
+            .filter_map(|body| body["messages"].as_array()?.last()?["content"].as_str())
+            .any(|review| review.contains("tool: \"shell\""));
+        // A sandbox that hides the home folder leaves nothing to ask about.
+        let hidden = line.contains("..") || line.contains('~');
+        if !(hidden && rune_exec::detect().support().is_full()) {
+            assert!(reviewed, "not reviewed: {line}");
+        }
+    }
+    for line in [
+        "grep -rn needle plain.txt",
+        "cat plain.txt",
+        "git status",
+        "git log --pretty=oneline",
+    ] {
+        let requests = home.ask(&[run(line)], false);
+        let reviews = requests.iter().filter(|body| body.get("tools").is_none());
+        assert_eq!(reviews.count(), 0, "reviewed: {line}");
+    }
+}
+
 #[test]
 fn the_sandbox_hides_every_location_on_the_list() {
     let home = Fixture::new();

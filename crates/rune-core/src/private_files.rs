@@ -179,6 +179,15 @@ impl PrivateFiles {
         below
     }
 
+    /// Whether the user named something private inside projects.
+    #[must_use]
+    pub fn in_project(&self) -> bool {
+        self.added.iter().any(|entry| {
+            let entry = tidy(entry);
+            !entry.is_empty() && !entry.starts_with('~') && !Utf8Path::new(&entry).is_absolute()
+        })
+    }
+
     /// Patterns that match a command line, or any text, that names a private
     /// location however its path is spelled.
     #[must_use]

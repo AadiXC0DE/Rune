@@ -13135,19 +13135,7 @@ fn delete_rule(host: &SessionHost, number: &str) -> String {
             user_rules.remove(position);
         }
     }
-    {
-        let mut rules = lock_rules(&host.rules);
-        let mut kept = RuleSet::new();
-        let mut dropped = false;
-        for existing in rules.rules() {
-            if !dropped && *existing == entry.rule {
-                dropped = true;
-            } else {
-                kept.push(existing.clone());
-            }
-        }
-        *rules = kept;
-    }
+    lock_rules(&host.rules).remove(&entry.rule);
     format!("deleted rule {n}: {}", rule_text(&entry.rule))
 }
 

@@ -102,7 +102,8 @@ const GIT: &[Git] = &[
 
 /// Formatters, by the words they start with, and the options that say what they
 /// do to the files they are given. They keep a file's meaning, so nothing is
-/// lost with its old layout.
+/// lost with its old layout. One that loads a configuration written as a
+/// program, as `prettier` does, is no such formatter.
 const FORMATTERS: &[(&[&str], &[&str])] = &[
     (&["cargo", "fmt"], &["--all", "--check", "--quiet", "-q"]),
     (&["go", "fmt"], &[]),
@@ -111,11 +112,6 @@ const FORMATTERS: &[(&[&str], &[&str])] = &[
     (&["black"], &["--check", "--diff", "--quiet", "-q"]),
     (&["isort"], &["--check", "--diff", "--quiet", "-q"]),
     (&["ruff", "format"], &["--check", "--diff", "--quiet", "-q"]),
-    (&["prettier"], &["--write", "--check", "-w", "-c", "-l"]),
-    (
-        &["npx", "prettier"],
-        &["--write", "--check", "-w", "-c", "-l"],
-    ),
 ];
 
 /// Whether a command, the program first, only adds to what the project holds.
@@ -235,9 +231,9 @@ mod tests {
             ("cargo fmt --config-path /tmp/x", false),
             ("cargo run", false),
             ("black .", true),
-            ("prettier --write .", true),
+            ("prettier --write .", false),
             ("prettier --plugin=x .", false),
-            ("npx prettier --write src", true),
+            ("npx prettier --write src", false),
             ("npx something", false),
             // What a script does, its name does not say.
             ("python t.py", false),

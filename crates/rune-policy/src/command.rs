@@ -387,7 +387,8 @@ const WRAPPER_VALUE_FLAGS: &[&str] = &[
 /// Flags that make an otherwise read-only program write. A trailing `*` marks
 /// a prefix, which is how `find -fprint` and `find -fprintf` are covered.
 const WRITING_FLAGS: &[(&str, &[&str])] = &[
-    ("date", &["--set", "-s"]),
+    ("date", &["--se*", "-s"]),
+    ("fd", &["--exec*"]),
     (
         "find",
         &[
@@ -395,17 +396,12 @@ const WRITING_FLAGS: &[(&str, &[&str])] = &[
         ],
     ),
     ("jq", &["--in-place", "-i"]),
-    ("rg", &["--pre"]),
+    ("rg", &["--pre", "--hostname-bin"]),
     (
         "sort",
         &[
-            "--compress-program",
-            "--output",
-            "-o",
-            "/o",
-            "/O",
-            "/output",
-            "/OUTPUT",
+            // Any beginning of a long option stands for it.
+            "--co*", "--o*", "-o", "/o", "/O", "/output", "/OUTPUT",
         ],
     ),
     ("tree", &["--output", "-o"]),
@@ -820,7 +816,11 @@ fn git_read_only(args: &[String]) -> Result<Classification, &'static str> {
         return Err(REASON_DEFAULT);
     }
     if arguments.iter().any(|argument| {
-        argument == "--ext-diff" || argument == "--output" || argument.starts_with("--output=")
+        // git takes any beginning of a long option for it.
+        argument.starts_with("--ext-")
+            || argument.starts_with("--ou")
+            || (subcommand == "ls-remote"
+                && (argument.starts_with("--u") || argument.starts_with("--exe")))
     }) {
         return Err(REASON_WRITING_FLAG);
     }
@@ -1079,20 +1079,47 @@ fn is_writing_flag(program: &str, argument: &str) -> bool {
     let Some((_, flags)) = WRITING_FLAGS.iter().find(|(name, _)| *name == program) else {
         return false;
     };
-    flags.iter().any(|flag| {
-        if let Some(prefix) = flag.strip_suffix('*') {
-            return argument.starts_with(prefix);
-        }
-        if argument == *flag {
-            return true;
-        }
-        match argument.strip_prefix(flag) {
-            // `--output=file` and its short form `-ofile` both carry a value
-            // without a separating space, so an attached value still writes.
-            Some(rest) => rest.starts_with('=') || is_short_attached(flag, rest),
-            None => false,
-        }
-    })
+    let hidden = WRITING_LETTERS
+        .iter()
+        .find(|(name, ..)| *name == program)
+        .is_some_and(|(_, letters, valued)| holds_letter(argument, letters, valued));
+    hidden
+        || flags.iter().any(|flag| {
+            if let Some(prefix) = flag.strip_suffix('*') {
+                return argument.starts_with(prefix);
+            }
+            if argument == *flag {
+                return true;
+            }
+            match argument.strip_prefix(flag) {
+                // `--output=file` and its short form `-ofile` both carry a value
+                // without a separating space, so an attached value still writes.
+                Some(rest) => rest.starts_with('=') || is_short_attached(flag, rest),
+                None => false,
+            }
+        })
+}
+
+/// Letters that make a program write or start another one when they stand in a
+/// group of short options, and the letters whose value is the rest of the group:
+/// `sort -uo a a` writes, `sort -t o` and `fd -tx` do not.
+const WRITING_LETTERS: &[(&str, &str, &str)] = &[
+    ("date", "s", "dfrI"),
+    ("fd", "xX", "deEtSojc"),
+    ("sort", "o", "kStT"),
+    ("tree", "o", "HILPT"),
+];
+
+fn holds_letter(argument: &str, letters: &str, valued: &str) -> bool {
+    argument
+        .strip_prefix('-')
+        .filter(|group| !group.starts_with('-'))
+        .is_some_and(|group| {
+            group
+                .chars()
+                .take_while(|letter| !valued.contains(*letter))
+                .any(|letter| letters.contains(letter))
+        })
 }
 
 /// Returns true when a short flag carries its value with no separating space.

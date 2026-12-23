@@ -11,6 +11,7 @@ pub mod command_pattern;
 mod contained;
 pub mod decision;
 pub mod effects;
+pub mod reach;
 pub mod review;
 pub mod rules;
 pub mod settings;

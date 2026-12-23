@@ -260,6 +260,20 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Fixed
 
+- No built-in rule lets a command read around in your home directory any more where no
+  sandbox hides your keys: `grep -r key ~`, `cat ~/.*/credentials` or `cat ../other/.env`
+  asks, or is reviewed in `auto` mode. The same goes for `git diff`, `git show` and
+  `git log -p` when `private_files` names something in the project.
+- In PowerShell and `cmd.exe` a built-in rule covers only lines the shell splits as Rune
+  does. A quote after a backslash could hide a second command from the rules.
+- `fd -x`, `sort -uo`, `rg --hostname-bin`, `git ls-remote --upload-pack` and shortened
+  options such as `git diff --outp` no longer count as reading, a variable Rune does not
+  know in front of a command is no longer passed over, and `prettier` is reviewed, since
+  its configuration can be a program.
+- A key is not sent on when an endpoint answers with a redirect. The request fails and
+  says to set `base_url` to the address the provider documents.
+- An address given with `RUNE_BASE_URL` is used for that run alone. It was remembered, so
+  a later run could send the provider's stored key there.
 - On Linux and macOS, two sessions started at the same moment in a new home could have one
   of them refused, because it saw a folder of the other before that was private.
 - An editor that changed to a model of another provider right after an answer could be
