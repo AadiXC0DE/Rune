@@ -39,7 +39,7 @@ use rune_tools::contract::{ExecutionContext, ToolOutput};
 use rune_tools::registry::Registry;
 
 use crate::auto_review::{AutoReview, Left, OpenCall};
-use crate::checkpoint::{OUTSIDE_CHANGES, RestoreAsk, error_lines, outside_change_lines};
+use crate::checkpoint::RestoreAsk;
 use crate::context_watch;
 use crate::parts::{self, Parts, Place};
 use crate::session_log::{self, Recorder};
@@ -50,6 +50,10 @@ use hooks::SessionEnd;
 use pickers::{ScreenHold, confirm_choice, draw_field, pick_index, picker_menu, read_line_field};
 use plan_block::{PLAN_PIN_MIN_HEIGHT, PlanBlock, accessible_plan, plan_progress, plan_rows};
 use prefix::{FrozenObjective, Opening, Prefix};
+use rewind::{
+    NOTHING_TO_REWIND, REWIND_HINT_TURNS, RewindAction, RewindChoice, choose_rewind, named_rewind,
+    parse_rewind, restore_for_rewind, rewind_list,
+};
 use saved::{
     CONTINUING_TURN, RESUME_USAGE, adopt_session, event_entries, interrupted_prompt, open_saved,
     render_entries, resumed_entries, unfinished_stop,
@@ -61,12 +65,11 @@ use screen::{
 use status::{SessionInfo, git_branch, render_settings, render_status, set_statusline};
 use stream::{LazyRows, ReasoningMode, Stream};
 use text::{
-    RESET, error_note, escape_controls, first_line_cut, format_elapsed, output_lines, plural,
-    shorten, styled,
+    RESET, error_note, escape_controls, format_elapsed, output_lines, plural, shorten, styled,
 };
 use undo::{
-    HOLD_WAIT, Undo, diff_entries, load_preimages, mutating_path, no_checkpoint, rename_snapshot,
-    report_undo, start_checkpoints,
+    HOLD_WAIT, Undo, diff_entries, load_preimages, mutating_path, rename_snapshot, report_undo,
+    start_checkpoints,
 };
 use warming::{Warming, ends_warming};
 
@@ -83,6 +86,7 @@ mod plan_block;
 mod plan_sign_in;
 mod prefix;
 mod reconnect;
+mod rewind;
 mod saved;
 mod screen;
 mod setup;
@@ -10335,323 +10339,6 @@ fn task_list(host: &SessionHost) -> Vec<String> {
 #[cfg(windows)]
 const CONSOLE_WITHOUT_SEQUENCES: &str = "this console does not support terminal sequences; using line mode (Windows Terminal gives the full interface)";
 
-/// What `/rewind` says when the session has no user message yet.
-const NOTHING_TO_REWIND: &str = "nothing to rewind yet";
-
-/// The turns after which the double Escape hint is offered.
-const REWIND_HINT_TURNS: u64 = 2;
-
-/// The title of the rewind picker.
-const REWIND_TITLE: &str = "rewind to before which message?";
-
-/// What to do at the message chosen to rewind to.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum RewindAction {
-    /// Put the message back in the draft.
-    Edit,
-    /// Leave the draft empty.
-    Fork,
-}
-
-/// The actions offered when only the conversation can go back.
-const REWIND_ACTIONS: [&str; 2] = ["edit and resend", "fork here"];
-
-/// The actions offered when the files can go back too.
-const REWIND_FILE_ACTIONS: [&str; 5] = [
-    "edit and resend (conversation only)",
-    "edit and resend (conversation and files)",
-    "fork here (conversation only)",
-    "fork here (conversation and files)",
-    "restore the files only",
-];
-
-/// How `/rewind` is asked with arguments.
-const REWIND_USAGE: &str = "usage: /rewind [<n> [conversation|files|both]], where 1 is the newest message; add confirm to restore over files changed outside this session";
-
-/// How the restore of a rewind's files was asked for.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum RestoreAsked {
-    /// From the menu: the changes are shown and agreed to first.
-    InMenu,
-    /// By name, as `/undo` is, which restores at once.
-    Named {
-        /// Whether files changed outside the session are replaced as well.
-        confirmed: bool,
-    },
-}
-
-/// What was chosen to rewind to.
-struct RewindChoice {
-    /// The message's index in log order.
-    index: usize,
-    /// Its text, as sent.
-    text: String,
-    /// What to do with the draft, when the conversation goes back.
-    conversation: Option<RewindAction>,
-    /// The turn to restore the files to before, when they go back.
-    files_turn: Option<u64>,
-    asked: RestoreAsked,
-}
-
-/// What `/rewind` was told to do.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct RewindAsk {
-    /// The message, counted back from the newest, which is 1.
-    back: usize,
-    conversation: bool,
-    files: bool,
-    confirmed: bool,
-}
-
-/// Reads the arguments of `/rewind`; `None` when there are none.
-fn parse_rewind(arguments: &str) -> std::result::Result<Option<RewindAsk>, String> {
-    let mut words: Vec<&str> = arguments.split_whitespace().collect();
-    if words.is_empty() {
-        return Ok(None);
-    }
-    let confirmed = words.last() == Some(&"confirm") && words.pop().is_some();
-    let (back, (conversation, files)) = match words.as_slice() {
-        [back] | [back, "conversation"] => (back, (true, false)),
-        [back, "files"] => (back, (false, true)),
-        [back, "both"] => (back, (true, true)),
-        _ => return Err(REWIND_USAGE.to_owned()),
-    };
-    match back.parse::<usize>() {
-        Ok(back) if back > 0 => Ok(Some(RewindAsk {
-            back,
-            conversation,
-            files,
-            confirmed,
-        })),
-        _ => Err(REWIND_USAGE.to_owned()),
-    }
-}
-
-/// The turn whose start the files can go back to with `message`, or why not.
-fn rewind_files(
-    host: &SessionHost,
-    message: &session_log::UserMessage,
-) -> std::result::Result<u64, String> {
-    let Some(checkpoints) = &host.undo.checkpoints else {
-        return Err("this session keeps no checkpoints (they need a git repository)".to_owned());
-    };
-    let Some(turn) = message.turn else {
-        return Err(
-            "it was sent while a turn ran, and only the start of a turn is kept".to_owned(),
-        );
-    };
-    // A turn that found the files as the one before left them recorded none.
-    match checkpoints.timeline().before_turn(turn) {
-        Some(before) if before.complete => Ok(turn),
-        Some(_) => Err(crate::checkpoint::incomplete(turn).message().to_owned()),
-        None => Err(no_checkpoint(turn).message().to_owned()),
-    }
-}
-
-/// One row for each message, newest first, saying which changed files.
-fn rewind_rows(host: &SessionHost, messages: &[session_log::UserMessage]) -> Vec<String> {
-    let timeline = host
-        .undo
-        .checkpoints
-        .as_ref()
-        .map(crate::checkpoint::Checkpoints::timeline)
-        .unwrap_or_default();
-    messages
-        .iter()
-        .rev()
-        .map(|message| {
-            let changed = message
-                .turn
-                .is_some_and(|turn| timeline.changed_files(turn));
-            let mark = if changed { " (changed files)" } else { "" };
-            format!("{}{mark}", first_line_cut(&message.text, 60))
-        })
-        .collect()
-}
-
-/// The messages with the numbers `/rewind` takes, for a session without keys.
-fn rewind_list(host: &SessionHost, messages: &[session_log::UserMessage]) -> Vec<String> {
-    let rows = rewind_rows(host, messages);
-    let numbered = rows
-        .iter()
-        .enumerate()
-        .map(|(at, row)| format!("{}. {row}", at.saturating_add(1)));
-    numbered.chain([REWIND_USAGE.to_owned()]).collect()
-}
-
-/// The rewind asked for by number, or `None` after saying why it cannot be.
-fn named_rewind(
-    host: &SessionHost,
-    messages: &[session_log::UserMessage],
-    asked: RewindAsk,
-) -> Option<RewindChoice> {
-    let Some(message) = messages
-        .len()
-        .checked_sub(asked.back)
-        .and_then(|index| messages.get(index))
-    else {
-        host.commit_lines(&[format!(
-            "there is no message {}: this session has {}",
-            asked.back,
-            messages.len()
-        )]);
-        return None;
-    };
-    let files_turn = match rewind_files(host, message) {
-        Ok(turn) => asked.files.then_some(turn),
-        Err(_) if !asked.files => None,
-        Err(why) => {
-            host.commit_lines(&[format!("the files cannot go back to that message: {why}")]);
-            return None;
-        }
-    };
-    Some(RewindChoice {
-        index: message.index,
-        text: message.text.clone(),
-        conversation: asked.conversation.then_some(RewindAction::Edit),
-        files_turn,
-        asked: RestoreAsked::Named {
-            confirmed: asked.confirmed,
-        },
-    })
-}
-
-/// What to do with the conversation and whether the files go back, for a row
-/// of the actions.
-const fn rewind_action(picked: usize) -> (Option<RewindAction>, bool) {
-    match picked {
-        0 => (Some(RewindAction::Edit), false),
-        1 => (Some(RewindAction::Edit), true),
-        2 => (Some(RewindAction::Fork), false),
-        3 => (Some(RewindAction::Fork), true),
-        _ => (None, true),
-    }
-}
-
-/// Lists the user messages newest first, then what to do at the chosen one.
-/// Escape at the actions goes back to the messages; Escape there closes.
-fn choose_rewind(
-    reader: &mut rune_term::input::KeyReader,
-    host: &SessionHost,
-    out: &LiveSink,
-    messages: &[session_log::UserMessage],
-) -> Result<Option<RewindChoice>> {
-    let rows = rewind_rows(host, messages);
-    loop {
-        reader.clear();
-        let chosen = pick_index(reader, host, out, REWIND_TITLE, &rows)?;
-        reader.clear();
-        let Some(message) = chosen.and_then(|chosen| messages.iter().rev().nth(chosen)) else {
-            return Ok(None);
-        };
-        let title = first_line_cut(&message.text, 40);
-        let files = rewind_files(host, message);
-        let picked = match &files {
-            Ok(_) => pick_index(
-                reader,
-                host,
-                out,
-                &title,
-                &REWIND_FILE_ACTIONS.map(str::to_owned),
-            )?,
-            Err(why) => {
-                host.commit_lines(&[format!("the files cannot go back with it: {why}")]);
-                // The rows of the conversation alone are every other one.
-                pick_index(
-                    reader,
-                    host,
-                    out,
-                    &title,
-                    &REWIND_ACTIONS.map(str::to_owned),
-                )?
-                .map(|picked| picked.saturating_mul(2))
-            }
-        };
-        let Some(picked) = picked else {
-            continue;
-        };
-        reader.clear();
-        let (conversation, with_files) = rewind_action(picked);
-        return Ok(Some(RewindChoice {
-            index: message.index,
-            text: message.text.clone(),
-            conversation,
-            files_turn: files.ok().filter(|_| with_files),
-            asked: RestoreAsked::InMenu,
-        }));
-    }
-}
-
-/// Restores the files to before `turn`. From the menu it first shows what that
-/// would change, files changed outside the session named, and asks. `ready` runs
-/// right before a file changes and can still stop it. Returns whether the rewind
-/// goes ahead.
-fn restore_for_rewind(
-    reader: &mut rune_term::input::KeyReader,
-    host: &SessionHost,
-    out: &LiveSink,
-    turn: u64,
-    asked: RestoreAsked,
-    ready: &mut dyn FnMut() -> bool,
-) -> Result<bool> {
-    use crate::checkpoint::{FileChange, RestoreReport};
-    let refused = |lines: &[String]| {
-        host.commit_lines(lines);
-        Ok(false)
-    };
-    let mut force = asked == RestoreAsked::Named { confirmed: true };
-    let changes = loop {
-        match host.restore_before_turn(turn, true, force) {
-            Ok(RestoreReport::Done(changes)) => break changes,
-            Ok(RestoreReport::OutsideChanges(changes)) => {
-                let mut lines = vec![OUTSIDE_CHANGES.to_owned()];
-                lines.extend(changes.iter().map(FileChange::line));
-                if asked != RestoreAsked::InMenu {
-                    lines.push("add confirm to restore anyway; /redo brings them back".to_owned());
-                    return refused(&lines);
-                }
-                host.commit_lines(&lines);
-                force = true;
-            }
-            Err(err) => return refused(&error_lines(&err)),
-        }
-    };
-    if changes.is_empty() {
-        host.commit_lines(&["no files changed since that message".to_owned()]);
-        return Ok(true);
-    }
-    if asked == RestoreAsked::InMenu {
-        let mut preview = vec![format!("going back to before turn {turn} would")];
-        preview.extend(changes.iter().map(|change| change.undo_line(false)));
-        host.commit_lines(&preview);
-        if !confirm_choice(
-            reader,
-            host,
-            out,
-            "restore these files to before that message?",
-        )? {
-            return Ok(false);
-        }
-    }
-    if !ready() {
-        return Ok(false);
-    }
-    match host.restore_before_turn(turn, false, force) {
-        Ok(RestoreReport::Done(changes)) => {
-            let mut lines = vec![format!("restored the workspace to before turn {turn}")];
-            if asked != RestoreAsked::InMenu {
-                lines.extend(changes.iter().map(|change| change.undo_line(true)));
-            }
-            host.commit_lines(&lines);
-            Ok(true)
-        }
-        Ok(RestoreReport::OutsideChanges(changes)) => {
-            refused(&outside_change_lines(&changes, false))
-        }
-        Err(err) => refused(&error_lines(&err)),
-    }
-}
-
 /// Lists the running commands in a picker, then shows the chosen one's output
 /// or stops it. Returns the lines to commit.
 fn choose_task(
@@ -12975,58 +12662,6 @@ mod tests {
             Idle::Stay
         ));
         assert!(gestures.escape.is_some());
-    }
-
-    #[test]
-    fn rewind_actions_pair_conversation_and_files() {
-        use RewindAction::{Edit, Fork};
-        let actions: Vec<_> = (0..REWIND_FILE_ACTIONS.len()).map(rewind_action).collect();
-        assert_eq!(
-            actions,
-            [
-                (Some(Edit), false),
-                (Some(Edit), true),
-                (Some(Fork), false),
-                (Some(Fork), true),
-                (None, true),
-            ]
-        );
-    }
-
-    #[test]
-    fn rewind_arguments_name_a_message_and_what_goes_back() {
-        let ask = |back, conversation, files, confirmed| {
-            Ok(Some(RewindAsk {
-                back,
-                conversation,
-                files,
-                confirmed,
-            }))
-        };
-        assert_eq!(parse_rewind("  "), Ok(None));
-        assert_eq!(parse_rewind("2"), ask(2, true, false, false));
-        assert_eq!(parse_rewind("1 conversation"), ask(1, true, false, false));
-        assert_eq!(parse_rewind("3 files"), ask(3, false, true, false));
-        assert_eq!(parse_rewind("3 both confirm"), ask(3, true, true, true));
-        for wrong in [
-            "0",
-            "-1",
-            "two",
-            "confirm",
-            "1 code",
-            "1 files now",
-            "files 1",
-        ] {
-            assert_eq!(parse_rewind(wrong), Err(REWIND_USAGE.to_owned()), "{wrong}");
-        }
-    }
-
-    #[test]
-    fn rewind_rows_keep_the_first_line_and_mark_a_cut() {
-        assert_eq!(first_line_cut("short\nsecond", 60), "short");
-        let long = "x".repeat(61);
-        assert_eq!(first_line_cut(&long, 60), format!("{}…", "x".repeat(60)));
-        assert_eq!(first_line_cut(&"y".repeat(60), 60), "y".repeat(60));
     }
 
     #[test]

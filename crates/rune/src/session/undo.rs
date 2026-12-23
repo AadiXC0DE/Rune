@@ -1402,8 +1402,8 @@ mod tests {
             text: "edit".to_owned(),
             turn,
         };
-        assert_eq!(crate::session::rewind_files(&host, &message(Some(1))), Ok(1));
-        assert!(crate::session::rewind_files(&host, &message(None)).is_err());
+        assert_eq!(crate::session::rewind::rewind_files(&host, &message(Some(1))), Ok(1));
+        assert!(crate::session::rewind::rewind_files(&host, &message(None)).is_err());
 
         host.checkpoint_restore(RestoreAsk::Undo, true)
             .expect("lines");
