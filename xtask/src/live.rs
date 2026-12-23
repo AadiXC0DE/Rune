@@ -342,7 +342,9 @@ mod tests {
     fn prices(input: f64, output: f64) -> String {
         let mut list = serde_json::Map::new();
         for entry in providers::KNOWN_PROVIDERS {
-            let Some(key) = entry.models_dev_key else {
+            // A plan has the vendor's entry and none of these prices.
+            let priced = entry.credential == CredentialKind::ApiKey;
+            let Some(key) = entry.models_dev_key.filter(|_| priced) else {
                 continue;
             };
             let models: serde_json::Map<String, serde_json::Value> = entry
