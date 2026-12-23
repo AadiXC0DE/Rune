@@ -572,6 +572,18 @@ pub fn create_dir_private(path: &Utf8Path) -> Result<()> {
     }
 }
 
+/// Creates one of Rune's directories when it is missing, for its owner alone.
+///
+/// Whatever writes there first decides the mode, and one that others can read is
+/// refused by the next part that keeps something private in it. One that exists is
+/// left as it is.
+pub fn create_missing_dir(path: &Utf8Path) -> Result<()> {
+    if std::fs::symlink_metadata(path).is_ok() {
+        return Ok(());
+    }
+    create_dir_private(path)
+}
+
 /// Clears the group and other bits of a directory that others could read but
 /// not write to. Nobody else could have put anything in it.
 ///

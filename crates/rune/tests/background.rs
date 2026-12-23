@@ -455,3 +455,14 @@ sys.exit(0 if b"started session" in seen else seen.decode())
     held.release();
     home.once(&id, "done");
 }
+
+/// The first command of a new user decides who can read Rune's folders. One that
+/// saves nothing must not leave them open, or the next run is refused for it.
+#[test]
+fn a_first_run_that_saves_nothing_leaves_the_next_one_a_private_folder() {
+    let home = Home::new("", vec![Turn::text("one"), Turn::text("two")]);
+    for flags in [&["ask", "--no-save", "hi"][..], &["ask", "hi"]] {
+        let output = home.run(flags);
+        assert!(output.status.success(), "{flags:?}: {output:?}");
+    }
+}

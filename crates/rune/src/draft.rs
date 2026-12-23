@@ -113,7 +113,7 @@ impl Autosave {
             return;
         }
         if let Some(parent) = self.path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            let _ = rune_core::paths::create_missing_dir(parent);
         }
         let _ = rune_core::paths::write_private_atomic(&self.path, text);
     }

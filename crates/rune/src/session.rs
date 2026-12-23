@@ -13723,7 +13723,7 @@ fn next_tip(state_root: &Utf8Path) -> &'static str {
         .ok()
         .and_then(|text| text.trim().parse::<usize>().ok())
         .unwrap_or(0);
-    let _ = std::fs::create_dir_all(state_root);
+    let _ = rune_core::paths::create_missing_dir(state_root);
     let _ = std::fs::write(&path, index.saturating_add(1).to_string());
     tip_at(index)
 }

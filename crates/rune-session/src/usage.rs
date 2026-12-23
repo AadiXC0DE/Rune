@@ -645,7 +645,7 @@ impl Ledger {
             .parent()
             .filter(|parent| !parent.as_str().is_empty())
         {
-            std::fs::create_dir_all(parent)?;
+            paths::create_missing_dir(parent)?;
         }
         match std::fs::symlink_metadata(&self.path) {
             Ok(meta) => check_ledger_file(&self.path, &meta)?,
@@ -677,7 +677,7 @@ impl LockGuard {
     /// takes no lock, so a report never delays recording.
     fn acquire(path: &Utf8Path) -> Result<Self> {
         if let Some(parent) = path.parent().filter(|parent| !parent.as_str().is_empty()) {
-            std::fs::create_dir_all(parent)?;
+            paths::create_missing_dir(parent)?;
         }
         if let Ok(meta) = std::fs::symlink_metadata(path) {
             check_ledger_file(path, &meta)?;
@@ -712,7 +712,7 @@ impl Drop for LockGuard {
 /// Writes the rewritten ledger, fsynced, before it replaces the ledger.
 fn write_rewrite(path: &Utf8Path, body: &str) -> Result<()> {
     if let Some(parent) = path.parent().filter(|parent| !parent.as_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
+        paths::create_missing_dir(parent)?;
     }
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(true);

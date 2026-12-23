@@ -1234,8 +1234,8 @@ fn write_crash(
         rune_net::redact::redact(message),
         std::backtrace::Backtrace::force_capture()
     );
-    std::fs::create_dir_all(&paths.state_root)?;
-    rune_core::paths::write_private(&path, &text)
+    rune_core::paths::create_missing_dir(&paths.state_root)
+        .and_then(|()| rune_core::paths::write_private(&path, &text))
         .map_err(|err| std::io::Error::other(err.message().to_owned()))?;
     Ok(path)
 }
