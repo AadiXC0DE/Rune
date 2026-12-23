@@ -102,6 +102,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
   [conversation|files|both]`, also in sessions without a full screen. The list says which
   messages led to changed files, files changed outside the session are named before
   anything is replaced, and `/redo` brings the files back.
+- An edit that leaves a file with a syntax error says so in its own result, with the line,
+  so the model can repair it in the same step. JSON and TOML are parsed by Rune; Python,
+  JavaScript, Rust and shell scripts by `python3`, `node`, `rustfmt` and `bash` when they
+  are installed. Nothing is run, fetched or added when the file is fine.
 
 ### Changed
 

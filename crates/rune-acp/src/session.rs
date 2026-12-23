@@ -626,7 +626,8 @@ impl Sessions {
         // reach, and only its own session hears that it ended.
         let mut context = ExecutionContext::new(session.workspace.clone())
             .with_output_cap(self.limits.get_usize(LimitName::MaxToolResultBytes))
-            .with_owner(&session.id);
+            .with_owner(&session.id)
+            .with_edit_checks();
         for root in &session.additional_roots {
             context = context.with_root(root.clone());
         }

@@ -129,6 +129,8 @@ pub struct Prepared {
     identity: Option<FileIdentity>,
     hash: [u8; 32],
     preimage_len: usize,
+    /// The bytes that were read, empty when the file did not exist.
+    preimage: Vec<u8>,
     postimage: Vec<u8>,
     permissions: Option<Permissions>,
     preview: Preview,
@@ -207,9 +209,17 @@ pub struct Applied {
     created: bool,
     /// Distinct non-exact tiers the hunks matched at, sorted.
     relaxed: Vec<crate::matching::Tier>,
+    before: Vec<u8>,
+    after: Vec<u8>,
 }
 
 impl Applied {
+    /// The file before and after; before is empty when it did not exist.
+    #[must_use]
+    pub fn contents(&self) -> (&[u8], &[u8]) {
+        (&self.before, &self.after)
+    }
+
     /// The normalisations an edit needed to match, if any.
     #[must_use]
     pub fn relaxed(&self) -> &[crate::matching::Tier] {
@@ -413,6 +423,7 @@ pub fn prepare(path: &Utf8Path, desired: &str) -> Result<Prepared> {
         lines: line_changes(before, desired),
         replacements: 1,
         relaxed: Vec::new(),
+        preimage: current.map_or_else(Vec::new, |snapshot| snapshot.bytes),
     })
 }
 
@@ -496,8 +507,9 @@ pub fn prepare_edits_with(
         identity: Some(snapshot.identity),
         hash: snapshot.hash,
         preimage_len: before.len(),
+        preimage: snapshot.bytes,
         postimage: postimage.into_bytes(),
-        permissions: Some(snapshot.permissions.clone()),
+        permissions: Some(snapshot.permissions),
         preview,
         span: region.as_ref().map(|region| region.span),
         lines,
@@ -675,6 +687,7 @@ pub fn apply(prepared: Prepared) -> Result<Applied> {
         identity,
         hash,
         preimage_len,
+        preimage,
         postimage,
         permissions,
         span,
@@ -732,6 +745,8 @@ pub fn apply(prepared: Prepared) -> Result<Applied> {
         replacements,
         created: identity.is_none(),
         relaxed,
+        before: preimage,
+        after: postimage,
     })
 }
 

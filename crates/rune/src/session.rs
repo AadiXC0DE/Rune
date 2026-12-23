@@ -4975,6 +4975,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         .with_offline(config.settings.offline)
         .with_allow_unsandboxed(config.settings.allow_unsandboxed)
         .with_environment(crate::provider_setup::command_environment(&config.settings))
+        .with_edit_checks()
         .with_cache_roots(crate::sandbox::cache_paths(&config.settings));
     context
         .additional_roots

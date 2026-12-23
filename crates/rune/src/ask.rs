@@ -2619,6 +2619,7 @@ pub fn run(
         .with_allow_unsandboxed(settings.allow_unsandboxed)
         .with_environment(crate::provider_setup::command_environment(settings))
         .with_network(settings.shell_network)
+        .with_edit_checks()
         .with_cache_roots(crate::sandbox::cache_paths(settings));
     context
         .additional_roots

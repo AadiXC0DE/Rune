@@ -1530,6 +1530,16 @@ resource limits, cancellation, a 30-second deadline, and bounded output. Optiona
 `max_bytes` lowers the host output budget; incomplete output has a truncation
 marker. Missing rustfmt returns an explicit checker startup error.
 
+`edit_file`, `write_file` and `apply_patch` check what they wrote and add one line to
+their result when a file has a syntax error it did not have before, with the line and
+the parser that found it. Nothing is added otherwise, nor for a file that already
+failed in the same way. `.json` and `.toml` are parsed by Rune, except `.json` files
+that take comments, such as `tsconfig.json`. `.py`, `.js`, `.mjs`, `.cjs` and `.rs`, and
+`.sh` outside Windows, are read by `python3`, `node`, `rustfmt` and `bash` when these are
+installed: from standard input, only parsed, outside the project folder, never a program
+from the project itself, and never downloaded. One call waits at most three seconds for
+its checks, and a parser that takes longer is not used again in that run.
+
 The shared agent turn loop spills tool output exceeding `max_tool_result_bytes`
 or the remaining `max_turn_result_bytes` into the live conversation's memory.
 The model receives a bounded preview with the retained byte count and handle,

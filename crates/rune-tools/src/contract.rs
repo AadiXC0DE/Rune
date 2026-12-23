@@ -268,6 +268,8 @@ pub struct ExecutionContext {
     /// closest to a missed edit. False when reading that file would need an
     /// approval the model has not been given.
     pub quote_files: bool,
+    /// Whether an edit's result says that a file no longer parses.
+    pub check_edits: bool,
     /// Whether the model can see an image a tool attaches to its result.
     pub accepts_images: bool,
     /// The newest output lines of a running command, for a host to show.
@@ -295,6 +297,7 @@ impl ExecutionContext {
             network: false,
             cache_roots: Vec::new(),
             quote_files: true,
+            check_edits: false,
             accepts_images: false,
             live_tail: None,
         }
@@ -311,6 +314,13 @@ impl ExecutionContext {
     #[must_use]
     pub const fn with_accepts_images(mut self, accepts: bool) -> Self {
         self.accepts_images = accepts;
+        self
+    }
+
+    /// Has the result of an edit say when a file it wrote no longer parses.
+    #[must_use]
+    pub const fn with_edit_checks(mut self) -> Self {
+        self.check_edits = true;
         self
     }
 
@@ -472,6 +482,7 @@ impl ExecutionContext {
             network: self.network,
             cache_roots: self.cache_roots.clone(),
             quote_files: self.quote_files,
+            check_edits: self.check_edits,
             accepts_images: self.accepts_images,
             live_tail: self.live_tail.clone(),
         }

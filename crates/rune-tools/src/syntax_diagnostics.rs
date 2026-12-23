@@ -1,5 +1,6 @@
 //! Rust syntax inspection through a bounded, supervised local rustfmt process.
 
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use rune_core::error::{ErrorCode, Result, RuneError};
@@ -138,10 +139,10 @@ impl Tool for SyntaxDiagnostics {
 /// An explicit empty configuration prevents project and user configuration
 /// discovery. A regular file also works on platforms whose null device cannot
 /// be canonicalized by rustfmt. The temporary file is removed on all exits.
-struct EmptyConfig(camino::Utf8PathBuf);
+pub(crate) struct EmptyConfig(pub(crate) camino::Utf8PathBuf);
 
 impl EmptyConfig {
-    fn create() -> Result<Self> {
+    pub(crate) fn create() -> Result<Self> {
         let path = std::env::temp_dir().join(format!(
             "rune-syntax-{}.toml",
             rune_core::id::SessionId::generate()
@@ -173,26 +174,54 @@ fn inspect(
     context: &ExecutionContext,
     timeout: Duration,
 ) -> Result<(Exit, Reading)> {
-    context.check_cancelled()?;
-    let started = Instant::now();
+    let environment = rustfmt_environment()?;
+    let workspace = context.workspace().as_std_path();
+    let (exit, _, stderr) =
+        supervise(argv, workspace, None, cap, &environment, context, timeout)
+            .map_err(|err| err.with_hint("install rustfmt and make it available on PATH"))?;
+    Ok((exit, stderr))
+}
+
+/// The environment rustfmt runs in.
+pub(crate) fn rustfmt_environment() -> Result<BTreeMap<String, String>> {
     let mut environment = checker_environment(minimal_environment())?;
     // A rustup proxy must use an installed checker, even when a workspace
     // requests another toolchain. Inspection must not download or install one.
     environment.insert("RUSTUP_AUTO_INSTALL".to_owned(), "0".to_owned());
-    let process = Process::start_argv(
-        argv,
-        Some(context.workspace().as_std_path()),
-        cap,
-        &environment,
-        Input::Closed,
-    )
-    .map_err(|err| {
-        RuneError::new(
-            ErrorCode::TransportFailure,
-            format!("Rust syntax checker could not start: {err}"),
-        )
-        .with_hint("install rustfmt and make it available on PATH")
-    })?;
+    Ok(environment)
+}
+
+/// Runs a checker in `directory`, over `input` when it reads standard input,
+/// and returns its exit with what it wrote to standard output and to standard
+/// error. Ends it with its children at the timeout and on cancellation.
+pub(crate) fn supervise(
+    argv: &[String],
+    directory: &std::path::Path,
+    input: Option<&str>,
+    cap: usize,
+    environment: &BTreeMap<String, String>,
+    context: &ExecutionContext,
+    timeout: Duration,
+) -> Result<(Exit, Reading, Reading)> {
+    context.check_cancelled()?;
+    let started = Instant::now();
+    let stdin = if input.is_some() {
+        Input::Piped
+    } else {
+        Input::Closed
+    };
+    let process =
+        Process::start_argv(argv, Some(directory), cap, environment, stdin).map_err(|err| {
+            RuneError::new(
+                ErrorCode::TransportFailure,
+                format!("the syntax checker could not start: {err}"),
+            )
+        })?;
+    if let Some(input) = input {
+        // One that stops reading has its answer, or none; its exit says which.
+        let _ = process.write(input.as_bytes(), timeout);
+        process.close_input();
+    }
     let exit = loop {
         context.check_cancelled()?;
         if let Some(exit) = process.exit() {
@@ -201,7 +230,7 @@ fn inspect(
         if started.elapsed() >= timeout {
             return Err(RuneError::new(
                 ErrorCode::LimitExceeded,
-                "Rust syntax checker exceeded its deadline",
+                "the syntax checker exceeded its deadline",
             ));
         }
         std::thread::sleep(POLL_INTERVAL);
@@ -209,14 +238,14 @@ fn inspect(
     process.drain_output(Duration::from_millis(250));
     context.check_cancelled()?;
     // Dropping a running Process ends its group on timeout and cancellation.
-    Ok((exit, process.stderr().since(0)))
+    Ok((exit, process.stdout().since(0), process.stderr().since(0)))
 }
 
 // Pin the proxy before entering the workspace. Neither rust-toolchain files nor
 // directory overrides may select an executable for this read-only tool.
 fn checker_environment(
-    mut environment: std::collections::BTreeMap<String, String>,
-) -> Result<std::collections::BTreeMap<String, String>> {
+    mut environment: BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>> {
     if environment
         .get("RUSTUP_TOOLCHAIN")
         .is_none_or(String::is_empty)
@@ -350,7 +379,7 @@ mod tests {
         let mut environment = minimal_environment();
         environment.remove("RUSTUP_TOOLCHAIN");
         environment.insert("RUSTUP_AUTO_INSTALL".to_owned(), "0".to_owned());
-        let run = |environment: &std::collections::BTreeMap<String, String>| {
+        let run = |environment: &BTreeMap<String, String>| {
             std::process::Command::new("rustfmt")
                 .arg("--version")
                 .current_dir(root)

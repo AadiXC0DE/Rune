@@ -78,6 +78,7 @@ impl Tool for WriteFile {
             mutation::detail(&applied)
         ));
         output.diff = diff;
+        crate::edit_check::add_note(&mut output, &[applied], context);
         Ok(output)
     }
 }

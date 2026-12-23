@@ -1098,10 +1098,11 @@ fn commit(staged: Staged, context: &ExecutionContext) -> Result<ToolOutput> {
         }
         rebuilt
     };
+    let mut written = Vec::with_capacity(writes.len());
     for prepared in writes {
-        let path = prepared.path().to_owned();
-        mutation::apply(prepared).map_err(|error| partial(error, &changed))?;
-        changed.push(display_path(context, &path));
+        let applied = mutation::apply(prepared).map_err(|error| partial(error, &changed))?;
+        changed.push(display_path(context, applied.path()));
+        written.push(applied);
     }
     for (path, hash) in &removals {
         mutation::remove(path, hash).map_err(|error| partial(error, &changed))?;
@@ -1115,6 +1116,7 @@ fn commit(staged: Staged, context: &ExecutionContext) -> Result<ToolOutput> {
         lines.join("\n")
     ));
     output.diff = (!previews.is_empty()).then(|| previews.join("\n\n"));
+    crate::edit_check::add_note(&mut output, &written, context);
     Ok(output)
 }
 

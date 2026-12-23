@@ -453,3 +453,27 @@ fn an_editor_session_keeps_inside_the_window_ollama_loaded() {
     assert!(frames.contains("1024-token window Ollama"), "{frames}");
     assert_eq!(server.lines(), ["POST /api/chat", "GET /api/ps"]);
 }
+
+#[test]
+fn an_edit_that_breaks_a_file_says_so_in_its_result() {
+    let provider = ScriptedProvider::start(vec![
+        Turn::call(
+            "w",
+            "write_file",
+            r#"{"path": "a.toml", "content": "a = 1\nb = \n"}"#,
+        ),
+        Turn::text("Done."),
+        Turn::text("Nothing to run."),
+    ]);
+    let root = tempfile::tempdir().expect("root");
+    let work = root.path().join("work");
+    std::fs::create_dir(&work).expect("workspace");
+    let mut editor = Editor::start(root.path(), &provider, "");
+    let session = editor.open(&work);
+    editor.prompt(3, &session);
+    let body = &provider.requests()[1].body;
+    assert!(
+        body.contains("`a.toml` has a syntax error since this edit: line 2: "),
+        "{body}"
+    );
+}
