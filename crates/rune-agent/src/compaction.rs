@@ -575,7 +575,11 @@ fn summarize(
         &mut |event| accounting.observe(event),
     );
     accounting.finish(host, response.as_ref().ok().map(|outcome| outcome.usage))?;
-    response.map_err(|err| {
+    let priced = response.map(|mut outcome| {
+        outcome.usage.priced_micros = host.step_cost(None, &request_plan.model, &outcome.usage);
+        outcome
+    });
+    priced.map_err(|err| {
         let message = if request_plan.model == host.model() {
             format!("compaction failed, nothing was changed: {err}")
         } else {
@@ -2521,6 +2525,7 @@ Copy file paths, symbols, commands, error messages and identifiers exactly. Leav
             step_results,
             record_child_usage,
             check_spending,
+            step_cost,
             pre_tool_outcome,
             post_tool_effect,
             retry_policy,

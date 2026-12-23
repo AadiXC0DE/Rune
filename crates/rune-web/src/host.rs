@@ -328,6 +328,7 @@ impl Host for Session {
         step_results,
         record_child_usage,
         check_spending,
+        step_cost,
         pre_tool_outcome,
         post_tool_effect,
         retry_policy,

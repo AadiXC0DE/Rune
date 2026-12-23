@@ -523,6 +523,7 @@ impl Host for RoundTripHost {
         step_results,
         record_child_usage,
         check_spending,
+        step_cost,
         pre_tool_outcome,
         post_tool_effect,
         tool_attachments,

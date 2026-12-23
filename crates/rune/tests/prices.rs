@@ -183,10 +183,7 @@ fn a_declared_price_wins_over_every_list() {
     let declared = Prices {
         input: 9_000_000,
         output: 9_000_000,
-        cache_read: None,
-        cache_write: None,
-        off_peak: None,
-        schedule: None,
+        ..Prices::default()
     };
     assert_eq!(result["cost_usd"], cost(&result["usage"], declared));
 }
@@ -262,10 +259,7 @@ fn earlier_requests_are_priced_once_the_list_arrives() {
     let listed = Prices {
         input: 1_000_000,
         output: 2_000_000,
-        cache_read: None,
-        cache_write: None,
-        off_peak: None,
-        schedule: None,
+        ..Prices::default()
     };
     assert_eq!(total, cost(&usage["tokens"], listed));
 

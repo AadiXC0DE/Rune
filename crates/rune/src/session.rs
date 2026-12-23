@@ -1021,9 +1021,14 @@ impl Host for SessionHost {
         self.permission_settings.experiments.test_guard
     }
 
-    fn step_cost(&self, usage: &rune_net::stream::Usage) -> Option<u64> {
-        self.prices
-            .cost_now(self.provider_name(), &self.model(), usage)
+    fn step_cost(
+        &self,
+        provider: Option<&str>,
+        model: &str,
+        usage: &rune_net::stream::Usage,
+    ) -> Option<u64> {
+        let provider = provider.unwrap_or_else(|| self.provider_name());
+        self.prices.cost_now(provider, model, usage)
     }
 
     fn conversation(&self) -> Option<String> {
@@ -1226,7 +1231,7 @@ impl Host for SessionHost {
     /// What a child may still spend counts the turn that started it, which is
     /// priced only once it ends.
     fn check_spending(&self) -> Result<()> {
-        let running = self.step_cost(&self.main_usage.pending());
+        let running = self.step_cost(None, &self.model(), &self.main_usage.pending());
         self.check_spend_with(running.unwrap_or_default())
     }
 

@@ -125,9 +125,21 @@ fn entry_of(entry: &Value) -> Option<Value> {
         .iter()
         .filter(|input| *input == "image")
         .collect::<Vec<_>>();
+    let priced = ["input", "output", "cache_read", "cache_write"];
+    let mut kept = numbers(cost, &priced);
+    // A long prompt costs more at some models.
+    let tiers: Vec<Value> = cost["tiers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|tier| numbers(tier, &[&priced[..], &["tier"]].concat()))
+        .collect();
+    if !tiers.is_empty() {
+        kept["tiers"] = Value::Array(tiers);
+    }
     Some(json!({
         "limit": numbers(limit, &["context", "output"]),
-        "cost": numbers(cost, &["input", "output", "cache_read", "cache_write"]),
+        "cost": kept,
         "modalities": { "input": images },
         "tool_call": true,
     }))
@@ -155,7 +167,10 @@ mod tests {
                     "tool_call": true,
                     "modalities": { "input": ["text", "image", "pdf"] },
                     "limit": { "context": 1000, "input": 900, "output": 100 },
-                    "cost": { "input": 0.5, "output": 2, "tiers": [] },
+                    "cost": { "input": 0.5, "output": 2, "tiers": [
+                        { "input": 1, "output": 3, "note": "left out",
+                          "tier": { "type": "context", "size": 700 } }
+                    ] },
                 });
             }
             catalog[key]["models"]["another"] = json!({ "name": "left out" });
@@ -175,7 +190,10 @@ mod tests {
             .expect("listed");
         assert_eq!(model.context, Some(1000));
         assert_eq!(model.vision, Some(true));
-        assert_eq!(model.prices.map(|prices| prices.input), Some(500_000));
+        let prices = model.prices.expect("prices");
+        assert_eq!(prices.input, 500_000);
+        let long = prices.tiers[0].expect("a tier");
+        assert_eq!((long.over, long.input), (700, 1_000_000));
     }
 
     #[test]

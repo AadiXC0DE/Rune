@@ -1661,6 +1661,7 @@ impl rune_agent::turn::Host for SdkHost<'_> {
         step_results,
         record_child_usage,
         check_spending,
+        step_cost,
         retry_policy,
         accepts_images,
         provider_head_timeout_ms,

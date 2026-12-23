@@ -56,9 +56,14 @@ impl Models for ConfiguredModels {
         }
     }
 
+    fn cost(&self, provider: Option<&str>, model: &str, usage: &Usage) -> Option<u64> {
+        let provider = provider.unwrap_or_else(|| self.settings.provider.as_str());
+        self.prices.cost_now(provider, model, usage)
+    }
+
     fn charge(&self, spent: &mut Tally, provider: Option<&str>, model: &str, usage: &Usage) {
         let provider = provider.unwrap_or_else(|| self.settings.provider.as_str());
-        let cost = self.prices.cost_now(provider, model, usage);
+        let cost = self.cost(Some(provider), model, usage);
         spent.add(provider, model, usage, cost);
     }
 

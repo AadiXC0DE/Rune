@@ -545,11 +545,12 @@ pub trait Host {
         false
     }
 
-    /// The cost of `usage` in millionths of a dollar, when the model's prices
-    /// are known.
-    fn step_cost(&self, _usage: &Usage) -> Option<u64> {
-        None
-    }
+    /// The cost in millionths of a dollar of one request that just ended, when
+    /// the prices of its model are known. Asked for each response, because a
+    /// long prompt has other prices than a short one, and kept on its usage.
+    /// `provider` names the one that served it when that is another than the one
+    /// in use.
+    fn step_cost(&self, provider: Option<&str>, model: &str, usage: &Usage) -> Option<u64>;
 
     /// Returns what to append to this step's last tool result. Called once per step after
     /// every result is final.
@@ -1923,7 +1924,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                 step: steps,
                 context: last_request.input_tokens,
                 usage,
-                cost: host.step_cost(&usage),
+                cost: usage.billed_micros.or(usage.priced_micros),
                 elapsed: started.elapsed(),
             }));
         }
@@ -2387,7 +2388,8 @@ fn stream_with_retry(
         };
         accounting.finish(host, response.as_ref().ok().map(|outcome| outcome.usage))?;
         match response {
-            Ok(outcome) => {
+            Ok(mut outcome) => {
+                outcome.usage.priced_micros = host.step_cost(None, &plan.model, &outcome.usage);
                 if attempt > 1 {
                     host.emit(Event::ProviderRetryFinished { step });
                 }

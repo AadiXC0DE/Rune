@@ -706,6 +706,11 @@ prices = { input = 280000, output = 420000 }
 
 `cache_read` and `cache_write` are optional and default to the input price.
 
+Some models charge more for a request once its prompt, cached parts included, is over
+a size, and then for all of it. Where the catalog lists such prices, each request is
+priced by its own size: a turn of several short requests is never charged as a long
+one. A price you declare holds for prompts of every size.
+
 `rune ask --timeout SECONDS` and `rune ask --max-cost USD` bound a run. Reaching
 either stops it with the steps, usage and answer so far, and an error naming the
 limit; `--max-cost` checks the spend before each request, so the request that

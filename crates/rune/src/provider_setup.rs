@@ -874,8 +874,7 @@ pub fn prices_of(
             output: declared.output,
             cache_read: declared.cache_read,
             cache_write: declared.cache_write,
-            off_peak: None,
-            schedule: None,
+            ..rune_net::models_dev::Prices::default()
         });
     }
     published(settings, paths, model)?.0.prices

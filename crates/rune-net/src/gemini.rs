@@ -461,7 +461,7 @@ impl StreamReducer for Reducer {
                 cache_read_tokens: count("cachedContentTokenCount"),
                 cache_write_tokens: None,
                 reasoning_tokens: count("thoughtsTokenCount"),
-                billed_micros: None,
+                ..Usage::default()
             };
             self.usage = self.usage.merge_max(usage);
             out.push(ProviderEvent::Usage(usage));

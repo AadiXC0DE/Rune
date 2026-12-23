@@ -952,10 +952,7 @@ mod tests {
         known.models[0].prices = Some(rune_net::models_dev::Prices {
             input: 3_000_000,
             output: 280_000,
-            cache_read: None,
-            cache_write: None,
-            off_peak: None,
-            schedule: None,
+            ..rune_net::models_dev::Prices::default()
         });
         let all = models(vec![known], &[], "b");
         let text = |id: &str, width: usize| {

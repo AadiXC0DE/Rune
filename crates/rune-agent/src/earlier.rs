@@ -187,6 +187,10 @@ impl Host for Reader<'_> {
     fn compaction_abandoned(&self, usage: &Usage, _by: Option<&Earlier>) {
         self.host.compaction_abandoned(usage, Some(self.earlier));
     }
+    fn step_cost(&self, _provider: Option<&str>, model: &str, usage: &Usage) -> Option<u64> {
+        self.host
+            .step_cost(self.earlier.provider.as_deref(), model, usage)
+    }
     fn journal(&self, entry: &crate::turn::JournalEntry) {
         self.host.journal(entry);
     }

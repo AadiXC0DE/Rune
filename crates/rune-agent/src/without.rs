@@ -142,6 +142,11 @@ macro_rules! host_without {
             Ok(())
         }
     };
+    (@ step_cost) => {
+        fn step_cost(&self, _provider: Option<&str>, _model: &str, _usage: &$crate::without::Usage) -> Option<u64> {
+            None
+        }
+    };
     (@ pre_tool_outcome) => {
         fn pre_tool_outcome(&self, _call: &$crate::turn::PreparedCall) -> $crate::without::Result<$crate::turn::PreToolOutcome> {
             Ok($crate::turn::PreToolOutcome::Allow)

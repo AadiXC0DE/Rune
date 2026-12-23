@@ -655,6 +655,14 @@ impl Host for ChildHost<'_> {
     ) {
         self.count(usage);
     }
+    fn step_cost(
+        &self,
+        provider: Option<&str>,
+        model: &str,
+        usage: &rune_net::stream::Usage,
+    ) -> Option<u64> {
+        self.parent.step_cost(provider, model, usage)
+    }
     fn model(&self) -> String {
         self.model.clone()
     }
@@ -921,6 +929,7 @@ mod tests {
             step_results,
             record_child_usage,
             check_spending,
+            step_cost,
             pre_tool_outcome,
             post_tool_effect,
             retry_policy,

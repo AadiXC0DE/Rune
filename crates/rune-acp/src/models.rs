@@ -38,6 +38,13 @@ pub trait Models: Send + Sync {
     /// Describes a model of the configured provider. Never reaches the network.
     fn profile(&self, model: &str) -> ModelProfile;
 
+    /// Returns what a request that just ended cost, in millionths of a dollar,
+    /// when its price is known. `provider` is as in [`Models::charge`]. Never
+    /// reaches the network.
+    fn cost(&self, _provider: Option<&str>, _model: &str, _usage: &Usage) -> Option<u64> {
+        None
+    }
+
     /// Adds a finished request to what a session has cost. One nobody can price
     /// yet is kept there, to be priced later. `provider` names the one that served
     /// it when that is another than the one in use. Never reaches the network.

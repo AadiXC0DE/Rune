@@ -2625,6 +2625,10 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
         self.count_summary(usage, by);
     }
 
+    fn step_cost(&self, provider: Option<&str>, model: &str, usage: &Usage) -> Option<u64> {
+        self.setup.models.as_ref()?.cost(provider, model, usage)
+    }
+
     fn check_spending(&self) -> Result<()> {
         let limits = &self.setup.limits;
         let limit = limits.get(LimitName::SessionSpendCents).value();

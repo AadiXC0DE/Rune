@@ -212,6 +212,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - In `auto` mode the safety reviewer sees what you wrote in the last few turns as well, as
   background and not as permission. It held ordinary steps such as running a test when the
   latest message was about something else, or only said to go on.
+- Some models charge more once a prompt passes a size, five times as much over 100,000
+  tokens for one of them. Rune showed the ordinary price, and `--max-cost` and
+  `session_spend_cents` stopped late. Each request is now priced by its own size, in
+  every place a cost is shown or held to a limit. What was recorded before stays as it is.
 - After `/new`, `/resume` or a rewind, `/undo` could take back what the conversation
   before it had changed as well. Each conversation now undoes its own turns only.
 - Rewinding with the files works for a message whose turn changed no file, too.

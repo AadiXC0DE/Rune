@@ -9,7 +9,7 @@ use rune_core::config::Settings;
 use rune_core::paths::Paths;
 use rune_net::models_dev::Prices;
 use rune_net::stream::Usage;
-use rune_session::usage::UsageRecord;
+use rune_session::usage::{HelperKind, UsageRecord};
 
 /// What each model costs at the provider that serves it.
 ///
@@ -91,7 +91,9 @@ pub fn price_records(records: &mut [UsageRecord], settings: &Settings, paths: &P
             cache_read_tokens: record.cache_read_tokens,
             cache_write_tokens: record.cache_write_tokens,
             reasoning_tokens: record.reasoning_tokens,
-            billed_micros: None,
+            // Of a summary, two requests can be counted as one.
+            summed: record.request_count != 1 || record.helper == HelperKind::Compaction,
+            ..Usage::default()
         };
         let at = Timestamp::from_millisecond(record.created_at_ms).unwrap_or_default();
         record.total_cost = book

@@ -1035,7 +1035,7 @@ fn parse_usage(value: &serde_json::Value) -> Usage {
         cache_read_tokens,
         cache_write_tokens,
         reasoning_tokens: None,
-        billed_micros: None,
+        ..Usage::default()
     }
 }
 

@@ -1779,9 +1779,9 @@ impl Host for AskHost<'_> {
         *count = count.saturating_add(1);
     }
 
-    fn step_cost(&self, usage: &Usage) -> Option<u64> {
-        self.prices
-            .cost_now(self.settings.provider.as_str(), &self.settings.model, usage)
+    fn step_cost(&self, provider: Option<&str>, model: &str, usage: &Usage) -> Option<u64> {
+        let provider = provider.unwrap_or_else(|| self.settings.provider.as_str());
+        self.prices.cost_now(provider, model, usage)
     }
 
     fn conversation(&self) -> Option<String> {
@@ -1884,8 +1884,9 @@ impl Host for AskHost<'_> {
                     step,
                     finish: outcome.finish.map_or("stop", FinishReason::as_str),
                     usage: StepUsage::from(&outcome.usage),
-                    cost_usd: self
-                        .step_cost(&outcome.usage)
+                    cost_usd: outcome
+                        .usage
+                        .priced_micros
                         .map(rune_net::models_dev::dollars),
                     ts: jsonl_timestamp(),
                 },
