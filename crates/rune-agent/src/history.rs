@@ -391,6 +391,16 @@ impl History {
         self.result_store_mut().attach_directory(directory)
     }
 
+    /// Gives a copied session the results its original keeps under `from`.
+    /// See [`rune_tools::result_store::share_directory`].
+    ///
+    /// # Errors
+    ///
+    /// Fails when the list of them cannot be read or written.
+    pub fn share_result_directory(from: &camino::Utf8Path, to: &camino::Utf8Path) -> Result<()> {
+        rune_tools::result_store::share_directory(from, to)
+    }
+
     pub(crate) fn shared_result_store(&self) -> Arc<Store> {
         Arc::clone(&self.result_store)
     }

@@ -491,6 +491,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - `/export` and `/copy all` hold the whole conversation after a compaction. Everything before
   it was missing, and the summary and notes of Rune stood under `You`, as if you had written
   them.
+- After `/rewind` or `/fork`, and in a session made with `rune session fork`, the model can
+  still read the rest of a long output. It was told that there is none and ran the command
+  again.
 
 #### Connecting
 

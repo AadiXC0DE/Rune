@@ -10,7 +10,9 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use rune_testkit::routes::{Reply, RouteServer};
 use rune_testkit::scripted::{ScriptedProvider, Turn};
+use serde_json::json;
 
 /// A git repository, and the folders an isolated run keeps its state in.
 struct Fixture {
@@ -40,6 +42,18 @@ impl Fixture {
     /// messages of its last request.
     fn run(&self, turns: Vec<Turn>, lines: &[&str]) -> (String, String) {
         let provider = ScriptedProvider::start(turns);
+        let stdout = self.session(&provider.base_url(), &[], lines);
+        let last = provider
+            .requests()
+            .last()
+            .map(|request| request.body.clone())
+            .unwrap_or_default();
+        (stdout, last)
+    }
+
+    /// Runs a session with a provider of the test's own and returns what it
+    /// printed.
+    fn session(&self, provider: &str, arguments: &[&str], lines: &[&str]) -> String {
         let root = self.root.path();
         let mut child = Command::new(env!("CARGO_BIN_EXE_rune"))
             .isolated_env()
@@ -49,11 +63,12 @@ impl Fixture {
             .env("XDG_CONFIG_HOME", root.join("config"))
             .env("XDG_DATA_HOME", root.join("data"))
             .env("RUNE_PROVIDER", "chat_completions")
-            .env("RUNE_BASE_URL", provider.base_url())
+            .env("RUNE_BASE_URL", provider)
             .env("RUNE_MODEL", "fixture-model")
             .env("OPENAI_API_KEY", "fixture-key")
             .current_dir(root.join("work"))
             .args(["--accessible", "--permission-mode", "full-access"])
+            .args(arguments)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -69,12 +84,118 @@ impl Fixture {
             "{stdout}\n{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let last = provider
-            .requests()
-            .last()
-            .map(|request| request.body.clone())
-            .unwrap_or_default();
-        (stdout, last)
+        stdout
+    }
+
+    /// A command of this Rune over the saved sessions.
+    fn saved(&self, arguments: &[&str]) -> std::process::Output {
+        let root = self.root.path();
+        Command::new(env!("CARGO_BIN_EXE_rune"))
+            .isolated_env()
+            .env("HOME", root)
+            .env("RUNE_HOME", root.join("state"))
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("XDG_DATA_HOME", root.join("data"))
+            .current_dir(root.join("work"))
+            .args(arguments)
+            .output()
+            .expect("CLI")
+    }
+}
+
+/// Shows the model only the ends of an output of 20 KB.
+const SMALL_RESULTS: [&str; 2] = ["--limit", "max_turn_result_bytes=4096"];
+
+/// A model that prints a file when told `print <file>`, and reads the middle of
+/// the n-th output, from 0, it was shown a part of when told `read <n>`.
+fn reader() -> RouteServer {
+    RouteServer::start(|asked| {
+        let messages = asked.json()["messages"].clone();
+        let last = messages.as_array().and_then(|all| all.last()).cloned();
+        let last = last.unwrap_or_default();
+        let said = last["content"].as_str().unwrap_or_default();
+        let call = |name: &str, arguments: &serde_json::Value| {
+            Reply::events(&[
+                json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+                    "index":0,"id":format!("call-{}", asked.body.len()),"type":"function",
+                    "function":{"name":name,"arguments":arguments.to_string()}
+                }]}}]}),
+                json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+            ])
+        };
+        if last["role"] == "user"
+            && let Some((_, file)) = said.split_once("print ")
+        {
+            let file = file.split_whitespace().next().unwrap_or_default();
+            return call(
+                "shell",
+                &json!({"action": "run", "command": format!("cat {file}")}),
+            );
+        }
+        if last["role"] == "user"
+            && let Some((_, which)) = said.split_once("read ")
+        {
+            let which: usize = which[..1].parse().expect("a number");
+            let mut handles: Vec<&str> = Vec::new();
+            for part in asked.body.split("handle ").skip(1) {
+                if let Some(handle) = part.get(..31).filter(|it| it.starts_with("result-"))
+                    && !handles.contains(&handle)
+                {
+                    handles.push(handle);
+                }
+            }
+            return call(
+                "read_tool_result",
+                &json!({"handle": handles[which], "offset": 9_900, "length": 400}),
+            );
+        }
+        Reply::chat(&["Seen."], &json!({}))
+    })
+}
+
+/// What the last call of the last request came back with.
+fn last_result(provider: &RouteServer) -> String {
+    let asked = provider.asked();
+    let body = asked.last().expect("a request").json();
+    let messages = body["messages"].as_array().expect("messages");
+    let result = messages.iter().rev().find(|one| one["role"] == "tool");
+    result.expect("a result")["content"].to_string()
+}
+
+#[test]
+fn an_output_can_still_be_read_after_a_rewind() {
+    let fixture = Fixture::new();
+    let text = format!("{}MIDDLE{}", "a".repeat(10_000), "b".repeat(10_000));
+    std::fs::write(fixture.file("big.txt"), text).expect("file");
+    let provider = reader();
+    let lines = ["print big.txt", "talk", "/rewind 1", "read 0"];
+    let stdout = fixture.session(&provider.address(), &SMALL_RESULTS, &lines);
+    let result = last_result(&provider);
+    assert!(result.contains("MIDDLE"), "{result}\n{stdout}");
+}
+
+#[test]
+fn a_fork_keeps_the_outputs_when_the_session_it_came_from_is_removed() {
+    let fixture = Fixture::new();
+    for (name, middle) in [("one.txt", "FIRST"), ("two.txt", "SECOND")] {
+        let text = format!("{}{middle}{}", "a".repeat(10_000), "b".repeat(10_000));
+        std::fs::write(fixture.file(name), text).expect("file");
+    }
+    let provider = reader();
+    let lines = ["print one.txt", "/fork", "print two.txt"];
+    let stdout = fixture.session(&provider.address(), &SMALL_RESULTS, &lines);
+    let names = stdout.split_once("forked into session ").expect("forked").1;
+    let (fork, rest) = names.split_once("; session ").expect("both named");
+    let source = rest.split_whitespace().next().expect("a name");
+
+    // Each session drops what is its own, and the other keeps all of it.
+    let removed = fixture.saved(&["session", "delete", source]);
+    assert!(removed.status.success(), "{removed:?}");
+    for (which, middle) in [("read 0", "FIRST"), ("read 1", "SECOND")] {
+        let arguments = [&SMALL_RESULTS[..], &["--resume", fork]].concat();
+        let stdout = fixture.session(&provider.address(), &arguments, &[which]);
+        let result = last_result(&provider);
+        assert!(result.contains(middle), "{result}\n{stdout}");
     }
 }
 

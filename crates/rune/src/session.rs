@@ -6078,6 +6078,12 @@ fn converse(live: Live) -> Result<Ended> {
                                     true,
                                 );
                                 host.follow_session(&config.paths, &id, true);
+                                if let Some(notice) =
+                                    attach_results(&mut history, &config.paths, &id)
+                                {
+                                    note(format!("{notice}\n"));
+                                }
+                                *lock_value(&host.results) = Some(history.result_store().clone());
                                 note(format!(
                                     "forked into session {id}; session {source} is unchanged"
                                 ));
@@ -10028,7 +10034,7 @@ pub(crate) fn attach_results(
     id: &SessionId,
 ) -> Option<String> {
     history
-        .attach_result_directory(paths.session_dir(id).join("results"))
+        .attach_result_directory(paths.session_dir(id).join(rune_session::fork::RESULTS_DIR))
         .err()
         .map(|err| format!("stored tool results will not survive a restart: {err}"))
 }

@@ -1773,9 +1773,10 @@ never rewritten. Boundaries that leave any tool call unanswered are refused,
 including partial result groups; choose the final result of the group or a later
 event. Calls that a killed run left without a result count as interrupted and can be
 passed. Child sessions cannot be forked. An unfinished assistant answer retains
-the usual interrupted replay behavior. Forking copies journal history
-and the instructions its requests open with, without changing workspace files or
-copying undo journals, manual compaction archives, or global usage ledger entries.
+the usual interrupted replay behavior. Forking copies journal history,
+the instructions its requests open with and the outputs `read_tool_result` reads, without
+changing workspace files or copying undo journals, manual compaction archives, or global
+usage ledger entries.
 
 ### Objectives, plans and approvals
 
@@ -2078,8 +2079,10 @@ tool cap, and the turn's remaining result budget, including JSON escaping and
 metadata. An insufficient budget returns a bounded tool error; start a new turn
 to replenish the turn budget. Offsets must be UTF-8 character boundaries.
 Embedding callers can also use `History::result_store()` and `Store::read`.
-Retention lasts across live turns and compaction, but is not saved or restored
-with transcripts.
+Retention lasts across live turns and compaction. A saved session finds its results again
+when it is resumed, and so does one made from it with `/fork`, `/rewind` or `rune session
+fork`: both use the same files where the file system allows it, and removing one session
+leaves the other its own.
 A saved session's store keeps up to 64 MiB on disk and about 8 MiB of it in
 memory, reading older results back from their files; a run that saves nothing
 keeps up to 16 MiB, all in memory. Past that the oldest results are dropped,

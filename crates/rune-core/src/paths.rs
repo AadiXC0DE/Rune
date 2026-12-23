@@ -794,8 +794,22 @@ impl Drop for PrivateStagingFile {
     }
 }
 
+/// Reads a private file that may have more than one name. Only for a file the
+/// sessions of one user share on purpose, in directories only they can enter.
+pub fn read_private_shared(path: &Utf8Path, max_bytes: u64) -> Result<Option<String>> {
+    read_regular(path, max_bytes, verify_mode_bits)
+}
+
 /// Reads a file after verifying it is a regular, single-linked, private file.
 pub fn read_private(path: &Utf8Path, max_bytes: u64) -> Result<Option<String>> {
+    read_regular(path, max_bytes, verify_mode)
+}
+
+fn read_regular(
+    path: &Utf8Path,
+    max_bytes: u64,
+    verify: fn(&Utf8Path, &std::fs::Metadata, u32) -> Result<()>,
+) -> Result<Option<String>> {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -815,7 +829,7 @@ pub fn read_private(path: &Utf8Path, max_bytes: u64) -> Result<Option<String>> {
             format!("`{path}` exists and is not a regular file"),
         ));
     }
-    verify_mode(path, &meta, FILE_MODE)?;
+    verify(path, &meta, FILE_MODE)?;
 
     if meta.len() > max_bytes {
         return Err(RuneError::too_large(
@@ -828,19 +842,12 @@ pub fn read_private(path: &Utf8Path, max_bytes: u64) -> Result<Option<String>> {
     Ok(Some(std::fs::read_to_string(path)?))
 }
 
-/// Verifies that a path's mode has no group or other bits set.
+/// Verifies that a file has one name and no group or other bits set.
 #[cfg(unix)]
 fn verify_mode(path: &Utf8Path, meta: &std::fs::Metadata, expected: u32) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
 
-    let mode = meta.mode() & 0o777;
-    if mode & !expected != 0 {
-        return Err(RuneError::new(
-            ErrorCode::UnsafePath,
-            format!("`{path}` has mode {mode:o}, expected {expected:o} or narrower"),
-        )
-        .with_hint(format!("run `chmod {expected:o} {path}`")));
-    }
+    verify_mode_bits(path, meta, expected)?;
     if meta.nlink() != 1 {
         return Err(RuneError::new(
             ErrorCode::UnsafePath,
@@ -851,9 +858,31 @@ fn verify_mode(path: &Utf8Path, meta: &std::fs::Metadata, expected: u32) -> Resu
     Ok(())
 }
 
+/// Verifies that a path's mode has no group or other bits set.
+#[cfg(unix)]
+fn verify_mode_bits(path: &Utf8Path, meta: &std::fs::Metadata, expected: u32) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let mode = meta.mode() & 0o777;
+    if mode & !expected != 0 {
+        return Err(RuneError::new(
+            ErrorCode::UnsafePath,
+            format!("`{path}` has mode {mode:o}, expected {expected:o} or narrower"),
+        )
+        .with_hint(format!("run `chmod {expected:o} {path}`")));
+    }
+    Ok(())
+}
+
 /// Verifies permissions on platforms without POSIX modes.
 #[cfg(not(unix))]
 fn verify_mode(_path: &Utf8Path, _meta: &std::fs::Metadata, _expected: u32) -> Result<()> {
+    Ok(())
+}
+
+/// As [`verify_mode`].
+#[cfg(not(unix))]
+fn verify_mode_bits(_path: &Utf8Path, _meta: &std::fs::Metadata, _expected: u32) -> Result<()> {
     Ok(())
 }
 
