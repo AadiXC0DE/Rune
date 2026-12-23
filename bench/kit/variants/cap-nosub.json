@@ -1,0 +1,13 @@
+{
+  "description": "Keep 8 KiB of each output, and offer no subagents.",
+  "env": {
+    "RUNE_EXPERIMENT": "output_cap=on"
+  },
+  "flags": [
+    "--agent",
+    "nosub"
+  ],
+  "files": {
+    ".config/rune/agents/nosub.md": "---\ndescription: every tool but subagents\ntools: [glob_files, grep_files, read_file, read_tool_result, git_diff, write_file, edit_file, rename_file, shell, update_plan, web_fetch, web_search]\n---\n"
+  }
+}
