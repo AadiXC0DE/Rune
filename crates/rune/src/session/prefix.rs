@@ -9,12 +9,11 @@ use std::sync::Mutex;
 
 use camino::Utf8PathBuf;
 use rune_agent::turn::Host;
-use rune_context::prompt;
 use rune_core::id::SessionId;
 use rune_core::paths::Paths;
 
 use super::{SessionHost, lock_value, tool_names};
-use crate::context_watch;
+use crate::live_prompt::{Opening, Place, Writes};
 
 /// What every request begins with, and what is still to be told.
 #[derive(Default)]
@@ -22,20 +21,13 @@ pub(super) struct Prefix {
     /// The cache routing key of every request of this session, taken from
     /// the first request's prefix.
     pub(super) cache_key: Mutex<Option<String>>,
-    /// Base instructions, rebuilt only at a checkpoint or on `/reload`.
-    pub(super) instructions: Mutex<String>,
-    /// Leading bytes of the instructions that are the same in every workspace.
-    pub(super) stable_len: std::sync::atomic::AtomicUsize,
+    /// The instructions with the repository map, rebuilt only at a checkpoint or
+    /// on `/reload`, and what they were built from.
+    pub(super) opening: Opening,
     /// The objective written into the instructions, fixed with them.
     pub(super) objective: Mutex<FrozenObjective>,
     /// Changes the model has not been told about yet, in the order they happened.
     pub(super) updates: Mutex<Vec<PendingUpdate>>,
-    /// What the instructions were built from, to notice when it changes.
-    pub(super) watched: Mutex<context_watch::Watched>,
-    /// Bytes of each instruction section, for the context breakdown.
-    pub(super) sizes: Mutex<rune_agent::tokens::InstructionSizes>,
-    /// The instructions with the repository map, fixed until compaction.
-    pub(super) mapped: prompt::MappedInstructions,
     /// The profile text written into the instructions, fixed with them: a
     /// profile chosen later reaches the model as an update, and is written
     /// here at the next rebuild.
@@ -44,17 +36,9 @@ pub(super) struct Prefix {
 
 impl Prefix {
     /// Begins with `opening`, and with the text of the profile chosen at the start.
-    pub(super) fn new(
-        opening: Opening,
-        sizes: rune_agent::tokens::InstructionSizes,
-        agent: Option<String>,
-    ) -> Self {
+    pub(super) fn new(opening: Opening, agent: Option<String>) -> Self {
         Self {
-            instructions: Mutex::new(opening.instructions),
-            stable_len: std::sync::atomic::AtomicUsize::new(opening.stable_len),
-            watched: Mutex::new(opening.watched),
-            sizes: Mutex::new(sizes),
-            mapped: opening.mapped,
+            opening,
             agent: Mutex::new(agent),
             ..Self::default()
         }
@@ -62,6 +46,16 @@ impl Prefix {
 }
 
 impl SessionHost {
+    /// Where the instructions are read from.
+    pub(super) fn place(&self) -> Place<'_> {
+        Place {
+            workspace: self.context.workspace(),
+            limits: &self.limits,
+            experiments: self.permission_settings.experiments,
+            reads_files: self.permission_settings.context,
+        }
+    }
+
     /// Queues a line telling the model about a change.
     pub(super) fn queue_update(&self, line: String) {
         queue(&self.prefix.updates, PendingUpdate::other(line));
@@ -78,7 +72,7 @@ impl SessionHost {
     /// Queues a line for each instruction file that changed on disk.
     pub(super) fn watch_instruction_files(&self) {
         let workspace = self.context.workspace().to_owned();
-        for (path, line) in lock_value(&self.prefix.watched).file_changes(&workspace) {
+        for (path, line) in self.prefix.opening.watched().file_changes(&workspace) {
             queue(&self.prefix.updates, PendingUpdate::file(path, line));
         }
     }
@@ -90,7 +84,7 @@ impl SessionHost {
             return;
         };
         let workspace = self.context.workspace().to_owned();
-        let mut watched = lock_value(&self.prefix.watched);
+        let mut watched = self.prefix.opening.watched();
         for line in watched.skill_changes(&workspace, &paths.config_root) {
             queue(&self.prefix.updates, PendingUpdate::skill(line));
         }
@@ -107,38 +101,22 @@ impl SessionHost {
     /// Re-derives the instructions, the map and the objective from what is
     /// on disk now, and drops queued news they already carry.
     pub(super) fn rebuild_prefix(&self) {
-        self.prefix.mapped.refresh();
         *lock_value(&self.prefix.objective) = FrozenObjective::Unread;
         *lock_value(&self.prefix.agent) = lock_value(&self.agent)
             .as_ref()
             .and_then(crate::agent_profiles::instructions_block);
         let Some(paths) = &self.usage_paths else {
+            self.prefix.opening.map_again();
             return;
         };
-        let workspace = self.context.workspace().to_owned();
-        let refusals = crate::permissions::refusals(&self.permission_settings);
-        let base = prompt::base_prompt_with(
-            &workspace,
-            &paths.config_root,
-            &self.limits,
-            &prompt::PromptOptions {
-                variant: self.permission_settings.experiments.prompt,
+        self.prefix.opening.write(
+            self.place(),
+            &Writes {
+                config_root: &paths.config_root,
+                refusals: crate::permissions::refusals(&self.permission_settings).as_deref(),
                 tools: &tool_names(&self.tools),
-                overlay: Some(self.overlay_id()),
-                overlay_switch: self.permission_settings.experiments.overlay,
-                without_instruction_files: !self.permission_settings.context,
-                refusals: refusals.as_deref(),
+                overlay: self.overlay_id(),
             },
-        );
-        *lock_value(&self.prefix.sizes) = crate::ask::instruction_sizes(&base);
-        *lock_value(&self.prefix.instructions) = base.instructions;
-        self.prefix
-            .stable_len
-            .store(base.stable_len, std::sync::atomic::Ordering::Relaxed);
-        *lock_value(&self.prefix.watched) = context_watch::Watched::of(
-            &workspace,
-            &paths.config_root,
-            self.permission_settings.context,
         );
         lock_value(&self.prefix.updates)
             .retain(|update| matches!(update.kind, UpdateKind::Other | UpdateKind::Files));
@@ -169,18 +147,7 @@ impl SessionHost {
         *lock_value(&self.prefix.agent) = lock_value(&self.agent)
             .as_ref()
             .and_then(crate::agent_profiles::instructions_block);
-        self.prefix
-            .mapped
-            .go_back(format!("{}{}", saved.instructions, saved.map));
-        *lock_value(&self.prefix.watched) = context_watch::Watched::seeded(
-            &saved.instruction_files,
-            saved.skills,
-            saved.test_command,
-        );
-        self.prefix
-            .stable_len
-            .store(saved.stable_len, std::sync::atomic::Ordering::Relaxed);
-        *lock_value(&self.prefix.instructions) = saved.instructions;
+        self.prefix.opening.go_on_with(saved);
     }
 
     /// Saves the prefix this session's requests open with, so a resume with
@@ -190,29 +157,12 @@ impl SessionHost {
             return;
         };
         let id = lock_value(recorder).id();
-        let base = lock_value(&self.prefix.instructions).clone();
-        let mapped = self.prefix.mapped.get(
-            &base,
-            self.context.workspace(),
-            &crate::ask::map_limits(&self.limits, self.permission_settings.experiments),
+        let prefix = self.prefix.opening.saved(
+            self.place(),
+            self.permission_settings.provider.as_str(),
+            &self.model(),
+            self.tools.clone(),
         );
-        let map = mapped.get(base.len()..).unwrap_or_default().to_owned();
-        let prefix = {
-            let watched = lock_value(&self.prefix.watched);
-            crate::session_prefix::SavedPrefix::new(
-                self.permission_settings.provider.as_str(),
-                &self.model(),
-                base,
-                self.prefix
-                    .stable_len
-                    .load(std::sync::atomic::Ordering::Relaxed),
-                map,
-                self.tools.clone(),
-                watched.file_records(),
-                watched.skill_names(),
-                watched.test_command(),
-            )
-        };
         if let Err(err) = crate::session_prefix::save(paths, &id, &prefix) {
             self.draw_notice(&format!("the session prefix was not saved: {err}"));
         }
@@ -227,14 +177,6 @@ pub(super) enum FrozenObjective {
     Unread,
     /// Read, and fixed until the next rebuild.
     Fixed(Option<String>),
-}
-
-/// What a session's requests open with, saved or newly built.
-pub(super) struct Opening {
-    pub(super) instructions: String,
-    pub(super) stable_len: usize,
-    pub(super) mapped: prompt::MappedInstructions,
-    pub(super) watched: context_watch::Watched,
 }
 
 /// What a queued update is about, so a rebuild can drop the ones it covers.
@@ -307,12 +249,15 @@ mod tests {
     use std::sync::Arc;
 
     use camino::Utf8Path;
+    use rune_agent::tokens::InstructionSizes;
     use rune_agent::turn::Host;
+    use rune_context::prompt;
     use rune_core::budget::BudgetSet;
     use rune_net::message::ToolSpec;
     use rune_tools::contract::ExecutionContext;
 
     use super::*;
+    use crate::context_watch;
     use crate::session::permissions::set_permissions;
     use crate::session::test_support::{appendix_text, test_host};
     use crate::session_log::Recorder;
@@ -387,7 +332,7 @@ mod tests {
         // With no notes adopted, a family change leaves the prefix alone.
         let mut quiet = test_host();
         quiet.usage_paths = host.usage_paths.clone();
-        quiet.prefix.instructions = Mutex::new("Kept prefix".to_owned());
+        quiet.prefix.opening = Opening::stated("Kept prefix", 0, InstructionSizes::default());
         quiet.set_model("deepseek-chat", None, None);
         quiet.set_model("claude-sonnet-5-5", None, None);
         assert_eq!(quiet.instructions(), "Kept prefix");
@@ -405,7 +350,8 @@ mod tests {
         let id = SessionId::generate();
         let recorder = Recorder::create(&paths, &id).expect("create");
         let mut host = test_host();
-        host.prefix.instructions = Mutex::new("Workspace instructions".to_owned());
+        host.prefix.opening =
+            Opening::stated("Workspace instructions", 0, InstructionSizes::default());
         host.recorder = Some(Arc::new(Mutex::new(recorder)));
         assert_eq!(host.instructions(), "Workspace instructions");
         host.recorder
@@ -449,8 +395,11 @@ mod tests {
             &prompt::PromptOptions::default(),
         );
         let mut host = test_host();
-        host.prefix.instructions = Mutex::new(built.instructions.clone());
-        host.prefix.sizes = Mutex::new(crate::ask::instruction_sizes(&built));
+        host.prefix.opening = Opening::stated(
+            &built.instructions,
+            0,
+            crate::ask::instruction_sizes(&built),
+        );
         let sizes = Host::instruction_sizes(&host);
         assert!(sizes.base >= prompt::SYSTEM_PROMPT.len(), "{sizes:?}");
         assert!(sizes.project > "A project rule.".len(), "{sizes:?}");
@@ -468,7 +417,8 @@ mod tests {
         };
         let recorder = Recorder::create(&paths, &SessionId::generate()).expect("create");
         let mut host = test_host();
-        host.prefix.instructions = Mutex::new("Workspace instructions".to_owned());
+        host.prefix.opening =
+            Opening::stated("Workspace instructions", 0, InstructionSizes::default());
         host.recorder = Some(Arc::new(Mutex::new(recorder)));
         let before = host.instructions();
         lock_value(host.recorder.as_ref().expect("recorder"))
@@ -499,7 +449,7 @@ mod tests {
         std::fs::create_dir_all(base.join("config")).expect("config");
         std::fs::write(workspace.join("AGENTS.md"), rules).expect("rules");
         let host = test_host();
-        *lock_value(&host.prefix.watched) =
+        *host.prefix.opening.watched() =
             context_watch::Watched::of(&workspace, &base.join("config"), true);
         (root, workspace, host)
     }

@@ -2582,7 +2582,7 @@ pub fn run(
         })
         .collect();
     let prompt_tools: Vec<String> = offered.iter().map(|name| (*name).to_owned()).collect();
-    let mut opening = crate::live_prompt::LivePrompt::new(
+    let opening = crate::live_prompt::LivePrompt::new(
         settings,
         paths,
         &workspace,

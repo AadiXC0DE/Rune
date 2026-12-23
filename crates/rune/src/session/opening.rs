@@ -8,7 +8,6 @@ use std::sync::{Arc, Mutex};
 use camino::Utf8Path;
 use rune_agent::history::History;
 use rune_agent::steering::{Cancellation, SteeringQueue};
-use rune_context::prompt;
 use rune_core::config::AutoUpgrade;
 use rune_core::error::Result;
 use rune_core::id::SessionId;
@@ -27,7 +26,7 @@ use super::context_meter::Meter;
 use super::costs::{Costs, Totals};
 use super::models::resolve_context_window;
 use super::plan_block::{PLAN_PIN_MIN_HEIGHT, PlanBlock};
-use super::prefix::{Opening, Prefix};
+use super::prefix::Prefix;
 use super::saved::{attach_results, interrupted_prompt, resumed_entries, unfinished_stop};
 use super::screen::{LiveSink, Screen, supports_progress, terminal_height, terminal_width};
 use super::status::git_branch;
@@ -42,7 +41,7 @@ use super::{
     Ended, Live, SessionConfig, SessionHost, Standing, converse, lock_value, reconnect, setup,
     tool_names,
 };
-use crate::context_watch;
+use crate::live_prompt::{Opening, Place, Writes};
 use crate::parts::Parts;
 use crate::session_log::{self, Recorder};
 
@@ -92,20 +91,20 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         crate::model_limits::resolve(&settings, &config.paths, &settings.model, None);
     let checkpoint_notices = config.late;
     let refusals = crate::permissions::refusals(&settings);
-    let prompt = prompt::base_prompt_with(
-        &config.workspace,
-        &config.paths.config_root,
-        &limits,
-        &prompt::PromptOptions {
-            variant: settings.experiments.prompt,
-            tools: &tool_names(&tools),
-            overlay: Some(compat.resolve(&settings.model).1.prompt_overlay),
-            overlay_switch: settings.experiments.overlay,
-            without_instruction_files: !settings.context,
+    let opening = Opening::new(
+        Place {
+            workspace: &config.workspace,
+            limits: &limits,
+            experiments: settings.experiments,
+            reads_files: settings.context,
+        },
+        &Writes {
+            config_root: &config.paths.config_root,
             refusals: refusals.as_deref(),
+            tools: &tool_names(&tools),
+            overlay: compat.resolve(&settings.model).1.prompt_overlay,
         },
     );
-    let instruction_sizes = crate::ask::instruction_sizes(&prompt);
 
     // A resumed session continues its stored conversation; a new one starts
     // empty and writes a fresh log.
@@ -231,36 +230,9 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         })
     });
     let reuse_prefix = saved_prefix.is_some();
-    let (opening, tools) = match saved_prefix {
-        Some(saved) => (
-            Opening {
-                mapped: prompt::MappedInstructions::built(format!(
-                    "{}{}",
-                    saved.instructions, saved.map
-                )),
-                watched: context_watch::Watched::seeded(
-                    &saved.instruction_files,
-                    saved.skills,
-                    saved.test_command,
-                ),
-                instructions: saved.instructions,
-                stable_len: saved.stable_len,
-            },
-            saved.tools,
-        ),
-        None => (
-            Opening {
-                instructions: prompt.instructions,
-                stable_len: prompt.stable_len,
-                mapped: prompt::MappedInstructions::default(),
-                watched: context_watch::Watched::of(
-                    &config.workspace,
-                    &config.paths.config_root,
-                    settings.context,
-                ),
-            },
-            tools,
-        ),
+    let tools = match saved_prefix {
+        Some(saved) => opening.go_on_with(saved),
+        None => tools,
     };
     let hyperlinks = hyperlinks_enabled(
         &settings.hyperlinks,
@@ -280,7 +252,6 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     let mut host = SessionHost {
         prefix: Prefix::new(
             opening,
-            instruction_sizes,
             settings
                 .agent
                 .as_ref()

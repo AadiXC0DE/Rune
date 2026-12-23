@@ -24,7 +24,7 @@ use super::permissions::lock_rules;
 use super::prefix::FrozenObjective;
 use super::undo::{HOLD_WAIT, mutating_path, rename_snapshot};
 use super::{SessionHost, lock_value};
-use crate::context_watch;
+use crate::live_prompt;
 
 impl Host for SessionHost {
     rune_agent::host_without!(answer_note);
@@ -61,12 +61,7 @@ impl Host for SessionHost {
     }
 
     fn instructions(&self) -> String {
-        let base = lock_value(&self.prefix.instructions).clone();
-        let mut instructions = self.prefix.mapped.get(
-            &base,
-            self.context.workspace(),
-            &crate::ask::map_limits(&self.limits, self.permission_settings.experiments),
-        );
+        let mut instructions = self.prefix.opening.instructions(self.place());
         // Fixed with the rest of the prefix: a goal set later reaches the
         // model as an update, and is written here at the next rebuild.
         let objective = {
@@ -95,24 +90,11 @@ impl Host for SessionHost {
     }
 
     fn stable_instructions_len(&self) -> usize {
-        self.prefix
-            .stable_len
-            .load(std::sync::atomic::Ordering::Relaxed)
+        self.prefix.opening.stable_len()
     }
 
     fn instruction_sizes(&self) -> rune_agent::tokens::InstructionSizes {
-        let base = lock_value(&self.prefix.instructions).clone();
-        let mapped = self.prefix.mapped.get(
-            &base,
-            self.context.workspace(),
-            &crate::ask::map_limits(&self.limits, self.permission_settings.experiments),
-        );
-        // The map follows the base after a blank line.
-        let map = mapped.len().saturating_sub(base.len().saturating_add(2));
-        rune_agent::tokens::InstructionSizes {
-            map,
-            ..*lock_value(&self.prefix.sizes)
-        }
+        self.prefix.opening.sizes(self.place())
     }
 
     fn step_appendix(
@@ -121,20 +103,7 @@ impl Host for SessionHost {
         results: &[turn::CallResult],
     ) -> Option<turn::Appendix> {
         self.watch_instruction_files();
-        let lines = self.take_updates();
-        let rules = self.permission_settings.context.then(|| {
-            context_watch::scoped_rules(history, results, self.context.workspace(), &self.limits)
-        });
-        let mut appendix = rules.flatten().unwrap_or_default();
-        if !lines.is_empty() {
-            let update = turn::context_update(&lines);
-            appendix.text = if appendix.text.is_empty() {
-                update
-            } else {
-                format!("{update}\n{}", appendix.text)
-            };
-        }
-        (!appendix.text.is_empty()).then_some(appendix)
+        live_prompt::appendix(self.place(), history, results, &self.take_updates())
     }
 
     fn goal_judge(&self) -> Option<String> {

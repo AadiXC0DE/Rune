@@ -173,7 +173,7 @@ impl Conversation<'_> {
             match append_memory_note(&config.workspace, note) {
                 Ok(path) => {
                     host.queue_update(format!("The user added a note to AGENTS.md: {note}"));
-                    lock_value(&host.prefix.watched).refresh(&path);
+                    host.prefix.opening.watched().refresh(&path);
                     String::from("added to AGENTS.md")
                 }
                 Err(err) => err.message().to_owned(),

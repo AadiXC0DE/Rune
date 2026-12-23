@@ -102,15 +102,15 @@ pub(super) fn set_agent(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
     use camino::{Utf8Path, Utf8PathBuf};
     use rune_agent::Host;
+    use rune_agent::tokens::InstructionSizes;
     use rune_core::config::{Effort, PermissionMode};
     use rune_net::message::ToolSpec;
     use rune_tools::contract::ExecutionContext;
 
     use super::*;
+    use crate::live_prompt::Opening;
     use crate::session::commands::{Handled, handle_command};
     use crate::session::test_support::{appendix_text, empty_commands, test_host, test_info};
 
@@ -136,10 +136,10 @@ mod tests {
                 input_schema: serde_json::json!({"type": "object"}),
             })
             .collect();
-        host.prefix.instructions = Mutex::new("Stable system text. Workspace tail.".to_owned());
-        host.prefix.stable_len.store(
+        host.prefix.opening = Opening::stated(
+            "Stable system text. Workspace tail.",
             "Stable system text.".len(),
-            std::sync::atomic::Ordering::Relaxed,
+            InstructionSizes::default(),
         );
         (root, workspace, paths, host)
     }
