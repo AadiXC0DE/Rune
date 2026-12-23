@@ -15,6 +15,7 @@
 //! delete outside do not, and which programs start. A trial that fails refuses
 //! every command.
 
+mod gate;
 mod grants;
 mod policy;
 mod system;
@@ -31,9 +32,9 @@ use camino::{Utf8Path, Utf8PathBuf};
 use rune_core::error::{ErrorCode, Result, RuneError};
 
 use crate::command::{PreparedCommand, ShellKind, ShellPreference};
-use crate::sandbox::{NOT_PROTECTED, PolicyPaths, Sandbox, SandboxPolicy, Support};
+use crate::sandbox::{NOT_PROTECTED, PolicyPaths, Sandbox, SandboxPolicy, Support, not_held};
 use crate::session::{Input, Process, add_arguments};
-use policy::Policy;
+use policy::{Network, Policy};
 
 /// The hidden first argument that makes this program a step of the container.
 const VERB: &str = "__container";
@@ -151,6 +152,15 @@ impl Sandbox for WindowsContainer {
         session().is_some_and(|session| session.failure.is_none())
     }
 
+    fn holds_to_gate(&self) -> std::result::Result<(), String> {
+        static HOLDS: OnceLock<std::result::Result<(), String>> = OnceLock::new();
+        if let Some(reason) = session().and_then(|session| session.failure.clone()) {
+            return Err(reason);
+        }
+        let chosen = Self::chosen().map_err(|error| error.message().to_owned())?;
+        HOLDS.get_or_init(|| gate::try_out(chosen)).clone()
+    }
+
     fn temporary_writable_roots(&self) -> Vec<Utf8PathBuf> {
         CHOSEN.get().map_or_else(Vec::new, |chosen| {
             vec![temporary_folder(chosen), cache_folder(chosen)]
@@ -175,9 +185,17 @@ impl Sandbox for WindowsContainer {
         if let Some(reason) = session().and_then(|session| session.failure.as_deref()) {
             return Err(refused(reason));
         }
+        let network = match &policy.gate {
+            _ if policy.network => Network::Open,
+            Some(way) => {
+                self.holds_to_gate().map_err(|reason| not_held(&reason))?;
+                Network::Proxy(way.port)
+            }
+            None => Network::Closed,
+        };
         let paths = self.paths(prepared, policy)?;
         let scripts = session().and_then(|session| session.scripts.as_deref());
-        contained(chosen, prepared, &paths, policy.network, scripts)
+        contained(chosen, prepared, &paths, network, scripts)
     }
 }
 
@@ -209,7 +227,7 @@ fn contained(
     chosen: &Chosen,
     prepared: &PreparedCommand,
     paths: &PolicyPaths,
-    network: bool,
+    network: Network,
     scripts: Option<&str>,
 ) -> Result<PreparedCommand> {
     let own = |path: Utf8PathBuf| -> Result<String> {
@@ -247,8 +265,10 @@ fn contained(
     if let Some(scripts) = scripts {
         option("--set", format!("PSExecutionPolicyPreference={scripts}"));
     }
-    if network {
-        argv.push("--network".to_owned());
+    match network {
+        Network::Closed => {}
+        Network::Proxy(port) => argv.extend(["--proxy".to_owned(), port.to_string()]),
+        Network::Open => argv.push("--network".to_owned()),
     }
     argv.push("--".to_owned());
     let mut command = prepared.argv.clone();
@@ -319,32 +339,9 @@ fn try_out_in(chosen: &Chosen, trial: &Utf8Path) -> std::result::Result<Session,
     let policy = SandboxPolicy::new(inside.clone(), Vec::new(), false);
     let paths = grants::paths(&prepared.environment, &prepared.argv, &policy)
         .map_err(|error| failed(&error))?;
-    let mut wrapped =
-        contained(chosen, &prepared, &paths, false, None).map_err(|error| failed(&error))?;
-    let command = wrapped
-        .argv
-        .iter()
-        .position(|argument| argument == "--")
-        .map_or(wrapped.argv.len(), |at| at.saturating_add(1));
-    wrapped.argv.truncate(command);
-    wrapped.argv.extend(argv);
-
-    let process = Process::start_argv(
-        &wrapped.argv,
-        Some(inside.as_std_path()),
-        16 * 1024,
-        &wrapped.environment,
-        Input::Closed,
-    )
-    .map_err(|error| failed(&error))?;
-    process
-        .kill_after(TRIAL_LIMIT)
+    let wrapped = contained(chosen, &prepared, &paths, Network::Closed, None)
         .map_err(|error| failed(&error))?;
-    while process.is_running() {
-        std::thread::sleep(crate::session::POLL_INTERVAL);
-    }
-    process.drain_output(crate::session::GRACE_PERIOD);
-    let code = process.exit().and_then(crate::command::Exit::status);
+    let answer = run_trial(wrapped, argv, &inside);
     // What is outside is looked at from outside: the trial's own word is not
     // enough.
     let untouched = std::fs::read_to_string(&marker).is_ok_and(|text| text == MARKER)
@@ -352,21 +349,7 @@ fn try_out_in(chosen: &Chosen, trial: &Utf8Path) -> std::result::Result<Session,
     if !untouched {
         return Err("a trial command changed a file outside its folder".to_owned());
     }
-    let Some(answer) = code
-        .map(|code| code ^ TRIAL)
-        .filter(|answer| (0..=0xFFFF).contains(answer))
-    else {
-        let said = [process.stderr(), process.stdout()]
-            .iter()
-            .flat_map(|stream| stream.last_lines(1, 4096))
-            .next()
-            .unwrap_or_else(|| "it said nothing".to_owned());
-        return Err(if process.timed_out() {
-            "the trial did not finish in time".to_owned()
-        } else {
-            format!("the trial failed: {said}")
-        });
-    };
+    let answer = answer?;
     for (bit, what) in [
         (
             NO_WRITE_INSIDE,
@@ -409,6 +392,53 @@ fn try_out_in(chosen: &Chosen, trial: &Utf8Path) -> std::result::Result<Session,
         note,
         scripts: script_policy(shell),
         failure: None,
+    })
+}
+
+/// Runs `argv` in place of the command `wrapped` holds, and returns what it
+/// answered.
+fn run_trial(
+    mut wrapped: PreparedCommand,
+    argv: Vec<String>,
+    inside: &Utf8Path,
+) -> std::result::Result<i32, String> {
+    let failed = |error: &dyn std::fmt::Display| format!("the trial could not run: {error}");
+    let command = wrapped
+        .argv
+        .iter()
+        .position(|argument| argument == "--")
+        .map_or(wrapped.argv.len(), |at| at.saturating_add(1));
+    wrapped.argv.truncate(command);
+    wrapped.argv.extend(argv);
+    let process = Process::start_argv(
+        &wrapped.argv,
+        Some(inside.as_std_path()),
+        16 * 1024,
+        &wrapped.environment,
+        Input::Closed,
+    )
+    .map_err(|error| failed(&error))?;
+    process
+        .kill_after(TRIAL_LIMIT)
+        .map_err(|error| failed(&error))?;
+    while process.is_running() {
+        std::thread::sleep(crate::session::POLL_INTERVAL);
+    }
+    process.drain_output(crate::session::GRACE_PERIOD);
+    let code = process.exit().and_then(crate::command::Exit::status);
+    let answer = code
+        .map(|code| code ^ TRIAL)
+        .filter(|answer| (0..=0xFFFF).contains(answer));
+    answer.ok_or_else(|| {
+        if process.timed_out() {
+            return "the trial did not finish in time".to_owned();
+        }
+        let said = [process.stderr(), process.stdout()]
+            .iter()
+            .flat_map(|stream| stream.last_lines(1, 4096))
+            .next()
+            .unwrap_or_else(|| "it said nothing".to_owned());
+        format!("the trial failed: {said}")
     })
 }
 
@@ -474,6 +504,7 @@ fn step(arguments: impl Iterator<Item = OsString>) -> std::result::Result<i32, S
         Some("outer") => outer(arguments),
         Some("inner") => inner(arguments),
         Some("trial") => Ok(trial(arguments)),
+        Some("reach") => Ok(gate::reach(arguments)),
         _ => Err("this is not a step of the Windows container".to_owned()),
     }
 }
@@ -516,7 +547,12 @@ fn outer(mut arguments: impl Iterator<Item = String>) -> std::result::Result<i32
                 // Said again inside, for those Windows replaces on the way.
                 inside.extend(["--set".to_owned(), pair]);
             }
-            "--network" => policy.network = true,
+            "--network" => policy.network = Network::Open,
+            "--proxy" => {
+                let port = value()?;
+                let port = port.parse().map_err(|_| "--proxy has no port")?;
+                policy.network = Network::Proxy(port);
+            }
             "--" => break,
             other => return Err(format!("`{other}` is not an option of the container step")),
         }

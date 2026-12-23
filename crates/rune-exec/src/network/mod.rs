@@ -165,7 +165,7 @@ fn is_own(address: IpAddr) -> bool {
 }
 
 /// This machine's address in the network around it, when there is one.
-#[cfg(test)]
+#[cfg(any(windows, test))]
 pub(crate) fn own_address() -> Option<IpAddr> {
     // An address reserved for documentation, so never this machine's.
     address_towards(std::net::Ipv4Addr::new(192, 0, 2, 1).into())

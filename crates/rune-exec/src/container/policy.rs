@@ -13,9 +13,24 @@ pub struct Policy {
     pub readable: Vec<String>,
     /// Folders and files that cannot be reached at all.
     pub denied: Vec<String>,
-    /// Whether the network can be used, this machine's own servers included.
-    pub network: bool,
+    /// What can be connected to.
+    pub network: Network,
 }
+
+/// What a container may connect to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Network {
+    /// Nothing.
+    #[default]
+    Closed,
+    /// One port of 127.0.0.1, where a proxy listens.
+    Proxy(u16),
+    /// Everything, this machine's own servers included.
+    Open,
+}
+
+/// Lets the other end be this machine.
+const THIS_MACHINE: (usize, Field<'_>) = (2, Field::Text("MXC-Loopback"));
 
 impl Policy {
     /// Returns the policy as the buffer Windows reads.
@@ -27,20 +42,27 @@ impl Policy {
             (5, Field::List(&self.readable)),
             (6, Field::List(&self.denied)),
         ];
-        if self.network {
-            root.push((
-                1,
-                Field::Text("internetClient,privateNetworkClientServer,networkLoopback"),
-            ));
-            root.push((
-                7,
-                Field::Table(vec![
-                    // Outgoing connections: allowed.
-                    (1, Field::Table(vec![(0, Field::Inline([1, 0, 0, 0]))])),
-                    // The other end may be this machine.
-                    (2, Field::Text("MXC-Loopback")),
-                ]),
-            ));
+        let place;
+        match self.network {
+            Network::Closed => {}
+            Network::Proxy(port) => {
+                place = format!("http://127.0.0.1:{port}");
+                // Windows takes a proxy only with both of these.
+                root.push((1, Field::Text("privateNetworkClientServer,networkLoopback")));
+                // With a proxy and no rules of its own, everything but that
+                // proxy is refused.
+                let proxy = (0, Field::Table(vec![(0, Field::Text(&place))]));
+                root.push((7, Field::Table(vec![proxy, THIS_MACHINE])));
+            }
+            Network::Open => {
+                root.push((
+                    1,
+                    Field::Text("internetClient,privateNetworkClientServer,networkLoopback"),
+                ));
+                // Outgoing connections: allowed.
+                let outgoing = (1, Field::Table(vec![(0, Field::Inline([1, 0, 0, 0]))]));
+                root.push((7, Field::Table(vec![outgoing, THIS_MACHINE])));
+            }
         }
         let mut out = vec![0; 4];
         out.extend(b"PSEC");
@@ -181,7 +203,7 @@ mod tests {
             writable: vec![r"C:\work".to_owned(), r"C:\temp folder".to_owned()],
             readable: vec![r"C:\tools".to_owned()],
             denied: Vec::new(),
-            network: false,
+            network: Network::Closed,
         };
         let closed = policy.buffer();
         assert_eq!(&closed[4..8], b"PSEC");
@@ -195,7 +217,7 @@ mod tests {
         assert_eq!(field(&closed, root, 1), None);
         assert_eq!(field(&closed, root, 7), None);
 
-        policy.network = true;
+        policy.network = Network::Open;
         let open = policy.buffer();
         let root = follow(&open, 0);
         let capabilities = follow(&open, field(&open, root, 1).expect("capabilities"));
@@ -206,5 +228,20 @@ mod tests {
         let peer = follow(&open, field(&open, network, 2).expect("peer"));
         assert_eq!(text(&open, peer), "MXC-Loopback");
         assert_eq!(list(&open, root, 4), policy.writable);
+
+        policy.network = Network::Proxy(8080);
+        let held = policy.buffer();
+        let root = follow(&held, 0);
+        let capabilities = follow(&held, field(&held, root, 1).expect("capabilities"));
+        assert_eq!(
+            text(&held, capabilities),
+            "privateNetworkClientServer,networkLoopback"
+        );
+        let network = follow(&held, field(&held, root, 7).expect("network"));
+        let proxy = follow(&held, field(&held, network, 0).expect("proxy"));
+        let place = follow(&held, field(&held, proxy, 0).expect("address"));
+        assert_eq!(text(&held, place), "http://127.0.0.1:8080");
+        // Nothing is said about other connections, so none is allowed.
+        assert_eq!(field(&held, network, 1), None);
     }
 }
