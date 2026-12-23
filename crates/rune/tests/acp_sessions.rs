@@ -122,11 +122,31 @@ fn conversation(provider: &ScriptedProvider) -> Vec<Value> {
     body["messages"].as_array().expect("messages").clone()
 }
 
+/// Another name of `folder` that an editor may use: a link to it, or on Windows
+/// the same name in capitals.
+fn another_name(folder: &std::path::Path) -> std::path::PathBuf {
+    #[cfg(unix)]
+    {
+        let link = folder.with_file_name("link");
+        std::os::unix::fs::symlink(folder, &link).expect("link");
+        link
+    }
+    #[cfg(windows)]
+    folder.with_file_name("PROJECT")
+}
+
+/// Under any name of its folder, a session opens with the bytes it was saved with.
 #[test]
 fn a_reopened_session_holds_the_conversation_it_had() {
+    reopens(std::path::Path::to_path_buf);
+    reopens(another_name);
+}
+
+fn reopens(name: fn(&std::path::Path) -> std::path::PathBuf) {
     let root = tempfile::tempdir().expect("temporary directory");
     let workspace = root.path().join("project");
     std::fs::create_dir(&workspace).expect("workspace");
+    let workspace = name(&workspace);
     std::fs::write(workspace.join("notes.txt"), "note text\n").expect("notes");
     let provider = ScriptedProvider::start(vec![
         Turn::call("read", "read_file", r#"{"path":"notes.txt"}"#),

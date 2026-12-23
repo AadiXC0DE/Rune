@@ -841,7 +841,7 @@ impl<W: Write + Send + 'static> Server<W> {
         let id = string_field(params, "sessionId")?;
         let roots = additional_roots(params)?;
         let mcp = crate::mcp::connect(params, &self.config.limits)?;
-        let setup = self.stored_setup(&id)?;
+        let setup = self.stored_setup(&id, params)?;
         let host_tools = host_tools(&setup, params, mcp.as_deref())?;
         let updates = {
             let mut sessions = self.lock_sessions()?;
@@ -868,7 +868,7 @@ impl<W: Write + Send + 'static> Server<W> {
         let id = string_field(params, "sessionId")?;
         let roots = additional_roots(params)?;
         let mcp = crate::mcp::connect(params, &self.config.limits)?;
-        let setup = self.stored_setup(&id)?;
+        let setup = self.stored_setup(&id, params)?;
         let host_tools = host_tools(&setup, params, mcp.as_deref())?;
         let mut sessions = self.lock_sessions()?;
         sessions
@@ -902,7 +902,7 @@ impl<W: Write + Send + 'static> Server<W> {
 
     /// The setup of a stored session that is about to be opened: the one it
     /// has, when it is open already, so what it left running stays its own.
-    fn stored_setup(&self, id: &str) -> std::result::Result<Arc<Setup>, RpcError> {
+    fn stored_setup(&self, id: &str, params: &Value) -> std::result::Result<Arc<Setup>, RpcError> {
         let open = self
             .setups
             .lock()
@@ -910,7 +910,10 @@ impl<W: Write + Send + 'static> Server<W> {
         if let Some(setup) = open {
             return Ok(setup);
         }
-        let (stored, provider) = self.lock_sessions()?.stored(id);
+        let named = optional_string(params, "cwd")?;
+        let (stored, provider) = self
+            .lock_sessions()?
+            .stored(id, named.as_deref().map(Utf8Path::new));
         self.setup_in(
             stored.as_deref().unwrap_or(&self.config.workspace),
             provider.as_deref(),
@@ -1835,6 +1838,7 @@ impl Setup {
         Defaults {
             config,
             roots: self.additional_roots.clone(),
+            workspace: self.workspace.clone(),
         }
     }
 

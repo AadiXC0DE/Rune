@@ -232,6 +232,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Fixed
 
+- An editor session opened again under another name of its folder, such as a link or the
+  short form of a long name on Windows, sent a changed opening, which cost the provider's
+  cache of the whole conversation.
 - In `auto` mode the safety reviewer sees what you wrote in the last few turns as well, as
   background and not as permission. It held ordinary steps such as running a test when the
   latest message was about something else, or only said to go on.

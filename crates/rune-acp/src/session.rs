@@ -246,6 +246,24 @@ pub(crate) struct Defaults {
     pub(crate) config: SessionConfig,
     /// Directories it may reach whatever the client asks for.
     pub(crate) roots: Vec<Utf8PathBuf>,
+    /// The folder the rest was read for, as the client names it.
+    pub(crate) workspace: Utf8PathBuf,
+}
+
+/// The folder a session was stored for, written as `named` when both are the same
+/// one.
+///
+/// A folder has several names: a link to it, a mapped drive, the short form of a
+/// long name on Windows. The conversation opens with the one the client gave, so
+/// another one after reopening would change its first bytes, which costs the
+/// provider's cache, and might not work for the client's own tools.
+fn spelled_as(named: &Utf8Path, stored: &str) -> Utf8PathBuf {
+    let resolve = rune_policy::trust::canonical_workspace;
+    if named.is_absolute() && resolve(named) == resolve(Utf8Path::new(stored)) {
+        named.to_owned()
+    } else {
+        Utf8PathBuf::from(rune_core::paths::display_path(stored))
+    }
 }
 
 /// The sessions held by one connection.
@@ -273,11 +291,12 @@ impl Sessions {
         Self {
             entries: BTreeMap::new(),
             paths,
-            workspace,
             defaults: Defaults {
                 config: defaults,
                 roots: default_roots,
+                workspace: workspace.clone(),
             },
+            workspace,
             limits: limits.clone(),
             cap,
         }
@@ -464,7 +483,13 @@ impl Sessions {
 
     /// Returns the workspace a saved session was recorded in, and the provider
     /// it was on last.
-    pub(crate) fn stored(&self, id: &str) -> (Option<Utf8PathBuf>, Option<String>) {
+    ///
+    /// The workspace is written as `named` when that is the same folder.
+    pub(crate) fn stored(
+        &self,
+        id: &str,
+        named: Option<&Utf8Path>,
+    ) -> (Option<Utf8PathBuf>, Option<String>) {
         let state = id
             .parse::<SessionId>()
             .ok()
@@ -475,7 +500,7 @@ impl Sessions {
         let provider = last_model(&state.events).and_then(|(_, _, provider)| provider.clone());
         let workspace = state
             .workspace
-            .map(|stored| Utf8PathBuf::from(rune_core::paths::display_path(&stored)));
+            .map(|stored| spelled_as(named.unwrap_or(Utf8Path::new("")), &stored));
         (workspace, provider)
     }
 
@@ -532,7 +557,7 @@ impl Sessions {
                 config,
                 workspace: state.workspace.map_or_else(
                     || self.workspace.clone(),
-                    |stored| Utf8PathBuf::from(rune_core::paths::display_path(&stored)),
+                    |stored| spelled_as(&defaults.workspace, &stored),
                 ),
                 history,
                 grants: RuleSet::new(),
