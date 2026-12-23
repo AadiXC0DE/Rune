@@ -358,10 +358,11 @@ fn a_spending_limit_holds_in_the_background() {
         "[models.chat_completions]\nid = 'fixture-model'\n\
          prices = { input = 10000000, output = 10000000 }\n",
         vec![
-            Turn::call("r1", "read_file", r#"{"path":"config.toml"}"#),
+            Turn::call("r1", "read_file", r#"{"path":"notes.txt"}"#),
             Turn::text("not reached"),
         ],
     );
+    std::fs::write(home.root().join("notes.txt"), "a note").expect("notes");
     let id = home.start(&["--max-cost", "0.01", "read it"]);
     let failed = home.once(&id, "failed");
     let reason = failed["reason"].as_str().expect("a reason");
