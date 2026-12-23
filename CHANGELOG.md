@@ -663,6 +663,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 #### Editor sessions
 
+- After connecting a provider in the terminal an editor opens, the thread goes on. The
+  connection the editor kept went on refusing every session until the editor was restarted.
 - What Rune has to say beside the answer, such as project rules that are not approved,
   reaches an application that knows notices as a notice. As a message it became part of the
   titles and commit messages an application lets the agent write.

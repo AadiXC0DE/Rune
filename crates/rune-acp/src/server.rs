@@ -552,6 +552,13 @@ impl<W: Write + Send + 'static> Server<W> {
         Ok(())
     }
 
+    /// Goes on with a connection that was answered before a provider was there: with
+    /// what its client said of itself, and its request that has no answer yet.
+    pub fn take_over(self: &Arc<Self>, handshake: &Value, request: Request) {
+        let _ = self.client.set(Abilities::of(handshake));
+        self.dispatch(Message::Request(request));
+    }
+
     /// Reports a frame the reader could not accept.
     fn reject(&self, err: &FrameError) {
         self.note(format_args!("rejected a frame: {err}"));
@@ -747,6 +754,8 @@ impl<W: Write + Send + 'static> Server<W> {
                         })),
                 )
             }
+            // Whoever gets here has a provider.
+            "authenticate" => Ok(Some(json!({}))),
             "session/new" => self.new_session(params).map(Some),
             "session/load" => self.load_session(params).map(Some),
             "session/resume" => self.resume_session(params).map(Some),
@@ -1260,8 +1269,7 @@ impl<W: Write + Send + 'static> Server<W> {
     }
 
     /// Tells the user something that is no part of the answer: as a notice where
-    /// the client knows them, else among the chunks of this kind. A program that
-    /// reads the answer as it stands is one that knows them.
+    /// the client knows them, else among the chunks of this kind.
     fn tell(&self, session: &str, kind: &str, text: &str) {
         self.send(&Message::Notification(if self.abilities().notices {
             notice(session, text)

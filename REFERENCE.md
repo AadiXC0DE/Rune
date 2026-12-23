@@ -3138,8 +3138,8 @@ your configuration.
 Started before any provider is connected, `rune acp` still answers: the
 handshake offers a login that an editor runs in a terminal (`rune acp
 --login`, which chooses a provider, saves its key and exits), and session
-requests are refused as needing authentication until then, so the editor can
-offer the login and reconnect.
+requests are refused as needing authentication until then. The first session request
+after the login is served on the same connection, so the editor can go on or reconnect.
 
 ### Zed
 

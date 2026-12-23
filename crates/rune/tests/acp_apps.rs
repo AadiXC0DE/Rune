@@ -327,6 +327,40 @@ fn choose(editor: &mut Editor, id: u64, session: &Value, option: &str, value: &s
     editor.call(id, "session/set_config_option", &params)
 }
 
+/// A server of tools that the application gives each session of its own.
+fn tool_server(root: &Path) -> Value {
+    let script = root.join("bridge.py");
+    std::fs::write(
+        &script,
+        r#"
+import json, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    if "id" not in request:
+        continue
+    if request["method"] == "initialize":
+        result = {"protocolVersion": request["params"]["protocolVersion"], "capabilities": {"tools": {}}}
+    elif request["method"] == "tools/list":
+        result = {"tools": [{"name": "preview", "description": "Opens a page.", "inputSchema": {"type": "object", "properties": {}}}]}
+    else:
+        result = {"content": [{"type": "text", "text": "opened"}]}
+    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+"#,
+    )
+    .expect("script");
+    let python = support::python();
+    let found = std::process::Command::new(python)
+        .args(["-c", "import sys; print(sys.executable)"])
+        .output()
+        .expect("python");
+    json!({
+        "name": "t3-code",
+        "command": String::from_utf8(found.stdout).expect("text").trim(),
+        "args": [native(&script)],
+        "env": [{"name": "BRIDGE", "value": "1"}],
+    })
+}
+
 /// The look an application takes at an agent before it offers it: a session it
 /// opens to read the models and options, and removes again.
 #[test]
@@ -359,6 +393,139 @@ fn an_application_that_only_looks_leaves_no_session_behind() {
     assert_eq!(provider.request_count(), 0);
 }
 
+/// A conversation from the first message to the one after a restart.
+#[test]
+fn an_application_holds_a_conversation_over_a_restart() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    std::fs::write(root.path().join("a.txt"), "one\n").expect("file");
+    let command = r#"{"action":"run","command":"echo pushed"}"#;
+    let provider = ScriptedProvider::start(vec![
+        Turn::call("ask", "ask_user_question", QUESTION),
+        Turn::call("edit", "edit_file", EDIT),
+        Turn::call("push", "shell", command),
+        Turn::text("pushed it"),
+        Turn::call(
+            "again",
+            "shell",
+            r#"{"action":"run","command":"echo stop"}"#,
+        ),
+        Turn::text("changed my mind"),
+        Turn::text("still here"),
+    ]);
+    std::fs::write(
+        root.path().join("config.toml"),
+        "permission_mode = 'ask'\n[limits]\nverification_reminders = 0\n",
+    )
+    .expect("config");
+    let mut app = application(root.path(), &provider);
+    let bridge = tool_server(root.path());
+    let params = json!({"cwd": root.path(), "mcpServers": [bridge]});
+    let opened = app.call(2, "session/new", &params);
+    let session = opened["sessionId"].clone();
+    choose(&mut app, 3, &session, "effort", "high");
+    // Its switch for planning goes to the option and back.
+    let planning = choose(&mut app, 4, &session, "mode", "plan");
+    assert_eq!(option(&planning, "mode")["currentValue"], "plan");
+    let back = choose(&mut app, 5, &session, "mode", "ask");
+    assert_eq!(option(&back, "mode")["currentValue"], "ask");
+    assert_eq!(last(&app, "current_mode_update")["currentModeId"], "ask");
+
+    // The first message, with a picture.
+    app.holds = true;
+    app.send(
+        &json!({"jsonrpc": "2.0", "id": 6, "method": "session/prompt", "params": {
+            "sessionId": session,
+            "prompt": [
+                {"type": "text", "text": "Store it and push."},
+                {"type": "image", "data": PIXEL, "mimeType": "image/png"},
+            ],
+        }}),
+    );
+    let asked = app.answer_question(&json!({
+        "action": "accept", "content": {"question_1": "On disk"},
+    }));
+    assert_eq!(asked["method"], "elicitation/create");
+    let form = &asked["params"];
+    assert_eq!(form["sessionId"], session);
+    assert_eq!(form["mode"], "form");
+    assert_eq!(form["message"], "Which store?");
+    let field = &form["requestedSchema"]["properties"]["question_1"];
+    assert_eq!(field["oneOf"][1]["const"], "On disk", "{form}");
+    app.wait_until_asked();
+    let card = &app.permissions[0]["toolCall"];
+    assert_eq!(card["kind"], "execute");
+    assert_eq!(card["rawInput"]["command"], "echo pushed", "{card}");
+    app.answer_held();
+    let ended = app.answer_of(6);
+    assert_eq!(ended["result"]["stopReason"], "end_turn", "{ended}");
+    assert!(ended["result"]["usage"]["totalTokens"].as_u64() > Some(0));
+    assert_eq!(app.text("agent_message_chunk"), "pushed it");
+    let answered = &provider.requests()[1].body;
+    assert!(answered.contains("Answer: On disk"), "{answered}");
+    assert!(answered.contains("mcp_t3-code_preview"), "{answered}");
+    assert_eq!(
+        last(&app, "session_info_update")["title"],
+        "Store it and push."
+    );
+    // The change is shown where it was made, before and after it ran.
+    let file = native(&root.path().join("a.txt"));
+    let edits: Vec<&Value> = app
+        .updates
+        .iter()
+        .filter(|update| update["toolCallId"] == "edit")
+        .collect();
+    assert_eq!(edits.len(), 2, "{edits:?}");
+    assert_eq!(edits[0]["kind"], "edit");
+    assert_eq!(edits[0]["locations"][0]["path"], file);
+    for update in edits {
+        assert_eq!(update["content"][0]["type"], "diff", "{update}");
+        assert_eq!(update["content"][0]["path"], file);
+        assert_eq!(update["content"][0]["newText"], "two");
+    }
+
+    // Stopped while it asks: the application takes the question back and says so.
+    app.holds = true;
+    app.answer = "cancelled";
+    app.send(
+        &json!({"jsonrpc": "2.0", "id": 7, "method": "session/prompt", "params": {
+            "sessionId": session, "prompt": [{"type": "text", "text": "Once more."}],
+        }}),
+    );
+    app.wait_until_asked();
+    app.notify("session/cancel", &json!({"sessionId": session}));
+    app.answer_held();
+    let ended = app.answer_of(7);
+    assert_eq!(ended["result"]["stopReason"], "cancelled", "{ended}");
+    // A message sent during a turn is such a stop and the next prompt.
+    let ended = app.say(8, &session, "Do something else.");
+    assert_eq!(ended["stopReason"], "end_turn");
+    drop(app);
+
+    // Started again, the application loads the session. It has the messages.
+    let mut app = application(root.path(), &provider);
+    let params = json!({"sessionId": session, "cwd": root.path(), "mcpServers": [bridge]});
+    let loaded = app.call(2, "session/load", &params);
+    assert_eq!(option(&loaded, "thought_level")["currentValue"], "high");
+    let ended = app.say(3, &session, "Are you there?");
+    assert_eq!(ended["stopReason"], "end_turn");
+    assert!(app.text("agent_message_chunk").ends_with("still here"));
+    let sent = provider.requests();
+    let newest = &sent.last().expect("a request").body;
+    for said in [
+        "Store it and push.",
+        "Answer: On disk",
+        "Do something else.",
+    ] {
+        assert!(newest.contains(said), "{said}: {newest}");
+    }
+}
+
+const QUESTION: &str = r#"{"questions":[{"question":"Which store?","options":[
+    {"label":"In memory"},{"label":"On disk","description":"Survives a restart"}]}]}"#;
+const EDIT: &str = r#"{"path":"a.txt","old_string":"one","new_string":"two"}"#;
+/// A picture of one pixel.
+const PIXEL: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
 /// An application has an agent write titles and commit messages, in an empty
 /// folder, and reads the whole answer as the text.
 #[test]
@@ -386,6 +553,50 @@ fn what_an_application_has_written_for_it_is_the_answer_alone() {
     assert!(title.contains("are not approved"), "{notice}");
     assert_eq!(notice["severity"], "info");
     app.call(4, "session/delete", &json!({"sessionId": session}));
+}
+
+/// Some clients sign in and go on with the connection they have; the login is a
+/// process of its own.
+#[test]
+fn a_connection_from_before_the_sign_in_is_served_after_it() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let provider = ScriptedProvider::start(vec![Turn::text("hello")]);
+    let config = root.path().join("config.toml");
+    std::fs::write(&config, "").expect("config");
+    let mut command = rune(root.path(), &provider.base_url());
+    for name in [
+        "RUNE_PROVIDER",
+        "RUNE_BASE_URL",
+        "RUNE_MODEL",
+        "RUNE_API_KEY_ENV",
+    ] {
+        command.env_remove(name);
+    }
+    command.arg("acp");
+    let handshake = json!({
+        "protocolVersion": 1,
+        "clientCapabilities": {"auth": {"terminal": true}, "session": {"notices": {}}},
+    });
+    let mut editor = Editor::introduced(command, &handshake);
+    assert_eq!(editor.welcome["authMethods"][0]["type"], "terminal");
+    assert_eq!(editor.welcome["agentCapabilities"]["loadSession"], true);
+    let params = json!({"cwd": root.path(), "mcpServers": []});
+    let refused = editor.answer_to(2, "session/new", &params);
+    assert_eq!(refused["error"]["code"], -32000, "{refused}");
+    std::fs::write(
+        &config,
+        format!(
+            "provider = 'chat_completions'\nbase_url = '{}'\n\
+             api_key_env = 'RUNE_ACP_TEST_KEY'\n[models]\n\
+             chat_completions = 'fixture-model'\n",
+            provider.base_url()
+        ),
+    )
+    .expect("config");
+    let session = editor.call(3, "session/new", &params)["sessionId"].clone();
+    let ended = editor.say(4, &session, "hi");
+    assert_eq!(ended["stopReason"], "end_turn");
+    assert_eq!(editor.text("agent_message_chunk"), "hello");
 }
 
 /// Another application shows the history the server sends it, names the message it

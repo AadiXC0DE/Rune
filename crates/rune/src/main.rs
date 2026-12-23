@@ -3320,23 +3320,6 @@ fn run_acp(
     // here, before the transport, as it always has.
     settings.require_valid_user_config()?;
     provider_setup::validate_controls(settings)?;
-    // With no model, endpoint or key the connection is still answered, so an
-    // editor that started Rune can offer the login instead of seeing it exit.
-    let built = settings
-        .require_model()
-        .and_then(|()| provider_setup::configured_endpoint(settings, paths));
-    if let Err(error) = built {
-        eprintln!(
-            "rune: {}; answering until a provider is connected",
-            error.message()
-        );
-        let input = std::io::BufReader::new(std::io::stdin());
-        rune_acp::unconfigured::serve(input, std::io::stdout(), error.message())?;
-        return Ok(ExitCode::from(EXIT_OK));
-    }
-
-    let mut config = editor::configure(settings, paths, workspace, &editor::Start::Connection)?;
-    config.log_file = launch.flag("--log-file").map(Utf8PathBuf::from);
     // Each session has the settings of its own folder, flags included, which
     // need not be the folder the editor started this process in.
     let load: editor::Load = {
@@ -3354,6 +3337,40 @@ fn run_acp(
             Ok(settings)
         })
     };
+    let usable = |settings: &Settings| {
+        settings.require_model()?;
+        provider_setup::validate_controls(settings)?;
+        provider_setup::configured_endpoint(settings, paths).map(drop)
+    };
+    let mut input = std::io::BufReader::new(std::io::stdin());
+    // With no model, endpoint or key the connection is still answered, so an
+    // editor that started Rune can offer the login instead of seeing it exit. The
+    // login is another process; what it saved is there for the next request.
+    let mut waited = None;
+    if let Err(error) = usable(settings) {
+        eprintln!(
+            "rune: {}; answering until a provider is connected",
+            error.message()
+        );
+        let connected = || {
+            let settings = load(workspace, None).ok()?;
+            usable(&settings).ok()?;
+            Some(settings)
+        };
+        waited = rune_acp::unconfigured::serve(
+            &mut input,
+            std::io::stdout(),
+            error.message(),
+            connected,
+        )?;
+        if waited.is_none() {
+            return Ok(ExitCode::from(EXIT_OK));
+        }
+    }
+    let settings = waited.as_ref().map_or(settings, |waited| &waited.with);
+
+    let mut config = editor::configure(settings, paths, workspace, &editor::Start::Connection)?;
+    config.log_file = launch.flag("--log-file").map(Utf8PathBuf::from);
     config.session_setup = Some({
         let paths = paths.clone();
         std::sync::Arc::new(move |workspace, provider, client| {
@@ -3362,12 +3379,14 @@ fn run_acp(
     });
 
     let server = std::sync::Arc::new(rune_acp::Server::new(config, std::io::stdout())?);
-    let input = std::io::BufReader::new(std::io::stdin());
     // An editor that is ended ends this process with a signal.
     let _signals = shutdown::Shutdown::install(|| {
         rune_exec::session::end_all();
         std::process::exit(143);
     })?;
+    if let Some(waited) = waited {
+        server.take_over(&waited.handshake, waited.request);
+    }
     server.run(input)?;
     Ok(ExitCode::from(EXIT_OK))
 }
