@@ -11,6 +11,7 @@ use rune_tools::ask_user::{Answer, Answerer, Question, Unavailable};
 use rune_tools::contract::ExecutionContext;
 
 use super::approval::{draw_choice, wait_for_quiet};
+use super::doing::Doing;
 use super::screen::RowKind;
 use super::turns::set_typed_aside;
 use super::{SessionHost, lock_value};
@@ -124,16 +125,14 @@ pub(super) fn collect_questions(
     host: &SessionHost,
     reader: &mut rune_term::input::KeyReader,
 ) -> Result<Answer> {
-    host.set_title_state("waiting for you");
-    host.set_progress(4);
+    host.set_doing(Doing::Question);
     host.notify_unfocused(
         reader.focus(),
         host.turn_elapsed(),
         "waiting for your answer",
     );
     let answer = collect_questions_inner(questions, host, reader);
-    host.set_title_state("working");
-    host.set_progress(3);
+    host.set_doing(Doing::Working);
     answer
 }
 

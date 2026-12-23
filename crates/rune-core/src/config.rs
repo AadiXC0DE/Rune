@@ -848,6 +848,8 @@ pub struct UserConfig {
     /// Whether the window title shows the session and its state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_title: Option<bool>,
+    /// Whether the terminal and a program around it are told what a session does.
+    pub terminal_status: Option<bool>,
 
     /// Status row fields to show, highest priority first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1210,6 +1212,8 @@ pub struct Settings {
     pub notify: String,
     /// Whether the window title shows the session and its state.
     pub terminal_title: bool,
+    /// Whether the terminal and a program around it are told what a session does.
+    pub terminal_status: bool,
     /// Status row fields to show, highest priority first.
     pub statusline: Vec<String>,
     /// Whether terminal decorations use only ASCII.
@@ -1348,6 +1352,7 @@ impl Default for Settings {
             hyperlinks: HYPERLINK_VALUES[0].to_owned(),
             notify: NOTIFY_VALUES[0].to_owned(),
             terminal_title: true,
+            terminal_status: true,
             statusline: STATUSLINE_FIELDS.map(str::to_owned).to_vec(),
             ascii: false,
             auto_upgrade: AutoUpgrade::Notify,
@@ -1537,6 +1542,7 @@ impl Settings {
             ("hyperlinks", self.hyperlinks.clone()),
             ("notify", self.notify.clone()),
             ("terminal_title", self.terminal_title.to_string()),
+            ("terminal_status", self.terminal_status.to_string()),
             ("statusline", listed(&self.statusline)),
             ("ascii", self.ascii.to_string()),
             ("web_tools", self.web_tools.to_string()),
@@ -2024,6 +2030,7 @@ pub const USER_KEYS: &[&str] = &[
     "hyperlinks",
     "notify",
     "terminal_title",
+    "terminal_status",
     "statusline",
     "ascii",
     "auto_upgrade",
@@ -2075,6 +2082,7 @@ pub const SCALAR_KEYS: &[&str] = &[
     "hyperlinks",
     "notify",
     "terminal_title",
+    "terminal_status",
     "ascii",
     "auto_upgrade",
     "collapse_tool_calls",
@@ -2124,6 +2132,7 @@ pub fn scalar_kind(key: &str) -> Option<ScalarKind> {
         | "collapse_tool_calls"
         | "banner"
         | "terminal_title"
+        | "terminal_status"
         | "session_titles"
         | "checkpoints"
         | "context"
@@ -2276,6 +2285,10 @@ pub const SETTING_HELP: &[(&str, &str)] = &[
     (
         "terminal_title",
         "Show the session and whether it is idle, working or waiting in the window title.",
+    ),
+    (
+        "terminal_status",
+        "Tell a terminal that shows it, and Herdr around it, whether a session works, waits for you or is done.",
     ),
     (
         "statusline",
@@ -3256,6 +3269,10 @@ fn apply_user(settings: &mut Settings, user: &UserConfig, layer: Layer) {
         settings.terminal_title = title;
         settings.sources.record("terminal_title", layer);
     }
+    if let Some(status) = user.terminal_status {
+        settings.terminal_status = status;
+        settings.sources.record("terminal_status", layer);
+    }
     if let Some(names) = &user.statusline {
         let mut fields: Vec<String> = Vec::with_capacity(names.len());
         for raw in names {
@@ -4051,6 +4068,7 @@ pub fn to_status_json(settings: &Settings, workspace: &Utf8Path) -> serde_json::
         "hyperlinks": settings.hyperlinks,
         "notify": settings.notify,
         "terminal_title": settings.terminal_title,
+        "terminal_status": settings.terminal_status,
         "statusline": settings.statusline,
         "ascii": settings.ascii,
         "auto_upgrade": settings.auto_upgrade.as_str(),

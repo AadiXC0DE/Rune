@@ -19,6 +19,7 @@ use rune_tools::registry::Registry;
 
 use super::approval::approval_preview;
 use super::compaction::request_estimate;
+use super::doing::Doing;
 use super::models::lock_model;
 use super::permissions::lock_rules;
 use super::prefix::FrozenObjective;
@@ -504,8 +505,7 @@ impl Host for SessionHost {
                     && let Ok(mut started) = self.turn_started.lock()
                 {
                     if started.is_none() {
-                        self.set_progress(3);
-                        self.set_title_state("working");
+                        self.set_doing(Doing::Working);
                     }
                     started.get_or_insert_with(std::time::Instant::now);
                 }

@@ -11,6 +11,7 @@ use rune_term::theme::Slot;
 use rune_term::transcript::{self, Entry};
 
 use super::commands::{Step, TurnCommands, report};
+use super::doing::Doing;
 use super::line::{Conversation, Keys};
 use super::mentions::names_a_file_without_a_mention;
 use super::models::TurnModel;
@@ -413,12 +414,12 @@ impl Conversation<'_> {
             return Err(err);
         }
         host.set_progress(2);
-        host.set_title_state("idle");
-        let how = if err.code() == ErrorCode::Cancelled {
-            "finished"
+        let (doing, how) = if err.code() == ErrorCode::Cancelled {
+            (Doing::Idle, "finished")
         } else {
-            "failed"
+            (Doing::Failed, "failed")
         };
+        host.set_doing(doing);
         host.notify_turn_end(keys.reader.focus(), host.turn_elapsed(), how);
         let lines = report_failed_turn(&err, host, ran.diagnostic.as_deref(), &self.provider_name);
         let recovery = if err.code() == ErrorCode::Cancelled {
@@ -492,8 +493,7 @@ impl Conversation<'_> {
         // terminal's own scrollback, so it stays readable with the
         // terminal's search and copy. Nothing else writes to the
         // terminal: the region below is redrawn in place.
-        host.set_progress(0);
-        host.set_title_state("idle");
+        host.set_doing(Doing::Done);
         host.notify_turn_end(keys.reader.focus(), elapsed.unwrap_or_default(), "finished");
         let mut lines = report_turn(outcome, host, &reasoning)?;
         let proof = crate::proof::of_turn(outcome, host.context.workspace());

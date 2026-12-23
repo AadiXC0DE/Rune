@@ -23,6 +23,10 @@ pub(super) struct Screen {
     progress_supported: bool,
     /// Whether the window title shows the session and its state.
     pub(super) title_enabled: bool,
+    /// Whether the terminal answered that it shows what a program is doing.
+    pub(super) program_status: bool,
+    /// What it was last told of that.
+    pub(super) program_status_sent: Mutex<String>,
     /// The window title last written.
     window_title: Mutex<String>,
     /// Escape sequences to send with the next frame, in one write with it.
@@ -84,10 +88,13 @@ impl Screen {
         (width, height): (u16, u16),
         progress_supported: bool,
         title_enabled: bool,
+        program_status: bool,
     ) -> Self {
         Self {
             progress_supported,
             title_enabled,
+            program_status,
+            program_status_sent: Mutex::default(),
             window_title: Mutex::default(),
             pending_escapes: Mutex::default(),
             width: std::sync::atomic::AtomicU16::new(width),
@@ -111,7 +118,7 @@ impl Screen {
     pub(super) fn pinned(width: u16, height: u16) -> Self {
         Self {
             pinned_size: Some((width, height)),
-            ..Self::new((width, height), false, false)
+            ..Self::new((width, height), false, false, false)
         }
     }
 }
@@ -804,7 +811,7 @@ pub(super) fn terminal_height() -> u16 {
 
 /// Returns true for a terminal known to show the progress escape, and never
 /// inside tmux, which would pass it to whatever terminal is attached.
-pub(super) fn supports_progress(lookup: impl Fn(&str) -> Option<String>) -> bool {
+pub(crate) fn supports_progress(lookup: impl Fn(&str) -> Option<String>) -> bool {
     if lookup("TMUX").is_some() {
         return false;
     }

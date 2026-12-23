@@ -24,6 +24,7 @@ use super::calls::{Calls, hyperlinks_enabled};
 use super::composer::{Drafts, prompt_marker};
 use super::context_meter::Meter;
 use super::costs::{Costs, Totals};
+use super::doing::Doing;
 use super::models::resolve_context_window;
 use super::plan_block::{PLAN_PIN_MIN_HEIGHT, PlanBlock};
 use super::prefix::Prefix;
@@ -148,7 +149,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         reader.set_keymap(keymap);
     }
     let keyed = reader.is_active();
-    rune_term::modes::before_exit(rune_exec::session::end_all);
+    rune_term::modes::before_exit(end_what_runs);
 
     let probe = rune_term::probe::run(
         TerminalEnv::from_lookup(|k| std::env::var(k).ok()),
@@ -249,6 +250,10 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     } else {
         Channel::None
     };
+    let told = keyed && !config.accessible && settings.terminal_status;
+    if told {
+        crate::herdr::start();
+    }
     let mut host = SessionHost {
         prefix: Prefix::new(
             opening,
@@ -343,11 +348,12 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         // resized while the session runs is picked up.
         screen: Screen::new(
             (terminal_width(), terminal_height()),
-            keyed && !config.accessible && supports_progress(|key| std::env::var(key).ok()),
+            told && supports_progress(|key| std::env::var(key).ok()),
             keyed
                 && !config.accessible
                 && settings.terminal_title
                 && probe.caps.env.term.as_deref() != Some("dumb"),
+            told && probe.caps.program_status,
         ),
         caps: probe.caps,
         depth,
@@ -514,8 +520,8 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         if host.screen.title_enabled {
             lock_value(&host.screen.pending_escapes).extend_from_slice(b"\x1b[22;2t");
             rune_term::modes::mark(|modes| modes.title_pushed = true);
-            host.set_title_state("idle");
         }
+        host.set_doing(Doing::Idle);
         let painted = host.paint(&opening, None, &prompt_row, &[], caret)?;
         if let Ok(mut sink) = out.lock() {
             sink.write_all(&painted)?;
@@ -592,6 +598,12 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
             }
         };
     }
+}
+
+/// What a signal that ends the process leaves for this program to do.
+fn end_what_runs() {
+    crate::herdr::release();
+    rune_exec::session::end_all();
 }
 
 /// One tip per session start, in turn. Each names a feature that exists.

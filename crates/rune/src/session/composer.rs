@@ -823,6 +823,7 @@ pub(super) fn suspend_session(host: &SessionHost, out: &LiveSink) -> Result<()> 
     }
     rune_term::modes::suspend();
     crate::program_resume::repeat();
+    crate::herdr::repeat();
     Ok(())
 }
 

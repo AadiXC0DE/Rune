@@ -1758,6 +1758,30 @@ Rune is covered: a terminal, `rune ask`, `rune review` and an editor, except run
 the question. Whether a session is open is asked of the operating system, not read from
 a file, so a process that was killed never shows as working.
 
+A session in a terminal also says it to what shows the terminal, so that a tab or a
+list of panes can name the one that waits for you:
+
+- the window title says `idle`, `working` or `waiting for you`; `terminal_title` turns
+  that off;
+- a terminal that knows the Program Status Protocol, OSC 7501 (kitty from 0.50, iTerm2,
+  tmux from 3.9 and Rex when this was written), is told idle, working, waiting for an
+  approval or for an answer, done, or failed. Rune asks when a session starts and tells
+  only a terminal that answers, which works over SSH as well. tmux answers for itself and
+  passes the state of the active pane on. No terminal on Windows is known to take part,
+  so none is asked there;
+- Windows Terminal, ConEmu, Ghostty, VS Code and iTerm2 get their progress sign, OSC 9;4:
+  running, paused while you are needed, and red after a failure;
+- in a pane of Herdr, which names itself with `HERDR_ENV`, Rune calls the program in
+  `HERDR_BIN_PATH` with idle, working or blocked, and with the command that brings the
+  session back. That command is left out when a `RUNE_*` variable is set or `rune` is not
+  found on `PATH`. A call gets 2 seconds and nothing waits for it.
+
+The title names the session; nothing else of what you or the model wrote is part of this.
+All of it is taken back when Rune ends, also by a signal or a crash, and while your editor
+or the shell has the terminal. Nothing is sent into a pipe, by `rune ask`, or with
+`--accessible`. `terminal_status = false` turns all but the title off, and `rune doctor`
+says what is used here and why.
+
 `--json` gives each session `state`, `asks` or `reason`, `since`, `open_in`
 (`terminal`, `ask`, `review` or `editor`, null when nothing has it open), `pid`,
 `folder`, `turns`, `events`, `updated_at` and `title`.
@@ -2428,6 +2452,7 @@ described nowhere else here:
 | `banner` | `true`, `false` | open a session with the version and a tip |
 | `statusline` | every field | the fields of the status row, the most important first: `model`, `mode`, `unsandboxed`, `context`, `queued`, `agents`, `effort`, `net`, `branch`, `mcp`, `cost`, `tasks`, `workspace`, `session` |
 | `terminal_title` | `true`, `false` | show the session and its state in the title of the window |
+| `terminal_status` | `true`, `false` | tell a terminal that shows it, and Herdr, what the session is doing; see [Saved sessions](#saved-sessions) |
 | `notify` | `auto`, `bell`, `off` | tell you that a turn ended or waits for you while the terminal is in the background |
 | `reasoning` | `collapsed`, `tail`, `full` | how the model's reasoning is shown |
 | `collapse_tool_calls` | `true`, `false` | show a group of tool calls as one line |

@@ -30,6 +30,8 @@ const FORMAT_OTHER_KEYS_OFF: &[u8] = crate::probe::FORMAT_OTHER_KEYS_RESET.as_by
 const WRAP_ON: &[u8] = b"\x1b[?7h";
 /// Clears a progress indicator.
 const PROGRESS_OFF: &[u8] = b"\x1b]9;4;0;0\x07";
+/// Takes back what the terminal was told the program is doing (OSC 7501).
+const PROGRAM_STATUS_CLEAR: &[u8] = b"\x1b]7501;state=clear\x1b\\";
 /// Restores the window title pushed at start.
 const TITLE_POP: &[u8] = b"\x1b[23;2t";
 /// Leaves the alternate screen.
@@ -60,6 +62,8 @@ pub struct ModeState {
     pub title_pushed: bool,
     /// A progress indicator was sent.
     pub progress_sent: bool,
+    /// The terminal was told what the program is doing.
+    pub program_status_sent: bool,
     /// The alternate screen is shown.
     pub alternate_screen: bool,
 }
@@ -73,6 +77,7 @@ const NONE: ModeState = ModeState {
     focus: false,
     title_pushed: false,
     progress_sent: false,
+    program_status_sent: false,
     alternate_screen: false,
 };
 
@@ -80,6 +85,9 @@ static MODES: Mutex<ModeState> = Mutex::new(NONE);
 /// The modes in force when the process was paused, to turn back on, and
 /// whether the pause left the alternate screen.
 static PAUSED: Mutex<Option<(ModeState, bool)>> = Mutex::new(None);
+/// What the terminal was last told the program is doing, to say it again after a
+/// pause.
+static PROGRAM_STATUS: Mutex<String> = Mutex::new(String::new());
 /// Set when the process was resumed and the screen must be drawn again.
 static REDRAW: AtomicBool = AtomicBool::new(false);
 
@@ -92,6 +100,19 @@ fn modes() -> std::sync::MutexGuard<'static, ModeState> {
 /// Records a mode change.
 pub fn mark(change: impl FnOnce(&mut ModeState)) {
     change(&mut modes());
+}
+
+/// Records the sequence that tells the terminal what the program is doing, so
+/// every way out takes it back and a resumed process says it again.
+pub fn mark_program_status(sequence: &str) {
+    sequence.clone_into(&mut program_status());
+    mark(|modes| modes.program_status_sent = true);
+}
+
+fn program_status() -> std::sync::MutexGuard<'static, String> {
+    PROGRAM_STATUS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Returns the modes on now.
@@ -121,8 +142,9 @@ pub fn restore_bytes(state: &ModeState) -> Vec<u8> {
         }
     }
     out.extend_from_slice(WRAP_ON);
-    let marked: [(bool, &[u8]); 3] = [
+    let marked: [(bool, &[u8]); 4] = [
         (state.progress_sent, PROGRESS_OFF),
+        (state.program_status_sent, PROGRAM_STATUS_CLEAR),
         (state.title_pushed, TITLE_POP),
         (state.alternate_screen, ALTERNATE_OFF),
     ];
@@ -254,7 +276,10 @@ pub fn reapply() -> bool {
     if state.raw {
         let _ = crossterm::terminal::enable_raw_mode();
     }
-    let out = reapply_bytes(&state, resumed, left_alternate);
+    let mut out = reapply_bytes(&state, resumed, left_alternate);
+    if resumed && state.program_status_sent {
+        out.extend_from_slice(program_status().as_bytes());
+    }
     if !out.is_empty() {
         let mut stdout = std::io::stdout();
         let _ = stdout.write_all(&out);
@@ -391,6 +416,7 @@ mod tests {
             focus: true,
             title_pushed: true,
             progress_sent: true,
+            program_status_sent: true,
             alternate_screen: true,
         };
         let bytes = restore_bytes(&all);
@@ -405,6 +431,7 @@ mod tests {
             FORMAT_OTHER_KEYS_OFF,
             WRAP_ON,
             PROGRESS_OFF,
+            PROGRAM_STATUS_CLEAR,
             TITLE_POP,
             ALTERNATE_OFF,
             SHOW_CURSOR,
@@ -440,6 +467,7 @@ mod tests {
             TITLE_POP,
             ALTERNATE_OFF,
             PROGRESS_OFF,
+            PROGRAM_STATUS_CLEAR,
         ] {
             assert!(find(&bytes, part).is_none(), "{part:?}");
         }

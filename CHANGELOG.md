@@ -125,6 +125,11 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Sessions
 
+- A terminal that shows what its programs are doing (OSC 7501: kitty, iTerm2, tmux 3.9)
+  marks the session that works, waits for your approval or answer, is done, or failed.
+  Rune tells only a terminal that says it understands. In a pane of Herdr the state is
+  told as well, with the command that brings the session back. `terminal_status = false`
+  turns it off, and `rune doctor` says what is used.
 - `rune sessions` and the list of `/resume` say what each session is doing: waiting for
   you, with its question, working, failed, with the reason, stopped or done, whether a
   terminal, `rune ask`, `rune review` or an editor runs it, and for how long. Those that wait

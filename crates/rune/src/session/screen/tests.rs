@@ -6,6 +6,7 @@ use rune_agent::turn::Event;
 use super::*;
 use crate::session::approval::{ApprovalRequest, collect_approval, draw_choice};
 use crate::session::composer::draw_prompt;
+use crate::session::doing::Doing;
 use crate::session::questions::collect_questions;
 use crate::session::test_support::{SharedSink, end_frame_interval, fixture_question, test_host};
 use crate::session::turns::close_turn;
@@ -79,6 +80,34 @@ fn a_wait_for_the_user_pauses_the_progress_indicator() {
     let paused = "\u{1b}]9;4;4;0\u{7}";
     let working = "\u{1b}]9;4;3;0\u{7}";
     assert_eq!(sent, [paused, working, paused, working].concat());
+}
+
+#[test]
+fn a_terminal_that_knows_the_protocol_is_told_each_new_state_once() {
+    let mut host = test_host();
+    let sent = |host: &SessionHost| {
+        String::from_utf8(std::mem::take(&mut *lock_value(
+            &host.screen.pending_escapes,
+        )))
+        .expect("utf8")
+    };
+    host.set_doing(Doing::Working);
+    assert_eq!(sent(&host), "");
+    host.screen.program_status = true;
+    let all = [
+        (Doing::Idle, "state=idle"),
+        (Doing::Working, "state=working"),
+        (Doing::Approval, "state=blocked:kind=permission"),
+        (Doing::Question, "state=blocked:kind=question"),
+        (Doing::Done, "state=done"),
+        (Doing::Failed, "state=error"),
+    ];
+    for (doing, keys) in all {
+        host.set_doing(doing);
+        host.set_doing(doing);
+        assert_eq!(sent(&host), format!("\u{1b}]7501;{keys}:app=rune\u{1b}\\"));
+    }
+    assert!(rune_term::modes::current().program_status_sent);
 }
 
 #[test]

@@ -40,6 +40,7 @@ mod file_index;
 mod headless_command;
 mod help;
 mod helper_usage;
+mod herdr;
 mod hints;
 mod hooks;
 mod hosts;
@@ -1223,6 +1224,7 @@ fn install_crash_hook(command: &'static str) {
     let written = std::sync::atomic::AtomicBool::new(false);
     std::panic::set_hook(Box::new(move |info| {
         previous(info);
+        herdr::release();
         // A panic on another thread while this one runs writes nothing more.
         if written.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return;

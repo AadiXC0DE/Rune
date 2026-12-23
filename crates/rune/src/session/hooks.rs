@@ -155,6 +155,7 @@ pub(super) struct SessionEnd<'a> {
 impl Drop for SessionEnd<'_> {
     fn drop(&mut self) {
         if let Some(reason) = self.reason {
+            crate::herdr::release();
             self.host.end_session(reason);
         }
     }

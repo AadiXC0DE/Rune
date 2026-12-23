@@ -21,6 +21,7 @@ use rune_term::transcript;
 use rune_tools::contract::ToolOutput;
 
 use super::calls::edit_hunks;
+use super::doing::Doing;
 use super::permissions::lock_rules;
 use super::pickers::draw_field;
 use super::screen::{LockedSink, RowKind};
@@ -453,8 +454,7 @@ pub(super) fn collect_approval(
     host: &SessionHost,
     reader: &mut rune_term::input::KeyReader,
 ) -> ApprovalAnswer {
-    host.set_title_state("waiting for you");
-    host.set_progress(4);
+    host.set_doing(Doing::Approval);
     host.notify_unfocused(
         reader.focus(),
         host.turn_elapsed(),
@@ -463,8 +463,7 @@ pub(super) fn collect_approval(
     let answer = collect_approval_inner(request, host, reader);
     reader.set_context(rune_term::keys::Context::Menu);
     lock_value(&host.approvals.hint).take();
-    host.set_title_state("working");
-    host.set_progress(3);
+    host.set_doing(Doing::Working);
     answer
 }
 

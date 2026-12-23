@@ -11,6 +11,7 @@
 //! - what a line does: `line`, `commands`, `message`, `typed`, `aside`;
 //! - a turn: `turns`, `host`, `approval`, `questions`, `hooks`, `turn_report`;
 //! - what is drawn: `screen`, `stream`, `calls`, `plan_block`, `status`, `viewer`;
+//! - what the terminal and a program around it are told: `doing`;
 //! - one file for each of the larger commands, by its name.
 
 use std::io::Write as _;
@@ -76,6 +77,7 @@ mod completing;
 mod composer;
 mod context_meter;
 mod costs;
+mod doing;
 mod export;
 mod go_on;
 mod hooks;
@@ -119,6 +121,7 @@ pub(crate) use export::call_subject;
 pub use opening::run;
 pub(crate) use rune_tools::contract::base64_encode;
 pub(crate) use saved::attach_results;
+pub(crate) use screen::supports_progress;
 pub use setup::{can_open_unconnected, prepare_unconnected};
 pub use theme::check_theme;
 
@@ -490,6 +493,7 @@ fn converse(live: Live) -> Result<Ended> {
         let mut reason = ExitReason::EndOfInput;
         loop {
             write_sequence(&out, crate::program_resume::report(&host.session_id_name()));
+            crate::herdr::session(&host.session_id_name());
             newer.name_once(&host);
             // A message queued during the last turn starts the next one by
             // itself. A turn that failed or was interrupted has already put

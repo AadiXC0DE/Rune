@@ -191,6 +191,7 @@ fn run_with(
         check_legacy_layout(),
         update_check(settings, latest),
         check_terminal(),
+        check_status(settings),
         windows_configuration(
             check_config_layers(settings),
             cfg!(windows),
@@ -296,6 +297,11 @@ pub fn catalogue() -> Vec<(&'static str, &'static str, &'static str)> {
             "use a terminal with the missing feature",
         ),
         (
+            "session state",
+            "who is told whether a session works, waits or is done",
+            "set terminal_status, or use a terminal that knows OSC 7501",
+        ),
+        (
             "configuration",
             "every configuration layer",
             "fix or remove the named key",
@@ -380,6 +386,44 @@ fn check_terminal() -> Check {
         "terminal",
         rune_term::probe::TerminalCaps::from_env(env).summary(),
     )
+}
+
+/// Who a session tells what it is doing, and why.
+fn check_status(settings: &Settings) -> Check {
+    const NAME: &str = "session state";
+    if !settings.terminal_status {
+        return Check::ok(NAME, "told to nobody; terminal_status is false");
+    }
+    if !std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+        return Check::skipped(NAME, "standard output is not a terminal");
+    }
+    let env = |name: &str| std::env::var(name).ok();
+    // Asked as a session asks. The question shows nothing, and it is what
+    // decides.
+    let probe = rune_term::probe::run_once(
+        rune_term::probe::TerminalEnv::from_lookup(env),
+        env("RUNE_NO_PROBE").as_deref() != Some("1"),
+    );
+    let mut told = vec![
+        if probe.caps.program_status {
+            "the terminal, which answered that it knows OSC 7501"
+        } else if probe.ran {
+            "not the terminal by OSC 7501, it did not answer that it knows it"
+        } else {
+            "not the terminal by OSC 7501, it was not asked"
+        }
+        .to_owned(),
+    ];
+    if crate::session::supports_progress(env) {
+        told.push("its progress sign, OSC 9;4".to_owned());
+    }
+    if let Some((program, _)) = crate::herdr::announced() {
+        told.push(format!(
+            "Herdr, which named {} in HERDR_BIN_PATH",
+            program.display()
+        ));
+    }
+    Check::ok(NAME, told.join("; "))
 }
 
 /// The provider: configured, reachable, accepting the key and listing the
