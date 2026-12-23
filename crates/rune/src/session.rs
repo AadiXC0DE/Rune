@@ -9,7 +9,8 @@ use std::fmt::Write as _;
 use std::io::{BufRead, IsTerminal as _, Write as _};
 use std::sync::{Arc, Mutex, mpsc};
 
-use crate::auto_review::{AutoReview, OpenCall, Verdict, held_reason};
+use crate::auto_review::{AutoReview, Left, OpenCall};
+use crate::checkpoint::{OUTSIDE_CHANGES, RestoreAsk, error_lines, outside_change_lines};
 use crate::context_watch;
 use crate::session_log::{self, Recorder};
 use camino::{Utf8Path, Utf8PathBuf};
@@ -1750,6 +1751,9 @@ impl Host for SessionHost {
     }
 }
 
+/// How a user who is asked too often about reviewed actions decides them all.
+const ASK_MODE_HINT: &str = "`/permissions ask` asks you about each one instead";
+
 impl crate::auto_review::Keeper for SessionHost {
     fn keep(&self, files: &[String], command: &str) -> std::result::Result<(), String> {
         let checkpoints = self
@@ -1844,28 +1848,17 @@ impl SessionHost {
         if granted {
             return self.request_approval(name, action, reason);
         }
-        match self.review.settle(&call) {
-            Verdict::Routine(why) => (Outcome::Allow, why),
-            Verdict::Cleared => (Outcome::Allow, format!("{reason}; cleared by review")),
-            Verdict::Person(why) => self.request_approval(name, action, why),
-            Verdict::Unreviewed => self.request_approval(name, action, reason),
-            Verdict::Unanswered(failure) => {
-                self.commit_notice(&format!(
-                    "the safety reviewer could not answer ({failure}); asking you instead"
-                ));
-                self.request_approval(name, action, reason)
-            }
-            Verdict::Held(why) => {
-                if let Some(hint) = self.review.hint_after_hold() {
-                    self.commit_notice(hint);
-                }
-                let why = held_reason(&why);
-                match self.request_approval(name, action, why.clone()) {
-                    // Nobody is there to ask, so the hold stands.
-                    (Outcome::Ask, _) => (Outcome::Deny, why),
-                    answered => answered,
-                }
-            }
+        let tell = |text: &str| self.commit_notice(text);
+        match self
+            .review
+            .settle_with_user(&call, reason, ASK_MODE_HINT, &tell)
+        {
+            Left::Run(why) => (Outcome::Allow, why),
+            Left::Ask { why, held } => match self.request_approval(name, action, why.clone()) {
+                // Nobody is there to ask, so the hold stands.
+                (Outcome::Ask, _) if held => (Outcome::Deny, why),
+                answered => answered,
+            },
         }
     }
 
@@ -2732,63 +2725,11 @@ impl SessionHost {
     ///
     /// None when the session has no checkpoints, so the per-file record is used.
     fn checkpoint_restore(&self, ask: RestoreAsk, dry_run: bool) -> Option<Vec<String>> {
-        use crate::checkpoint::{RestoreReport, RestoreRequest};
-        use rune_session::event::RestoreDirection;
         let checkpoints = self.checkpoints.as_ref()?;
-        let redo = ask == RestoreAsk::Redo;
-        let outcome = checkpoints.restore(
-            |timeline| {
-                let found = if redo {
-                    timeline.redo_target()
-                } else {
-                    timeline.undo_target()
-                };
-                Ok(found.map(|(turn, target)| RestoreRequest {
-                    turn,
-                    target,
-                    direction: if redo {
-                        RestoreDirection::Redo
-                    } else {
-                        RestoreDirection::Undo
-                    },
-                    by_id: false,
-                }))
-            },
-            ask == RestoreAsk::UndoConfirm,
-            dry_run,
-        );
-        let lines = match outcome {
-            Ok(None) if redo => vec!["nothing to redo".to_owned()],
-            Ok(None) => vec!["nothing to undo: no turn in this session changed files".to_owned()],
-            Ok(Some((_, RestoreReport::OutsideChanges(changes)))) => outside_change_lines(&changes),
-            Ok(Some((request, RestoreReport::Done(changes)))) => {
-                let turn = request.turn;
-                let heading = if dry_run {
-                    format!("undo preview: going back to before turn {turn} would")
-                } else if redo {
-                    self.queue_update(format!(
-                        "Files were restored to their state after turn {turn}."
-                    ));
-                    format!("restored the workspace to after turn {turn}")
-                } else {
-                    self.queue_update(format!(
-                        "Files were restored to their state before turn {turn}."
-                    ));
-                    format!("restored the workspace to before turn {turn}")
-                };
-                let line = |change: &crate::checkpoint::FileChange| {
-                    if redo {
-                        change.line()
-                    } else {
-                        change.undo_line(!dry_run)
-                    }
-                };
-                std::iter::once(heading)
-                    .chain(changes.iter().map(line))
-                    .collect()
-            }
-            Err(err) => error_lines(&err),
-        };
+        let (lines, update) = crate::checkpoint::undo_or_redo(checkpoints, ask, dry_run);
+        if let Some(update) = update {
+            self.queue_update(update);
+        }
         Some(lines)
     }
 
@@ -2804,7 +2745,7 @@ impl SessionHost {
     fn follow_session(&self, paths: &Paths, id: &SessionId, same_files: bool) {
         self.set_session_id(id.as_str());
         if let Some(checkpoints) = &self.checkpoints {
-            follow_checkpoints(checkpoints, paths, id, same_files);
+            checkpoints.follow_log(paths, id, same_files);
             // Its turns are counted anew, so the next one is waited for again.
             self.checkpoint_waited
                 .store(0, std::sync::atomic::Ordering::SeqCst);
@@ -5004,7 +4945,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     // A resumed session can undo the turns it ran before, so its timeline is
     // rebuilt from the checkpoints and restores its log holds.
     if let (Some(checkpoints), Some(id)) = (&checkpoints, &config.resume) {
-        follow_checkpoints(checkpoints, &config.paths, id, false);
+        checkpoints.follow_log(&config.paths, id, false);
     }
     let (preimage_dir, preimage_count, resumed_undo) = if no_repository {
         let dir = config.paths.session_dir(&session_id).join("preimages");
@@ -11280,29 +11221,6 @@ fn no_checkpoint(turn: u64) -> RuneError {
     )
 }
 
-/// What precedes the files a restore would replace although no turn changed them.
-const OUTSIDE_CHANGES: &str = "these files changed outside this session since the last checkpoint:";
-
-/// The lines shown when files changed outside the session since its last checkpoint.
-fn outside_change_lines(changes: &[crate::checkpoint::FileChange]) -> Vec<String> {
-    let mut lines = vec![OUTSIDE_CHANGES.to_owned()];
-    lines.extend(changes.iter().map(crate::checkpoint::FileChange::line));
-    lines.push(
-        "run /undo confirm to restore anyway (a snapshot of the current state is kept, so /redo brings it back)"
-            .to_owned(),
-    );
-    lines
-}
-
-/// An error and its hint, one line each.
-fn error_lines(err: &RuneError) -> Vec<String> {
-    let mut lines = vec![err.to_string()];
-    if let Some(hint) = err.hint() {
-        lines.push(format!("hint: {hint}"));
-    }
-    lines
-}
-
 /// A unified diff in the direction undo applies, with three context lines.
 ///
 /// One hunk covers the changed region. Common leading and trailing lines are
@@ -14395,38 +14313,7 @@ fn start_checkpoints(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .workspace_checkpoint(event)
     });
-    match crate::checkpoint::Shadow::open(paths, workspace) {
-        Ok(Some(shadow)) => (
-            Some(crate::checkpoint::Checkpoints::start(
-                shadow,
-                session.to_owned(),
-                record,
-                notify,
-            )),
-            false,
-        ),
-        Ok(None) => (None, true),
-        Err(error) => {
-            notify(format!("checkpoint failed: {}", error.message()));
-            (None, false)
-        }
-    }
-}
-
-/// Rebuilds the checkpoint timeline of session `id` from its log and goes on
-/// with it. `same_files` says that the session goes on from the files as they are.
-fn follow_checkpoints(
-    checkpoints: &crate::checkpoint::Checkpoints,
-    paths: &Paths,
-    id: &SessionId,
-    same_files: bool,
-) {
-    let events: Vec<rune_session::event::SessionEvent> =
-        rune_session::store::load_read_only(&paths.session_dir(id))
-            .map(|log| log.events.into_iter().map(|frame| frame.event).collect())
-            .unwrap_or_default();
-    let timeline = crate::checkpoint::Timeline::from_events(&events);
-    checkpoints.follow(id.as_str(), timeline, same_files);
+    crate::checkpoint::open(paths, workspace, session, record, notify)
 }
 
 /// The notice a session without a repository shows the first time a command runs.
@@ -15147,14 +15034,6 @@ impl ReasoningMode {
             Self::Full => "full",
         }
     }
-}
-
-/// Which restore a slash command asked for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RestoreAsk {
-    Undo,
-    UndoConfirm,
-    Redo,
 }
 
 /// Handles a slash command.

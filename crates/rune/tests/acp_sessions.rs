@@ -49,8 +49,11 @@ fn an_editor_session_applies_shipped_and_configured_rules_and_runs_what_is_appro
         ),
         shell("list", "ls"),
         shell("denied", "mkdir refused"),
-        shell("asked", "mkdir made"),
+        // Every sandbox leaves this to the reviewer, and it leaves it to the user.
+        shell("asked", "echo more >> notes.txt"),
+        Turn::text("caution: FIXTURE_HOLD"),
         Turn::text("done"),
+        Turn::text("nothing checks it"),
     ]);
     let mut editor = Editor::start(
         root.path(),
@@ -61,7 +64,11 @@ fn an_editor_session_applies_shipped_and_configured_rules_and_runs_what_is_appro
     editor.prompt(3, &session);
 
     let results = results(&provider);
-    assert_eq!(editor.asked, ["Running mkdir made"], "{results:?}");
+    assert_eq!(
+        editor.asked,
+        ["Running echo more >> notes.txt"],
+        "{results:?}"
+    );
     assert!(results[0].contains("note text"), "{results:?}");
     assert!(workspace.join("new.txt").is_file(), "{results:?}");
     assert!(results[2].contains("notes.txt"), "{results:?}");
@@ -75,7 +82,8 @@ fn an_editor_session_applies_shipped_and_configured_rules_and_runs_what_is_appro
         editor.ran_ids
     );
     // The approved command ran, on a host without a sandbox too.
-    assert!(workspace.join("made").is_dir(), "{results:?}");
+    let notes = std::fs::read_to_string(workspace.join("notes.txt")).expect("notes");
+    assert!(notes.contains("more"), "{results:?}");
 }
 
 #[test]

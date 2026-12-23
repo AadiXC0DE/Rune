@@ -49,13 +49,13 @@ use rune_tools::contract::{ExecutionContext, ToolOutput};
 use rune_tools::workspace::FileLimits;
 use serde_json::{Value, json};
 
-use crate::extras::{Extras, SessionSetup, Submitted, TurnScope};
+use crate::extras::{AskedCall, Extras, Record, SessionSetup, Settled, Submitted, TurnScope};
 use crate::jsonrpc::{FrameError, Id, Message, Request, Response, RpcError, Writer};
 use crate::models::{ModelProfile, Models, RequestSettings};
 use crate::prompt::{Prompt, SessionImages};
 use crate::session::{
     Defaults, HostTool, SessionConfig, Sessions, available_commands_update, config_options,
-    current_mode_update, kind_for_name, message_chunk, modes, plan_update, tool_call,
+    current_mode_update, kind_for_name, message_chunk, modes, plan_update, text_block, tool_call,
     tool_call_update, tool_title, usage_update,
 };
 
@@ -784,7 +784,7 @@ impl<W: Write + Send + 'static> Server<W> {
     }
 
     /// Answers `session/new`.
-    fn new_session(&self, params: &Value) -> std::result::Result<Value, RpcError> {
+    fn new_session(self: &Arc<Self>, params: &Value) -> std::result::Result<Value, RpcError> {
         let roots = additional_roots(params)?;
         let workspace = optional_string(params, "cwd")?
             .map_or_else(|| self.config.workspace.clone(), Utf8PathBuf::from);
@@ -814,7 +814,7 @@ impl<W: Write + Send + 'static> Server<W> {
     }
 
     /// Answers `session/load`, replaying the stored conversation first.
-    fn load_session(&self, params: &Value) -> std::result::Result<Value, RpcError> {
+    fn load_session(self: &Arc<Self>, params: &Value) -> std::result::Result<Value, RpcError> {
         let id = string_field(params, "sessionId")?;
         let roots = additional_roots(params)?;
         let mcp = crate::mcp::connect(params, &self.config.limits)?;
@@ -841,7 +841,7 @@ impl<W: Write + Send + 'static> Server<W> {
     }
 
     /// Answers `session/resume`, which replays nothing.
-    fn resume_session(&self, params: &Value) -> std::result::Result<Value, RpcError> {
+    fn resume_session(self: &Arc<Self>, params: &Value) -> std::result::Result<Value, RpcError> {
         let id = string_field(params, "sessionId")?;
         let roots = additional_roots(params)?;
         let mcp = crate::mcp::connect(params, &self.config.limits)?;
@@ -897,7 +897,7 @@ impl<W: Write + Send + 'static> Server<W> {
 
     /// Keeps the setup of a session that is open now, unless it is the
     /// connection's own. `resumed` says that the session has a past.
-    fn keep_setup(&self, id: &str, setup: &Arc<Setup>, resumed: bool) {
+    fn keep_setup(self: &Arc<Self>, id: &str, setup: &Arc<Setup>, resumed: bool) {
         if Arc::ptr_eq(setup, &self.config) {
             return;
         }
@@ -908,7 +908,18 @@ impl<W: Write + Send + 'static> Server<W> {
         if before.is_none()
             && let Some(extras) = &setup.extras
         {
-            extras.opened(id, resumed);
+            // Weak, because the server holds the session's parts.
+            let (server, session) = (Arc::downgrade(self), id.to_owned());
+            let record: Record = Arc::new(move |event| {
+                let server = server
+                    .upgrade()
+                    .ok_or_else(|| RuneError::new(ErrorCode::Cancelled, "the connection ended"))?;
+                let mut sessions = server.sessions.lock().map_err(|_| {
+                    RuneError::new(ErrorCode::Internal, "the session state is unavailable")
+                })?;
+                sessions.record(&session, event).map(|_| ())
+            });
+            extras.opened(id, resumed, record);
         }
     }
 
@@ -982,19 +993,18 @@ impl<W: Write + Send + 'static> Server<W> {
     fn close_session(&self, params: &Value) -> std::result::Result<Value, RpcError> {
         let id = string_field(params, "sessionId")?;
         self.cancel_session(&id);
-        let mut sessions = self.lock_sessions()?;
-        sessions
-            .close(&id)
-            .map_err(|err| RpcError::from_rune(&err))?;
-        drop(sessions);
         let setup = self
             .setups
             .lock()
             .map_or(None, |mut setups| setups.remove(&id));
         if let Some(setup) = setup {
-            // Nothing a closed session started keeps running.
+            // Nothing a closed session started keeps running. Its log is still
+            // open here, for what is left to write.
             Self::end_setup(&id, &setup);
         }
+        self.lock_sessions()?
+            .close(&id)
+            .map_err(|err| RpcError::from_rune(&err))?;
         Ok(json!({}))
     }
 
@@ -1068,8 +1078,14 @@ impl<W: Write + Send + 'static> Server<W> {
             Err(_) => return,
         };
         let commands = self.custom_commands(&workspace);
+        let own = self
+            .setup(session)
+            .extras
+            .as_ref()
+            .map(|extras| extras.commands())
+            .unwrap_or_default();
         self.send(&Message::Notification(available_commands_update(
-            session, &commands,
+            session, &own, &commands,
         )));
     }
 
@@ -1150,7 +1166,7 @@ impl<W: Write + Send + 'static> Server<W> {
 
     /// Answers `_rune/session/fork`: a new session that starts from a copy of
     /// this one's conversation, which the original keeps unchanged.
-    fn fork_session(&self, params: &Value) -> std::result::Result<Value, RpcError> {
+    fn fork_session(self: &Arc<Self>, params: &Value) -> std::result::Result<Value, RpcError> {
         let id = string_field(params, "sessionId")?;
         let running = self.active.lock().map_or(true, |active| {
             active.session.as_deref() == Some(id.as_str())
@@ -1413,6 +1429,21 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
         }
     };
 
+    let own = queued
+        .prompt
+        .text
+        .strip_prefix('/')
+        .and_then(|text| setup.extras.as_ref()?.command(text));
+    if let Some(answer) = own {
+        for (kind, text) in [
+            ("user_message_chunk", &queued.prompt.text),
+            ("agent_message_chunk", &answer),
+        ] {
+            server.send(&Message::Notification(message_chunk(&session, kind, text)));
+        }
+        return Message::Response(Response::ok(queued.id, json!({ "stopReason": "end_turn" })));
+    }
+
     // A custom command is recorded as its expansion, which is what the model
     // reads, so a loaded session continues from the same conversation.
     let expanded = expand_command(server, snapshot.context.workspace(), &queued.prompt.text);
@@ -1523,7 +1554,6 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
                 ));
             }
         }
-        extras.turn_begins(&host.scope(), &prompt_text);
         let news = extras.news();
         if !news.is_empty() {
             notes.push((
@@ -1553,7 +1583,12 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
         }
     };
 
-    server.record(&session, SessionEvent::UserMessage { text: prompt_text });
+    server.record(
+        &session,
+        SessionEvent::UserMessage {
+            text: prompt_text.clone(),
+        },
+    );
     let at = u64::try_from(history.len()).unwrap_or(u64::MAX);
     for (placement, text) in notes {
         let note = turn::JournalEntry::Note {
@@ -1571,6 +1606,9 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
         &shown,
     )));
 
+    if let Some(extras) = &host.setup.extras {
+        extras.turn_begins(&host.scope(), &prompt_text);
+    }
     let outcome = run_turn(&mut history, &host).and_then(turn::TurnOutcome::into_strict);
     host.count_used();
     // The host cancels work when an approval expires. Preserve the deadline
@@ -1578,14 +1616,10 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, queued: Queued) -
     let permission_timeout = host.permission_timeout.get();
     let outcome = permission_timeout.map_or(outcome, |err| Err(err.clone()));
     if let Some(extras) = &host.setup.extras {
-        match &outcome {
-            Ok(_) => extras.notify(&host.scope(), "turn_finished", "turn finished"),
-            Err(err) => extras.notify(
-                &host.scope(),
-                "turn_failed",
-                &format!("turn failed: {}", err.message()),
-            ),
-        }
+        extras.turn_ended(
+            &host.scope(),
+            outcome.as_ref().err().map(RuneError::message),
+        );
     }
     let rules = host
         .rules
@@ -1888,6 +1922,73 @@ struct SavedTurn {
 }
 
 impl<W: Write + Send + 'static> TurnHost<W> {
+    /// The mode's own rules first, then what this session was granted. They are
+    /// kept apart, so a later mode change starts from its own rules.
+    fn rules_now(&self) -> RuleSet {
+        let mut rules = (self.setup.rules)(self.config.mode);
+        if let Ok(granted) = self.rules.lock() {
+            for rule in granted.rules() {
+                rules.push(rule.clone());
+            }
+        }
+        rules
+    }
+
+    /// Settles a call by plan mode, the client's own word on its tools, the rules
+    /// and, where those leave it open, the user.
+    fn settle(&self, name: &str, target: Option<&str>, arguments: &Value) -> (Outcome, String) {
+        // Plan mode is enforced before any rule or mode, so no rule, mode or
+        // approval lets a change through while the session is planning.
+        let host_tool = self.host_tool(name);
+        if self.config.planning
+            && name != "update_plan"
+            && !host_tool.is_some_and(|tool| tool.read_only)
+            && !self
+                .setup
+                .registry
+                .get(name)
+                .is_some_and(rune_tools::Tool::is_read_only)
+        {
+            let decision = rune_policy::decision::Decision::matched(
+                Outcome::Deny,
+                rune_policy::decision::Layer::Session,
+                "plan mode",
+            );
+            return (decision.outcome, decision.explain());
+        }
+        // The client defined the tool and runs it, so its definition is its
+        // approval unless it asked to approve each call.
+        if host_tool.is_some_and(|tool| !tool.requires_approval) {
+            return (Outcome::Allow, "a tool the client defined".to_owned());
+        }
+        let rules = self.rules_now();
+        if let Some(extras) = &self.setup.extras {
+            let call = AskedCall {
+                name,
+                target,
+                arguments,
+                rules: &rules,
+                mode: self.config.mode,
+            };
+            return match extras.settle(&self.scope(), &self.setup, &call) {
+                Settled::Allow(why) => (Outcome::Allow, why),
+                Settled::Deny(why) => (Outcome::Deny, why),
+                Settled::Ask(why) => self.request_permission(name, target, why.as_deref()),
+            };
+        }
+        let (outcome, reason) = turn::decide_call_in_workspace(
+            &rules,
+            self.config.mode,
+            name,
+            target,
+            self.context.workspace(),
+        );
+        match outcome {
+            // The client is the reviewer for a call the rules left open.
+            Outcome::Ask => self.request_permission(name, target, None),
+            resolved => (resolved, reason),
+        }
+    }
     /// This turn, as the session's own parts see it.
     fn scope(&self) -> TurnScope<'_> {
         TurnScope {
@@ -2038,7 +2139,15 @@ impl<W: Write + Send + 'static> TurnHost<W> {
     }
 
     /// Asks the client to resolve a call the rules left open.
-    fn request_permission(&self, name: &str, target: Option<&str>) -> (Outcome, String) {
+    ///
+    /// `why` is shown with the call when there is more to say than that no rule
+    /// covers it.
+    fn request_permission(
+        &self,
+        name: &str,
+        target: Option<&str>,
+        why: Option<&str>,
+    ) -> (Outcome, String) {
         // The client matches the request to the call it will be told about, so
         // both carry the call's own identifier.
         let call = self
@@ -2051,7 +2160,7 @@ impl<W: Write + Send + 'static> TurnHost<W> {
                 format!("call-{reference}")
             });
         let workspace = self.context.workspace();
-        let content: Vec<Value> = self
+        let mut content: Vec<Value> = self
             .proposed
             .lock()
             .map(|proposed| proposed.clone())
@@ -2066,6 +2175,9 @@ impl<W: Write + Send + 'static> TurnHost<W> {
                 })
             })
             .collect();
+        if let Some(why) = why {
+            content.push(json!({"type": "content", "content": text_block(why)}));
+        }
         let mut tool_call = json!({
             "toolCallId": call,
             "title": tool_title(name, target),
@@ -2431,9 +2543,13 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
 
     fn emit(&self, event: Event) {
         match event {
-            Event::SteeringApplied { text, .. } => self
-                .server
-                .record(&self.session, SessionEvent::UserMessage { text }),
+            Event::SteeringApplied { text, .. } => {
+                if let Some(extras) = &self.setup.extras {
+                    extras.steered(&text);
+                }
+                self.server
+                    .record(&self.session, SessionEvent::UserMessage { text });
+            }
             Event::TextDelta { delta } => self.stream(&self.answer, "agent_message_chunk", &delta),
             Event::ReasoningDelta { delta } => {
                 self.stream(&self.thought, "agent_thought_chunk", &delta);
@@ -2589,7 +2705,7 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
         if let Ok(mut slot) = self.proposed.lock() {
             *slot = proposed;
         }
-        let decision = self.decide(name, target);
+        let decision = self.settle(name, target, arguments);
         if let Ok(mut slot) = self.proposed.lock() {
             slot.clear();
         }
@@ -2597,51 +2713,18 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
     }
 
     fn decide(&self, name: &str, target: Option<&str>) -> (Outcome, String) {
-        // Plan mode is enforced before any rule or mode, so no rule, mode or
-        // approval lets a change through while the session is planning.
-        let host_tool = self.host_tool(name);
-        if self.config.planning
-            && name != "update_plan"
-            && !host_tool.is_some_and(|tool| tool.read_only)
-            && !self
-                .setup
-                .registry
-                .get(name)
-                .is_some_and(rune_tools::Tool::is_read_only)
-        {
-            let decision = rune_policy::decision::Decision::matched(
-                Outcome::Deny,
-                rune_policy::decision::Layer::Session,
-                "plan mode",
-            );
-            return (decision.outcome, decision.explain());
-        }
-        // The client defined the tool and runs it, so its definition is its
-        // approval unless it asked to approve each call.
-        if host_tool.is_some_and(|tool| !tool.requires_approval) {
-            return (Outcome::Allow, "a tool the client defined".to_owned());
-        }
-        // The mode's own rules first, then what this session was granted. They
-        // are kept apart, so a later mode change starts from its own rules.
-        let mut rules = (self.setup.rules)(self.config.mode);
-        if let Ok(granted) = self.rules.lock() {
-            for rule in granted.rules() {
-                rules.push(rule.clone());
-            }
-        }
-        let (outcome, reason) = turn::decide_call_in_workspace(
-            &rules,
+        self.settle(name, target, &Value::Null)
+    }
+
+    fn decide_quietly(&self, name: &str, target: Option<&str>) -> Outcome {
+        turn::decide_call_in_workspace(
+            &self.rules_now(),
             self.config.mode,
             name,
             target,
             self.context.workspace(),
-        );
-        match outcome {
-            // This server has no reviewer of its own, so the client is the
-            // reviewer for a call the rules left open.
-            Outcome::Ask => self.request_permission(name, target),
-            resolved => (resolved, reason),
-        }
+        )
+        .0
     }
 
     fn context(&self) -> ExecutionContext {

@@ -3150,22 +3150,10 @@ fn start_checkpoints(
         let _ = writeln!(std::io::stderr(), "warning: {line}");
     });
     let workspace = crate::current_workspace().ok()?;
-    let shadow = match crate::checkpoint::Shadow::open(paths, &workspace) {
-        Ok(shadow) => shadow?,
-        Err(error) => {
-            notify(format!("checkpoint failed: {}", error.message()));
-            return None;
-        }
-    };
     let sink = std::sync::Arc::clone(log);
     let record: crate::checkpoint::Record =
         std::sync::Arc::new(move |event| sink.append(vec![event]));
-    Some(crate::checkpoint::Checkpoints::start(
-        shadow,
-        log.id.to_string(),
-        record,
-        notify,
-    ))
+    crate::checkpoint::open(paths, &workspace, log.id.as_str(), record, notify).0
 }
 
 /// The session of a run, written while it happens.

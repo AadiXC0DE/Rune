@@ -24,6 +24,8 @@ pub struct Editor {
     pub updates: Vec<Value>,
     /// The title of each tool call the client was asked about.
     pub asked: Vec<String>,
+    /// What each of those requests carried.
+    pub permissions: Vec<Value>,
     /// The identifier of each of those calls, then of each call that ran.
     pub asked_ids: Vec<Value>,
     pub ran_ids: Vec<Value>,
@@ -82,6 +84,7 @@ impl Editor {
             frames,
             updates: Vec::new(),
             asked: Vec::new(),
+            permissions: Vec::new(),
             asked_ids: Vec::new(),
             ran_ids: Vec::new(),
             answer: "allow_once",
@@ -114,6 +117,7 @@ impl Editor {
                 self.ran_ids.push(update["toolCallId"].clone());
             }
             if frame["method"] == "session/request_permission" {
+                self.permissions.push(frame["params"].clone());
                 self.asked_ids
                     .push(frame["params"]["toolCall"]["toolCallId"].clone());
                 let title = &frame["params"]["toolCall"]["title"];

@@ -111,6 +111,20 @@ pub enum Verdict {
     Unreviewed,
 }
 
+/// What is left of an open call where the user can be asked.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Left {
+    /// It runs, for this reason.
+    Run(String),
+    /// The user decides.
+    Ask {
+        /// Why it needs them.
+        why: String,
+        /// Whether the reviewer held it, so it may not run unanswered.
+        held: bool,
+    },
+}
+
 /// Settles calls the rules leave open in `auto` mode, the same way for
 /// `rune ask` and the terminal session. Each host decides what a hold means:
 /// a session asks the user, a run nobody watches refuses.
@@ -195,6 +209,43 @@ impl AutoReview {
         }
     }
 
+    /// Settles an open call for a host whose user can be asked: whatever is not
+    /// clear is put to them, who can see more than a reviewer can. `reason` is why
+    /// the rules left it open, `hint` how to decide every action themselves, and
+    /// `tell` shows the user a line.
+    pub fn settle_with_user(
+        &self,
+        call: &OpenCall<'_>,
+        reason: String,
+        hint: &str,
+        tell: &dyn Fn(&str),
+    ) -> Left {
+        let ask = |why| Left::Ask { why, held: false };
+        match self.settle(call) {
+            Verdict::Routine(why) => Left::Run(why),
+            Verdict::Cleared => Left::Run(format!("{reason}; cleared by review")),
+            Verdict::Person(why) => ask(why),
+            Verdict::Unreviewed => ask(reason),
+            Verdict::Unanswered(failure) => {
+                tell(&format!(
+                    "the safety reviewer could not answer ({failure}); asking you instead"
+                ));
+                ask(reason)
+            }
+            Verdict::Held(why) => {
+                if self.held_often() {
+                    tell(&format!(
+                        "the safety reviewer has held several actions this turn; {hint}"
+                    ));
+                }
+                Left::Ask {
+                    why: held_reason(&why),
+                    held: true,
+                }
+            }
+        }
+    }
+
     /// The context a settled call runs in: one let through because the sandbox
     /// holds it may not run without that sandbox, whatever the settings allow.
     pub fn confine(
@@ -207,15 +258,11 @@ impl AutoReview {
         contained.then(|| context.clone().with_allow_unsandboxed(false))
     }
 
-    /// Counts a hold the user is about to be asked about, and returns a line to
-    /// show once a turn has had several: the user may rather decide each action
-    /// than read a reviewer's reasons.
-    pub fn hint_after_hold(&self) -> Option<&'static str> {
-        let held = self.held.fetch_add(1, Ordering::Relaxed).saturating_add(1);
-        (held == HOLDS_BEFORE_HINT).then_some(
-            "the safety reviewer has held several actions this turn; \
-             `/permissions ask` asks you about each one instead",
-        )
+    /// Counts a hold the user is about to be asked about, and returns true once
+    /// when a turn has had several: the user may rather decide each action than
+    /// read a reviewer's reasons.
+    fn held_often(&self) -> bool {
+        self.held.fetch_add(1, Ordering::Relaxed).saturating_add(1) == HOLDS_BEFORE_HINT
     }
 
     /// Returns why a call needs no review, when it needs none.

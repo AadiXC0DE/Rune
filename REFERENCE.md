@@ -2276,7 +2276,11 @@ skills, subagents and MCP servers beside those the editor brings (one the editor
 replaces a configured one of the same name), the permission rules, and the instruction files, those of a
 folder once a tool works in it. `session/list` takes a `cwd` and
 lists the sessions of every way of running Rune there. The one tool missing is
-`ask_user_question`, because the protocol has no question to the user. Hooks run as
+`ask_user_question`, because the protocol has no question to the user. In `auto` mode
+a call no rule decides is settled as in the terminal, and a permission request says
+what the reviewer held it for. Where the folder has a git repository and `checkpoints`
+is on, a prompt of `/undo`, `/undo preview`, `/undo confirm` or `/redo` works between
+turns without asking the model. Hooks run as
 in the terminal; `notification` hooks run when a request waits for approval and when
 a turn ends, and a prompt that a hook blocks ends with the stop reason `refusal`.
 Notices during a turn arrive as `agent_thought_chunk`, apart from the answer. What the

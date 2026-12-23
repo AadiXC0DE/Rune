@@ -3,8 +3,11 @@
 use camino::Utf8Path;
 use rune_agent::History;
 use rune_agent::turn::{Appendix, CallResult, Host, PostToolEffect, PreToolOutcome, PreparedCall};
+use rune_core::config::PermissionMode;
 use rune_core::error::Result;
 use rune_net::message::ToolSpec;
+use rune_policy::rules::RuleSet;
+use rune_session::event::SessionEvent;
 use rune_tools::contract::{ExecutionContext, ToolOutput};
 use serde_json::Value;
 
@@ -14,6 +17,46 @@ use crate::server::ServerConfig;
 /// tools of that folder rather than of the one the server was started in.
 pub type SessionSetup =
     std::sync::Arc<dyn Fn(&Utf8Path) -> Result<ServerConfig> + Send + Sync + 'static>;
+
+/// Appends an event to the session's log.
+pub type Record = std::sync::Arc<dyn Fn(SessionEvent) -> Result<()> + Send + Sync + 'static>;
+
+/// A command of the program itself that a prompt can start with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnCommand {
+    /// Its name, without the slash.
+    pub name: &'static str,
+    /// What it does.
+    pub description: &'static str,
+    /// What may follow it.
+    pub hint: Option<&'static str>,
+}
+
+/// A tool call the server asks about.
+#[derive(Clone, Copy, Debug)]
+pub struct AskedCall<'a> {
+    /// The tool.
+    pub name: &'a str,
+    /// What permission rules match the call by.
+    pub target: Option<&'a str>,
+    /// Its arguments, null when they are not known.
+    pub arguments: &'a Value,
+    /// The rules in force, what the session was granted included.
+    pub rules: &'a RuleSet,
+    /// The session's permission mode.
+    pub mode: PermissionMode,
+}
+
+/// How a call is settled.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Settled {
+    /// It runs, for this reason.
+    Allow(String),
+    /// It does not, for this reason.
+    Deny(String),
+    /// The user decides; the reason is shown when there is one.
+    Ask(Option<String>),
+}
 
 /// The turn something is asked for.
 pub struct TurnScope<'a> {
@@ -64,7 +107,8 @@ pub trait Extras: Send + Sync {
     fn tools(&self) -> Vec<ToolSpec>;
 
     /// Called once the session is open. `resumed` says that it has a past.
-    fn opened(&self, session: &str, resumed: bool);
+    /// `record` writes to the session's log.
+    fn opened(&self, session: &str, resumed: bool, record: Record);
 
     /// Called when the session is closed or the connection ends.
     fn closed(&self, session: &str);
@@ -72,8 +116,25 @@ pub trait Extras: Send + Sync {
     /// Decides what becomes of a prompt before anything is recorded.
     fn user_prompt(&self, turn: &TurnScope<'_>, prompt: &str) -> Submitted;
 
+    /// The commands the user can start a prompt with, besides custom ones.
+    fn commands(&self) -> Vec<OwnCommand>;
+
+    /// Runs one of those commands between two turns and returns what to show.
+    /// `None` when `text`, a prompt without its slash, is none of them.
+    fn command(&self, text: &str) -> Option<String>;
+
     /// Called when a turn is about to run for this prompt of the user.
     fn turn_begins(&self, turn: &TurnScope<'_>, prompt: &str);
+
+    /// Called when the user's correction reached the running turn.
+    fn steered(&self, text: &str);
+
+    /// Called when the turn is over, with why it failed when it did.
+    fn turn_ended(&self, turn: &TurnScope<'_>, failure: Option<&str>);
+
+    /// Settles a call by the rules and, where they leave it open, in whatever
+    /// other way the program has.
+    fn settle(&self, turn: &TurnScope<'_>, setup: &ServerConfig, call: &AskedCall<'_>) -> Settled;
 
     /// See [`Host::pre_tool_outcome`].
     fn pre_tool(&self, turn: &TurnScope<'_>, call: &PreparedCall) -> Result<PreToolOutcome>;
@@ -92,7 +153,7 @@ pub trait Extras: Send + Sync {
     /// See [`Host::pre_compact`].
     fn pre_compact(&self, turn: &TurnScope<'_>, automatic: bool);
 
-    /// Called when the user is waited for or the turn has ended.
+    /// Called when the user is waited for.
     fn notify(&self, turn: &TurnScope<'_>, kind: &str, message: &str);
 
     /// The instructions a request opens with, in place of the server's own. They

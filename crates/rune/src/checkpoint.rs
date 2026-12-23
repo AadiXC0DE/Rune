@@ -351,6 +351,131 @@ pub fn restore_to(
     Ok(RestoreReport::Done(changes))
 }
 
+/// Which restore a command asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestoreAsk {
+    Undo,
+    UndoConfirm,
+    Redo,
+}
+
+/// Undoes or redoes through a session's checkpoints, or previews an undo.
+///
+/// Returns what to show the user, and what to tell the model when files changed.
+pub fn undo_or_redo(
+    checkpoints: &Checkpoints,
+    ask: RestoreAsk,
+    dry_run: bool,
+) -> (Vec<String>, Option<String>) {
+    let mut update = None;
+    let redo = ask == RestoreAsk::Redo;
+    let outcome = checkpoints.restore(
+        |timeline| {
+            let found = if redo {
+                timeline.redo_target()
+            } else {
+                timeline.undo_target()
+            };
+            Ok(found.map(|(turn, target)| RestoreRequest {
+                turn,
+                target,
+                direction: if redo {
+                    RestoreDirection::Redo
+                } else {
+                    RestoreDirection::Undo
+                },
+                by_id: false,
+            }))
+        },
+        ask == RestoreAsk::UndoConfirm,
+        dry_run,
+    );
+    let lines = match outcome {
+        Ok(None) if redo => vec!["nothing to redo".to_owned()],
+        Ok(None) => vec!["nothing to undo: no turn in this session changed files".to_owned()],
+        Ok(Some((_, RestoreReport::OutsideChanges(changes)))) => outside_change_lines(&changes),
+        Ok(Some((request, RestoreReport::Done(changes)))) => {
+            let turn = request.turn;
+            let heading = if dry_run {
+                format!("undo preview: going back to before turn {turn} would")
+            } else if redo {
+                update = Some(format!(
+                    "Files were restored to their state after turn {turn}."
+                ));
+                format!("restored the workspace to after turn {turn}")
+            } else {
+                update = Some(format!(
+                    "Files were restored to their state before turn {turn}."
+                ));
+                format!("restored the workspace to before turn {turn}")
+            };
+            let line = |change: &FileChange| {
+                if redo {
+                    change.line()
+                } else {
+                    change.undo_line(!dry_run)
+                }
+            };
+            std::iter::once(heading)
+                .chain(changes.iter().map(line))
+                .collect()
+        }
+        Err(err) => error_lines(&err),
+    };
+    (lines, update)
+}
+
+/// What precedes the files a restore would replace although no turn changed them.
+pub const OUTSIDE_CHANGES: &str =
+    "these files changed outside this session since the last checkpoint:";
+
+/// The lines shown when files changed outside the session since its last checkpoint.
+pub fn outside_change_lines(changes: &[FileChange]) -> Vec<String> {
+    let mut lines = vec![OUTSIDE_CHANGES.to_owned()];
+    lines.extend(changes.iter().map(FileChange::line));
+    lines.push(
+        "run /undo confirm to restore anyway (a snapshot of the current state is kept, so /redo brings it back)"
+            .to_owned(),
+    );
+    lines
+}
+
+/// An error and its hint, one line each.
+pub fn error_lines(err: &RuneError) -> Vec<String> {
+    let mut lines = vec![err.to_string()];
+    if let Some(hint) = err.hint() {
+        lines.push(format!("hint: {hint}"));
+    }
+    lines
+}
+
+/// Starts the checkpoints of a session in a workspace, or says with `true` that
+/// there is no repository to take them in.
+pub fn open(
+    paths: &rune_core::paths::Paths,
+    workspace: &camino::Utf8Path,
+    session: &str,
+    record: Record,
+    notify: Notify,
+) -> (Option<Checkpoints>, bool) {
+    match Shadow::open(paths, workspace) {
+        Ok(Some(shadow)) => (
+            Some(Checkpoints::start(
+                shadow,
+                session.to_owned(),
+                record,
+                notify,
+            )),
+            false,
+        ),
+        Ok(None) => (None, true),
+        Err(error) => {
+            notify(format!("checkpoint failed: {}", error.message()));
+            (None, false)
+        }
+    }
+}
+
 /// One snapshot the worker is asked to take.
 struct Job {
     turn: u64,
@@ -560,6 +685,21 @@ impl Checkpoints {
 
     fn session(&self) -> String {
         self.shared.lock().session.clone()
+    }
+
+    /// Goes on for session `id` from what its log holds, so that the turns of an
+    /// earlier run can be undone. `same_files` says that the session goes on from
+    /// the files as they are.
+    pub fn follow_log(
+        &self,
+        paths: &rune_core::paths::Paths,
+        id: &rune_core::id::SessionId,
+        same_files: bool,
+    ) {
+        let events: Vec<SessionEvent> = rune_session::store::load_read_only(&paths.session_dir(id))
+            .map(|log| log.events.into_iter().map(|frame| frame.event).collect())
+            .unwrap_or_default();
+        self.follow(id.as_str(), Timeline::from_events(&events), same_files);
     }
 
     /// The session's checkpoints and restores so far.

@@ -996,7 +996,7 @@ pub fn modes(config: &SessionConfig) -> Value {
     json!({
         "availableModes": [
             {"id": "ask", "name": "Ask", "description": "Request approval for unresolved tool calls."},
-            {"id": "auto", "name": "Auto", "description": "Review unresolved tool calls automatically."},
+            {"id": "auto", "name": "Auto", "description": "Run what is safe and ask about the rest."},
             {"id": "full_access", "name": "Full access", "description": "Run every tool call without approval."},
             {"id": PLAN_MODE, "name": "Plan", "description": "Read and plan only; changes and commands are refused."},
         ],
@@ -1045,18 +1045,29 @@ pub fn plan_update(session: &str, update: &rune_tools::PlanUpdate) -> Notificati
 #[must_use]
 pub fn available_commands_update(
     session: &str,
+    own: &[crate::extras::OwnCommand],
     commands: &[rune_context::commands::Command],
 ) -> Notification {
-    let listed: Vec<Value> = commands
+    let mut listed: Vec<Value> = own
         .iter()
         .map(|command| {
             let mut entry = json!({"name": command.name, "description": command.description});
-            if let Some(hint) = &command.argument_hint {
+            if let Some(hint) = command.hint {
                 entry["input"] = json!({"hint": hint});
             }
             entry
         })
         .collect();
+    let custom = commands
+        .iter()
+        .filter(|command| own.iter().all(|own| own.name != command.name));
+    listed.extend(custom.map(|command| {
+        let mut entry = json!({"name": command.name, "description": command.description});
+        if let Some(hint) = &command.argument_hint {
+            entry["input"] = json!({"hint": hint});
+        }
+        entry
+    }));
     Notification::new(
         "session/update",
         json!({

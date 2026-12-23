@@ -203,6 +203,11 @@ Notable changes, newest first. Each entry describes what a user can observe.
   delivers them together, so rewinding and interrupting no longer need another try.
 - An editor session uses the settings, permission rules and command tools of its own
   folder. It used those of the folder the editor had started Rune in.
+- `auto` mode in an editor works as in the terminal: what undo can take back runs, the
+  safety reviewer judges the rest, and only what neither settles is put to you, with the
+  reason. It used to put every open call to you.
+- `/undo` and `/redo` in an editor session put the project's files back, turns of an
+  earlier run included. They are offered where the folder has a repository.
 - MCP servers you configured, and approved project servers, are offered in editor sessions
   beside those the editor brings. For the same name the editor's is used.
 - Hooks run in editor sessions, project hooks once they are approved. A `pre_tool` hook

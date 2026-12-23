@@ -124,6 +124,7 @@ fn an_editor_session_is_offered_the_tools_of_the_terminal() {
         body(&provider, 1)
     );
     assert!(last_result(&provider).contains("CHILD: it says text a."));
+    assert_eq!(editor.asked, Vec::<String>::new());
 }
 
 #[test]
@@ -397,7 +398,10 @@ fn configured_servers_are_offered_beside_those_of_the_editor() {
     let fixture = Fixture::new();
     fixture.write("server.py", MCP_SERVER);
     let script = fixture.root().join("server.py");
-    let mut config = String::new();
+    let mut config = String::from(
+        "permission_mode = 'full-access'
+",
+    );
     for name in ["mine", "shared"] {
         let _ = write!(
             config,
@@ -448,4 +452,141 @@ fn configured_servers_are_offered_beside_those_of_the_editor() {
             .iter()
             .all(|result| result.contains("external content"))
     );
+}
+
+fn git(folder: &Path, args: &[&str]) {
+    let output = std::process::Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+        .args(["-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"])
+        .args(args)
+        .current_dir(folder)
+        .output()
+        .expect("git runs");
+    assert!(output.status.success(), "git {args:?}: {output:?}");
+}
+
+fn shell(id: &str, command: &str) -> Turn {
+    Turn::call(
+        id,
+        "shell",
+        &json!({"action": "run", "command": command}).to_string(),
+    )
+}
+
+/// The names of the commands the client was last told of.
+fn commands(editor: &Editor) -> Vec<String> {
+    editor
+        .updates
+        .iter()
+        .rev()
+        .find(|update| update["sessionUpdate"] == "available_commands_update")
+        .and_then(|update| update["availableCommands"].as_array())
+        .expect("commands")
+        .iter()
+        .map(|command| command["name"].as_str().expect("name").to_owned())
+        .collect()
+}
+
+#[test]
+fn what_undo_can_take_back_runs_in_an_editor_and_undo_takes_it_back() {
+    let fixture = Fixture::new();
+    fixture.write("project/kept.txt", "one\n");
+    git(&fixture.project(), &["init", "-q"]);
+    git(&fixture.project(), &["add", "-A"]);
+    git(&fixture.project(), &["commit", "-qm", "init"]);
+    let kept = fixture.project().join("kept.txt");
+    let provider = ScriptedProvider::start(vec![
+        shell("remove", "rm kept.txt"),
+        Turn::text("removed"),
+        Turn::text("nothing checks it"),
+        Turn::text("I see it is back"),
+        Turn::call(
+            "write",
+            "write_file",
+            r#"{"path":"new.txt","content":"new\n"}"#,
+        ),
+        Turn::text("written"),
+        Turn::text("nothing checks it"),
+    ]);
+    let mut editor = Editor::start(fixture.root(), &provider, "");
+    let session = editor.open(&fixture.project());
+    editor.say(3, &session, "remove it");
+    assert_eq!(commands(&editor), ["undo", "redo"]);
+    assert_eq!(editor.asked, Vec::<String>::new());
+    assert!(!kept.exists());
+    let sent = provider.request_count();
+
+    assert_eq!(editor.say(4, &session, "/undo")["stopReason"], "end_turn");
+    assert_eq!(std::fs::read_to_string(&kept).expect("the file"), "one\n");
+    assert!(
+        editor
+            .text("agent_message_chunk")
+            .contains("restored the workspace to before turn 1")
+    );
+    assert_eq!(provider.request_count(), sent, "undo asks no model");
+    editor.say(5, &session, "go on");
+    let asked = conversation(&provider).pop().expect("the prompt")["content"].to_string();
+    assert!(
+        asked.contains("Files were restored to their state before turn 1."),
+        "{asked}"
+    );
+    editor.say(6, &session, "write a file");
+    editor.call(7, "session/close", &json!({"sessionId": session}));
+    assert!(fixture.project().join("new.txt").exists());
+    drop(editor);
+
+    // A turn of an earlier process can be undone as well.
+    let mut editor = Editor::start(fixture.root(), &provider, "");
+    editor.load(&session, &fixture.project());
+    editor.say(3, &session, "/undo");
+    assert!(!fixture.project().join("new.txt").exists());
+    assert!(kept.exists());
+}
+
+#[test]
+fn an_editor_session_offers_undo_only_where_there_is_something_to_undo_with() {
+    let fixture = Fixture::new();
+    fixture.write("project/.rune/commands/undo.md", "Take it back by hand.\n");
+    let provider = ScriptedProvider::start(vec![Turn::text("done")]);
+    let mut editor = Editor::start(fixture.root(), &provider, "");
+    let session = editor.open(&fixture.project());
+    // Without a repository the name is free for a command of the project.
+    editor.say(3, &session, "/undo");
+    assert_eq!(commands(&editor), ["undo"]);
+    assert_eq!(provider.request_count(), 1);
+    let sent = body(&provider, 0).to_string();
+    assert!(sent.contains("Take it back by hand."), "{sent}");
+}
+
+#[test]
+fn the_reviewer_of_auto_mode_works_in_an_editor() {
+    let fixture = Fixture::new();
+    // A command that adds to a file which is there is reviewed everywhere.
+    fixture.write("project/mark.txt", "");
+    let provider = ScriptedProvider::start(vec![
+        shell("clear", "echo x >> mark.txt"),
+        Turn::text("clear"),
+        shell("held", "echo y >> mark.txt"),
+        Turn::text("caution: FIXTURE_HOLD"),
+        Turn::text("done"),
+        Turn::text("nothing checks it"),
+    ]);
+    let mut editor = Editor::start(fixture.root(), &provider, "");
+    editor.answer = "reject_once";
+    let session = editor.open(&fixture.project());
+    editor.say(3, &session, "add the marks");
+    assert_eq!(editor.asked, ["Running echo y >> mark.txt"]);
+    let shown = editor.permissions[0]["toolCall"]["content"].to_string();
+    assert!(
+        shown.contains("held by the safety reviewer: FIXTURE_HOLD"),
+        "{shown}"
+    );
+    let mark = std::fs::read_to_string(fixture.project().join("mark.txt")).expect("the file");
+    assert_eq!(mark.trim(), "x");
+    let review = provider
+        .requests()
+        .into_iter()
+        .find(|request| !request.body.contains("\"tools\""))
+        .expect("a review");
+    assert!(review.body.contains("add the marks"), "{}", review.body);
 }

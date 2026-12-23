@@ -2,24 +2,29 @@
 //! would have in the same folder, and the parts of a session the protocol
 //! server knows nothing about.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use rune_acp::ServerConfig;
-use rune_acp::extras::{Extras, Submitted, TurnScope};
+use rune_acp::extras::{AskedCall, Extras, OwnCommand, Record, Settled, Submitted, TurnScope};
 use rune_agent::History;
 use rune_agent::turn::{
     Appendix, CallResult, Event, Host, PostToolEffect, PreToolOutcome, PreparedCall,
 };
 use rune_context::mcp::Client;
 use rune_core::budget::LimitName;
-use rune_core::config::{Hook, HookEvent, Settings};
+use rune_core::config::{Hook, HookEvent, PermissionMode, Settings};
 use rune_core::error::Result;
 use rune_core::paths::Paths;
 use rune_net::message::ToolSpec;
+use rune_policy::decision::Outcome;
 use rune_tools::contract::{ExecutionContext, ToolOutput};
 use serde_json::Value;
 
+use crate::auto_review::{AutoReview, Keeper, Left, OpenCall};
+use crate::checkpoint::{Checkpoints, RestoreAsk};
 use crate::hooks::{self, Detached, Envelope, EventHooks, PromptOutcome, ToolHooks};
 use crate::live_prompt::LivePrompt;
 use crate::provider_setup::CompatSource;
@@ -103,6 +108,10 @@ pub fn configure(
         tools.iter().map(|tool| tool.name.clone()).collect(),
         compat.resolve(&settings.model).1.prompt_overlay,
     );
+    let review = AutoReview::new(
+        crate::auto_review::build(&settings, paths, helper_usage.clone())?,
+        &settings.limits,
+    );
     let profile = settings.agent.as_ref();
     crate::agent_profiles::filter_tools(
         &mut tools,
@@ -112,6 +121,12 @@ pub fn configure(
         prompt,
         tools,
         compat,
+        review,
+        checkpoints: Mutex::default(),
+        waited: AtomicU64::default(),
+        news: Mutex::default(),
+        paths: paths.clone(),
+        settings: settings.clone(),
         hooks,
         credential: endpoint.credential.clone(),
         workspace: workspace.to_owned(),
@@ -184,6 +199,17 @@ struct EditorSession {
     compat: CompatSource,
     /// The text of the agent profile the server was started with.
     profile: Option<String>,
+    /// Settles calls no rule decides, in `auto` mode.
+    review: AutoReview,
+    /// The snapshots `/undo` goes back to, once the session is open, in a
+    /// folder that has a repository.
+    checkpoints: Mutex<Option<Arc<Checkpoints>>>,
+    /// The turn whose first snapshot a changing call has waited for.
+    waited: AtomicU64,
+    /// What the model should hear of with the next prompt.
+    news: Mutex<Vec<String>>,
+    paths: Paths,
+    settings: Settings,
     /// Every hook that applies here, in the order they run.
     hooks: Vec<Hook>,
     /// The provider's key, which no hook is shown.
@@ -193,7 +219,49 @@ struct EditorSession {
     max_result_bytes: usize,
 }
 
+/// Longest a changing tool call waits for the snapshot of the turn's start.
+const CHECKPOINT_WAIT: Duration = Duration::from_secs(5);
+
+/// Longest a command that destroys files waits for the snapshot that keeps them.
+const HOLD_WAIT: Duration = Duration::from_secs(10);
+
+/// How a user who is asked too often about reviewed actions decides them all.
+const ASK_MODE_HINT: &str = "the mode `ask` asks you about each one instead";
+
+/// Keeps files for `/undo` before a command of this turn destroys them.
+struct Kept<'a> {
+    checkpoints: Option<Arc<Checkpoints>>,
+    turn: &'a TurnScope<'a>,
+}
+
+impl Keeper for Kept<'_> {
+    fn keep(&self, files: &[String], command: &str) -> std::result::Result<(), String> {
+        let checkpoints = self
+            .checkpoints
+            .as_ref()
+            .ok_or("this session has no checkpoints")?;
+        let held = checkpoints.hold(checkpoints.turn(), files, command, false, HOLD_WAIT)?;
+        if let crate::checkpoint::Held::Now(commit) = held {
+            self.turn.host.emit(Event::Notice {
+                text: crate::checkpoint::taken_notice(&commit, command, self.turn.session),
+            });
+        }
+        Ok(())
+    }
+}
+
 impl EditorSession {
+    fn checkpoints(&self) -> Option<Arc<Checkpoints>> {
+        lock(&self.checkpoints).clone()
+    }
+
+    /// Tells the user what went wrong beside the turn.
+    fn tell_late(&self, host: &dyn Host) {
+        for text in std::mem::take(&mut *lock(&self.late)) {
+            host.emit(Event::Notice { text });
+        }
+    }
+
     /// Runs `body` with what the hooks of a session event need.
     fn with_event_hooks<T>(
         &self,
@@ -271,7 +339,24 @@ impl Extras for EditorSession {
         self.tools.clone()
     }
 
-    fn opened(&self, session: &str, resumed: bool) {
+    fn opened(&self, session: &str, resumed: bool, record: Record) {
+        if self.settings.checkpoints {
+            let late = Arc::clone(&self.late);
+            let (checkpoints, _) = crate::checkpoint::open(
+                &self.paths,
+                &self.workspace,
+                session,
+                record,
+                Arc::new(move |line| lock(&late).push(line)),
+            );
+            if let Some(checkpoints) = &checkpoints
+                && resumed
+                && let Ok(id) = session.parse()
+            {
+                checkpoints.follow_log(&self.paths, &id, false);
+            }
+            *lock(&self.checkpoints) = checkpoints.map(Arc::new);
+        }
         self.detached(session, 0).observe(
             HookEvent::SessionStart,
             &hooks::payload("resumed", resumed),
@@ -288,6 +373,8 @@ impl Extras for EditorSession {
         if let Some(client) = &self.servers {
             client.shutdown();
         }
+        // Waits for the snapshot of the last turn's end.
+        drop(lock(&self.checkpoints).take());
     }
 
     fn user_prompt(&self, turn: &TurnScope<'_>, prompt: &str) -> Submitted {
@@ -315,13 +402,106 @@ impl Extras for EditorSession {
         }
     }
 
-    fn turn_begins(&self, turn: &TurnScope<'_>, _prompt: &str) {
-        for text in std::mem::take(&mut *lock(&self.late)) {
-            turn.host.emit(Event::Notice { text });
+    fn commands(&self) -> Vec<OwnCommand> {
+        if self.checkpoints().is_none() {
+            return Vec::new();
         }
+        vec![
+            OwnCommand {
+                name: "undo",
+                description: "Put the project's files back to before the last turn",
+                hint: Some("preview, or confirm to go over changes made outside"),
+            },
+            OwnCommand {
+                name: "redo",
+                description: "Bring back what the last undo took away",
+                hint: None,
+            },
+        ]
+    }
+
+    fn command(&self, text: &str) -> Option<String> {
+        let checkpoints = self.checkpoints()?;
+        let (ask, preview) = match text.split_whitespace().collect::<Vec<_>>().as_slice() {
+            ["undo"] => (RestoreAsk::Undo, false),
+            ["undo", "preview"] => (RestoreAsk::Undo, true),
+            ["undo", "confirm"] => (RestoreAsk::UndoConfirm, false),
+            ["redo"] => (RestoreAsk::Redo, false),
+            _ => return None,
+        };
+        let (lines, update) = crate::checkpoint::undo_or_redo(&checkpoints, ask, preview);
+        lock(&self.news).extend(update);
+        Some(lines.join("\n"))
+    }
+
+    fn turn_begins(&self, turn: &TurnScope<'_>, prompt: &str) {
+        // What a hook or the harness added is not the user's wish.
+        self.review.begin_turn(prompt);
+        if let Some(checkpoints) = self.checkpoints() {
+            checkpoints.turn_started(turn.number);
+        }
+        self.tell_late(turn.host);
         let model = turn.host.model();
         self.prompt
             .write_for(self.compat.resolve(&model).1.prompt_overlay);
+    }
+
+    fn steered(&self, text: &str) {
+        self.review.add_message(text);
+    }
+
+    fn turn_ended(&self, turn: &TurnScope<'_>, failure: Option<&str>) {
+        if let Some(checkpoints) = self.checkpoints() {
+            checkpoints.turn_finished(turn.number);
+        }
+        self.tell_late(turn.host);
+        match failure {
+            None => self.notify(turn, "turn_finished", "turn finished"),
+            Some(failure) => self.notify(turn, "turn_failed", &format!("turn failed: {failure}")),
+        }
+    }
+
+    fn settle(&self, turn: &TurnScope<'_>, setup: &ServerConfig, call: &AskedCall<'_>) -> Settled {
+        let (outcome, reason) = crate::mcp::decide_call(
+            call.rules,
+            call.mode,
+            call.name,
+            call.target,
+            &self.workspace,
+        );
+        match outcome {
+            Outcome::Allow => return Settled::Allow(reason),
+            Outcome::Deny => return Settled::Deny(reason),
+            Outcome::Ask if call.mode != PermissionMode::Auto => return Settled::Ask(None),
+            Outcome::Ask => {}
+        }
+        let keeper = Kept {
+            checkpoints: self.checkpoints(),
+            turn,
+        };
+        let context = turn.host.context();
+        let open = OpenCall {
+            tool: call.name,
+            target: call.target,
+            arguments: call.arguments,
+            rules: call.rules,
+            registry: &setup.registry,
+            context: &context,
+            paths: Some(&self.paths),
+            keeper: Ok(&keeper),
+        };
+        let tell = |text: &str| {
+            turn.host.emit(Event::Notice {
+                text: text.to_owned(),
+            });
+        };
+        match self
+            .review
+            .settle_with_user(&open, reason, ASK_MODE_HINT, &tell)
+        {
+            Left::Run(why) => Settled::Allow(why),
+            Left::Ask { why, .. } => Settled::Ask(Some(why)),
+        }
     }
 
     fn pre_tool(&self, turn: &TurnScope<'_>, call: &PreparedCall) -> Result<PreToolOutcome> {
@@ -369,7 +549,9 @@ impl Extras for EditorSession {
     }
 
     fn news(&self) -> Vec<String> {
-        self.prompt.news()
+        let mut news = std::mem::take(&mut *lock(&self.news));
+        news.extend(self.prompt.news());
+        news
     }
 
     fn step_appendix(&self, history: &History, results: &[CallResult]) -> Option<Appendix> {
@@ -401,9 +583,34 @@ impl Extras for EditorSession {
                 context,
             ));
         }
-        (name == "subagent").then(|| {
-            self.subagent
-                .call(host, &setup.registry, arguments, context)
-        })
+        if name == "subagent" {
+            return Some(
+                self.subagent
+                    .call(host, &setup.registry, arguments, context),
+            );
+        }
+        if let Some(checkpoints) = self.checkpoints()
+            && setup
+                .registry
+                .get(name)
+                .is_some_and(|tool| !tool.is_read_only())
+            && self.waited.swap(checkpoints.turn(), Ordering::SeqCst) != checkpoints.turn()
+            && !checkpoints.wait_for_start(CHECKPOINT_WAIT)
+        {
+            host.emit(Event::Notice {
+                text: "the checkpoint of this turn was not ready; undoing it may be incomplete"
+                    .to_owned(),
+            });
+        }
+        if name == "shell"
+            && let Some(notice) =
+                crate::sandbox::windows_notice(&self.settings, &self.paths.state_root)
+        {
+            host.emit(Event::Notice {
+                text: notice.to_owned(),
+            });
+        }
+        let confined = self.review.confine(name, arguments, context)?;
+        Some(setup.registry.call(name, arguments, &confined))
     }
 }
