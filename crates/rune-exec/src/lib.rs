@@ -8,9 +8,9 @@
 // Unsafe code is denied rather than forbidden, so that the one call that needs
 // it can say so where it is written. Child limits and a controlling tty are set
 // between fork and exec, which is `CommandExt::pre_exec`, and that is
-// unsafe by its own contract. Windows file moves and job objects have separate
-// documented FFI boundaries in rename.rs, job.rs and
-// container/system.rs. Everywhere else the
+// unsafe by its own contract. Windows file moves, job objects and detached
+// starts have separate documented FFI boundaries in rename.rs, job.rs,
+// detach.rs and container/system.rs. Everywhere else the
 // denial applies.
 #![deny(unsafe_code)]
 // Tests assert by panicking. The guards that forbid panicking apply to the
@@ -40,6 +40,7 @@ pub fn run_container_step() {
 }
 
 pub mod command;
+pub mod detach;
 pub mod disk;
 pub mod sandbox;
 pub mod session;

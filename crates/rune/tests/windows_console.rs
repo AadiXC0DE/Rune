@@ -729,3 +729,34 @@ fn an_open_session_list_follows_what_the_sessions_do() {
     console.write(b"\x03").expect("leave");
     assert_eq!(console.wait_exit(WAIT), Some(0));
 }
+
+#[test]
+fn ctrl_x_in_the_session_list_stops_a_run() {
+    let fixture = Fixture::new(vec![Turn {
+        delay_ms: 120_000,
+        ..Turn::text("too late")
+    }]);
+    let mut run = Ended(
+        std::process::Command::new(env!("CARGO_BIN_EXE_rune"))
+            .args(["ask", "count the files"])
+            .env_clear()
+            .envs(fixture.environment())
+            .current_dir(fixture.root.path())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("run"),
+    );
+    let mut console = fixture.spawn(&["-r"], 80, 20);
+    expect_screen(&mut console, "working  count the files");
+    expect_screen(&mut console, "ctrl-x stops it");
+    console.write(b"\t").expect("tab");
+    expect_screen(&mut console, "sessions in every workspace");
+    console.write(b"\x18").expect("ctrl-x");
+    expect_screen(&mut console, "stopped  count the files");
+    run.0.wait().expect("the run ended by itself");
+    // At rest it opens like any other session.
+    console.write(b"\r").expect("enter");
+    expect_screen(&mut console, "session ");
+}

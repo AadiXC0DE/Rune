@@ -16,6 +16,7 @@ mod agent_profiles;
 mod ask;
 mod attachments;
 mod auto_review;
+mod background;
 mod bench;
 mod cache_warming;
 mod capabilities;
@@ -411,6 +412,13 @@ fn run(launch: &Launch) -> Result<ExitCode> {
         Command::Sessions if launch.args.first().map(String::as_str) == Some("prune") => {
             run_prune(&paths, launch, &output_flags)
         }
+        Command::Sessions if launch.args.first().map(String::as_str) == Some("stop") => {
+            let id = launch.args.get(1).ok_or_else(|| {
+                RuneError::missing_field("session")
+                    .with_hint("name the session to stop; `rune sessions` lists them")
+            })?;
+            background::stop(&paths, id, output_flags.json)
+        }
         Command::Sessions => run_sessions(&paths, launch, &workspace, &output_flags),
         Command::Tree => run_tree(&paths, launch, &workspace, &output_flags),
         Command::Session => run_session(&paths, launch, &workspace, &output_flags),
@@ -731,8 +739,23 @@ fn run_ask(
     // Chosen now so the stream's first record can name the saved session.
     let session_id = match continue_turn.or(resume) {
         Some(id) => Some(id),
-        None => (!launch.has_flag("--no-save")).then(rune_core::id::SessionId::generate),
+        None => (!launch.has_flag("--no-save")).then(|| {
+            launch
+                .background
+                .unwrap_or_else(rune_core::id::SessionId::generate)
+        }),
     };
+    if launch.has_flag("--background") && launch.background.is_none() {
+        let refused = if jsonl { "--jsonl" } else { "--no-save" };
+        let Some(id) = session_id.filter(|_| !jsonl) else {
+            return Err(RuneError::invalid_field(
+                "--background",
+                format!("a run in the background is followed by its session; drop {refused}"),
+            )
+            .with_hint("`rune session output <id>` prints what it said"));
+        };
+        return background::start(paths, &id, output.json);
+    }
     if jsonl {
         ask::start_jsonl(settings, session_id.as_ref())?;
     }
@@ -1746,6 +1769,11 @@ fn run_session(
         Some("fork") => return run_session_fork(paths, launch, workspace, output),
         Some("restore") => return run_session_restore(paths, launch, workspace, output),
         Some("delete") => return run_session_delete(paths, launch, output),
+        Some("output") => {
+            let raw = launch.args.get(1).map_or("last", String::as_str);
+            let id = session_log::resolve_target(&cli::classify_resume(raw), paths, workspace)?;
+            return background::output(paths, &id, output.json);
+        }
         _ => {}
     }
 

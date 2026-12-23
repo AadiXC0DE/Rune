@@ -202,6 +202,9 @@ pub struct Launch {
     pub resume: Option<ResumeTarget>,
     /// Whether a benchmark run should exit after dispatch.
     pub benchmark: bool,
+    /// The session this process runs in the background, when it was started
+    /// for one.
+    pub background: Option<rune_core::id::SessionId>,
 }
 
 impl Launch {
@@ -245,10 +248,20 @@ impl Launch {
 /// The benchmark variable short-circuits everything after dispatch so startup
 /// can be measured without constructing a runtime or touching the terminal.
 pub fn parse_process() -> Result<Launch> {
-    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let mut args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let mut background = None;
+    if args
+        .first()
+        .is_some_and(|first| first == crate::background::STEP)
+        && args.len() > 1
+    {
+        background = Some(args[1].to_string_lossy().parse()?);
+        args.drain(..2);
+    }
     let benchmark = std::env::var_os("RUNE_BENCH").is_some();
     let mut launch = parse(args, benchmark)?;
     launch.benchmark = benchmark;
+    launch.background = background;
     Ok(launch)
 }
 
@@ -288,6 +301,7 @@ pub fn parse(args: Vec<OsString>, benchmark: bool) -> Result<Launch> {
         globals: Vec::new(),
         resume: None,
         benchmark,
+        background: None,
     };
 
     #[allow(unused_mut)]
@@ -692,11 +706,12 @@ fn finish(mut launch: Launch, tokens: &[String], mut index: usize) -> Result<Lau
         if take_global(&mut launch, tokens, &mut index)? {
             continue;
         }
-        if matches!(
-            launch.command,
-            Command::Session | Command::Tree | Command::Resume
-        ) && flag_shaped_session_id(&token)
-        {
+        let names_a_session = match launch.command {
+            Command::Session | Command::Tree | Command::Resume => true,
+            Command::Sessions => launch.args.first().is_some_and(|word| word == "stop"),
+            _ => false,
+        };
+        if names_a_session && flag_shaped_session_id(&token) {
             launch.args.push(token);
             index = index.saturating_add(1);
             continue;
@@ -980,6 +995,8 @@ mod tests {
             let fork = parse_list(&["session", "fork", id, "--at", "10", "--json"]).expect("fork");
             assert_eq!(fork.args, ["fork", id]);
             assert_eq!(fork.flag("--at"), Some("10"));
+            let stop = parse_list(&["sessions", "stop", id, "--json"]).expect("stop");
+            assert_eq!(stop.args, ["stop", id]);
             assert_eq!(
                 parse_list(&["--resume", id]).expect("resume flag").resume,
                 Some(ResumeTarget::Exact(id.to_owned()))

@@ -1373,6 +1373,27 @@ it is open. Type a state, such as `waiting`, to see only those. A session that i
 elsewhere is not opened a second time; the list says where it is. With `--accessible`,
 `/resume` prints the list as text.
 
+`rune ask --background "fix the build"` starts the run as a process of its own, prints
+its session and returns. The run goes on when the terminal is closed. There is no
+service behind it: signing out or a restart ends it, and the list then says `stopped`.
+It is the same `rune ask`, with the same flags, folder, environment, settings,
+permissions and limits, so `--max-cost` and `--timeout` hold. Nobody can answer it, so
+what needs a yes is refused, as in every `rune ask`; open the session once it rests to
+say yes there. Its answer is saved in the session, or in the file `--output-file` names.
+A run that cannot start, for want of a key for example, fails at once with that reason;
+one that fails later shows as `failed` with its reason. Warnings it prints are kept in
+`background.log` in the session's folder. `--jsonl` and `--no-save` cannot be combined
+with it.
+
+- `rune session output <last|id>` prints what the last turn of a session said so far. The
+  state goes to standard error unless it is done; `--json` holds both.
+- `rune sessions stop <id>`, or ctrl-x on it in the list of `/resume`, stops a run of
+  `rune ask` or `rune review`, in the background or not. The run ends every command it
+  started and saves what it did; the command returns once it has. Sessions in a terminal
+  or an editor are stopped there.
+- `rune resume <id>` opens it as an ordinary session once it rests, and
+  `rune ask --resume <id> --background "..."` sends it the next message.
+
 `rune sessions --search "fragment"` finds sessions by a case-insensitive literal
 fragment in their current title or any recorded user message. Results stay scoped
 to the current workspace unless `--all` is passed. `--limit`, `--cursor`, and

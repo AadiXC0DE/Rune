@@ -29,6 +29,9 @@ use crate::session_log::{self, Summary};
 /// Shown when the workspace has no saved session.
 const EMPTY: &str = "no saved sessions here; tab shows every workspace";
 
+/// Shown from the moment a run is asked to stop until it has.
+const STOPPING: &str = "stopping it";
+
 /// Closes a styled row.
 const RESET: &str = "\u{1b}[0m";
 
@@ -205,7 +208,9 @@ pub fn value_label(summary: &Summary) -> String {
 /// it ended, then its last exchange.
 fn details(row: &ResumeRow) -> [String; 3] {
     let [user, reply, more] = row.preview.clone();
-    match note_of(&row.summary) {
+    let stops =
+        crate::background::can_stop(&row.summary.glance).then(|| "ctrl-x stops it".to_owned());
+    match note_of(&row.summary).or(stops) {
         Some(note) => [note, user, reply],
         None => [user, reply, more],
     }
@@ -370,7 +375,11 @@ pub fn pick_styled(
         let column = u16::try_from(reader.column().saturating_add(2)).unwrap_or(u16::MAX);
         draw(&frame, (1, column))?;
 
-        let Some(key) = next_key(reader, looked) else {
+        // The draft's keys, and the one that stops what runs.
+        reader.set_context(rune_term::keys::Context::Turn);
+        let key = next_key(reader, looked);
+        reader.set_context(rune_term::keys::Context::Editor);
+        let Some(key) = key else {
             // The highlight stays on its session wherever that moves to.
             let id = selected.map(|row| row.summary.id.clone());
             listed.refresh(paths, (!everywhere).then_some(workspace), id.as_deref());
@@ -383,7 +392,10 @@ pub fn pick_styled(
             if let Some(position) = position {
                 picker.to(position);
             }
-            if said.is_some() {
+            let stopping = said.as_deref() == Some(STOPPING);
+            let live =
+                highlighted(&picker, &listed).is_some_and(|row| row.summary.status.state.is_live());
+            if said.is_some() && !(stopping && live) {
                 said = highlighted(&picker, &listed)
                     .and_then(|row| overview::open_elsewhere(&row.summary));
             }
@@ -406,13 +418,25 @@ pub fn pick_styled(
                 }
             }
             KeyAction::Interrupt | KeyAction::Cancel | KeyAction::Escape => break None,
+            // The key that shows what runs inside a session stops a run here.
+            KeyAction::Agents => {
+                if let Some(row) = highlighted(&picker, &listed)
+                    .filter(|row| crate::background::can_stop(&row.summary.glance))
+                {
+                    said = Some(match crate::background::request_stop(&row.summary) {
+                        Ok(()) => STOPPING.to_owned(),
+                        Err(err) => format!("not stopped: {}", err.message()),
+                    });
+                }
+            }
             KeyAction::Up => {
                 picker.up();
             }
             KeyAction::Down => {
                 picker.down();
             }
-            KeyAction::Complete => {
+            // Tab holds a draft back while a turn runs; here it is one key.
+            KeyAction::Complete | KeyAction::Queue => {
                 everywhere = !everywhere;
                 listed = Listed::read(paths, (!everywhere).then_some(workspace));
                 picker = picker_for(&listed, everywhere, usize::from(cols));
@@ -429,9 +453,7 @@ pub fn pick_styled(
             | KeyAction::Help
             | KeyAction::PasteImage
             | KeyAction::ExpandChip
-            | KeyAction::PullQueued
-            | KeyAction::Agents
-            | KeyAction::Queue => {}
+            | KeyAction::PullQueued => {}
             KeyAction::Ignored => picker.set_query(reader.line()),
         }
     };

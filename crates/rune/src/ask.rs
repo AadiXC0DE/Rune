@@ -2747,6 +2747,15 @@ pub fn run(
             tools.cancel();
         })?
     };
+    // `rune sessions stop` asks for the same.
+    let listener = host.log.as_ref().map(|log| {
+        let (run, tools) = (host.cancellation.clone(), host.context.cancellation());
+        let dir = paths.session_dir(&log.id);
+        crate::background::Listener::start(&dir, move || {
+            run.cancel();
+            tools.cancel();
+        })
+    });
     let workspace = host.context.workspace().to_owned();
     let turn_number = host.turn();
     if let Some(checkpoints) = host.checkpoints() {
@@ -2782,16 +2791,16 @@ pub fn run(
     );
     let timed_out = watchdog.is_some_and(Watchdog::finish);
     let signal = shutdown.received();
-    let outcome = match (signal, outcome) {
+    let asked = listener.and_then(crate::background::Listener::finish);
+    let stopped = signal.map(crate::shutdown::stopped_by).or(asked);
+    let outcome = match (stopped, outcome) {
         // The cancellation was the signal's; a run that finished as it
         // arrived keeps its own ending.
-        (Some(signal), Ok(mut outcome)) if outcome.stop_reason == StopReason::Cancelled => {
-            outcome.error = Some(crate::shutdown::stopped_by(signal));
+        (Some(stopped), Ok(mut outcome)) if outcome.stop_reason == StopReason::Cancelled => {
+            outcome.error = Some(stopped);
             Ok(outcome)
         }
-        (Some(signal), Err(err)) if err.code() == ErrorCode::Cancelled => {
-            Err(crate::shutdown::stopped_by(signal))
-        }
+        (Some(stopped), Err(err)) if err.code() == ErrorCode::Cancelled => Err(stopped),
         (_, outcome) => outcome,
     };
     // The signal that stopped the run, which decides its exit code.

@@ -48,6 +48,7 @@ Run one bounded turn without an interactive session
 | `--jsonl` | Stream bounded JSONL events (takes precedence over --json); the records are listed in REFERENCE.md under Headless runs. |
 | `--output-schema <file>` | Make the final answer JSON that matches this JSON Schema. The provider enforces it where it can and Rune checks it either way, asking once more if it does not match. An answer that still does not match exits 4. |
 | `--output-file <path>` | Also write the final answer to this file. |
+| `--background` | Start the run as a process of its own and return at once. `rune sessions` shows how it goes; closing the terminal does not end it. |
 | `--no-save` | Do not create a session. |
 | `--resume <id>` | Send the prompt to this saved session as its next message. `last` is the latest session in this workspace; a session open elsewhere is refused. |
 | `--continue` | Same as `--resume last`. Also -c. |
@@ -80,6 +81,7 @@ Run a custom command without an interactive session
 | `--jsonl` | Stream bounded JSONL events (takes precedence over --json); the records are listed in REFERENCE.md under Headless runs. |
 | `--output-schema <file>` | Make the final answer JSON that matches this JSON Schema. The provider enforces it where it can and Rune checks it either way, asking once more if it does not match. An answer that still does not match exits 4. |
 | `--output-file <path>` | Also write the final answer to this file. |
+| `--background` | Start the run as a process of its own and return at once. `rune sessions` shows how it goes; closing the terminal does not end it. |
 | `--no-save` | Do not create a session. |
 | `--resume <id>` | Send the prompt to this saved session as its next message. `last` is the latest session in this workspace; a session open elsewhere is refused. |
 | `--continue` | Same as `--resume last`. Also -c. |
@@ -156,7 +158,7 @@ Aliases:
 
 ## Sessions and local records
 
-### `rune sessions [--all] [--search <text>] [--limit <n>] [--cursor <c>] | rune sessions prune --older-than <days> [--keep <n>] [--dry-run] [--json]`
+### `rune sessions [--all] [--search <text>] [--limit <n>] [--cursor <c>] | rune sessions stop <id> | rune sessions prune --older-than <days> [--keep <n>] [--dry-run] [--json]`
 
 List sessions and what each is doing
 
@@ -170,7 +172,7 @@ List sessions and what each is doing
 | `--limit <n>` | Page size, 1 to 100. |
 | `--cursor <c>` | Continue from a previous page. |
 | `--json` | Emit JSON. |
-### `rune session <last|id> [--search <text> | --record <id|all>] [--json] | rune session --id <id> [--search <text> | --record <id|all>] [--json] | rune session export <last|id> [--html [path]] | rune session export --id <id> [--html [path]] | rune session fork <last|id> --at <seq> [--json] | rune session fork --id <id> --at <seq> [--json] | rune session migrate <id> | rune session recover <id> | rune session restore <last|id> (--turn <n> | --checkpoint <id>) [--dry-run] [--force] [--json] | rune session delete <id> [--dry-run] [--json]`
+### `rune session <last|id> [--search <text> | --record <id|all>] [--json] | rune session output <last|id> [--json] | rune session --id <id> [--search <text> | --record <id|all>] [--json] | rune session export <last|id> [--html [path]] | rune session export --id <id> [--html [path]] | rune session fork <last|id> --at <seq> [--json] | rune session fork --id <id> --at <seq> [--json] | rune session migrate <id> | rune session recover <id> | rune session restore <last|id> (--turn <n> | --checkpoint <id>) [--dry-run] [--force] [--json] | rune session delete <id> [--dry-run] [--json]`
 
 Inspect, search, export, fork, migrate, recover, or delete one session
 

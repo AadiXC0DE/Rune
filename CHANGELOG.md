@@ -17,6 +17,12 @@ Notable changes, newest first. Each entry describes what a user can observe.
   first, and one waiting in another folder is mentioned. The open list keeps itself
   current. A session whose process was killed never shows as working. `--json` adds
   `state`, `asks`, `reason`, `since`, `open_in`, `pid` and `folder`.
+- `rune ask --background "..."` starts a run that goes on without the terminal, also when
+  that is closed, and returns at once with its session. It has the settings, permissions
+  and limits of the same `rune ask`, and what needs a yes is refused as there.
+  `rune session output <id>` prints what it said, `rune sessions stop <id>` or ctrl-x in
+  the list of `/resume` ends a run with every command it started, and once at rest it
+  opens like any other session.
 - A sandbox for commands on Windows, for those who choose it: with
   `sandbox = "windows"` a mistaken command cannot write or delete outside the
   project, read credentials or, unless allowed, use the network. It needs a recent

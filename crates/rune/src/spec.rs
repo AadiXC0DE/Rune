@@ -235,6 +235,10 @@ const ANSWER_FLAGS: &[FlagSpec] = &[
     ),
     OUTPUT_SCHEMA,
     OUTPUT_FILE,
+    flag(
+        "--background",
+        "Start the run as a process of its own and return at once. `rune sessions` shows how it goes; closing the terminal does not end it.",
+    ),
     flag("--no-save", "Do not create a session."),
     option(
         "--resume",
@@ -435,7 +439,7 @@ pub const SESSIONS: &[CommandSpec] = &[
         name: "sessions",
         aliases: &[],
         summary: "List sessions and what each is doing",
-        usage: "rune sessions [--all] [--search <text>] [--limit <n>] [--cursor <c>] | rune sessions prune --older-than <days> [--keep <n>] [--dry-run] [--json]",
+        usage: "rune sessions [--all] [--search <text>] [--limit <n>] [--cursor <c>] | rune sessions stop <id> | rune sessions prune --older-than <days> [--keep <n>] [--dry-run] [--json]",
         flags: &[
             flag("--all", "Include sessions from every workspace."),
             option(
@@ -468,7 +472,7 @@ pub const SESSIONS: &[CommandSpec] = &[
         name: "session",
         aliases: &[],
         summary: "Inspect, search, export, fork, migrate, recover, or delete one session",
-        usage: "rune session <last|id> [--search <text> | --record <id|all>] [--json] | rune session --id <id> [--search <text> | --record <id|all>] [--json] | rune session export <last|id> [--html [path]] | rune session export --id <id> [--html [path]] | rune session fork <last|id> --at <seq> [--json] | rune session fork --id <id> --at <seq> [--json] | rune session migrate <id> | rune session recover <id> | rune session restore <last|id> (--turn <n> | --checkpoint <id>) [--dry-run] [--force] [--json] | rune session delete <id> [--dry-run] [--json]",
+        usage: "rune session <last|id> [--search <text> | --record <id|all>] [--json] | rune session output <last|id> [--json] | rune session --id <id> [--search <text> | --record <id|all>] [--json] | rune session export <last|id> [--html [path]] | rune session export --id <id> [--html [path]] | rune session fork <last|id> --at <seq> [--json] | rune session fork --id <id> --at <seq> [--json] | rune session migrate <id> | rune session recover <id> | rune session restore <last|id> (--turn <n> | --checkpoint <id>) [--dry-run] [--force] [--json] | rune session delete <id> [--dry-run] [--json]",
         flags: &[
             option(
                 "--id",
