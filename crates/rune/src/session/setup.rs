@@ -22,13 +22,14 @@ use rune_term::shell::{Input, InputSource};
 use rune_term::theme::Slot;
 use rune_term::transcript;
 
+use super::pickers::run_picker;
 use super::reconnect::{After, move_to};
 use super::screen::LiveSink;
 use super::text::{RESET, error_note, styled};
 use super::{
     CONNECTION_UNCHANGED, SessionConfig, SessionHost, Standing, assemble, draft_images,
-    draw_prompt, lock_value, menu_window, next_key, plan_sign_in, prompt_marker, run_picker,
-    suspend_session, take_submission,
+    draw_prompt, lock_value, menu_window, next_key, plan_sign_in, prompt_marker, suspend_session,
+    take_submission,
 };
 use crate::connect_flow::{self, Choice, Picked};
 use crate::provider_setup::{self, Answer, Ready};

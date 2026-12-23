@@ -20,13 +20,14 @@ use rune_term::picker::Picker;
 use rune_term::theme::Slot;
 use rune_term::{footer, transcript};
 
+use super::pickers::picker_menu;
 use super::reconnect::{After, move_to};
 use super::screen::{LiveSink, LockedSink, flush_lines};
 use super::setup::fitted;
 use super::text::styled;
 use super::{
     MODEL_PICKER_TIMEOUT, SessionHost, Standing, draw_prompt, known_vision, lock_value, next_key,
-    picker_menu, report_model_choice, set_effort, suspend_session, view_transcript,
+    report_model_choice, set_effort, suspend_session, view_transcript,
 };
 use crate::connections::{Connections, Used};
 use crate::provider_setup::{self, CompatSource};

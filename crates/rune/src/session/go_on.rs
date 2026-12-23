@@ -9,8 +9,9 @@ use rune_agent::turn::Host;
 use rune_core::error::{Result, RuneError};
 
 use super::model_picker::{self, Picked};
+use super::pickers::confirm_choice;
 use super::screen::LiveSink;
-use super::{Recovery, SessionHost, Standing, confirm_choice, lock_value, reconnect, recovery};
+use super::{Recovery, SessionHost, Standing, lock_value, reconnect, recovery};
 
 /// Where the user goes on, and whether the request goes out there now.
 pub(super) struct GoOn {

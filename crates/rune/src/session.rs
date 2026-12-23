@@ -47,6 +47,7 @@ use calls::{Calls, HeldRow, Running, edit_hunks, hyperlinks_enabled};
 use context_meter::{Meter, context_view};
 use costs::{Costs, Totals, render_cost, set_budget};
 use hooks::SessionEnd;
+use pickers::{ScreenHold, confirm_choice, draw_field, pick_index, picker_menu, read_line_field};
 use plan_block::{PLAN_PIN_MIN_HEIGHT, PlanBlock, accessible_plan, plan_progress, plan_rows};
 use prefix::{FrozenObjective, Opening, Prefix};
 use saved::{
@@ -77,6 +78,7 @@ mod go_on;
 mod hooks;
 mod hosts;
 mod model_picker;
+mod pickers;
 mod plan_block;
 mod plan_sign_in;
 mod prefix;
@@ -5557,58 +5559,6 @@ const AGENTS_TITLE: &str = "subagents";
 /// The subagent menu's keys, shown in the hint row.
 const AGENTS_HINT: &str = "enter view   k stop   s steer   esc close";
 
-/// Keeps streamed frames and committed rows off the screen while a menu is
-/// drawn over a running turn; rows committed meanwhile reach scrollback once
-/// it is dropped.
-struct ScreenHold<'a>(&'a SessionHost);
-
-impl<'a> ScreenHold<'a> {
-    fn take(host: &'a SessionHost) -> Self {
-        let _frame = host
-            .screen
-            .frame
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        host.screen
-            .transcript_open
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        Self(host)
-    }
-
-    /// Takes the screen again after something that releases it on its own,
-    /// such as the transcript viewer.
-    fn retake(&self) {
-        let _frame = self
-            .0
-            .screen
-            .frame
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.0
-            .screen
-            .transcript_open
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
-impl Drop for ScreenHold<'_> {
-    fn drop(&mut self) {
-        {
-            let _frame = self
-                .0
-                .screen
-                .frame
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.0
-                .screen
-                .transcript_open
-                .store(false, std::sync::atomic::Ordering::Relaxed);
-        }
-        self.0.release_withheld();
-    }
-}
-
 /// The subagent menu over a running turn: each child's name, state, time,
 /// tokens and task, kept current while it is open. Enter shows the chosen
 /// child's transcript, `k` stops it and `s` sends it one line of steering.
@@ -5726,46 +5676,6 @@ fn agent_menu(
         menu.push(styled(&dim, &transcript::sanitize(said)));
     }
     menu
-}
-
-/// Reads one line in a field under the menu. Returns `None` when the user
-/// goes back or the turn is cancelled.
-fn read_line_field(
-    host: &SessionHost,
-    reader: &mut rune_term::input::KeyReader,
-    title: &str,
-) -> Option<String> {
-    let previous = lock_value(&host.approval_hint).replace(COMMENT_HINT);
-    reader.set_context(rune_term::keys::Context::Editor);
-    let line = reader.with_temporary_line(|field| {
-        loop {
-            if host.cancellation.is_cancelled() {
-                return None;
-            }
-            let (rows, caret) = transcript::render_draft_at(
-                rune_term::shell::prompt(),
-                field.line(),
-                field.column(),
-                usize::from(host.width()),
-            );
-            if draw_field(host, title, &rows, caret).is_err() {
-                return None;
-            }
-            match field.poll_key(rune_term::shell::POLL_INTERVAL) {
-                Some(KeyAction::Submit) => {
-                    let text = field.line().trim().to_owned();
-                    if !text.is_empty() {
-                        return Some(text);
-                    }
-                }
-                Some(KeyAction::Escape | KeyAction::Cancel | KeyAction::Interrupt) => return None,
-                Some(KeyAction::Suspend) => rune_term::modes::suspend(),
-                Some(_) | None => {}
-            }
-        }
-    });
-    *lock_value(&host.approval_hint) = previous;
-    line
 }
 
 /// Asks for a decision, with the window title saying the user is needed.
@@ -6023,39 +5933,6 @@ fn approval_comment(host: &SessionHost, reader: &mut rune_term::input::KeyReader
     });
     reader.set_context(rune_term::keys::Context::Approval);
     comment
-}
-
-/// Draws a one-line field under an activity line, like [`draw_choice`].
-fn draw_field(host: &SessionHost, title: &str, rows: &[String], caret: (u16, u16)) -> Result<()> {
-    let _frame = host
-        .screen
-        .frame
-        .lock()
-        .map_err(|_| RuneError::new(ErrorCode::Internal, "the frame lock was poisoned"))?;
-    let out = host
-        .screen
-        .live_out
-        .lock()
-        .ok()
-        .and_then(|slot| slot.clone())
-        .ok_or_else(|| RuneError::new(ErrorCode::InputRequired, "choice output is unavailable"))?;
-    let painted = host.paint_in(
-        Some(UiState::Approval),
-        &[],
-        Some(title),
-        rows,
-        &[],
-        &[],
-        caret,
-        true,
-    )?;
-    if painted.is_empty() {
-        return Ok(());
-    }
-    let mut sink = LockedSink { stream: out };
-    sink.write_all(&painted)?;
-    sink.flush()?;
-    Ok(())
 }
 
 /// What the model is told an approval denial was about.
@@ -8395,163 +8272,6 @@ fn suspend_session(host: &SessionHost, out: &LiveSink) -> Result<()> {
     Ok(())
 }
 
-/// Asks a yes or no question under the input row.
-///
-/// `y` answers yes; `n`, Escape, Control-C and Control-D answer no; other
-/// keys are ignored. The draft is set aside while the question is open.
-fn confirm_choice(
-    reader: &mut rune_term::input::KeyReader,
-    host: &SessionHost,
-    out: &LiveSink,
-    question: &str,
-) -> Result<bool> {
-    if !reader.is_active() {
-        return Ok(false);
-    }
-    let hint = [String::from("y yes   n no")];
-    reader.with_temporary_line(|answer| {
-        loop {
-            {
-                let mut sink = out.lock().map_err(|_| {
-                    RuneError::new(ErrorCode::Internal, "the output lock was poisoned")
-                })?;
-                let (rows, caret) = transcript::render_draft_at(
-                    rune_term::shell::prompt(),
-                    "",
-                    0,
-                    usize::from(host.width()),
-                );
-                let painted =
-                    host.paint_with_menu(&[], Some(question), &rows, &[], &hint, caret, false)?;
-                if !painted.is_empty() {
-                    sink.write_all(&painted)?;
-                    sink.flush()?;
-                }
-            }
-            match answer.read_key() {
-                KeyAction::Suspend => suspend_session(host, out)?,
-                KeyAction::Ignored
-                | KeyAction::CycleReasoning
-                | KeyAction::ModeCycle
-                | KeyAction::TogglePlan
-                | KeyAction::EffortCycle
-                | KeyAction::ModelCycle
-                | KeyAction::Help
-                | KeyAction::PasteImage
-                | KeyAction::ExpandChip
-                | KeyAction::PullQueued
-                | KeyAction::Agents
-                | KeyAction::Queue => {
-                    let typed = answer.line().to_owned();
-                    answer.clear();
-                    match typed.as_str() {
-                        "y" | "Y" => return Ok(true),
-                        "n" | "N" => return Ok(false),
-                        _ => {}
-                    }
-                }
-                KeyAction::Escape | KeyAction::Cancel | KeyAction::Interrupt => return Ok(false),
-                KeyAction::Submit
-                | KeyAction::Up
-                | KeyAction::Down
-                | KeyAction::Complete
-                | KeyAction::Transcript
-                | KeyAction::ExternalEditor
-                | KeyAction::HistorySearch => {}
-            }
-        }
-    })
-}
-
-/// Runs an inline picker and returns the chosen entry.
-///
-/// The list is drawn under the input line, so the transcript above stays
-/// readable while a choice is made. Typing narrows the list, the vertical
-/// arrows move the highlight, Enter accepts, and Escape abandons the choice
-/// without changing anything. A valid model identifier absent from the list
-/// can be typed and accepted verbatim.
-///
-/// Returns `None` when the user cancelled or asked to leave.
-fn run_picker(
-    reader: &mut rune_term::input::KeyReader,
-    host: &SessionHost,
-    out: &LiveSink,
-    mut picker: rune_term::picker::Picker,
-    catalog: &rune_net::catalog::Catalog,
-) -> Result<Option<String>> {
-    let marker = rune_term::shell::prompt();
-    // The draft is set aside whole, so a half-typed prompt is not lost to a
-    // look at the list, nor are the pastes and images in it.
-    reader.with_temporary_line(|reader| {
-        loop {
-            let room = host.menu_room();
-            let mut below = picker_menu(&mut picker, &host.theme(), host.depth, room);
-            let typed = if picker.selected().is_none() {
-                match catalog.choose(picker.query()) {
-                    rune_net::catalog::ModelChoice::One(id) => Some(id),
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            if let Some(id) = &typed
-                && let Some(row) = below.get_mut(usize::from(room >= 4))
-            {
-                *row = format!("> use {id} (not listed)");
-            }
-            // With nothing to list, the picker is the place to type a model.
-            if picker.is_empty()
-                && picker.query().is_empty()
-                && let Some(row) = below.get_mut(usize::from(room >= 4))
-            {
-                "  type a model id".clone_into(row);
-            }
-            draw_prompt(reader, host, out, &below, marker, None)?;
-
-            let Some(key) = next_key(reader, host) else {
-                continue;
-            };
-            match key {
-                KeyAction::Suspend => suspend_session(host, out)?,
-                // Tab and Enter both accept: the picker is the only thing on
-                // screen, so there is no typed argument for Enter to mean.
-                KeyAction::Submit | KeyAction::Complete => {
-                    if let Some(choice) = picker.selected().map(str::to_owned).or(typed) {
-                        return Ok(Some(choice));
-                    }
-                }
-                KeyAction::Interrupt | KeyAction::Cancel | KeyAction::Escape => return Ok(None),
-                // Both branches fall through to the redraw at the top of the loop.
-                response @ (KeyAction::Up | KeyAction::Down) => {
-                    if response == KeyAction::Up {
-                        picker.up();
-                    } else {
-                        picker.down();
-                    }
-                }
-                KeyAction::Transcript => {
-                    view_transcript(reader, host)?;
-                }
-                KeyAction::ExternalEditor | KeyAction::HistorySearch => {}
-                KeyAction::Ignored
-                | KeyAction::CycleReasoning
-                | KeyAction::ModeCycle
-                | KeyAction::TogglePlan
-                | KeyAction::EffortCycle
-                | KeyAction::ModelCycle
-                | KeyAction::Help
-                | KeyAction::PasteImage
-                | KeyAction::ExpandChip
-                | KeyAction::PullQueued
-                | KeyAction::Agents
-                | KeyAction::Queue => {
-                    picker.set_query(reader.line());
-                }
-            }
-        }
-    })
-}
-
 /// Flattens history for a menu without changing the selected prompt.
 fn history_preview(row: &str, ascii: bool) -> String {
     transcript::sanitize(row)
@@ -8661,33 +8381,6 @@ fn history_picker(prompts: &[String], all: bool) -> rune_term::picker::Picker {
         prompts.iter().rev().cloned().collect(),
         rune_term::picker::DEFAULT_WINDOW,
     )
-}
-
-/// Fits the model menu to the remaining rows before rendering its choices.
-fn picker_menu(
-    picker: &mut rune_term::picker::Picker,
-    theme: &Theme,
-    depth: ColorDepth,
-    max_rows: usize,
-) -> Vec<String> {
-    if max_rows == 0 {
-        return Vec::new();
-    }
-    // Keep a choice visible even when the title and key hint cannot fit.
-    let decorated = max_rows >= 4;
-    let room = max_rows.saturating_sub(if decorated { 2 } else { 0 });
-    picker.set_window(menu_window(
-        picker.matches().len(),
-        rune_term::picker::DEFAULT_WINDOW,
-        room,
-    ));
-    let mut rows = picker.rows(theme, depth);
-    rows.truncate(room);
-    if decorated {
-        rows.insert(0, picker.title().to_owned());
-        rows.push(rune_term::picker::Picker::hint().to_owned());
-    }
-    rows
 }
 
 /// Reports the manual compaction plan without changing the conversation.
@@ -10636,59 +10329,6 @@ fn task_list(host: &SessionHost) -> Vec<String> {
     let mut lines = vec![String::from("running commands")];
     lines.extend(task_rows(&tasks, usize::from(host.width()), host.ascii));
     lines
-}
-
-/// Runs a picker over `items` and returns the index of the chosen one.
-fn pick_index(
-    reader: &mut rune_term::input::KeyReader,
-    host: &SessionHost,
-    out: &LiveSink,
-    title: &str,
-    items: &[String],
-) -> Result<Option<usize>> {
-    let mut picker =
-        rune_term::picker::Picker::new(title, items.to_vec(), rune_term::picker::DEFAULT_WINDOW);
-    let marker = rune_term::shell::prompt();
-    loop {
-        let room = host.menu_room();
-        let below = picker_menu(&mut picker, &host.theme(), host.depth, room);
-        draw_prompt(reader, host, out, &below, marker, None)?;
-        let Some(key) = next_key(reader, host) else {
-            continue;
-        };
-        match key {
-            KeyAction::Suspend => suspend_session(host, out)?,
-            KeyAction::Submit | KeyAction::Complete => {
-                // By position, so two equal rows stay two choices.
-                if picker.selected().is_some() {
-                    return Ok(Some(picker.cursor()));
-                }
-            }
-            KeyAction::Interrupt | KeyAction::Cancel | KeyAction::Escape => return Ok(None),
-            KeyAction::Up => {
-                picker.up();
-            }
-            KeyAction::Down => {
-                picker.down();
-            }
-            KeyAction::Transcript => view_transcript(reader, host)?,
-            KeyAction::ExternalEditor | KeyAction::HistorySearch => {}
-            KeyAction::Ignored
-            | KeyAction::CycleReasoning
-            | KeyAction::ModeCycle
-            | KeyAction::TogglePlan
-            | KeyAction::EffortCycle
-            | KeyAction::ModelCycle
-            | KeyAction::Help
-            | KeyAction::PasteImage
-            | KeyAction::ExpandChip
-            | KeyAction::PullQueued
-            | KeyAction::Agents
-            | KeyAction::Queue => {
-                picker.set_query(reader.line());
-            }
-        }
-    }
 }
 
 /// What a Windows console without terminal sequences is told at the start.
