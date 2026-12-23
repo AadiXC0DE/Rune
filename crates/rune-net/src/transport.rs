@@ -875,8 +875,7 @@ pub fn stream_completion_encoded(
         FetchRequest::post(url, encoded.into_bytes())
             .with_head_timeout(Some(timeouts.head))
             .with_timeout(timeouts.total)
-            // Agreed for one address, which must not pass the request on.
-            .with_redirects(endpoint.plain_http.is_none())
+            .with_redirects(false)
             .with_header("content-type", "application/json")
             .with_header("accept", "text/event-stream"),
     )?;
@@ -904,6 +903,7 @@ pub fn stream_completion_encoded(
         entry.status(response.status);
     }
     check_request_timeout(started, timeouts.total)?;
+    refuse_redirect(response.status)?;
 
     if response.status >= 400 {
         // The finer `retry-after-ms` wins when both are sent.
@@ -1383,6 +1383,24 @@ fn next_page(listing: &serde_json::Value) -> Option<String> {
     text("nextPageToken").map(|token| format!("pageToken={}", percent_encode_query(token)))
 }
 
+/// Refuses an answer that sends the request on.
+///
+/// A redirect is followed with the headers of the request, and for several
+/// providers the key is in one that nothing takes off on the way. It was given for
+/// the configured address, so it goes to no other.
+fn refuse_redirect(status: u16) -> NetResult<()> {
+    if !(300..400).contains(&status) {
+        return Ok(());
+    }
+    Err(NetError::new(
+        FailureKind::InvalidRequest,
+        format!("the endpoint answered HTTP {status} and sends requests on to another address"),
+    )
+    .with_hint(
+        "Rune does not send a key on; set base_url to the address the provider names in its documentation",
+    ))
+}
+
 /// Fetches one page of a model listing.
 fn list_page(
     client: &dyn Fetch,
@@ -1393,7 +1411,7 @@ fn list_page(
 ) -> NetResult<String> {
     let mut request = endpoint.authenticate(
         FetchRequest::get(endpoint.url_for(path))
-            .with_redirects(endpoint.plain_http.is_none())
+            .with_redirects(false)
             .with_header("accept", "application/json"),
     )?;
     for (name, value) in provider
@@ -1410,6 +1428,7 @@ fn list_page(
     let request = request.with_timeout(Some(timeout));
     let trace = begin_trace(endpoint, &request);
     let response = client.send(request)?;
+    refuse_redirect(response.status)?;
 
     let text = read_bounded_text(response.body, MAX_LISTING_BYTES);
     if let Some(mut entry) = trace {
@@ -3068,6 +3087,35 @@ mod tests {
             0,
             "the redirect target was requested"
         );
+    }
+
+    /// A key in a header of its own is not taken off by whatever follows a
+    /// redirect, so none is followed.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_key_is_not_sent_on_to_where_an_endpoint_points() {
+        let (target, hits) = counting_endpoint();
+        for status in [301, 302, 307, 308] {
+            let base = answering_endpoint(format!(
+                "HTTP/1.1 {status} Moved\r\nlocation: {target}/v1/models\r\n\
+                 content-length: 0\r\nconnection: close\r\n\r\n"
+            ));
+            let endpoint = Endpoint::new(base, "a-secret-key");
+            let error = list_models(
+                &UreqFetch::new(),
+                &endpoint,
+                &crate::anthropic::Anthropic,
+                Duration::from_secs(5),
+            )
+            .expect_err("not followed");
+            assert!(error.message().contains(&status.to_string()), "{error}");
+            assert!(
+                error.hint().is_some_and(|hint| hint.contains("base_url")),
+                "{error:?}"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[cfg(not(target_family = "wasm"))]
