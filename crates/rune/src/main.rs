@@ -496,12 +496,12 @@ fn run(launch: &Launch) -> Result<ExitCode> {
         {
             // Nobody can answer a session here, and its input would be read as
             // more prompts. What is piped in goes with the prompt instead.
-            if launch.resume.is_some() {
+            if launch.resume == Some(ResumeTarget::Picker) {
                 return Err(RuneError::new(
                     ErrorCode::InvalidField,
-                    "continuing a session with a prompt needs a terminal",
+                    "choosing a session needs a terminal",
                 )
-                .with_hint("run `rune ask \"<prompt>\"` for one answer from a new session"));
+                .with_hint("name it with `--resume <id>`, or use `-c` for the latest one"));
             }
             run_ask(&settings, &paths, launch, &output_flags)
         }
@@ -656,14 +656,36 @@ fn run_ask(
             "--checkpoints needs a saved session; drop --no-save",
         ));
     }
+    if launch.resume.is_some() && launch.has_flag("--continue-turn") {
+        return Err(RuneError::invalid_field(
+            "--resume",
+            "--continue-turn already names the session",
+        )
+        .with_hint("use --resume with a prompt, or --continue-turn without one"));
+    }
     let submitted: String = launch.args.join(" ");
     let continue_turn = match launch.flag("--continue-turn") {
         Some(raw) => Some(continue_target(launch, paths, raw, &submitted)?),
         None => None,
     };
+    let resume = match &launch.resume {
+        Some(_) if launch.has_flag("--no-save") => {
+            return Err(RuneError::invalid_field(
+                "--resume",
+                "--resume adds to the saved session; drop --no-save",
+            )
+            .with_hint("to leave the session as it is, continue a copy of it: rune session fork"));
+        }
+        Some(target) => Some(session_log::resolve_target(
+            target,
+            paths,
+            &current_workspace()?,
+        )?),
+        None => None,
+    };
     // Chosen now so the stream's first record can name the saved session.
-    let session_id = match &continue_turn {
-        Some(id) => Some(*id),
+    let session_id = match continue_turn.or(resume) {
+        Some(id) => Some(id),
         None => (!launch.has_flag("--no-save")).then(rune_core::id::SessionId::generate),
     };
     if jsonl {
@@ -784,6 +806,7 @@ fn run_ask(
         tool_loop: true,
         read_only: false,
         continue_turn,
+        resume,
         goal,
         judge,
         context_report,
@@ -916,6 +939,7 @@ fn run_review(
         session_id: None,
         images: Vec::new(),
         continue_turn: None,
+        resume: None,
     };
 
     match ask::run(settings, paths, &options) {

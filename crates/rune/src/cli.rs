@@ -324,8 +324,7 @@ pub fn parse(args: Vec<OsString>, benchmark: bool) -> Result<Launch> {
             "-p" | "--print" => {
                 launch.command = Command::Ask;
                 index = index.saturating_add(1);
-                let launch = finish(launch, &tokens, index)?;
-                return refuse_resumed_ask(launch);
+                return resumed_ask(finish(launch, &tokens, index)?);
             }
             "-h" | "--help" => {
                 launch.command = Command::Help;
@@ -437,18 +436,25 @@ pub fn parse(args: Vec<OsString>, benchmark: bool) -> Result<Launch> {
     {
         launch.provider = Some(name.to_owned());
     }
-    refuse_resumed_ask(launch)
+    resumed_ask(launch)
 }
 
-/// Refuses to resume a session for one printed answer: `ask` starts a session
-/// of its own, so the resume would be dropped without a word.
-fn refuse_resumed_ask(launch: Launch) -> Result<Launch> {
-    if launch.command == Command::Ask && launch.resume.is_some() {
+/// Settles which session one printed answer continues, wherever it was named.
+fn resumed_ask(mut launch: Launch) -> Result<Launch> {
+    if launch.command != Command::Ask {
+        return Ok(launch);
+    }
+    if let Some(named) = launch.flag("--resume").map(classify_resume) {
+        launch.resume = Some(named);
+    } else if launch.has_flag("--continue") {
+        launch.resume = Some(ResumeTarget::Latest);
+    }
+    if launch.resume == Some(ResumeTarget::Picker) {
         return Err(RuneError::new(
             ErrorCode::InvalidField,
-            "one printed answer starts a session of its own and cannot resume one",
+            "one printed answer cannot open the session picker",
         )
-        .with_hint("run `rune -c \"<prompt>\"` to continue the latest session with that prompt"));
+        .with_hint("name the session with `--resume <id>`, or use `-c` for the latest one"));
     }
     Ok(launch)
 }
@@ -628,6 +634,14 @@ fn finish(mut launch: Launch, tokens: &[String], mut index: usize) -> Result<Lau
             Some((name, value)) => (name.to_owned(), Some(value.to_owned())),
             None => (token.clone(), None),
         };
+        // Short, so inside a prompt it is a word of it; next to one quoted
+        // prompt it is the flag.
+        let quoted = matches!(launch.args.as_slice(), [text] if text.contains(char::is_whitespace));
+        if launch.command == Command::Ask && token == "-c" && (!text_started || quoted) {
+            launch.resume = Some(ResumeTarget::Latest);
+            index = index.saturating_add(1);
+            continue;
+        }
         if let Some(flag) = declared.iter().find(|flag| flag.name == name) {
             if flag.value.is_none() && inline.is_some() {
                 return Err(RuneError::invalid_field(
@@ -1044,8 +1058,8 @@ mod tests {
             assert_eq!(launch.args.join(" "), *text, "{typed:?}");
             assert_eq!(launch.resume.is_some(), *resumes, "{typed:?}");
         }
-        assert!(parse_list(&["-c", "-p", "hi"]).is_err());
-        assert!(parse_list(&["-c", "ask", "hi"]).is_err());
+        assert!(parse_list(&["-r", "-p", "hi"]).is_err());
+        assert!(parse_list(&["-r", "ask", "hi"]).is_err());
         // `-p` inside a prompt is part of it.
         let launch = parse_list(&["ask", "what", "does", "mkdir", "-p", "do"]).expect("prompt");
         assert_eq!(launch.args.join(" "), "what does mkdir -p do");
@@ -1250,6 +1264,37 @@ mod tests {
             parse_list(&["resume", "abc"]).expect("parse").resume,
             Some(ResumeTarget::Exact("abc".to_owned()))
         );
+    }
+
+    #[test]
+    fn a_printed_answer_continues_the_session_named_on_either_side() {
+        let exact = ResumeTarget::Exact("AbCdEf123456".to_owned());
+        for (line, resume, prompt) in [
+            (&["-c", "-p", "hi"][..], ResumeTarget::Latest, "hi"),
+            (&["-p", "-c", "hi"], ResumeTarget::Latest, "hi"),
+            (&["-p", "say hi", "-c"], ResumeTarget::Latest, "say hi"),
+            (&["say hi", "-p", "-c"], ResumeTarget::Latest, "say hi"),
+            (&["ask", "--continue", "hi"], ResumeTarget::Latest, "hi"),
+            (
+                &["ask", "--resume", "last", "hi"],
+                ResumeTarget::Latest,
+                "hi",
+            ),
+            (
+                &["ask", "--resume", "AbCdEf123456", "hi"],
+                exact.clone(),
+                "hi",
+            ),
+            (&["--resume", "AbCdEf123456", "-p", "hi"], exact, "hi"),
+        ] {
+            let launch = parse_list(line).expect("parse");
+            assert_eq!(launch.command, Command::Ask, "{line:?}");
+            assert_eq!(launch.resume, Some(resume), "{line:?}");
+            assert_eq!(launch.args.join(" "), prompt, "{line:?}");
+        }
+        let words = parse_list(&["ask", "what", "does", "grep", "-c", "do"]).expect("parse");
+        assert_eq!(words.resume, None);
+        assert_eq!(words.args.join(" "), "what does grep -c do");
     }
 
     #[test]

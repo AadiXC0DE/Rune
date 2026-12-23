@@ -41,6 +41,11 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - `rune "fix the bug"` starts a session with that prompt, and `rune -p "..."`
   prints one answer, as `rune ask` does. `rune update` is another name for
   `rune upgrade`.
+- `rune ask --resume <id|last> "..."` sends a prompt to a saved session and prints the
+  answer; `-c` means the latest session of this directory, so `rune -p "..." -c` works
+  too. The run goes on with the instructions, tools and prompt cache of the session,
+  whichever of `rune ask`, the terminal or an editor it came from, and is added to its
+  log. A session that is open elsewhere is refused.
 - `rune session delete <id>` removes one saved session. `--dry-run` only names it.
 - `verification` can be `unknown`: a command may have changed files that were not
   seen, because the workspace is not a git repository or is too large to compare.

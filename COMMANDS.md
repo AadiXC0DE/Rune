@@ -47,6 +47,8 @@ Run one bounded turn without an interactive session
 | `--json` | Print one JSON object instead of Markdown. |
 | `--jsonl` | Stream bounded JSONL events (takes precedence over --json); the records are listed in REFERENCE.md under Headless runs. |
 | `--no-save` | Do not create a session. |
+| `--resume <id>` | Send the prompt to this saved session as its next message. `last` is the latest session in this workspace; a session open elsewhere is refused. |
+| `--continue` | Same as `--resume last`. Also -c. |
 | `--continue-turn <id>` | Continue the last turn of this saved session, which stopped before it finished, instead of sending a prompt. Calls that finished are not run again. `last` is the latest session in this workspace. |
 | `--checkpoints` | Snapshot the workspace before and after the turn so it can be restored with rune session restore. |
 | `--image <path>` | Attach a PNG, JPEG, GIF, or WebP file. Repeatable; 8 MiB total, at most 16 images. |

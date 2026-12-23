@@ -6022,7 +6022,7 @@ fn converse(live: Live) -> Result<Ended> {
                                 } else {
                                     recorder.set_objective(objective)?;
                                 }
-                                host.queue_update(format!("Session objective: {objective}"));
+                                host.queue_update(crate::ask::objective_update(objective));
                             }
                             refused = request.judge && recorder.objective().is_none();
                             host.goal_judge.store(

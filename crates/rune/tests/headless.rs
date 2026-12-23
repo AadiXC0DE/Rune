@@ -1,0 +1,257 @@
+//! What a script or a CI job relies on, through the real binary.
+
+#![allow(clippy::expect_used, clippy::panic)]
+
+mod support;
+use support::CommandExt as _;
+
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+use rune_session::SessionEvent;
+use rune_testkit::scripted::{ScriptedProvider, Turn};
+use serde_json::Value;
+
+/// A home and a workspace of its own, and a provider with a script.
+struct Fixture {
+    temp: tempfile::TempDir,
+    provider: ScriptedProvider,
+}
+
+impl Fixture {
+    fn new(turns: Vec<Turn>) -> Self {
+        let temp = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(temp.path().join("workspace")).expect("workspace");
+        Self {
+            temp,
+            provider: ScriptedProvider::start(turns),
+        }
+    }
+
+    fn root(&self) -> &Path {
+        self.temp.path()
+    }
+
+    fn workspace(&self) -> PathBuf {
+        std::fs::canonicalize(self.root().join("workspace")).expect("canonical workspace")
+    }
+
+    /// Writes a file of the workspace, with the directories above it.
+    fn write(&self, path: &str, text: &str) {
+        let path = self.workspace().join(path);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("directory");
+        std::fs::write(path, text).expect("write");
+    }
+
+    fn command(&self, arguments: &[&str]) -> Command {
+        let root = self.root();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rune"));
+        command
+            .isolated_env()
+            .with_external_programs()
+            .env("HOME", root.join("home"))
+            .env("RUNE_HOME", root.join("state"))
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("XDG_STATE_HOME", root.join("xdg-state"))
+            .env("RUNE_PROVIDER", "chat_completions")
+            .env("RUNE_BASE_URL", self.provider.base_url())
+            .env("RUNE_MODEL", "scripted")
+            .env("RUNE_API_KEY_ENV", "RUNE_SCENARIO_KEY")
+            .env("RUNE_SCENARIO_KEY", "scenario-key")
+            .args(["--permission-mode", "full-access", "--allow-unsandboxed"])
+            .args(arguments)
+            .current_dir(self.workspace());
+        command
+    }
+
+    fn run(&self, arguments: &[&str]) -> Output {
+        self.command(arguments).output().expect("the binary to run")
+    }
+
+    /// Runs and returns the JSON result, whatever the exit code.
+    fn json(&self, arguments: &[&str]) -> Value {
+        let output = self.run(arguments);
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{output:?}"))
+    }
+
+    /// The body of each request so far.
+    fn sent(&self) -> Vec<Value> {
+        self.provider
+            .requests()
+            .iter()
+            .map(|request| serde_json::from_str(&request.body).expect("request JSON"))
+            .collect()
+    }
+
+    fn sessions(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(self.root().join("state").join("sessions"))
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter_map(|entry| entry.file_name().into_string().ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    fn session_dir(&self, id: &str) -> camino::Utf8PathBuf {
+        let dir = self.root().join("state").join("sessions").join(id);
+        camino::Utf8PathBuf::from_path_buf(dir).expect("utf8")
+    }
+
+    fn events(&self, id: &str) -> Vec<SessionEvent> {
+        rune_session::load_read_only(&self.session_dir(id))
+            .expect("saved session")
+            .events
+            .into_iter()
+            .map(|frame| frame.event)
+            .collect()
+    }
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn messages(request: &Value) -> &Vec<Value> {
+    request["messages"].as_array().expect("messages")
+}
+
+/// The later request must open with everything the earlier one sent.
+fn assert_goes_on(earlier: &Value, later: &Value) {
+    assert_eq!(earlier["tools"], later["tools"]);
+    let (earlier, later) = (messages(earlier), messages(later));
+    assert!(later.len() > earlier.len());
+    assert_eq!(earlier[..], later[..earlier.len()]);
+}
+
+#[test]
+fn a_saved_session_goes_on_headless_with_the_bytes_it_was_sent() {
+    let fixture = Fixture::new(vec![
+        Turn::call("call_1", "read_file", r#"{"path":"notes.txt"}"#),
+        Turn::text("It says alpha."),
+        Turn::text("Alpha again."),
+        Turn::text("And again."),
+    ]);
+    fixture.write("notes.txt", "alpha\n");
+    fixture.write("AGENTS.md", "Answer briefly.\n");
+    let first = fixture.json(&[
+        "ask",
+        "--json",
+        "--goal",
+        "read well",
+        "what is in notes.txt?",
+    ]);
+    let id = first["session_id"].as_str().expect("id").to_owned();
+
+    // Both are part of what the instructions are built from.
+    fixture.write("src/added.py", "def added():\n    pass\n");
+    fixture.write("AGENTS.md", "Answer in French.\n");
+    let second = fixture.json(&["ask", "--json", "--resume", &id, "say it again"]);
+    assert_eq!(second["final_output"], "Alpha again.");
+    assert_eq!(second["session_id"], id.as_str());
+    let third = fixture.json(&["-p", "once more", "-c", "--json"]);
+    assert_eq!(third["final_output"], "And again.");
+    assert_eq!(third["session_id"], id.as_str());
+
+    let sent = fixture.sent();
+    assert_eq!(sent.len(), 4);
+    assert_goes_on(&sent[1], &sent[2]);
+    assert_goes_on(&sent[2], &sent[3]);
+    let last = |request: &Value| messages(request).last().expect("message").to_string();
+    assert!(last(&sent[2]).contains("say it again"));
+    assert!(
+        last(&sent[2]).contains("Answer in French."),
+        "{}",
+        last(&sent[2])
+    );
+    // Told once, though the run after it starts from the same saved prefix.
+    assert!(!last(&sent[3]).contains("Answer in French."));
+
+    assert_eq!(fixture.sessions(), [id.as_str()]);
+    let events = fixture.events(&id);
+    assert!(events.contains(&SessionEvent::TurnFinished { turn: 3 }));
+    assert!(events.contains(&SessionEvent::UserMessage {
+        text: "say it again".to_owned()
+    }));
+}
+
+#[test]
+fn a_session_from_the_terminal_goes_on_headless() {
+    let fixture = Fixture::new(vec![Turn::text("Hello."), Turn::text("Still here.")]);
+    let mut child = fixture
+        .command(&[])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("a session");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(b"say hello\n")
+        .expect("prompt");
+    assert!(child.wait().expect("the session ends").success());
+    fixture.write("later.py", "def later():\n    pass\n");
+
+    let result = fixture.json(&["ask", "--json", "--resume", "last", "are you there?"]);
+    assert_eq!(result["final_output"], "Still here.", "{result}");
+    let sent = fixture.sent();
+    assert_goes_on(&sent[0], &sent[1]);
+    assert_eq!(fixture.sessions().len(), 1);
+}
+
+#[test]
+fn last_is_of_this_directory_and_a_session_open_elsewhere_is_refused() {
+    let fixture = Fixture::new(vec![Turn::text("Here."), Turn::text("There.")]);
+    let here = fixture.json(&["ask", "--json", "one"]);
+    let id = here["session_id"].as_str().expect("id").to_owned();
+    let other = fixture.root().join("other");
+    std::fs::create_dir_all(&other).expect("directory");
+    let output = fixture
+        .command(&["ask", "--json", "two"])
+        .current_dir(&other)
+        .output()
+        .expect("run");
+    assert!(output.status.success(), "{output:?}");
+
+    let held = rune_session::SessionStore::open(&fixture.session_dir(&id)).expect("open");
+    let refused = fixture.run(&["ask", "--resume", "last", "three"]);
+    drop(held);
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert!(
+        stderr(&refused).contains(&format!("session `{id}` is locked")),
+        "{refused:?}"
+    );
+    assert_eq!(fixture.provider.request_count(), 2, "nothing was sent");
+    assert!(!fixture.events(&id).contains(&SessionEvent::UserMessage {
+        text: "three".to_owned()
+    }));
+}
+
+#[test]
+fn what_a_resumed_run_cannot_do_is_a_usage_error() {
+    let fixture = Fixture::new(Vec::new());
+    for (arguments, says) in [
+        (
+            &["ask", "--resume", "last", "hi"][..],
+            "no session has been saved yet",
+        ),
+        (&["ask", "-c", "--no-save", "hi"], "drop --no-save"),
+        (
+            &["ask", "-c", "--continue-turn", "last"],
+            "--continue-turn already names the session",
+        ),
+        (&["-r", "-p", "hi"], "cannot open the session picker"),
+    ] {
+        let output = fixture.run(arguments);
+        assert_ne!(output.status.code(), Some(0), "{output:?}");
+        assert!(stderr(&output).contains(says), "{output:?}");
+    }
+    assert_eq!(fixture.provider.request_count(), 0);
+}

@@ -124,60 +124,103 @@ pub struct Options {
     /// A saved session whose unfinished last turn this run continues, in
     /// place of a prompt.
     pub continue_turn: Option<SessionId>,
+    /// A saved session the prompt is sent to as its next message.
+    pub resume: Option<SessionId>,
 }
 
-/// A saved session's unfinished turn, read before the run starts.
-struct Continuation {
+/// A saved session this run goes on with, held open so no other process writes
+/// to it between reading the conversation and adding to it.
+struct Resumed {
     /// The session continued.
     id: SessionId,
+    store: SessionStore,
     /// Its conversation, with interrupted calls answered as interrupted.
     history: History,
-    /// Where its last turn stopped.
-    unfinished: crate::continue_turn::Unfinished,
-    /// The prompt of that turn, which an implicit goal is taken from.
+    /// Number of the turn this run adds.
+    turn: u64,
+    /// Where its last turn stopped, when that turn is what the run finishes.
+    unfinished: Option<crate::continue_turn::Unfinished>,
+    /// The prompt of its last turn, which an implicit goal is taken from.
     prompt: String,
+    /// The objective it was given last.
+    objective: Option<String>,
 }
 
-impl Continuation {
-    /// Reads the session and refuses one whose last turn cannot be continued.
-    fn load(paths: &Paths, id: &SessionId) -> Result<Self> {
-        let state = crate::session_log::inspect(paths, id)?;
-        if let Some(parent) = &state.parent {
+impl Resumed {
+    /// Opens the session. With `unfinished` its last turn is what is continued,
+    /// and one that cannot be is refused.
+    fn open(paths: &Paths, id: &SessionId, unfinished: bool) -> Result<Self> {
+        if let Some(parent) = crate::session_log::inspect(paths, id)?.parent {
             return Err(RuneError::new(
                 ErrorCode::Unsupported,
                 format!("session `{id}` is a child of `{parent}` and cannot be continued"),
             )
             .with_hint("continue the session that created it"));
         }
-        let history = crate::session_log::history_from(&state);
-        let unfinished = crate::continue_turn::classify(&state, &history).map_err(|settled| {
-            RuneError::invalid_field(
-                "--continue-turn",
-                format!(
-                    "session `{id}` has no unfinished turn to continue: {}",
-                    settled.reason()
-                ),
-            )
-            .with_hint(format!(
-                "send a new message with `rune resume {id}`, or start a new run with `rune ask <prompt>`"
-            ))
-        })?;
-        let prompt = state
-            .events
-            .iter()
-            .rev()
-            .find_map(|frame| match &frame.event {
-                SessionEvent::UserMessage { text } => Some(text.clone()),
-                _ => None,
-            })
-            .unwrap_or_default();
+        let store = SessionStore::open(&paths.session_dir(id))?;
+        let state = store.read()?;
+        let mut history = crate::session_log::history_from(&state);
+        history.freeze_pins();
+        let unfinished = unfinished
+            .then(|| crate::continue_turn::classify(&state, &history))
+            .transpose()
+            .map_err(|settled| {
+                RuneError::invalid_field(
+                    "--continue-turn",
+                    format!(
+                        "session `{id}` has no unfinished turn to continue: {}",
+                        settled.reason()
+                    ),
+                )
+                .with_hint(format!(
+                    "send a new message with `rune ask --resume {id} <prompt>` or `rune resume {id}`"
+                ))
+            })?;
+        let newest = |pick: fn(&SessionEvent) -> Option<&String>| {
+            state
+                .events
+                .iter()
+                .rev()
+                .find_map(|frame| pick(&frame.event).cloned())
+        };
+        let prompt = newest(|event| match event {
+            SessionEvent::UserMessage { text } => Some(text),
+            _ => None,
+        });
+        let objective = newest(|event| match event {
+            SessionEvent::ObjectiveSet { objective }
+            | SessionEvent::ObjectiveBudgetSet { objective, .. } => Some(objective),
+            _ => None,
+        });
+        let stopped = unfinished.map_or(0, |unfinished| unfinished.turn);
         Ok(Self {
             id: *id,
+            turn: store.turns().max(stopped).saturating_add(1),
+            store,
             history,
             unfinished,
-            prompt,
+            prompt: prompt.unwrap_or_default(),
+            objective,
         })
     }
+
+    /// The objective the session's instructions hold: one the model was told
+    /// about in a message is not in them.
+    fn opening_objective(&self) -> Option<String> {
+        self.objective.clone().filter(|objective| {
+            let told = objective_update(objective);
+            !self
+                .history
+                .turns()
+                .iter()
+                .any(|turn| turn.text().contains(&told))
+        })
+    }
+}
+
+/// How the model is told of an objective set after its instructions were sent.
+pub(crate) fn objective_update(objective: &str) -> String {
+    format!("Session objective: {objective}")
 }
 
 /// Appended to the prompt of a run nobody can answer.
@@ -186,21 +229,17 @@ pub const RUN_CONTEXT: &str = "<run_context>This is a non-interactive run. Nobod
 /// The same note for a read-only review, which changes nothing.
 pub const REVIEW_RUN_CONTEXT: &str = "<run_context>This is a non-interactive run. Nobody can answer questions or approve actions. When a choice is yours to make, choose and continue. When it is truly the user's, pick the most reasonable option, say which and why, and continue. End with what you found, how it was checked, and what remains.</run_context>";
 
-/// The text of a run's first user message: the prompt, then, when the run
-/// uses tools, the note that nobody can answer it.
+/// The note a run's user message ends with, when the run uses tools: nobody can
+/// answer it.
 ///
 /// The note is in the user turn rather than the system prompt so the system
 /// prompt stays the same as an interactive session's, cache prefix included.
-fn first_message(prompt: &str, tool_loop: bool, read_only: bool) -> String {
-    if !tool_loop {
-        return prompt.to_owned();
-    }
-    let note = if read_only {
+fn run_note(tool_loop: bool, read_only: bool) -> Option<&'static str> {
+    tool_loop.then_some(if read_only {
         REVIEW_RUN_CONTEXT
     } else {
         RUN_CONTEXT
-    };
-    format!("{prompt}\n\n{note}")
+    })
 }
 
 fn warn_on_stderr(message: &str) {
@@ -1095,7 +1134,8 @@ struct AskHost<'a> {
     prompt_overlay: &'static str,
     /// The instruction files the prompt was built from, to notice edits.
     watched: std::sync::Mutex<crate::context_watch::Watched>,
-    /// The tools offered, fixed for the run so the prefix never moves.
+    /// The tools of the run, fixed so the prefix never moves; an agent profile
+    /// leaves some of them out of the requests.
     tools: Vec<ToolSpec>,
     /// The instructions with the repository map, fixed for the run.
     mapped: rune_context::prompt::MappedInstructions,
@@ -1172,10 +1212,10 @@ struct AskHost<'a> {
     log_error: std::sync::Mutex<Option<RuneError>>,
     /// When `--timeout` ends the run, so a retry never waits past it.
     deadline: Option<std::time::Instant>,
-    /// The objective added to the instructions.
-    goal: Option<String>,
-    /// Whether the result is checked against the objective.
-    judge: bool,
+    /// The objective in the instructions.
+    objective: Option<String>,
+    /// The objective the result is checked against.
+    judged: Option<String>,
 }
 
 impl crate::auto_review::Keeper for AskHost<'_> {
@@ -1256,8 +1296,50 @@ impl AskHost<'_> {
         )
     }
 
-    /// Writes to the session log; the first failure stops the run, because a
-    /// run whose record is incomplete should not go on spending.
+    /// Saves what this session's requests open with, so a run that resumes it
+    /// sends the same bytes and reads the same cache.
+    fn save_prefix(&self) {
+        let Some(log) = self.log.as_ref().filter(|_| !self.read_only) else {
+            return;
+        };
+        let (base, stable_len) = {
+            let prefix = lock(&self.prefix);
+            (prefix.instructions.clone(), prefix.stable_len)
+        };
+        let mapped = self.mapped_instructions(&base);
+        let map = mapped.get(base.len()..).unwrap_or_default().to_owned();
+        let watched = lock(&self.watched);
+        let saved = crate::session_prefix::SavedPrefix::new(
+            self.settings.provider.as_str(),
+            &self.settings.model,
+            base,
+            stable_len,
+            map,
+            self.tools.clone(),
+            watched.file_records(),
+            watched.skill_names(),
+            watched.test_command(),
+        );
+        // A failure only costs a later run the cache.
+        if let Err(err) = crate::session_prefix::save(self.paths, &log.id, &saved) {
+            warn_on_stderr(&format!("the session prefix was not saved: {err}"));
+        }
+    }
+
+    /// The instructions with the repository map after them.
+    fn mapped_instructions(&self, base: &str) -> String {
+        self.mapped.get(
+            base,
+            self.context.workspace(),
+            &map_limits(&self.limits, self.settings.experiments),
+        )
+    }
+
+    /// Number of the turn this run is.
+    fn turn(&self) -> u64 {
+        self.log.as_ref().map_or(1, |log| log.turn)
+    }
+
     /// Runs `body` with what tool hooks need from this run.
     fn with_tool_hooks<T>(&self, body: impl FnOnce(&crate::hooks::ToolHooks<'_>) -> T) -> T {
         let session_id = self
@@ -1274,7 +1356,7 @@ impl AskHost<'_> {
             envelope: crate::hooks::Envelope {
                 session_id: &session_id,
                 cwd: self.context.workspace(),
-                turn: 1,
+                turn: self.turn(),
             },
             cancellation: &self.cancellation,
             check: &check,
@@ -1297,7 +1379,7 @@ impl AskHost<'_> {
             envelope: crate::hooks::Envelope {
                 session_id: &session_id,
                 cwd: self.context.workspace(),
-                turn: 1,
+                turn: self.turn(),
             },
             cancellation: &self.cancellation,
             warn: &warn_on_stderr,
@@ -1305,6 +1387,8 @@ impl AskHost<'_> {
         })
     }
 
+    /// Writes to the session log; the first failure stops the run, because a
+    /// run whose record is incomplete should not go on spending.
     fn log(&self, write: impl FnOnce(&LiveLog) -> Result<()>) {
         let Some(log) = &self.log else {
             return;
@@ -1438,11 +1522,8 @@ impl Host for AskHost<'_> {
     }
 
     fn instructions(&self) -> String {
-        let mut instructions = self.mapped.get(
-            &lock(&self.prefix).instructions,
-            self.context.workspace(),
-            &map_limits(&self.limits, self.settings.experiments),
-        );
+        let base = lock(&self.prefix).instructions.clone();
+        let mut instructions = self.mapped_instructions(&base);
         // After everything fixed for the run, so a profile leaves the cached
         // front of the prompt as it was.
         if let Some(block) = self
@@ -1454,15 +1535,15 @@ impl Host for AskHost<'_> {
             instructions.push_str("\n\n");
             instructions.push_str(&block);
         }
-        if let Some(goal) = &self.goal {
+        if let Some(objective) = &self.objective {
             instructions.push_str("\n\nActive session objective:\n");
-            instructions.push_str(goal);
+            instructions.push_str(objective);
         }
         instructions
     }
 
     fn goal_judge(&self) -> Option<String> {
-        self.goal.clone().filter(|_| self.judge)
+        self.judged.clone()
     }
 
     fn lowest_effort(&self) -> rune_core::config::Effort {
@@ -1476,7 +1557,15 @@ impl Host for AskHost<'_> {
     }
 
     fn tools(&self) -> Vec<ToolSpec> {
-        self.tools.clone()
+        let mut tools = self.tools.clone();
+        crate::agent_profiles::filter_tools(
+            &mut tools,
+            self.settings
+                .agent
+                .as_ref()
+                .and_then(|agent| agent.tools.as_deref()),
+        );
+        tools
     }
 
     fn stable_instructions_len(&self) -> usize {
@@ -1508,6 +1597,8 @@ impl Host for AskHost<'_> {
             .flatten()
             .unwrap_or_default();
         if !lines.is_empty() {
+            // Told now, so a run that resumes this session does not repeat it.
+            self.save_prefix();
             let update = turn::context_update(&lines);
             appendix.text = if appendix.text.is_empty() {
                 update
@@ -1521,11 +1612,7 @@ impl Host for AskHost<'_> {
     fn instruction_sizes(&self) -> rune_agent::tokens::InstructionSizes {
         let prefix = lock(&self.prefix);
         let base = &prefix.instructions;
-        let mapped = self.mapped.get(
-            base,
-            self.context.workspace(),
-            &map_limits(&self.limits, self.settings.experiments),
-        );
+        let mapped = self.mapped_instructions(base);
         // The map follows the base after a blank line.
         let map = mapped.len().saturating_sub(base.len().saturating_add(2));
         rune_agent::tokens::InstructionSizes {
@@ -1729,6 +1816,7 @@ impl Host for AskHost<'_> {
             &self.paths.config_root,
             self.settings.context,
         );
+        self.save_prefix();
         self.helper_usage.record(
             rune_session::usage::HelperKind::Compaction,
             &self.settings.model,
@@ -2123,10 +2211,11 @@ pub fn run(
 ) -> std::result::Result<JsonResult, RuneError> {
     // A session with nothing to continue is a usage error, whatever the
     // provider setup.
-    let continuation = options
+    let mut resumed = options
         .continue_turn
         .as_ref()
-        .map(|id| Continuation::load(paths, id))
+        .or(options.resume.as_ref())
+        .map(|id| Resumed::open(paths, id, options.continue_turn.is_some()))
         .transpose()?;
     // Validate before touching the network so a missing credential or an
     // unselected model is reported immediately and names the remedy.
@@ -2300,10 +2389,11 @@ pub fn run(
     let mut with_project_hooks = settings.clone();
     with_project_hooks.hooks.extend(project_hooks.hooks);
     let settings = &with_project_hooks;
-    let session_id = match &continuation {
-        Some(continuation) => continuation.id,
+    let session_id = match &resumed {
+        Some(resumed) => resumed.id,
         None => options.session_id.unwrap_or_else(SessionId::generate),
     };
+    let unfinished = resumed.as_ref().and_then(|resumed| resumed.unfinished);
     let event_hooks = crate::hooks::Detached {
         hooks: settings.hooks.clone(),
         session_id: if options.no_save {
@@ -2312,12 +2402,12 @@ pub fn run(
             session_id.to_string()
         },
         cwd: crate::current_workspace()?,
-        turn: 1,
+        turn: resumed.as_ref().map_or(1, |resumed| resumed.turn),
         credential: endpoint.credential.clone(),
     };
     event_hooks.observe(
         rune_core::config::HookEvent::SessionStart,
-        &crate::hooks::payload("resumed", false),
+        &crate::hooks::payload("resumed", resumed.is_some()),
         &warn_on_stderr,
     );
     // Every way out of the run from here runs its `session_end` hooks.
@@ -2327,7 +2417,7 @@ pub fn run(
     };
     let mut prompt_text = options.prompt.clone();
     // A continued turn sends no new prompt, so no prompt hook runs for it.
-    let hook_context = match continuation.as_ref().map_or_else(
+    let hook_context = match unfinished.as_ref().map_or_else(
         || {
             event_hooks
                 .events(&cancellation, &warn_on_stderr)
@@ -2361,37 +2451,6 @@ pub fn run(
     };
     // Kept apart from `prompt_text`, which stands for what the user asked.
     let sent_text = with_piped(&prompt_text, options.piped.as_deref());
-    let prompt = match &hook_context {
-        Some(context) => format!("{sent_text}\n\n{context}"),
-        None => sent_text.clone(),
-    };
-    let (mut history, unfinished, continued_prompt) = if let Some(continuation) = continuation {
-        (
-            continuation.history,
-            Some(continuation.unfinished),
-            Some(continuation.prompt),
-        )
-    } else {
-        let mut history = History::new();
-        let mut parts = vec![ContentPart::Text {
-            text: first_message(
-                &prompt,
-                options.tool_loop && settings.experiments.run_note,
-                options.read_only,
-            ),
-        }];
-        parts.extend(attachments.parts());
-        if options.tool_loop
-            && settings.experiments.snapshot
-            && let Some(block) = crate::workspace_snapshot::render(&crate::current_workspace()?)
-        {
-            parts.push(ContentPart::Text {
-                text: format!("\n\n{block}"),
-            });
-        }
-        history.prepend(rune_net::message::Role::User, parts);
-        (history, None, None)
-    };
     let mut context = ExecutionContext::new(crate::current_workspace()?)
         .with_offline(settings.offline)
         .with_allow_unsandboxed(settings.allow_unsandboxed)
@@ -2415,7 +2474,7 @@ pub fn run(
         .collect();
     let prompt_tools: Vec<String> = offered.iter().map(|name| (*name).to_owned()).collect();
     let prompt_overlay = compat.resolve(&settings.model).1.prompt_overlay;
-    let prefix = AskPrefix::build(
+    let mut prefix = AskPrefix::build(
         context.workspace(),
         paths,
         settings,
@@ -2425,45 +2484,140 @@ pub fn run(
     if let Some(client) = &mcp {
         crate::mcp::append_tools(&mut tools, client)?;
     }
-    crate::agent_profiles::filter_tools(
-        &mut tools,
-        settings
-            .agent
-            .as_ref()
-            .and_then(|agent| agent.tools.as_deref()),
+    let mut mapped = rune_context::prompt::MappedInstructions::default();
+    let mut watched = crate::context_watch::Watched::of(
+        context.workspace(),
+        &paths.config_root,
+        settings.context,
     );
-    let (goal, judge) = match &options.goal {
-        Some(goal) => (Some(goal.clone()), options.judge),
-        None if settings.experiments.goal_judge && options.tool_loop && !options.read_only => (
-            Some(
-                continued_prompt
-                    .clone()
-                    .unwrap_or_else(|| prompt_text.clone()),
-            ),
-            true,
-        ),
-        None => (None, false),
+    // The same provider and model go on with the bytes the session was started
+    // with; what changed on disk since is told in the new message instead.
+    let saved_prefix = resumed
+        .as_ref()
+        .and_then(|resumed| crate::session_prefix::load(paths, &resumed.id))
+        .filter(|saved| {
+            saved.fits(settings.provider.as_str(), &settings.model, |name| {
+                tools.iter().any(|tool| tool.name == name) || registry.get(name).is_some()
+            })
+        });
+    let mut save_prefix = saved_prefix.is_none();
+    if let Some(saved) = saved_prefix {
+        mapped = rune_context::prompt::MappedInstructions::built(format!(
+            "{}{}",
+            saved.instructions, saved.map
+        ));
+        watched = crate::context_watch::Watched::seeded(
+            &saved.instruction_files,
+            saved.skills,
+            saved.test_command,
+        );
+        prefix.instructions = saved.instructions;
+        prefix.stable_len = saved.stable_len;
+        tools = saved.tools;
+    }
+    // The prompt of the turn that runs, which is what the user asked for.
+    let asked = match &resumed {
+        Some(resumed) if unfinished.is_some() => resumed.prompt.clone(),
+        _ => prompt_text.clone(),
     };
+    let implicit_goal = settings.experiments.goal_judge && options.tool_loop && !options.read_only;
+    let judged = match &options.goal {
+        Some(goal) => options.judge.then(|| goal.clone()),
+        None => implicit_goal.then(|| asked.clone()),
+    };
+    // What the instructions say stays as it was in a resumed session, where a
+    // new objective arrives with the message.
+    let mut new_objective = options.goal.clone();
+    let objective = match &resumed {
+        None => options.goal.clone().or_else(|| judged.clone()),
+        Some(resumed) => {
+            new_objective = new_objective.filter(|goal| resumed.objective.as_ref() != Some(goal));
+            let opening = resumed.opening_objective();
+            if unfinished.is_some() {
+                new_objective.clone().or(opening).or_else(|| judged.clone())
+            } else {
+                opening
+            }
+        }
+    };
+    // What follows the user's words in their message, each part journaled apart
+    // from them so a later resume rebuilds the same message.
+    let mut notes: Vec<String> = hook_context.into_iter().collect();
+    if resumed.is_some() && unfinished.is_none() {
+        let workspace = context.workspace();
+        let mut updates: Vec<String> = new_objective
+            .iter()
+            .map(|goal| objective_update(goal))
+            .collect();
+        let told = updates.len();
+        updates.extend(
+            watched
+                .file_changes(workspace)
+                .into_iter()
+                .map(|(_, line)| line),
+        );
+        updates.extend(watched.skill_changes(workspace, &paths.config_root));
+        updates.extend(watched.test_command_change(workspace));
+        save_prefix |= updates.len() > told;
+        if !updates.is_empty() {
+            notes.push(turn::context_update(&updates));
+        }
+    }
+    if unfinished.is_none() {
+        notes.extend(
+            run_note(
+                options.tool_loop && settings.experiments.run_note,
+                options.read_only,
+            )
+            .map(str::to_owned),
+        );
+    }
+    let mut history = resumed
+        .as_mut()
+        .map_or_else(History::new, |resumed| std::mem::take(&mut resumed.history));
+    let at = u64::try_from(history.len()).unwrap_or(u64::MAX);
+    if unfinished.is_none() {
+        let mut text = sent_text.clone();
+        for note in &notes {
+            text.push_str("\n\n");
+            text.push_str(note);
+        }
+        let mut parts = vec![ContentPart::Text { text }];
+        parts.extend(attachments.parts());
+        if resumed.is_none()
+            && options.tool_loop
+            && settings.experiments.snapshot
+            && let Some(block) = crate::workspace_snapshot::render(&crate::current_workspace()?)
+        {
+            parts.push(ContentPart::Text {
+                text: format!("\n\n{block}"),
+            });
+        }
+        history.push_user_parts(parts);
+    }
     let conversation = rune_net::providers::conversation_named(session_id.as_str());
     let log = if options.no_save {
         None
-    } else if let Some(unfinished) = &unfinished {
-        Some(std::sync::Arc::new(LiveLog::resume(
-            paths,
-            session_id,
-            unfinished.turn,
-        )?))
     } else {
-        Some(std::sync::Arc::new(LiveLog::open(
-            paths,
-            session_id,
-            &sent_text,
-            settings.session_titles,
-        )?))
+        let log = match resumed {
+            Some(resumed) => LiveLog::resume(
+                resumed,
+                new_objective.as_deref(),
+                unfinished.is_none().then_some(sent_text.as_str()),
+            )?,
+            None => LiveLog::open(
+                paths,
+                session_id,
+                &sent_text,
+                settings.session_titles,
+                new_objective.as_deref(),
+            )?,
+        };
+        Some(std::sync::Arc::new(log))
     };
     let host = AskHost {
-        goal,
-        judge,
+        objective,
+        judged,
         effort,
         cache_key: std::sync::OnceLock::new(),
         conversation,
@@ -2472,13 +2626,9 @@ pub fn run(
         prefix: std::sync::Mutex::new(prefix),
         prompt_tools,
         prompt_overlay,
-        watched: std::sync::Mutex::new(crate::context_watch::Watched::of(
-            context.workspace(),
-            &paths.config_root,
-            settings.context,
-        )),
+        watched: std::sync::Mutex::new(watched),
         tools,
-        mapped: rune_context::prompt::MappedInstructions::default(),
+        mapped,
         last_plan: std::sync::Mutex::new(None),
         context_report: options.context_report,
         dialect,
@@ -2507,7 +2657,7 @@ pub fn run(
             let review = AutoReview::new(reviewer, &limits);
             // The prompt alone: what a hook or the harness added to the first
             // message is not something the user asked for.
-            review.begin_turn(continued_prompt.as_deref().unwrap_or(&prompt_text));
+            review.begin_turn(&asked);
             if let Some(goal) = &options.goal {
                 review.add_message(goal);
             }
@@ -2548,25 +2698,15 @@ pub fn run(
         let _ = writeln!(std::io::stderr(), "warning: {notice}");
     }
     // The session log keeps the user's prompt; the notes are journaled apart.
-    // A continued session already holds its own.
-    if let Some(context) = hook_context {
+    for text in notes {
         host.journal(&turn::JournalEntry::Note {
-            at: 0,
+            at,
             placement: turn::NotePlacement::PromptSuffix,
-            text: context,
+            text,
         });
     }
-    if options.tool_loop && settings.experiments.run_note && unfinished.is_none() {
-        let note = if options.read_only {
-            REVIEW_RUN_CONTEXT
-        } else {
-            RUN_CONTEXT
-        };
-        host.journal(&turn::JournalEntry::Note {
-            at: 0,
-            placement: turn::NotePlacement::PromptSuffix,
-            text: note.to_owned(),
-        });
+    if save_prefix {
+        host.save_prefix();
     }
     let watchdog = options.timeout.map(|limit| {
         Watchdog::start(
@@ -2598,7 +2738,7 @@ pub fn run(
         })?
     };
     let workspace = host.context.workspace().to_owned();
-    let turn_number = host.log.as_ref().map_or(1, |log| log.turn);
+    let turn_number = host.turn();
     if let Some(checkpoints) = host.checkpoints() {
         checkpoints.turn_started(turn_number);
     }
@@ -3003,7 +3143,13 @@ impl LiveLog {
     /// Creates the session and records what the run starts from.
     ///
     /// `titled` names the session from the prompt, as `session_titles` asks.
-    fn open(paths: &Paths, id: SessionId, prompt: &str, titled: bool) -> Result<Self> {
+    fn open(
+        paths: &Paths,
+        id: SessionId,
+        prompt: &str,
+        titled: bool,
+        objective: Option<&str>,
+    ) -> Result<Self> {
         let workspace = crate::current_workspace()?;
         let store = SessionStore::create(paths, &id)?;
         let mut events = vec![SessionEvent::WorkspaceSet {
@@ -3014,25 +3160,34 @@ impl LiveLog {
                 title: crate::session_log::derive_title(prompt),
             });
         }
-        events.push(SessionEvent::UserMessage {
-            text: prompt.to_owned(),
-        });
-        events.push(SessionEvent::TurnStarted { turn: 1 });
-        store.append_unsynced(events)?;
-        Ok(Self {
-            store: std::sync::Mutex::new(store),
-            id,
-            turn: 1,
-            warning: std::sync::Mutex::new(None),
-        })
+        Self::begin(store, id, 1, events, objective, Some(prompt))
     }
 
-    /// Opens a saved session to continue the unfinished turn `stopped`; the
-    /// continuation is written as the turn after it.
-    fn resume(paths: &Paths, id: SessionId, stopped: u64) -> Result<Self> {
-        let store = SessionStore::open(&paths.session_dir(&id))?;
-        let turn = store.turns().max(stopped).saturating_add(1);
-        store.append_unsynced([SessionEvent::TurnStarted { turn }])?;
+    /// Goes on with a saved session: with `prompt` as its next message, or,
+    /// without one, with the turn that stopped. Either is written as a turn
+    /// after its last.
+    fn resume(resumed: Resumed, objective: Option<&str>, prompt: Option<&str>) -> Result<Self> {
+        let (store, id, turn) = (resumed.store, resumed.id, resumed.turn);
+        Self::begin(store, id, turn, Vec::new(), objective, prompt)
+    }
+
+    /// Writes what a turn starts from, after `events`.
+    fn begin(
+        store: SessionStore,
+        id: SessionId,
+        turn: u64,
+        mut events: Vec<SessionEvent>,
+        objective: Option<&str>,
+        prompt: Option<&str>,
+    ) -> Result<Self> {
+        events.extend(objective.map(|objective| SessionEvent::ObjectiveSet {
+            objective: objective.to_owned(),
+        }));
+        events.extend(prompt.map(|text| SessionEvent::UserMessage {
+            text: text.to_owned(),
+        }));
+        events.push(SessionEvent::TurnStarted { turn });
+        store.append_unsynced(events)?;
         Ok(Self {
             store: std::sync::Mutex::new(store),
             id,
@@ -3048,7 +3203,7 @@ impl LiveLog {
     /// Records one turn of the conversation: an assistant message with its
     /// calls, or the results of those calls.
     fn message(&self, turn: &rune_agent::history::Turn) -> Result<()> {
-        self.append(crate::session_log::message_events(turn, 1)?)
+        self.append(crate::session_log::message_events(turn, self.turn)?)
     }
 
     /// Records a completed response and its usage.
@@ -3264,15 +3419,9 @@ mod tests {
 
     #[test]
     fn review_uses_the_read_only_note() {
-        assert_eq!(
-            first_message("check it", true, true),
-            format!("check it\n\n{REVIEW_RUN_CONTEXT}")
-        );
-        assert_eq!(
-            first_message("fix it", true, false),
-            format!("fix it\n\n{RUN_CONTEXT}")
-        );
-        assert_eq!(first_message("plain", false, false), "plain");
+        assert_eq!(run_note(true, true), Some(REVIEW_RUN_CONTEXT));
+        assert_eq!(run_note(true, false), Some(RUN_CONTEXT));
+        assert_eq!(run_note(false, false), None);
     }
 
     #[test]
@@ -3351,7 +3500,7 @@ mod tests {
             is_error: false,
         }]);
         let saved = SessionId::generate();
-        let log = LiveLog::open(&paths, saved, "lookup", true).expect("open");
+        let log = LiveLog::open(&paths, saved, "lookup", true, None).expect("open");
         for turn in history.turns().iter().skip(1) {
             log.message(turn).expect("message");
         }

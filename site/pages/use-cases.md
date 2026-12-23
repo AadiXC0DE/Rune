@@ -33,3 +33,6 @@ issue.
 
 A run killed part way can be continued: `rune ask --continue-turn last` finishes the turn without
 running finished tool calls again.
+
+A finished run can be asked something more: `rune ask --resume last "..."` sends the next message to
+the latest session of the directory, with everything that session has read.

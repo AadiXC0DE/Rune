@@ -1136,6 +1136,17 @@ a `notice` record in `--jsonl`, and the reviewer's requests count toward usage
 and `--max-cost`. In `ask` mode nothing is reviewed and such an action is
 refused.
 
+`rune ask --resume <id> "prompt"` sends the prompt to a saved session as its next
+message; `last`, or `--continue` (`-c`) in its place, is the latest session of this
+directory. `rune -p "prompt" -c` does the same. It does not matter whether the
+session came from `rune ask`, a terminal or an editor: the exchange is added to its
+log, and the run opens with the instructions and tools the session was started with,
+so the provider's prompt cache still applies. What changed on disk since, such as an
+edited `AGENTS.md`, is told in the new message. Another model or provider, chosen on
+the command line or in the configuration, builds the instructions anew. A session
+that another process has open is refused with `locked`, and `--no-save` cannot be
+combined with it. Limits such as `--max-cost` count this run alone.
+
 Every `--json` result has a `stop_reason`, and the exit code says how the run
 ended: 0 the model finished (`end_turn`); 1 it failed (`provider_error`,
 `refused`, `content_filter`, `stalled`, or an error before the first request); 3

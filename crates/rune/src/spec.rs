@@ -219,6 +219,12 @@ pub const RUN: &[CommandSpec] = &[
             ),
             flag("--no-save", "Do not create a session."),
             option(
+                "--resume",
+                "id",
+                "Send the prompt to this saved session as its next message. `last` is the latest session in this workspace; a session open elsewhere is refused.",
+            ),
+            flag("--continue", "Same as `--resume last`. Also -c."),
+            option(
                 "--continue-turn",
                 "id",
                 "Continue the last turn of this saved session, which stopped before it finished, instead of sending a prompt. Calls that finished are not run again. `last` is the latest session in this workspace.",
