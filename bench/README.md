@@ -204,7 +204,7 @@ files, which takes about a minute on Windows and a few seconds on Linux.
 | A2 | Start to first request, small project | From starting the process to the first request at the server, 20 runs | The first start after a boot, which reads the disk |
 | A3 | The same with 20,000 files | As A2; the runs of A2 and A3 take turns | |
 | A4 | Memory of an open, idle session | Resident memory of `rune acp` after 3 seconds, 3 runs | The memory of the terminal screen |
-| A5 | Peak memory over 500 steps | Scripted file reads with at least one summary on the way, 3 runs | That there is no small leak; `soak.py` is the long version |
+| A5 | Peak memory over 500 steps | Scripted file reads, 3 runs; the note says how often the history was summarized on the way | That there is no small leak; `soak.py` is the long version |
 | A6 | First request | Bytes of the body, twice | Tokens. The body holds the path of the folder, so it differs by a few bytes between machines |
 | A7 | Ten small file reads | Bytes of all 11 bodies, and whether each begins with the whole one before | |
 | A8 | Taking back a command that rewrote 1,000 files | A hash over the tree before and after, 5 runs. It fails when the command changed nothing | |

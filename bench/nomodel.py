@@ -673,7 +673,7 @@ class Bench:
             grown = statistics.median(growth for _, growth, _ in found) / MIB
             self.add("A5", "Peak memory, %d steps" % self.options.steps, "MiB",
                      [peak / MIB for peak, _, _ in found], program,
-                     "%+.1f MiB over the second half; %d summaries on the way; shows large leaks only"
+                     "%+.1f MiB over the second half; summaries on the way: %d; shows large leaks only"
                      % (grown, min(run["summaries"] for _, _, run in found)), digits=1)
 
     def restores(self, program):
