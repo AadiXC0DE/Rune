@@ -388,7 +388,7 @@ with tempfile.TemporaryDirectory(prefix="rune-session-first-") as directory:
             terminal.send(QUESTION + "\n")
             terminal.expect("Your message is kept", "provider: ")
             terminal.send("more\n")
-            terminal.expect("15. chat_completions", "provider: ")
+            terminal.expect("16. chat_completions", "provider: ")
             terminal.send("15\n")
             terminal.expect("endpoint: ")
             terminal.send(alpha.url + "\n")

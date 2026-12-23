@@ -683,9 +683,12 @@ fn no_token_is_shown_logged_sent_or_given_to_a_command() {
         .find(|item| item["type"] == "function_call_output")
         .expect("a result")
         .to_string();
-    // The rest of the file came through, so the command did read it.
-    assert!(result.contains("oaiapp_registered-1"), "{result}");
-    assert!(result.contains("[redacted credential]"), "{result}");
+    // A sandbox hides the file. Without one its rest came through, so the command
+    // did read it.
+    if !result.contains("chatgpt.json: No such file") {
+        assert!(result.contains("oaiapp_registered-1"), "{result}");
+        assert!(result.contains("[redacted credential]"), "{result}");
+    }
     places.push(("a request".to_owned(), sent.to_string()));
     let mut folders = vec![home.root.path().to_owned()];
     while let Some(folder) = folders.pop() {

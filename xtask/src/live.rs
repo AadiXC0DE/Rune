@@ -481,6 +481,8 @@ mod tests {
 
         let models: usize = providers::KNOWN_PROVIDERS
             .iter()
+            // Without a key there is nothing to ask with.
+            .filter(|entry| entry.credential == CredentialKind::ApiKey)
             .map(|entry| {
                 usize::from(entry.default_model.is_some())
                     + usize::from(

@@ -617,9 +617,7 @@ fn a_running_child_shows_a_chip_and_ctrl_x_can_stop_it() {
     // s asks for one line and queues it for the child.
     console.write(b"s").expect("steer");
     expect_screen(&mut console, "steer child-1: one line");
-    console.write(b"look only at src").expect("type");
-    std::thread::sleep(Duration::from_millis(300));
-    console.write(b"\r").expect("send");
+    submit(&mut console, "look only at src");
     expect_screen(&mut console, "steering queued for child-1");
     let stopped = std::time::Instant::now();
     console.write(b"k").expect("stop");
