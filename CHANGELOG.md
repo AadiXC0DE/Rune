@@ -322,6 +322,17 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Fixed
 
+#### Installing
+
+- The install scripts no longer replace another program called `rune`. They stop, change
+  nothing and say how to go on: another folder with `--dir` or `RUNE_INSTALL_DIR`, or
+  `--force` (`RUNE_INSTALL_FORCE=1` in PowerShell). One elsewhere on `PATH` is named.
+- On macOS with zsh, and with bash, `install.sh` named `~/.profile` as the file to change,
+  which those shells do not read in a new terminal, so `rune` stayed "command not found".
+  It names the file they read.
+- Windows 11 on ARM gets the x64 program, which Windows runs in emulation, and a line that
+  says so, instead of "no release for Windows ARM64".
+
 #### Safety
 
 - Typing on while a command asked for approval could approve it: after a moment the next

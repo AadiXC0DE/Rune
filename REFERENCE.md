@@ -108,7 +108,13 @@ irm https://rune.heyaadi.com/install.ps1 | iex
 
 The Windows script adds that folder to your `PATH`; `RUNE_NO_MODIFY_PATH=1` prints the
 command instead. To install another release than the latest, set `RUNE_VERSION` for it, or
-pass `--version` to the shell script.
+pass `--version` to the shell script. There is no build for Windows on ARM yet; Windows 11
+there gets the x64 one, which it runs in emulation.
+
+Other programs are called `rune` too. When the folder already holds one, both scripts stop
+before they replace it and say how to go on: another folder with `--dir` or
+`RUNE_INSTALL_DIR`, or `--force` (`RUNE_INSTALL_FORCE=1` in PowerShell). One in another
+folder of your `PATH` is left alone and named.
 
 Homebrew:
 

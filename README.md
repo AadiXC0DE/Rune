@@ -29,7 +29,7 @@ Windows, in PowerShell:
 irm https://rune.heyaadi.com/install.ps1 | iex
 ```
 
-Homebrew:
+Homebrew (the full name matters: `brew install rune` is a programming language):
 
 ```sh
 brew install aadixc0de/tap/rune
@@ -43,7 +43,11 @@ cd Rune && cargo build --release
 ```
 
 Release archives for each platform are on the
-[releases page](https://github.com/AadiXC0DE/Rune/releases).
+[releases page](https://github.com/AadiXC0DE/Rune/releases). Another program called `rune`
+in the same folder is left alone, and the script says how to go on.
+
+On Windows without `sandbox = "windows"`, commands run under the approval rules only, not
+in a sandbox.
 
 ## Getting started
 
