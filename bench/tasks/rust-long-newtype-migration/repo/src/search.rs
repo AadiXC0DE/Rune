@@ -10,7 +10,8 @@ pub fn published_between(catalog: &Catalog, from: u16, to: u16) -> Vec<u32> {
     catalog.all().filter(|b| b.year >= from && b.year <= to).map(|b| b.id).collect()
 }
 
-/// Reads a book id typed at the desk, such as ` B0003 `.
+/// Reads a book id typed at the desk in its printed form, such as ` B0003 `. A
+/// bare number is not one.
 pub fn read_book_id(text: &str) -> Option<u32> {
     text.trim().trim_start_matches('B').parse().ok()
 }

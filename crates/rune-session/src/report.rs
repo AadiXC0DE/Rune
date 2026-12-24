@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 use std::str::FromStr;
 
-use jiff::Timestamp;
+use rune_core::config::is_account;
 use rune_core::error::{ErrorCode, RuneError};
 use serde_json::{Map, Value, json};
 
@@ -167,6 +167,9 @@ pub struct Summary {
     /// The same per provider and model. Records that name no provider are under
     /// an empty name.
     pub by_provider: BTreeMap<String, BTreeMap<String, Breakdown>>,
+    /// Requests and tokens per connection, for a user with named accounts, so
+    /// that each can be billed. Empty for anybody else.
+    pub by_account: BTreeMap<String, Breakdown>,
     /// Whether the period is only partly covered by the records available.
     pub coverage_is_partial: bool,
     /// Timestamp of the oldest record the ledger holds, at any age.
@@ -196,13 +199,14 @@ pub fn summarize(records: &[UsageRecord], period: Period, now_ms: i64) -> Summar
         total_cost: None,
         unpriced: 0,
         covered: 0,
-        by_helper: HelperKind::all()
-            .iter()
-            .copied()
-            .map(|kind| (kind, Breakdown::default()))
-            .collect(),
+        by_helper: rune_core::sort::map(
+            HelperKind::all()
+                .iter()
+                .map(|kind| (*kind, Breakdown::default())),
+        ),
         by_model: BTreeMap::new(),
         by_provider: BTreeMap::new(),
+        by_account: BTreeMap::new(),
         coverage_is_partial: false,
         first_record_at_ms,
     };
@@ -228,6 +232,10 @@ pub fn summarize(records: &[UsageRecord], period: Period, now_ms: i64) -> Summar
         );
         let provider = record.provider.clone().unwrap_or_default();
         fold(
+            summary.by_account.entry(provider.clone()).or_default(),
+            record,
+        );
+        fold(
             summary
                 .by_provider
                 .entry(provider)
@@ -236,6 +244,10 @@ pub fn summarize(records: &[UsageRecord], period: Period, now_ms: i64) -> Summar
                 .or_default(),
             record,
         );
+    }
+
+    if !summary.by_account.keys().any(|name| is_account(name)) {
+        summary.by_account.clear();
     }
 
     // The window starts before the oldest record the ledger has, so the report
@@ -293,6 +305,9 @@ pub fn to_json(summary: &Summary) -> Value {
         .map(|(provider, groups)| (provider.clone(), models(groups)))
         .collect();
     object.insert("by_provider".to_owned(), Value::Object(by_provider));
+    if !summary.by_account.is_empty() {
+        object.insert("by_account".to_owned(), models(&summary.by_account));
+    }
 
     Value::Object(object)
 }
@@ -340,28 +355,32 @@ pub fn render_text(summary: &Summary) -> String {
         })
     });
     for (model, group) in rows {
-        let _ = writeln!(
-            out,
-            "  {}: {} requests, {}, cost {}",
-            model,
-            group.requests,
-            render_tokens(&group.tokens),
-            render_cost(group.total_cost.as_deref(), group.unpriced, group.covered)
-        );
+        render_group(&mut out, &model, group);
     }
 
     let _ = writeln!(out, "\nBy request kind:");
     for (kind, group) in &summary.by_helper {
-        let _ = writeln!(
-            out,
-            "  {}: {} requests, {}, cost {}",
-            kind,
-            group.requests,
-            render_tokens(&group.tokens),
-            render_cost(group.total_cost.as_deref(), group.unpriced, group.covered)
-        );
+        render_group(&mut out, kind.as_str(), group);
+    }
+    if !summary.by_account.is_empty() {
+        let _ = writeln!(out, "\nBy account:");
+    }
+    for (name, group) in &summary.by_account {
+        let name = if name.is_empty() { "not named" } else { name };
+        render_group(&mut out, name, group);
     }
     out
+}
+
+/// Writes the row of one group.
+fn render_group(out: &mut String, name: &str, group: &Breakdown) {
+    let _ = writeln!(
+        out,
+        "  {name}: {} requests, {}, cost {}",
+        group.requests,
+        render_tokens(&group.tokens),
+        render_cost(group.total_cost.as_deref(), group.unpriced, group.covered)
+    );
 }
 
 /// Folds one record into a group.
@@ -517,10 +536,8 @@ fn render_cost(cost: Option<&str>, unpriced: u64, covered: u64) -> String {
 
 /// Renders an optional instant.
 fn render_instant(at: Option<i64>) -> String {
-    match at.and_then(|ms| Timestamp::from_millisecond(ms).ok()) {
-        Some(at) => at.strftime("%Y-%m-%dT%H:%M:%SZ").to_string(),
-        None => "unknown".to_owned(),
-    }
+    at.and_then(|ms| rune_core::time::second(u64::try_from(ms).ok()?))
+        .unwrap_or_else(|| "unknown".to_owned())
 }
 
 /// An exact non-negative decimal.

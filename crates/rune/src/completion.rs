@@ -270,13 +270,13 @@ fn render_powershell() -> String {
 
 /// Splits help labels such as `-h, --help` into individual flag spellings.
 fn flag_names<'a>(flags: impl Iterator<Item = &'a FlagSpec>, values_only: bool) -> String {
-    flags
+    let mut names: Vec<_> = flags
         .filter(|flag| !values_only || flag.value.is_some())
         .flat_map(|flag| flag.name.split(", "))
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>()
-        .join(" ")
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names.join(" ")
 }
 
 fn render_bash() -> String {

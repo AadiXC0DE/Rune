@@ -989,7 +989,7 @@ mod tests {
             );
             recorder.lock().expect("lock").turn(&outcome).expect("save");
             host.recorder = None;
-            let (recorder, resumed) = session_log::load(&paths, &id).expect("resume");
+            let (recorder, resumed, _) = session_log::load(&paths, &id).expect("resume");
             assert_eq!(recorder.objective_budget(), Some((30, index * 15)));
             host.recorder = Some(Arc::new(Mutex::new(recorder)));
             history = resumed;

@@ -7,7 +7,7 @@
 //! guessed window either truncates a conversation that would have fit or lets
 //! one grow past what the model accepts.
 
-use rune_core::config::{ModelEntry, Settings, provider_key};
+use rune_core::config::{ModelEntry, Settings, account_of, is_account, provider_key};
 use rune_core::paths::Paths;
 
 /// Where a limit came from.
@@ -118,12 +118,21 @@ fn pick(value: Option<u64>, source: LimitSource) -> Option<(u64, LimitSource)> {
 /// The provider's own entry is consulted, then the fallback entry, as when
 /// the model is selected; an entry for another provider describes a model that
 /// endpoint serves, not this one.
+///
+/// What the user declared of a model for a provider holds for their other
+/// accounts there, whose entry often only names the model.
 fn configured_entry<'a>(settings: &'a Settings, model: &str) -> Option<&'a ModelEntry> {
-    settings
-        .configured_models
-        .get(&provider_key(&settings.provider))
-        .or_else(|| settings.configured_models.get("default"))
-        .filter(|entry| entry.id() == model)
+    let models = &settings.configured_models;
+    let key = provider_key(&settings.provider);
+    let entry = models
+        .get(&key)
+        .or_else(|| models.get("default"))
+        .filter(|entry| entry.id() == model);
+    if is_account(&key) && !matches!(entry, Some(ModelEntry::Detailed(_))) {
+        let shared = models.get(account_of(&key));
+        return shared.filter(|shared| shared.id() == model).or(entry);
+    }
+    entry
 }
 
 /// File under the state root holding the observed window bounds.

@@ -253,10 +253,23 @@ impl Paths {
         self.state_root.join(names::CREDENTIALS_FILE)
     }
 
-    /// Path of the file with the sign-in to a ChatGPT plan.
+    /// Path of the file with the sign-in to a ChatGPT plan: that of the provider,
+    /// or of a named account there.
     #[must_use]
-    pub fn plan_sign_in_file(&self) -> Utf8PathBuf {
-        self.state_root.join("chatgpt.json")
+    pub fn plan_sign_in_file(&self, provider: &str) -> Utf8PathBuf {
+        if crate::config::is_account(provider) {
+            // A name cannot lead out of the folder.
+            let name = provider.replace(['/', '\\', ':'], "_");
+            self.plan_accounts_dir().join(format!("{name}.json"))
+        } else {
+            self.state_root.join("chatgpt.json")
+        }
+    }
+
+    /// Path of the folder with the sign-ins of named accounts.
+    #[must_use]
+    pub fn plan_accounts_dir(&self) -> Utf8PathBuf {
+        self.state_root.join("chatgpt-accounts")
     }
 
     /// Path of the credential lock file.

@@ -393,7 +393,7 @@ pub fn from_endpoint_listing(provider: &str, body: &str) -> Option<Catalog> {
     let mut catalog = Catalog::new(provider);
     catalog.source = CatalogSource::Endpoint;
     for entry in entries {
-        let native_gemini = matches!(provider, "gemini" | "google");
+        let native_gemini = matches!(rune_core::config::account_of(provider), "gemini" | "google");
         if native_gemini
             && entry
                 .get("supportedGenerationMethods")

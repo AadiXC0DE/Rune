@@ -39,6 +39,6 @@ fn export_writes_markdown_and_refuses_an_existing_file() {
 }
 
 #[test]
-fn diff_opens_the_session_changes_in_the_viewer() {
+fn a_comment_on_a_changed_line_becomes_the_next_message() {
     scenario("diff");
 }

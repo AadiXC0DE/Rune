@@ -10,6 +10,7 @@
 // shipped build, where a panic on user input is a defect.
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used, clippy::panic))]
 
+mod accounts;
 mod acp_models;
 mod agent_board;
 mod agent_profiles;
@@ -66,6 +67,7 @@ mod proof;
 mod provider_setup;
 mod reference;
 mod resume_picker;
+mod review_order;
 mod review_target;
 mod sandbox;
 mod search_service;
@@ -222,7 +224,11 @@ fn check_flag_values(launch: &Launch, settings: &Settings, paths: &Paths) -> Res
         let provider = config::parse_provider(name);
         let key = config::provider_key(&provider);
         let known = provider == settings.provider
-            || rune_net::providers::lookup(name).is_some()
+            || if config::is_account(name) {
+                rune_net::providers::account(name).is_some()
+            } else {
+                rune_net::providers::lookup(name).is_some()
+            }
             || settings.providers.contains_key(&key)
             || settings.configured_models.contains_key(&key)
             || connections::Connections::load(paths).has(&key);
@@ -284,6 +290,9 @@ fn load_settings(
         rune_core::experiment::Experiments::from_lookup(|key| std::env::var(key).ok())?;
     settings.apply_experiment_limits();
     apply_project_rule_approval(paths, workspace, &mut settings)?;
+    if settings.other_provider && settings.base_url.is_none() {
+        connections::reach(&mut settings, paths);
+    }
     Ok(settings)
 }
 
@@ -321,6 +330,39 @@ fn apply_flags(
     }
     sandbox::apply_choice(settings);
     Ok(())
+}
+
+/// Puts the settings on the connection a saved session or the project calls for,
+/// when that is another one.
+fn on_its_account(
+    launch: &Launch,
+    paths: &Paths,
+    workspace: &Utf8Path,
+    settings: &mut Settings,
+    session: Option<&rune_core::id::SessionId>,
+    ask: bool,
+) -> Result<()> {
+    if let Some(chosen) = accounts::settle(settings, paths, workspace, session, ask)? {
+        let notices = std::mem::take(&mut settings.notices);
+        *settings = settings_for(launch, paths, workspace, &chosen)?;
+        settings.notices = notices;
+        settings.sources.record("provider", Layer::Project);
+    }
+    Ok(())
+}
+
+/// The saved session a run without a terminal goes on with. A name that leads
+/// to none is refused where the session is opened.
+fn session_named(
+    launch: &Launch,
+    paths: &Paths,
+    workspace: &Utf8Path,
+) -> Option<rune_core::id::SessionId> {
+    let target = match launch.flag("--continue-turn") {
+        Some(raw) => cli::classify_resume(raw),
+        None => launch.resume.clone()?,
+    };
+    session_log::resolve_target(&target, paths, workspace).ok()
 }
 
 /// Loads the settings a session continues with on another connection.
@@ -379,6 +421,30 @@ fn run(launch: &Launch) -> Result<ExitCode> {
     check_flag_values(launch, &settings, &paths)?;
 
     apply_flags(launch, &paths, &workspace, &mut settings)?;
+
+    // A session in a terminal asks first, and one in an editor has the settings
+    // of its own folder; both come to it later. Connecting is not using.
+    let in_session = match launch.command {
+        Command::Interactive => interactive_stdin() || launch.accessible || !has_prompt(launch),
+        command => matches!(command, Command::Resume),
+    };
+    if requirements.config
+        && !in_session
+        && !matches!(
+            launch.command,
+            Command::Acp | Command::Connect | Command::Config | Command::Auth
+        )
+    {
+        let session = session_named(launch, &paths, &workspace);
+        on_its_account(
+            launch,
+            &paths,
+            &workspace,
+            &mut settings,
+            session.as_ref(),
+            false,
+        )?;
+    }
 
     // Output flags are accepted on either side of the command name, because
     // both `rune --json status` and `rune status --json` read naturally.
@@ -1193,6 +1259,14 @@ fn run_interactive(
         None => None,
     };
     let answerable = interactive_stdin() && (drawn || launch.accessible);
+    on_its_account(
+        launch,
+        paths,
+        workspace,
+        &mut settings,
+        resume.as_ref(),
+        interactive_stdin(),
+    )?;
     let mut config = match session::prepare(&settings, paths, workspace, resume) {
         Ok(config) => config,
         // Without a provider, or without its key, the session itself is where
@@ -1351,7 +1425,7 @@ fn run_auth(
             let named = launch.args.get(1).map(String::as_str);
             let provider = search_service::credential_named(settings, paths, named)?;
             if chatgpt::signs_in(&provider) {
-                return sign_out(settings, paths, output);
+                return sign_out(settings, paths, &provider, output);
             }
             let removed = provider_setup::disconnect(paths, &provider)?;
             if output.json {
@@ -1393,14 +1467,19 @@ fn run_auth(
 }
 
 /// Ends the sign-in to a ChatGPT plan.
-fn sign_out(settings: &Settings, paths: &Paths, output: &OutputFlags) -> Result<ExitCode> {
+fn sign_out(
+    settings: &Settings,
+    paths: &Paths,
+    name: &str,
+    output: &OutputFlags,
+) -> Result<ExitCode> {
     use chatgpt::account::SignedOut;
 
-    let done = chatgpt::account::sign_out(paths, settings.offline)?;
+    let done = chatgpt::account::sign_out(paths, name, settings.offline)?;
     let unconfirmed = "OpenAI could not be told, so the sign-in may work until it expires; to end it now, disconnect Rune in ChatGPT's settings";
     if output.json {
         let mut value = serde_json::json!({
-            "provider": rune_net::chatgpt::NAME,
+            "provider": name,
             "removed": done != SignedOut::Already,
         });
         if done == SignedOut::HereOnly {
@@ -1409,11 +1488,16 @@ fn sign_out(settings: &Settings, paths: &Paths, output: &OutputFlags) -> Result<
         println!("{}", serde_json::to_string_pretty(&value)?);
         return Ok(ExitCode::from(EXIT_OK));
     }
+    let which = if config::is_account(name) {
+        format!("ChatGPT ({name})")
+    } else {
+        "ChatGPT".to_owned()
+    };
     match done {
-        SignedOut::Already => println!("you were not signed in to ChatGPT"),
-        SignedOut::Everywhere => println!("signed out of ChatGPT"),
+        SignedOut::Already => println!("you were not signed in to {which}"),
+        SignedOut::Everywhere => println!("signed out of {which}"),
         SignedOut::HereOnly => {
-            println!("signed out of ChatGPT on this machine");
+            println!("signed out of {which} on this machine");
             println!("{unconfirmed}");
         }
     }
@@ -1442,16 +1526,28 @@ fn run_connect(
     if let Some(service) = launch
         .args
         .first()
+        .filter(|_| launch.flag("--as").is_none())
         .and_then(|name| search_service::Service::named(name))
     {
         search_service::connect(settings, paths, service, output.json)?;
         return Ok(ExitCode::from(EXIT_OK));
     }
     let answers = &mut connect_flow::StandardInput;
-    let named = launch
+    let mut named = launch
         .args
         .first()
         .map(|value| connect_flow::connection_name(value));
+    if let Some(account) = launch.flag("--as") {
+        let provider = named.ok_or_else(|| {
+            RuneError::missing_field("provider")
+                .with_hint("name whose account it is, as in `rune connect anthropic --as work`")
+        })?;
+        named = Some(
+            connect_flow::named_account(&provider, account)?
+                .name
+                .to_owned(),
+        );
+    }
     if named.is_none() && !output.json {
         let entry = if settings.provider.is_configured() {
             connect_flow::choose_provider(answers)?
@@ -1493,6 +1589,11 @@ fn run_connect(
         );
     }
 
+    if let Some((provider, account)) = name.split_once(config::ACCOUNT_SEPARATOR)
+        && rune_net::providers::lookup(provider).is_some()
+    {
+        connect_flow::named_account(provider, account)?;
+    }
     let signs_in = chatgpt::signs_in(&name);
     if signs_in && launch.flag("--url").is_some() {
         return Err(RuneError::invalid_field(
@@ -1512,9 +1613,11 @@ fn run_connect(
                 "--new-account",
                 "signs in to another ChatGPT account in the browser",
             )
-            .with_hint("run `rune connect chatgpt --new-account` at a terminal"));
+            .with_hint("run `rune connect chatgpt --new-account` at a terminal; `--as <name>` keeps a second account beside the first"));
         }
-        chatgpt::at_the_terminal(paths, settings, true)?;
+        let mut target = settings.clone();
+        target.provider = config::parse_provider(&name);
+        chatgpt::at_the_terminal(paths, &target, true)?;
     }
     let parsed = config::parse_provider(&name);
     // The configured endpoint belongs to the provider that was configured, so
@@ -2473,6 +2576,16 @@ fn run_projects(
             }
             approve_project_hooks(paths, &canonical, &project_hooks, launch, output)?;
             approve_project_rules(paths, &canonical, &project, launch, output)?;
+            if let Some(Ok(name)) = accounts::asked_for(&project) {
+                if launch.has_flag("--yes") {
+                    accounts::keep(paths, &canonical, &name, true)?;
+                    if !output.json {
+                        println!("the project is worked on with {name}");
+                    }
+                } else if !output.json && interactive_stdin() {
+                    accounts::agree(paths, &canonical, &name)?;
+                }
+            }
             // The servers are approved as defined now; a changed definition
             // needs this command again before it starts.
             let servers = mcp::project_entries(&canonical, &project)?;
@@ -2543,6 +2656,14 @@ fn run_projects(
         print_project_rules(paths, &canonical, &project)?;
         print_project_servers(paths, &canonical, &project)?;
         print_project_files(paths, &canonical)?;
+        if let Some(Ok(name)) = accounts::asked_for(&project) {
+            let said = match accounts::answer(paths, &canonical, &name)? {
+                Some(true) => "you agreed",
+                Some(false) => "you refused",
+                None => "not answered yet",
+            };
+            println!("project connection: {name}, {said}");
+        }
         let known = store.entries();
         if known.is_empty() {
             println!("no workspaces have a recorded decision");
@@ -3152,11 +3273,7 @@ fn run_prune(paths: &Paths, launch: &Launch, output: &OutputFlags) -> Result<Exi
     rune_core::sort::by_key(&mut sessions, |summary| {
         std::cmp::Reverse(summary.updated_at_ms())
     });
-    let kept: std::collections::BTreeSet<String> = sessions
-        .iter()
-        .take(keep)
-        .map(|summary| summary.id.clone())
-        .collect();
+    let kept = rune_core::sort::set(sessions.iter().take(keep).map(|summary| summary.id.clone()));
     let now = u64::try_from(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -3366,6 +3483,7 @@ fn run_acp(
                 let mut settings =
                     load_settings(&paths, workspace, &EnvironmentOverrides::from_process())?;
                 apply_flags(&launch, &paths, workspace, &mut settings)?;
+                on_its_account(&launch, &paths, workspace, &mut settings, None, false)?;
                 settings
             };
             settings.require_valid_user_config()?;

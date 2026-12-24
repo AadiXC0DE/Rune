@@ -118,7 +118,7 @@ impl Shadow {
     }
 
     /// The files left out of `tree` for their size.
-    fn large_in(&self, tree: &str) -> HashSet<String> {
+    pub(super) fn large_in(&self, tree: &str) -> HashSet<String> {
         self.lines_of(LARGE_FILE)
             .lines()
             .filter_map(|line| line.split_once(' '))
@@ -126,6 +126,24 @@ impl Shadow {
             .map(|(_, list)| self.lines_of(&format!("{LARGE_LISTS}/{list}")))
             .flat_map(|list| list.split('\0').map(str::to_owned).collect::<Vec<_>>())
             .collect()
+    }
+
+    /// The files that could not be read for one of two trees. A folder is another
+    /// repository, and ends with a slash.
+    pub(super) fn unread_in(&self, tree: &str, other: &str) -> Vec<String> {
+        self.lines_of(UNREAD_FILE)
+            .lines()
+            .filter_map(|line| line.split_once('\t'))
+            .filter(|(of, _)| *of == tree || *of == other)
+            .map(|(_, path)| path.to_owned())
+            .collect()
+    }
+
+    /// Whether an earlier version stored `tree`, with files converted.
+    pub(super) fn is_converted(&self, tree: &str) -> bool {
+        self.lines_of(CONVERTED_FILE)
+            .lines()
+            .any(|line| line == tree)
     }
 
     fn lines_of(&self, file: &str) -> String {

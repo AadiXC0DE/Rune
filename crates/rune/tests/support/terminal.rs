@@ -102,7 +102,8 @@ pub struct Terminal {
 }
 
 impl Terminal {
-    fn start(
+    /// Starts the binary with this environment and no other.
+    pub fn start(
         arguments: &[&str],
         variables: &[(&'static str, String)],
         folder: &Path,

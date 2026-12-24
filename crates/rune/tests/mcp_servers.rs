@@ -383,8 +383,10 @@ fn a_call_that_is_stopped_ends_at_once_and_its_server_stays_usable() {
                 far_hangs.load(Ordering::SeqCst)
             });
         } else {
-            until("the local server is called", &shown, || hanging.exists());
-            std::fs::remove_file(&hanging).expect("seen");
+            // On Windows it cannot go while the server still has it open.
+            until("the local server is called", &shown, || {
+                std::fs::remove_file(&hanging).is_ok()
+            });
         }
         write("/cancel\n");
         until("the turn ends", &shown, || {

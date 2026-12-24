@@ -405,6 +405,10 @@ fn base_argv() -> Vec<String> {
         "-c",
         "core.fsmonitor=false",
         "-c",
+        // Git on Windows looks at one file after the other without it, and the
+        // installer's settings, which have it, are not read here.
+        "core.fscache=true",
+        "-c",
         "diff.autoRefreshIndex=false",
     ]
     .map(str::to_owned)
@@ -661,6 +665,19 @@ mod tests {
         let mut files = BTreeMap::new();
         visit(root, root, &mut files);
         files
+    }
+
+    #[test]
+    fn git_looks_at_a_folder_at_once_on_windows() {
+        let directory = fixture();
+        let root = Utf8Path::from_path(directory.path()).expect("utf8");
+        let asked = ["config", "--get", "core.fscache"];
+        let answer = run_git(root, &asked, Duration::from_mins(1)).expect("asked");
+        assert_eq!(
+            answer,
+            "true
+"
+        );
     }
 
     #[test]

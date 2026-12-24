@@ -7,6 +7,7 @@
 
 use std::fmt;
 
+use rune_core::config::{account_of, is_account};
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::{self, Paths};
 use serde::{Deserialize, Serialize};
@@ -549,8 +550,23 @@ pub fn missing_credential_error(provider: &str, configured_variable: Option<&str
         format!("no API key found for provider `{provider}`"),
     )
     .with_hint(format!(
-        "checked {}; run `rune connect {provider}` to store one",
-        tried.join(", ")
+        "checked {}{}; run `rune connect {provider}` to store one",
+        tried.join(", "),
+        exported_for_another(provider)
+            .map(|why| format!(" ({why})"))
+            .unwrap_or_default()
+    ))
+}
+
+/// Says of an exported key why a named account does not use it.
+#[must_use]
+pub fn exported_for_another(provider: &str) -> Option<String> {
+    let vendor = account_of(provider);
+    let variable = default_variables(vendor)
+        .iter()
+        .find(|name| is_account(provider) && from_env(name).is_some())?;
+    Some(format!(
+        "{variable} is the key of {vendor}; `--key-env {variable}` gives it to {provider} instead"
     ))
 }
 

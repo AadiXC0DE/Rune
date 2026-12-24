@@ -7,6 +7,8 @@ binary through `rune rpc` and needs nothing outside the standard library
 Install Rune first and connect a provider once with `rune connect`. The package
 finds the binary through the `binary` argument, the `RUNE_BINARY` variable, or
 `rune` on `PATH`.
+`Rune(args=["--provider", "anthropic@work"])` starts it on another connection, such as one
+of several accounts.
 
 ```python
 from rune_agent import Rune

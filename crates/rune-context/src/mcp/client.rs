@@ -21,8 +21,14 @@
 //! when each has answered or failed, or with `start`, which returns at once and
 //! lets a call wait for the one server it needs.
 //!
+//! A call borrows its server: the entry leaves the shared state while the call
+//! runs, so a call that takes minutes holds up neither other servers nor what is
+//! asked about this one. A call answered with a job borrows it for each look at
+//! the job, and other calls to the same server run in between.
+//!
 //! Two rules keep a broken server from taking the session down with it. Every
-//! operation is bounded, so a hung server cannot hold a turn open. And a
+//! operation is bounded, so a hung server cannot hold a turn open: a report of
+//! progress starts the wait anew, and only up to a limit for the whole call. And a
 //! credential whose expiry is unknown is treated as valid: the server answers
 //! with a rejection if it disagrees, and only that answer triggers a reconnect.
 
@@ -43,6 +49,7 @@ use rune_core::error::{ErrorCode, Result, RuneError};
 
 use crate::mcp::cache;
 use crate::mcp::config::{ServerConfig, Transport};
+use crate::mcp::progress::{self, Reporter};
 use crate::mcp::protocol::{self, Incoming, MAX_FRAME_BYTES};
 use crate::mcp::schema::{ProjectedTool, Projection, project_page};
 
@@ -53,8 +60,16 @@ const INITIALIZED: &str = "notifications/initialized";
 const TOOLS_LIST: &str = "tools/list";
 const TOOLS_CALL: &str = "tools/call";
 
+/// Asks for the state of a job, for its result, and for its end.
+const TASKS_GET: &str = "tasks/get";
+const TASKS_RESULT: &str = "tasks/result";
+const TASKS_CANCEL: &str = "tasks/cancel";
+
+/// The only revision with jobs in it. The next one took them out again, for an
+/// extension that this revision does not know.
+const JOBS_VERSION: &str = "2025-11-25";
+
 /// Notification that a request is given up.
-#[cfg(not(target_family = "wasm"))]
 const CANCELLED: &str = "notifications/cancelled";
 
 /// Client name reported at initialization.
@@ -85,6 +100,26 @@ const CANCELLATION_POLL: Duration = Duration::from_millis(25);
 #[cfg(not(target_family = "wasm"))]
 const CANCEL_NOTICE: Duration = Duration::from_secs(5);
 
+/// Longest a local server is given to take note of a call that is given up,
+/// before it is ended.
+const LAST_WORD: Duration = Duration::from_millis(250);
+
+/// Longest a server is given to end a job, and to answer a look at one that is
+/// stopped meanwhile.
+const JOB_GRACE: Duration = Duration::from_secs(1);
+
+/// Longest until the first look at a job: many are done at once, and the
+/// interval a server asks for is meant for those that are not.
+const FIRST_LOOK: Duration = Duration::from_secs(1);
+
+/// How much longer a connection lasts than the wait for it, so that the wait
+/// ends first and says why.
+#[cfg(not(target_family = "wasm"))]
+const MARGIN: Duration = Duration::from_secs(5);
+
+/// Longest one call is given, where a setting asks for no bound.
+const LONGEST: Duration = Duration::from_hours(8760);
+
 /// What a stdio server's startup error observes when its program is missing.
 const COMMAND_NOT_FOUND: &str = "command not found";
 
@@ -96,6 +131,101 @@ fn check_cancelled(cancelled: Option<&dyn Fn() -> bool>) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// How long one request is waited for.
+#[derive(Clone, Copy)]
+struct Patience {
+    /// Longest the server may say nothing of it.
+    silence: Duration,
+    /// Longest it may take in all, however much is said of it.
+    limit: Duration,
+}
+
+impl Patience {
+    /// The same wait whatever the server says.
+    const fn fixed(timeout: Duration) -> Self {
+        Self {
+            silence: timeout,
+            limit: timeout,
+        }
+    }
+}
+
+/// When a request that was sent is given up.
+struct Clock {
+    patience: Patience,
+    limit: Option<Instant>,
+    deadline: Option<Instant>,
+}
+
+impl Clock {
+    fn start(patience: Patience) -> Self {
+        let mut clock = Self {
+            patience,
+            limit: Instant::now().checked_add(patience.limit),
+            deadline: None,
+        };
+        clock.heard();
+        clock
+    }
+
+    /// Starts the wait anew, within the limit: the server is at work.
+    fn heard(&mut self) {
+        let silence = Instant::now().checked_add(self.patience.silence);
+        self.deadline = match (silence, self.limit) {
+            (Some(silence), Some(limit)) => Some(silence.min(limit)),
+            (silence, limit) => silence.or(limit),
+        };
+    }
+
+    fn left(&self) -> Duration {
+        remaining(self.deadline)
+    }
+
+    /// Why the request was given up.
+    fn error(&self, server: &str, method: &str) -> RuneError {
+        let Patience { silence, limit } = self.patience;
+        if limit > silence && remaining(self.limit).is_zero() {
+            too_long(
+                &format!("server `{server}` was still at work on `{method}`"),
+                limit,
+            )
+        } else {
+            timeout_error(server, method, silence)
+        }
+    }
+}
+
+/// A tool call the server answered with a job.
+struct Job {
+    server: String,
+    tool: String,
+    id: String,
+    /// Whether a process of ours runs it, which takes it along when it ends.
+    local: bool,
+    /// The session of the server that started it.
+    session: u64,
+    patience: Patience,
+    limit: Option<Instant>,
+}
+
+impl Job {
+    fn deadline_passed(&self) -> bool {
+        remaining(self.limit).is_zero()
+    }
+
+    /// The error for a job nobody can say anything about any more.
+    fn lost(&self, why: &str) -> RuneError {
+        RuneError::new(
+            ErrorCode::TransportFailure,
+            format!(
+                "server `{}` lost the job it was running for `{}`: {why}",
+                self.server, self.tool
+            ),
+        )
+        .with_hint("part of the work may be done; look before running it again")
+    }
 }
 
 /// Programs that deliver a signal to a process group, tried in order.
@@ -294,7 +424,13 @@ struct ServerEntry {
     /// Where an HTTP server's bearer token comes from.
     authorizer: Option<Arc<dyn Authorizer>>,
     session: Option<Session>,
-    tools: Vec<ProjectedTool>,
+    /// How many sessions were opened, which tells this one from the last.
+    sessions: u64,
+    tools: Arc<Vec<ProjectedTool>>,
+    /// The server's names of the tools it runs as jobs, in this session.
+    jobs: Vec<String>,
+    /// Whether it takes a request to end a job.
+    ends_jobs: bool,
     warnings: Vec<String>,
     protocol_version: Option<String>,
     credential_expires_at_ms: Option<u64>,
@@ -317,6 +453,42 @@ struct ServerEntry {
     starting: bool,
     /// Ends a startup in progress when set.
     stop: Option<Arc<AtomicBool>>,
+    /// What the server was like when a call borrowed it. The entry then only
+    /// keeps its place.
+    lent: Option<Box<ServerStatus>>,
+}
+
+/// Puts a borrowed server back, however the call that had it ended.
+struct Loan<'a> {
+    client: &'a Client,
+    entry: Option<ServerEntry>,
+}
+
+impl Drop for Loan<'_> {
+    fn drop(&mut self) {
+        let Some(mut entry) = self.entry.take() else {
+            return;
+        };
+        let mut state = self
+            .client
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if state.shutdown {
+            entry.close();
+        }
+        // Without a place it was replaced meanwhile, and ends here.
+        if let Some(place) = state
+            .servers
+            .iter_mut()
+            .find(|place| place.lent.is_some() && place.config.name == entry.config.name)
+        {
+            *place = entry;
+        }
+        self.client.record_counts(&state);
+        drop(state);
+        self.client.started.notify_all();
+    }
 }
 
 impl Client {
@@ -354,7 +526,10 @@ impl Client {
         let connected = state
             .servers
             .iter()
-            .filter(|entry| entry.session.is_some())
+            .filter(|entry| match &entry.lent {
+                Some(status) => status.connected,
+                None => entry.session.is_some(),
+            })
             .count();
         self.connected.store(connected, Ordering::Relaxed);
         self.configured
@@ -422,13 +597,21 @@ impl Client {
             })?;
         let config = state.servers.get(index).map(|entry| entry.config.clone());
         let fresh = config.map(|config| state.entry(config));
-        let (Some(entry), Some(fresh)) = (state.servers.get_mut(index), fresh) else {
+        let (Some(entry), Some(mut fresh)) = (state.servers.get_mut(index), fresh) else {
             return Err(RuneError::new(
                 ErrorCode::NotFound,
                 format!("no MCP server named `{server}`"),
             ));
         };
+        if entry.lent.is_some() {
+            return Err(RuneError::new(
+                ErrorCode::InvalidState,
+                format!("MCP server {server} is running a call; reconnect it when that has ended"),
+            ));
+        }
         entry.close();
+        // A job of the session that ends here is not taken for one of the next.
+        fresh.sessions = entry.sessions;
         *entry = fresh;
         let result = Self::open_entry(&self.limits, &self.variables, entry);
         if let Err(error) = &result {
@@ -442,6 +625,7 @@ impl Client {
     pub fn connect_all(&self, servers: &[ServerConfig]) -> Result<ConnectReport> {
         let mut state = self.lock()?;
         state.shutdown = false;
+        state.stop = Arc::default();
         state.servers = servers
             .iter()
             .filter(|config| config.enabled)
@@ -637,90 +821,285 @@ impl Client {
 
     /// Calls a tool by its projected name.
     pub fn call(&self, name: &str, arguments: &Value) -> Result<CallOutcome> {
-        self.call_inner(name, arguments, None)
+        self.call_cancellable(name, arguments, &|| false)
     }
 
     /// Calls a tool, checking cancellation while waiting for the server.
     ///
-    /// Cancellation terminates the stdio process group, which the next call
-    /// starts again. A remote server is told and no longer waited for.
+    /// The server is told that the call is cancelled. A stdio server is then
+    /// ended with all it started, so nothing goes on, and the next call starts it
+    /// again. A remote server is no longer waited for.
     pub fn call_cancellable(
         &self,
         name: &str,
         arguments: &Value,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<CallOutcome> {
-        self.call_inner(name, arguments, Some(cancelled))
+        self.call_followed(name, arguments, cancelled, &|_| {})
     }
 
-    fn call_inner(
+    /// Calls a tool as [`Client::call_cancellable`] does, and passes on what the
+    /// server says of the call while it runs: one short line at a time, a few in
+    /// a second at most.
+    ///
+    /// The lines are the server's words, for a person to watch. A call that is
+    /// reported on may take longer than the operation timeout, up to
+    /// `mcp_call_limit_ms`. One that the server answers with a job is followed
+    /// until the job ends, and its result returned. A cancelled job is ended at
+    /// the server, which keeps running.
+    pub fn call_followed(
         &self,
         name: &str,
         arguments: &Value,
-        cancelled: Option<&dyn Fn() -> bool>,
+        cancelled: &dyn Fn() -> bool,
+        tell: &dyn Fn(&str),
     ) -> Result<CallOutcome> {
-        check_cancelled(cancelled)?;
-        let mut state = self.lock()?;
-        // A server still starting takes the call on the session it is opening.
-        let starting = state
-            .servers
-            .iter()
-            .find(|entry| entry.starting && entry.tools.iter().any(|tool| tool.name == name))
-            .map(|entry| entry.config.name.clone());
-        if let Some(server) = starting {
-            drop(state);
-            self.wait_started(Some(&server), None, cancelled.unwrap_or(&|| false));
-            check_cancelled(cancelled)?;
-            state = self.lock()?;
-        }
-        if state.shutdown {
-            return Err(RuneError::new(
-                ErrorCode::InvalidState,
-                "the mcp client has been shut down",
-            ));
-        }
-        let index = state
-            .servers
-            .iter()
-            .position(|entry| entry.tools.iter().any(|tool| tool.name == name))
-            .ok_or_else(|| {
+        let mut heard = Reporter::new(tell);
+        let wanted = |entry: &ServerEntry| entry.tools.iter().any(|tool| tool.name == name);
+        let found = self.borrow(&wanted, cancelled, |entry, cancelled| {
+            let server = entry.config.name.clone();
+            if self.is_disabled(&server) {
+                return Err(RuneError::new(
+                    ErrorCode::InvalidState,
+                    format!("MCP server {server} is disabled for this session"),
+                ));
+            }
+            let Some(tool) = entry
+                .tools
+                .iter()
+                .find(|tool| tool.name == name)
+                .map(|tool| tool.server_tool.clone())
+            else {
+                return Ok(None);
+            };
+            // The parameters are built once so a retry replays the exact call the
+            // server rejected rather than one rebuilt from the same arguments.
+            let params = json!({ "name": tool, "arguments": arguments });
+            let answer = self.call_entry(entry, &params, cancelled, &mut heard)?;
+            let patience = entry.patience(&self.limits);
+            let job = progress::job(&answer)
+                .filter(|_| entry.protocol_version.as_deref() == Some(JOBS_VERSION))
+                .map(|job| Job {
+                    server: server.clone(),
+                    tool: tool.clone(),
+                    id: progress::field(job, "taskId").to_owned(),
+                    local: matches!(entry.config.transport, Transport::Stdio { .. }),
+                    session: entry.sessions,
+                    patience,
+                    limit: Instant::now().checked_add(patience.limit),
+                });
+            Ok(Some((server, tool, answer, job)))
+        })?;
+        let Some((server, tool, mut answer, job)) = found.flatten() else {
+            return Err(
                 RuneError::new(ErrorCode::NotFound, format!("no mcp tool named `{name}`"))
-                    .with_hint("list the tools again; a server may have restarted")
-            })?;
-        if let Some(server) = state
-            .servers
-            .get(index)
-            .map(|entry| entry.config.name.clone())
-            .filter(|server| state.disabled.contains(server))
-        {
-            return Err(RuneError::new(
-                ErrorCode::InvalidState,
-                format!("MCP server {server} is disabled for this session"),
-            ));
+                    .with_hint("list the tools again; a server may have restarted"),
+            );
+        };
+        if let Some(job) = job {
+            let state = answer.get("task").cloned().unwrap_or_default();
+            answer = self.follow(&job, state, cancelled, &mut heard)?;
         }
-        let Some(entry) = state.servers.get_mut(index) else {
-            return Err(RuneError::new(
-                ErrorCode::NotFound,
-                format!("no mcp tool named `{name}`"),
-            ));
+        let limit = self.limits.get_usize(LimitName::MaxToolResultBytes);
+        Ok(reduce_result(&server, &tool, &answer, limit))
+    }
+
+    /// Takes the first server that is `wanted` out of the shared state for
+    /// `work`, and puts it back after. Waits while it is starting or another
+    /// call has it. `work` is given a cancellation of its own, which ending the
+    /// client sets too. `None` when no server is wanted.
+    fn borrow<T>(
+        &self,
+        wanted: &dyn Fn(&ServerEntry) -> bool,
+        cancelled: &dyn Fn() -> bool,
+        work: impl FnOnce(&mut ServerEntry, &dyn Fn() -> bool) -> Result<T>,
+    ) -> Result<Option<T>> {
+        let mut state = self.lock()?;
+        let place = loop {
+            check_cancelled(Some(cancelled))?;
+            if state.shutdown {
+                return Err(RuneError::new(
+                    ErrorCode::InvalidState,
+                    "the mcp client has been shut down",
+                ));
+            }
+            let mut places = state.servers.iter_mut();
+            let Some(place) = places.find(|entry| wanted(entry)) else {
+                return Ok(None);
+            };
+            if !place.starting && place.lent.is_none() {
+                break place;
+            }
+            state = self
+                .started
+                .wait_timeout(state, CANCELLATION_POLL)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
         };
-        let Some(server_tool) = entry
-            .tools
-            .iter()
-            .find(|tool| tool.name == name)
-            .map(|tool| tool.server_tool.clone())
-        else {
-            return Err(RuneError::new(
-                ErrorCode::NotFound,
-                format!("no mcp tool named `{name}`"),
-            ));
+        let keeps = place.stand_in();
+        let mut loan = Loan {
+            client: self,
+            entry: Some(std::mem::replace(place, keeps)),
         };
-        // The parameters are built once so a retry replays the exact call the
-        // server rejected rather than one rebuilt from the same arguments.
-        let params = json!({ "name": server_tool, "arguments": arguments });
-        let outcome = self.call_entry(entry, &params, cancelled);
-        self.record_counts(&state);
-        outcome
+        let stop = Arc::clone(&state.stop);
+        drop(state);
+        let cancelled = || cancelled() || stop.load(Ordering::SeqCst);
+        match &mut loan.entry {
+            Some(entry) => work(entry, &cancelled).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Follows a job until it ends and returns its result.
+    fn follow(
+        &self,
+        job: &Job,
+        mut state: Value,
+        cancelled: &dyn Fn() -> bool,
+        heard: &mut Reporter<'_>,
+    ) -> Result<Value> {
+        let mut said = String::new();
+        let mut look = FIRST_LOOK;
+        let mut failed = false;
+        // When the server last answered.
+        let mut alive = Instant::now();
+        let ended = 'job: loop {
+            let status = progress::field(&state, "status");
+            if matches!(status, "" | "cancelled") {
+                return Err(job.lost(if status.is_empty() {
+                    "it does not say how the job is"
+                } else {
+                    "the job was cancelled there"
+                }));
+            }
+            let words = progress::clean(progress::field(&state, "statusMessage"));
+            if words != said {
+                heard.say(words.clone());
+                said = words;
+            }
+            // Asking for the result of a job that waits for input is how its
+            // server gets to ask for it.
+            let waits = status == "input_required";
+            let done = waits || matches!(status, "completed" | "failed");
+            if !done || failed {
+                let pause = progress::interval(&state).min(look);
+                let from = Instant::now();
+                while from.elapsed() < pause && !job.deadline_passed() {
+                    if let Err(error) = check_cancelled(Some(cancelled)) {
+                        break 'job error;
+                    }
+                    heard.tick();
+                    let left = pause.saturating_sub(from.elapsed());
+                    std::thread::sleep(left.min(CANCELLATION_POLL));
+                }
+                look = Duration::MAX;
+                if job.deadline_passed() {
+                    let what = format!(
+                        "the job server `{}` runs for `{}` was not done",
+                        job.server, job.tool
+                    );
+                    break too_long(&what, job.patience.limit);
+                }
+            }
+            let method = if done { TASKS_RESULT } else { TASKS_GET };
+            failed = false;
+            match self.ask_about(job, method, job.patience, cancelled, heard) {
+                Ok(mut answer) if done => {
+                    // Its server may leave out what the status says.
+                    if status == "failed"
+                        && let Some(answer) = answer.as_object_mut()
+                    {
+                        answer.insert("isError".to_owned(), Value::Bool(true));
+                    }
+                    return Ok(answer);
+                }
+                Ok(answer) => {
+                    state = answer;
+                    alive = Instant::now();
+                }
+                Err(error) if error.code() == ErrorCode::Cancelled => break error,
+                // A remote server can be out of reach for a while, and its jobs go
+                // on meanwhile.
+                Err(error)
+                    if !job.local
+                        && is_passing(&error)
+                        && alive.elapsed() < job.patience.silence =>
+                {
+                    failed = true;
+                }
+                Err(_) if waits => {
+                    break RuneError::new(
+                        ErrorCode::Unsupported,
+                        format!(
+                            "the job server `{}` runs for `{}` waits for input Rune cannot give",
+                            job.server, job.tool
+                        ),
+                    );
+                }
+                // What the call itself failed with.
+                Err(error) if done && !is_passing(&error) => return Err(error),
+                Err(error) => return Err(job.lost(error.message())),
+            }
+        };
+        self.end_job(job);
+        Err(ended)
+    }
+
+    /// Sends one request about a job to the server that runs it.
+    fn ask_about(
+        &self,
+        job: &Job,
+        method: &str,
+        patience: Patience,
+        cancelled: &dyn Fn() -> bool,
+        heard: &mut Reporter<'_>,
+    ) -> Result<Value> {
+        let wanted = |entry: &ServerEntry| entry.config.name == job.server;
+        self.borrow(&wanted, cancelled, |entry, cancelled| {
+            if job.local && (entry.sessions != job.session || entry.session.is_none()) {
+                return Err(RuneError::new(
+                    ErrorCode::TransportFailure,
+                    "it was ended meanwhile",
+                ));
+            }
+            if entry.session.is_none() {
+                entry.reconnect_for_call(&self.limits, &self.variables)?;
+            }
+            // Giving up on a local server ends it, so it is left the time a
+            // healthy one needs to answer.
+            let asked = Instant::now();
+            let cancelled = || asked.elapsed() > JOB_GRACE && cancelled();
+            let params = json!({ "taskId": job.id });
+            let Some(session) = entry.session.as_mut() else {
+                return Err(unavailable(&job.server));
+            };
+            session.exchange(method, &params, patience, &cancelled, heard)
+        })?
+        .ok_or_else(|| unavailable(&job.server))
+    }
+
+    /// Has the server end a job nobody waits for any more. A local server that
+    /// cannot do so is ended itself.
+    fn end_job(&self, job: &Job) {
+        let from = Instant::now();
+        let late = || from.elapsed() > JOB_GRACE;
+        let wanted = |entry: &ServerEntry| entry.config.name == job.server;
+        let ends = self.borrow(&wanted, &late, |entry, _| {
+            if !entry.ends_jobs && entry.sessions == job.session {
+                entry.end_local();
+            }
+            Ok(entry.ends_jobs)
+        });
+        if matches!(ends, Ok(Some(true))) {
+            let quiet = |_: &str| {};
+            let _ = self.ask_about(
+                job,
+                TASKS_CANCEL,
+                Patience::fixed(JOB_GRACE),
+                &late,
+                &mut Reporter::new(&quiet),
+            );
+        }
     }
 
     /// Reconnects every configured server from scratch.
@@ -764,11 +1143,12 @@ impl Client {
             state.shutdown = true;
             state.stop.store(true, Ordering::SeqCst);
             self.record_counts(&state);
-            // A process still starting belongs to its thread, which ends it now
-            // and must be let: this process may exit right after.
+            // A process still starting, or running a call, belongs to its thread,
+            // which ends it now and must be let: this process may exit right after.
             let deadline = Instant::now().checked_add(STARTING_GRACE);
             while state.servers.iter().any(|entry| {
-                entry.starting && matches!(entry.config.transport, Transport::Stdio { .. })
+                (entry.starting || entry.lent.is_some())
+                    && matches!(entry.config.transport, Transport::Stdio { .. })
             }) && !remaining(deadline).is_zero()
             {
                 state = match self.started.wait_timeout(state, remaining(deadline)) {
@@ -836,8 +1216,9 @@ impl Client {
         &self,
         entry: &mut ServerEntry,
         params: &Value,
-        cancelled: Option<&dyn Fn() -> bool>,
-    ) -> Result<CallOutcome> {
+        cancelled: &dyn Fn() -> bool,
+        heard: &mut Reporter<'_>,
+    ) -> Result<Value> {
         if entry.gone.is_some() {
             return Err(unavailable(&entry.config.name));
         }
@@ -863,13 +1244,13 @@ impl Client {
         if entry.session.is_none() || !entry.credential().is_usable(now_ms()) {
             entry.reconnect_for_call(&self.limits, &self.variables)?;
         }
-        check_cancelled(cancelled)?;
-        let outcome = match entry.call(params, &self.limits, cancelled) {
+        check_cancelled(Some(cancelled))?;
+        let outcome = match entry.call(params, &self.limits, cancelled, heard) {
             Err(error) if error.code() == ErrorCode::AuthenticationRequired => {
                 Self::spend_restart(entry, true)?;
                 entry.establish(&self.limits, &self.variables)?;
-                check_cancelled(cancelled)?;
-                match entry.call(params, &self.limits, cancelled) {
+                check_cancelled(Some(cancelled))?;
+                match entry.call(params, &self.limits, cancelled, heard) {
                     // A credential rejected twice is not going to recover, so
                     // the session is closed rather than left half usable.
                     Err(again) if again.code() == ErrorCode::AuthenticationRequired => {
@@ -884,8 +1265,8 @@ impl Client {
             Err(_) if entry.unsent && !reconnected => {
                 Self::spend_restart(entry, false)?;
                 entry.reconnect_for_call(&self.limits, &self.variables)?;
-                check_cancelled(cancelled)?;
-                entry.call(params, &self.limits, cancelled)
+                check_cancelled(Some(cancelled))?;
+                entry.call(params, &self.limits, cancelled, heard)
             }
             other => other,
         };
@@ -954,7 +1335,10 @@ impl ServerEntry {
             allow: None,
             authorizer: None,
             session: None,
-            tools: Vec::new(),
+            sessions: 0,
+            tools: Arc::default(),
+            jobs: Vec::new(),
+            ends_jobs: false,
             warnings: Vec::new(),
             protocol_version: None,
             credential_expires_at_ms: None,
@@ -968,6 +1352,36 @@ impl ServerEntry {
             unsent: false,
             starting: false,
             stop: None,
+            lent: None,
+        }
+    }
+
+    /// What stands in for the server while a call has it: its tools stay offered
+    /// and its state is the last one known.
+    fn stand_in(&self) -> Self {
+        Self {
+            tools: Arc::clone(&self.tools),
+            lent: Some(Box::new(self.status())),
+            ..Self::new(self.config.clone())
+        }
+    }
+
+    /// How long a tool call is waited for: as long as the server goes on
+    /// reporting, up to the limit for one call. A longer operation timeout still
+    /// holds.
+    fn patience(&self, limits: &BudgetSet) -> Patience {
+        let silence = self.config.operation_timeout();
+        let limit = Duration::from_millis(limits.get_bytes(LimitName::McpCallLimitMs));
+        Patience {
+            silence,
+            limit: limit.max(silence),
+        }
+    }
+
+    /// Ends a local server; the next call starts it again.
+    fn end_local(&mut self) {
+        if matches!(self.session, Some(Session::Stdio(_))) {
+            self.disconnect();
         }
     }
 
@@ -1021,7 +1435,7 @@ impl ServerEntry {
             tools.retain(|tool| allow.contains(&tool.server_tool));
         }
         self.cached = !tools.is_empty();
-        self.tools = tools;
+        self.tools = Arc::new(tools);
     }
 
     /// Returns the credential lifetime the server reported.
@@ -1033,6 +1447,9 @@ impl ServerEntry {
 
     /// Returns the entry's status.
     fn status(&self) -> ServerStatus {
+        if let Some(lent) = &self.lent {
+            return lent.as_ref().clone();
+        }
         let stray = match &self.session {
             Some(Session::Stdio(session)) => session.stray.warning(),
             _ => None,
@@ -1137,7 +1554,21 @@ impl ServerEntry {
             }
             tools.retain(|tool| allow.contains(&tool.server_tool));
         }
-        self.tools = tools;
+        self.tools = Arc::new(tools);
+        // A tool may be asked for as a job only when its server says that it
+        // takes such calls at all.
+        let can = |what: &str| {
+            result
+                .pointer("/capabilities/tasks")
+                .is_some_and(|jobs| jobs.pointer(what).is_some())
+        };
+        let jobs = self.protocol_version.as_deref() == Some(JOBS_VERSION);
+        self.jobs = page.jobs;
+        if !jobs || !can("/requests/tools/call") {
+            self.jobs.clear();
+        }
+        self.ends_jobs = can("/cancel");
+        self.sessions = self.sessions.saturating_add(1);
         self.cached = false;
         self.warnings = warnings;
         self.session = Some(session);
@@ -1146,34 +1577,38 @@ impl ServerEntry {
         Ok(())
     }
 
-    /// Runs a tool and reduces the result.
+    /// Runs a tool and returns what the server answered: the result, or a job.
     fn call(
         &mut self,
         params: &Value,
         limits: &BudgetSet,
-        cancelled: Option<&dyn Fn() -> bool>,
-    ) -> Result<CallOutcome> {
-        let name = self.config.name.clone();
-        let tool = params
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        let timeout = self.config.operation_timeout();
+        cancelled: &dyn Fn() -> bool,
+        heard: &mut Reporter<'_>,
+    ) -> Result<Value> {
+        let patience = self.patience(limits);
+        let mut params = params.clone();
         self.unsent = false;
         let Some(session) = self.session.as_mut() else {
             return Err(RuneError::new(
                 ErrorCode::InvalidState,
-                format!("server `{name}` is not connected"),
+                format!("server `{}` is not connected", self.config.name),
             ));
         };
-        let result = match &mut *session {
-            Session::Stdio(session) => {
-                session.request_cancellable(TOOLS_CALL, Some(params), timeout, cancelled)
+        // An id is used once in a session, so it can name the reports too.
+        heard.token = session.next_id();
+        if let Some(params) = params.as_object_mut() {
+            let tool = params.get("name").and_then(Value::as_str);
+            if tool.is_some_and(|tool| self.jobs.iter().any(|job| job == tool)) {
+                // The job is kept for as long as it is followed.
+                let kept = u64::try_from(patience.limit.min(LONGEST).as_millis());
+                params.insert(
+                    "task".to_owned(),
+                    json!({ "ttl": kept.unwrap_or_default() }),
+                );
             }
-            #[cfg(not(target_family = "wasm"))]
-            session => session.request_apart(TOOLS_CALL, params, timeout, cancelled),
-        };
+            params.insert("_meta".to_owned(), json!({ "progressToken": heard.token }));
+        }
+        let result = session.exchange(TOOLS_CALL, &params, patience, cancelled, heard);
         if let Err(error) = &result {
             self.unsent = session.unsent();
             if self.unsent
@@ -1195,9 +1630,7 @@ impl ServerEntry {
                 }
             }
         }
-        let result = result?;
-        let limit = limits.get_usize(LimitName::MaxToolResultBytes);
-        Ok(reduce_result(&name, &tool, &result, limit))
+        result
     }
 
     /// Ends the transport, retaining discovery so a later call can reconnect.
@@ -1212,7 +1645,7 @@ impl ServerEntry {
     /// Permanently closes this entry and removes its dispatch metadata.
     fn close(&mut self) {
         self.disconnect();
-        self.tools.clear();
+        self.tools = Arc::default();
         self.warnings.clear();
     }
 }
@@ -1325,6 +1758,7 @@ fn list_tools(
         }
         let next = project_page(server, &result)?;
         page.tools.extend(next.tools);
+        page.jobs.extend(next.jobs);
         page.warnings.extend(next.warnings);
 
         let Some(next) = result
@@ -1475,7 +1909,7 @@ impl Session {
                 header_env,
                 bearer_token_env,
             } => HttpSession::open(
-                &config.name,
+                config,
                 url,
                 headers,
                 header_env,
@@ -1491,7 +1925,7 @@ impl Session {
                 Err(no_socket(&config.name, config.transport.kind()))
             }
             #[cfg(not(target_family = "wasm"))]
-            Transport::Sse { url } => SseSession::open(&config.name, url).map(Self::Sse),
+            Transport::Sse { url } => SseSession::open(config, url).map(Self::Sse),
         }
     }
 
@@ -1511,37 +1945,94 @@ impl Session {
         }
     }
 
+    /// The id of the next request.
+    fn next_id(&self) -> u64 {
+        match self {
+            Self::Stdio(session) => session.next_id,
+            #[cfg(not(target_family = "wasm"))]
+            Self::Http(session) => session.next_id,
+            #[cfg(not(target_family = "wasm"))]
+            Self::Sse(session) => session.next_id,
+        }
+    }
+
+    /// Sends a request for a caller that may give up, and passes on what the
+    /// server says of it meanwhile.
+    fn exchange(
+        &mut self,
+        method: &str,
+        params: &Value,
+        patience: Patience,
+        cancelled: &dyn Fn() -> bool,
+        heard: &mut Reporter<'_>,
+    ) -> Result<Value> {
+        match self {
+            Self::Stdio(session) => {
+                session.exchange(method, Some(params), patience, Some(cancelled), heard)
+            }
+            #[cfg(not(target_family = "wasm"))]
+            _ => self.request_apart(method, params, patience, cancelled, heard),
+        }
+    }
+
     /// Sends a request to a remote server for a caller that may give up.
     ///
     /// The request cannot be ended from another thread, so it has one of its own
-    /// that is not waited for once `cancelled`. It ends with its answer or its
-    /// timeout, and its connection with it. The server is told, as the protocol
-    /// asks, because a closed connection means nothing to it.
+    /// that is not waited for once `cancelled` or out of time. It ends with its
+    /// answer or once its connection has been silent for long, and its
+    /// connection with it. The server is told, as the protocol asks, because a
+    /// closed connection means nothing to it.
     #[cfg(not(target_family = "wasm"))]
     fn request_apart(
         &mut self,
         method: &str,
         params: &Value,
-        timeout: Duration,
-        cancelled: Option<&dyn Fn() -> bool>,
+        patience: Patience,
+        cancelled: &dyn Fn() -> bool,
+        heard: &mut Reporter<'_>,
     ) -> Result<Value> {
-        check_cancelled(cancelled)?;
+        check_cancelled(Some(cancelled))?;
         let Some(mut remote) = self.another() else {
-            return self.request(method, Some(params), timeout);
+            return self.request(method, Some(params), patience.limit);
         };
-        let (sender, answer) = std::sync::mpsc::sync_channel(1);
-        let (method, params) = (method.to_owned(), params.clone());
+        // A server that floods the call with reports waits for them to be taken.
+        let (sender, events) = std::sync::mpsc::sync_channel(REPORTS_HELD);
+        let (asked, params) = (method.to_owned(), params.clone());
+        let limit = patience.limit.saturating_add(MARGIN);
+        let mut clock = Clock::start(patience);
         std::thread::Builder::new()
             .name("rune-mcp-call".to_owned())
             .spawn(move || {
-                let result = remote.request(&method, Some(&params), timeout);
-                let _ = sender.send((remote, result));
+                let mut report = |report| {
+                    sender.send(Remote::Report(report)).map_err(|_| {
+                        RuneError::new(ErrorCode::Cancelled, "nobody waits for the mcp call")
+                    })
+                };
+                let answer = match &mut remote {
+                    Self::Stdio(_) => return,
+                    Self::Http(session) => session.send(&asked, Some(&params), limit, &mut report),
+                    Self::Sse(session) => session
+                        .send(&asked, Some(&params), limit, &mut report)
+                        .map(|result| (result, None)),
+                };
+                let (result, rest) = match answer {
+                    Ok((result, rest)) => (Ok(result), rest),
+                    Err(error) => (Err(error), None),
+                };
+                let _ = sender.send(Remote::Answer(Box::new((remote, result))));
+                finish(rest);
             })?;
         loop {
-            match answer.recv_timeout(CANCELLATION_POLL) {
-                Ok((remote, result)) => {
+            match events.recv_timeout(CANCELLATION_POLL) {
+                Ok(Remote::Answer(answer)) => {
+                    let (remote, result) = *answer;
                     *self = remote;
                     return result;
+                }
+                Ok(Remote::Report(report)) => {
+                    if heard.progress(&report) {
+                        clock.heard();
+                    }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
@@ -1551,10 +2042,25 @@ impl Session {
                     ));
                 }
             }
-            if let Err(error) = check_cancelled(cancelled) {
-                self.give_up_request();
+            heard.tick();
+            if let Err(error) = check_cancelled(Some(cancelled)) {
+                self.give_up_request(method, USER_STOPPED);
                 return Err(error);
             }
+            if clock.left().is_zero() {
+                self.give_up_request(method, TOOK_TOO_LONG);
+                return Err(clock.error(self.server(), method));
+            }
+        }
+    }
+
+    /// Name of the server, for error messages.
+    #[cfg(not(target_family = "wasm"))]
+    fn server(&self) -> &str {
+        match self {
+            Self::Stdio(session) => &session.server,
+            Self::Http(session) => &session.server,
+            Self::Sse(session) => &session.server,
         }
     }
 
@@ -1570,16 +2076,19 @@ impl Session {
 
     /// Passes over the id of the request another thread sent, since an id is used
     /// once, and tells the server, without waiting for it, that nobody wants the
-    /// answer any more.
+    /// answer of a call any more.
     #[cfg(not(target_family = "wasm"))]
-    fn give_up_request(&mut self) {
+    fn give_up_request(&mut self, method: &str, reason: &str) {
         let next = match self {
             Self::Stdio(_) => return,
             Self::Http(session) => &mut session.next_id,
             Self::Sse(session) => &mut session.next_id,
         };
-        let params = json!({ "requestId": *next, "reason": "the user stopped the call" });
+        let params = json!({ "requestId": *next, "reason": reason });
         *next = next.saturating_add(1);
+        if method != TOOLS_CALL {
+            return;
+        }
         let Some(mut remote) = self.another() else {
             return;
         };
@@ -1630,6 +2139,23 @@ impl Session {
         }
     }
 }
+
+/// What the thread of a remote request passes on.
+#[cfg(not(target_family = "wasm"))]
+enum Remote {
+    /// The server reported on a request.
+    Report(Value),
+    /// The request ended, with the session as it left it.
+    Answer(Box<(Session, Result<Value>)>),
+}
+
+/// Reports a remote request may be ahead of the call that waits for it.
+#[cfg(not(target_family = "wasm"))]
+const REPORTS_HELD: usize = 16;
+
+/// Reasons a server is given for a call that is given up.
+const USER_STOPPED: &str = "the user stopped the call";
+const TOOK_TOO_LONG: &str = "the call took too long";
 
 /// A frame read by the reader thread.
 #[derive(Debug)]
@@ -1830,24 +2356,49 @@ impl StdioSession {
         timeout: Duration,
         cancelled: Option<&dyn Fn() -> bool>,
     ) -> Result<Value> {
+        let quiet = |_: &str| {};
+        let mut heard = Reporter::new(&quiet);
+        self.exchange(
+            method,
+            params,
+            Patience::fixed(timeout),
+            cancelled,
+            &mut heard,
+        )
+    }
+
+    fn exchange(
+        &mut self,
+        method: &str,
+        params: Option<&Value>,
+        patience: Patience,
+        cancelled: Option<&dyn Fn() -> bool>,
+        heard: &mut Reporter<'_>,
+    ) -> Result<Value> {
         check_cancelled(cancelled)?;
         self.unsent = false;
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
-        let deadline = Instant::now().checked_add(timeout);
+        let timeout = patience.silence;
+        let mut clock = Clock::start(patience);
         self.write(
             protocol::request(id, method, params),
             method,
             timeout,
-            deadline,
+            clock.deadline,
             cancelled,
         )?;
         loop {
             if let Err(error) = check_cancelled(cancelled) {
-                self.terminate();
+                self.give_up(id, method, USER_STOPPED);
                 return Err(error);
             }
-            let time_left = remaining(deadline);
+            heard.tick();
+            let time_left = clock.left();
+            if time_left.is_zero() {
+                self.give_up(id, method, TOOK_TOO_LONG);
+                return Err(self.with_stderr(clock.error(&self.server, method)));
+            }
             let wait = if cancelled.is_some() {
                 time_left.min(CANCELLATION_POLL)
             } else {
@@ -1855,11 +2406,7 @@ impl StdioSession {
             };
             let event = match self.frames.recv_timeout(wait) {
                 Ok(event) => event,
-                Err(RecvTimeoutError::Timeout) if !remaining(deadline).is_zero() => continue,
-                Err(RecvTimeoutError::Timeout) => {
-                    self.terminate();
-                    return Err(self.with_stderr(timeout_error(&self.server, method, timeout)));
-                }
+                Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => {
                     return Err(self.with_stderr(RuneError::new(
                         ErrorCode::TransportFailure,
@@ -1886,7 +2433,12 @@ impl StdioSession {
                                 &asked,
                                 protocol::answer(&asked_for, self.directory.as_deref()),
                             );
-                            self.write(reply, &asked_for, timeout, deadline, cancelled)?;
+                            self.write(reply, &asked_for, timeout, clock.deadline, cancelled)?;
+                        }
+                        Ok(Incoming::Progress(report)) => {
+                            if heard.progress(&report) {
+                                clock.heard();
+                            }
                         }
                         Ok(_) => {}
                     }
@@ -1902,11 +2454,29 @@ impl StdioSession {
                 }
                 Event::Failed(error) => return Err(error),
             }
-            if remaining(deadline).is_zero() {
-                self.terminate();
-                return Err(timeout_error(&self.server, method, timeout));
+        }
+    }
+
+    /// Tells the server that nobody waits for a call any more, and ends it: only
+    /// that makes sure that nothing goes on.
+    fn give_up(&mut self, id: u64, method: &str, reason: &str) {
+        if method == TOOLS_CALL {
+            let params = json!({ "requestId": id, "reason": reason });
+            let told = self.write(
+                protocol::notification(CANCELLED, Some(&params)),
+                CANCELLED,
+                LAST_WORD,
+                Instant::now().checked_add(LAST_WORD),
+                None,
+            );
+            // Where a server is ended by a signal, that would come before it has
+            // read a word.
+            if told.is_ok() && cfg!(not(windows)) {
+                self.stdin = None;
+                wait_for(&mut self.child, LAST_WORD);
             }
         }
+        self.terminate();
     }
 
     /// Sends a notification under the same write deadline as a request.
@@ -2216,7 +2786,7 @@ struct HttpSession {
 impl HttpSession {
     /// Builds a session for an HTTP endpoint.
     fn open(
-        server: &str,
+        config: &ServerConfig,
         url: &str,
         headers: &BTreeMap<String, String>,
         header_env: &BTreeMap<String, String>,
@@ -2225,9 +2795,9 @@ impl HttpSession {
         authorizer: Option<Arc<dyn Authorizer>>,
     ) -> Result<Self> {
         Ok(Self {
-            server: server.to_owned(),
+            server: config.name.clone(),
             url: url.to_owned(),
-            agent: http_agent(),
+            agent: session_agent(config),
             headers: pairs(headers),
             header_env: pairs(header_env),
             variables: Arc::clone(variables),
@@ -2247,6 +2817,20 @@ impl HttpSession {
         params: Option<&Value>,
         timeout: Duration,
     ) -> Result<Value> {
+        let (result, rest) = self.send(method, params, timeout, &mut |_| Ok(()))?;
+        finish(rest);
+        Ok(result)
+    }
+
+    /// Sends a request and returns its result as soon as it is there, with the
+    /// rest of the stream it came on. Reports that come before it go to `report`.
+    fn send(
+        &mut self,
+        method: &str,
+        params: Option<&Value>,
+        timeout: Duration,
+        report: &mut dyn FnMut(Value) -> Result<()>,
+    ) -> Result<(Value, Option<Rest>)> {
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
         let initializing = method == INITIALIZE;
@@ -2255,21 +2839,21 @@ impl HttpSession {
             self.session_id = None;
             self.protocol_version = None;
         }
-        let body = self.post(&encode(Some(id), method, params), timeout, initializing)?;
-        let result = protocol::response_from_body(&body, id)?;
+        let response = self.post(&encode(Some(id), method, params), timeout, initializing)?;
+        let (result, rest) = read_reply(response, id, report)?;
         if initializing {
             self.protocol_version = result
                 .get("protocolVersion")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
         }
-        Ok(result)
+        Ok((result, rest))
     }
 
     /// Sends a notification and accepts any successful reply.
     fn notify(&mut self, method: &str, params: Option<&Value>, timeout: Duration) -> Result<()> {
-        self.post(&encode(None, method, params), timeout, false)
-            .map(|_| ())
+        let response = self.post(&encode(None, method, params), timeout, false)?;
+        read_body(response, MAX_FRAME_BYTES).map(|_| ())
     }
 
     /// Whether the endpoint answers a GET with an event stream, the sign of a
@@ -2294,8 +2878,13 @@ impl HttpSession {
                 .is_some_and(|value| value.starts_with("text/event-stream"))
     }
 
-    /// Posts one frame and returns the reply body.
-    fn post(&mut self, body: &str, timeout: Duration, initializing: bool) -> Result<String> {
+    /// Posts one frame and returns the reply, its body unread.
+    fn post(
+        &mut self,
+        body: &str,
+        timeout: Duration,
+        initializing: bool,
+    ) -> Result<ureq::http::Response<ureq::Body>> {
         self.unsent = false;
         let mut refreshed = false;
         let response = loop {
@@ -2303,7 +2892,7 @@ impl HttpSession {
                 .agent
                 .post(&self.url)
                 .config()
-                .timeout_global(Some(timeout))
+                .timeout_global(Some(timeout.min(LONGEST)))
                 .build()
                 .header("content-type", "application/json")
                 .header("accept", "application/json, text/event-stream");
@@ -2355,7 +2944,7 @@ impl HttpSession {
             )
             .with_observed(status.to_string()));
         }
-        read_body(response, MAX_FRAME_BYTES)
+        Ok(response)
     }
 
     /// Applies the configured headers and credential.
@@ -2419,11 +3008,11 @@ struct SseSession {
 #[cfg(not(target_family = "wasm"))]
 impl SseSession {
     /// Builds a session for an event stream endpoint.
-    fn open(server: &str, url: &str) -> Result<Self> {
+    fn open(config: &ServerConfig, url: &str) -> Result<Self> {
         Ok(Self {
-            server: server.to_owned(),
+            server: config.name.clone(),
             url: url.to_owned(),
-            agent: http_agent(),
+            agent: session_agent(config),
             next_id: 1,
         })
     }
@@ -2434,6 +3023,18 @@ impl SseSession {
         method: &str,
         params: Option<&Value>,
         timeout: Duration,
+    ) -> Result<Value> {
+        self.send(method, params, timeout, &mut |_| Ok(()))
+    }
+
+    /// Sends a request and returns its result. Reports that come before it go to
+    /// `report`.
+    fn send(
+        &mut self,
+        method: &str,
+        params: Option<&Value>,
+        timeout: Duration,
+        report: &mut dyn FnMut(Value) -> Result<()>,
     ) -> Result<Value> {
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
@@ -2462,10 +3063,12 @@ impl SseSession {
                     ),
                 ));
             };
-            if let Incoming::Response { id: got, outcome } = protocol::parse_incoming(&frame)?
-                && got == id
-            {
-                return outcome.map_err(response_error);
+            match protocol::parse_incoming(&frame)? {
+                Incoming::Response { id: got, outcome } if got == id => {
+                    return outcome.map_err(response_error);
+                }
+                Incoming::Progress(params) => report(params)?,
+                _ => {}
             }
             if remaining(deadline).is_zero() {
                 return Err(timeout_error(&self.server, method, timeout));
@@ -2491,7 +3094,7 @@ impl SseSession {
             .agent
             .get(&self.url)
             .config()
-            .timeout_global(Some(timeout))
+            .timeout_global(Some(timeout.min(LONGEST)))
             .build()
             .header("accept", "text/event-stream")
             .call()
@@ -2533,7 +3136,7 @@ impl SseSession {
             .agent
             .post(endpoint)
             .config()
-            .timeout_global(Some(timeout))
+            .timeout_global(Some(timeout.min(LONGEST)))
             .build()
             .header("content-type", "application/json")
             .send(body)
@@ -2643,6 +3246,22 @@ fn resolve_endpoint(base: &str, endpoint: &str) -> String {
 /// Builds the HTTP agent shared by the remote transports and OAuth exchange.
 #[cfg(not(target_family = "wasm"))]
 pub(super) fn http_agent() -> ureq::Agent {
+    agent_with(super::http_transport::Connector::default())
+}
+
+/// The agent of one server's session. A call may last as long as its server
+/// reports progress; a connection that stays silent does not.
+#[cfg(not(target_family = "wasm"))]
+fn session_agent(config: &ServerConfig) -> ureq::Agent {
+    let silence = config.operation_timeout().max(config.startup_timeout());
+    agent_with(super::http_transport::Connector {
+        silence: Some(silence.saturating_add(MARGIN)),
+        ..Default::default()
+    })
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn agent_with(connector: super::http_transport::Connector) -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .proxy(env_proxy(&|name| std::env::var(name).ok()))
@@ -2650,7 +3269,7 @@ pub(super) fn http_agent() -> ureq::Agent {
         .build();
     ureq::Agent::with_parts(
         config,
-        super::http_transport::Connector::default(),
+        connector,
         ureq::unversioned::resolver::DefaultResolver::default(),
     )
 }
@@ -2769,6 +3388,51 @@ fn read_body(response: ureq::http::Response<ureq::Body>, cap: usize) -> Result<S
             format!("a reply is not valid UTF-8: {err}"),
         )
     })
+}
+
+/// What follows the answer on the stream it came on.
+#[cfg(not(target_family = "wasm"))]
+type Rest = BufReader<ureq::BodyReader<'static>>;
+
+/// Reads a stream to its end, which its server closes after the answer, so that
+/// the connection serves the next request too.
+#[cfg(not(target_family = "wasm"))]
+fn finish(rest: Option<Rest>) {
+    if let Some(rest) = rest {
+        let most = u64::try_from(MAX_FRAME_BYTES).unwrap_or(u64::MAX);
+        let _ = std::io::copy(&mut rest.take(most), &mut std::io::sink());
+    }
+}
+
+/// Reads the answer to request `id` from a reply: one document, or a stream on
+/// which reports can come before it.
+#[cfg(not(target_family = "wasm"))]
+fn read_reply(
+    response: ureq::http::Response<ureq::Body>,
+    id: u64,
+    report: &mut dyn FnMut(Value) -> Result<()>,
+) -> Result<(Value, Option<Rest>)> {
+    let streamed = response
+        .headers()
+        .get("content-type")
+        .is_some_and(|kind| kind.as_bytes().starts_with(b"text/event-stream"));
+    if !streamed {
+        let body = read_body(response, MAX_FRAME_BYTES)?;
+        return Ok((protocol::response_from_body(&body, id)?, None));
+    }
+    let mut stream = BufReader::new(response.into_body().into_reader());
+    while let Some(line) = protocol::read_line(&mut stream, MAX_FRAME_BYTES)? {
+        let line = String::from_utf8_lossy(&line);
+        match protocol::data_line(&line).map(protocol::parse_incoming) {
+            Some(Ok(Incoming::Response { id: got, outcome })) if got == id => {
+                let result = outcome.map_err(|error| error.to_rune())?;
+                return Ok((result, Some(stream)));
+            }
+            Some(Ok(Incoming::Progress(params))) => report(params)?,
+            _ => {}
+        }
+    }
+    Err(protocol::unmatched(id))
 }
 
 /// Maps a server-reported failure onto the taxonomy.
@@ -2891,6 +3555,31 @@ fn timeout_error(server: &str, method: &str, timeout: Duration) -> RuneError {
         ),
     )
     .with_hint("raise mcp_operation_timeout_ms for a slow server")
+}
+
+/// The error used when a call outlives the limit for one call.
+fn too_long(what: &str, limit: Duration) -> RuneError {
+    RuneError::new(
+        ErrorCode::Timeout,
+        format!(
+            "{what} after {} ms, the most one call may take",
+            limit.as_millis()
+        ),
+    )
+    .with_hint("raise mcp_call_limit_ms for longer calls")
+}
+
+/// Whether a request failed in a way that may not last: no connection, no
+/// answer in time, or an error of the server or something in front of it.
+fn is_passing(error: &RuneError) -> bool {
+    let observed = error.detail().observed.as_deref();
+    match error.code() {
+        ErrorCode::TransportFailure | ErrorCode::Timeout => true,
+        // Asked again too soon is no answer about what was asked.
+        ErrorCode::RequestRejected => observed
+            .is_some_and(|status| status.starts_with('5') || matches!(status, "408" | "429")),
+        _ => false,
+    }
 }
 
 /// Returns the wall clock in milliseconds since the Unix epoch.

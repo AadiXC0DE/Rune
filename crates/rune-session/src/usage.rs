@@ -350,7 +350,9 @@ impl LedgerRead {
     /// retain their original precision. No records are added for missing data.
     /// An incomplete tail is excluded by the reader; callers can warn using
     /// [`Self::tail_incomplete`]. Output write and flush failures are returned.
-    pub fn export_jsonl(&self, mut writer: impl Write) -> Result<()> {
+    pub fn export_jsonl(&self, writer: impl Write) -> Result<()> {
+        // Standard output would make a system call of every line.
+        let mut writer = std::io::BufWriter::with_capacity(64 * 1024, writer);
         for record in &self.records {
             writer.write_all(record.encode()?.as_bytes())?;
             writer.write_all(b"\n")?;

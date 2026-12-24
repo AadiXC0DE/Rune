@@ -375,12 +375,10 @@ fn in_order(raw: &str, parts: Vec<ContentPart>, text: String) -> Vec<ContentPart
 
 /// The ids of the images among `parts`.
 fn image_ids<'a>(parts: impl Iterator<Item = &'a ContentPart>) -> BTreeSet<u64> {
-    parts
-        .filter_map(|part| match part {
-            ContentPart::Image { image } => Some(image.id),
-            _ => None,
-        })
-        .collect()
+    rune_core::sort::set(parts.filter_map(|part| match part {
+        ContentPart::Image { image } => Some(image.id),
+        _ => None,
+    }))
 }
 
 /// Validate canonical, padded standard base64 without a decoding allocation.

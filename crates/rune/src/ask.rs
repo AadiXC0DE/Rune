@@ -170,15 +170,7 @@ impl Resumed {
     /// Opens the session. With `unfinished` its last turn is what is continued,
     /// and one that cannot be is refused.
     fn open(paths: &Paths, id: &SessionId, unfinished: bool) -> Result<Self> {
-        if let Some(parent) = crate::session_log::inspect(paths, id)?.parent {
-            return Err(RuneError::new(
-                ErrorCode::Unsupported,
-                format!("session `{id}` is a child of `{parent}` and cannot be continued"),
-            )
-            .with_hint("continue the session that created it"));
-        }
-        let store = SessionStore::open(&paths.session_dir(id))?;
-        let state = store.read()?;
+        let (store, state) = crate::session_log::open_to_go_on(paths, id)?;
         let mut history = crate::session_log::history_from(&state);
         history.name_answers(&rune_session::origin::of_unnamed(store.dir()));
         history.freeze_pins();
@@ -436,6 +428,12 @@ enum JsonlEvent<'a> {
         arguments: serde_json::Value,
         ts: String,
     },
+    ToolProgress {
+        step: u32,
+        id: &'a str,
+        text: &'a str,
+        ts: String,
+    },
     ToolResult {
         step: u32,
         id: &'a str,
@@ -525,10 +523,8 @@ impl HelperSpend {
 
     /// Returns the per-helper object of the JSON result.
     fn report(&self) -> std::collections::BTreeMap<String, UsageReport> {
-        self.by_helper
-            .iter()
-            .map(|(name, usage)| (name.clone(), UsageReport::from(usage)))
-            .collect()
+        let helpers = self.by_helper.iter();
+        rune_core::sort::map(helpers.map(|(name, usage)| (name.clone(), UsageReport::from(usage))))
     }
 }
 
@@ -695,10 +691,27 @@ pub fn start_jsonl(settings: &Settings, session_id: Option<&SessionId>) -> Resul
     )
 }
 
-/// Emits a final record, replacing an oversized result with a bounded failure.
+/// Emits a final record. One that is too large first leaves out what it says more
+/// than once, and only then is replaced with a bounded failure.
 /// Returns the effective exit code and prints any size diagnostic on stderr.
 pub fn final_jsonl(result: &JsonResult) -> Result<u8> {
-    match write_jsonl(&mut std::io::stdout().lock(), &JsonlEvent::Final { result }) {
+    let write = |result: &JsonResult| {
+        write_jsonl(&mut std::io::stdout().lock(), &JsonlEvent::Final { result })
+    };
+    let mut written = write(result);
+    if matches!(&written, Err(error) if error.code() == ErrorCode::TooLarge) {
+        let mut brief = result.clone();
+        // The text was streamed before this record.
+        brief
+            .narration
+            .retain(|entry| matches!(entry, NarrationReport::Tool { .. }));
+        written = write(&brief);
+        if written.is_err() && !brief.final_output.is_empty() {
+            brief.output.clear();
+            written = write(&brief);
+        }
+    }
+    match written {
         Ok(()) => Ok(u8::try_from(result.exit_code).unwrap_or(EXIT_FAILURE)),
         Err(error) if error.code() == ErrorCode::TooLarge => {
             let failure = JsonResult::failure("", result.effort, &error, i32::from(EXIT_FAILURE));
@@ -1319,6 +1332,8 @@ struct AskHost<'a> {
     spend_limit: Option<u64>,
     /// Calls of the current step that have a `tool_call` record.
     announced: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// The call started last, for the records of its progress.
+    running: std::sync::Mutex<String>,
     /// The session, written as the run goes; absent with `--no-save`.
     log: Option<std::sync::Arc<LiveLog>>,
     /// Workspace snapshots: from before the turn with `--checkpoints`, else from
@@ -1661,6 +1676,33 @@ impl AskHost<'_> {
                 ts: jsonl_timestamp(),
             },
         )
+    }
+
+    /// Has what an MCP server says of a call written as records while it runs.
+    /// A child's call has no record of its own, so what is said of it has none.
+    fn recording_progress(
+        &self,
+        name: &str,
+        context: &ExecutionContext,
+    ) -> Option<ExecutionContext> {
+        if !self.jsonl || !name.starts_with("mcp_") || rune_agent::acting::name().is_some() {
+            return None;
+        }
+        // These calls run one at a time, so the one started last is running.
+        let id = lock(&self.running).clone();
+        let step = self.step.load(std::sync::atomic::Ordering::Relaxed);
+        Some(context.telling(move |text| {
+            // A failed write shows in the next record, which ends the run.
+            let _ = write_jsonl(
+                &mut std::io::stdout().lock(),
+                &JsonlEvent::ToolProgress {
+                    step,
+                    id: &id,
+                    text,
+                    ts: jsonl_timestamp(),
+                },
+            );
+        }))
     }
 
     /// Moves finished helper requests into the run's totals and the ledger.
@@ -2211,7 +2253,10 @@ impl Host for AskHost<'_> {
             }
             Event::PlanUpdated { update } => write_jsonl(out, &JsonlEvent::PlanUpdated { update }),
             Event::TextDelta { delta } => write_text_deltas(out, step, delta),
-            Event::ToolStarted { call, .. } => self.announce(out, call),
+            Event::ToolStarted { call, .. } => {
+                lock(&self.running).clone_from(&call.id);
+                self.announce(out, call)
+            }
             Event::ToolFinished {
                 call,
                 output,
@@ -2349,6 +2394,8 @@ impl Host for AskHost<'_> {
         context: &ExecutionContext,
     ) -> Result<ToolOutput> {
         self.note_change(name, arguments);
+        let watched = self.recording_progress(name, context);
+        let context = watched.as_ref().unwrap_or(context);
         if let Some(client) = &self.mcp
             && client.tools().iter().any(|tool| tool.name == name)
         {
@@ -2894,6 +2941,7 @@ pub fn run(
         spent: std::sync::Mutex::default(),
         spend_limit,
         announced: std::sync::Mutex::new(std::collections::BTreeSet::new()),
+        running: std::sync::Mutex::default(),
         checkpoints: match log.as_ref().filter(|_| options.checkpoints) {
             Some(log) => std::sync::OnceLock::from(start_checkpoints(paths, &workspace, log)),
             None => std::sync::OnceLock::new(),
@@ -3217,12 +3265,9 @@ pub fn run(
             .flatten(),
         tests_modified: error.is_none().then_some(outcome.checks.tests_modified),
         changed_files: error.is_none().then(|| {
-            let changed: std::collections::BTreeSet<String> = outcome
-                .checks
-                .changed_files
-                .iter()
-                .map(|path| workspace_relative(&workspace, path))
-                .collect();
+            let changed = outcome.checks.changed_files.iter();
+            let changed =
+                rune_core::sort::set(changed.map(|path| workspace_relative(&workspace, path)));
             u32::try_from(changed.len()).unwrap_or(u32::MAX)
         }),
         stall_notes: outcome.checks.stall_notes,
@@ -3704,7 +3749,7 @@ mod tests {
         }
         log.finish(None).expect("finish");
         drop(log);
-        let (_, restored) = crate::session_log::load(&paths, &saved).expect("resume");
+        let (_, restored, _) = crate::session_log::load(&paths, &saved).expect("resume");
         restored.validate().expect("history");
         let mut plan = RequestPlan::new("gemini-fixture");
         plan.messages = restored.to_messages();

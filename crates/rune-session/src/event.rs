@@ -17,7 +17,7 @@ use rune_core::config::Effort;
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::id::EventSeq;
 use serde::{Deserialize, Serialize};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 
 /// Schema version written by this build.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -37,6 +37,10 @@ pub const MAX_LOG_BYTES: u64 = 256 * 1024 * 1024;
 /// Bounded because the offending line can be as large as a frame, and an error
 /// message is not a place to copy megabytes of input.
 const EXCERPT_BYTES: usize = 64;
+
+/// How much of the end of a log is read first to find its last frame, which is
+/// a small one at the end of a turn.
+const LAST_FRAME_WINDOW: u64 = 4 * 1024;
 
 /// One recorded event.
 ///
@@ -551,6 +555,19 @@ impl LogRead {
     }
 }
 
+#[cfg(debug_assertions)]
+std::thread_local! {
+    static LOGS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many logs this thread has read whole, in a debug build. Reading one more
+/// often than needed is seen by nobody until the log is large, so tests count.
+#[cfg(debug_assertions)]
+#[must_use]
+pub fn logs_read() -> usize {
+    LOGS_READ.with(std::cell::Cell::get)
+}
+
 /// Reads a log, rejecting a defect that is not a torn tail.
 ///
 /// A missing file reads as an empty log. A file with a gap, a rejected frame,
@@ -558,6 +575,38 @@ impl LogRead {
 /// invariant.
 pub fn read_log(path: &Utf8Path) -> Result<LogRead> {
     read_log_limited(path, MAX_LOG_BYTES)
+}
+
+/// Tells when the last whole frame of a log was written, in milliseconds since
+/// the epoch, from the end of the file alone.
+///
+/// This is what orders sessions, and reading each of them whole to learn it
+/// takes longer the more there are. `None` when the end holds no frame.
+#[must_use]
+pub fn last_written(path: &Utf8Path) -> Option<u64> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let size = file.metadata().ok()?.len();
+    let mut window = LAST_FRAME_WINDOW;
+    loop {
+        let start = size.saturating_sub(window);
+        file.seek(SeekFrom::Start(start)).ok()?;
+        let mut bytes = vec![0; usize::try_from(size.saturating_sub(start)).ok()?];
+        file.read_exact(&mut bytes).ok()?;
+        // What follows the last line end is a frame cut short; the line before
+        // the first one may have begun before the window.
+        let mut lines = bytes.rsplit(|byte| *byte == b'\n').skip(1).peekable();
+        while let Some(line) = lines.next() {
+            if (start == 0 || lines.peek().is_some())
+                && let Ok(frame) = decode_line(line)
+            {
+                return Some(frame.timestamp_ms);
+            }
+        }
+        if start == 0 {
+            return None;
+        }
+        window = window.saturating_mul(8);
+    }
 }
 
 /// Reads a log with an explicit file size bound, even if it grows during reading.
@@ -610,6 +659,8 @@ fn read_log_bytes(path: &Utf8Path, limit: u64) -> Result<Option<Vec<u8>>> {
         return Err(size_error("event_log", meta.len(), limit).with_invariant("log_size"));
     }
     let file = std::fs::File::open(path)?;
+    #[cfg(debug_assertions)]
+    LOGS_READ.with(|count| count.set(count.get().saturating_add(1)));
     Ok(Some(read_log_bytes_capped(file, limit)?))
 }
 
@@ -1183,6 +1234,37 @@ mod tests {
             read.truncated_at,
             Some(u64::try_from(complete.len()).expect("offset"))
         );
+    }
+
+    #[test]
+    fn the_time_of_the_last_frame_is_read_from_the_end() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = log_path(&dir);
+        assert_eq!(last_written(&path), None);
+        write_log(&path, "");
+        assert_eq!(last_written(&path), None);
+
+        let mut large = frame(
+            2,
+            SessionEvent::UserMessage {
+                text: "x".repeat(200_000),
+            },
+        );
+        large.timestamp_ms = 222;
+        let mut small = message(3);
+        small.timestamp_ms = 333;
+        // Nothing before the last frame is looked at, so it need not be sound.
+        let front = "not a frame\n".repeat(10_000);
+        for (last, written) in [(&large, 222), (&small, 333)] {
+            let whole = format!("{front}{}", body(std::slice::from_ref(last)));
+            write_log(&path, &whole);
+            assert_eq!(last_written(&path), Some(written));
+            // A frame cut short at the end does not count.
+            write_log(&path, &format!("{whole}{{\"schema\":1,\"se"));
+            assert_eq!(last_written(&path), Some(written));
+        }
+        write_log(&path, &body(std::slice::from_ref(&small)));
+        assert_eq!(last_written(&path), Some(333));
     }
 
     #[test]

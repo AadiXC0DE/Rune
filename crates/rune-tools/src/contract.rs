@@ -244,6 +244,16 @@ impl ToolOutput {
     }
 }
 
+/// Told what a running call says of its progress, one short line at a time.
+#[derive(Clone)]
+pub struct OnProgress(pub Arc<dyn Fn(&str) + Send + Sync>);
+
+impl std::fmt::Debug for OnProgress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OnProgress")
+    }
+}
+
 /// What a tool may do while executing.
 ///
 /// Carries the resolved decision rather than the rules, so a tool cannot
@@ -316,6 +326,9 @@ pub struct ExecutionContext {
     pub accepts_images: bool,
     /// The newest output lines of a running command, for a host to show.
     pub live_tail: Option<Arc<std::sync::Mutex<Vec<String>>>>,
+    /// Told what a call to another program says of its progress, for a host that
+    /// passes it on.
+    pub on_progress: Option<OnProgress>,
 }
 
 impl ExecutionContext {
@@ -346,6 +359,7 @@ impl ExecutionContext {
             check_edits: false,
             accepts_images: false,
             live_tail: None,
+            on_progress: None,
         }
     }
 
@@ -354,6 +368,28 @@ impl ExecutionContext {
     pub fn with_live_tail(mut self, tail: Arc<std::sync::Mutex<Vec<String>>>) -> Self {
         self.live_tail = Some(tail);
         self
+    }
+
+    /// Has `told` hear what a running call says of its progress.
+    #[must_use]
+    pub fn telling(&self, told: impl Fn(&str) + Send + Sync + 'static) -> Self {
+        Self {
+            on_progress: Some(OnProgress(Arc::new(told))),
+            ..self.fork()
+        }
+    }
+
+    /// Shows a line about a running call to whoever watches it. It is not part
+    /// of the result, so the model does not see it.
+    pub fn progress(&self, line: &str) {
+        if let Some(tail) = &self.live_tail
+            && let Ok(mut tail) = tail.lock()
+        {
+            *tail = vec![line.to_owned()];
+        }
+        if let Some(OnProgress(told)) = &self.on_progress {
+            told(line);
+        }
     }
 
     /// Sets whether the model can see an image a tool attaches.
@@ -561,6 +597,7 @@ impl ExecutionContext {
             check_edits: self.check_edits,
             accepts_images: self.accepts_images,
             live_tail: self.live_tail.clone(),
+            on_progress: self.on_progress.clone(),
         }
     }
 

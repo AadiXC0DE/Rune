@@ -5,7 +5,7 @@ The complete description of Rune's commands, configuration and behaviour. The
 every command and flag.
 
 The published x86_64 Linux binary (`x86_64-unknown-linux-musl`), static and
-stripped, measured 7.05 MiB. Every published binary is held to an 8 MiB ceiling.
+stripped, measured 7.79 MiB. Every published binary is held to an 8 MiB ceiling.
 The build also enforces startup work budgets based on baseline-subtracted
 minimum-of-31 measurements, and a 6 KiB ceiling on the assembled per-turn prompt.
 
@@ -17,7 +17,7 @@ Contents:
 
 - [What Rune is for](#what-rune-is-for) and [installing it](#install)
 - [Connecting a provider](#connecting-a-provider): [ChatGPT](#continue-with-chatgpt),
-  [models](#models), [local servers](#the-window-a-local-server-loaded),
+  [work and private accounts](#several-accounts-at-one-provider), [models](#models), [local servers](#the-window-a-local-server-loaded),
   [a server on your network](#a-server-elsewhere-on-your-network),
   [the providers](#providers)
 - [Using it](#use): [writing a prompt](#writing-a-prompt),
@@ -383,11 +383,66 @@ that on your own computer, leave it running and open the address there.
   shows the account. `rune auth logout chatgpt` ends the sign-in at OpenAI and removes it
   here. It says so when OpenAI could not be told; Rune can then be disconnected in
   ChatGPT's settings.
-- One account at a time. Signing in as somebody else is refused, so that a wrong click
-  in the browser changes nothing; `rune connect chatgpt --new-account` replaces the
-  account.
+- Signing in as somebody else is refused, so that a wrong click in the browser changes
+  nothing. `rune connect chatgpt --new-account` replaces the account, and
+  `rune connect chatgpt --as work` keeps [another one](#several-accounts-at-one-provider)
+  beside it.
 - `rune connect chatgpt --json`, `rune ask`, `rune doctor` and editors use the stored
   sign-in and never open a browser. An editor's login command does.
+
+### Several accounts at one provider
+
+A second key at the same provider, such as the one from work, gets a name of its own:
+
+```sh
+rune connect anthropic                  # your own key
+rune connect anthropic --as work        # the one from work
+rune connect chatgpt --as work          # a second ChatGPT plan, signed in to in the browser
+rune ask --provider anthropic@work "Hi" # one run on it
+```
+
+The account is called `anthropic@work` from then on, wherever a provider is named:
+`--provider`, `RUNE_PROVIDER`, `/connect`, `/model anthropic@work::<model>`, `child_model`,
+an editor's model list, `rune auth logout anthropic@work`, `rune doctor --provider`, the
+Node binding's `provider` and the `args` of the Python one. The C API and the Rust SDK
+are given a key by the program that uses them, so there two accounts are two agents.
+A name has up to 32 letters, digits, `-`, `_` and `.`. Providers with an API key and
+`chatgpt` can have accounts; for another server give the server a name instead.
+
+- It has its own key, address and last model. Everything else is that of the provider: the
+  protocol, prices, default and helper models, context windows and prompt caching.
+  `[providers.anthropic]` holds for all accounts there; `[providers."anthropic@work"]` comes
+  first for that one. Two things are never shared: an address allowed over plain HTTP, and
+  headers that say who is asking, such as `OpenAI-Organization`.
+- An exported key, such as `ANTHROPIC_API_KEY`, is that of the account without a name.
+  `rune connect anthropic --as work --key-env WORK_KEY` reads the other one from a variable.
+- `/model` lists the accounts beside each other, and the status row shows `@work` after the
+  model. Rune never changes the account by itself, not at a limit either: there the other
+  one is in the list like any provider. A model that only the other account lists is not a
+  reason to go there.
+- A saved session goes on with the account it was with, wherever new ones start. With
+  `RUNE_BASE_URL` or `RUNE_API_KEY_ENV` set it would go elsewhere: `rune ask --resume` then
+  stops and names `--provider`, and a session at the keyboard says it. When the account
+  is not connected any more, `rune ask --resume` stops before anything is sent and names
+  `--provider`; a session at the keyboard or in an editor says it and goes on with the one
+  in use. Reasoning that OpenAI or Google encrypted for one account is not sent with the
+  key of another.
+- `/cost` names the account beside the model, and `rune usage` has the requests, tokens and
+  cost of each under `By account`, in JSON `by_account`.
+
+A project can say which one it is worked on with, in its `.rune.toml`:
+
+```toml
+account = "anthropic@work"
+```
+
+It is a wish and no more: the name of a connection, never a key or an address. In a
+terminal Rune asks you once for each project and account, and remembers a no as well as a
+yes. Elsewhere it goes on with your usual provider and says so in one line, until you
+agreed with `rune projects approve`; `rune projects reset` forgets the answer. Where you
+have no connection of that name, it is one line too. `--provider` comes before the
+project's wish. A model you choose in such a session is saved for that account, and new
+sessions in other folders start where they did.
 
 ### Models
 
@@ -420,8 +475,9 @@ all of them:
 - The last row adds a provider.
 
 `/model ID` does the same without the list, and moves to another connected provider when
-only that one is known to serve the id. The addresses, last models and last listings are kept in
-`connections.json` in the state directory, without keys.
+only that one is known to serve the id. `/model provider::model` says which one. The
+addresses, last models and last listings are kept in `connections.json` in the state
+directory, without keys.
 
 `rune auth` shows the provider in use, its address and where its key comes from, and under
 it every other connection. `rune auth logout` removes the stored key of the provider in
@@ -664,8 +720,9 @@ appear as notices (warnings on standard error in `rune ask`), between turns when
 server fails later; a required server
 failure prevents the session or run from starting.
 Startup and calls use the configured MCP timeouts. Escape or Ctrl-C stops a pending
-call: a stdio server is ended and starts again with the next call, and a remote one is
-told that the answer is no longer wanted. Exiting the session terminates its server
+call, and the server is told so (`notifications/cancelled`): a stdio server is then ended,
+so that nothing goes on, and starts again with the next call, and a remote one is no
+longer waited for. Exiting the session terminates its server
 process groups with a bounded termination grace. HTTP servers are skipped with
 `--offline`, including
 loopback endpoints, before resolving credentials or connecting. SSE servers are
@@ -676,6 +733,33 @@ image in a result (PNG, JPEG, GIF or WebP, up to 5 MiB) is attached when the mod
 accepts images, in terminal sessions and `rune ask`; other images, audio and binary
 resources are named as left out. Text resources, resource links and structured
 results reach the model as text.
+
+A server that reports progress has its last report shown under the row of the running
+call, such as `3 of 10: Reading pages`, in an editor as an update of the tool call and in
+`rune ask --jsonl` as a `tool_progress` record. What is shown is the server's own text: one
+line of at most 160 characters without control characters, a new one at most four times a
+second. The model is not given it.
+
+A call may stay silent for `mcp_operation_timeout_ms` (60 seconds). Each report of progress
+starts that wait anew, because the server is at work, and `mcp_call_limit_ms` (one hour)
+bounds the whole call, because a broken server can report for ever. An operation timeout
+longer than that limit still holds. Both are entries under `[limits]`. A call that is given
+up is cancelled at the server too.
+
+A tool whose server runs it as a job, a *task* of protocol revision 2025-11-25, is asked
+for as one. Rune looks at the job after a second at most, then at the interval the server
+asks for, but no more often than twice a second and no less than once a minute, shows what
+the server says of it, and returns the job's result as the result of the call, within
+`mcp_call_limit_ms`. Other calls to the same server run in between. Escape, or the limit,
+ends the job at the server, which stays connected; a stdio server that cannot end a job is
+ended itself. When a stdio server stops, or a remote one does not answer for
+`mcp_operation_timeout_ms` or no longer knows the job, the call fails and says that the job
+is lost; it is not started again. A job that needs an answer Rune cannot give, such as a
+form to fill in, is ended and said to. A job belongs to the call that started it: when Rune
+itself is killed the job is left to the server, which drops it after `mcp_call_limit_ms` at
+the latest if it honors that, and a session opened again does not take it up. The model is
+told there that the call was interrupted. The extension that has replaced these jobs in
+revision 2026-07-28 is not supported, as that revision is not.
 
 A line a stdio server prints on its standard output that is not a protocol
 message, such as a start banner or a log line, is skipped; `/mcp` and
@@ -847,7 +931,9 @@ a whole number of tokens from 1,000 to 100,000,000.
 `context_window` must be greater than zero. A zero value is ignored with an
 `invalid_field` diagnostic naming `models.<provider>.context_window`; the session
 uses the endpoint's reported capacity or the default 128000-token window.
-Changing `RUNE_PROVIDER` selects the new provider's entry in `models`, falling
+Changing `RUNE_PROVIDER` leaves the `base_url` and `api_key_env` of the provider the file
+names behind, and takes those the new one was connected with, or `RUNE_BASE_URL` and
+`RUNE_API_KEY_ENV`. It selects the new provider's entry in `models`, falling
 back to `models.default`, together with that entry's declared window. If neither
 entry exists, no model is selected and the previous model's window is discarded.
 Setting `RUNE_MODEL` to a different identifier discards the configured model's
@@ -1360,7 +1446,7 @@ with the keys.
 | `/retry` | send the last failed or interrupted message again |
 | `/undo [preview\|confirm]`, `/redo [confirm]` | take back the files of the last turn that changed some, or put them back; `confirm` goes ahead although files changed outside the session |
 | `/rewind [<n> [conversation\|files\|both]]` | go back to before a message |
-| `/diff [path]` | show what this session changed |
+| `/diff [path]` | read what this session changed and comment on it, see [below](#reading-what-changed) |
 | `/new`, `/fork`, `/resume [id]`, `/rename <title>` | start, branch, open or name a session |
 | `/tree`, `/history [here\|session-id\|clear]` | the turns of this session; recorded prompts |
 | `/compact [preview]`, `/context` | summarize older turns, which Escape stops as it stops a turn; show what fills the context window |
@@ -1390,6 +1476,32 @@ action each belongs to. Those used most:
 | Alt-T | change how much of the model's reasoning is shown |
 | Ctrl-V, Alt-V | attach the image on the clipboard; Windows Terminal keeps Ctrl-V for itself |
 | Ctrl-C | clear the prompt; when it is empty stop the turn, or leave on a second press |
+
+### Reading what changed
+
+`/diff` opens every file the session changed, commands included, in the order they are
+worth reading: what runs or sets up tools, dependencies, stored data and interfaces, files
+that lost tests or skip more of them, then the code, tests and text. What a program wrote,
+such as a lock file, comes last and closed. `/diff src` keeps to one folder. A file only you
+changed is not in it, and what you undid is not either. A file the session changed is shown
+as it is now, with your own changes in it.
+
+| Key | What it does |
+| --- | --- |
+| `c` | comment on the line you are on, or on the file when you are on its name; an empty comment removes it |
+| Enter, `e` | close a file you have read and go to the next, or open it again; `E` for all of them |
+| Tab, Shift-Tab | next or previous file |
+| `n`, `N` | next or previous change, or match of a search |
+| `/` | search the names and lines on the screen |
+| `v` | everything in your pager |
+| `q` | leave; your comments are in the prompt, each with its file, line and the line itself, for you to change and send |
+
+A file you closed stays closed the next time, until it changes again, and then it says so.
+Files that git ignores are listed only when a file tool changed them. Without a git
+repository, or with `checkpoints = false`, only what the file tools changed is known. The
+review says so above the list, as it does when a snapshot came late or is still being
+written, or when more than 1,000 files changed. With `--accessible` or without keys the same changes are
+printed in the same order.
 
 To change a key, name its action in `keys.toml` in the configuration directory, with one
 key or a list. An action named there loses its usual keys:
@@ -1715,6 +1827,7 @@ not report is `null`.
 | `reasoning` | `step`, `text` (cut to 256 KiB), `truncated` |
 | `step_finish` | `step`, `finish`, `usage` (`input_tokens`, `cached_tokens`, `cache_write_tokens`, `output_tokens`, `reasoning_tokens`), `cost_usd` (when the cost is reported or prices are known), `ts` |
 | `tool_call` | `step`, `id`, `name`, `arguments` (parsed JSON, or the raw string), `ts` |
+| `tool_progress` | `step`, `id` of the call, `text`: what an MCP server says of a call while it runs, `ts` |
 | `tool_result` | `step`, `id`, `ok`, `executed` (false for a refused or repeated call), `elapsed_ms`, `bytes`, `preview` (first 2 KiB), `ts` |
 | `retry` | `step`, `attempt`, `wait_ms`, `retry_at` (when the next attempt is sent), `kind` (such as `rate_limited`), `ts` |
 | `limit_wait` | `step`, `wait_ms`, `until` (when the run goes on), `ts`: the run waits for a limit to reset, as `--wait-for-limit` allows |
@@ -1725,6 +1838,9 @@ not report is `null`.
 | `plan_updated` | `update` |
 | `final` | `result`, with the same fields as `--json`, including failures and saved session IDs |
 
+Skip a record whose `type` you do not know: new ones are added without a new `schema`.
+A record has at most 1 MiB. When a long answer would make `final` larger, the text is left
+out of `narration`, and then `output` is empty; `final_output` has the answer.
 A step's `step_finish` comes after its text and before its tool calls. Each
 `tool_call` comes before its `tool_result`; independent reads in one reply run
 together, so several `tool_call` records can come before their results, which
@@ -1894,7 +2010,8 @@ used. A record covers the requests of one turn to one model. An incomplete
 ledger tail is omitted with a warning
 on stderr; other ledger corruption fails before writing any records. Export
 does not rewrite or lock the ledger. `rune usage --json` remains a summary: `by_helper`,
-`by_model`, and `by_provider` with the models of each.
+`by_model`, and `by_provider` with the models of each. With
+[named accounts](#several-accounts-at-one-provider), `by_account` has the sum of each.
 
 `rune session fork <last|id> --at <seq>` creates an independent saved branch
 through the selected event, inclusive. Use sequence positions from `session
@@ -2440,7 +2557,7 @@ Set `RUNE_CONFIG` to use a different user configuration file. Workspace edits
 and provider selections read and write that file. An empty or unset value uses
 the default path.
 
-A project file may hold `context`, `limits`, `max_agent_steps`, `max_tool_result_bytes`,
+A project file may hold `account`, `context`, `limits`, `max_agent_steps`, `max_tool_result_bytes`,
 `permission`, `provider_order`, `provider_strict` and, for information only,
 `network_hosts`. A user setting placed
 there is ignored and reported rather than applied, because a repository can be
@@ -2954,6 +3071,7 @@ what is waiting, and `rune projects approve` approves:
 | hooks | `.rune/hooks.toml` | not run |
 | `allow` rules | `.rune.toml` | not applied; `deny` and `ask` rules hold at once |
 | agent profiles that ask for `full-access` | `.rune/agents/*.md` | refused |
+| `account`, [one of your connections](#several-accounts-at-one-provider) | `.rune.toml` | your usual one is used |
 
 Hooks and `allow` rules are listed and asked about one after the other; without a
 terminal, or with `--json`, they are approved only with `--yes`. An approval covers what
@@ -3521,7 +3639,9 @@ an HTTP MCP server works this way. Their tools are advertised as
 `mcp_<server>_<tool>` and use the session's normal permission checks.
 Connections belong to that session; clients supply them again when loading or
 resuming. Startup failures fail the request, and startup and calls use the
-configured MCP timeouts.
+configured MCP timeouts. What a server says of a call while it runs comes as a
+`tool_call_update` with the status `in_progress` and the line as its content, which the
+result then replaces.
 
 The answer to `session/prompt` has a `usage` with the tokens of that turn:
 `totalTokens`, `inputTokens`, `outputTokens`, and where the provider counts them

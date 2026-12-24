@@ -27,6 +27,9 @@ impl SessionHost {
     pub(super) fn follow_session(&self, paths: &Paths, id: &SessionId, same_files: bool) {
         self.set_session_id(id.as_str());
         self.review.begin_conversation();
+        // What the session left behind changed is not this one's.
+        lock_value(&self.undo.before).clear();
+        lock_value(&self.undo.closed).clear();
         if let Some(checkpoints) = &self.undo.checkpoints {
             checkpoints.follow_log(paths, id, same_files);
             // Its turns are counted anew, so the next one is waited for again.
@@ -35,7 +38,6 @@ impl SessionHost {
                 .store(0, std::sync::atomic::Ordering::SeqCst);
             return;
         }
-        // What the session left behind changed is no longer this one's to undo.
         let loaded = lock_value(&self.undo.preimage_dir)
             .as_mut()
             .map(|dir| {
@@ -185,15 +187,17 @@ impl Conversation<'_> {
     }
 
     /// `/resume`: goes over to another session, picked from a list when none is
-    /// named.
+    /// named. Returns what [`crate::accounts::back_to`] says of the account that
+    /// one was with.
     pub(super) fn resume(
         &mut self,
         requested: Option<String>,
         sink: &mut LockedSink,
         keys: &mut Keys<'_>,
         note: &mut dyn FnMut(String),
-    ) -> Result<()> {
+    ) -> Result<Option<std::result::Result<String, String>>> {
         let (host, config, recorder) = (self.host, self.config, self.recorder);
+        let mut back = None;
         let chosen = match requested {
             Some(id) => Some(id),
             None if !keys.reader.is_active() => {
@@ -249,6 +253,12 @@ impl Conversation<'_> {
             Some(id) => match open_saved(&config.paths, &id) {
                 Err(err) => note(err),
                 Ok((key, loaded, resumed, state)) => {
+                    // Before it is saved as one of the connection in use.
+                    back = crate::accounts::back_to(
+                        &host.permission_settings,
+                        &config.paths,
+                        &state.id,
+                    );
                     let (past, results) = adopt_session(
                         host,
                         recorder,
@@ -283,7 +293,7 @@ impl Conversation<'_> {
                 }
             },
         }
-        Ok(())
+        Ok(back)
     }
 }
 
@@ -415,9 +425,7 @@ pub(super) fn open_saved(
     if !paths.session_dir(&id).exists() {
         return Err(unknown());
     }
-    let (recorder, history) = session_log::load(paths, &id)
-        .map_err(|err| format!("could not resume: {}", error_note(&err)))?;
-    let state = session_log::inspect(paths, &id)
+    let (recorder, history, state) = session_log::load(paths, &id)
         .map_err(|err| format!("could not resume: {}", error_note(&err)))?;
     Ok((id, recorder, history, state))
 }

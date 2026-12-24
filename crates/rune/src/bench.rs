@@ -691,7 +691,7 @@ pub struct Summary {
 #[must_use]
 pub fn summarize(runs: &[Run]) -> Summary {
     let mut seconds: Vec<f64> = runs.iter().map(|run| run.seconds).collect();
-    seconds.sort_by(f64::total_cmp);
+    rune_core::sort::by(&mut seconds, f64::total_cmp);
     let median_seconds = match seconds.len() {
         0 => 0.0,
         count if count % 2 == 1 => seconds[count / 2],

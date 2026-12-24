@@ -15,12 +15,13 @@ use rune_core::id::SessionId;
 use rune_core::paths::Paths;
 pub use rune_session::conversation::{INTERRUPTED_CALL, journal_event};
 use rune_session::conversation::{history_from_events, usage_event};
-use rune_session::event::SessionEvent;
+use rune_session::event::{SessionEvent, last_written};
 use rune_session::live::{Glance, Status, look};
 use rune_session::store::{SessionState, SessionStore, load_read_only};
 use rune_session::tree::{Node, Tree};
 
-/// Most sessions listed in one command.
+/// Most sessions in a list that comes without pages, such as that of `/resume`,
+/// not counting those under way.
 pub const LIST_LIMIT: usize = 50;
 
 /// Longest derived title, in characters.
@@ -293,12 +294,17 @@ impl Recorder {
 
     /// Opens an existing session, preparing to append to it.
     pub fn open(paths: &Paths, id: &SessionId) -> Result<Self> {
-        let store = SessionStore::open(&paths.session_dir(id))?;
+        let (store, state) = SessionStore::open_and_read(&paths.session_dir(id))?;
+        Ok(Self::on(store, &state))
+    }
+
+    /// A recorder that goes on with an opened session, given what its log holds.
+    fn on(store: SessionStore, state: &SessionState) -> Self {
         let turn = store.turns();
         let mut objective = None;
         let mut objective_budget = None;
         let mut objective_tokens = 0_u64;
-        for frame in &store.read()?.events {
+        for frame in &state.events {
             match &frame.event {
                 SessionEvent::ObjectiveSet { objective: text } => {
                     objective = Some(text.clone());
@@ -319,7 +325,7 @@ impl Recorder {
                 _ => {}
             }
         }
-        Ok(Self {
+        Self {
             store,
             objective,
             objective_budget,
@@ -330,7 +336,7 @@ impl Recorder {
             journal_error: None,
             metadata_warning: std::cell::RefCell::new(None),
             resumed_context: (0, None),
-        })
+        }
     }
 
     /// Returns the initial context estimate and its source for a resumed log.
@@ -481,6 +487,10 @@ impl Recorder {
     }
 
     /// Journals visible text in bounded frames before the terminal draws it.
+    ///
+    /// It is in the log when the process dies. It is not waited for until the
+    /// disk has it: a model sends a hundred of these a second, each wait takes
+    /// milliseconds, and the message that ends the answer waits for them all.
     pub fn assistant_delta(&self, text: &str) -> Result<()> {
         // Bound encoded frames even when a provider sends a very large delta.
         // JSON escaping can expand each byte by at most six times.
@@ -494,10 +504,10 @@ impl Recorder {
             while !remaining.is_char_boundary(end) {
                 end = end.saturating_sub(1);
             }
-            self.append(SessionEvent::AssistantDelta {
+            self.store.append_unsynced([SessionEvent::AssistantDelta {
                 turn: self.turn,
                 text: remaining[..end].to_owned(),
-            })?;
+            }])?;
             remaining = &remaining[end..];
         }
         Ok(())
@@ -811,7 +821,9 @@ pub fn page(
     limit: usize,
     cursor: Option<&str>,
 ) -> Result<Page> {
-    let mut rows = list_scoped(paths, scope);
+    // Rows after a cursor need the ones before it, to find it among them.
+    let most = cursor.map_or(limit.clamp(1, MAX_PAGE), |_| usize::MAX);
+    let mut rows = list_matching(paths, scope, None, Wanted::Newest(most));
     crate::overview::waiting_first(&mut rows);
     paginate(rows, limit, cursor)
 }
@@ -819,7 +831,7 @@ pub fn page(
 /// Searches titles and recorded messages by a case-insensitive literal fragment.
 ///
 /// Workspace and child-session exclusions are the same as for an ordinary
-/// listing. Matching precedes the listing cap and pagination.
+/// listing. Matching precedes pagination.
 pub fn search_page(
     paths: &Paths,
     scope: Option<&Utf8Path>,
@@ -832,11 +844,8 @@ pub fn search_page(
             .with_hint("pass a title or user-message fragment"));
     }
     let query = query.to_lowercase();
-    paginate(
-        list_matching(paths, scope, Some(&query), false),
-        limit,
-        cursor,
-    )
+    let found = list_matching(paths, scope, Some(&query), Wanted::Newest(usize::MAX));
+    paginate(found, limit, cursor)
 }
 
 fn paginate(all: Vec<Summary>, limit: usize, cursor: Option<&str>) -> Result<Page> {
@@ -874,31 +883,62 @@ fn paginate(all: Vec<Summary>, limit: usize, cursor: Option<&str>) -> Result<Pag
 /// A session that recorded no workspace is excluded from a scoped listing rather
 /// than assumed to belong to it, because guessing would attribute a session to a
 /// repository it may never have touched.
+///
+/// The [`LIST_LIMIT`] used last are listed, and every one that is under way.
 pub fn list_scoped(paths: &Paths, scope: Option<&Utf8Path>) -> Vec<Summary> {
-    list_matching(paths, scope, None, false)
+    list_matching(paths, scope, None, Wanted::Newest(LIST_LIMIT))
 }
 
 /// Every stored session, those nothing was said in too, for what removes them.
 pub fn list_all(paths: &Paths) -> Vec<Summary> {
-    list_matching(paths, None, None, true)
+    list_matching(paths, None, None, Wanted::Every)
 }
 
+/// Which sessions a listing is about.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wanted {
+    /// The ones used last, so many of them at rest, and all that are under way.
+    Newest(usize),
+    /// Every one, those nothing was said in too.
+    Every,
+}
+
+/// Lists sessions, newest first.
+///
+/// Logs are read in the order they were last written, which the end of each
+/// tells, and only until there are enough. A long history costs little then.
 fn list_matching(
     paths: &Paths,
     scope: Option<&Utf8Path>,
     query: Option<&str>,
-    unused: bool,
+    which: Wanted,
 ) -> Vec<Summary> {
     let wanted = scope.map(rune_policy::trust::canonical_workspace);
     let Ok(entries) = std::fs::read_dir(paths.sessions_dir()) else {
         return Vec::new();
     };
 
+    let mut dirs: Vec<(Option<u64>, Utf8PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| Utf8PathBuf::from_path_buf(entry.path()).ok())
+        .map(|dir| (None, dir))
+        .collect();
+    if which != Wanted::Every {
+        for (written, dir) in &mut dirs {
+            *written = last_written(&dir.join(rune_session::EVENTS_FILE));
+        }
+        rune_core::sort::by_key(&mut dirs, |(written, _)| std::cmp::Reverse(*written));
+    }
+
     let mut out = Vec::new();
-    for entry in entries.flatten() {
-        let Ok(dir) = Utf8PathBuf::from_path_buf(entry.path()) else {
+    let mut at_rest = 0_usize;
+    for (_, dir) in dirs {
+        // One that is under way is listed, however many were used after it. The
+        // small records tell whether a process has it open.
+        let enough = matches!(which, Wanted::Newest(most) if at_rest >= most);
+        if enough && !Glance::at(&dir).open {
             continue;
-        };
+        }
         let Ok((state, glance, status)) = look(&dir) else {
             continue;
         };
@@ -913,7 +953,7 @@ fn list_matching(
         if state.parent.is_some() {
             continue;
         }
-        if !unused && !state.has_message() && !status.state.is_live() {
+        if which != Wanted::Every && !state.has_message() && !status.state.is_live() {
             continue;
         }
         if let Some(query) = query
@@ -928,18 +968,17 @@ fn list_matching(
         {
             continue;
         }
+        let live = status.state.is_live();
+        if enough && !live {
+            continue;
+        }
+        at_rest = at_rest.saturating_add(usize::from(!live));
         out.push(summarize(&state, dir, glance, status));
     }
 
     // An unreadable or absent timestamp sorts last rather than first, so a
     // damaged session never displaces a usable one.
     rune_core::sort::by_key(&mut out, |row| std::cmp::Reverse(row.updated_at_ms));
-    // One that is under way stays, however many were used after it.
-    let mut at_rest = 0_usize;
-    out.retain(|row| {
-        at_rest = at_rest.saturating_add(usize::from(!row.status.state.is_live()));
-        row.status.state.is_live() || at_rest <= LIST_LIMIT
-    });
     out
 }
 
@@ -1095,8 +1134,26 @@ pub fn render_tree(tree: &Tree, state: &SessionState) -> String {
     // Nodes are visited by walking from each root through its children, which
     // is the only order the tree guarantees.
     let _ = writeln!(out, "\nturn  branch     role       preview");
-    for root in roots(tree) {
-        walk(tree, root, 0, &mut out);
+    // A turn stands right under the one it follows, and one step in when that
+    // one was followed by another before. A conversation can be thousands of
+    // turns long, so neither the rows nor the stack may grow with its length.
+    let mut next: Vec<(u64, usize)> = roots(tree).into_iter().rev().map(|seq| (seq, 0)).collect();
+    while let Some((seq, depth)) = next.pop() {
+        let Some(node) = tree.node(seq) else {
+            continue;
+        };
+        let _ = writeln!(
+            out,
+            "{}{:>4}  {:<10} {:<10} {}",
+            "  ".repeat(depth),
+            node.seq,
+            node.branch,
+            role_name(node.role),
+            node.preview
+        );
+        for (at, child) in tree.children(seq).into_iter().enumerate().rev() {
+            next.push((child, depth.saturating_add(usize::from(at > 0))));
+        }
     }
     out.trim_end().to_owned()
 }
@@ -1116,25 +1173,6 @@ fn roots(tree: &Tree) -> Vec<u64> {
         out.push(1);
     }
     out
-}
-
-/// Walks one path, indenting by depth.
-fn walk(tree: &Tree, seq: u64, depth: usize, out: &mut String) {
-    let Some(node) = tree.node(seq) else {
-        return;
-    };
-    let indent = "  ".repeat(depth);
-    let _ = writeln!(
-        out,
-        "{indent}{:>4}  {:<10} {:<10} {}",
-        node.seq,
-        node.branch,
-        role_name(node.role),
-        node.preview
-    );
-    for child in tree.children(seq) {
-        walk(tree, child, depth.saturating_add(1), out);
-    }
 }
 
 /// Names a role for display.
@@ -1166,48 +1204,70 @@ pub fn detail_json(state: &SessionState) -> serde_json::Value {
 
 /// Reads one session's state.
 pub fn inspect(paths: &Paths, id: &SessionId) -> Result<SessionState> {
+    load_read_only(&existing_dir(paths, id)?)
+}
+
+/// The directory of a session that is stored.
+fn existing_dir(paths: &Paths, id: &SessionId) -> Result<Utf8PathBuf> {
     let dir = paths.session_dir(id);
-    if !dir.exists() {
-        return Err(
-            RuneError::new(ErrorCode::NotFound, format!("no session `{id}` was found"))
-                .with_hint("run `rune sessions` to see what is stored"),
-        );
+    if dir.exists() {
+        return Ok(dir);
     }
-    load_read_only(&dir)
+    Err(
+        RuneError::new(ErrorCode::NotFound, format!("no session `{id}` was found"))
+            .with_hint("run `rune sessions` to see what is stored"),
+    )
 }
 
 /// Returns the most recent session in a workspace that the user said something
 /// in, when there is one.
 pub fn latest_in(paths: &Paths, workspace: &Utf8Path) -> Option<Summary> {
-    list_scoped(paths, Some(workspace))
+    // Nearly always it is the first one, and the others need not be read.
+    let first = list_matching(paths, Some(workspace), None, Wanted::Newest(1));
+    first
         .into_iter()
-        .find(|row| row.first_prompt.is_some())
+        .next()
+        .filter(|row| row.first_prompt.is_some())
+        .or_else(|| {
+            let rows = list_scoped(paths, Some(workspace));
+            rows.into_iter().find(|row| row.first_prompt.is_some())
+        })
 }
 
-/// Reads a stored session into a conversation.
+/// Opens a session that is to go on, with what its log holds. The log is read
+/// once, and whoever needs something from it takes it from there.
 ///
-/// A child session is refused: it ran with its parent's authority, and resuming
-/// it on its own would run it with whatever authority this process has.
-pub fn load(paths: &Paths, id: &SessionId) -> Result<(Recorder, History)> {
-    let dir = paths.session_dir(id);
-    if !dir.exists() {
-        return Err(
-            RuneError::new(ErrorCode::NotFound, format!("no session `{id}` was found"))
-                .with_hint("list sessions to see what is stored"),
-        );
-    }
-
-    let state = load_read_only(&dir)?;
-    if let Some(parent) = &state.parent {
-        return Err(RuneError::new(
+/// A child session is refused: it ran with its parent's authority, and going on
+/// with it would run it with whatever authority this process has.
+pub fn open_to_go_on(paths: &Paths, id: &SessionId) -> Result<(SessionStore, SessionState)> {
+    let dir = existing_dir(paths, id)?;
+    let refusal = |state: &SessionState| {
+        let parent = state.parent.as_ref()?;
+        let error = RuneError::new(
             ErrorCode::Unsupported,
             format!("session `{id}` is a child of `{parent}` and cannot be resumed"),
-        )
-        .with_hint("resume the session that created it"));
+        );
+        Some(error.with_hint("resume the session that created it"))
+    };
+    match SessionStore::open_and_read(&dir) {
+        Ok((store, state)) => match refusal(&state) {
+            Some(refused) => Err(refused),
+            None => Ok((store, state)),
+        },
+        // One that runs is held by its parent, but that is not why it is refused.
+        Err(err) => Err(load_read_only(&dir)
+            .ok()
+            .and_then(|state| refusal(&state))
+            .unwrap_or(err)),
     }
+}
+
+/// Reads a stored session into a conversation, with what its log holds.
+pub fn load(paths: &Paths, id: &SessionId) -> Result<(Recorder, History, SessionState)> {
+    let (store, state) = open_to_go_on(paths, id)?;
     let mut history = history_from(&state);
-    history.name_answers(&rune_session::origin::of_unnamed(&dir));
-    let mut recorder = Recorder::open(paths, id)?;
+    history.name_answers(&rune_session::origin::of_unnamed(store.dir()));
+    let mut recorder = Recorder::on(store, &state);
     // Usage is per request, and per turn in the logs of earlier versions. It is
     // an estimate, not an exact current request count. Never sum repeated conversation input.
     let saved = state
@@ -1231,7 +1291,7 @@ pub fn load(paths: &Paths, id: &SessionId) -> Result<(Recorder, History)> {
     } else {
         (0, None)
     };
-    Ok((recorder, history))
+    Ok((recorder, history, state))
 }
 
 /// Encodes one history message, its text as the terminal showed it: without
@@ -1332,7 +1392,7 @@ pub fn search_hits(rows: &[Summary], query: &str) -> (Vec<Hit>, bool) {
         let Ok(state) = load_read_only(&row.dir) else {
             continue;
         };
-        let date = date_of(row.updated_at_ms).unwrap_or_else(|| "unknown".to_owned());
+        let date = rune_core::time::day(row.updated_at_ms).unwrap_or_else(|| "unknown".to_owned());
         let before = hits.len();
         for frame in &state.events {
             let Some((role, text)) = message_text(&frame.event) else {
@@ -1395,14 +1455,6 @@ fn cut(text: &str, limit: usize) -> String {
     text.chars().take(limit).collect()
 }
 
-/// Formats milliseconds since the epoch as a `YYYY-MM-DD` date.
-fn date_of(millis: u64) -> Option<String> {
-    let millis = i64::try_from(millis).ok()?;
-    jiff::Timestamp::from_millisecond(millis)
-        .ok()
-        .map(|at| at.strftime("%Y-%m-%d").to_string())
-}
-
 /// Renders search hits for a terminal, one line each.
 #[must_use]
 pub fn render_hits(hits: &[Hit], more: bool) -> String {
@@ -1422,10 +1474,7 @@ pub fn render_hits(hits: &[Hit], more: bool) -> String {
 /// Formats milliseconds since the epoch as an ISO 8601 timestamp.
 #[must_use]
 pub fn timestamp(millis: u64) -> Option<String> {
-    let millis = i64::try_from(millis).ok()?;
-    jiff::Timestamp::from_millisecond(millis)
-        .ok()
-        .map(|at| at.strftime("%Y-%m-%dT%H:%M:%SZ").to_string())
+    rune_core::time::second(millis)
 }
 
 /// Returns the session identifier a resume target names.
@@ -1557,7 +1606,7 @@ mod tests {
         let branch = SessionId::generate();
         rune_session::fork::fork(&paths, &id, &branch, boundary).expect("fork");
         for saved in [id, branch] {
-            let (_, history) = load(&paths, &saved).expect("resume");
+            let (_, history, _) = load(&paths, &saved).expect("resume");
             history.validate().expect("paired history");
             let mut plan = RequestPlan::new("gemini-fixture");
             plan.messages = history.to_messages();
@@ -1598,7 +1647,7 @@ mod tests {
         });
         recorder.turn(&completed).expect("save legacy format");
         drop(recorder);
-        let (_, history) = load(&paths, &id).expect("resume");
+        let (_, history, _) = load(&paths, &id).expect("resume");
         let mut plan = RequestPlan::new("gemini-fixture");
         plan.messages = history.to_messages();
         let request = rune_net::gemini::Gemini
@@ -1664,7 +1713,7 @@ mod tests {
             ]
         );
         let fork = recorder.fork_before(&paths, 1).expect("fork");
-        let (forked, history) = load(&paths, &fork).expect("load the fork");
+        let (forked, history, _) = load(&paths, &fork).expect("load the fork");
         assert_eq!(listed(&forked), vec![(0, "one".to_owned(), Some(1))]);
         assert_eq!(history.turns().len(), 2);
         assert_eq!(listed(&recorder).len(), 4);
@@ -1685,7 +1734,7 @@ mod tests {
         recorder.user_message("hello").expect("message");
         let branch = recorder.fork(&paths).expect("fork");
         assert_ne!(branch, id);
-        let (_, history) = load(&paths, &branch).expect("resume the branch");
+        let (_, history, _) = load(&paths, &branch).expect("resume the branch");
         assert_eq!(history.turns().len(), 1);
         Recorder::open(&paths, &branch).expect("the branch is writable");
     }
@@ -1725,7 +1774,7 @@ mod tests {
         }
         rune_session::fork::fork(&paths, &source, &branch, rune_core::id::EventSeq(5))
             .expect("fork");
-        let (mut recorder, history) = load(&paths, &branch).expect("resume fork");
+        let (mut recorder, history, _) = load(&paths, &branch).expect("resume fork");
         history.validate().expect("tool pair is sendable");
         assert_eq!(history.pinned_constraints(), &["keep exact text"]);
         assert_eq!(history.len(), 3);
@@ -1735,7 +1784,7 @@ mod tests {
         recorder.user_message("branch continuation").expect("user");
         recorder.turn(&outcome("branch answer")).expect("next turn");
         drop(recorder);
-        let (recorder, history) = load(&paths, &branch).expect("reopen");
+        let (recorder, history, _) = load(&paths, &branch).expect("reopen");
         history.validate().expect("continued history is sendable");
         assert_eq!(recorder.turn, 2);
         let source_state = store.read().expect("source");
@@ -1838,7 +1887,7 @@ mod tests {
             .expect("log")
             .write_all(b"{\"schema\":1,\"seq\":")
             .expect("torn frame");
-        let (mut recorder, history) = load(&paths, &key).expect("recovered");
+        let (mut recorder, history, _) = load(&paths, &key).expect("recovered");
         assert_eq!(history.to_messages()[1].text(), text);
         recorder.user_message("continue").expect("continued prompt");
         recorder.begin_turn().expect("next turn");
@@ -1881,7 +1930,7 @@ mod tests {
                 }
             }
             drop(recorder);
-            let (recorder, _) = load(&paths, &key).expect("resumed");
+            let (recorder, _, _) = load(&paths, &key).expect("resumed");
             let expected = match usage {
                 Some((input, output)) => (input.saturating_add(output), Some("saved usage")),
                 None => (2, Some("history bytes")),
@@ -1896,7 +1945,7 @@ mod tests {
         let paths = paths(Utf8Path::from_path(dir.path()).expect("utf8"));
         let key = id("sessionctx02");
         drop(Recorder::create(&paths, &key).expect("created"));
-        let (recorder, _) = load(&paths, &key).expect("resumed");
+        let (recorder, _, _) = load(&paths, &key).expect("resumed");
         assert_eq!(recorder.resumed_context(), (0, None));
     }
 
@@ -1912,10 +1961,63 @@ mod tests {
         recorder.turn(&outcome("two files")).expect("wrote");
         drop(recorder);
 
-        let (_, history) = load(&paths, &key).expect("loaded");
+        let (_, history, _) = load(&paths, &key).expect("loaded");
         assert_eq!(history.turns().len(), 2);
         assert_eq!(history.turns()[0].text(), "what changed?");
         assert_eq!(history.turns()[1].text(), "two files");
+    }
+
+    #[test]
+    fn streamed_text_is_saved_without_waiting_for_the_disk_each_time() {
+        let dir = tempfile::tempdir().expect("temp");
+        let root = Utf8Path::from_path(dir.path()).expect("utf8");
+        let paths = paths(root);
+        let key = id("sessionstrea");
+        let mut recorder = Recorder::create(&paths, &key).expect("created");
+        recorder.user_message("slow").expect("prompt saved");
+        recorder.begin_turn().expect("started");
+        // The projection is written again whenever the log was waited for.
+        let projection = paths.session_dir(&key).join("session.json");
+        let waited = || std::fs::read_to_string(&projection).expect("projection");
+        let before = waited();
+        for _ in 0..100 {
+            recorder.assistant_delta("a word ").expect("journalled");
+        }
+        assert_eq!(waited(), before);
+        // Another process sees the text all the same.
+        let state = inspect(&paths, &key).expect("read");
+        let saved: usize = state
+            .events
+            .iter()
+            .filter(|frame| matches!(frame.event, SessionEvent::AssistantDelta { .. }))
+            .count();
+        assert_eq!(saved, 100);
+        recorder.turn(&outcome("a word")).expect("ended");
+        assert_ne!(waited(), before);
+    }
+
+    #[test]
+    fn the_tree_of_a_long_session_grows_with_its_turns_only() {
+        use rune_session::tree::Role;
+
+        let dir = tempfile::tempdir().expect("temp");
+        let root = Utf8Path::from_path(dir.path()).expect("utf8");
+        let recorder = Recorder::create(&paths(root), &id("sessiontrees")).expect("created");
+        let state = recorder.store.read().expect("read");
+        let size = |turns: u32| {
+            let mut tree = Tree::new();
+            let mut parent = None;
+            for _ in 0..turns {
+                let node = Node::new(Role::User, "said", 4, 0);
+                parent = Some(tree.append(parent, node).expect("appended"));
+            }
+            let rendered = render_tree(&tree, &state);
+            assert!(rendered.ends_with("said"));
+            rendered.len()
+        };
+        // The deepest used to overflow the stack, and the rows before it
+        // held more spaces than text.
+        assert!(size(20_000) < 25 * size(1_000));
     }
 
     #[test]
@@ -1930,7 +2032,7 @@ mod tests {
             recorder.cancelled_turn(partial).expect("cancelled");
             drop(recorder);
 
-            let (mut recorder, history) = load(&paths, &key).expect("resumed");
+            let (mut recorder, history, _) = load(&paths, &key).expect("resumed");
             history.validate().expect("valid replay");
             assert_eq!(history.len(), if partial.is_empty() { 1 } else { 2 });
             if !partial.is_empty() {
@@ -1993,7 +2095,7 @@ mod tests {
             recorder.failed_turn(partial, &error).expect("failed");
             drop(recorder);
 
-            let (mut recorder, history) = load(&paths, &key).expect("resumed");
+            let (mut recorder, history, _) = load(&paths, &key).expect("resumed");
             history.validate().expect("valid replay");
             assert_eq!(history.len(), if partial.is_empty() { 1 } else { 2 });
             if !partial.is_empty() {
@@ -2103,14 +2205,14 @@ mod tests {
             .expect("wrote");
         drop(recorder);
 
-        let (resumed, history) = load(&paths, &key).expect("loaded");
+        let (resumed, history, _) = load(&paths, &key).expect("loaded");
         history
             .validate()
             .expect("the replayed conversation is sendable");
         resumed.user_message("carry on").expect("wrote");
         drop(resumed);
 
-        let (_, history) = load(&paths, &key).expect("loaded again");
+        let (_, history, _) = load(&paths, &key).expect("loaded again");
         history.validate().expect("later turns are still sendable");
         let results: Vec<(String, &str, bool)> = history.turns()[2]
             .parts
@@ -2170,7 +2272,7 @@ mod tests {
             .expect("wrote the second turn");
         drop(recorder);
 
-        let (_, history) = load(&paths, &key).expect("loaded");
+        let (_, history, _) = load(&paths, &key).expect("loaded");
         let turns = history.turns();
         // The user message, the assistant turn holding both calls, the results,
         // and the final assistant message.
@@ -2281,7 +2383,7 @@ mod tests {
         assert_eq!(diagnostic["message"], "missing");
         assert_eq!(diagnostic["detail"]["hint"], "try other.txt");
 
-        let (_, history) = load(&paths, &key).expect("replay");
+        let (_, history, _) = load(&paths, &key).expect("replay");
         history.validate().expect("replayed failure has an answer");
         assert!(history.turns().iter().flat_map(|turn| &turn.parts).any(|part| {
             matches!(part, ContentPart::ToolResult { content, is_error: true, .. } if content == &expected)
@@ -2300,7 +2402,7 @@ mod tests {
         recorder.turn(&outcome("first")).expect("wrote");
         drop(recorder);
 
-        let (mut recorder, _) = load(&paths, &key).expect("loaded");
+        let (mut recorder, _, _) = load(&paths, &key).expect("loaded");
         recorder.user_message("two").expect("wrote");
         recorder.turn(&outcome("second")).expect("wrote");
         drop(recorder);
@@ -2489,6 +2591,75 @@ mod tests {
         assert!(page(&paths, None, 0, None).is_ok());
         assert!(page(&paths, None, usize::MAX, None).is_ok());
         assert_eq!(MAX_PAGE, 100);
+    }
+
+    #[test]
+    fn a_long_history_is_read_only_as_far_as_it_is_shown() {
+        use rune_session::event::logs_read;
+
+        let dir = tempfile::tempdir().expect("temp");
+        let root = Utf8Path::from_path(dir.path()).expect("utf8");
+        let paths = paths(root);
+        // Written in an order of their own, so the folder's is not the right one.
+        let ids: Vec<String> = (0..LIST_LIMIT + 10)
+            .map(|at| format!("session{:05}", at * 37 % 100))
+            .collect();
+        for (at, name) in ids.iter().enumerate() {
+            let mut recorder = Recorder::create(&paths, &id(name)).expect("created");
+            recorder.set_workspace(root).expect("workspace");
+            recorder.user_message("hello").expect("wrote");
+            recorder.turn(&outcome("answer")).expect("wrote");
+            drop(recorder);
+            // The clock may not have moved between two of them.
+            let log = paths.session_dir(&id(name)).join(rune_session::EVENTS_FILE);
+            let text = std::fs::read_to_string(&log).expect("log");
+            let frames: Vec<String> = text
+                .lines()
+                .map(|line| {
+                    let mut frame: serde_json::Value = serde_json::from_str(line).expect("frame");
+                    frame["timestamp_ms"] = (1_000_000 + at).into();
+                    format!("{frame}\n")
+                })
+                .collect();
+            std::fs::write(&log, frames.concat()).expect("written");
+        }
+        let newest: Vec<String> = ids.iter().rev().cloned().collect();
+        let names = |rows: &[Summary]| rows.iter().map(|row| row.id.clone()).collect::<Vec<_>>();
+
+        let before = logs_read();
+        let few = list_matching(&paths, Some(root), None, Wanted::Newest(5));
+        assert_eq!(names(&few), newest[..5]);
+        assert_eq!(logs_read() - before, 5, "logs read to list five");
+
+        // The one a process works in is read as well, and nothing else is.
+        let oldest = id(&ids[0]);
+        let before = logs_read();
+        let (mut busy, _, _) = load(&paths, &oldest).expect("opened");
+        assert_eq!(logs_read() - before, 1, "logs read to go on with one");
+        busy.user_message("more").expect("wrote");
+        busy.begin_turn().expect("began");
+        let before = logs_read();
+        let few = list_matching(&paths, None, None, Wanted::Newest(5));
+        assert_eq!(few.len(), 6);
+        assert!(few.iter().any(|row| row.id == oldest.as_str()));
+        assert_eq!(logs_read() - before, 6);
+        drop(busy);
+
+        // What removes sessions sees all of them, not only those a list shows.
+        assert_eq!(list_all(&paths).len(), ids.len());
+        let mut seen = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = page(&paths, None, 20, cursor.as_deref()).expect("page");
+            seen.extend(names(&page.rows));
+            cursor = page.next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        // The one that was busy was written to last.
+        assert_eq!(seen[0], ids[0]);
+        assert_eq!(seen[1..], newest[..ids.len() - 1]);
     }
 
     #[test]
@@ -3016,7 +3187,7 @@ mod tests {
         // The process dies here: no results for c2 and no outcome.
         drop(recorder);
 
-        let (_, history) = load(&paths, &key).expect("load");
+        let (_, history, _) = load(&paths, &key).expect("load");
         history.validate().expect("a valid conversation");
         let turns = history.turns();
         assert_eq!(turns.len(), 5, "{turns:?}");
@@ -3093,7 +3264,7 @@ mod tests {
             .cancelled_turn("reading half of the next")
             .expect("cancelled");
         drop(recorder);
-        let (_, history) = load(&paths, &key).expect("load");
+        let (_, history, _) = load(&paths, &key).expect("load");
         let texts: Vec<String> = history
             .turns()
             .iter()
@@ -3189,7 +3360,7 @@ mod tests {
         recorder.turn(&outcome("fine")).expect("turn");
         drop(recorder);
 
-        let (_, resumed) = load(&paths, &key).expect("load");
+        let (_, resumed, _) = load(&paths, &key).expect("load");
         assert_eq!(resumed.to_messages(), live.to_messages());
         assert_eq!(
             serde_json::to_string(&resumed.to_messages()).expect("resumed"),
@@ -3226,7 +3397,7 @@ mod tests {
         recorder.turn(&read).expect("turn");
         drop(recorder);
 
-        let (_, history) = load(&paths, &key).expect("load");
+        let (_, history, _) = load(&paths, &key).expect("load");
         assert!(history.is_delivered("rules:a&b/AGENTS.md"));
         assert!(!history.is_delivered("rules:b/AGENTS.md"));
     }
@@ -3249,7 +3420,7 @@ mod tests {
         recorder.turn(&outcome("two")).expect("turn");
         drop(recorder);
 
-        let (_, history) = load(&paths, &key).expect("load");
+        let (_, history, _) = load(&paths, &key).expect("load");
         let texts: Vec<String> = history.turns().iter().map(rune_agent::Turn::text).collect();
         assert_eq!(texts, ["first", "one", "second", "two"]);
     }
@@ -3280,7 +3451,7 @@ mod tests {
         }
         std::fs::remove_file(recorder.store.metadata_path()).expect("remove projection");
         drop(recorder);
-        let (_, history) = load(&paths, &id).expect("restart");
+        let (_, history, _) = load(&paths, &id).expect("restart");
         assert_eq!(history.pinned_constraints(), constraints);
         assert_eq!(history.len(), 1, "pins do not become summarizable turns");
         assert_eq!(history.turns()[0].text(), "an ordinary prompt");
@@ -3321,7 +3492,7 @@ mod tests {
         std::fs::remove_file(recorder.store.metadata_path()).expect("remove projection");
         drop(recorder);
 
-        let (recorder, history) = load(&paths, &id).expect("restart");
+        let (recorder, history, _) = load(&paths, &id).expect("restart");
         assert_eq!(recorder.objective(), Some(objective));
         assert_eq!(history.len(), 1);
         assert_eq!(history.turns()[0].text(), "Set a goal to fix this");

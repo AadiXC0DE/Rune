@@ -1102,10 +1102,8 @@ fn collect_approval_inner(
 
 /// Today's date, `YYYY-MM-DD` in UTC.
 fn today() -> String {
-    jiff::Timestamp::from_millisecond(now_ms())
-        .ok()
-        .map(|at| at.strftime("%Y-%m-%d").to_string())
-        .unwrap_or_default()
+    let now = u64::try_from(now_ms()).ok();
+    now.and_then(rune_core::time::day).unwrap_or_default()
 }
 
 /// The `[[permission.rules]]` block appended to the user file for a saved

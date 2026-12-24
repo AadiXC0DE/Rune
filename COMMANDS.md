@@ -147,7 +147,7 @@ Measure the configured model and harness on coding tasks
 | `--jobs <n>` | Run this many tasks at once, 1 to 16. |
 | `--logs <dir>` | Keep each run's stderr and JSON report in this directory. |
 | `--json` | Print one JSON object with every run and the summary. |
-### `rune connect [<name> | brave | tavily] [--url <url>] [--key-env <name>] [--plain-http] [--new-account] [--json]`
+### `rune connect [<name> | brave | tavily] [--as <account>] [--url <url>] [--key-env <name>] [--plain-http] [--new-account] [--json]`
 
 Connect a model provider, choosing from a list
 
@@ -159,6 +159,7 @@ Aliases:
 
 | Flag | Description |
 |---|---|
+| `--as <account>` | Your name for a second account at that provider, with a key of its own, as in work. |
 | `--url <url>` | Address of the server, with its version path, as in http://127.0.0.1:8000/v1. |
 | `--key-env <name>` | Variable the key is read from, now and later. Says that the key in it is for this address. |
 | `--plain-http` | Accept an http:// address on your own network. Your key and your code are then sent unencrypted. |
@@ -457,7 +458,8 @@ Every limit takes a count, or `off` to remove it. A hard ceiling still applies t
 | `provider_request_timeout_ms` | 600000 | ms | 1000 to 7200000 | Total time allowed for one model request attempt. |
 | `provider_max_attempts` | 10 | items | 1 to 20 | Provider attempts before the turn fails. |
 | `acp_permission_timeout_ms` | off | ms | 0 to unbounded | Time an approval or a question in an editor waits for an answer, after which it is refused. |
-| `mcp_operation_timeout_ms` | 60000 | ms | 0 to unbounded | Time allowed for one MCP operation. |
+| `mcp_operation_timeout_ms` | 60000 | ms | 0 to unbounded | Silence allowed in one MCP operation; a progress report starts it anew. |
+| `mcp_call_limit_ms` | 3600000 | ms | 0 to unbounded | Time one MCP tool call or job may take in all, however much progress it reports. |
 | `mcp_startup_timeout_ms` | 30000 | ms | 0 to unbounded | Time allowed for an MCP server to start and be discovered. |
 | `mcp_restart_limit` | 1 | items | 0 to 10 | Automatic restarts permitted for a local MCP server. |
 | `review_context_bytes` | 8192 | bytes | 0 to unbounded | Current-turn tool output shown to the safety reviewer. |

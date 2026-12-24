@@ -18,6 +18,8 @@ use sha2::{Digest as _, Sha256};
 /// The project hooks file, relative to the workspace.
 pub const HOOKS_FILE: &str = ".rune/hooks.toml";
 const APPROVALS_FILE: &str = "project-approvals.json";
+/// Said of a connection that the project may use.
+const AGREED: &str = "agreed";
 const MAX_APPROVALS_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -33,6 +35,10 @@ struct Record {
     /// [`file_key`] names it. `None` in an approval older than this record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     files: Option<BTreeMap<String, String>>,
+    /// What the user said of each connection the project asked for, by name:
+    /// [`AGREED`] or anything else for a no.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    accounts: BTreeMap<String, String>,
 }
 
 /// Approved digests, keyed by canonical workspace.
@@ -167,12 +173,24 @@ impl Approvals {
     /// Records the tools and agent profiles of the workspace as approved,
     /// replacing any earlier set.
     pub fn approve_files(&mut self, workspace: &Utf8Path, brought: &[Brought]) {
-        self.workspaces.entry(key(workspace)).or_default().files = Some(
-            brought
-                .iter()
-                .map(|file| (file_key(file.kind, &file.name), file.digest.clone()))
-                .collect(),
-        );
+        let files = brought
+            .iter()
+            .map(|file| (file_key(file.kind, &file.name), file.digest.clone()));
+        self.workspaces.entry(key(workspace)).or_default().files =
+            Some(rune_core::sort::map(files));
+    }
+
+    /// What the user said when the project asked for a connection of theirs.
+    pub fn account(&self, workspace: &Utf8Path, name: &str) -> Option<bool> {
+        let record = self.workspaces.get(&key(workspace))?;
+        record.accounts.get(name).map(|said| said == AGREED)
+    }
+
+    /// Records what the user said to it.
+    pub fn answer_account(&mut self, workspace: &Utf8Path, name: &str, agreed: bool) {
+        let record = self.workspaces.entry(key(workspace)).or_default();
+        let said = if agreed { AGREED } else { "refused" };
+        record.accounts.insert(name.to_owned(), said.to_owned());
     }
 
     /// Clears every approval of the workspace.

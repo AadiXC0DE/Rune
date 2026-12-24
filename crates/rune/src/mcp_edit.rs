@@ -71,12 +71,15 @@ fn declaration(launch: &Launch) -> Result<(String, UserMcpServer)> {
     let [_, name, target, args @ ..] = launch.args.as_slice() else {
         return Err(usage());
     };
-    let env = given(launch, "--env")
-        .map(|text| pair(text, '='))
-        .collect::<Result<BTreeMap<_, _>>>()?;
-    let headers = given(launch, "--header")
-        .map(|text| pair(text, ':'))
-        .collect::<Result<BTreeMap<_, _>>>()?;
+    let pairs = |flag, separator| -> Result<BTreeMap<_, _>> {
+        let mut pairs = BTreeMap::new();
+        for text in given(launch, flag) {
+            let (name, value) = pair(text, separator)?;
+            pairs.insert(name, value);
+        }
+        Ok(pairs)
+    };
+    let (env, headers) = (pairs("--env", '=')?, pairs("--header", ':')?);
     let remote = target.starts_with("http://") || target.starts_with("https://");
     let misplaced = if remote {
         !args.is_empty() || !env.is_empty()
@@ -118,12 +121,11 @@ fn declaration(launch: &Launch) -> Result<(String, UserMcpServer)> {
 fn edits(name: &str, server: &UserMcpServer) -> Vec<Edit> {
     let text = |value: &String| Value::String(value.clone());
     let table = |values: &BTreeMap<String, String>| {
-        Value::Table(
-            values
-                .iter()
-                .map(|(key, value)| (key.clone(), text(value)))
-                .collect(),
-        )
+        let mut table = toml::Table::new();
+        for (key, value) in values {
+            table.insert(key.clone(), text(value));
+        }
+        Value::Table(table)
     };
     let mut edits = Vec::new();
     let mut set = |key: &str, value: Value| edits.push(Edit::set(&[TABLE, name, key], value));

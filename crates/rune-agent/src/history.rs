@@ -871,10 +871,10 @@ impl History {
             turn.seq = seq;
         }
         // Deliveries follow their turn; those whose turn is gone are forgotten.
-        self.delivered = std::mem::take(&mut self.delivered)
-            .into_iter()
-            .filter_map(|(key, seq)| moved.get(&seq).map(|moved| (key, *moved)))
-            .collect();
+        let delivered = std::mem::take(&mut self.delivered).into_iter();
+        self.delivered = rune_core::sort::map(
+            delivered.filter_map(|(key, seq)| moved.get(&seq).map(|moved| (key, *moved))),
+        );
         self.next_seq = u64::try_from(self.turns.len())
             .unwrap_or(0)
             .saturating_add(1);

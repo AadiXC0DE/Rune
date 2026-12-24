@@ -169,7 +169,7 @@ Measure the configured model and harness on coding tasks
 | `--logs <dir>` | Keep each run's stderr and JSON report in this directory. |
 | `--json` | Print one JSON object with every run and the summary. |
 
-### `rune connect [<name> | brave | tavily] [--url <url>] [--key-env <name>] [--plain-http] [--new-account] [--json]`
+### `rune connect [<name> | brave | tavily] [--as <account>] [--url <url>] [--key-env <name>] [--plain-http] [--new-account] [--json]`
 
 Connect a model provider, choosing from a list
 
@@ -179,6 +179,7 @@ Connect a model provider, choosing from a list
 
 | Flag | Description |
 |---|---|
+| `--as <account>` | Your name for a second account at that provider, with a key of its own, as in work. |
 | `--url <url>` | Address of the server, with its version path, as in http://127.0.0.1:8000/v1. |
 | `--key-env <name>` | Variable the key is read from, now and later. Says that the key in it is for this address. |
 | `--plain-http` | Accept an http:// address on your own network. Your key and your code are then sent unencrypted. |
@@ -553,7 +554,8 @@ Every limit takes a count, or `off` to remove it. A hard ceiling still applies t
 | `provider_request_timeout_ms` | 600000 | ms | 1000 to 7200000 | Total time allowed for one model request attempt. |
 | `provider_max_attempts` | 10 | items | 1 to 20 | Provider attempts before the turn fails. |
 | `acp_permission_timeout_ms` | off | ms | 0 to unbounded | Time an approval or a question in an editor waits for an answer, after which it is refused. |
-| `mcp_operation_timeout_ms` | 60000 | ms | 0 to unbounded | Time allowed for one MCP operation. |
+| `mcp_operation_timeout_ms` | 60000 | ms | 0 to unbounded | Silence allowed in one MCP operation; a progress report starts it anew. |
+| `mcp_call_limit_ms` | 3600000 | ms | 0 to unbounded | Time one MCP tool call or job may take in all, however much progress it reports. |
 | `mcp_startup_timeout_ms` | 30000 | ms | 0 to unbounded | Time allowed for an MCP server to start and be discovered. |
 | `mcp_restart_limit` | 1 | items | 0 to 10 | Automatic restarts permitted for a local MCP server. |
 | `review_context_bytes` | 8192 | bytes | 0 to unbounded | Current-turn tool output shown to the safety reviewer. |
@@ -576,6 +578,21 @@ Every limit takes a count, or `off` to remove it. A hard ceiling still applies t
 # Providers
 
 Each preset names an endpoint and the variable its key is read from. `rune connect <name>` connects one; `rune connect` alone chooses from a list. The configuration shown is the smallest file that selects the preset.
+
+## Several accounts
+
+`--as <name>` keeps a second key at a provider under a name of its own, such as the one from work. It is used like the first: the same protocol, prices and models. `chatgpt` can be signed in to more than once in the same way. An exported key is that of the account without a name.
+
+```text
+rune connect anthropic --as work
+rune --provider anthropic@work
+```
+
+`/model` lists the accounts beside each other, and `rune usage` says what each cost. A project can ask for one in its `.rune.toml`; you are asked once whether it may, and it can bring neither a key nor an address.
+
+```text
+account = "anthropic@work"
+```
 
 ## anthropic
 
@@ -1166,9 +1183,42 @@ Rune has no plugin runtime inside the binary. It is extended at process boundari
 
 Rune can be the agent inside another application: `rune acp` speaks the Agent Client Protocol on standard input and output, and the application shows the conversation, the approvals and the changes. T3 Code and Paseo run on your computer and have apps for the phone, so a session that works at your desk can be answered from the sofa. Zed shows it beside the code.
 
+## On your phone
+
+Rune works on the computer that holds your code, and the phone shows it. There are three ways, from the most comfortable to the one that needs the least.
+
+### An app
+
+Set up T3 Code or Paseo as described below, then pair the phone as its documentation says. You read answers and changes there, approve, and write the next message.
+
+### A terminal over SSH
+
+Any terminal app that speaks SSH will do. On the computer, install `tmux`. From the phone, run this in your project's folder:
+
+```text
+tmux new -A -s rune rune
+```
+
+It opens the session, or goes back to the one that is open. When the phone loses its connection the work goes on, and the same line brings you back to it, with the message you had begun. The first `rune` is only a name: give each project one of its own.
+
+We tried this with a screen of 44 columns: approvals, tables and `/diff` fit. To reach a computer at home, use a private network between your devices rather than an open port.
+
+### Only a notice
+
+A hook sends a push message when Rune needs you or has finished, and you answer at the computer. Add it to `config.toml`:
+
+```text
+[[hooks]]
+event = "notification"
+name = "phone"
+argv = ["python3", "/path/to/rune/examples/hooks/notify.py", "--ntfy", "a-long-random-topic"]
+```
+
+Install the ntfy app and subscribe to the same topic. Whoever knows the topic can read the notices, which may name the command that waits, so choose a name nobody guesses. With a server of your own, add `"--ntfy-server"` and its address.
+
 ## What has been tried
 
-Nobody has run Rune in any of the three yet. The parts of T3 Code, Paseo and Zed that talk to an agent were read in their public source on 24 December 2026, and Rune's tests send the messages found there: a whole T3 Code conversation, with a question, an approval, a stop and a restart, and what Paseo and Zed do differently. The steps inside each application come from its own documentation. If one of them does not work for you, please [open an issue](https://github.com/AadiXC0DE/Rune/issues).
+Nobody has run Rune in any of the three applications yet. The parts of T3 Code, Paseo and Zed that talk to an agent were read in their public source on 24 December 2026, and Rune's tests send the messages found there: a whole T3 Code conversation, with a question, an approval, a stop and a restart, and what Paseo and Zed do differently. The steps inside each application come from its own documentation. If one of them does not work for you, please [open an issue](https://github.com/AadiXC0DE/Rune/issues).
 
 ## Before you start
 

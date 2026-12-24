@@ -171,6 +171,10 @@ pub struct Endpoint {
     /// is replaced while the endpoint is in use. `credential` is then only the
     /// first of them.
     pub renewed: Option<CurrentCredential>,
+    /// What tells a named account from the provider's usual one, `@work`.
+    /// Never sent: what one account's reasoning is encrypted for, another
+    /// cannot read, so it says whose an answer is.
+    pub account: String,
 }
 
 /// Returns the credential to use now.
@@ -201,6 +205,7 @@ impl fmt::Debug for Endpoint {
             .field("plain_http", &self.plain_http)
             .field("trace", &if self.trace.is_some() { "on" } else { "off" })
             .field("renewed", &self.renewed.is_some())
+            .field("account", &self.account)
             .finish()
     }
 }
@@ -232,6 +237,7 @@ impl Endpoint {
             plain_http: None,
             trace: None,
             renewed: None,
+            account: String::new(),
         }
     }
 
@@ -962,7 +968,7 @@ pub fn stream_completion_encoded(
             error = error.with_should_retry(verdict);
         }
         if provider.reasoning_source() == crate::chatgpt::NAME {
-            error = crate::chatgpt::explained(error, &text);
+            error = crate::chatgpt::explained(error, &text, &endpoint.account);
         }
         return Err(error);
     }
@@ -1455,7 +1461,7 @@ fn list_page(
             ));
         }
         if provider.reasoning_source() == crate::chatgpt::NAME {
-            error = crate::chatgpt::explained(error, &text);
+            error = crate::chatgpt::explained(error, &text, &endpoint.account);
         }
         return Err(error);
     }

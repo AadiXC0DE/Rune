@@ -28,7 +28,7 @@ const TOOL_GROUP: &str = "rune";
 /// applies to them.
 #[must_use]
 pub fn is_plan(provider: &str) -> bool {
-    provider == NAME
+    rune_core::config::account_of(provider) == NAME
 }
 
 /// The Responses dialect as a plan's requests have to speak it.
@@ -140,7 +140,21 @@ pub(crate) const SIGN_IN_AGAIN: &str =
 /// Says what helps after a refusal. One with a code has its words, and names the
 /// part of the request it was about where `body` does. For one without, the
 /// general advice for the status is about a key, and here there is none.
-pub(crate) fn explained(error: NetError, body: &str) -> NetError {
+/// `account` is what tells a named account from the usual one, so that the
+/// command in the advice signs in the right one.
+pub(crate) fn explained(error: NetError, body: &str, account: &str) -> NetError {
+    const COMMAND: &str = "rune connect chatgpt";
+    let error = in_words(error, body);
+    match error.hint() {
+        Some(hint) if !account.is_empty() && hint.contains(COMMAND) => {
+            let hint = hint.replace(COMMAND, &format!("{COMMAND}{account}"));
+            error.with_hint(hint)
+        }
+        _ => error,
+    }
+}
+
+fn in_words(error: NetError, body: &str) -> NetError {
     if let Some((_, hint)) = error.provider_code().and_then(meaning) {
         let body: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
         let part = body

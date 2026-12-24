@@ -3,7 +3,7 @@
 //! The shadow directory lives under the state root and has its own index, so
 //! the workspace's repository, index, refs and hooks are never read or written.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
@@ -18,6 +18,9 @@ mod exact;
 mod first;
 #[cfg(unix)]
 mod modes;
+mod touched;
+
+pub use touched::{Entry, HeldFile, Touched};
 
 /// Directory under the state root that holds one shadow per workspace.
 const CHECKPOINTS_DIR: &str = "checkpoints";
@@ -533,7 +536,7 @@ impl Shadow {
         tree: &str,
         paths: &[String],
     ) -> Result<HashSet<String>> {
-        let listed = self.list(tree)?;
+        let listed = self.list(tree, &[])?;
         let rules = stored(&listed)
             .filter(|(path, stored)| {
                 stored.mode.starts_with("100")
@@ -715,8 +718,8 @@ impl Shadow {
         if paths.is_empty() {
             return Ok(());
         }
-        let listed = self.list(target)?;
-        let held: BTreeMap<&str, Stored<'_>> = stored(&listed).collect();
+        let listed = self.list(target, paths)?;
+        let held: HashMap<&str, Stored<'_>> = stored(&listed).collect();
         let mut wanted = Vec::with_capacity(paths.len());
         for path in paths {
             let stored = *held.get(path).ok_or_else(|| {
@@ -745,12 +748,21 @@ impl Shadow {
         })
     }
 
-    /// Lists every file of a tree, for [`stored`] to read.
-    fn list(&self, tree: &str) -> Result<Vec<u8>> {
-        self.git(
-            &["ls-tree", "-r", "-l", "-z", "--full-tree", tree],
-            DEFAULT_DEADLINE,
-        )
+    /// Lists the files of a tree, for [`stored`] to read: at least `paths`, or
+    /// all of them when it is empty.
+    ///
+    /// Git looks up the size of each file it lists, which takes seconds in a large
+    /// repository, so a few are asked for by name. Names that together could be
+    /// too long for a command line, or one that git would read as a pattern, have
+    /// it list everything.
+    fn list(&self, tree: &str, paths: &[&str]) -> Result<Vec<u8>> {
+        const NAMES_BYTES: usize = 8 * 1024;
+        let mut args = vec!["ls-tree", "-r", "-l", "-z", "--full-tree", tree, "--"];
+        let length: usize = paths.iter().map(|path| path.len()).sum();
+        if length <= NAMES_BYTES && !paths.iter().any(|path| path.starts_with(':')) {
+            args.extend(paths);
+        }
+        self.git(&args, DEFAULT_DEADLINE)
     }
 
     /// Hands the content of these files to `each`, with as few gits as their size
@@ -1029,6 +1041,8 @@ impl Shadow {
             "-c".to_owned(),
             "core.fsmonitor=false".to_owned(),
             "-c".to_owned(),
+            FILE_CACHE.to_owned(),
+            "-c".to_owned(),
             "gc.auto=0".to_owned(),
             "-c".to_owned(),
             format!("core.sharedRepository={PRIVATE_SHARING}"),
@@ -1255,6 +1269,11 @@ fn git_available(workspace: &Utf8Path) -> bool {
     .is_ok()
 }
 
+/// Lets git on Windows ask for the files of a folder at once. Its installer sets
+/// this for the machine, and those settings are not read here. Without it, looking
+/// over 100,000 files takes 2.8 s in place of 0.2. Other systems do not know it.
+const FILE_CACHE: &str = "core.fscache=true";
+
 /// The whole environment a git command gets.
 fn environment(index: Option<&Utf8Path>) -> BTreeMap<String, String> {
     let mut environment = BTreeMap::new();
@@ -1475,6 +1494,84 @@ mod tests {
             .collect()
     }
 
+    /// Read together, whatever the number of spans: a session of a hundred turns
+    /// would otherwise start git hundreds of times to be reviewed.
+    #[test]
+    fn the_files_of_many_spans_are_told_apart() {
+        if !git_present() {
+            return;
+        }
+        let fixture = fixture();
+        let shadow = open(&fixture);
+        let write = |name: &str, text: &str| {
+            std::fs::write(fixture.workspace.join(name), text).expect("write");
+        };
+        let taken = |message: &str| shadow.snapshot("s1", message).expect("snapshot");
+        let first = taken("one");
+        write("a.txt", "b\n");
+        write("with space \u{e9}.txt", "new\n");
+        let second = taken("two");
+        std::fs::remove_file(fixture.workspace.join("a.txt")).expect("remove");
+        let third = taken("three");
+        let span = |from: &str, to: &str| (from.to_owned(), to.to_owned());
+        let started = STARTED.with(std::cell::Cell::get);
+        let touched = shadow
+            .touched(&[
+                span(&first.tree, &second.tree),
+                span(&second.tree, &second.tree),
+                // A commit stands for its tree.
+                span(&second.commit, &third.tree),
+                span(&third.tree, &third.commit),
+            ])
+            .expect("touched");
+        assert_eq!(STARTED.with(std::cell::Cell::get) - started, 2);
+        let names: Vec<Vec<&str>> = touched
+            .iter()
+            .map(|files| files.iter().map(|file| file.path.as_str()).collect())
+            .collect();
+        let nothing: Vec<&str> = Vec::new();
+        assert_eq!(names[0], ["a.txt", "with space \u{e9}.txt"]);
+        assert_eq!(names[1..], [nothing.clone(), vec!["a.txt"], nothing]);
+        assert!(shadow.touched(&[]).expect("no spans").is_empty());
+        assert_eq!(touched[0][1].before, None);
+        assert_eq!(touched[2][0].after, None);
+
+        let object = |file: &Option<Entry>| file.as_ref().expect("an entry").object.clone();
+        let (a, new) = (object(&touched[2][0].before), object(&touched[0][1].after));
+        let none = "0".repeat(a.len());
+        let held = shadow.contents(&[&a, &none, &new], 3).expect("contents");
+        assert_eq!(held.get(&a), Some(&Ok(b"b\n".to_vec())));
+        assert_eq!(held.get(&new), Some(&Err(4)));
+        assert_eq!(held.len(), 2);
+    }
+
+    /// A log a snapshot left out for its size looked like a new file once it was
+    /// cut short, and one that a turn made was not told of at all.
+    #[test]
+    fn a_large_file_is_told_where_it_comes_and_where_it_shrinks() {
+        if !git_present() {
+            return;
+        }
+        let fixture = fixture();
+        let shadow = open(&fixture);
+        let write = |name: &str, bytes: usize| {
+            std::fs::write(fixture.workspace.join(name), vec![b'x'; bytes]).expect("write");
+        };
+        let taken = |message: &str| shadow.snapshot("s1", message).expect("snapshot").tree;
+        let large = usize::try_from(LARGE_FILE_BYTES).expect("size") + 1;
+        write("old.log", large);
+        let first = taken("one");
+        write("old.log", 2);
+        write("made.bin", large);
+        let second = taken("two");
+        let touched = shadow.touched(&[(first, second)]).expect("touched");
+        let told: Vec<(&str, bool, bool)> = touched[0]
+            .iter()
+            .map(|file| (file.path.as_str(), file.was_large, file.after.is_some()))
+            .collect();
+        assert_eq!(told, [("old.log", true, true), ("made.bin", false, false)]);
+    }
+
     #[test]
     fn a_command_made_file_is_captured() {
         if !git_present() {
@@ -1495,6 +1592,70 @@ mod tests {
         assert_eq!(first.parent, None);
         assert_eq!(second.parent.as_deref(), Some(first.commit.as_str()));
         eprintln!("shadow size: {} bytes", shadow.size());
+    }
+
+    #[test]
+    fn a_few_files_are_put_back_without_listing_the_rest() {
+        if !git_present() {
+            return;
+        }
+        let fixture = fixture();
+        let names = ["b*.txt", "bc.txt", "deep/er/d.txt"];
+        // Windows has no such name.
+        let names = &names[usize::from(cfg!(windows))..];
+        std::fs::create_dir_all(fixture.workspace.join("deep/er")).expect("folder");
+        for name in names {
+            std::fs::write(
+                fixture.workspace.join(name),
+                "before
+",
+            )
+            .expect("file");
+        }
+        let shadow = open(&fixture);
+        let first = shadow.snapshot("s1", "turn 1 start").expect("snapshot");
+        for name in names {
+            let listed = shadow.list(&first.tree, &[name]).expect("listed");
+            let found: Vec<&str> = stored(&listed).map(|(path, _)| path).collect();
+            assert_eq!(found, [*name]);
+            std::fs::write(
+                fixture.workspace.join(name),
+                "after
+",
+            )
+            .expect("file");
+        }
+        let second = shadow.snapshot("s1", "turn 1 end").expect("snapshot");
+        shadow.restore(&second.tree, &first.tree).expect("restored");
+        for name in names {
+            let text = std::fs::read_to_string(fixture.workspace.join(name)).expect("file");
+            assert_eq!(
+                text,
+                "before
+",
+                "{name}"
+            );
+        }
+        // No names: every file.
+        let all = shadow.list(&first.tree, &[]).expect("listed");
+        assert_eq!(stored(&all).count(), names.len() + 1);
+    }
+
+    #[test]
+    fn git_looks_at_a_folder_at_once_on_windows() {
+        if !git_present() {
+            return;
+        }
+        let fixture = fixture();
+        let shadow = open(&fixture);
+        let answer = shadow
+            .git(&["config", "--get", "core.fscache"], DEFAULT_DEADLINE)
+            .expect("asked");
+        assert_eq!(
+            answer,
+            b"true
+"
+        );
     }
 
     #[test]

@@ -32,6 +32,7 @@ pub mod config;
 mod http_transport;
 #[cfg(not(target_family = "wasm"))]
 pub mod oauth;
+mod progress;
 pub mod protocol;
 pub mod schema;
 

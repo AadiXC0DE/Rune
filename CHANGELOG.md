@@ -15,6 +15,16 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Providers and models
 
+- Several accounts at one provider: `rune connect anthropic --as work` keeps a second key as
+  `anthropic@work`, with the protocol, prices, helper models and prompt caching of the
+  provider, which a second connection under a name of its own did not have. It works for a
+  second ChatGPT plan too. The name works wherever a provider is named, saved sessions go on
+  with their account, and `/cost` and `rune usage` keep the accounts apart. Rune never
+  changes the account by itself.
+- A project can ask to be worked on with one of your accounts, `account = "anthropic@work"`
+  in `.rune.toml`. You are asked once, and it cannot bring a key, an address or a provider
+  you did not connect.
+- `/model provider::model` names a model of a certain connected provider.
 - Running vLLM, SGLang and Jan servers are found and offered like Ollama and LM Studio, and
   Ollama is found where `OLLAMA_HOST` says. Another program on one of these ports is not
   taken for a model server any more.
@@ -125,6 +135,10 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Sessions
 
+- `/diff` is a review: the changed files in the order worth reading, each with why it comes
+  there, from scripts and dependencies to lock files, which stay closed. `c` comments on a
+  line or a file, and leaving puts the comments in your prompt, each with its place and the
+  line, to change and send. A file you closed stays closed until it changes again.
 - A terminal that shows what its programs are doing (OSC 7501: kitty, iTerm2, tmux 3.9)
   marks the session that works, waits for your approval or answer, is done, or failed.
   Rune tells only a terminal that says it understands. In a pane of Herdr the state is
@@ -228,6 +242,13 @@ background, and secrets Rune recognizes are masked before a model sees them.
   output, so a long build costs one call rather than one per burst of output. A command left
   running as a shell session that ends while nothing waits on it is announced to the model
   once, after its next tool result, with how much of its output is unread.
+- A long call to an MCP server shows what the server says of its progress, such as
+  `3 of 10: Reading pages`, under its row in the terminal, as an update of the tool call in
+  an editor, and as a `tool_progress` record of `rune ask --jsonl`. Such a call may take
+  longer than `mcp_operation_timeout_ms`, up to the new `mcp_call_limit_ms`, one hour.
+- A tool that an MCP server runs as a job is followed until the job ends, and its result is
+  the result of the call. Such tools could not be called at all where the server insists on
+  it. Escape ends the job at the server, and a job lost with its server is said to be lost.
 
 #### Editors and libraries
 
@@ -321,6 +342,15 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Everything else
 
+- A long history of sessions costs little: `rune sessions`, `/resume` and `rune -c` read only
+  the sessions they show, where they read every one. A session that goes on is read once
+  instead of three or four times.
+- A streamed answer is saved as it arrives without waiting for the disk after every piece,
+  which held up a fast model. It is still there when Rune is killed.
+- On Windows the checkpoint of a turn, and the look at what a command changed, no longer ask
+  for every file of a repository one by one: 0.2 s in place of 2.8 with 100,000 files.
+- `/undo` in a repository of 100,000 files takes one second in place of four. It asks git for
+  the files it puts back instead of all of them.
 - A word that is not a command is answered with the nearest one, or with what does
   the job: `rune aks hi` suggests `rune ask`, and `rune undo` says how to go back.
   It is never sent to a model. A misspelled flag is answered the same way.
@@ -389,6 +419,8 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Safety
 
+- `RUNE_PROVIDER=b` no longer sends the key of `b` to the address the settings file gives for
+  another provider. Address and key variable are those `b` was connected with.
 - Typing on while a command asked for approval could approve it: after a moment the next
   letter counted as the answer, and an `a` in a word allowed it for the session. A request
   now waits until you stop typing, what you type stays in your message, and a letter with
@@ -517,6 +549,16 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Sessions and undo
 
+- `rune sessions --limit` gives up to 100 sessions and its pages lead to the oldest. Both
+  ended at the 50 used last.
+- `/diff` shows what commands changed too, and still knows a session's changes after you
+  come back to it. It listed only the files the file tools had changed in this run. Without
+  checkpoints that is still so, and it says it.
+- `rune sessions prune` removed old sessions only among the 50 used last, and `rune session
+  delete` did not find any other. Both see every session now.
+- `rune tree` and `/tree` crashed on a session of some thousand messages. The rows of a
+  conversation also moved two columns to the right with every message; they stand under
+  each other now, and only a second answer to the same message is one step in.
 - `rune -c` opened the newest session even when nothing was said in it, so looking in and
   leaving hid the work of the day before. Such a session is skipped there, by `last`, in
   the list of `/resume` and in `rune sessions`.
@@ -767,6 +809,10 @@ background, and secrets Rune recognizes are masked before a model sees them.
   the model in sessions started within a day, unless there is a key.
 - Hooks saw `max_tokens`, `input_tokens` and other counts as `[redacted]`.
 - Stopping two calls to an MCP server in a row no longer removes its tools from the session.
+- A call to an MCP server that takes long no longer holds up calls to other servers, `/mcp`
+  and the requests of subagents.
+- A local MCP server is told that a call was cancelled before it is ended, and every server
+  is told when a call is given up because it took too long.
 - Escape and Ctrl-C stop a call to an MCP server over HTTP. The turn waited for the answer,
   up to a minute.
 
@@ -930,6 +976,16 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Everything else
 
+- `rune ask --jsonl` no longer fails a run that went well because its answer has more than
+  about 340 KB. The last record held it three times.
+- A tool of an MCP server without a description, which the protocol allows, no longer stops
+  every run.
+- A check is no longer called failed because of a `grep` that finds nothing after it on the
+  same line. The model was told to fix tests that had passed, and the turn ended as
+  `failed`. In `cargo build || echo failed` and `npx tsc; echo "exit $?"` it is judged by
+  its own status, and a build that failed there no longer counts as passed.
+- A mistake in `config.toml` or `.rune.toml` is shown with its line also when the file holds
+  an unknown key as well.
 - A very long run no longer grows by 12 MiB for each 1,000 steps: a turn held every result
   it had read until it ended. With a model that has no known price, such as a local one,
   each step also looked the price up again for every step before it, and all the earlier

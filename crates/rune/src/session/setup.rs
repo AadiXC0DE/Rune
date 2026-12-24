@@ -875,7 +875,7 @@ pub(super) fn connect(
     lines.extend(note);
     lines.extend(used);
     if crate::chatgpt::signs_in(name) {
-        lines.extend(crate::chatgpt::in_use_lines(&config.paths));
+        lines.extend(crate::chatgpt::in_use_lines(&config.paths, name));
     }
     let chosen = connect_flow::selection(&target, Some(model));
     Ok(move_to(host, config, &chosen, listed.as_ref(), None, lines))

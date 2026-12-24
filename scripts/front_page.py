@@ -49,8 +49,9 @@ ACTION = ("packaging/github-action/README.md", "packaging/github-action/examples
 # Other texts a person meets early, with commands to type.
 OTHERS = ("examples/first-fix/README.md", "CONTRIBUTING.md", ".github/ISSUE_TEMPLATE/bug.yml",
           ".github/ISSUE_TEMPLATE/provider.yml")
-# Settings of a table such as `[providers.openrouter]`, which the reference does not list.
-IN_A_TABLE = {"data_policy"}
+# Settings of a table such as `[providers.openrouter]` or `[[hooks]]`, which the reference does not
+# list.
+IN_A_TABLE = {"data_policy", "event", "name"}
 PIN = re.compile(r"(AadiXC0DE/Rune/packaging/github-action@|^`@)([^\s`]+)", re.M)
 VERSION = re.compile(r"\d+\.\d+\.\d+")
 

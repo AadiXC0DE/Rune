@@ -1,7 +1,7 @@
 //! Resume interrupted socket reads without replaying an HTTP request.
 
 use std::io::ErrorKind;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ureq::Error;
 use ureq::unversioned::transport::{
@@ -10,7 +10,11 @@ use ureq::unversioned::transport::{
 };
 
 #[derive(Debug, Default)]
-pub(super) struct Connector(DefaultConnector);
+pub(super) struct Connector {
+    pub(super) inner: DefaultConnector,
+    /// Longest a connection may stay silent, when that is bounded.
+    pub(super) silence: Option<Duration>,
+}
 
 impl UreqConnector for Connector {
     type Out = Transport;
@@ -20,14 +24,13 @@ impl UreqConnector for Connector {
         details: &ConnectionDetails<'_>,
         chained: Option<()>,
     ) -> Result<Option<Self::Out>, Error> {
-        self.0
-            .connect(details, chained)
-            .map(|transport| transport.map(Transport))
+        let transport = self.inner.connect(details, chained)?;
+        Ok(transport.map(|transport| Transport(transport, self.silence)))
     }
 }
 
 #[derive(Debug)]
-pub(super) struct Transport(Box<dyn UreqTransport>);
+pub(super) struct Transport(Box<dyn UreqTransport>, Option<Duration>);
 
 impl UreqTransport for Transport {
     fn buffers(&mut self) -> &mut dyn Buffers {
@@ -38,7 +41,14 @@ impl UreqTransport for Transport {
         self.0.transmit_output(amount, timeout)
     }
 
-    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, Error> {
+    fn await_input(&mut self, mut timeout: NextTimeout) -> Result<bool, Error> {
+        // A call may go on for as long as its server reports progress, and a
+        // read nobody waits for any more must not last as long as that.
+        if let Some(silence) = self.1
+            && *timeout.after > silence
+        {
+            timeout.after = silence.into();
+        }
         // ureq's TCP transport forwards EINTR from read, unlike Read::read_exact.
         // The read made no progress, so resume it on the same connection and
         // buffers. Reissuing the request could execute a tool twice.
@@ -79,7 +89,6 @@ fn resume_read<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     fn timeout(after: Duration) -> NextTimeout {
         NextTimeout {

@@ -80,6 +80,27 @@ pub struct Command {
     pub(crate) unread: bool,
     /// True when a parenthesis follows its words, as where a function is defined.
     pub(crate) opens_group: bool,
+    /// What stands between it and the command after it.
+    pub(crate) next: Next,
+}
+
+/// What stands between two commands of a line, which decides whose exit status
+/// the line ends with.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum Next {
+    /// The end of the line, or of the group the command is in.
+    #[default]
+    End,
+    /// `;` or a line break: the next one runs in any case.
+    Then,
+    /// `|`
+    Pipe,
+    /// `&&`
+    And,
+    /// `||`
+    Or,
+    /// `&`
+    Background,
 }
 
 /// What quoting left for the shell to do with a word.
@@ -679,7 +700,22 @@ impl Parser {
                     pending = Pending::at(self.pos);
                 }
                 ')' | ';' | '&' | '|' | '\n' => {
+                    let before = self.commands.len();
                     self.finish(pending, self.pos);
+                    let doubled = self.peek(1) == Some(character);
+                    let next = match character {
+                        ';' | '\n' => Next::Then,
+                        '&' if doubled => Next::And,
+                        '|' if doubled => Next::Or,
+                        '|' => Next::Pipe,
+                        '&' => Next::Background,
+                        _ => Next::End,
+                    };
+                    if self.commands.len() > before
+                        && let Some(command) = self.commands.last_mut()
+                    {
+                        command.next = next;
+                    }
                     self.advance(1);
                     if character == '\n' {
                         self.read_documents();
@@ -845,6 +881,7 @@ impl Parser {
             reads: pending.reads,
             unread: pending.unread,
             opens_group: pending.opens_group,
+            next: Next::End,
         };
         for script in command.scripts() {
             self.nest_line(&script);

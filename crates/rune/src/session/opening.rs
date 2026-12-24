@@ -110,15 +110,16 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
 
     // A resumed session continues its stored conversation; a new one starts
     // empty and writes a fresh log.
-    let (recorder, mut history) = if let Some(id) = &config.resume {
-        session_log::load(&config.paths, id)?
+    let (recorder, mut history, resumed) = if let Some(id) = &config.resume {
+        let (recorder, history, state) = session_log::load(&config.paths, id)?;
+        (recorder, history, Some(state))
     } else {
         let id = SessionId::generate();
         let recorder = Recorder::create(&config.paths, &id)?;
         // Recorded before the first turn, so the session is attributable to its
         // workspace even if the run ends immediately.
         recorder.set_workspace(&config.workspace)?;
-        (recorder, History::new())
+        (recorder, History::new(), None)
     };
     // Pins added from here on reach the model as updates, not in the prefix.
     history.freeze_pins();
@@ -178,8 +179,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     let session_images = crate::attachments::SessionImages::default();
 
     let (initial_context, context_source) = recorder.resumed_context();
-    let (past, initial_totals, interrupted, unfinished) = if let Some(id) = &config.resume {
-        let state = session_log::inspect(&config.paths, id)?;
+    let (past, initial_totals, interrupted, unfinished) = if let Some(state) = resumed {
         (
             replayed(&history, &state),
             Totals::from_saved(&state),

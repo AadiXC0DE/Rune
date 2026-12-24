@@ -1,5 +1,5 @@
-//! Putting files back: `/undo`, `/redo` and `/diff`, from the snapshots of a git
-//! work tree or from what each file held before its first change.
+//! Putting files back: `/undo` and `/redo`, from the snapshots of a git work tree
+//! or from what each file held before its first change.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -38,6 +38,8 @@ pub(super) struct Undo {
     pub(super) preimage_dir: Mutex<Option<Utf8PathBuf>>,
     /// Pre-images written to `preimage_dir` so far.
     pub(super) preimage_count: std::sync::atomic::AtomicUsize,
+    /// The files the user closed in a review, each in the state they saw.
+    pub(super) closed: Mutex<super::review::Closed>,
     /// Whether the session said command changes cannot be undone here.
     command_notice_shown: std::sync::atomic::AtomicBool,
 }
@@ -441,72 +443,6 @@ fn undo_diff(path: &Utf8Path, current: Option<&[u8]>, original: Option<&[u8]>) -
         }
     }
     lines
-}
-
-/// The changes this session's file tools made, one viewer entry per file:
-/// `--- a/{path}` and `+++ b/{path}` (or `/dev/null`), then the hunks with
-/// line numbers. Limited to paths at or under `under` when given.
-pub(super) fn diff_entries(
-    host: &SessionHost,
-    under: Option<&str>,
-) -> std::result::Result<Vec<Entry>, String> {
-    let workspace = host.context.workspace().to_owned();
-    let limit = under.map(|path| {
-        let path = Utf8Path::new(path.trim_end_matches('/'));
-        if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            workspace.join(path)
-        }
-    });
-    let originals = lock_value(&host.undo.before).clone();
-    let mut entries = Vec::new();
-    for (path, original) in &originals {
-        if limit.as_ref().is_some_and(|limit| !path.starts_with(limit)) {
-            continue;
-        }
-        let current = std::fs::read(path).ok();
-        if current == *original {
-            continue;
-        }
-        let shown = path.strip_prefix(&workspace).map_or_else(
-            |_| path.to_string(),
-            |relative| relative.as_str().replace('\\', "/"),
-        );
-        let old_label = original
-            .as_ref()
-            .map_or_else(|| "/dev/null".to_owned(), |_| format!("a/{shown}"));
-        let new_label = current
-            .as_ref()
-            .map_or_else(|| "/dev/null".to_owned(), |_| format!("b/{shown}"));
-        let old = original.as_deref().unwrap_or_default();
-        let new = current.as_deref().unwrap_or_default();
-        let text = std::str::from_utf8(old)
-            .ok()
-            .zip(std::str::from_utf8(new).ok())
-            .filter(|_| !old.contains(&0) && !new.contains(&0));
-        let body = match text {
-            Some((old, new)) => rune_term::diff::render(
-                &rune_term::diff::hunks(old, new, 1),
-                &rune_term::diff::DiffStyle::plain(),
-                None,
-                usize::from(host.width()),
-                host.ascii,
-            )
-            .join("\n"),
-            None => format!("binary file {shown} changed"),
-        };
-        entries.push(Entry::notice(format!(
-            "--- {old_label}\n+++ {new_label}\n{body}"
-        )));
-    }
-    if entries.is_empty() {
-        return Err(under.map_or_else(
-            || "no changes in this session".to_owned(),
-            |path| format!("no changes under {path}"),
-        ));
-    }
-    Ok(entries)
 }
 
 /// Adds a finished turn to the usage ledger.

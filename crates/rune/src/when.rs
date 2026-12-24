@@ -19,6 +19,11 @@ pub fn now() -> SystemTime {
     now
 }
 
+const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
 /// The time of day where the user is, `06:34`, with the day when it is not
 /// today: `Fri 25 Dec 06:34`.
 #[must_use]
@@ -39,16 +44,19 @@ fn in_zone(at: SystemTime, now: SystemTime, offset: i64) -> Option<String> {
             .duration_since(SystemTime::UNIX_EPOCH)
             .ok()?
             .as_secs();
-        jiff::Timestamp::from_second(i64::try_from(seconds).ok()?.checked_add(offset)?).ok()
+        let seconds = i64::try_from(seconds).ok()?.checked_add(offset)?;
+        let moment = jiff::Timestamp::from_second(seconds).ok()?;
+        Some(jiff::tz::Offset::UTC.to_datetime(moment))
     };
     let (at, now) = (there(at)?, there(now)?);
-    let day = |moment: jiff::Timestamp| moment.strftime("%Y-%m-%d").to_string();
-    let format = if day(at) == day(now) {
-        "%H:%M"
-    } else {
-        "%a %-d %b %H:%M"
-    };
-    Some(at.strftime(format).to_string())
+    let clock = format!("{:02}:{:02}", at.hour(), at.minute());
+    if at.date() == now.date() {
+        return Some(clock);
+    }
+    let weekday = usize::try_from(at.weekday().to_monday_zero_offset()).ok()?;
+    let month = usize::try_from(at.month()).ok()?.checked_sub(1)?;
+    let (weekday, month) = (WEEKDAYS.get(weekday)?, MONTHS.get(month)?);
+    Some(format!("{weekday} {} {month} {clock}", at.day()))
 }
 
 /// How long it is until `at`: `2 h 10 min`, and seconds in the last minute.

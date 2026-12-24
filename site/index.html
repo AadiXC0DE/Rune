@@ -585,14 +585,14 @@
     <div class="wrap">
       <div>
         <h2>Budgets</h2>
-        <p class="aside">Checked on every pull request; the build fails when one is exceeded. The size is from the build of 23 December 2026. The other values are from 7 December 2026.</p>
+        <p class="aside">Checked on every pull request; the build fails when one is exceeded. The size is from the build of 24 December 2026. The other values are from 7 December 2026.</p>
         <details class="how">
           <summary>How it is measured</summary>
           <p>Every pull request builds the static Linux binary as a release does and checks it against an 8 MiB size ceiling, and every published binary is checked again when it is released. It also checks startup work ceilings of 2 ms for <code>--version</code> and <code>--help</code>. Work uses the baseline-subtracted minimum-of-31, clamped to zero: the baseline is system <code>true</code> on Unix and an empty Rust executable on Windows. If no baseline is available, the budget fails because startup work ceilings cannot be enforced. Budget output also reports raw process latency minimum, median and p95. It assembles the system prompt from the checkout and checks it against a 6 KiB per-turn ceiling.</p>
         </details>
       </div>
       <dl>
-        <div><dt>Binary, static Linux</dt><dd><span class="value">7.05<small>MiB</small></span><div class="meter"><i style="--v:88.1%"></i></div><span class="ceiling">ceiling 8 MiB</span></dd></div>
+        <div><dt>Binary, static Linux</dt><dd><span class="value">7.79<small>MiB</small></span><div class="meter"><i style="--v:97.3%"></i></div><span class="ceiling">ceiling 8 MiB</span></dd></div>
         <div><dt>Startup work, version</dt><dd><span class="value">0.67<small>ms</small></span><div class="meter"><i style="--v:33.5%"></i></div><span class="ceiling">ceiling 2 ms</span></dd></div>
         <div><dt>System prompt, per turn</dt><dd><span class="value">4.69<small>KiB</small></span><div class="meter"><i style="--v:78.1%"></i></div><span class="ceiling">ceiling 6 KiB</span></dd></div>
         <div><dt>Tool schemas, 16 tools</dt><dd><span class="value">8.80<small>KiB</small></span><div class="meter"><i style="--v:97.7%"></i></div><span class="ceiling">ceiling 9 KiB</span></dd></div>

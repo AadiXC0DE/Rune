@@ -2570,8 +2570,14 @@ fn kept_from_cut(err: &rune_net::error::NetError) -> Option<StreamOutcome> {
 }
 
 /// The `dialect:model` a request goes to, recorded with the turn it produces.
+/// With a named account it is `dialect@account:model`.
 fn request_origin(host: &dyn Host) -> String {
-    format!("{}:{}", host.dialect().reasoning_source(), host.model())
+    format!(
+        "{}{}:{}",
+        host.dialect().reasoning_source(),
+        host.endpoint().account,
+        host.model()
+    )
 }
 
 /// Builds the next request from `history` as the loop sends it, before the
@@ -4039,7 +4045,7 @@ fn prepare_call(
             Ok(Authorized::Ready(arguments, context)) => Ok(Cleared {
                 call: effective,
                 arguments,
-                context,
+                context: *context,
                 note,
             }),
             Ok(Authorized::Rewrite(call)) => {
@@ -4077,7 +4083,7 @@ fn prepare_call(
         Ok(Authorized::Ready(arguments, context)) => Ok(Cleared {
             call: effective,
             arguments,
-            context,
+            context: *context,
             note,
         }),
         Ok(Authorized::Rewrite(call)) => {
@@ -4156,7 +4162,7 @@ fn with_note(mut result: CallResult, note: Option<&str>) -> CallResult {
 /// What `authorize` cleared a call for.
 enum Authorized {
     /// The call may run with these arguments and context.
-    Ready(serde_json::Value, ExecutionContext),
+    Ready(serde_json::Value, Box<ExecutionContext>),
     /// A hook replaced the arguments; the new call is prepared again.
     Rewrite(PreparedCall),
 }
@@ -4444,7 +4450,7 @@ fn authorize(
         call: call.clone(),
         activity,
     });
-    Ok(Authorized::Ready(arguments, context))
+    Ok(Authorized::Ready(arguments, Box::new(context)))
 }
 
 /// Every path a patch touches with the tool it is decided as, in patch order:

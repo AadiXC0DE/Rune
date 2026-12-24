@@ -433,8 +433,13 @@ pub const RUN: &[CommandSpec] = &[
             ),
         ],
         summary: "Connect a model provider, choosing from a list",
-        usage: "rune connect [<name> | brave | tavily] [--url <url>] [--key-env <name>] [--plain-http] [--new-account] [--json]",
+        usage: "rune connect [<name> | brave | tavily] [--as <account>] [--url <url>] [--key-env <name>] [--plain-http] [--new-account] [--json]",
         flags: &[
+            option(
+                "--as",
+                "account",
+                "Your name for a second account at that provider, with a key of its own, as in work.",
+            ),
             option(
                 "--url",
                 "url",

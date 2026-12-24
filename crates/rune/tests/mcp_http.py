@@ -74,6 +74,7 @@ def run_fixture(scenario, terminal=False):
                                                           "inputSchema": SCHEMA}]}}
                     else:
                         assert method == "tools/call", request
+                        assert request["params"].pop("_meta") == {"progressToken": request["id"]}, request
                         assert request["params"] == {"name": "echo", "arguments": {"text": "hello HTTP"}}
                         response = {"result": {"content": [{"type": "text", "text": "HTTP: hello HTTP"}]}}
                     self.reply(json.dumps({"jsonrpc": "2.0", "id": request["id"], **response}).encode())

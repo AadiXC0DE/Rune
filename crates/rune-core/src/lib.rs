@@ -22,6 +22,7 @@ pub mod paths;
 pub mod private_files;
 pub mod secrets;
 pub mod sort;
+pub mod time;
 pub mod tls;
 pub mod tool;
 

@@ -4,7 +4,7 @@
 //! turn and the guard that answers a repeated check without running it again.
 
 use crate::command::{is_assignment, program_name, script_argument};
-use crate::command_line::{Command, split};
+use crate::command_line::{Command, Next, split};
 
 /// Commands that run a project's tests, build, type checker or linter, as leading words.
 pub const CHECK_COMMANDS: &[&[&str]] = &[
@@ -145,6 +145,83 @@ pub fn ends_with_check(line: &str) -> bool {
         .filter(|command| command.scripts().is_empty())
         .find(|command| is_check(command) || is_check_script(command) || !only_reads(command))
         .is_some_and(|command| is_check(command) || is_check_script(command))
+}
+
+/// Whose the exit status of a line with a check is.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Status {
+    /// The check's, or nobody can tell: a line that failed is a check that failed.
+    Check,
+    /// That of a look at something after the check, such as a `grep`, which fails
+    /// when it finds nothing. It says nothing of the check.
+    Look,
+    /// The check's own is printed by an `echo` right after it, behind this text.
+    Printed(String),
+    /// `check || something`: the line goes well either way. With an `echo` this is
+    /// what it prints when the check failed.
+    Caught(Option<String>),
+}
+
+/// Says whose the exit status of a line with a check is.
+///
+/// Anything but [`Status::Check`] is only for a plain line with a single check in
+/// it, where what follows is known for certain. A line that sets shell options,
+/// ends itself, tests a condition or has a group in it is not one.
+#[must_use]
+pub fn status_of(line: &str) -> Status {
+    /// Programs that fail for want of what they look for.
+    const LOOKS: [&str; 10] = [
+        "[", "command", "diff", "egrep", "fgrep", "grep", "ls", "rg", "test", "which",
+    ];
+    /// Words after which the commands of a line are not simply run in turn.
+    const DECIDE: [&str; 20] = [
+        "!", "[[", "break", "case", "continue", "do", "elif", "else", "eval", "exec", "exit",
+        "for", "if", "return", "set", "source", "then", "trap", "until", "while",
+    ];
+    let commands = split(line);
+    let checks = |command: &Command| is_check(command) || is_check_script(command);
+    let plain = !line.contains(['(', '{', '`'])
+        && commands.iter().all(|command| {
+            command.scripts().is_empty()
+                && !command.unread
+                && !command
+                    .words
+                    .first()
+                    .is_some_and(|word| DECIDE.contains(&word.as_str()))
+        });
+    let mut found = commands.iter().enumerate().filter(|(_, one)| checks(one));
+    let (Some((at, check)), None, true) = (found.next(), found.next(), plain) else {
+        return Status::Check;
+    };
+    let Some((last, after)) = commands
+        .get(at.saturating_add(1)..)
+        .and_then(<[Command]>::split_last)
+    else {
+        return Status::Check;
+    };
+    let follower = after.first().unwrap_or(last);
+    let echoed = follower
+        .words
+        .split_first()
+        .filter(|(program, _)| *program == "echo")
+        .map(|(_, words)| words.join(" "));
+    match check.next {
+        Next::Then => {
+            if let Some((before, _)) = echoed.as_deref().and_then(|text| text.split_once("$?")) {
+                return Status::Printed(before.to_owned());
+            }
+        }
+        // Whatever comes after it, the check is not heard any more.
+        Next::Or => return Status::Caught(echoed.filter(|text| !text.contains('$'))),
+        _ => {}
+    }
+    let program = program_words(last).first().cloned().unwrap_or_default();
+    let before = after.last().map_or(check.next, |command| command.next);
+    if LOOKS.contains(&program.as_str()) && matches!(before, Next::Then | Next::Pipe) {
+        Status::Look
+    } else {
+        Status::Check
+    }
 }
 
 /// True when a check comes after a command that can have changed files, and what
@@ -462,6 +539,54 @@ mod tests {
         assert!(script_patterns().contains(&"npm run test:*".to_owned()));
         assert!(!allow_patterns().contains(&"npx tsc *".to_owned()));
         assert!(allow_patterns().contains(&"tsc *".to_owned()));
+    }
+
+    #[test]
+    fn a_status_is_the_checks_unless_it_is_certain_that_it_is_not() {
+        let printed = |text: &str| Status::Printed(text.to_owned());
+        for (line, expected) in [
+            (
+                "npm test > out.txt; cat out.txt; grep -c warning out.txt",
+                Status::Look,
+            ),
+            ("npm test 2>&1 | tail -12; which tsc npx", Status::Look),
+            ("cd app && npm test 2>&1 | grep -i error", Status::Look),
+            ("npm test\nls missing", Status::Look),
+            (
+                "npm test > o.txt 2>&1; echo \"exit=$?\"; grep -c x o.txt",
+                printed("exit="),
+            ),
+            ("npx tsc --noEmit; echo exit $?", printed("exit ")),
+            (
+                "cargo build || echo failed",
+                Status::Caught(Some("failed".to_owned())),
+            ),
+            ("cargo build || true", Status::Caught(None)),
+        ] {
+            assert_eq!(status_of(line), expected, "{line}");
+        }
+        for line in [
+            "cargo test",
+            "cargo test && cargo clippy && git status",
+            "npm test && npm run lint && git add -A",
+            "npm test && npm run build && node dist/a.js",
+            "set -e; cargo test; ls",
+            "set -o pipefail; npm run lint | grep -v note",
+            "cargo test; cargo build 2>&1 | grep -c warning",
+            "cargo clippy > l.txt 2>&1; c=$?; tail -5 l.txt; exit $c",
+            "npx vitest run; c=$?; exit $c",
+            "go test -v ./... ; exit $?",
+            "cargo clippy 2>&1 | grep nothing; exit ${PIPESTATUS[0]}",
+            "npm test && grep -c x out.txt",
+            "npm test; cd app && ls missing",
+            "npm test; ./deploy.sh",
+            "if cargo test; then ls missing; fi",
+            "bash -c 'cargo test; ls missing'",
+            "(cargo test; exit 1); ls",
+            "ls missing",
+        ] {
+            assert_eq!(status_of(line), Status::Check, "{line}");
+        }
     }
 
     #[test]

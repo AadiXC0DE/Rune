@@ -93,7 +93,8 @@ it throws a `RuneError` with code `OPTIONS` before anything runs.
 and runs it; a `bin` or `RUNE_BIN` that names something unusable is still an
 error. Without a published archive for the platform it throws
 `RuneBinaryNotFoundError` naming the platform.
-Set `provider` to a non-empty provider name to pass `--provider <name>`.
+Set `provider` to a non-empty provider name to pass `--provider <name>`. A named account is
+one too, as in `anthropic@work`.
 Set `offline: true` to pass `--offline`; false or omission adds no offline flag
 and leaves the binary's configured offline setting in effect. Both flags are
 passed before `ask`, as are `model` and `effort`. Invalid provider values and

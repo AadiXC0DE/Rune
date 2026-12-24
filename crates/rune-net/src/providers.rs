@@ -9,7 +9,7 @@
 //! themselves is not in it, because an endpoint nobody has written down cannot
 //! be guessed.
 
-use rune_core::config::Provider;
+use rune_core::config::{ACCOUNT_SEPARATOR, Provider, account_of, is_account};
 
 /// How a connection to a provider is authenticated.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -478,14 +478,52 @@ pub const USER_AGENT: &str = concat!("rune/", env!("CARGO_PKG_VERSION"));
 /// Returns the entry for a provider name as the user wrote it.
 ///
 /// Matching is on the names a provider is known by, so `openai` and
-/// `responses` both find the OpenAI entry.
+/// `responses` both find the OpenAI entry. A named account finds the entry of
+/// its provider, whose name is then not that of the connection.
 #[must_use]
 pub fn lookup(name: &str) -> Option<&'static KnownProvider> {
     let wanted = name.trim().to_ascii_lowercase();
+    let wanted = account_of(&wanted);
     KNOWN_PROVIDERS
         .iter()
-        .find(|entry| entry.name == wanted || aliases(entry.name).contains(&wanted.as_str()))
+        .find(|entry| entry.name == wanted || aliases(entry.name).contains(&wanted))
 }
+
+/// Returns the entry a named account is connected with: that of its provider
+/// under the account's own name, and without the variable, whose key is the
+/// provider's unnamed account's. `None` when the provider is not in the table
+/// or is not one people have accounts with.
+#[must_use]
+pub fn account(name: &str) -> Option<&'static KnownProvider> {
+    static NAMED: std::sync::Mutex<Vec<&'static KnownProvider>> = std::sync::Mutex::new(Vec::new());
+
+    let name = name.trim().to_ascii_lowercase();
+    let account = name.strip_prefix(account_of(&name))?.get(1..)?;
+    let entry = lookup(&name)
+        .filter(|entry| matches!(entry.group, ProviderGroup::Direct | ProviderGroup::Gateway))?;
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte);
+    if account.len() > MAX_ACCOUNT_NAME || !account.bytes().all(plain) {
+        return None;
+    }
+    let name = format!("{}{ACCOUNT_SEPARATOR}{account}", entry.name);
+    let mut named = NAMED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(known) = named.iter().find(|known| known.name == name) {
+        return Some(known);
+    }
+    // Kept for the process, as the table is: one for each name a person types.
+    let made: &'static KnownProvider = Box::leak(Box::new(KnownProvider {
+        name: Box::leak(name.into_boxed_str()),
+        key_variable: None,
+        ..*entry
+    }));
+    named.push(made);
+    Some(made)
+}
+
+/// Longest name of an account, in bytes.
+pub const MAX_ACCOUNT_NAME: usize = 32;
 
 /// Returns the provider that issues keys of a kind
 /// [`rune_core::secrets::token_kind`] names, where only one does.
@@ -509,20 +547,10 @@ pub fn issuer(kind: &str) -> Option<&'static KnownProvider> {
 /// provider is unknown.
 #[must_use]
 pub fn aliases(name: &str) -> &'static [&'static str] {
-    match name {
-        "openai" => &["responses"],
-        "gemini" => &["google"],
-        "chat_completions" => &["chat-completions"],
-        "opencode" => &["zen", "opencode-zen"],
-        "opencode-go" => &["go", "zen-go"],
-        "zai" => &["glm", "z.ai"],
-        "moonshot" => &["kimi"],
-        "xai" => &["grok"],
-        "vercel" => &["ai-gateway"],
-        "lmstudio" => &["lm-studio"],
-        "llamacpp" => &["llama.cpp", "llama-server"],
-        _ => &[],
-    }
+    rune_core::config::PROVIDER_ALIASES
+        .iter()
+        .find(|(preset, _)| *preset == name)
+        .map_or(&[], |(_, aliases)| aliases)
 }
 
 /// Returns the presets whose name or alias resembles an unknown one, nearest
@@ -605,10 +633,11 @@ pub fn is_hosted(url: &str) -> bool {
 ///
 /// Falls back to the credential layer for a provider that is not in the table,
 /// so a name the user made up still reads a variable if one is configured for
-/// it.
+/// it. A named account has none: what is exported is the unnamed one's.
 #[must_use]
 pub fn key_variable(name: &str) -> Option<&'static str> {
     lookup(name)
+        .filter(|_| !is_account(name))
         .and_then(|entry| entry.key_variable)
         .or_else(|| crate::auth::default_variables(name).first().copied())
 }
@@ -630,10 +659,10 @@ pub fn dialect_for(provider: &Provider) -> Box<dyn crate::provider::Provider> {
 /// Anthropic reads the key from its own header and refuses a bearer token for
 /// it. Gemini uses `x-goog-api-key`; other dialects take a bearer token.
 #[must_use]
-pub const fn auth_style(provider: &Provider) -> crate::transport::AuthStyle {
-    match provider {
-        Provider::Anthropic => crate::transport::AuthStyle::ApiKeyHeader,
-        Provider::Gemini => crate::transport::AuthStyle::GoogleApiKeyHeader,
+pub fn auth_style(provider: &Provider) -> crate::transport::AuthStyle {
+    match provider.dialect() {
+        "anthropic" => crate::transport::AuthStyle::ApiKeyHeader,
+        "gemini" => crate::transport::AuthStyle::GoogleApiKeyHeader,
         _ => crate::transport::AuthStyle::Bearer,
     }
 }
@@ -658,6 +687,9 @@ pub fn endpoint(
     let mut endpoint = crate::transport::Endpoint::new(base_url.to_owned(), credential.to_owned())
         .with_auth(auth_style(provider))
         .offline(offline);
+    if let Some(account) = name.strip_prefix(account_of(name)) {
+        account.clone_into(&mut endpoint.account);
+    }
     for (header, value) in lookup(name)
         .map(|entry| entry.required_headers)
         .unwrap_or_default()
@@ -813,6 +845,55 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// What depends on who the provider is holds for its accounts, and the
+    /// exported key does not.
+    #[test]
+    fn a_named_account_is_all_its_provider_is_but_for_the_key() {
+        for entry in KNOWN_PROVIDERS {
+            let name = format!("{}@work", entry.name);
+            let direct = matches!(entry.group, ProviderGroup::Direct | ProviderGroup::Gateway);
+            let Some(account) = account(&name) else {
+                assert!(!direct, "{name}");
+                continue;
+            };
+            assert!(direct, "{name}");
+            assert_eq!(account.name, name);
+            assert_eq!(account.key_variable, None);
+            assert_eq!(key_variable(&name), None);
+            assert!(crate::auth::default_variables(&name).is_empty());
+            let (own, other) = (entry.provider(), account.provider());
+            assert_eq!(other.as_str(), name);
+            assert_eq!(own.dialect(), other.dialect(), "{name}");
+            assert_eq!(auth_style(&own), auth_style(&other), "{name}");
+            assert_eq!(base_url(&name), entry.base_url);
+            assert_eq!(crate::models_dev::catalog_key(&name), entry.models_dev_key);
+            assert_eq!(crate::compat::canonical_preset(&name), entry.name);
+            assert_eq!(
+                crate::chatgpt::is_plan(&name),
+                crate::chatgpt::is_plan(entry.name)
+            );
+            assert_eq!(
+                endpoint(&other, "https://a.test", "", false, &[]).account,
+                "@work"
+            );
+            assert_eq!(endpoint(&own, "https://a.test", "", false, &[]).account, "");
+        }
+        // An alias is the provider's name, and the same account is made once.
+        let kimi = account("Kimi@Work").expect("an account");
+        assert_eq!(kimi.name, "moonshot@work");
+        assert!(std::ptr::eq(kimi, account("moonshot@work").expect("known")));
+        for none in [
+            "anthropic",
+            "anthropic@",
+            "@work",
+            "anthropic@a b",
+            "mine@work",
+        ] {
+            assert!(account(none).is_none(), "{none}");
+        }
+        assert!(account(&format!("anthropic@{}", "x".repeat(33))).is_none());
     }
 
     #[test]

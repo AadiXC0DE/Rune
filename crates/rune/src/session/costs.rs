@@ -104,9 +104,10 @@ impl SessionHost {
         requests: u64,
     ) -> Option<u64> {
         let cost = self.prices.cost_now(provider.as_str(), model, usage);
-        // Only a child is served by another provider than the one in use.
-        let elsewhere = (kind == HelperKind::Main
-            && *provider != self.permission_settings.provider)
+        // Only a child is served by another provider than the one in use. What a
+        // named account paid is told apart from the rest in any case.
+        let elsewhere = (rune_core::config::is_account(provider.as_str())
+            || kind == HelperKind::Main && *provider != self.permission_settings.provider)
             .then(|| rune_core::config::provider_key(provider));
         lock_value(&self.costs.totals).record(
             crate::helper_usage::label(kind),
@@ -409,25 +410,20 @@ struct Served<'a> {
 impl Totals {
     /// Restores persisted counts without dropping usage covered by compaction.
     pub(super) fn from_saved(state: &rune_session::store::SessionState) -> Self {
-        use std::collections::BTreeSet;
-
         use rune_session::event::SessionEvent;
 
         // A legacy final message has no finish marker. Explicit boundaries
         // and streaming journals prevent partial answers from counting as one.
-        let journalled: BTreeSet<_> = state
-            .events
-            .iter()
-            .filter_map(|frame| match frame.event {
-                SessionEvent::AssistantDelta { turn, .. }
-                | SessionEvent::AssistantReset { turn }
-                | SessionEvent::TurnFinished { turn }
-                | SessionEvent::TurnCancelled { turn }
-                | SessionEvent::TurnFailed { turn, .. }
-                | SessionEvent::TurnInterrupted { turn } => Some(turn),
-                _ => None,
-            })
-            .collect();
+        let events = state.events.iter();
+        let journalled = rune_core::sort::set(events.filter_map(|frame| match frame.event {
+            SessionEvent::AssistantDelta { turn, .. }
+            | SessionEvent::AssistantReset { turn }
+            | SessionEvent::TurnFinished { turn }
+            | SessionEvent::TurnCancelled { turn }
+            | SessionEvent::TurnFailed { turn, .. }
+            | SessionEvent::TurnInterrupted { turn } => Some(turn),
+            _ => None,
+        }));
         // For each turn, its responses and the counts written with them. A
         // request may have only one of the two: one that was cut off has no
         // response, and some providers count nothing. A log of an earlier
@@ -514,12 +510,13 @@ impl Totals {
         let Served {
             provider, model, ..
         } = *at;
+        let name = match at.elsewhere {
+            Some(provider) => format!("{model} on {provider}"),
+            None => model.to_owned(),
+        };
         match label {
-            Some(label) => self.helper_models.entry(format!("{model} ({label})")),
-            None => self.by_model.entry(match at.elsewhere {
-                Some(provider) => format!("{model} on {provider}"),
-                None => model.to_owned(),
-            }),
+            Some(label) => self.helper_models.entry(format!("{name} ({label})")),
+            None => self.by_model.entry(name),
         }
         .or_default()
         .add(provider, model, usage, cost, requests);

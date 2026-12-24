@@ -24,10 +24,9 @@ use super::servers::{mcp_command, mcp_login};
 use super::status::{SessionInfo, render_settings, render_status, set_statusline};
 use super::text::{error_note, output_lines};
 use super::theme::{set_theme_named, theme_names};
-use super::undo::diff_entries;
 use super::viewer::view_text;
 use super::warming::ends_warming;
-use super::{SessionHost, aside, lock_value, model_picker};
+use super::{SessionHost, aside, lock_value, model_picker, review};
 use crate::checkpoint::RestoreAsk;
 use crate::session_log;
 
@@ -141,10 +140,12 @@ impl Conversation<'_> {
                 note("accessible mode: copy the reply from terminal scrollback".to_owned());
             }
             Handled::Copy(arguments) => note(self.copy(&arguments)),
-            Handled::Diff(path) => match diff_entries(host, path.as_deref()) {
-                Ok(entries) if keys.reader.is_active() && !host.accessible => {
-                    view_text(keys.reader, host, entries)?;
+            Handled::Diff(path) if keys.reader.is_active() && !host.accessible => {
+                if let Err(line) = review::review(keys.reader, host, path.as_deref(), false) {
+                    note(line);
                 }
+            }
+            Handled::Diff(path) => match review::diff_entries(host, path.as_deref(), false) {
                 Ok(entries) => {
                     for entry in entries {
                         note(format!("{}\n", entry.text));
@@ -230,7 +231,12 @@ impl Conversation<'_> {
             Handled::Aside(None) => note(aside::USAGE.to_owned()),
             Handled::Aside(Some(question)) => self.aside(&question, keys, &mut note),
             Handled::Pin(constraint) => self.pin(constraint, &mut note)?,
-            Handled::Resume(requested) => self.resume(requested, sink, keys, &mut note)?,
+            // Its conversation is not sent to another account unasked.
+            Handled::Resume(requested) => match self.resume(requested, sink, keys, &mut note)? {
+                Some(Ok(model)) => return Ok(Step::UseModel { model, keep: false }),
+                Some(Err(why)) => note(why),
+                None => {}
+            },
             Handled::Rename(title) => {
                 // The input loop and stream observer share one recorder;
                 // its lock serializes every write to the session log.
@@ -251,9 +257,10 @@ impl Conversation<'_> {
                 if !host.setup.is_connected()
                     || model_picker::is_elsewhere(host, config, &model) =>
             {
-                return Ok(Step::UseModel(model));
+                return Ok(Step::UseModel { model, keep: true });
             }
             Handled::SetModel(model) => {
+                let model = model_picker::without_provider(config, &model).to_owned();
                 // Named inline, so no listing describes it; a window no
                 // other source states leaves the one in force.
                 let resolved =
@@ -568,7 +575,7 @@ pub(super) fn turn_command(
                 turn_reply(host),
                 no_conversation,
             )),
-            Handled::Diff(path) => match diff_entries(host, path.as_deref()) {
+            Handled::Diff(path) => match review::diff_entries(host, path.as_deref(), true) {
                 Ok(entries) => {
                     lines.extend(entries.into_iter().flat_map(|entry| {
                         entry.text.lines().map(str::to_owned).collect::<Vec<_>>()
@@ -742,8 +749,9 @@ pub(super) enum Step {
     },
     /// Connect a provider, then maybe send the failed message again.
     Connect(Option<String>),
-    /// Go on with this model, named without the list.
-    UseModel(String),
+    /// Go on with this model, named without the list, and start the next session
+    /// on it too when it is to be kept.
+    UseModel { model: String, keep: bool },
     /// Put back files: undo, undo despite outside changes, or redo.
     Restore(RestoreAsk),
 }

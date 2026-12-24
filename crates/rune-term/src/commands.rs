@@ -155,7 +155,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "diff",
         arguments: "[path]",
-        summary: "show the changes this session made",
+        summary: "read what this session changed and comment on it",
     },
     Builtin {
         name: "export",

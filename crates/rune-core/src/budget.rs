@@ -250,8 +250,10 @@ pub enum LimitName {
     ProviderMaxAttempts,
     /// Time the user has to answer an ACP permission request or question.
     AcpPermissionTimeoutMs,
-    /// Time allowed for one MCP operation.
+    /// Silence allowed in one MCP operation; a progress report starts it anew.
     McpOperationTimeoutMs,
+    /// Time one MCP tool call may take in all, however much progress it reports.
+    McpCallLimitMs,
     /// Time allowed for an MCP server to start and complete discovery.
     McpStartupTimeoutMs,
     /// Automatic restarts permitted for a local MCP server.
@@ -320,6 +322,7 @@ impl LimitName {
             Self::ProviderMaxAttempts,
             Self::AcpPermissionTimeoutMs,
             Self::McpOperationTimeoutMs,
+            Self::McpCallLimitMs,
             Self::McpStartupTimeoutMs,
             Self::McpRestartLimit,
             Self::ReviewContextBytes,
@@ -372,6 +375,7 @@ impl LimitName {
             Self::ProviderMaxAttempts => "provider_max_attempts",
             Self::AcpPermissionTimeoutMs => "acp_permission_timeout_ms",
             Self::McpOperationTimeoutMs => "mcp_operation_timeout_ms",
+            Self::McpCallLimitMs => "mcp_call_limit_ms",
             Self::McpStartupTimeoutMs => "mcp_startup_timeout_ms",
             Self::McpRestartLimit => "mcp_restart_limit",
             Self::ReviewContextBytes => "review_context_bytes",
@@ -425,6 +429,7 @@ impl LimitName {
             Self::ProviderMaxAttempts => Budget::Bounded(10),
             Self::AcpPermissionTimeoutMs => Budget::Unbounded,
             Self::McpOperationTimeoutMs => Budget::Bounded(60_000),
+            Self::McpCallLimitMs => Budget::Bounded(3_600_000),
             Self::McpStartupTimeoutMs => Budget::Bounded(30_000),
             Self::McpRestartLimit => Budget::Bounded(1),
             Self::ReviewContextBytes => Budget::Bounded(8 * 1024),
@@ -523,6 +528,7 @@ impl LimitName {
             | Self::ProviderRequestTimeoutMs
             | Self::AcpPermissionTimeoutMs
             | Self::McpOperationTimeoutMs
+            | Self::McpCallLimitMs
             | Self::McpStartupTimeoutMs
             | Self::ReviewTimeoutMs
             | Self::WebFetchTimeoutMs => Unit::Millis,
@@ -614,7 +620,12 @@ impl LimitName {
             Self::AcpPermissionTimeoutMs => {
                 "Time an approval or a question in an editor waits for an answer, after which it is refused."
             }
-            Self::McpOperationTimeoutMs => "Time allowed for one MCP operation.",
+            Self::McpOperationTimeoutMs => {
+                "Silence allowed in one MCP operation; a progress report starts it anew."
+            }
+            Self::McpCallLimitMs => {
+                "Time one MCP tool call or job may take in all, however much progress it reports."
+            }
             Self::McpStartupTimeoutMs => {
                 "Time allowed for an MCP server to start and be discovered."
             }

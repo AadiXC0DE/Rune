@@ -372,7 +372,32 @@ pub fn check_record(index: usize, call: &CallResult) -> Option<CheckRecord> {
             if !(checks::runs_check(&command) || checks::runs_check_script(&command)) {
                 return None;
             }
-            let passed = check.failed_tests.unwrap_or(0) == 0 && check.exit_code == Some(0);
+            let clean = check.failed_tests.unwrap_or(0) == 0 && check.failing.is_empty();
+            let mut exit_code = check.exit_code;
+            match checks::status_of(&command) {
+                // The report of the tests tells how they went. Without one the
+                // line stays failed.
+                checks::Status::Look if check.failed_tests == Some(0) => {
+                    exit_code = exit_code.map(|_| 0);
+                }
+                checks::Status::Printed(before) => {
+                    exit_code = printed_status(&call.output.text, &before).or(exit_code);
+                }
+                checks::Status::Caught(said) if exit_code == Some(0) => {
+                    let mut lines = call.output.text.lines().skip(1);
+                    match said {
+                        Some(said) if lines.any(|line| line.trim() == said.trim()) => {
+                            exit_code = Some(1);
+                        }
+                        Some(_) => {}
+                        // Nobody heard how it went, unless tests reported.
+                        None if check.failed_tests.is_none() => return None,
+                        None => {}
+                    }
+                }
+                _ => {}
+            }
+            let passed = clean && exit_code == Some(0);
             let filtered = checks::runs_filtered_check(&command);
             Some(CheckRecord {
                 index,
@@ -380,13 +405,24 @@ pub fn check_record(index: usize, call: &CallResult) -> Option<CheckRecord> {
                 command,
                 passed,
                 filtered,
-                exit_code: check.exit_code,
+                exit_code,
                 failing: check.failing.clone(),
                 signature: check.signature.clone(),
             })
         }
         _ => None,
     }
+}
+
+/// The exit status that an `echo` printed after `before`, the last one of them.
+fn printed_status(output: &str, before: &str) -> Option<i32> {
+    // The first line is the command.
+    let (_, printed) = output.split_once('\n')?;
+    printed.lines().rev().find_map(|line| {
+        let status = line.trim().strip_prefix(before.trim_start())?;
+        let digits = status.find(|c: char| !c.is_ascii_digit());
+        status[..digits.unwrap_or(status.len())].parse().ok()
+    })
 }
 
 /// Looks for a stall completed by `calls[index]`, given every call of the turn so far.
@@ -960,6 +996,49 @@ mod tests {
     fn a_failing_report_with_exit_zero_fails() {
         let calls = [edit("src/a.rs"), run("cargo test", 0, Some(1))];
         assert_eq!(Verification::of(&calls), Verification::Failed);
+    }
+
+    /// The model was told that its check had failed when only a search for a
+    /// word after it had found nothing, and the turn ended as failed.
+    #[test]
+    fn a_failure_after_the_check_is_not_held_against_it() {
+        let after = "npm test > out.txt; cat out.txt; grep -c warning out.txt";
+        let verdict = |command: &str, code: i32, failed: Option<u64>| {
+            Verification::of(&[edit("src/a.rs"), run(command, code, failed)])
+        };
+        assert_eq!(verdict(after, 1, Some(0)), Verification::Verified);
+        assert_eq!(verdict(after, 1, Some(2)), Verification::Failed);
+        // Nobody can tell, so it counts as it did.
+        assert_eq!(verdict(after, 1, None), Verification::Failed);
+        for line in [
+            "npm test",
+            "npm test 2>&1 | tail -20",
+            "npx jest --coverage; exit $?",
+            "cargo test && cargo clippy && git status",
+        ] {
+            assert_eq!(verdict(line, 1, Some(0)), Verification::Failed, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_status_that_was_printed_or_caught_is_the_checks() {
+        let verdict = |command: &str, printed: &str, code: i32| {
+            let mut call = run(command, code, None);
+            call.output.text.push_str(printed);
+            Verification::of(&[edit("src/a.rs"), call])
+        };
+        let line = "npx tsc --noEmit > o.txt; echo \"exit=$?\"; grep -c warning o.txt";
+        assert_eq!(verdict(line, "exit=0\n0\n", 1), Verification::Verified);
+        assert_eq!(verdict(line, "exit=2\n3\n", 0), Verification::Failed);
+        // Cut off, so the line's own has to do.
+        assert_eq!(verdict(line, "", 1), Verification::Failed);
+
+        let line = "cargo build || echo failed";
+        assert_eq!(verdict(line, "error: x\nfailed\n", 0), Verification::Failed);
+        assert_eq!(verdict(line, "Finished\n", 0), Verification::Verified);
+        let line = "cargo build || true";
+        // It ran, and how it went is not known.
+        assert_eq!(verdict(line, "error: x\n", 0), Verification::Checked);
     }
 
     #[test]

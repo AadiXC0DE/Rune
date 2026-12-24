@@ -33,8 +33,24 @@
 <p>This page describes the next version. For the one the installer gives you, read the <a href="https://github.com/AadiXC0DE/Rune/blob/v0.1.18/REFERENCE.md">reference of v0.1.18</a>.</p>
 <h1>Apps and editors</h1>
 <p>Rune can be the agent inside another application: <code>rune acp</code> speaks the Agent Client Protocol on standard input and output, and the application shows the conversation, the approvals and the changes. T3 Code and Paseo run on your computer and have apps for the phone, so a session that works at your desk can be answered from the sofa. Zed shows it beside the code.</p>
+<h2>On your phone</h2>
+<p>Rune works on the computer that holds your code, and the phone shows it. There are three ways, from the most comfortable to the one that needs the least.</p>
+<h3>An app</h3>
+<p>Set up T3 Code or Paseo as described below, then pair the phone as its documentation says. You read answers and changes there, approve, and write the next message.</p>
+<h3>A terminal over SSH</h3>
+<p>Any terminal app that speaks SSH will do. On the computer, install <code>tmux</code>. From the phone, run this in your project&#39;s folder:</p>
+<pre>tmux new -A -s rune rune</pre>
+<p>It opens the session, or goes back to the one that is open. When the phone loses its connection the work goes on, and the same line brings you back to it, with the message you had begun. The first <code>rune</code> is only a name: give each project one of its own.</p>
+<p>We tried this with a screen of 44 columns: approvals, tables and <code>/diff</code> fit. To reach a computer at home, use a private network between your devices rather than an open port.</p>
+<h3>Only a notice</h3>
+<p>A hook sends a push message when Rune needs you or has finished, and you answer at the computer. Add it to <code>config.toml</code>:</p>
+<pre>[[hooks]]
+event = &quot;notification&quot;
+name = &quot;phone&quot;
+argv = [&quot;python3&quot;, &quot;/path/to/rune/examples/hooks/notify.py&quot;, &quot;--ntfy&quot;, &quot;a-long-random-topic&quot;]</pre>
+<p>Install the ntfy app and subscribe to the same topic. Whoever knows the topic can read the notices, which may name the command that waits, so choose a name nobody guesses. With a server of your own, add <code>&quot;--ntfy-server&quot;</code> and its address.</p>
 <h2>What has been tried</h2>
-<p>Nobody has run Rune in any of the three yet. The parts of T3 Code, Paseo and Zed that talk to an agent were read in their public source on 24 December 2026, and Rune&#39;s tests send the messages found there: a whole T3 Code conversation, with a question, an approval, a stop and a restart, and what Paseo and Zed do differently. The steps inside each application come from its own documentation. If one of them does not work for you, please [open an issue](https://github.com/AadiXC0DE/Rune/issues).</p>
+<p>Nobody has run Rune in any of the three applications yet. The parts of T3 Code, Paseo and Zed that talk to an agent were read in their public source on 24 December 2026, and Rune&#39;s tests send the messages found there: a whole T3 Code conversation, with a question, an approval, a stop and a restart, and what Paseo and Zed do differently. The steps inside each application come from its own documentation. If one of them does not work for you, please [open an issue](https://github.com/AadiXC0DE/Rune/issues).</p>
 <h2>Before you start</h2>
 <p>On the computer that holds your code:</p>
 <p>1. Install Rune and connect a provider in a terminal: <code>rune connect</code>. 2. Check that it answers: <code>rune ask &quot;say hello&quot;</code>. 3. Find out where it is, for an application that does not find it by its name: <code>which rune</code>, or <code>where.exe rune</code> on Windows. Give the application that path as the command.</p>

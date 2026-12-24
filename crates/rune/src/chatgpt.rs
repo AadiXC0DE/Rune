@@ -68,9 +68,9 @@ pub fn signs_in(provider: &str) -> bool {
 
 /// What the user is told once the plan is in use, as the vendor asks for.
 #[must_use]
-pub fn in_use_lines(paths: &Paths) -> Vec<String> {
-    let account = account::load(paths).ok().flatten();
-    let who = account.map(|account| format!("signed in to ChatGPT as {}", account.name()));
+pub fn in_use_lines(paths: &Paths, name: &str) -> Vec<String> {
+    let who =
+        account::described(paths, name).map(|account| format!("signed in to ChatGPT as {account}"));
     who.into_iter()
         .chain([format!(
             "requests now use your ChatGPT plan; manage usage at {USAGE_PAGE}"
@@ -85,7 +85,8 @@ pub fn spend_limit_note(settings: &Settings) -> Option<String> {
     let limited = settings.limits.get(limit).value().is_some();
     (limited && rune_net::chatgpt::is_plan(settings.provider.as_str())).then(|| {
         format!(
-            "session_spend_cents does not apply to {NAME}: your plan covers these requests and they have no price"
+            "session_spend_cents does not apply to {}: your plan covers these requests and they have no price",
+            settings.provider
         )
     })
 }
@@ -115,11 +116,12 @@ pub fn short_cost(cost: Option<String>, provider: &str) -> Option<String> {
 /// service refuses. A key that may not list models can still be used; a plan
 /// that refuses its list refuses the rest as well.
 pub fn models(paths: &Paths, settings: &Settings, mut ask: bool) -> Result<Option<Answer>> {
+    let name = settings.provider.as_str();
     if settings.offline && stand_in().is_none() {
-        return account::check(paths).map(|()| None);
+        return account::check(paths, name).map(|()| None);
     }
     loop {
-        let answer = account::token(paths).and_then(|token| {
+        let answer = account::token(paths, name).and_then(|token| {
             provider_setup::ask_for_models(settings, Some(&token), connect_flow::LISTING_WAIT)
         });
         let refused = match answer {

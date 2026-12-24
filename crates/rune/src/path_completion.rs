@@ -170,7 +170,7 @@ fn from_index(index: &[String], prefix: &str, limits: &FileLimits) -> Option<Vec
     if found.is_empty() {
         return None;
     }
-    found.sort_by(|left, right| {
+    rune_core::sort::by(&mut found, |left, right| {
         right
             .ends_with('/')
             .cmp(&left.ends_with('/'))
