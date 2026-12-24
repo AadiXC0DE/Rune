@@ -33,6 +33,8 @@ pub struct Script {
     looks: Mutex<BTreeMap<String, u64>>,
     cancelled: Mutex<Vec<Value>>,
     next_job: AtomicU64,
+    /// What the reports of the last job carry.
+    job_token: Mutex<Value>,
 }
 
 /// Sends one message to the client; false when it is gone.
@@ -46,6 +48,7 @@ impl Script {
             looks: Mutex::default(),
             cancelled: Mutex::default(),
             next_job: AtomicU64::new(1),
+            job_token: Mutex::default(),
         })
     }
 
@@ -76,6 +79,9 @@ impl Script {
         let jobs = [
             "job",
             "job-fails",
+            "job-fails-quietly",
+            "job-busy",
+            "job-limited",
             "job-breaks",
             "job-forever",
             "job-dies",
@@ -137,10 +143,22 @@ impl Script {
                     refuse(-32602, "Failed to retrieve task: Task not found");
                     return After::Next;
                 }
+                if kind == "job-busy" && look == 2 {
+                    // Too much at work to answer, and it says how far it is.
+                    let token = self.job_token.lock().expect("token").clone();
+                    for step in 1..=8 {
+                        say(&json!({
+                            "jsonrpc": "2.0",
+                            "method": "notifications/progress",
+                            "params": { "progressToken": token, "progress": step, "total": 8 },
+                        }));
+                        std::thread::sleep(Duration::from_millis(400));
+                    }
+                }
                 let status = match (kind, look) {
                     ("job-asks", _) => "input_required",
                     (_, 1 | 2) | ("job-forever", _) => "working",
-                    ("job-fails" | "job-breaks", _) => "failed",
+                    ("job-fails" | "job-fails-quietly" | "job-breaks", _) => "failed",
                     _ => "completed",
                 };
                 result(state(job, status, &format!("part {look} of 3")));
@@ -152,6 +170,9 @@ impl Script {
                         let mut failed = text("the build broke");
                         failed["isError"] = json!(true);
                         result(failed);
+                    }
+                    "job-fails-quietly" => {
+                        result(text("the build broke"));
                     }
                     "job-breaks" => {
                         refuse(-32603, "the tool threw");
@@ -247,6 +268,7 @@ impl Script {
                     }));
                 } else {
                     let number = self.next_job.fetch_add(1, Ordering::SeqCst);
+                    *self.job_token.lock().expect("token") = token.clone();
                     let job = state(&format!("{name}#{number}"), "working", "queued");
                     say(&json!({ "jsonrpc": "2.0", "id": id, "result": { "task": job } }));
                 }

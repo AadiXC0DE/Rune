@@ -1003,8 +1003,16 @@ impl Client {
             }
             let method = if done { TASKS_RESULT } else { TASKS_GET };
             failed = false;
-            match self.ask_about(job, method, job.patience.silence, cancelled, heard) {
-                Ok(answer) if done => return Ok(answer),
+            match self.ask_about(job, method, job.patience, cancelled, heard) {
+                Ok(mut answer) if done => {
+                    // Its server may leave out what the status says.
+                    if status == "failed"
+                        && let Some(answer) = answer.as_object_mut()
+                    {
+                        answer.insert("isError".to_owned(), Value::Bool(true));
+                    }
+                    return Ok(answer);
+                }
                 Ok(answer) => {
                     state = answer;
                     alive = Instant::now();
@@ -1042,7 +1050,7 @@ impl Client {
         &self,
         job: &Job,
         method: &str,
-        timeout: Duration,
+        patience: Patience,
         cancelled: &dyn Fn() -> bool,
         heard: &mut Reporter<'_>,
     ) -> Result<Value> {
@@ -1065,7 +1073,7 @@ impl Client {
             let Some(session) = entry.session.as_mut() else {
                 return Err(unavailable(&job.server));
             };
-            session.exchange(method, &params, Patience::fixed(timeout), &cancelled, heard)
+            session.exchange(method, &params, patience, &cancelled, heard)
         })?
         .ok_or_else(|| unavailable(&job.server))
     }
@@ -1087,7 +1095,7 @@ impl Client {
             let _ = self.ask_about(
                 job,
                 TASKS_CANCEL,
-                JOB_GRACE,
+                Patience::fixed(JOB_GRACE),
                 &late,
                 &mut Reporter::new(&quiet),
             );
@@ -3567,7 +3575,9 @@ fn is_passing(error: &RuneError) -> bool {
     let observed = error.detail().observed.as_deref();
     match error.code() {
         ErrorCode::TransportFailure | ErrorCode::Timeout => true,
-        ErrorCode::RequestRejected => observed.is_some_and(|status| status.starts_with('5')),
+        // Asked again too soon is no answer about what was asked.
+        ErrorCode::RequestRejected => observed
+            .is_some_and(|status| status.starts_with('5') || matches!(status, "408" | "429")),
         _ => false,
     }
 }

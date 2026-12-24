@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -200,6 +200,17 @@ fn serve(stream: TcpStream, script: &Script) {
     if message.get("id").is_none() || message.get("method").is_none() {
         write("HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
         return;
+    }
+    let job = message["params"]["taskId"].as_str().unwrap_or_default();
+    if message["method"] == "tasks/get" && job.starts_with("job-limited") {
+        // Every other look comes too soon.
+        static LOOKS: AtomicUsize = AtomicUsize::new(0);
+        if LOOKS.fetch_add(1, Ordering::SeqCst).is_multiple_of(2) {
+            write(
+                "HTTP/1.1 429 Too Many Requests\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            );
+            return;
+        }
     }
     write("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n");
     let after = script.answer(&message, &|message| {
@@ -386,8 +397,29 @@ fn a_job_that_fails_fails_the_call_with_what_the_tool_said() {
         let outcome = run(&client, "job-fails").0.expect("a result");
         assert!(outcome.is_error);
         assert_eq!(outcome.text, "the build broke");
+        // Its status says so, whatever the result leaves out.
+        let outcome = run(&client, "job-fails-quietly").0.expect("a result");
+        assert!(outcome.is_error);
+        assert_eq!(outcome.text, "the build broke");
         let error = run(&client, "job-breaks").0.expect_err("an error");
         assert_eq!(error.message(), "the tool threw");
+    }
+}
+
+/// Both were given up as lost while the job went on.
+#[test]
+fn a_job_outlasts_a_server_that_is_busy_or_asked_too_soon() {
+    for server in Server::both(true) {
+        let client = server.client();
+        for tool in ["job-busy", "job-limited"] {
+            let (outcome, _) = run(&client, tool);
+            assert_eq!(
+                outcome.expect("a result").text,
+                "the job's result",
+                "{tool}"
+            );
+        }
+        assert!(server.received("tasks/cancel").is_empty());
     }
 }
 

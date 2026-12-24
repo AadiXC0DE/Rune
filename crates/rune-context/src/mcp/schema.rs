@@ -80,11 +80,15 @@ pub fn project_tool(server: &str, tool: &Value) -> Result<ProjectedTool> {
         .ok_or_else(|| RuneError::missing_field("inputSchema"))?;
     check_object_schema(input_schema)?;
 
+    // The protocol allows a tool without one, and a model has to be told something.
     let description = object
         .get("description")
         .and_then(Value::as_str)
-        .map(|text| shorten(text, resolve_limit(LimitName::McpDescriptionBytes)))
-        .unwrap_or_default();
+        .filter(|text| !text.trim().is_empty())
+        .map_or_else(
+            || format!("`{server_tool}` of the MCP server `{server}`, which does not describe it."),
+            |text| shorten(text, resolve_limit(LimitName::McpDescriptionBytes)),
+        );
 
     Ok(ProjectedTool {
         name: wire_name(server, &server_tool),
@@ -573,8 +577,22 @@ mod tests {
     }
 
     #[test]
-    fn a_tool_without_a_description_projects_an_empty_one() {
-        let projected = project_tool("s", &tool_with(&captured())).expect("projected");
+    fn a_tool_without_a_description_says_whose_it_is() {
+        let mut tool = tool_with(&captured());
+        let projected = project_tool("s", &tool).expect("projected");
         assert_eq!(projected.description, "Creates an issue.");
+        for description in [Some(json!("")), Some(json!(" ")), Some(json!(7)), None] {
+            let fields = tool.as_object_mut().expect("a tool");
+            match description {
+                Some(description) => fields.insert("description".to_owned(), description),
+                None => fields.remove("description"),
+            };
+            let projected = project_tool("s", &tool).expect("projected");
+            assert!(
+                projected.description.contains("of the MCP server `s`"),
+                "{}",
+                projected.description
+            );
+        }
     }
 }
