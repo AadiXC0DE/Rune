@@ -211,6 +211,7 @@ fn native_text_tool_result_signature_and_usage_round_trip() {
             }],
             replay: None,
             origin: None,
+            effort: None,
         });
         let outcome = stream_completion_observed(
             &client,

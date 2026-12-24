@@ -237,6 +237,7 @@ fn answer_orphaned_calls(messages: &[Message], _: &RequestPlan, _: bool) -> Opti
             parts: Vec::new(),
             replay: None,
             origin: None,
+            effort: None,
         };
         while let Some(next) = messages.get(index).filter(|next| next.role == Role::Tool) {
             out.push(next.clone());
@@ -405,6 +406,7 @@ mod tests {
             parts,
             replay: None,
             origin: None,
+            effort: None,
         }
     }
 

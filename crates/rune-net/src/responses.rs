@@ -1008,6 +1008,7 @@ mod tests {
                 }],
                 replay: None,
                 origin: None,
+                effort: None,
             },
         ];
         let body = Responses.build_request(&plan).expect("build");
@@ -1031,6 +1032,7 @@ mod tests {
             }],
             replay: None,
             origin: None,
+            effort: None,
         }];
         let body = Responses.build_request(&plan).expect("build");
         assert_eq!(body["input"][0]["output"], "error: not found");
@@ -1063,6 +1065,7 @@ mod tests {
             parts,
             replay: None,
             origin: None,
+            effort: None,
         }];
         plan
     }

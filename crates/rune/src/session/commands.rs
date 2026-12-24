@@ -539,7 +539,12 @@ pub(super) fn turn_command(
                 let reply = set_effort(host, requested.as_deref());
                 Some(
                     if requested.is_some() && reply.starts_with("effort set to") {
-                        format!("{reply}; applies from the next request")
+                        let from = if host.effort_starts_with_a_message() {
+                            "your next message"
+                        } else {
+                            "the next request"
+                        };
+                        format!("{reply}; applies from {from}")
                     } else {
                         reply
                     },

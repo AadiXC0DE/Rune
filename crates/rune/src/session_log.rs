@@ -1081,6 +1081,7 @@ pub fn tree_of(state: &SessionState) -> Tree {
             | SessionEvent::HarnessNote { .. }
             | SessionEvent::Checkpoint { .. }
             | SessionEvent::ResultReplaced { .. }
+            | SessionEvent::EffortSet { .. }
             | SessionEvent::ToolCallRepaired { .. } => continue,
         };
         let node = Node::new(

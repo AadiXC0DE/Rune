@@ -981,6 +981,13 @@ pub enum JournalEntry {
         /// Position, as above.
         at: u64,
     },
+    /// Requests ask for another effort from here on.
+    Effort {
+        /// Position, as above.
+        at: u64,
+        /// The effort noted, or none to take back the one of the last turn.
+        effort: Option<Effort>,
+    },
 }
 
 /// Text a host appends to the last tool result of a step, with keys marking what it
@@ -2565,6 +2572,19 @@ fn request_origin(host: &dyn Host) -> String {
     )
 }
 
+/// Notes in the conversation, and in the journal, the effort of the request that
+/// is about to be sent, for a model that takes a new one without a new start.
+pub(crate) fn note_effort(host: &dyn Host, history: &mut History) {
+    let (compat, traits) = host.compat(&host.model());
+    let effort = host.effort();
+    if traits.effort_inside(&compat, effort).is_some()
+        && let Some(entry) =
+            history.follow_effort(effort, |effort| traits.effort_inside(&compat, effort))
+    {
+        host.journal(&entry);
+    }
+}
+
 /// Builds the next request from `history` as the loop sends it, before the
 /// host prepares it.
 pub fn request_plan(host: &dyn Host, history: &mut History) -> RequestPlan {
@@ -2661,6 +2681,7 @@ fn stream_with_retry(
         }
         attempt = attempt.saturating_add(1);
 
+        note_effort(host, history);
         let mut plan = request_plan(host, history);
         if last_step {
             plan.tool_choice = ToolChoice::None;

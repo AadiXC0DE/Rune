@@ -260,6 +260,7 @@ fn a_deepseek_tool_exchange_sends_reasoning_back_on_every_assistant_turn() {
             }],
             replay: None,
             origin: None,
+            effort: None,
         },
     ];
     let body = ChatCompletions.build_request(&plan).expect("build");
@@ -308,6 +309,7 @@ fn second_request(outcome: &StreamOutcome, preset: &str, model: &str, call: &str
             }],
             replay: None,
             origin: None,
+            effort: None,
         },
     ];
     ChatCompletions.build_request(&plan).expect("build")

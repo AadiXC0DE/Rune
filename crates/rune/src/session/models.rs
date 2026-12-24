@@ -162,6 +162,30 @@ impl SessionHost {
         )
     }
 
+    /// Whether another effort starts with the next message, inside the conversation,
+    /// rather than with the next request.
+    pub(super) fn effort_starts_with_a_message(&self) -> bool {
+        let (compat, traits) = self.compat.resolve(&self.model_name());
+        let (_, effort) = self.effective_effort();
+        traits.effort_inside(&compat, effort).is_some()
+    }
+
+    /// What going on at `after` instead of `before` costs, said for a Claude model
+    /// that then reads what was already said from the start.
+    fn effort_cost(&self, before: Effort, after: Effort) -> &'static str {
+        let (compat, traits) = self.compat.resolve(&self.model_name());
+        let kept = |effort| traits.effort_inside(&compat, effort).is_some();
+        let sent = self.meter.used.load(std::sync::atomic::Ordering::Relaxed) > 0;
+        if traits.family != rune_net::compat::Family::Claude
+            || !sent
+            || before == after
+            || (kept(before) && kept(after))
+        {
+            return "";
+        }
+        "; the next one pays for the whole conversation again, as nothing cached for the old level counts"
+    }
+
     /// Returns whether a model has been chosen.
     fn has_model(&self) -> bool {
         !lock_model(&self.model).trim().is_empty()
@@ -332,6 +356,7 @@ pub(super) fn set_effort(host: &SessionHost, requested: Option<&str>) -> String 
     else {
         return format!("`{requested}` is not an effort this provider accepts; choose {names}");
     };
+    let (_, before) = host.effective_effort();
     *host
         .effort
         .lock()
@@ -339,8 +364,9 @@ pub(super) fn set_effort(host: &SessionHost, requested: Option<&str>) -> String 
     host.effort_set
         .store(true, std::sync::atomic::Ordering::Relaxed);
     let effective = rune_net::compat::clamp_effort(level, accepted);
+    let cost = host.effort_cost(before, effective);
     if effective == level {
-        return format!("effort set to {level} for the requests that follow");
+        return format!("effort set to {level} for the requests that follow{cost}");
     }
     // The answer says it, so the next turn does not say it again.
     host.effort_noticed
@@ -348,7 +374,7 @@ pub(super) fn set_effort(host: &SessionHost, requested: Option<&str>) -> String 
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert((model.clone(), level.as_str()));
     format!(
-        "effort set to {effective} for the requests that follow ({level} is not accepted by {model})"
+        "effort set to {effective} for the requests that follow ({level} is not accepted by {model}){cost}"
     )
 }
 
@@ -793,6 +819,37 @@ mod tests {
                 .expect("noticed")
                 .contains(&("claude-sonnet-4-6".to_owned(), "xhigh"))
         );
+    }
+
+    #[test]
+    fn effort_says_when_a_change_pays_for_the_conversation_again() {
+        let mut host = test_host();
+        host.compat = crate::provider_setup::CompatSource::from_settings(&claude_settings());
+        let costs = |host: &SessionHost, model: &str, level: &str| {
+            model.clone_into(&mut lock_model(&host.model));
+            set_effort(host, Some(level)).contains("pays for the whole conversation again")
+        };
+        // Nothing was sent yet.
+        assert!(!costs(&host, "claude-sonnet-5", "low"));
+        host.meter
+            .used
+            .store(50_000, std::sync::atomic::Ordering::Relaxed);
+        assert!(costs(&host, "claude-sonnet-5", "high"));
+        assert!(!costs(&host, "claude-sonnet-5", "high"));
+        // It takes the new level inside the conversation, but not without thinking.
+        assert!(!costs(&host, "claude-haiku-5-5", "low"));
+        assert!(!costs(&host, "claude-haiku-5-5", "auto"));
+        assert!(costs(&host, "claude-haiku-5-5", "none"));
+        assert!(costs(&host, "claude-haiku-5-5", "high"));
+        // Nothing is known of what another vendor's cache does.
+        assert!(!costs(&host, "gpt-6.2-sol", "low"));
+    }
+
+    fn claude_settings() -> Settings {
+        let env = rune_core::config::EnvironmentOverrides::from_lookup(|name| {
+            (name == "RUNE_PROVIDER").then(|| "anthropic".to_owned())
+        });
+        rune_core::config::load(None, None, &env)
     }
 
     #[test]

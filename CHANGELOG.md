@@ -524,6 +524,11 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Costs and limits
 
+- `/effort` in a conversation with a recent Claude model no longer pays for all of it again.
+  At Anthropic's own address the new level is said inside the conversation, from your next
+  message on, and what the provider has cached stays in use, after a resume too. Where a
+  change still costs that, `/effort` says so. `effort_in_messages` under
+  `[providers.<name>.compat]` turns it on for a gateway, or off.
 - A command is sent to the model once, in its call, and no longer a second time at the top of
   what it printed.
 - A file that a command has just printed whole counts as read, so writing over it is not

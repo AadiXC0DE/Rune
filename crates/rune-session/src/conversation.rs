@@ -55,6 +55,7 @@ pub fn journal_event(entry: &JournalEntry) -> SessionEvent {
             call_id: String::new(),
             content: String::new(),
         },
+        JournalEntry::Effort { at, effort } => SessionEvent::EffortSet { at, effort },
     }
 }
 
@@ -98,6 +99,7 @@ pub fn journal_entry(event: &SessionEvent) -> Option<JournalEntry> {
             call_id,
             content,
         }),
+        SessionEvent::EffortSet { at, effort } => Some(JournalEntry::Effort { at, effort }),
         _ => None,
     }
 }
@@ -136,6 +138,7 @@ pub fn message_events(
                 parts: message.parts.clone(),
                 replay: message.replay.clone(),
                 origin: message.origin.clone(),
+                effort: None,
             })?,
         });
         // The content above keeps the reply as the provider wrote it, for the
@@ -316,6 +319,7 @@ pub fn history_from_events(frames: &[EventFrame]) -> History {
             | SessionEvent::HarnessNote { .. }
             | SessionEvent::Checkpoint { .. }
             | SessionEvent::ResultReplaced { .. }
+            | SessionEvent::EffortSet { .. }
             | SessionEvent::ToolCallRepaired { .. } => {}
         }
     }

@@ -8,6 +8,7 @@
 //! - a run of tool results matches the preceding assistant tool calls exactly
 //! - every tool call identifier is unique within a message
 
+use rune_core::config::Effort;
 use rune_core::error::{Result, RuneError};
 use rune_core::id::ToolCallId;
 pub use rune_core::tool::{
@@ -134,6 +135,11 @@ pub struct Message {
     /// `dialect:model`, so reasoning is not replayed to a different model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
+    /// The effort asked for from this message on. The first message that names one
+    /// says what the conversation began with, each later one a change; a dialect that
+    /// cannot say it at its place sends the effort of the request alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Effort>,
 }
 
 impl Message {
@@ -145,6 +151,7 @@ impl Message {
             parts: vec![ContentPart::Text { text: text.into() }],
             replay: None,
             origin: None,
+            effort: None,
         }
     }
 
@@ -156,6 +163,7 @@ impl Message {
             parts: vec![ContentPart::Text { text: text.into() }],
             replay: None,
             origin: None,
+            effort: None,
         }
     }
 
@@ -167,6 +175,7 @@ impl Message {
             parts,
             replay: None,
             origin: None,
+            effort: None,
         }
     }
 
@@ -178,6 +187,7 @@ impl Message {
             parts,
             replay: None,
             origin: None,
+            effort: None,
         }
     }
 
@@ -344,6 +354,7 @@ mod tests {
             parts,
             replay: None,
             origin: None,
+            effort: None,
         }
     }
 

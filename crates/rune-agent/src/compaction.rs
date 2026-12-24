@@ -331,6 +331,7 @@ fn shared_prefix_request(
         return Ok(None);
     }
     let update = starts_with_checkpoint(history);
+    turn::note_effort(host, history);
     let mut request_plan = turn::request_plan(host, history);
     let has_image = request_plan.messages.iter().any(|message| {
         message

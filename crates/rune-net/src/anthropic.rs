@@ -37,6 +37,9 @@ pub const DEFAULT_MAX_TOKENS: u64 = 8192;
 /// `DEFAULT_MAX_TOKENS`.
 pub const ADAPTIVE_MAX_TOKENS: u64 = 32_768;
 
+/// The beta a request asks for when its effort changes inside the conversation.
+const EFFORT_BETA: &str = "mid-conversation-output-config-2026-07-01";
+
 /// The dialect.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Anthropic;
@@ -93,7 +96,19 @@ impl Provider for Anthropic {
         let mut messages: Vec<serde_json::Value> = Vec::new();
         // Blocks the last plan message adds, which a shared-prefix request leaves unmarked.
         let mut newest_blocks = 0;
+        // The effort at the top is part of what is cached, so it stays the one the
+        // conversation began with, and each later one stands where it began.
+        let mut opening = None;
         for message in &plan.messages {
+            match effort_mark(message, plan) {
+                Some(level) if opening.is_some() => messages.push(serde_json::json!({
+                    "role": "system",
+                    "content": [],
+                    "output_config": { "effort": effort_name(level, plan) },
+                })),
+                Some(level) => opening = Some(level),
+                None => {}
+            }
             let encoded = encode_message(message, plan)?;
             newest_blocks = encoded
                 .get("content")
@@ -125,7 +140,7 @@ impl Provider for Anthropic {
         body.insert("messages".to_owned(), serde_json::Value::Array(messages));
 
         if adaptive {
-            let (thinking, effort) = adaptive_controls(plan);
+            let (thinking, effort) = adaptive_controls(plan, opening.unwrap_or(plan.effort));
             if let Some(thinking) = thinking {
                 body.insert("thinking".to_owned(), thinking);
             }
@@ -224,33 +239,59 @@ impl Provider for Anthropic {
     }
 }
 
-/// Returns the `thinking` and `output_config.effort` values for a model with
-/// adaptive thinking.
-fn adaptive_controls(plan: &RequestPlan) -> (Option<serde_json::Value>, Option<&'static str>) {
-    let effort = match plan.effort {
-        Effort::Auto => return (None, None),
-        Effort::None => {
-            return match plan.traits.claude_thinking {
-                // Thinking cannot be turned off, so ask for as little as possible.
-                ClaudeThinking::AdaptiveAlwaysOn => (None, Some("low")),
-                ClaudeThinking::AdaptiveBetweenTools => {
-                    (Some(serde_json::json!({ "type": "between_tools" })), None)
-                }
-                _ => (Some(serde_json::json!({ "type": "disabled" })), None),
-            };
-        }
+/// The effort a message starts, where this request can say so at its place.
+fn effort_mark(message: &Message, plan: &RequestPlan) -> Option<Effort> {
+    plan.traits.effort_inside(&plan.compat, plan.effort)?;
+    message.effort
+}
+
+/// The beta header this request needs beyond those every request has.
+pub(crate) fn beta(plan: &RequestPlan) -> Option<&'static str> {
+    let mut marks = plan
+        .messages
+        .iter()
+        .filter_map(|message| effort_mark(message, plan));
+    marks.nth(1).map(|_| EFFORT_BETA)
+}
+
+/// Returns the name of a level that is one, as the endpoint spells it.
+fn effort_name(effort: Effort, plan: &RequestPlan) -> Option<&'static str> {
+    Some(match effort {
+        Effort::Auto | Effort::None => return None,
         Effort::Minimal | Effort::Low => "low",
         Effort::Medium => "medium",
         Effort::High => "high",
         Effort::Xhigh if !plan.traits.efforts.contains(&Effort::Xhigh) => "high",
         Effort::Xhigh => "xhigh",
         Effort::Max => "max",
-    };
+    })
+}
+
+/// Returns the `thinking` and `output_config.effort` values for a model with
+/// adaptive thinking, in a conversation that began with the effort `opening`.
+fn adaptive_controls(
+    plan: &RequestPlan,
+    opening: Effort,
+) -> (Option<serde_json::Value>, Option<&'static str>) {
+    if plan.effort == Effort::None {
+        return match plan.traits.claude_thinking {
+            // Thinking cannot be turned off, so ask for as little as possible.
+            ClaudeThinking::AdaptiveAlwaysOn => (None, Some("low")),
+            ClaudeThinking::AdaptiveBetweenTools => {
+                (Some(serde_json::json!({ "type": "between_tools" })), None)
+            }
+            _ => (Some(serde_json::json!({ "type": "disabled" })), None),
+        };
+    }
+    let level = effort_name(opening, plan);
+    if level.is_none() && plan.effort == Effort::Auto {
+        return (None, None);
+    }
     let mut thinking = serde_json::json!({ "type": "adaptive" });
     if plan.show_reasoning {
         thinking["display"] = serde_json::json!("summarized");
     }
-    (Some(thinking), Some(effort))
+    (Some(thinking), level)
 }
 
 /// Encodes one message into a role with content blocks.
@@ -1206,6 +1247,7 @@ mod tests {
                 }],
                 replay: None,
                 origin: None,
+                effort: None,
             },
             Message::user("one-off"),
         ];
@@ -1496,6 +1538,7 @@ mod tests {
             }],
             replay: None,
             origin: None,
+            effort: None,
         }];
         let body = Anthropic.build_request(&plan).expect("build");
         let message = &body["messages"][0];
@@ -1511,6 +1554,7 @@ mod tests {
             parts,
             replay: None,
             origin: None,
+            effort: None,
         }];
         plan
     }
@@ -1600,6 +1644,7 @@ mod tests {
                 }],
                 replay: None,
                 origin: None,
+                effort: None,
             },
         ];
         let body = Anthropic.build_request(&plan).expect("build");
@@ -1798,6 +1843,121 @@ mod tests {
                 .expect("build");
             assert_eq!(body["thinking"], *thinking, "{model} {level:?}");
             assert_eq!(body["output_config"], output_config, "{model} {level:?}");
+        }
+    }
+
+    /// Three exchanges that began at `high`, went on at `low` and ask at `effort`.
+    fn changing_plan(model: &str, base_url: &str, effort: Effort) -> RequestPlan {
+        let mut plan = claude_plan(model, effort);
+        (plan.compat, plan.traits) = crate::compat::resolve("anthropic", Some(base_url), model);
+        let said = |text: &str, effort| {
+            let mut message = Message::user(text);
+            message.effort = effort;
+            message
+        };
+        let answer = |text: &str| {
+            Message::assistant(vec![ContentPart::Text {
+                text: text.to_owned(),
+            }])
+        };
+        plan.instructions = "Be brief.".to_owned();
+        plan.messages = vec![
+            said("one", Some(Effort::High)),
+            answer("First."),
+            said("two", Some(Effort::Low)),
+            answer("Second."),
+            said("three", None),
+        ];
+        plan
+    }
+
+    const OWN: &str = "https://api.anthropic.com";
+
+    #[test]
+    fn a_new_effort_stands_in_the_conversation_where_it_began() {
+        let plan = changing_plan("claude-opus-5-6", OWN, Effort::Low);
+        let body = Anthropic.build_request(&plan).expect("build");
+        assert_eq!(
+            body["output_config"],
+            serde_json::json!({"effort": "high"}),
+            "what is cached was asked at this level"
+        );
+        assert_eq!(body["thinking"], serde_json::json!({"type": "adaptive"}));
+        let messages = body["messages"].as_array().expect("messages");
+        let roles: Vec<_> = messages.iter().map(|message| &message["role"]).collect();
+        assert_eq!(
+            roles,
+            ["user", "assistant", "system", "user", "assistant", "user"]
+        );
+        assert_eq!(
+            messages[2],
+            serde_json::json!({
+                "role": "system", "content": [], "output_config": {"effort": "low"},
+            })
+        );
+        assert_eq!(beta(&plan), Some(EFFORT_BETA));
+        assert_eq!(body.to_string().matches("cache_control").count(), 2);
+        assert!(messages[5]["content"][0].get("cache_control").is_some());
+
+        // A question on the side reads the cache up to the message before it.
+        let mut aside = plan;
+        aside.cache_markers = MarkerPolicy::SharedPrefix;
+        aside.messages[4].effort = Some(Effort::High);
+        let body = Anthropic.build_request(&aside).expect("build");
+        assert_eq!(body["messages"][5]["role"], "system");
+        assert!(
+            body["messages"][4]["content"][0]
+                .get("cache_control")
+                .is_some()
+        );
+        assert!(
+            body["messages"][6]["content"][0]
+                .get("cache_control")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_conversation_that_began_without_an_effort_goes_on_without_one_at_the_top() {
+        let mut plan = changing_plan("claude-opus-5-6", OWN, Effort::Low);
+        plan.messages[0].effort = Some(Effort::Auto);
+        let body = Anthropic.build_request(&plan).expect("build");
+        assert!(body.get("output_config").is_none());
+        assert_eq!(body["messages"][2]["output_config"]["effort"], "low");
+        plan.messages[2].effort = None;
+        assert_eq!(beta(&plan), None);
+    }
+
+    #[test]
+    fn a_new_effort_goes_to_the_top_where_the_conversation_cannot_hold_it() {
+        for (model, base_url, effort, output, thinking) in [
+            // Not a model that takes one there.
+            ("claude-sonnet-5", OWN, Effort::Low, Some("low"), "adaptive"),
+            ("claude-fable-5", OWN, Effort::Low, Some("low"), "adaptive"),
+            // Nobody says that this address passes the header on.
+            (
+                "claude-opus-5-6",
+                "https://gateway.test",
+                Effort::Low,
+                Some("low"),
+                "adaptive",
+            ),
+            // The endpoint refuses another level while thinking is off.
+            ("claude-haiku-5-5", OWN, Effort::None, None, "disabled"),
+            (
+                "claude-sonnet-5-5",
+                OWN,
+                Effort::None,
+                None,
+                "between_tools",
+            ),
+        ] {
+            let plan = changing_plan(model, base_url, effort);
+            let body = Anthropic.build_request(&plan).expect("build");
+            assert_eq!(body["output_config"]["effort"].as_str(), output, "{model}");
+            assert_eq!(body["thinking"]["type"], thinking, "{model}");
+            assert!(!body["messages"].to_string().contains("system"), "{model}");
+            assert_eq!(beta(&plan), None, "{model}");
         }
     }
 

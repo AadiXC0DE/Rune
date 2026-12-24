@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use rune_core::config::Effort;
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::id::ToolCallId;
 use rune_core::secrets;
@@ -35,6 +36,11 @@ pub struct Turn {
     /// turns and for sessions saved before it was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
+    /// The effort asked for from this turn on: what the conversation began with
+    /// on the first turn that has one, a change on each later one. See
+    /// [`Message::effort`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Effort>,
 }
 
 impl Turn {
@@ -47,6 +53,7 @@ impl Turn {
             parts,
             replay: None,
             origin: None,
+            effort: None,
         }
     }
 
@@ -686,6 +693,56 @@ impl History {
         }
     }
 
+    /// Notes that what is sent next is asked at `effort`, where that is not the
+    /// level the conversation is at. `level` says which one an effort stands for.
+    ///
+    /// Everything up to the last answer was sent before, so a change stands with
+    /// the message after it. While the model works through tool results there is
+    /// none, and the change waits: a model takes up another level only with new
+    /// input. Returns what a resume has to repeat, for the journal.
+    pub(crate) fn follow_effort(
+        &mut self,
+        effort: Effort,
+        level: impl Fn(Effort) -> Option<Effort>,
+    ) -> Option<crate::turn::JournalEntry> {
+        let last = self.turns.last()?;
+        let mut marks = self.turns.iter().rev().filter_map(|turn| turn.effort);
+        let current = marks.next();
+        // One not answered yet is written anew rather than twice.
+        let before = if last.effort.is_some() {
+            marks.next()
+        } else {
+            current
+        };
+        let same = |held: Option<Effort>| held.is_some_and(|held| level(held) == level(effort));
+        if same(current) || (current.is_some() && last.role != Role::User) {
+            return None;
+        }
+        let mark = match before {
+            None => Some(effort),
+            Some(_) if same(before) => None,
+            Some(_) => level(effort),
+        };
+        self.mark_effort(mark);
+        Some(crate::turn::JournalEntry::Effort {
+            at: u64::try_from(self.turns.len()).unwrap_or(u64::MAX),
+            effort: mark,
+        })
+    }
+
+    /// Writes an effort on the last turn, or on the first when no turn has one:
+    /// it then says what the conversation began with, wherever it stands.
+    fn mark_effort(&mut self, effort: Option<Effort>) {
+        let turn = if self.turns.iter().any(|turn| turn.effort.is_some()) {
+            self.turns.last_mut()
+        } else {
+            self.turns.first_mut()
+        };
+        if let Some(turn) = turn {
+            turn.effort = effort;
+        }
+    }
+
     /// Drops the reasoning of every answer, which its provider no longer accepts.
     pub(crate) fn forget_reasoning(&mut self) {
         for turn in &mut self.turns {
@@ -753,6 +810,7 @@ impl History {
             .collect(),
             replay: None,
             origin: None,
+            effort: None,
         });
         let mut commands = std::collections::BTreeMap::new();
         let mut messages: Vec<Message> = self
@@ -767,6 +825,7 @@ impl History {
                     .collect(),
                 replay: turn.replay.clone(),
                 origin: turn.origin.clone(),
+                effort: turn.effort,
             })
             .collect();
         if let Some(pinned) = pinned {
@@ -1114,7 +1173,8 @@ impl JournalQueue {
                 JournalEntry::Note { at, .. }
                 | JournalEntry::Checkpoint { at, .. }
                 | JournalEntry::ResultReplaced { at, .. }
-                | JournalEntry::ReasoningDropped { at } => *at,
+                | JournalEntry::ReasoningDropped { at }
+                | JournalEntry::Effort { at, .. } => *at,
             };
             if ready > len {
                 break;
@@ -1138,6 +1198,7 @@ impl JournalQueue {
                     history.replace_result(&call_id, content);
                 }
                 JournalEntry::ReasoningDropped { .. } => history.forget_reasoning(),
+                JournalEntry::Effort { effort, .. } => history.mark_effort(effort),
             }
         }
     }
@@ -1356,6 +1417,96 @@ mod tests {
             assert_eq!(holds_lines(output, file), shown, "{output:?}");
         }
         assert!(!holds_lines("a\nok\nb\n", "ok"), "too short to tell");
+    }
+
+    /// The marks of a history, by turn, starting at one.
+    fn efforts(history: &History) -> Vec<(u64, Effort)> {
+        let turns = history.turns().iter();
+        turns
+            .filter_map(|turn| turn.effort.map(|effort| (turn.seq, effort)))
+            .collect()
+    }
+
+    /// Notes `effort` as a model does whose requests without one run at `high`.
+    fn follow(history: &mut History, effort: Effort) -> Option<crate::turn::JournalEntry> {
+        history.follow_effort(effort, |effort| {
+            Some(match effort {
+                Effort::Auto => Effort::High,
+                level => level,
+            })
+        })
+    }
+
+    fn exchange(history: &mut History, effort: Effort) {
+        history.push_user("question");
+        follow(history, effort);
+        history.push_assistant(vec![ContentPart::Text {
+            text: "answer".to_owned(),
+        }]);
+    }
+
+    #[test]
+    fn a_new_effort_is_noted_once_with_the_message_it_starts_at() {
+        use Effort::{Auto, High, Low, Max};
+        let mut history = History::new();
+        exchange(&mut history, Auto);
+        // `high` is what the model does without one.
+        exchange(&mut history, High);
+        assert_eq!(efforts(&history), [(1, Auto)]);
+        exchange(&mut history, Low);
+        exchange(&mut history, Low);
+        assert_eq!(efforts(&history), [(1, Auto), (5, Low)]);
+
+        // Everything there was sent before, so a change waits for a message.
+        assert_eq!(follow(&mut history, Max), None);
+        assert_eq!(efforts(&history), [(1, Auto), (5, Low)]);
+
+        // A message nobody answered yet can still be sent at another level.
+        history.push_user("question");
+        assert!(follow(&mut history, Max).is_some());
+        assert_eq!(efforts(&history), [(1, Auto), (5, Low), (9, Max)]);
+        assert!(follow(&mut history, Auto).is_some());
+        assert_eq!(efforts(&history), [(1, Auto), (5, Low), (9, High)]);
+        assert!(follow(&mut history, Low).is_some());
+        assert_eq!(efforts(&history), [(1, Auto), (5, Low)]);
+
+        // Going back to before a change takes it back.
+        history.truncate_to(4);
+        assert_eq!(efforts(&history), [(1, Auto)]);
+        exchange(&mut history, Low);
+        history.replace_with_summary("CHECKPOINT", history.next_seq());
+        assert_eq!(efforts(&history), []);
+        history.push_user("question");
+        follow(&mut history, Low);
+        assert_eq!(efforts(&history), [(1, Low)]);
+    }
+
+    #[test]
+    fn a_first_message_that_failed_is_asked_again_at_the_new_effort() {
+        let mut history = History::new();
+        history.push_user("question");
+        follow(&mut history, Effort::High);
+        follow(&mut history, Effort::Low);
+        assert_eq!(efforts(&history), [(1, Effort::Low)]);
+    }
+
+    #[test]
+    fn the_journal_repeats_every_effort_at_its_place() {
+        use Effort::{High, Low, Max};
+        let (mut live, mut queue) = (History::new(), JournalQueue::default());
+        let mut rebuilt = History::new();
+        for asked in [&[High][..], &[Low], &[Low], &[Max, Low], &[Max, High]] {
+            live.push_user("question");
+            for effort in asked {
+                queue.entries.extend(follow(&mut live, *effort));
+            }
+            live.push_assistant(Vec::new());
+            rebuilt.push_user("question");
+            queue.apply_ready(&mut rebuilt);
+            rebuilt.push_assistant(Vec::new());
+            assert_eq!(efforts(&rebuilt), efforts(&live), "{asked:?}");
+        }
+        assert_eq!(efforts(&live), [(1, High), (3, Low), (9, High)]);
     }
 
     #[test]
