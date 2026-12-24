@@ -76,6 +76,8 @@
 <tr><td><code>vision_model</code></td><td>string</td><td>unavailable</td><td>none</td><td>Model that describes images on the active provider.</td></tr>
 <tr><td><code>review_model</code></td><td>string</td><td>default</td><td><code>RUNE_REVIEW_MODEL</code></td><td>Model that reviews tool calls in auto permission mode.</td></tr>
 <tr><td><code>compaction_model</code></td><td>string</td><td>default</td><td><code>RUNE_COMPACTION_MODEL</code></td><td>Model that summarizes a conversation too large for its own.</td></tr>
+<tr><td><code>child_model</code></td><td>string</td><td>default</td><td><code>RUNE_CHILD_MODEL</code></td><td>Model subagents run on; provider::model for another provider.</td></tr>
+<tr><td><code>child_effort</code></td><td>one of auto, none, minimal, low, medium, high, xhigh, max</td><td>default</td><td><code>RUNE_CHILD_EFFORT</code></td><td>Reasoning effort of subagents.</td></tr>
 <tr><td><code>auto_upgrade</code></td><td>one of notify, off, install</td><td>notify</td><td><code>RUNE_AUTO_UPGRADE</code></td><td>Check for a newer release automatically.</td></tr>
 <tr><td><code>collapse_tool_calls</code></td><td>boolean</td><td>true</td><td>none</td><td>Collapse groups of tool calls in the transcript.</td></tr>
 <tr><td><code>banner</code></td><td>boolean</td><td>true</td><td>none</td><td>Open a session with the version line and a tip.</td></tr>

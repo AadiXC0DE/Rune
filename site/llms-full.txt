@@ -32,6 +32,8 @@ Accepted anywhere on the command line.
 | `--model <id>` | Override the model for this process. |
 | `--provider <name>` | Override the provider for this process. Run `rune connect` to list them. |
 | `--effort <level>` | Override the reasoning effort: auto, none, minimal, low, medium, high, xhigh, max. |
+| `--child-model <id>` | Run subagents on this model for this process; provider::id names one of another provider. |
+| `--child-effort <level>` | Reasoning effort of subagents for this process. |
 | `--fast` | Request fast mode where the provider supports it. |
 | `--no-fast` | Disable fast mode for this process. |
 | `--permission-mode <mode>` | Override the permission mode: ask, auto, full-access. |
@@ -495,6 +497,8 @@ Settings are read from the user configuration file, the project's file, the envi
 | `vision_model` | string | unavailable | none | Model that describes images on the active provider. |
 | `review_model` | string | default | `RUNE_REVIEW_MODEL` | Model that reviews tool calls in auto permission mode. |
 | `compaction_model` | string | default | `RUNE_COMPACTION_MODEL` | Model that summarizes a conversation too large for its own. |
+| `child_model` | string | default | `RUNE_CHILD_MODEL` | Model subagents run on; provider::model for another provider. |
+| `child_effort` | one of auto, none, minimal, low, medium, high, xhigh, max | default | `RUNE_CHILD_EFFORT` | Reasoning effort of subagents. |
 | `auto_upgrade` | one of notify, off, install | notify | `RUNE_AUTO_UPGRADE` | Check for a newer release automatically. |
 | `collapse_tool_calls` | boolean | true | none | Collapse groups of tool calls in the transcript. |
 | `banner` | boolean | true | none | Open a session with the version line and a tip. |
@@ -929,6 +933,63 @@ anonymous = true
 llamacpp = "<model id>"
 ```
 
+## vllm
+
+You need models on this machine, with vLLM. Dialect: `chat_completions`. Local servers; no credential (loopback only).
+
+```text
+rune connect vllm
+```
+
+- Endpoint: `http://127.0.0.1:8000/v1`.
+- No key: the server is reached on this machine only.
+
+```text
+provider = "vllm"
+anonymous = true
+
+[models]
+vllm = "<model id>"
+```
+
+## sglang
+
+You need models on this machine, with SGLang. Dialect: `chat_completions`. Local servers; no credential (loopback only).
+
+```text
+rune connect sglang
+```
+
+- Endpoint: `http://127.0.0.1:30000/v1`.
+- No key: the server is reached on this machine only.
+
+```text
+provider = "sglang"
+anonymous = true
+
+[models]
+sglang = "<model id>"
+```
+
+## jan
+
+You need models on this machine, with Jan. Dialect: `chat_completions`. Local servers; no credential (loopback only).
+
+```text
+rune connect jan
+```
+
+- Endpoint: `http://127.0.0.1:1337/v1`.
+- No key: the server is reached on this machine only.
+
+```text
+provider = "jan"
+anonymous = true
+
+[models]
+jan = "<model id>"
+```
+
 <!-- https://rune.heyaadi.com/docs/keys.html -->
 
 # Key bindings
@@ -1205,6 +1266,16 @@ Each of these runs as written; the ones in `examples/` are run by Rune's test su
 
 Unattended runs set their own limits: `--max-steps N`, `--max-cost DOLLARS`, `--timeout SECONDS`. A run stopped by a limit exits 3 and still reports what it did. In `auto` mode an action no rule decides goes to a reviewer model that clears or holds it, and a command that destroys data is never cleared that way.
 
+## A cheaper model for the reading
+
+An expensive model does not have to read every file itself. With one setting its subagents run on a cheaper model, of the same provider or of another one you connected:
+
+```text
+child_model = "deepseek::deepseek-flash"
+```
+
+`rune ask --child-model claude-haiku-5-5 "..."` does it for one run. The agent is told to hand over finding and reading and to keep the edits. What a subagent reads goes to the provider you named, with that provider's own key. `/cost`, `rune usage` and `--json` show what each model cost, and `--max-cost` counts both. In our measurements on tasks of a few minutes it saved nothing and took longer, so keep it for work with far more to read. Without the setting nothing changes.
+
 ## Reading what a run did
 
 `--json` reports the steps, the tokens and cost, every tool call with what it acted on, how long it took and how it ended, the notes the harness added, whether a check ran after the last change, and the files changed. A saved session can be exported as one HTML page with `rune session export <id> --html` and attached to an issue. With `--output-schema findings.schema.json` the answer itself is data too: JSON that matches the schema, or exit code 4.
@@ -1290,7 +1361,7 @@ Rune talks to the provider you chose in a session, connected with `rune connect`
 | `vercel` | `ai-gateway.vercel.sh` |
 | `opencode`, `opencode-go` | `opencode.ai` |
 | `chat_completions` | The `base_url` you set |
-| `ollama`, `lmstudio`, `llamacpp` | `127.0.0.1` on the server's usual port |
+| `ollama`, `lmstudio`, `llamacpp`, `vllm`, `sglang`, `jan` | `127.0.0.1` on the server's usual port, for `ollama` the one in `OLLAMA_HOST` |
 
 A `base_url` in the configuration replaces the preset's host. Rune also recognizes a few regional hosts (`open.bigmodel.cn`, `api.moonshot.cn`, `dashscope.aliyuncs.com`, `dashscope-intl.aliyuncs.com`) to adjust the request format when you set one as `base_url`; it never contacts them otherwise.
 

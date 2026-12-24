@@ -69,7 +69,7 @@
 <tr><td><code>vercel</code></td><td><code>ai-gateway.vercel.sh</code></td></tr>
 <tr><td><code>opencode</code>, <code>opencode-go</code></td><td><code>opencode.ai</code></td></tr>
 <tr><td><code>chat_completions</code></td><td>The <code>base_url</code> you set</td></tr>
-<tr><td><code>ollama</code>, <code>lmstudio</code>, <code>llamacpp</code></td><td><code>127.0.0.1</code> on the server&#39;s usual port</td></tr>
+<tr><td><code>ollama</code>, <code>lmstudio</code>, <code>llamacpp</code>, <code>vllm</code>, <code>sglang</code>, <code>jan</code></td><td><code>127.0.0.1</code> on the server&#39;s usual port, for <code>ollama</code> the one in <code>OLLAMA_HOST</code></td></tr>
 </tbody>
 </table></div>
 <p>A <code>base_url</code> in the configuration replaces the preset&#39;s host. Rune also recognizes a few regional hosts (<code>open.bigmodel.cn</code>, <code>api.moonshot.cn</code>, <code>dashscope.aliyuncs.com</code>, <code>dashscope-intl.aliyuncs.com</code>) to adjust the request format when you set one as <code>base_url</code>; it never contacts them otherwise.</p>

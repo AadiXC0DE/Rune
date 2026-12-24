@@ -260,6 +260,42 @@ anonymous = true
 
 [models]
 llamacpp = &quot;&lt;model id&gt;&quot;</pre>
+<h2>vllm</h2>
+<p>You need models on this machine, with vLLM. Dialect: <code>chat_completions</code>. Local servers; no credential (loopback only).</p>
+<pre>rune connect vllm</pre>
+<ul>
+  <li>Endpoint: <code>http://127.0.0.1:8000/v1</code>.</li>
+  <li>No key: the server is reached on this machine only.</li>
+</ul>
+<pre>provider = &quot;vllm&quot;
+anonymous = true
+
+[models]
+vllm = &quot;&lt;model id&gt;&quot;</pre>
+<h2>sglang</h2>
+<p>You need models on this machine, with SGLang. Dialect: <code>chat_completions</code>. Local servers; no credential (loopback only).</p>
+<pre>rune connect sglang</pre>
+<ul>
+  <li>Endpoint: <code>http://127.0.0.1:30000/v1</code>.</li>
+  <li>No key: the server is reached on this machine only.</li>
+</ul>
+<pre>provider = &quot;sglang&quot;
+anonymous = true
+
+[models]
+sglang = &quot;&lt;model id&gt;&quot;</pre>
+<h2>jan</h2>
+<p>You need models on this machine, with Jan. Dialect: <code>chat_completions</code>. Local servers; no credential (loopback only).</p>
+<pre>rune connect jan</pre>
+<ul>
+  <li>Endpoint: <code>http://127.0.0.1:1337/v1</code>.</li>
+  <li>No key: the server is reached on this machine only.</li>
+</ul>
+<pre>provider = &quot;jan&quot;
+anonymous = true
+
+[models]
+jan = &quot;&lt;model id&gt;&quot;</pre>
 </main>
 
 </body>
