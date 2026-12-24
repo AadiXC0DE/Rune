@@ -826,7 +826,9 @@ generates state and an S256 PKCE challenge using OS entropy. Open its
 `authorization_url()` in the browser, then call `complete(&token_store)` with
 an `OAuthTokenStore::new(private_directory)` outside project and session files.
 The client must already be registered for a loopback redirect with a variable
-port. Completion checks the callback target and state, exchanges the code using
+port. Completion checks the callback target and state, and that a callback which names its
+authorization server (`iss`) names the one that was asked; one that names none is refused
+when the server's metadata says that it always does. It then exchanges the code using
 the original verifier without following redirects, and stores bounded tokens
 atomically in mode 0600 files inside a mode 0700 directory on Unix. Files are
 bound to the resource, issuer, and client; widened permissions and links are

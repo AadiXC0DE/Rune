@@ -841,6 +841,9 @@ background, and secrets Rune recognizes are masked before a model sees them.
   the model in sessions started within a day, unless there is a key.
 - Hooks saw `max_tokens`, `input_tokens` and other counts as `[redacted]`.
 - Stopping two calls to an MCP server in a row no longer removes its tools from the session.
+- `rune mcp login` refuses an answer that comes from another authorization server than the one
+  that was asked, and registers Rune as a program on your machine, not as the website that a
+  server may assume otherwise.
 - A call to an MCP server that takes long no longer holds up calls to other servers, `/mcp`
   and the requests of subagents.
 - A local MCP server is told that a call was cancelled before it is ended, and every server

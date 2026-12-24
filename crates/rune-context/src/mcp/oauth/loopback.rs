@@ -181,7 +181,18 @@ impl LoopbackAuthorization {
         // response is lost or persistence fails after the server issues tokens.
         self.listener.take();
         self.state.clear();
-        let result = if parameters.contains_key("error") {
+        // An answer of another server, or an error it reports, is not acted on:
+        // the code would go to the wrong place.
+        let foreign = match parameters.get("iss") {
+            Some(issuer) => issuer != self.metadata.issuer(),
+            None => self.metadata.names_itself,
+        };
+        let result = if foreign {
+            Err(oauth_error(
+                "issuer",
+                "OAuth callback does not come from the authorization server that was asked",
+            ))
+        } else if parameters.contains_key("error") {
             Err(oauth_error(
                 "authorization",
                 "OAuth authorization was rejected",
@@ -548,6 +559,9 @@ pub fn register_client(metadata: &AuthorizationMetadata) -> Result<String> {
         .ok_or_else(|| oauth_error("registration_endpoint", "no registration endpoint"))?;
     let body = serde_json::json!({
         "client_name": "Rune",
+        // A server that knows this field takes a client without it for a website,
+        // and refuses the redirect to this machine.
+        "application_type": "native",
         "redirect_uris": ["http://127.0.0.1/oauth/callback"],
         "grant_types": ["authorization_code", "refresh_token"],
         "response_types": ["code"],
@@ -718,6 +732,7 @@ mod tests {
             authorization_endpoint: "https://auth.example.test/authorize".to_owned(),
             token_endpoint: "https://auth.example.test/token".to_owned(),
             registration_endpoint: None,
+            names_itself: false,
         };
         assert!(store.load(&metadata, "client").expect("load").is_none());
         let tokens = OAuthTokens(StoredTokens {

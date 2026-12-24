@@ -23,6 +23,11 @@ const REFRESH: &str = "private-refresh-credential";
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 fn metadata(token_endpoint: &str) -> AuthorizationMetadata {
+    metadata_with(token_endpoint, &json!({}))
+}
+
+/// The metadata with some fields more.
+fn metadata_with(token_endpoint: &str, more: &serde_json::Value) -> AuthorizationMetadata {
     let config = ServerConfig::parse(&json!({
         "name": "remote", "transport": {"transport": "http", "url": RESOURCE}
     }))
@@ -32,14 +37,16 @@ fn metadata(token_endpoint: &str) -> AuthorizationMetadata {
         &json!({"resource": RESOURCE, "authorization_servers": ["https://auth.example.com"]}),
     )
     .expect("resource")
-    .validate_authorization_server(
-        "https://auth.example.com",
-        &json!({
+    .validate_authorization_server("https://auth.example.com", &{
+        let mut document = json!({
             "issuer": "https://auth.example.com",
             "authorization_endpoint": "https://auth.example.com/authorize?tenant=fixture",
             "token_endpoint": token_endpoint
-        }),
-    )
+        });
+        let fields = document.as_object_mut().expect("object");
+        fields.extend(more.as_object().expect("object").clone());
+        document
+    })
     .expect("authorization metadata")
 }
 
@@ -450,6 +457,91 @@ fn rejected_authorization_consumes_callback_without_contacting_token_endpoint() 
     assert!(flow.complete(&store).is_err());
     listener.set_nonblocking(true).expect("nonblocking");
     assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+}
+
+#[test]
+fn a_callback_of_another_authorization_server_never_exchanges_its_code() {
+    let issuer = encode("https://auth.example.com");
+    for (announced, named, accepted) in [
+        (false, Some("https://other.example.com".to_owned()), false),
+        // Compared as it is written, not as an address.
+        (false, Some(format!("{issuer}%2F")), false),
+        (true, None, false),
+        (true, Some(issuer.clone()), true),
+        (false, Some(issuer), true),
+        (false, None, true),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("token listener");
+        let metadata = metadata_with(
+            &format!("http://{}/token", listener.local_addr().expect("address")),
+            &json!({ "authorization_response_iss_parameter_supported": announced }),
+        );
+        let directory = tempfile::tempdir().expect("temp dir");
+        let store = store(&directory);
+        let mut flow = start(&metadata);
+        let authorization = authorization(&flow);
+        let named = named.map_or_else(String::new, |named| format!("&iss={named}"));
+        let query = format!("{}{named}", query(&authorization["state"]));
+        if accepted {
+            let fixture = token_server(listener, authorization, tokens());
+            let response = callback(&flow, &query);
+            flow.complete(&store).expect("exchanged");
+            fixture.join().expect("token fixture");
+            response.join().expect("callback");
+            continue;
+        }
+        // An error of the wrong server is not believed either.
+        let response = callback(&flow, &format!("{query}&error=access_denied"));
+        let error = flow.complete(&store).expect_err("refused");
+        assert_eq!(error.field(), Some("issuer"), "{error}");
+        assert!(
+            response
+                .join()
+                .expect("callback")
+                .starts_with("HTTP/1.1 400")
+        );
+        listener.set_nonblocking(true).expect("nonblocking");
+        assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+        assert!(!directory.path().join("oauth").exists());
+    }
+}
+
+#[test]
+fn rune_registers_as_a_program_and_not_as_a_website() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+    let address = listener.local_addr().expect("address");
+    let metadata = metadata_with(
+        "https://auth.example.com/token",
+        &json!({ "registration_endpoint": format!("http://{address}/register") }),
+    );
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("a registration");
+        let mut reader = BufReader::new(stream.try_clone().expect("stream"));
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).expect("header") > 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = value.trim().parse::<usize>().expect("length");
+            }
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).expect("body");
+        let reply = r#"{"client_id":"registered"}"#;
+        write!(stream, "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).expect("response");
+        serde_json::from_slice::<serde_json::Value>(&body).expect("JSON")
+    });
+    let client = rune_context::mcp::oauth::register_client(&metadata).expect("registered");
+    assert_eq!(client, "registered");
+    let sent = server.join().expect("registration");
+    assert_eq!(sent["application_type"], "native");
+    assert_eq!(
+        sent["redirect_uris"],
+        json!(["http://127.0.0.1/oauth/callback"])
+    );
 }
 
 #[test]

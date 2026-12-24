@@ -272,6 +272,7 @@ impl ProtectedResourceMetadata {
             authorization_endpoint: raw.authorization_endpoint,
             token_endpoint: raw.token_endpoint,
             registration_endpoint: raw.registration_endpoint,
+            names_itself: raw.authorization_response_iss_parameter_supported,
         })
     }
 }
@@ -282,6 +283,8 @@ struct RawAuthorizationMetadata {
     authorization_endpoint: String,
     token_endpoint: String,
     registration_endpoint: Option<String>,
+    #[serde(default)]
+    authorization_response_iss_parameter_supported: bool,
 }
 
 /// Authorization endpoints exposed only after the entire response passes preflight.
@@ -292,6 +295,8 @@ pub struct AuthorizationMetadata {
     authorization_endpoint: String,
     token_endpoint: String,
     registration_endpoint: Option<String>,
+    /// Whether every callback says which server it comes from.
+    names_itself: bool,
 }
 
 impl AuthorizationMetadata {
