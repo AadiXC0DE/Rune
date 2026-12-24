@@ -432,7 +432,7 @@ fn run(launch: &Launch) -> Result<ExitCode> {
         && !in_session
         && !matches!(
             launch.command,
-            Command::Acp | Command::Connect | Command::Config
+            Command::Acp | Command::Connect | Command::Config | Command::Auth
         )
     {
         let session = session_named(launch, &paths, &workspace);

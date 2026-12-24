@@ -23,11 +23,17 @@ use crate::provider_setup::Selection;
 /// Longest name of a connection a project can ask for.
 const MAX_NAME: usize = 80;
 
-/// Whether the user said for this run where requests go, or with which key.
-fn is_told(settings: &Settings) -> bool {
-    ["provider", "base_url", "api_key_env"]
-        .iter()
-        .any(|key| settings.source_of(key) >= Layer::Environment)
+/// What said for this run where requests go, or with which key: a flag or the
+/// environment.
+fn told(settings: &Settings) -> Option<&'static str> {
+    [
+        ("provider", "RUNE_PROVIDER"),
+        ("base_url", "RUNE_BASE_URL"),
+        ("api_key_env", "RUNE_API_KEY_ENV"),
+    ]
+    .into_iter()
+    .find(|(key, _)| settings.source_of(key) >= Layer::Environment)
+    .map(|(_, variable)| variable)
 }
 
 /// What a saved session was with last, as its provider and its model, when that
@@ -103,10 +109,27 @@ pub fn settle(
     session: Option<&SessionId>,
     ask: bool,
 ) -> Result<Option<Selection>> {
-    if is_told(settings) {
+    let current = provider_key(&settings.provider);
+    if let Some(variable) = told(settings) {
+        // A provider that was named is meant. An address or a key variable is
+        // often exported for good, by somebody who does not think of it here.
+        if variable != "RUNE_PROVIDER"
+            && let Some((provider, _)) = session.and_then(|id| left_on(paths, id, &current))
+        {
+            let said = format!("this session was on {provider}, and {variable} is set");
+            if !ask {
+                return Err(
+                    RuneError::new(ErrorCode::InvalidState, said).with_hint(format!(
+                        "add `--provider {provider}` to go on there, or `--provider {current}`"
+                    )),
+                );
+            }
+            settings
+                .notices
+                .push(format!("{said}: it goes on with {current}"));
+        }
         return Ok(None);
     }
-    let current = provider_key(&settings.provider);
     let to = |settings: &Settings, target: &Settings, model: Option<String>| {
         let model = (settings.source_of("model") >= Layer::Environment)
             .then(|| settings.model.clone())

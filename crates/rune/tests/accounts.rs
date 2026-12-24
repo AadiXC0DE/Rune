@@ -464,6 +464,55 @@ fn a_saved_session_goes_on_with_its_account() {
     assert_eq!(keys(&home.server, 5), [OWN]);
 }
 
+/// Somebody with one of these exported for good was moved to another account
+/// without a word.
+#[test]
+fn a_variable_does_not_move_a_session_to_another_account_unsaid() {
+    let home = Home::connected();
+    let begun = home.ask(&["--provider", "anthropic@work", "Remember the word plum."]);
+    let id = begun["session_id"].as_str().expect("a session").to_owned();
+    let address = home.server.address();
+    let before = home.mark();
+    for (variable, value) in [
+        ("RUNE_API_KEY_ENV", "EXPORTED_KEY"),
+        ("RUNE_BASE_URL", &address),
+    ] {
+        let run = |arguments: &[&str]| {
+            home.command(arguments)
+                .env("EXPORTED_KEY", "sk-exported")
+                .env(variable, value)
+                .output()
+                .expect("run")
+        };
+        let output = run(&["ask", "--resume", &id, "Which word?"]);
+        let shown = text(&output);
+        assert!(!output.status.success(), "{shown}");
+        assert!(
+            shown.contains(&format!(
+                "this session was on anthropic@work, and {variable} is set"
+            )),
+            "{shown}"
+        );
+        assert_eq!(home.mark(), before, "nothing was sent");
+    }
+    // Named, it goes there with its own key.
+    let output = home
+        .command(&[
+            "ask",
+            "--resume",
+            &id,
+            "--provider",
+            "anthropic@work",
+            "Which word?",
+        ])
+        .env("EXPORTED_KEY", "sk-exported")
+        .env("RUNE_API_KEY_ENV", "EXPORTED_KEY")
+        .output()
+        .expect("run");
+    assert!(output.status.success(), "{}", text(&output));
+    assert_eq!(keys(&home.server, before), [WORK]);
+}
+
 #[test]
 fn a_session_whose_account_is_gone_does_not_go_to_another_unasked() {
     let home = Home::connected();
