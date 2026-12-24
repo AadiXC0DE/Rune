@@ -344,6 +344,8 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 - A streamed answer is saved as it arrives without waiting for the disk after every piece,
   which held up a fast model. It is still there when Rune is killed.
+- On Windows the checkpoint of a turn, and the look at what a command changed, no longer ask
+  for every file of a repository one by one: 0.2 s in place of 2.8 with 100,000 files.
 - A word that is not a command is answered with the nearest one, or with what does
   the job: `rune aks hi` suggests `rune ask`, and `rune undo` says how to go back.
   It is never sent to a model. A misspelled flag is answered the same way.
