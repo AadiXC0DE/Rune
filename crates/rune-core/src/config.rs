@@ -1589,7 +1589,10 @@ impl Settings {
                 ErrorCode::InvalidConfiguration,
                 format!("no model is selected for provider `{}`", self.provider),
             )
-            .with_hint("set the provider entry in the `models` table, or pass `--model <id>`"));
+            .with_hint(format!(
+                "`rune connect {}` chooses one, or pass `--model <id>`",
+                self.provider
+            )));
         }
         Ok(())
     }
