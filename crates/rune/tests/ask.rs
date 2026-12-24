@@ -2731,6 +2731,44 @@ fn ask_json_names_the_experiment_that_ran() {
     assert!(!requests[0].to_string().contains("<run_context>"));
 }
 
+/// The user message of a run with `RUNE_EXPERIMENT` set to `experiment`.
+fn message_sent_with(experiment: &'static str) -> String {
+    let (output, _dir, requests) = run_responses_fixture_command(
+        vec![completion_response(&json!({"content": "Done."}), "stop")],
+        Some("--json"),
+        true,
+        None,
+        (&["ask"], &[]),
+        move |_, command| {
+            command.env("RUNE_EXPERIMENT", experiment);
+        },
+    );
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let messages = requests[0]["messages"].as_array().expect("messages");
+    let user = messages.iter().find(|message| message["role"] == "user");
+    user.expect("a user message")["content"]
+        .as_str()
+        .expect("text")
+        .to_owned()
+}
+
+#[test]
+fn the_note_on_an_unattended_run_is_the_same_until_the_experiment_is_on() {
+    // Written out, so that no edit of the other version can change what is sent by default.
+    let shipped = "\n\n<run_context>This is a non-interactive run. Nobody can answer questions or approve actions. When a choice is yours to make, choose and continue. When it is truly the user's, pick the most reasonable option, say which and why, and continue. End with what changed, how it was checked, and what remains.</run_context>";
+    let plain = message_sent_with("");
+    assert!(plain.ends_with(shipped), "{plain}");
+    assert_eq!(message_sent_with("blocked_note=off"), plain);
+
+    let blocked = message_sent_with("blocked_note=on");
+    let prompt = plain.strip_suffix(shipped).expect("the prompt");
+    let note = blocked.strip_prefix(prompt).expect("the same prompt");
+    assert!(note.starts_with("\n\n<run_context>"), "{note}");
+    assert!(note.contains("An obstacle is something"), "{note}");
+    assert_eq!(blocked.matches("<run_context>").count(), 1);
+    assert_eq!(message_sent_with("run_note=off,blocked_note=on"), prompt);
+}
+
 #[test]
 fn rune_tool_text_changes_the_advertised_description() {
     let dir = tempfile::tempdir().expect("tempdir");
