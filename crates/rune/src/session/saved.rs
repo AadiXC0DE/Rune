@@ -377,7 +377,7 @@ pub(super) fn history_entries(turns: &[rune_agent::history::Turn]) -> Vec<Entry>
                     Role::User if rune_agent::turn::is_harness_note(text) => {
                         Entry::notice(rune_agent::turn::note_shown(text).unwrap_or(NOTED))
                     }
-                    Role::User => Entry::user(text.clone()),
+                    Role::User => Entry::user(without_marks(text)),
                     Role::Assistant => Entry::assistant(text.clone()),
                     Role::Tool => Entry::tool(text.clone()),
                     Role::System => Entry::notice(text.clone()),
@@ -487,26 +487,38 @@ pub(super) fn adopt_session(
     Ok((past, results))
 }
 
-/// Returns the transcript entries for the events the running turn reported.
+/// What the user said to the running turn and it has taken in, for the viewer:
+/// everything else of a turn joins the transcript when it ends.
 pub(super) fn event_entries(host: &SessionHost) -> Vec<Entry> {
-    let events = host
-        .events
-        .lock()
-        .map(|events| events.clone())
-        .unwrap_or_default();
+    lock_value(&host.events)
+        .iter()
+        .filter_map(|event| match event {
+            Event::SteeringApplied { text, .. } => Some(Entry::user(without_marks(text))),
+            _ => None,
+        })
+        .collect()
+}
 
-    // Model and tool output both reach a terminal, so every entry is rendered
-    // through the transcript, which strips the control sequences a terminal
-    // would act on.
-    let mut entries = Vec::new();
-    // Calls and refusals reach scrollback as they happen; what is left for
-    // the end of the turn is a summary of what was applied between steps.
-    for event in &events {
-        if let Event::SteeringApplied { count, .. } = event {
-            entries.push(Entry::notice(format!("applied {count} queued message(s)")));
-        }
+/// The words of a correction, without the marks that tell the model what it is.
+fn without_marks(text: &str) -> String {
+    if !text.starts_with(
+        "<user_steering>
+",
+    ) {
+        return text.to_owned();
     }
-    entries
+    text.replace(
+        "<user_steering>
+",
+        "",
+    )
+    .replace(
+        "
+</user_steering>",
+        "",
+    )
+    .trim_end()
+    .to_owned()
 }
 
 /// Renders transcript entries into terminal lines.

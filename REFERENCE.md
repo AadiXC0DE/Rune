@@ -1491,7 +1491,7 @@ action each belongs to. Those used most:
 
 | Key | What it does |
 | --- | --- |
-| Enter | send; while a turn runs, tell the model this at its next step, or after the turn when an image is attached |
+| Enter | send; while a turn runs, tell the model this at its next step, or after the turn when an image is attached. It waits above the prompt and then stays in the conversation where the model got it; a turn that ends first gives it back to the prompt |
 | Tab, while a turn runs | keep the message for after the turn; Alt-Up takes it back to edit |
 | Escape | stop the turn; twice on an empty prompt, go back to an earlier message |
 | Shift-Tab | go from `ask` to `auto` to plan mode; never to `full-access` |

@@ -8,7 +8,6 @@ use rune_term::footer::{self, ProviderRetry};
 use rune_term::theme::Slot;
 use rune_term::transcript::{self, Entry};
 
-use super::saved::event_entries;
 use super::screen::RowKind;
 use super::text::{format_elapsed, plural, styled};
 use super::{SessionHost, go_on};
@@ -334,7 +333,7 @@ pub(super) fn report_turn(
     // An answer that began to reach scrollback while it streamed ends with
     // only the rows not printed yet.
     let answer = host.take_answer_rows();
-    let mut entries = event_entries(host);
+    let mut entries = Vec::new();
     if !reasoning.trim().is_empty() {
         entries.push(Entry::reasoning(reasoning.to_owned()));
     }
@@ -381,7 +380,6 @@ pub(super) fn report_failed_turn(
 ) -> Vec<String> {
     host.flush_held();
     let answer = host.take_answer_rows();
-    let entries = event_entries(host);
     let mut after = Vec::new();
     let partial = host.partial_answer();
     if answer.is_none() && !partial.trim().is_empty() {
@@ -411,7 +409,7 @@ pub(super) fn report_failed_turn(
     {
         after.push(Entry::notice(text.clone()));
     }
-    let mut rows = host.entry_rows(&entries);
+    let mut rows = Vec::new();
     if let Some(answer) = answer {
         rows.extend(host.spaced(RowKind::Assistant, &answer));
     }

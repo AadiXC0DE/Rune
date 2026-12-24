@@ -6,7 +6,7 @@
 mod support;
 
 use rune_testkit::scripted::Turn;
-use support::terminal::Place;
+use support::terminal::{Place, Terminal};
 
 const EDIT: &str = r#"{"path":"app.py","old_string":"return a - b","new_string":"return a + b"}"#;
 
@@ -183,4 +183,87 @@ fn a_command_typed_before_a_message_is_shown_as_it_was() {
     let screen = again.see("I saw it.");
     assert_eq!(rows(&screen, "! echo", "I saw it."), seen);
     assert!(!screen.contains("The user ran a command"), "{screen}");
+}
+
+/// Waits until the turn on screen has ended.
+fn turn_ends(session: &mut Terminal) {
+    session.until("the turn to end", |screen| {
+        screen.contains("/ commands") && !screen.contains("ctrl-c interrupt")
+    });
+}
+
+#[test]
+fn what_is_said_to_a_running_turn_stays_where_it_was_delivered() {
+    let place = Place::new(vec![
+        Turn::call(
+            "s1",
+            "shell",
+            r#"{"action":"run","command":"echo SLOW; sleep 6"}"#,
+        ),
+        Turn::text("Tabs it is."),
+        Turn::call(
+            "s2",
+            "shell",
+            r#"{"action":"run","command":"echo AGAIN; sleep 60"}"#,
+        ),
+        Turn::text("Spaces it is."),
+    ]);
+    let arguments = ["--permission-mode", "full-access"];
+    let mut first = place.start(&arguments, 100, 50);
+    first.see("session ");
+    first.submit("run it");
+    first.see("Running echo SLOW");
+    first.submit("use tabs please");
+    first.see("steering: use tabs please");
+    first.see("Tabs it is.");
+    turn_ends(&mut first);
+    let screen = first.screen();
+    let seen = rows(&screen, "run it", "Tabs it is.");
+    let at = |what: &str| {
+        let found: Vec<usize> = (0..seen.len())
+            .filter(|at| seen[*at].contains(what))
+            .collect();
+        assert_eq!(found.len(), 1, "{what:?} in {seen:#?}");
+        found[0]
+    };
+    assert!(at("shell echo SLOW") < at("use tabs please"), "{seen:#?}");
+    assert!(at("use tabs please") < at("Tabs it is."), "{seen:#?}");
+    assert!(!screen.contains("applied 1"), "{screen}");
+
+    // A turn that is stopped first gives the words back, and they are shown once
+    // when they are sent after all.
+    first.submit("go on");
+    first.see("Running echo AGAIN");
+    first.submit("use spaces please");
+    first.see("steering: use spaces please");
+    first.press("\u{1b}");
+    let screen = first.until("the words back in the prompt", |screen| {
+        screen.contains("[interrupted]") && screen.contains("> use spaces please")
+    });
+    assert_eq!(
+        screen.matches("use spaces please").count(),
+        1,
+        "only in the draft:\n{screen}"
+    );
+    first.press("\r");
+    let screen = first.see("Spaces it is.");
+    assert_eq!(screen.matches("use spaces please").count(), 1, "{screen}");
+    turn_ends(&mut first);
+    first.submit("/quit");
+    first.see("saved; rune -c goes on here");
+    first.ended();
+
+    let mut again = place.start(&["-c"], 100, 50);
+    let screen = again.see("Spaces it is.");
+    assert_eq!(rows(&screen, "run it", "Tabs it is."), seen);
+}
+
+#[test]
+fn a_line_typed_ahead_without_a_screen_is_shown_once() {
+    for arguments in [&["--accessible"][..], &[]] {
+        let place = Place::new(vec![Turn::text("Done."), Turn::text("Tabs it is.")]);
+        let output = place.run(arguments, "run it\nuse tabs please\n/quit\n");
+        let shown = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(shown.matches("use tabs please").count(), 1, "{shown}");
+    }
 }

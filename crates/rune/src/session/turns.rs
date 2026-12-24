@@ -43,7 +43,8 @@ pub(super) struct Lanes {
 }
 
 impl SessionHost {
-    /// Records the corrections the turn has just taken in, oldest first.
+    /// Records and prints the corrections the turn has just taken in, oldest
+    /// first, where they entered the conversation.
     pub(super) fn steering_applied(&self, count: usize) {
         // The drain takes every pending message, oldest first.
         // Each correction is written where it entered the conversation,
@@ -65,6 +66,9 @@ impl SessionHost {
                 }
             }
         }
+        let mut rows = self.narration_rows();
+        rows.extend(applied.iter().flat_map(|text| self.echo_rows(text)));
+        self.commit_lines(&rows);
     }
 
     /// Runs one turn with the children it starts.
@@ -519,15 +523,19 @@ pub(super) fn run_steerable<T: Send>(
                     host.draw_notice_with(IMAGE_WAITS, "", 0);
                     return;
                 }
+                // Held over both, so a turn that takes the message in at once
+                // finds the text to print and record.
+                let mut steered = lock_value(&host.lanes.steered);
                 let notice = match host.steering.submit(text.clone()) {
                     Ok(()) => {
-                        lock_value(&host.lanes.steered).push(text.clone());
+                        steered.push(text.clone());
                         lanes.push(Lane::Steer);
                         submitted.push(text);
                         String::from("steering queued for the next boundary")
                     }
                     Err(err) => err.message().to_owned(),
                 };
+                drop(steered);
                 // Drawn with the emptied line, so the submitted text does
                 // not stay on screen as though it were still being typed.
                 host.draw_notice_with(&notice, "", 0);
