@@ -33,6 +33,9 @@ struct Record {
     /// [`file_key`] names it. `None` in an approval older than this record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     files: Option<BTreeMap<String, String>>,
+    /// Whether the project may use the connections it asked for, by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    accounts: BTreeMap<String, bool>,
 }
 
 /// Approved digests, keyed by canonical workspace.
@@ -173,6 +176,18 @@ impl Approvals {
                 .map(|file| (file_key(file.kind, &file.name), file.digest.clone()))
                 .collect(),
         );
+    }
+
+    /// What the user said when the project asked for a connection of theirs.
+    pub fn account(&self, workspace: &Utf8Path, name: &str) -> Option<bool> {
+        let record = self.workspaces.get(&key(workspace))?;
+        record.accounts.get(name).copied()
+    }
+
+    /// Records what the user said to it.
+    pub fn answer_account(&mut self, workspace: &Utf8Path, name: &str, agreed: bool) {
+        let record = self.workspaces.entry(key(workspace)).or_default();
+        record.accounts.insert(name.to_owned(), agreed);
     }
 
     /// Clears every approval of the workspace.

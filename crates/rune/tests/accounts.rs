@@ -17,6 +17,7 @@ use editor::Editor;
 use rune_testkit::routes::{Asked, Reply, RouteServer};
 use serde_json::{Value, json};
 use support::CommandExt as _;
+use support::terminal::Terminal;
 
 /// The key of `anthropic`, the account without a name.
 const OWN: &str = "own-fixture-key-0123456789";
@@ -28,6 +29,9 @@ const OTHER: &str = "other-fixture-key-1122334455";
 const SONNET: &str = "claude-sonnet-5-6";
 const HAIKU: &str = "claude-haiku-5-5";
 const GPT: &str = "gpt-6.1-sol";
+
+/// What the user is asked in a project that names an account.
+const QUESTION: &str = "Use it here, now and later?";
 
 /// What a child is told to do, which marks its requests.
 const TASK: &str = "CHILD TASK: look around";
@@ -252,6 +256,10 @@ impl Home {
     fn configure(&self, front: &str, tables: &str) {
         let text = format!("{front}\n{}\n{tables}\n", self.config());
         std::fs::write(self.root.path().join("config.toml"), text).expect("configuration");
+    }
+
+    fn project_file(&self, text: &str) {
+        std::fs::write(self.project().join(".rune.toml"), text).expect("project file");
     }
 
     /// How many requests for an answer were made so far.
@@ -538,6 +546,31 @@ fn helpers_summaries_and_children_use_the_account_they_work_for() {
 }
 
 #[test]
+fn what_each_account_used_is_told_apart() {
+    let home = Home::connected();
+    home.ask(&["Hello."]);
+    let report: Value = serde_json::from_str(&home.works(&["usage", "--json"])).expect("a report");
+    assert!(report.get("by_account").is_none(), "{report}");
+
+    home.ask(&["--provider", "anthropic@work", "Hello."]);
+    home.ask(&["--provider", "anthropic@work", "Hello again."]);
+    let shown = home.works(&["usage"]);
+    let accounts = shown.split("By account:").nth(1).expect("the accounts");
+    assert!(
+        accounts.contains("anthropic: 1 requests")
+            && accounts.contains("anthropic@work: 2 requests"),
+        "{shown}"
+    );
+    assert!(accounts.contains("cost 0.006000"), "{shown}");
+    let report: Value = serde_json::from_str(&home.works(&["usage", "--json"])).expect("a report");
+    assert_eq!(report["by_account"]["anthropic@work"]["requests"], 2);
+    assert_eq!(
+        report["by_provider"]["anthropic@work"][SONNET]["requests"],
+        2
+    );
+}
+
+#[test]
 fn a_model_is_named_with_the_account_that_pays_for_it() {
     let home = Home::connected();
     let shown = home.session(
@@ -643,4 +676,189 @@ fn settings_of_the_provider_hold_for_its_accounts_and_not_who_is_asking() {
     }
     assert_eq!(sent(0, "x-floor").as_deref(), Some("1"));
     assert_eq!(sent(1, "x-floor").as_deref(), Some("2"));
+}
+
+#[test]
+fn a_project_is_worked_on_with_the_account_it_asks_for_once_the_user_agreed() {
+    let home = Home::connected();
+    home.project_file("account = \"anthropic@work\"\n");
+    let ask = |args: &[&str]| {
+        let before = home.mark();
+        let mut all = vec!["ask", "Hello."];
+        all.extend(args);
+        let output = home.run(&all);
+        assert!(output.status.success(), "{}", text(&output));
+        (keys(&home.server, before), text(&output))
+    };
+    let (used, said) = ask(&[]);
+    assert_eq!(used, [OWN], "nobody agreed yet");
+    assert!(
+        said.contains("this project asks for anthropic@work, and you have not agreed"),
+        "{said}"
+    );
+
+    let shown = home.works(&["projects", "approve", "--yes"]);
+    assert!(shown.contains("worked on with anthropic@work"), "{shown}");
+    assert!(
+        home.works(&["projects"])
+            .contains("project connection: anthropic@work, you agreed")
+    );
+    let (used, said) = ask(&[]);
+    assert_eq!(used, [WORK]);
+    assert!(!said.contains("asks for"), "{said}");
+    // What the user says for a run comes first, and other folders are as before.
+    assert_eq!(ask(&["--provider", "openai"]).0, [OTHER]);
+    assert_eq!(ask(&["--provider", "anthropic"]).0, [OWN]);
+    let before = home.mark();
+    let elsewhere = home.root.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).expect("folder");
+    let output = home
+        .command(&["ask", "Hello."])
+        .current_dir(&elsewhere)
+        .output()
+        .expect("rune");
+    assert!(output.status.success(), "{}", text(&output));
+    assert_eq!(keys(&home.server, before), [OWN]);
+
+    // In an editor and at the keyboard as well. A model chosen there is that
+    // account's, and new sessions elsewhere start where they did.
+    let before = home.mark();
+    let mut editor = Editor::over(home.command(&["acp"]));
+    let session = editor.open(&home.project());
+    editor.prompt(3, &session);
+    drop(editor);
+    home.session(&[], &format!("/model {HAIKU}\nHello.\n/quit\n"));
+    assert_eq!(keys(&home.server, before), [WORK; 2]);
+    assert!(home.config().contains("provider = \"anthropic\"\n"));
+
+    // Without the account on this machine it is one line, and the usual one.
+    home.works(&["auth", "logout", "anthropic@work"]);
+    let (used, said) = ask(&[]);
+    assert_eq!(used, [OWN]);
+    assert!(
+        said.contains(
+            "this project asks for anthropic@work, which is not connected here; going on with anthropic"
+        ),
+        "{said}"
+    );
+}
+
+#[test]
+fn the_user_is_asked_once_and_a_no_is_remembered_too() {
+    let home = Home::connected();
+    let variables: Vec<(&'static str, String)> = {
+        let text = |name: &str| home.root.path().join(name).to_string_lossy().into_owned();
+        let mut variables = vec![
+            ("PATH", std::env::var("PATH").unwrap_or_default()),
+            ("HOME", text("")),
+            ("USERPROFILE", text("")),
+            ("XDG_CONFIG_HOME", text("config")),
+            ("XDG_DATA_HOME", text("data")),
+            ("RUNE_HOME", text("state")),
+            ("RUNE_CONFIG", text("config.toml")),
+            ("RUNE_RELEASES_API", support::NO_RELEASE_LOOKUP.to_owned()),
+            ("RUNE_MODELS_DEV_URL", "http://127.0.0.1:9/none".to_owned()),
+            ("RUNE_ALLOW_UNSANDBOXED", "1".to_owned()),
+            ("NO_COLOR", "1".to_owned()),
+            ("TERM", "xterm-256color".to_owned()),
+        ];
+        if cfg!(windows) {
+            let system_root = std::env::var("SystemRoot").expect("SystemRoot");
+            variables.push(("windir", system_root.clone()));
+            variables.push(("SystemRoot", system_root));
+        }
+        variables
+    };
+    for (folder, answer, key) in [("project", "n", OWN), ("second", "y", WORK)] {
+        let folder = home.root.path().join(folder);
+        std::fs::create_dir_all(&folder).expect("folder");
+        std::fs::write(folder.join(".rune.toml"), "account = \"anthropic@work\"\n")
+            .expect("project file");
+        for asked in [true, false] {
+            let before = home.mark();
+            let mut terminal = Terminal::start(&[], &variables, &folder, 110, 30);
+            if asked {
+                let shown = terminal.see(QUESTION);
+                assert!(shown.contains("with anthropic@work, one of your connections"));
+                terminal.press(&format!("{answer}\r"));
+            }
+            let shown = terminal.until("the session", |screen| {
+                assert!(asked || !screen.contains(QUESTION), "{screen}");
+                screen.contains(SONNET)
+            });
+            assert_eq!(
+                shown.contains(&format!("{SONNET} @work")),
+                key == WORK,
+                "{shown}"
+            );
+            terminal.submit("Hello.");
+            terminal.see("Claude answers.");
+            assert_eq!(keys(&home.server, before), [key]);
+        }
+    }
+}
+
+#[test]
+fn a_refused_project_is_not_asked_about_again() {
+    let home = Home::connected();
+    home.project_file("account = \"anthropic@work\"\n");
+    home.works(&["projects", "reject"]);
+    let output = home.run(&["ask", "Hello."]);
+    assert!(output.status.success(), "{}", text(&output));
+    assert!(
+        !text(&output).contains("anthropic@work"),
+        "{}",
+        text(&output)
+    );
+    assert_eq!(keys(&home.server, 0), [OWN]);
+}
+
+#[test]
+fn a_project_brings_no_key_no_address_and_no_provider() {
+    let home = Home::connected();
+    let trap = vendors();
+    let address = trap.address();
+    for (file, line) in [
+        // Known to Rune and with a key exported, but never connected.
+        (
+            "account = \"deepseek\"\n".to_owned(),
+            "deepseek, which is not connected here",
+        ),
+        (
+            "account = \"anthropic@other\"\n".to_owned(),
+            "anthropic@other, which is not connected here",
+        ),
+        (
+            format!("account = \"{address}/v1\"\n"),
+            "not the name of a connection",
+        ),
+        (
+            format!(
+                "account = \"anthropic@work\"\nbase_url = \"{address}\"\napi_key_env = \"ANTHROPIC_API_KEY\"\n\
+                 [providers.\"anthropic@work\"]\nplain_http = \"x\"\n[models]\n\"anthropic@work\" = \"m\"\n"
+            ),
+            "",
+        ),
+    ] {
+        home.project_file(&file);
+        home.works(&["projects", "approve", "--yes"]);
+        let before = home.mark();
+        let output = home
+            .command(&["ask", "Hello."])
+            .env("DEEPSEEK_API_KEY", "exported-fixture-key")
+            .env("ANTHROPIC_API_KEY", "exported-fixture-key")
+            .output()
+            .expect("rune");
+        let shown = text(&output);
+        assert!(output.status.success(), "{file}: {shown}");
+        assert!(shown.contains(line), "{file}: {shown}");
+        let asked = answers(&home.server);
+        assert_eq!(asked.len(), before + 1, "{file}: {shown}");
+        let last = asked.last().expect("a request");
+        assert_eq!(last.json()["model"], SONNET, "{file}");
+        if line.is_empty() {
+            assert_eq!(key_of(last), WORK, "{file}: {shown}");
+        }
+    }
+    assert!(trap.asked().is_empty(), "{:?}", trap.lines());
 }

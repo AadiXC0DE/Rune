@@ -332,8 +332,8 @@ fn apply_flags(
     Ok(())
 }
 
-/// Puts the settings on the connection a saved session was with, when that is
-/// another account.
+/// Puts the settings on the connection a saved session or the project calls for,
+/// when that is another one.
 fn on_its_account(
     launch: &Launch,
     paths: &Paths,
@@ -342,7 +342,7 @@ fn on_its_account(
     session: Option<&rune_core::id::SessionId>,
     ask: bool,
 ) -> Result<()> {
-    if let Some(chosen) = accounts::settle(settings, paths, session, ask)? {
+    if let Some(chosen) = accounts::settle(settings, paths, workspace, session, ask)? {
         let notices = std::mem::take(&mut settings.notices);
         *settings = settings_for(launch, paths, workspace, &chosen)?;
         settings.notices = notices;
@@ -2576,6 +2576,16 @@ fn run_projects(
             }
             approve_project_hooks(paths, &canonical, &project_hooks, launch, output)?;
             approve_project_rules(paths, &canonical, &project, launch, output)?;
+            if let Some(Ok(name)) = accounts::asked_for(&project) {
+                if launch.has_flag("--yes") {
+                    accounts::keep(paths, &canonical, &name, true)?;
+                    if !output.json {
+                        println!("the project is worked on with {name}");
+                    }
+                } else if !output.json && interactive_stdin() {
+                    accounts::agree(paths, &canonical, &name)?;
+                }
+            }
             // The servers are approved as defined now; a changed definition
             // needs this command again before it starts.
             let servers = mcp::project_entries(&canonical, &project)?;
@@ -2646,6 +2656,14 @@ fn run_projects(
         print_project_rules(paths, &canonical, &project)?;
         print_project_servers(paths, &canonical, &project)?;
         print_project_files(paths, &canonical)?;
+        if let Some(Ok(name)) = accounts::asked_for(&project) {
+            let said = match accounts::answer(paths, &canonical, &name)? {
+                Some(true) => "you agreed",
+                Some(false) => "you refused",
+                None => "not answered yet",
+            };
+            println!("project connection: {name}, {said}");
+        }
         let known = store.entries();
         if known.is_empty() {
             println!("no workspaces have a recorded decision");
@@ -3469,6 +3487,7 @@ fn run_acp(
                 let mut settings =
                     load_settings(&paths, workspace, &EnvironmentOverrides::from_process())?;
                 apply_flags(&launch, &paths, workspace, &mut settings)?;
+                on_its_account(&launch, &paths, workspace, &mut settings, None, false)?;
                 settings
             };
             settings.require_valid_user_config()?;

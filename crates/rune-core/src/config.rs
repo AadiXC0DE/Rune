@@ -392,6 +392,10 @@ pub struct ProjectConfig {
     /// the user: a repository cannot open the network for its own commands.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_hosts: Option<Vec<String>>,
+    /// The connection its sessions start on, by the user's name for it. Only
+    /// asked for: the user has to have made it, and to agree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
     /// Permission rules; `allow` rules apply only after the user approves them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission: Option<PermissionTable>,
@@ -1228,6 +1232,8 @@ pub struct Settings {
     pub network_hosts: Option<Vec<String>>,
     /// The hosts the project file asks for, which grants none.
     pub project_network_hosts: Vec<String>,
+    /// The connection the project asks to be worked on with, as it is written.
+    pub project_account: Option<String>,
     /// Whether the environment chose another account than the file, whose
     /// address and key variable still have to be found.
     pub other_account: bool,
@@ -1406,6 +1412,7 @@ impl Default for Settings {
             shell_network: false,
             network_hosts: None,
             project_network_hosts: Vec::new(),
+            project_account: None,
             other_account: false,
             notices: Vec::new(),
             sandbox: "auto".to_owned(),
@@ -1987,6 +1994,7 @@ pub const PROJECT_KEYS: &[&str] = &[
     "provider_strict",
     "limits",
     "network_hosts",
+    "account",
     "permission",
 ];
 
@@ -3618,6 +3626,7 @@ fn apply_project(settings: &mut Settings, project: &ProjectConfig, layer: Layer)
     if let Some(hosts) = &project.network_hosts {
         settings.project_network_hosts.clone_from(hosts);
     }
+    settings.project_account.clone_from(&project.account);
 
     for (name, value) in [
         (LimitName::MaxAgentSteps, project.max_agent_steps),

@@ -1,17 +1,27 @@
 //! Which of the user's connections a session starts on when they did not say.
 //!
-//! A saved session goes on with the named account it was with. Nothing else
-//! moves a session from one account to another.
+//! A saved session goes on with the named account it was with, and a project
+//! may ask for one of the user's connections by its name. A project never brings
+//! more than that name: the connection has to be there already, and the user is
+//! asked once. Nothing else moves a session from one account to another.
 
-use rune_core::config::{Layer, MODEL_SEPARATOR, Settings, is_account, provider_key};
+use camino::Utf8Path;
+use rune_core::config::{
+    Layer, MODEL_SEPARATOR, Settings, is_account, parse_provider, provider_key,
+};
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::id::SessionId;
 use rune_core::paths::Paths;
+use rune_policy::trust::{TrustStore, WorkspaceTrust, canonical_workspace};
 use rune_session::event::SessionEvent;
 
-use crate::connect_flow::selection;
+use crate::connect_flow::{Answers, StandardInput, selection};
 use crate::connections::Connections;
+use crate::project_trust;
 use crate::provider_setup::Selection;
+
+/// Longest name of a connection a project can ask for.
+const MAX_NAME: usize = 80;
 
 /// Whether the user said for this run where requests go, or with which key.
 fn is_told(settings: &Settings) -> bool {
@@ -79,8 +89,8 @@ fn usable(settings: &Settings, paths: &Paths, name: &str) -> Option<Settings> {
 }
 
 /// Finds the connection to start on instead of the one in `settings`: that of the
-/// saved `session`. What there is to say about it is added to the settings'
-/// notices. `ask` says that somebody can answer.
+/// saved `session`, or the one the project asks for. What there is to say about
+/// it is added to the settings' notices. `ask` says that somebody can answer.
 ///
 /// # Errors
 ///
@@ -89,6 +99,7 @@ fn usable(settings: &Settings, paths: &Paths, name: &str) -> Option<Settings> {
 pub fn settle(
     settings: &mut Settings,
     paths: &Paths,
+    workspace: &Utf8Path,
     session: Option<&SessionId>,
     ask: bool,
 ) -> Result<Option<Selection>> {
@@ -126,5 +137,96 @@ pub fn settle(
         settings.notices.push(said);
         return Ok(None);
     }
-    Ok(None)
+    // One that stays where it is was not begun by this project's wish.
+    if session.is_some_and(|id| {
+        crate::session_prefix::load(paths, id).is_some_and(|saved| saved.provider == current)
+    }) {
+        return Ok(None);
+    }
+    let Some(wanted) = asked_for(settings) else {
+        return Ok(None);
+    };
+    let wanted = match wanted {
+        Ok(wanted) if wanted == current => return Ok(None),
+        Ok(wanted) => wanted,
+        Err(why) => {
+            settings.notices.push(why);
+            return Ok(None);
+        }
+    };
+    let instead = if settings.provider.is_configured() {
+        format!("; going on with {current}")
+    } else {
+        String::new()
+    };
+    let Some(target) = usable(settings, paths, &wanted) else {
+        settings.notices.push(format!(
+            "this project asks for {wanted}, which is not connected here{instead}"
+        ));
+        return Ok(None);
+    };
+    let agreed = match answer(paths, workspace, &wanted)? {
+        None if ask => agree(paths, workspace, &wanted)?,
+        known => known,
+    };
+    match agreed {
+        Some(true) => Ok(Some(to(settings, &target, None))),
+        Some(false) => Ok(None),
+        None => {
+            settings.notices.push(format!(
+                "this project asks for {wanted}, and you have not agreed to that here{instead}; \
+                 `rune projects approve` does"
+            ));
+            Ok(None)
+        }
+    }
+}
+
+/// The connection the project asks for, or why its wish is none.
+#[must_use]
+pub fn asked_for(settings: &Settings) -> Option<std::result::Result<String, String>> {
+    let written = settings.project_account.as_deref()?.trim();
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"-_.@".contains(&byte);
+    Some(
+        if written.is_empty() || written.len() > MAX_NAME || !written.bytes().all(plain) {
+            Err("`account` in .rune.toml is not the name of a connection".to_owned())
+        } else {
+            Ok(provider_key(&parse_provider(written)))
+        },
+    )
+}
+
+/// What the user said to a project that asks for a connection. A project they
+/// refused gets nothing.
+pub fn answer(paths: &Paths, workspace: &Utf8Path, wanted: &str) -> Result<Option<bool>> {
+    let trust = TrustStore::load(&paths.trust_file())?;
+    if trust.decision(&canonical_workspace(workspace)) == Some(WorkspaceTrust::Rejected) {
+        return Ok(Some(false));
+    }
+    Ok(project_trust::load(paths)?.account(workspace, wanted))
+}
+
+/// Keeps what the user said, so they are not asked again.
+pub fn keep(paths: &Paths, workspace: &Utf8Path, wanted: &str, agreed: bool) -> Result<()> {
+    let mut approvals = project_trust::load(paths)?;
+    approvals.answer_account(workspace, wanted, agreed);
+    approvals.save(paths)
+}
+
+/// Asks at the terminal whether the project may use a connection, and keeps the
+/// answer. `None` when the input ended.
+pub fn agree(paths: &Paths, workspace: &Utf8Path, wanted: &str) -> Result<Option<bool>> {
+    println!("This project asks to be worked on with {wanted}, one of your connections.");
+    loop {
+        let Some(said) = StandardInput.line("Use it here, now and later? [y/n] ")? else {
+            return Ok(None);
+        };
+        let agreed = match said.to_ascii_lowercase().as_str() {
+            "y" | "yes" => true,
+            "n" | "no" => false,
+            _ => continue,
+        };
+        keep(paths, workspace, wanted, agreed)?;
+        return Ok(Some(agreed));
+    }
 }
