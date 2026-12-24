@@ -96,7 +96,7 @@ def extract_usage(dialect, usage):
             "cache_write_tokens": write,
             "cache_write_long_tokens": _num(usage, "cache_creation", "ephemeral_1h_input_tokens"),
             "output_tokens": _num(usage, "output_tokens"),
-            "reasoning_tokens": 0,
+            "reasoning_tokens": _num(usage, "output_tokens_details", "thinking_tokens"),
         }
     if dialect == "responses":
         details = usage.get("input_tokens_details")

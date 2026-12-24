@@ -1075,7 +1075,10 @@ fn parse_usage(value: &serde_json::Value) -> Usage {
         output_tokens: field("output_tokens"),
         cache_read_tokens,
         cache_write_tokens,
-        reasoning_tokens: None,
+        reasoning_tokens: value
+            .get("output_tokens_details")
+            .and_then(|details| details.get("thinking_tokens"))
+            .and_then(serde_json::Value::as_u64),
         ..Usage::default()
     }
 }
@@ -2432,10 +2435,11 @@ mod tests {
     fn cache_tokens_are_read_from_their_fields() {
         let (_, reducer) = reduce(&[
             r#"{"type":"message_start","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":5,"cache_creation_input_tokens":3}}}"#,
-            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":9,"output_tokens_details":{"thinking_tokens":4}}}"#,
             r#"{"type":"message_stop"}"#,
         ]);
         let usage = reducer.usage();
+        assert_eq!(usage.reasoning_tokens, Some(4));
         assert_eq!(usage.cache_read_tokens, Some(5));
         assert_eq!(usage.cache_write_tokens, Some(3));
         // The endpoint's 10 excludes the cache; the normalized count is the
