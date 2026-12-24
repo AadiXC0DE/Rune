@@ -3758,7 +3758,7 @@ fn apply_environment(settings: &mut Settings, env: &EnvironmentOverrides) {
         // The file has the address and the key of the provider it names: the key
         // of another one would be sent to that address. A file that names none
         // may give the address for the one chosen here.
-        settings.other_provider = settings.provider != provider
+        settings.other_provider = !is_same(&settings.provider, &provider)
             && (settings.sources.source("provider") != Layer::Default
                 || is_account(provider.as_str()));
         let whole = settings.other_provider;
@@ -4106,6 +4106,35 @@ pub fn parse_provider(raw: &str) -> Provider {
             None => other.to_owned(),
         }),
     }
+}
+
+/// The other names the providers Rune ships with answer to.
+pub const PROVIDER_ALIASES: &[(&str, &[&str])] = &[
+    ("openai", &["responses"]),
+    ("gemini", &["google"]),
+    ("chat_completions", &["chat-completions"]),
+    ("opencode", &["zen", "opencode-zen"]),
+    ("opencode-go", &["go", "zen-go"]),
+    ("zai", &["glm", "z.ai"]),
+    ("moonshot", &["kimi"]),
+    ("xai", &["grok"]),
+    ("vercel", &["ai-gateway"]),
+    ("lmstudio", &["lm-studio"]),
+    ("llamacpp", &["llama.cpp", "llama-server"]),
+];
+
+/// Whether two names are of the same account of the same provider.
+fn is_same(one: &Provider, other: &Provider) -> bool {
+    fn parts(provider: &Provider) -> (&str, Option<&str>) {
+        let name = provider.as_str();
+        let preset = account_of(name);
+        let known = PROVIDER_ALIASES
+            .iter()
+            .find(|(_, aliases)| aliases.contains(&preset));
+        let account = is_account(name).then(|| &name[preset.len()..]);
+        (known.map_or(preset, |(known, _)| known), account)
+    }
+    parts(one) == parts(other)
 }
 
 /// Between a provider's name and one of its models, where a model of another
@@ -6461,6 +6490,15 @@ max_agent_steps = 50
         assert_eq!(resolve(&named, &[other]), (None, None));
         assert_eq!(resolve(&named, &[]), kept);
         assert_eq!(resolve(&named, &[("RUNE_PROVIDER", "gateway")]), kept);
+        // By its other name it is the same provider.
+        for (file, name) in [
+            ("moonshot", "kimi"),
+            ("glm", "zai"),
+            ("openai", "responses"),
+        ] {
+            let named = format!("provider = '{file}'\n{place}");
+            assert_eq!(resolve(&named, &[("RUNE_PROVIDER", name)]), kept, "{file}");
+        }
         // An address of the environment is meant for the provider beside it.
         let own = ("RUNE_BASE_URL", "http://127.0.0.1:9/v1");
         assert_eq!(

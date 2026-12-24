@@ -547,20 +547,10 @@ pub fn issuer(kind: &str) -> Option<&'static KnownProvider> {
 /// provider is unknown.
 #[must_use]
 pub fn aliases(name: &str) -> &'static [&'static str] {
-    match name {
-        "openai" => &["responses"],
-        "gemini" => &["google"],
-        "chat_completions" => &["chat-completions"],
-        "opencode" => &["zen", "opencode-zen"],
-        "opencode-go" => &["go", "zen-go"],
-        "zai" => &["glm", "z.ai"],
-        "moonshot" => &["kimi"],
-        "xai" => &["grok"],
-        "vercel" => &["ai-gateway"],
-        "lmstudio" => &["lm-studio"],
-        "llamacpp" => &["llama.cpp", "llama-server"],
-        _ => &[],
-    }
+    rune_core::config::PROVIDER_ALIASES
+        .iter()
+        .find(|(preset, _)| *preset == name)
+        .map_or(&[], |(_, aliases)| aliases)
 }
 
 /// Returns the presets whose name or alias resembles an unknown one, nearest
