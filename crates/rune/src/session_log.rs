@@ -1099,8 +1099,26 @@ pub fn render_tree(tree: &Tree, state: &SessionState) -> String {
     // Nodes are visited by walking from each root through its children, which
     // is the only order the tree guarantees.
     let _ = writeln!(out, "\nturn  branch     role       preview");
-    for root in roots(tree) {
-        walk(tree, root, 0, &mut out);
+    // A turn stands right under the one it follows, and one step in when that
+    // one was followed by another before. A conversation can be thousands of
+    // turns long, so neither the rows nor the stack may grow with its length.
+    let mut next: Vec<(u64, usize)> = roots(tree).into_iter().rev().map(|seq| (seq, 0)).collect();
+    while let Some((seq, depth)) = next.pop() {
+        let Some(node) = tree.node(seq) else {
+            continue;
+        };
+        let _ = writeln!(
+            out,
+            "{}{:>4}  {:<10} {:<10} {}",
+            "  ".repeat(depth),
+            node.seq,
+            node.branch,
+            role_name(node.role),
+            node.preview
+        );
+        for (at, child) in tree.children(seq).into_iter().enumerate().rev() {
+            next.push((child, depth.saturating_add(usize::from(at > 0))));
+        }
     }
     out.trim_end().to_owned()
 }
@@ -1120,25 +1138,6 @@ fn roots(tree: &Tree) -> Vec<u64> {
         out.push(1);
     }
     out
-}
-
-/// Walks one path, indenting by depth.
-fn walk(tree: &Tree, seq: u64, depth: usize, out: &mut String) {
-    let Some(node) = tree.node(seq) else {
-        return;
-    };
-    let indent = "  ".repeat(depth);
-    let _ = writeln!(
-        out,
-        "{indent}{:>4}  {:<10} {:<10} {}",
-        node.seq,
-        node.branch,
-        role_name(node.role),
-        node.preview
-    );
-    for child in tree.children(seq) {
-        walk(tree, child, depth.saturating_add(1), out);
-    }
 }
 
 /// Names a role for display.
@@ -1938,6 +1937,30 @@ mod tests {
         assert_eq!(saved, 100);
         recorder.turn(&outcome("a word")).expect("ended");
         assert_ne!(waited(), before);
+    }
+
+    #[test]
+    fn the_tree_of_a_long_session_grows_with_its_turns_only() {
+        use rune_session::tree::Role;
+
+        let dir = tempfile::tempdir().expect("temp");
+        let root = Utf8Path::from_path(dir.path()).expect("utf8");
+        let recorder = Recorder::create(&paths(root), &id("sessiontrees")).expect("created");
+        let state = recorder.store.read().expect("read");
+        let size = |turns: u32| {
+            let mut tree = Tree::new();
+            let mut parent = None;
+            for _ in 0..turns {
+                let node = Node::new(Role::User, "said", 4, 0);
+                parent = Some(tree.append(parent, node).expect("appended"));
+            }
+            let rendered = render_tree(&tree, &state);
+            assert!(rendered.ends_with("said"));
+            rendered.len()
+        };
+        // The deepest used to overflow the stack, and the rows before it
+        // held more spaces than text.
+        assert!(size(20_000) < 25 * size(1_000));
     }
 
     #[test]
