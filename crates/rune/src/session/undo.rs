@@ -290,10 +290,8 @@ impl SessionHost {
             .undo
             .waited
             .swap(turn, std::sync::atomic::Ordering::SeqCst);
-        if waited != turn && !checkpoints.wait_for_start(CHECKPOINT_WAIT) {
-            self.checkpoint_notice(format!(
-                "checkpoint for turn {turn} was not ready; restoring this turn may be incomplete"
-            ));
+        if waited != turn {
+            checkpoints.wait_to_change(|line| self.checkpoint_notice(line));
         }
         self.show_checkpoint_notices();
     }
@@ -450,9 +448,6 @@ fn undo_diff(path: &Utf8Path, current: Option<&[u8]>, original: Option<&[u8]>) -
 /// A ledger write must never end a session, so a failure is reported and the
 /// session continues: losing an accounting record is better than losing the
 /// conversation, which is already on disk.
-/// Longest a changing tool call waits for its turn's start snapshot.
-const CHECKPOINT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
-
 /// Longest a command waits for snapshots before it, when undo has to be able to
 /// take it back. After that the user is asked instead.
 pub(super) const HOLD_WAIT: std::time::Duration = std::time::Duration::from_secs(10);

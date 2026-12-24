@@ -1464,12 +1464,10 @@ impl AskHost<'_> {
             && !self
                 .checkpoint_waited
                 .swap(true, std::sync::atomic::Ordering::SeqCst)
-            && !checkpoints.wait_for_start(CHECKPOINT_WAIT)
         {
-            let _ = writeln!(
-                std::io::stderr(),
-                "warning: checkpoint for turn 1 was not ready; restoring this turn may be incomplete"
-            );
+            checkpoints.wait_to_change(|line| {
+                let _ = writeln!(std::io::stderr(), "{line}");
+            });
         }
     }
 
@@ -3414,9 +3412,6 @@ impl Watchdog {
         self.fired.load(Ordering::Relaxed)
     }
 }
-
-/// Longest a changing tool call waits for the start snapshot.
-const CHECKPOINT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Longest a command waits for snapshots before it, when undo has to be able to
 /// take it back. Nobody can be asked instead, so it is given time.
