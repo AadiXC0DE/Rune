@@ -106,7 +106,8 @@ pub fn runs_check(line: &str) -> bool {
     split(line).iter().any(is_check)
 }
 
-/// True when the line runs a workspace script whose file name contains `test` or `check`:
+/// True when the line runs a workspace script whose file name contains `test` or `check`, or that
+/// is in a folder of tests:
 /// `sh X`, `bash X`, `zsh X` or `./X`. Never used for permissions.
 #[must_use]
 pub fn runs_check_script(line: &str) -> bool {
@@ -129,8 +130,13 @@ fn is_check_script(command: &Command) -> bool {
         None
     };
     script.is_some_and(|script| {
-        let name = script.rsplit('/').next().unwrap_or(script).to_lowercase();
-        name.contains("test") || name.contains("check")
+        let script = script.to_lowercase();
+        let (folders, name) = script.rsplit_once('/').unwrap_or(("", &script));
+        name.contains("test")
+            || name.contains("check")
+            || folders
+                .split('/')
+                .any(|folder| matches!(folder, "test" | "tests"))
     })
 }
 
@@ -282,12 +288,19 @@ fn only_asks(command: &Command) -> bool {
         return false;
     }
     let first = arguments.first().map(String::as_str);
+    let is_option = |word: &&str| word.starts_with('-') && *word != "-";
     // The script a program runs, after the options that stand before it.
     let script = arguments
         .iter()
         .map(String::as_str)
-        .find(|word| !word.starts_with('-') || *word == "-");
-    let given = |options: &[&str]| first.is_some_and(|first| options.contains(&first));
+        .find(|word| !is_option(word));
+    let given = |options: &[&str]| {
+        arguments
+            .iter()
+            .map(String::as_str)
+            .take_while(is_option)
+            .any(|word| options.contains(&word))
+    };
     let handed = || match script {
         Some("-") | None => command.unread,
         Some(script) => is_temporary(script),
@@ -300,7 +313,13 @@ fn only_asks(command: &Command) -> bool {
                     .is_some_and(|module| !REWRITES.contains(&module.as_str()));
             given(&["-c", "-V", "--version"]) || module || handed()
         }
-        "node" | "ruby" | "perl" => given(&["-e", "-v", "--version"]) || handed(),
+        "node" | "ruby" | "perl" => {
+            given(&["-e", "-p", "-v", "--eval", "--version"]) && !given(&["-i"]) || handed()
+        }
+        // Whatever their patterns hold: that decides what may run unasked, not
+        // what they do.
+        "awk" | "cut" | "diff" | "egrep" | "fgrep" | "grep" | "head" | "jq" | "ls" | "rg"
+        | "sort" | "tail" | "tr" | "uniq" | "wc" => true,
         "rm" => arguments
             .iter()
             .filter(|word| !word.starts_with('-'))
@@ -780,6 +799,8 @@ mod tests {
             "python3 - <<'EOF'\nopen('a.py','w').write('x')\nEOF\npython3 -m unittest 2>&1 | tail; python3 -m logtool.cli --level Trace </dev/null; echo \"exit $?\"; git status --short",
             "sed -i s/a/b/ src/a.rs; cargo test -q 2>&1 | grep -E '^test result'; rm Cargo.lock; git status --short",
             "sed -i s/a/b/ a.ts; npm test > /tmp/t.log 2>&1; echo $?; grep -c ok /tmp/t.log; git diff --stat",
+            "sed -i s/a/b/ a.ts; npm test 2>&1 | grep -E '^(not )?ok|^# (pass|fail)'; git diff --stat\nnode --experimental-strip-types -e 'import(\"./a.ts\")'",
+            "sed -i s/a/b/ a.sh; sh tests/visible.sh; echo rc=$?; git status --short",
         ] {
             assert!(check_follows_change(line), "{line}");
         }
@@ -795,6 +816,8 @@ mod tests {
             "sed -i s/a/b/ a.py && pytest; python3 /tmp/../src/fix.py",
             "sed -i s/a/b/ a.py && pytest; python3 -m black .",
             "sed -i s/a/b/ a.py && pytest; rm a.py",
+            "sed -i s/a/b/ a.py && pytest; perl -i -pe s/a/b/ a.py",
+            "sed -i s/a/b/ a.py && pytest; grep x a.py > b.py",
             "sed -i s/a/b/ a.py && pytest; rm /tmp/x a.py",
             "sed -i s/a/b/ a.py && pytest; node --experimental-strip-types migrate.ts",
             // Nothing before it can have changed anything.
