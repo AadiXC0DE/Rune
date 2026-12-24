@@ -138,6 +138,20 @@ fn drop_foreign_reasoning(
     )
 }
 
+/// Takes the reasoning models wrote out of a request, for an endpoint that no longer
+/// accepts it. `None` when there is none.
+pub(crate) fn without_reasoning(plan: &RequestPlan) -> Option<RequestPlan> {
+    let mut bare = plan.clone();
+    let mut held = false;
+    for message in &mut bare.messages {
+        held |= message.replay.take().is_some();
+        message
+            .parts
+            .retain(|part| !matches!(part, ContentPart::Reasoning { .. }));
+    }
+    held.then_some(bare)
+}
+
 fn omit_images(messages: &[Message], plan: &RequestPlan, _: bool) -> Option<Vec<Message>> {
     let image = |part: &ContentPart| matches!(part, ContentPart::Image { .. });
     if plan.traits.images != Images::No

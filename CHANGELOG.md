@@ -517,6 +517,8 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Costs and limits
 
+- A command is sent to the model once, in its call, and no longer a second time at the top of
+  what it printed.
 - A file that a command has just printed whole counts as read, so writing over it is not
   refused and paid for twice. A list of edits that a model writes half as JSON
   runs as what it says, and one replacement that changes nothing does not stop the others. In
@@ -568,6 +570,10 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Sessions and undo
 
+- A session with a recent Claude model goes on after its instructions or tools changed, by
+  `/reload` or a server that connected late. These models take their own reasoning back only
+  behind the text it was written for, and every message after such a change ended with
+  HTTP 400. The request is now sent once more without the old reasoning.
 - `rune sessions --limit` gives up to 100 sessions and its pages lead to the oldest. Both
   ended at the 50 used last.
 - `/diff` shows what commands changed too, and still knows a session's changes after you

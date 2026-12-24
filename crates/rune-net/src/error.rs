@@ -392,6 +392,17 @@ impl NetError {
 
     /// Maps an HTTP status and body to a failure kind.
     ///
+    /// Whether the endpoint refused reasoning it wrote itself, because something
+    /// before it is not what it was: the instructions, a tool or a message.
+    #[must_use]
+    pub fn refuses_reasoning(&self) -> bool {
+        let text = self.message.to_lowercase();
+        self.kind == FailureKind::InvalidRequest
+            && text.contains("thinking")
+            && (text.contains("bound to a different conversation")
+                || text.contains("invalid `signature`"))
+    }
+
     /// Endpoints do not agree on a machine-readable error shape, so the body's
     /// code and wording are read as well as the status, in a fixed order where
     /// the first match wins. What the endpoint said is kept in the message: it

@@ -492,6 +492,9 @@ pub struct StreamOutcome {
     pub refusal: Option<String>,
     /// Whether this is what arrived before the stream was cut.
     pub interrupted: bool,
+    /// Whether the endpoint refused the reasoning of earlier answers, so that the
+    /// request was sent again without it.
+    pub reasoning_refused: bool,
 }
 
 impl StreamOutcome {
@@ -840,6 +843,10 @@ pub fn stream_completion_observed(
 /// serializes to. A caller that already serialized the request, to measure
 /// it, passes that text here so a long conversation is not serialized twice
 /// for every request.
+///
+/// Some models accept the reasoning they wrote only behind the very text they wrote
+/// it for. When the endpoint refuses it, because the instructions or the tools are
+/// others now, the request is sent once more without any.
 #[allow(clippy::too_many_arguments)]
 pub fn stream_completion_encoded(
     client: &dyn Fetch,
@@ -848,6 +855,35 @@ pub fn stream_completion_encoded(
     plan: &RequestPlan,
     encoded: Option<String>,
     timeouts: impl Into<RequestTimeouts>,
+    cancel: &dyn Fn() -> bool,
+    observe: &mut dyn FnMut(&ProviderEvent),
+) -> NetResult<StreamOutcome> {
+    let timeouts = timeouts.into();
+    let sent = stream_once(
+        client, endpoint, provider, plan, encoded, timeouts, cancel, observe,
+    );
+    let refused = sent.as_ref().is_err_and(NetError::refuses_reasoning);
+    let Some(bare) = refused
+        .then(|| crate::normalize::without_reasoning(plan))
+        .flatten()
+    else {
+        return sent;
+    };
+    let mut outcome = stream_once(
+        client, endpoint, provider, &bare, None, timeouts, cancel, observe,
+    )?;
+    outcome.reasoning_refused = true;
+    Ok(outcome)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_once(
+    client: &dyn Fetch,
+    endpoint: &Endpoint,
+    provider: &dyn Provider,
+    plan: &RequestPlan,
+    encoded: Option<String>,
+    timeouts: RequestTimeouts,
     cancel: &dyn Fn() -> bool,
     observe: &mut dyn FnMut(&ProviderEvent),
 ) -> NetResult<StreamOutcome> {
@@ -880,7 +916,6 @@ pub fn stream_completion_encoded(
         .completion_path(plan)
         .map_err(|err| NetError::new(FailureKind::InvalidRequest, err.message().to_owned()))?;
     let url = endpoint.url_for(&path);
-    let timeouts = timeouts.into();
 
     let mut request = endpoint.authenticate(
         FetchRequest::post(url, encoded.into_bytes())
@@ -1810,6 +1845,7 @@ impl<'a> StreamState<'a> {
             finish: None,
             refusal: None,
             interrupted: false,
+            reasoning_refused: false,
         };
         err.with_partial(partial)
     }

@@ -2544,6 +2544,7 @@ fn kept_from_cut(err: &rune_net::error::NetError) -> Option<StreamOutcome> {
         refusal: None,
         finish: Some(finish),
         interrupted: true,
+        reasoning_refused: false,
     })
 }
 
@@ -2757,6 +2758,9 @@ fn stream_with_retry(
             Ok(mut outcome) => {
                 outcome.usage.priced_micros = host.step_cost(None, &plan.model, &outcome.usage);
                 outcome.origin = Some(plan.origin);
+                if outcome.reasoning_refused {
+                    history.forget_reasoning();
+                }
                 if attempt > 1 {
                     host.emit(Event::ProviderRetryFinished { step });
                 }

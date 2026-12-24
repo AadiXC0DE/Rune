@@ -675,6 +675,15 @@ impl History {
         }
     }
 
+    /// Drops the reasoning of every answer, which its provider no longer accepts.
+    pub(crate) fn forget_reasoning(&mut self) {
+        for turn in &mut self.turns {
+            turn.replay = None;
+            turn.parts
+                .retain(|part| !matches!(part, ContentPart::Reasoning { .. }));
+        }
+    }
+
     /// Returns the replay state stored on the last turn, when there is one.
     #[must_use]
     pub fn last_replay(&self) -> Option<&str> {
@@ -708,7 +717,8 @@ impl History {
     ///
     /// The system lane is returned separately rather than as a message, because
     /// every dialect places instructions in its own field. Pinned constraints
-    /// precede the turns as user content and are never replaced by a summary.
+    /// precede the turns as user content and are never replaced by a summary. The
+    /// result of a command is sent without the command, which its call has.
     pub fn to_messages(&self) -> Vec<Message> {
         let front = &self.pinned_constraints[..self
             .pinned_frozen
@@ -733,12 +743,17 @@ impl History {
             replay: None,
             origin: None,
         });
+        let mut commands = std::collections::BTreeMap::new();
         let mut messages: Vec<Message> = self
             .turns
             .iter()
             .map(|turn| Message {
                 role: turn.role,
-                parts: turn.parts.clone(),
+                parts: turn
+                    .parts
+                    .iter()
+                    .map(|part| without_echo(part, &mut commands))
+                    .collect(),
                 replay: turn.replay.clone(),
                 origin: turn.origin.clone(),
             })
@@ -1168,6 +1183,52 @@ pub fn invalid_history(err: &RuneError) -> RuneError {
     .with_hint("this is a defect; the session log records the exact sequence")
 }
 
+/// A part as it is sent: what a command printed, without the line that repeats the
+/// command when the call before it says the same. `commands` holds the calls seen.
+fn without_echo<'a>(
+    part: &'a ContentPart,
+    commands: &mut std::collections::BTreeMap<&'a str, &'a str>,
+) -> ContentPart {
+    match part {
+        ContentPart::ToolCall {
+            id,
+            name,
+            arguments,
+            ..
+        } if name == "shell" => {
+            commands.insert(id.as_str(), arguments);
+        }
+        ContentPart::ToolResult {
+            id,
+            name,
+            content,
+            is_error,
+        } if name == "shell" => {
+            let printed = commands
+                .get(id.as_str())
+                .and_then(|arguments| serde_json::from_str::<serde_json::Value>(arguments).ok())
+                .and_then(|arguments| {
+                    let command = arguments.get("command")?.as_str()?;
+                    content
+                        .strip_prefix("$ ")?
+                        .strip_prefix(command)?
+                        .strip_prefix('\n')
+                })
+                .filter(|printed| !printed.trim().is_empty());
+            if let Some(printed) = printed {
+                return ContentPart::ToolResult {
+                    id: id.clone(),
+                    name: name.clone(),
+                    content: printed.to_owned(),
+                    is_error: *is_error,
+                };
+            }
+        }
+        _ => {}
+    }
+    part.clone()
+}
+
 /// Shortest text that says something about a file: any output may hold a word.
 const TELLING: usize = 16;
 
@@ -1212,6 +1273,49 @@ fn holds_lines(output: &str, wanted: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_command_is_sent_once_and_what_it_printed_follows() {
+        let id = |raw: &str| ToolCallId::new(raw).expect("id");
+        let call = |raw: &str, arguments: serde_json::Value| ContentPart::ToolCall {
+            id: id(raw),
+            name: "shell".to_owned(),
+            arguments: arguments.to_string(),
+        };
+        let printed = |raw: &str, content: &str| ContentPart::ToolResult {
+            id: id(raw),
+            name: "shell".to_owned(),
+            content: content.to_owned(),
+            is_error: false,
+        };
+        let run = "cat <<E\nhi\nE";
+        let mut history = History::new();
+        history.push_user("go");
+        history.push_assistant(vec![
+            call("a", serde_json::json!({"action": "run", "command": run})),
+            call(
+                "b",
+                serde_json::json!({"action": "interact", "session_id": "s"}),
+            ),
+            call(
+                "c",
+                serde_json::json!({"action": "run", "command": "echo $KEY"}),
+            ),
+        ]);
+        let results = [
+            printed("a", "$ cat <<E\nhi\nE\nhi\n[exited with status 0]\n"),
+            printed("b", "$ npm run dev\nready\n[session s running]\n"),
+            // Not the command of the call: a secret in it was masked.
+            printed("c", "$ echo [masked]\nx\n[exited with status 0]\n"),
+        ];
+        history.push_tool_results(results.to_vec());
+        let sent = history.to_messages();
+        let last = sent.last().expect("results");
+        assert_eq!(last.parts[0], printed("a", "hi\n[exited with status 0]\n"));
+        assert_eq!(last.parts[1..], results[1..]);
+        // The conversation itself keeps the line: the record of checks reads it.
+        assert_eq!(history.turns.last().expect("turn").parts, results);
+    }
 
     #[test]
     fn a_file_is_shown_only_by_all_of_its_lines() {
