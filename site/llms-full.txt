@@ -80,6 +80,7 @@ Run one bounded turn without an interactive session
 | `--image <path>` | Attach a PNG, JPEG, GIF, or WebP file. Repeatable; 8 MiB total, at most 16 images. |
 | `--max-steps <n>` | Stop after this many model steps; the last one answers without tools. 0 means no limit. |
 | `--timeout <seconds>` | Stop the run after this many seconds and report what it did. |
+| `--wait-for-limit <duration>` | When a plan or usage limit is reached and the provider says when it resets, wait and go on then, for at most this long in all, such as 90m or 8h. Off by default. |
 | `--max-cost <usd>` | Stop the run once its estimated cost reaches this many dollars. |
 | `--goal <objective>` | Work toward this objective; it is added to the instructions. |
 | `--judge` | With --goal, check the result against the objective before finishing, and keep working until it is met, at most 20 times. |
@@ -116,6 +117,7 @@ Run a custom command without an interactive session
 | `--image <path>` | Attach a PNG, JPEG, GIF, or WebP file. Repeatable; 8 MiB total, at most 16 images. |
 | `--max-steps <n>` | Stop after this many model steps; the last one answers without tools. 0 means no limit. |
 | `--timeout <seconds>` | Stop the run after this many seconds and report what it did. |
+| `--wait-for-limit <duration>` | When a plan or usage limit is reached and the provider says when it resets, wait and go on then, for at most this long in all, such as 90m or 8h. Off by default. |
 | `--max-cost <usd>` | Stop the run once its estimated cost reaches this many dollars. |
 | `--goal <objective>` | Work toward this objective; it is added to the instructions. |
 | `--judge` | With --goal, check the result against the objective before finishing, and keep working until it is met, at most 20 times. |
@@ -151,6 +153,7 @@ Review pending changes, a branch, a commit or a pull request, changing nothing
 | `--output-file <path>` | Also write the final answer to this file. |
 | `--max-steps <n>` | Stop after this many model steps; the last one answers without tools. 0 means no limit. |
 | `--timeout <seconds>` | Stop the run after this many seconds and report what it did. |
+| `--wait-for-limit <duration>` | When a plan or usage limit is reached and the provider says when it resets, wait and go on then, for at most this long in all, such as 90m or 8h. Off by default. |
 | `--max-cost <usd>` | Stop the run once its estimated cost reaches this many dollars. |
 
 ### `rune bench <tasks-dir> [--only <ids>] [--trials <n>] [--split <name>] [--jobs <n>] [--logs <dir>] [--json]`
@@ -476,6 +479,7 @@ Settings are read from the user configuration file, the project's file, the envi
 | `hyperlinks` | one of auto, on, off | auto | none | Link file targets in tool rows: auto, on or off. |
 | `notify` | one of auto, bell, off | auto | none | Notify when a turn ends or input is needed while the terminal is unfocused: auto, bell or off. |
 | `terminal_title` | boolean | true | none | Show the session and whether it is idle, working or waiting in the window title. |
+| `terminal_status` | boolean | true | none | Tell a terminal that shows it, and Herdr around it, whether a session works, waits for you or is done. |
 | `statusline` | list of strings | model,mode,unsandboxed,context,queued,agents,effort,net,branch,mcp,cost,tasks,workspace,session | none | Status row fields to show, highest priority first. |
 | `ascii` | boolean | false | `RUNE_ASCII` | Draw terminal decorations with ASCII only. |
 | `web_tools` | boolean | true | `RUNE_WEB_TOOLS` | Let the web fetch and search tools reach the network. |
@@ -1054,6 +1058,7 @@ The keys each action has when the key file does not name it. `rune keys` lists t
 | legacy state | an older state layout | move what you need into the state root |
 | update | whether a newer release exists | run rune upgrade |
 | terminal | colours, keys and clipboard of this terminal | use a terminal with the missing feature |
+| session state | who is told whether a session works, waits or is done | set terminal_status, or use a terminal that knows OSC 7501 |
 | configuration | every configuration layer | fix or remove the named key |
 | provider | the endpoint, the key and the model | run rune connect |
 | limits | limits changed from their defaults | run rune limits to see each source |

@@ -86,6 +86,7 @@
 <tr><td><code>--image &lt;path&gt;</code></td><td>Attach a PNG, JPEG, GIF, or WebP file. Repeatable; 8 MiB total, at most 16 images.</td></tr>
 <tr><td><code>--max-steps &lt;n&gt;</code></td><td>Stop after this many model steps; the last one answers without tools. 0 means no limit.</td></tr>
 <tr><td><code>--timeout &lt;seconds&gt;</code></td><td>Stop the run after this many seconds and report what it did.</td></tr>
+<tr><td><code>--wait-for-limit &lt;duration&gt;</code></td><td>When a plan or usage limit is reached and the provider says when it resets, wait and go on then, for at most this long in all, such as 90m or 8h. Off by default.</td></tr>
 <tr><td><code>--max-cost &lt;usd&gt;</code></td><td>Stop the run once its estimated cost reaches this many dollars.</td></tr>
 <tr><td><code>--goal &lt;objective&gt;</code></td><td>Work toward this objective; it is added to the instructions.</td></tr>
 <tr><td><code>--judge</code></td><td>With --goal, check the result against the objective before finishing, and keep working until it is met, at most 20 times.</td></tr>
@@ -119,6 +120,7 @@
 <tr><td><code>--image &lt;path&gt;</code></td><td>Attach a PNG, JPEG, GIF, or WebP file. Repeatable; 8 MiB total, at most 16 images.</td></tr>
 <tr><td><code>--max-steps &lt;n&gt;</code></td><td>Stop after this many model steps; the last one answers without tools. 0 means no limit.</td></tr>
 <tr><td><code>--timeout &lt;seconds&gt;</code></td><td>Stop the run after this many seconds and report what it did.</td></tr>
+<tr><td><code>--wait-for-limit &lt;duration&gt;</code></td><td>When a plan or usage limit is reached and the provider says when it resets, wait and go on then, for at most this long in all, such as 90m or 8h. Off by default.</td></tr>
 <tr><td><code>--max-cost &lt;usd&gt;</code></td><td>Stop the run once its estimated cost reaches this many dollars.</td></tr>
 <tr><td><code>--goal &lt;objective&gt;</code></td><td>Work toward this objective; it is added to the instructions.</td></tr>
 <tr><td><code>--judge</code></td><td>With --goal, check the result against the objective before finishing, and keep working until it is met, at most 20 times.</td></tr>
@@ -156,6 +158,7 @@
 <tr><td><code>--output-file &lt;path&gt;</code></td><td>Also write the final answer to this file.</td></tr>
 <tr><td><code>--max-steps &lt;n&gt;</code></td><td>Stop after this many model steps; the last one answers without tools. 0 means no limit.</td></tr>
 <tr><td><code>--timeout &lt;seconds&gt;</code></td><td>Stop the run after this many seconds and report what it did.</td></tr>
+<tr><td><code>--wait-for-limit &lt;duration&gt;</code></td><td>When a plan or usage limit is reached and the provider says when it resets, wait and go on then, for at most this long in all, such as 90m or 8h. Off by default.</td></tr>
 <tr><td><code>--max-cost &lt;usd&gt;</code></td><td>Stop the run once its estimated cost reaches this many dollars.</td></tr>
 </tbody>
 </table></div>
