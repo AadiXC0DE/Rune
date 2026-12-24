@@ -42,6 +42,9 @@ const BURST_IDLE: Duration = Duration::from_millis(60);
 #[cfg(not(windows))]
 const BURST_IDLE: Duration = Duration::from_millis(8);
 
+/// How long a paste may pause, on a busy machine, and still go on where it was.
+const BURST_PAUSE: Duration = Duration::from_secs(1);
+
 /// How long a paste that arrives as keystrokes is read before it is drawn. To
 /// draw after each key makes a long one take half a minute.
 const BURST_DRAWN: Duration = Duration::from_millis(100);
@@ -58,6 +61,8 @@ struct Burst {
     start_char: usize,
     /// Until when Enter and Tab are taken as pasted text.
     active_until: Option<Instant>,
+    /// Where the text of the paste before began and ended, and when.
+    ended: Option<(usize, usize, Instant)>,
 }
 
 impl Burst {
@@ -1212,13 +1217,27 @@ impl KeyReader {
         } else {
             self.end_burst();
             self.burst.run = 1;
-            self.burst.start_char = self.composer.cursor();
+            let here = self.composer.cursor();
+            self.burst.start_char = match self.burst.ended {
+                Some((start, end, at))
+                    if end == here && now.saturating_duration_since(at) <= BURST_PAUSE =>
+                {
+                    start
+                }
+                _ => here,
+            };
         }
         self.burst.last = Some(now);
         if self.burst.active() {
             self.burst.active_until = now.checked_add(BURST_ENTER_GRACE);
         }
-        let pasting = self.burst.active_until.is_some_and(|until| now <= until);
+        // After a pause as well, right behind another key of it.
+        let went_on = self.burst.run > 1
+            && self
+                .burst
+                .ended
+                .is_some_and(|(start, _, _)| start == self.burst.start_char);
+        let pasting = went_on || self.burst.active_until.is_some_and(|until| now <= until);
         match key.code {
             KeyCode::Enter if pasting => {
                 self.composer.insert("\n");
@@ -1236,27 +1255,44 @@ impl KeyReader {
     /// same text would be: a chip when it is large, an attachment when it names
     /// an image file.
     fn end_burst(&mut self) {
-        if self.burst.active() {
-            let start = self.burst.start_char;
-            let end = self.composer.cursor();
-            let pasted: String = self
-                .composer
-                .text()
-                .chars()
-                .skip(start)
-                .take(end.saturating_sub(start))
-                .collect();
-            if end > start && crate::editor::exceeds_chip_thresholds(&pasted) {
-                self.composer.collapse_into_chip(start, end);
-            } else if end > start && image_paths(&pasted).is_some() {
-                let text = self.composer.text();
-                let byte = |chars| text.char_indices().nth(chars).map_or(text.len(), |at| at.0);
-                let range = byte(start)..byte(end);
-                self.composer.replace_range(range, "");
-                self.paste(&pasted);
-            }
+        if self.burst.run == 0 {
+            return;
         }
+        let start = self.burst.start_char;
+        let end = self.composer.cursor();
+        // A few keys after a pause may still be a part of it.
+        let went_on = self
+            .burst
+            .ended
+            .is_some_and(|(before, _, _)| before == start);
+        let pasted = (self.burst.active() || went_on) && end > start;
+        if pasted && self.burst.active() {
+            self.settle_paste(start, end);
+        }
+        // What became a chip is one still when the rest arrives.
+        self.burst.ended = self
+            .burst
+            .last
+            .filter(|_| pasted)
+            .map(|at| (start, self.composer.cursor(), at));
         self.burst.run = 0;
+    }
+
+    /// Makes of the pasted characters from `start` to `end` what they are.
+    fn settle_paste(&mut self, start: usize, end: usize) {
+        let text = self.composer.text();
+        let byte = |chars| text.char_indices().nth(chars).map_or(text.len(), |at| at.0);
+        let range = byte(start)..byte(end);
+        let pasted = text.get(range.clone()).unwrap_or_default().to_owned();
+        // Its first part may have become a chip before a pause.
+        if self.composer.extend_chip(start, end) {
+            // One paste again.
+        } else if crate::editor::exceeds_chip_thresholds(&pasted) {
+            self.composer.collapse_into_chip(start, end);
+        } else if image_paths(&pasted).is_some() {
+            self.composer.replace_range(range, "");
+            self.paste(&pasted);
+        }
     }
 
     /// Applies one key to the line.
@@ -3188,5 +3224,47 @@ mod tests {
         // The collapse is one edit.
         reader.apply(control('_'));
         assert_eq!(reader.line(), "see l1\nl2\nl3\nl4\n");
+    }
+
+    /// A busy machine pauses in the middle of a paste.
+    #[test]
+    fn a_paste_that_pauses_is_still_one() {
+        let mut reader = reader();
+        reader.burst_enabled = true;
+        let begun = Instant::now();
+        let feed = |reader: &mut KeyReader, text: &str, from: u64| {
+            for (ms, c) in (from..).zip(text.chars()) {
+                let code = if c == '\n' {
+                    KeyCode::Enter
+                } else {
+                    KeyCode::Char(c)
+                };
+                reader.apply_at(key(code), begun + Duration::from_millis(ms));
+            }
+            reader.end_burst();
+        };
+        typed(&mut reader, "see ");
+        feed(&mut reader, "l1\nl2\nl3\nl4\n", 1_000);
+        assert_eq!(reader.line(), "see [pasted #1: 4 lines]");
+        // Then two keys, and the rest after another pause.
+        feed(&mut reader, "l5", 1_300);
+        feed(&mut reader, "+\nl6\nl7\n", 1_600);
+        assert_eq!(reader.line(), "see [pasted #1: 7 lines]");
+        assert_eq!(reader.expanded_line(), "see l1\nl2\nl3\nl4\nl5+\nl6\nl7\n");
+        // Much later it is something else.
+        feed(&mut reader, "and more", 5_000);
+        assert_eq!(reader.line(), "see [pasted #1: 7 lines]and more");
+
+        // The path of an image in two pieces.
+        let dir = tempfile::tempdir().expect("folder");
+        let picture = dir.path().join("shot.png");
+        std::fs::write(&picture, [0x89, b'P', b'N', b'G', 13, 10, 26, 10]).expect("picture");
+        let path = picture.display().to_string();
+        let (one, two) = path.split_at(path.len() / 2);
+        let mut reader = self::reader();
+        reader.burst_enabled = true;
+        feed(&mut reader, one, 0);
+        feed(&mut reader, two, 400);
+        assert_eq!(reader.images().len(), 1, "{}", reader.line());
     }
 }

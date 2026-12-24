@@ -830,6 +830,33 @@ impl Composer {
         true
     }
 
+    /// Adds what follows a paste chip to it: the character range begins with the
+    /// chip's marker, and becomes the marker of the longer text, under the same
+    /// number. Returns false, changing nothing, for any other range.
+    pub fn extend_chip(&mut self, start: usize, end: usize) -> bool {
+        if start >= end || end > self.text.chars().count() {
+            return false;
+        }
+        let span = char_slice(&self.text, start, end).to_owned();
+        let found = self.chips.iter().find_map(|chip| {
+            let rest = span.strip_prefix(chip.marker.as_str())?;
+            (chip.kind == ChipKind::Paste).then(|| (chip.id, format!("{}{rest}", chip.text)))
+        });
+        let Some((id, text)) = found else {
+            return false;
+        };
+        self.record();
+        let next = std::mem::replace(&mut self.next_chip, id);
+        let marker = self.next_marker(&text);
+        let range = self.byte_of(start)..self.byte_of(end);
+        self.text.replace_range(range, &marker);
+        self.cursor = start.saturating_add(marker.chars().count());
+        self.add_chip(&marker, &text);
+        self.next_chip = next;
+        self.prune();
+        true
+    }
+
     /// Returns the chips whose markers are in the draft.
     #[must_use]
     pub fn chips(&self) -> &[Chip] {
