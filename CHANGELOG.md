@@ -376,8 +376,10 @@ background, and secrets Rune recognizes are masked before a model sees them.
   still waited for. A server that fails after the start is reported when it does, and
   `/mcp` shows which are still starting.
 - The first checkpoint of a large project is much faster: what git tracks is taken over
-  from the project's repository, read only, and the rest is stored in one pack. A
-  session starts it as it opens. A home folder or a whole drive gets none.
+  from the project's repository, read only, and the rest is stored in one pack. With 20,000
+  files on Windows it takes between one and two seconds. Before git has packed its objects
+  it takes longer, 15 seconds with 100,000 files, and took 50. A session starts it as it
+  opens. A home folder or a whole drive gets none.
 - Tool results are shorter, and every later request carries them again. A file that
   was written, edited or renamed is named from the workspace, in full only outside it;
   command output ends its lines with a line feed alone and keeps only the last state

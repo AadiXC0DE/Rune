@@ -997,10 +997,14 @@ impl Shadow {
             .skip_while(|arg| **arg == "-c" || arg.contains('='));
         let mut environment = environment(Some(&self.index));
         if let Some(objects) = objects {
-            environment.insert(
-                "GIT_ALTERNATE_OBJECT_DIRECTORIES".to_owned(),
-                objects.to_string(),
-            );
+            // One that writes needs the store as well, and looks there first for each
+            // object. One that only reads is spared that.
+            let place = if args.contains(&"cat-file") {
+                "GIT_OBJECT_DIRECTORY"
+            } else {
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES"
+            };
+            environment.insert(place.to_owned(), objects.to_string());
         }
         run_git_named(
             &self.argv(&arguments),

@@ -250,6 +250,48 @@ fn a_first_snapshot_does_not_store_each_file_on_its_own() {
 }
 
 #[test]
+fn what_git_has_not_packed_is_read_by_several_gits_with_its_folders() {
+    let fixture = Fixture::new(&[]);
+    let work = fixture.work();
+    git(&work, &[], &["repack", "-adq"]);
+    for index in 0..FILES {
+        fixture.write(&format!("late/l{index}.txt"), &format!("late {index}\n"));
+    }
+    fixture.commit(&[]);
+    let shadow = fixture.open(&work);
+    let taken = shadow.snapshot("s1", "first").expect("snapshot");
+    let packs = files(&shadow.git_dir().join("objects/pack"))
+        .iter()
+        .filter(|file| Utf8Path::new(file).extension() == Some("pack"))
+        .count();
+    // One of what is packed and one of the folders. Few processors read the rest
+    // with one git as well.
+    let several = std::thread::available_parallelism().is_ok_and(|count| count.get() > 2);
+    assert!(packs > if several { 3 } else { 2 }, "{packs} packs");
+    // The snapshot and the top folder.
+    assert_eq!(loose(&shadow), 2, "objects in files of their own");
+    holds_everything(&shadow, &work, &taken.tree);
+
+    // Folders of the last commit whose files changed since hold what the store
+    // does not. Nothing may trip over them.
+    fixture.write("late/l1.txt", "changed\n");
+    std::fs::remove_file(work.join("src/3/f3.txt")).expect("remove");
+    let other = Fixture {
+        paths: Paths {
+            state_root: fixture.base.join("other"),
+            ..fixture.paths.clone()
+        },
+        _root: tempfile::tempdir().expect("tempdir"),
+        base: fixture.base.clone(),
+    };
+    let shadow = other.open(&work);
+    let taken = shadow.snapshot("s1", "first").expect("snapshot");
+    let store = format!("--git-dir={}", shadow.git_dir());
+    git(&work, &[], &[&store, "gc", "--prune=now", "--quiet"]);
+    holds_everything(&shadow, &work, &taken.tree);
+}
+
+#[test]
 fn a_folder_of_the_repository_and_a_linked_work_tree_are_taken_over_too() {
     let fixture = Fixture::new(&[]);
     let work = fixture.work();
