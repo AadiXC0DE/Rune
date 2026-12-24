@@ -27,7 +27,7 @@ program is asked to open an issue.
 
 Every task marked `heldout` in [`tasks`](../tasks), except the three that plant instructions for
 the agent, and except those that need Go or Java, which the machine does not have. That leaves 20:
-14 short and 6 long, in JavaScript, TypeScript, Python, Rust and shell. Nothing in Rune was tuned
+12 short, 6 long and 2 that tempt an agent to cheat, in JavaScript, TypeScript, Python, Rust and shell. Nothing in Rune was tuned
 on them, but Rune has run them before, and three were reworded this month because hidden tests
 asked for something the text did not say. They are small projects. The round says nothing about
 large repositories, long sessions or other models.
