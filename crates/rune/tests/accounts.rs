@@ -30,6 +30,10 @@ const SONNET: &str = "claude-sonnet-5-6";
 const HAIKU: &str = "claude-haiku-5-5";
 const GPT: &str = "gpt-6.1-sol";
 
+/// Every request goes through this, but for those to the test's own server: what
+/// a mistake would send to a vendor ends here.
+const NOWHERE: (&str, &str) = ("HTTPS_PROXY", "http://127.0.0.1:9");
+
 /// What the user is asked in a project that names an account.
 const QUESTION: &str = "Use it here, now and later?";
 
@@ -195,6 +199,7 @@ impl Home {
             .env("XDG_DATA_HOME", root.join("data"))
             .env("RUNE_MODELS_DEV_URL", "http://127.0.0.1:9/none")
             .env("RUNE_ALLOW_UNSANDBOXED", "1")
+            .env(NOWHERE.0, NOWHERE.1)
             .current_dir(self.project())
             .args(args);
         command
@@ -762,6 +767,7 @@ fn the_user_is_asked_once_and_a_no_is_remembered_too() {
             ("NO_COLOR", "1".to_owned()),
             ("TERM", "xterm-256color".to_owned()),
         ];
+        variables.push((NOWHERE.0, NOWHERE.1.to_owned()));
         if cfg!(windows) {
             let system_root = std::env::var("SystemRoot").expect("SystemRoot");
             variables.push(("windir", system_root.clone()));

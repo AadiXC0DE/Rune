@@ -2235,6 +2235,43 @@ mod tests {
         assert!(model.usable_context() > 0);
     }
 
+    /// A session on another account than the file, for its project or by a flag,
+    /// saves the model of that account and leaves where the next one starts.
+    #[test]
+    fn a_model_chosen_on_another_account_does_not_move_the_default() {
+        let chosen = |provider: &str, base_url: Option<&str>| Selection {
+            provider: provider.to_owned(),
+            model: Some("m".to_owned()),
+            base_url: base_url.map(str::to_owned),
+            ..Selection::default()
+        };
+        let file: toml::Table = toml::from_str(
+            "provider = 'anthropic'
+base_url = 'https://a.test'
+api_key_env = 'OWN'
+",
+        )
+        .expect("toml");
+        let model_alone = [Edit::set(
+            &["models", "anthropic@work"],
+            toml::Value::String("m".to_owned()),
+        )];
+        assert_eq!(
+            selection_edits(&file, &chosen("anthropic@work", None)),
+            model_alone
+        );
+        // Going there to stay, and any other provider, is as it was.
+        let provider = |selection: &Selection| {
+            selection_edits(&file, selection).contains(&Edit::set(
+                &["provider"],
+                toml::Value::String(selection.provider.clone()),
+            ))
+        };
+        assert!(provider(&chosen("anthropic@work", Some("https://b.test"))));
+        assert!(provider(&chosen("openai", None)));
+        assert!(provider(&chosen("anthropic", None)));
+    }
+
     #[test]
     fn a_known_provider_is_reached_at_its_published_endpoint() {
         // Naming the provider is enough: an unset `base_url` falls back to the
