@@ -2024,6 +2024,12 @@ fn refused_on_the_way(err: &ureq::Error, said: &str, host: &str) -> Option<(Stri
             "a company proxy or a server of your own can be the reason: name the file with its \
                  certificate in SSL_CERT_FILE",
         )
+    } else if has(&["causedasendentity"]) {
+        (
+            format!("the certificate of {host} is signed by itself"),
+            "give the server one from an authority of your own, and name the file of that \
+                 authority in SSL_CERT_FILE",
+        )
     } else {
         (
             format!("the certificate of {host} is not accepted"),
@@ -3216,6 +3222,11 @@ mod tests {
                 io("invalid peer certificate: certificate not valid for name \"a.b\""),
                 "another name",
                 "address",
+            ),
+            (
+                io("invalid peer certificate: Other(OtherError(CaUsedAsEndEntity))"),
+                "signed by itself",
+                "SSL_CERT_FILE",
             ),
             (
                 io("invalid peer certificate: BadSignature"),
