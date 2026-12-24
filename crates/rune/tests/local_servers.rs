@@ -75,6 +75,7 @@ fn chats(server: &RouteServer) -> Vec<Asked> {
 fn ollama(window: u64) -> RouteServer {
     RouteServer::start(move |asked| match asked.path.as_str() {
         "/v1/models" => Reply::json(&json!({"data":[{"id":"qwen3:8b","owned_by":"library"}]})),
+        "/api/tags" => Reply::json(&json!({"models":[{"name":"qwen3:8b","model":"qwen3:8b"}]})),
         "/api/chat" => Reply::json(&json!({"done": true, "done_reason": "load"})),
         "/api/ps" => Reply::json(&json!({"models":[{"name":"qwen3:8b","context_length":window}]})),
         "/api/show" => Reply::json(&json!({
@@ -86,6 +87,52 @@ fn ollama(window: u64) -> RouteServer {
 }
 
 const OLLAMA_MODEL: &str = "[models]\nollama = 'qwen3:8b'";
+
+/// The variable Ollama itself reads says where it serves, also for whoever wants
+/// to talk to it.
+#[test]
+fn ollama_is_found_where_its_own_variable_says() {
+    let server = ollama(32_768);
+    let port = server
+        .address()
+        .rsplit(':')
+        .next()
+        .expect("port")
+        .to_owned();
+    let dir = tempfile::tempdir().expect("profile");
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).expect("workspace");
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_rune"))
+            .isolated_env()
+            .env("HOME", dir.path())
+            .env("RUNE_HOME", dir.path().join("state"))
+            .env("RUNE_CONFIG", dir.path().join("config.toml"))
+            // As its documentation says to have it serve the whole network.
+            .env("OLLAMA_HOST", format!("0.0.0.0:{port}"))
+            .current_dir(&work)
+            .args(args)
+            .output()
+            .expect("rune runs")
+    };
+    let connected = run(&["connect", "ollama"]);
+    assert!(connected.status.success(), "{connected:?}");
+    let output = run(&["ask", "--json", "--model", "qwen3:8b", "say hello"]);
+    let result: Value = serde_json::from_slice(&output.stdout).expect("a result");
+    assert_eq!(result["final_output"], "Hello.", "{result}");
+    // Without a word to `connect` as well.
+    let output = run(&[
+        "ask",
+        "--json",
+        "--provider",
+        "ollama",
+        "--model",
+        "qwen3:8b",
+        "hi",
+    ]);
+    let result: Value = serde_json::from_slice(&output.stdout).expect("a result");
+    assert_eq!(result["final_output"], "Hello.", "{result}");
+}
 
 #[test]
 fn a_request_that_ollama_would_cut_is_never_sent() {

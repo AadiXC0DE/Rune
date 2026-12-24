@@ -49,7 +49,7 @@ hosts:
 | `vercel` | `ai-gateway.vercel.sh` |
 | `opencode`, `opencode-go` | `opencode.ai` |
 | `chat_completions` | The `base_url` you set |
-| `ollama`, `lmstudio`, `llamacpp` | `127.0.0.1` on the server's usual port |
+| `ollama`, `lmstudio`, `llamacpp`, `vllm`, `sglang`, `jan` | `127.0.0.1` on the server's usual port, for `ollama` the one in `OLLAMA_HOST` |
 
 A `base_url` in the configuration replaces the preset's host. Rune also recognizes a few regional
 hosts (`open.bigmodel.cn`, `api.moonshot.cn`, `dashscope.aliyuncs.com`,

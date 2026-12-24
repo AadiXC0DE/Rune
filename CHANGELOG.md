@@ -15,6 +15,9 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Providers and models
 
+- Running vLLM, SGLang and Jan servers are found and offered like Ollama and LM Studio, and
+  Ollama is found where `OLLAMA_HOST` says. Another program on one of these ports is not
+  taken for a model server any more.
 - Subagents can run on a cheaper model, also at another connected provider:
   `child_model = "deepseek::deepseek-flash"`, with `child_effort`, as variables, as
   `--child-model` and `--child-effort`, in an agent profile of yours, or for one call. A

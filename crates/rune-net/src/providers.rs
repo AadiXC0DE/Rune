@@ -409,6 +409,45 @@ pub const KNOWN_PROVIDERS: &[KnownProvider] = &[
         models_dev_key: None,
         group: ProviderGroup::Local,
     },
+    KnownProvider {
+        name: "vllm",
+        summary: "models on this machine, with vLLM",
+        base_url: Some("http://127.0.0.1:8000/v1"),
+        key_variable: None,
+        credential: CredentialKind::AnonymousLoopback,
+        implemented: true,
+        required_headers: &[],
+        review_model: None,
+        default_model: None,
+        models_dev_key: None,
+        group: ProviderGroup::Local,
+    },
+    KnownProvider {
+        name: "sglang",
+        summary: "models on this machine, with SGLang",
+        base_url: Some("http://127.0.0.1:30000/v1"),
+        key_variable: None,
+        credential: CredentialKind::AnonymousLoopback,
+        implemented: true,
+        required_headers: &[],
+        review_model: None,
+        default_model: None,
+        models_dev_key: None,
+        group: ProviderGroup::Local,
+    },
+    KnownProvider {
+        name: "jan",
+        summary: "models on this machine, with Jan",
+        base_url: Some("http://127.0.0.1:1337/v1"),
+        key_variable: None,
+        credential: CredentialKind::AnonymousLoopback,
+        implemented: true,
+        required_headers: &[],
+        review_model: None,
+        default_model: None,
+        models_dev_key: None,
+        group: ProviderGroup::Local,
+    },
 ];
 
 /// The providers a person who is new to this most likely has, in the order they
@@ -523,6 +562,31 @@ pub fn similar(name: &str) -> Vec<&'static str> {
 #[must_use]
 pub fn base_url(name: &str) -> Option<&'static str> {
     lookup(name).and_then(|entry| entry.base_url)
+}
+
+/// The address Ollama was told to serve at, in the variable it reads itself, as
+/// an address of this machine: `OLLAMA_HOST` may name a port alone, or every
+/// address of the machine. Absent for another machine, which nobody chose here.
+#[must_use]
+pub fn ollama_address(host: &str) -> Option<String> {
+    let host = host.trim().trim_end_matches('/');
+    let (scheme, rest) = host.split_once("://").unwrap_or(("http", host));
+    let usual = |scheme: &str| match scheme {
+        "https" => 443,
+        // With a scheme and no port it is that of the scheme.
+        "http" if host.contains("://") => 80,
+        _ => 11434,
+    };
+    let (name, port) = match rest.rsplit_once(':') {
+        Some((name, port)) if !port.contains(']') => (name, port.parse::<u16>().ok()?),
+        _ => (rest, usual(scheme)),
+    };
+    let name = match name.trim_matches(['[', ']']) {
+        "" | "0.0.0.0" | "::" | "localhost" | "127.0.0.1" => "127.0.0.1",
+        "::1" => "[::1]",
+        _ => return None,
+    };
+    (scheme == "http").then(|| format!("http://{name}:{port}/v1"))
 }
 
 /// Whether an address is that of a vendor or a gateway in the table, and not of
@@ -921,6 +985,9 @@ mod tests {
         );
         expect("lmstudio", "http://127.0.0.1:1234/v1", None);
         expect("llamacpp", "http://127.0.0.1:8080/v1", None);
+        expect("vllm", "http://127.0.0.1:8000/v1", None);
+        expect("sglang", "http://127.0.0.1:30000/v1", None);
+        expect("jan", "http://127.0.0.1:1337/v1", None);
         assert_eq!(
             crate::auth::default_variables("zai"),
             &["ZAI_API_KEY", "ZHIPU_API_KEY"]
@@ -1001,9 +1068,31 @@ mod tests {
     }
 
     #[test]
+    fn ollama_is_found_where_it_was_told_to_serve() {
+        for (host, address) in [
+            ("0.0.0.0", Some("http://127.0.0.1:11434/v1")),
+            ("0.0.0.0:5000", Some("http://127.0.0.1:5000/v1")),
+            (":5000", Some("http://127.0.0.1:5000/v1")),
+            ("127.0.0.1", Some("http://127.0.0.1:11434/v1")),
+            ("localhost:11500", Some("http://127.0.0.1:11500/v1")),
+            ("http://localhost:11500/", Some("http://127.0.0.1:11500/v1")),
+            ("http://localhost", Some("http://127.0.0.1:80/v1")),
+            ("[::1]:5000", Some("http://[::1]:5000/v1")),
+            ("[::]:5000", Some("http://127.0.0.1:5000/v1")),
+            // Somebody else's machine, or nothing that can be used.
+            ("192.168.1.20:11434", None),
+            ("models.example.test", None),
+            ("https://localhost:11434", None),
+            ("localhost:port", None),
+        ] {
+            assert_eq!(ollama_address(host).as_deref(), address, "{host}");
+        }
+    }
+
+    #[test]
     fn choices_are_grouped_and_numbered() {
         let rendered = render_choices();
-        assert_eq!(KNOWN_PROVIDERS.len(), 19);
+        assert_eq!(KNOWN_PROVIDERS.len(), 22);
         let lines: Vec<&str> = rendered.lines().collect();
         let headings = [
             "Direct from the model vendor",

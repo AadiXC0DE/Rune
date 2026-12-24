@@ -34,8 +34,8 @@ child_model = "deepseek::deepseek-flash"
 `rune ask --child-model claude-haiku-5-5 "..."` does it for one run. The agent is told to hand over
 finding and reading and to keep the edits. What a subagent reads goes to the provider you named,
 with that provider's own key. `/cost`, `rune usage` and `--json` show what each model cost, and
-`--max-cost` counts both. It helps on work with much to read; on a short one a subagent costs more
-than it saves. Without the setting nothing changes.
+`--max-cost` counts both. In our measurements on tasks of a few minutes it saved nothing and took
+longer, so keep it for work with far more to read. Without the setting nothing changes.
 
 ## Reading what a run did
 

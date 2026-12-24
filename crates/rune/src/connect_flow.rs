@@ -682,7 +682,7 @@ pub fn run(
             settings.base_url.as_deref(),
             &name,
         )
-        .unwrap_or_else(|| url.to_owned()),
+        .unwrap_or_else(|| provider_setup::own_address(&name, url)),
         None => ask_endpoint(&name, answers)?,
     };
     let settings = &agree_to_plain_http(settings, &name, &base_url, false, Some(&mut *answers))?;
@@ -1214,7 +1214,7 @@ mod tests {
             Some("llamacpp")
         );
         assert!(resolve_choice("0").is_none());
-        assert!(resolve_choice("20").is_none());
+        assert!(resolve_choice("23").is_none());
         assert_eq!(connection_name("5"), "deepseek");
     }
 

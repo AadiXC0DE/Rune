@@ -457,7 +457,13 @@ content, and routing selections before sending them.
 For Ollama, `rune connect ollama` selects the local endpoint
 `http://127.0.0.1:11434/v1` and saves anonymous loopback mode without a key.
 The server has to be running, so that its models can be listed; add `--offline`
-to save the connection before starting it.
+to save the connection before starting it. When `OLLAMA_HOST` is set to a port or an address
+of this machine, that is where Rune looks; another machine is connected with `--url`.
+
+The list of providers begins with the servers that are running here: Ollama, LM Studio,
+llama.cpp, vLLM (port 8000), SGLang (30000) and Jan (1337). Something that listens there and
+does not list models is left out.
+
 To import another local endpoint, put `provider = "ollama"` and its `/v1`
 `base_url` in the user config before connecting. Select a model with
 `rune --model qwen3:latest` or set `models.ollama` in the config.
@@ -2566,7 +2572,11 @@ the model does not take becomes the nearest one it does.
 Setting it starts no child by itself. The agent is told in its tools which model children
 run on, that finding and reading are worth handing over, and that edits, short reads and
 judgment are not. Without the setting requests are what they were. A child costs
-requests of its own, so it pays off for long reading and not for a file or two.
+requests of its own, and the agent waits for it. Measured on twelve tasks of about 60,000
+input tokens each (Sonnet 5.6 with readers on Haiku 5.5, two runs of each): with the setting
+alone no child was started; told in `AGENTS.md` to hand all reading over, the agent did, solved
+as many tasks within one, cost about the same (6% more, give or take 10) and took two and a half
+times as long. So expect a saving only where there is far more to read than that.
 
 - **The other provider's own.** The requests of a child there have that provider's key,
   address, format, headers and `data_policy`, and keep to its window, prices, timeout and

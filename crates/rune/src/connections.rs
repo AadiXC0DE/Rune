@@ -197,9 +197,10 @@ impl Connections {
             .filter(|known| !known.for_one_run)
             .cloned()
             .unwrap_or_default();
-        let base_url = known
-            .base_url
-            .or_else(|| rune_net::providers::base_url(name).map(str::to_owned))?;
+        let base_url = known.base_url.or_else(|| {
+            let usual = rune_net::providers::base_url(name)?;
+            Some(crate::provider_setup::own_address(name, usual))
+        })?;
         let mut target = crate::connect_flow::target_settings(settings, name, &base_url);
         target.api_key_env = known.api_key_env;
         target.anonymous |= known.anonymous;

@@ -762,7 +762,7 @@ fn target_for(
             settings.base_url.as_deref(),
             entry.name,
         )
-        .unwrap_or_else(|| url.to_owned())
+        .unwrap_or_else(|| provider_setup::own_address(entry.name, url))
     } else {
         let field = Field {
             title: "address of the service, as in https://host/v1".to_owned(),

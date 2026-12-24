@@ -47,10 +47,20 @@ pub fn configured_base_url(settings: &Settings) -> Option<String> {
     if crate::chatgpt::signs_in(settings.provider.as_str()) {
         return Some(crate::chatgpt::api_url());
     }
-    settings
-        .base_url
-        .clone()
-        .or_else(|| default_base_url(&settings.provider).map(str::to_owned))
+    settings.base_url.clone().or_else(|| {
+        default_base_url(&settings.provider)
+            .map(|usual| own_address(settings.provider.as_str(), usual))
+    })
+}
+
+/// Where a local server listens on this machine: at its usual address, unless
+/// the variable the server itself reads says another.
+pub fn own_address(name: &str, usual: &str) -> String {
+    (name == "ollama")
+        .then(|| std::env::var("OLLAMA_HOST").ok())
+        .flatten()
+        .and_then(|host| providers::ollama_address(&host))
+        .unwrap_or_else(|| usual.to_owned())
 }
 
 /// Returns the endpoint a configured provider is reached at, or why there is
@@ -205,13 +215,12 @@ pub struct Ready {
 /// that are running, each in table order. A variable the user gave another key
 /// in place of does not count.
 ///
-/// Nothing is sent to anyone: a key is only looked for, and a local server is
-/// recognised by accepting a connection at its usual address.
+/// Nothing leaves this machine: a key is only looked for, and what listens where
+/// a local server usually does is asked for its models, since any other program
+/// may be there as well.
 pub fn ready_connections(paths: &Paths) -> Vec<Ready> {
     let set = |name: &str| auth::from_env(name).is_some();
-    let mut ready = ready_among(&set, &|url| {
-        rune_net::transport::is_listening(url, LOCAL_SERVER_WAIT)
-    });
+    let mut ready = ready_among(&set, &serves_models);
     ready.retain(|found| {
         found.entry.key_variable.is_none()
             || auth::exported(paths, found.entry.name, None).is_some()
@@ -219,8 +228,31 @@ pub fn ready_connections(paths: &Paths) -> Vec<Ready> {
     ready
 }
 
-/// [`ready_connections`] over the given ways to look.
-fn ready_among(set: &dyn Fn(&str) -> bool, running: &(dyn Fn(&str) -> bool + Sync)) -> Vec<Ready> {
+/// Whether a server that lists models is at an address of this machine. One that
+/// is too busy to say so in time is taken for the one that usually is there.
+fn serves_models(name: &str, url: &str) -> bool {
+    if !rune_net::transport::is_listening(url, LOCAL_SERVER_WAIT) {
+        return false;
+    }
+    let Ok(endpoint) = rune_net::transport::Endpoint::anonymous(url) else {
+        return false;
+    };
+    match list_endpoint(
+        &rune_core::config::parse_provider(name),
+        &endpoint,
+        LOCAL_SERVER_WAIT,
+    ) {
+        Ok(_) => true,
+        Err(error) => error.kind() == FailureKind::Timeout,
+    }
+}
+
+/// [`ready_connections`] over the given ways to look: which variables are set, and
+/// whether the server of a name is at an address.
+fn ready_among(
+    set: &dyn Fn(&str) -> bool,
+    running: &(dyn Fn(&str, &str) -> bool + Sync),
+) -> Vec<Ready> {
     let offered = || {
         providers::KNOWN_PROVIDERS
             .iter()
@@ -245,12 +277,12 @@ fn ready_among(set: &dyn Fn(&str) -> bool, running: &(dyn Fn(&str) -> bool + Syn
     // Asked all at once: a closed port can take the whole wait to say so.
     let local: Vec<_> = offered()
         .filter(|entry| entry.credential == providers::CredentialKind::AnonymousLoopback)
-        .filter_map(|entry| Some((entry, entry.base_url?)))
+        .filter_map(|entry| Some((entry, own_address(entry.name, entry.base_url?))))
         .collect();
     std::thread::scope(|scope| {
         let asked: Vec<_> = local
             .iter()
-            .map(|(entry, url)| (*entry, *url, scope.spawn(move || running(url))))
+            .map(|(entry, url)| (*entry, url, scope.spawn(move || running(entry.name, url))))
             .collect();
         for (entry, url, answer) in asked {
             if answer.join().unwrap_or(false) {
@@ -1286,7 +1318,7 @@ pub fn inherited_endpoint(
 pub fn resolve_endpoint(provider: &Provider, configured: Option<&str>) -> Result<String> {
     let url = configured
         .map(str::to_owned)
-        .or_else(|| default_base_url(provider).map(str::to_owned))
+        .or_else(|| default_base_url(provider).map(|usual| own_address(provider.as_str(), usual)))
         .ok_or_else(|| {
             RuneError::new(
                 ErrorCode::InvalidConfiguration,
@@ -1343,10 +1375,26 @@ mod tests {
     }
 
     #[test]
+    fn only_a_server_that_lists_models_is_one() {
+        use rune_testkit::routes::{Reply, RouteServer};
+        let at = |server: &RouteServer| format!("{}/v1", server.address());
+        let models = RouteServer::start(|asked| match asked.path.as_str() {
+            "/v1/models" => Reply::json(&serde_json::json!({"data": [{"id": "m"}]})),
+            _ => Reply::missing(),
+        });
+        assert!(serves_models("vllm", &at(&models)));
+        // What a developer runs on the same port.
+        let page = RouteServer::start(|_| Reply::missing());
+        assert!(!serves_models("vllm", &at(&page)));
+        assert!(!serves_models("llamacpp", &at(&page)));
+        assert!(!serves_models("vllm", "http://127.0.0.1:1/v1"));
+    }
+
+    #[test]
     fn exported_keys_and_running_servers_are_found_in_table_order() {
         let ready = ready_among(
             &|name| matches!(name, "XAI_API_KEY" | "OPENAI_API_KEY" | "GOOGLE_API_KEY"),
-            &|url| url == "http://127.0.0.1:1234/v1",
+            &|name, url| (name, url) == ("lmstudio", "http://127.0.0.1:1234/v1"),
         );
         let found: Vec<(&str, &str)> = ready
             .iter()
@@ -1363,7 +1411,7 @@ mod tests {
                 ("lmstudio", "a server is running at 127.0.0.1:1234"),
             ]
         );
-        assert!(ready_among(&|_| false, &|_| false).is_empty());
+        assert!(ready_among(&|_| false, &|_, _| false).is_empty());
     }
 
     fn temp_paths(root: &camino::Utf8Path) -> Paths {
