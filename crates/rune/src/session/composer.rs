@@ -221,7 +221,8 @@ pub(super) fn await_submission(
     let mut paths: Option<crate::path_completion::Paths> = None;
     // The draft an `@` menu was closed over; it stays closed until the draft changes.
     let mut dismissed: Option<String> = None;
-    let mut mention_open = false;
+    // The `@` menu drawn last.
+    let mut mention: Option<Mentions> = None;
     // The line naming a mode just chosen, and when it is taken down.
     let mut flash: Option<(String, std::time::Instant)> = None;
     // The values of the command whose argument is being typed, read once when
@@ -254,15 +255,11 @@ pub(super) fn await_submission(
         if dismissed.as_deref() != Some(reader.line()) {
             dismissed = None;
         }
-        let mention = if paths.is_none() && dismissed.is_none() {
-            Mentions::at(host, reader.line(), reader.cursor_byte())
+        mention = if paths.is_none() && dismissed.is_none() {
+            Mentions::follow(mention, host, reader.line(), reader.cursor_byte())
         } else {
             None
         };
-        if mention.is_some() && !mention_open {
-            host.files.refresh_if_stale(context.workspace());
-        }
-        mention_open = mention.is_some();
         let rows = if let Some(paths) = &paths {
             path_completion_rows(
                 paths,
@@ -319,8 +316,8 @@ pub(super) fn await_submission(
         if let Some(due) = host.setup.wait() {
             wait = Some(wait.map_or(due, |wait| wait.min(due)));
         }
-        // The first index build is drawn when it lands, without a key.
-        if mention.as_ref().is_some_and(|menu| menu.matches.is_none()) {
+        // An index build the menu waits for is drawn when it lands, without a key.
+        if mention.as_ref().is_some_and(Mentions::waits) {
             wait = Some(wait.map_or(INDEX_POLL, |wait| wait.min(INDEX_POLL)));
         }
         // An answer on the side is printed when it lands.

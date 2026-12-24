@@ -600,6 +600,9 @@ background, and secrets Rune recognizes are masked before a model sees them.
 - `/diff` names the key that leaves it first. At 80 columns the row under the changes ended
   before it, and nothing said how to leave until there was a comment. The viewer of Ctrl-O
   does the same.
+- `@` finds a file that a turn, an undo or you made a moment ago. The list was up to 30
+  seconds old, and a new file did not match. It is read again in the background after a
+  change and when nothing matches, and typing does not wait for it.
 - A session with a recent Claude model goes on after its instructions or tools changed, by
   `/reload` or a server that connected late. These models take their own reasoning back only
   behind the text it was written for, and every message after such a change ended with

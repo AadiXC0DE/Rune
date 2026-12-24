@@ -852,6 +852,8 @@ pub(super) fn close_turn(
     ended_early: bool,
 ) -> Result<()> {
     host.refresh_branch();
+    // Read again in the background, so `@` finds what the turn made.
+    host.files.refresh_if_changed(&lock_value(&host.touched));
     let mut notice = activity.map(str::to_owned);
     let mut returned: Vec<Queued> = unsent.iter().cloned().map(Queued::from).collect();
     if ended_early {

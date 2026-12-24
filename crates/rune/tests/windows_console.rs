@@ -939,3 +939,30 @@ fn ctrl_x_in_the_session_list_stops_a_run() {
     console.write(b"\r").expect("enter");
     expect_screen(&mut console, "session ");
 }
+
+#[test]
+fn a_file_made_a_moment_ago_is_found_by_its_mention() {
+    let write = |path: &str| {
+        Turn::call(
+            "call-1",
+            "write_file",
+            &serde_json::json!({"path": path, "content": "x\n"}).to_string(),
+        )
+    };
+    let fixture = Fixture::new(vec![
+        write("notes/made_by_the_turn.md"),
+        Turn::text("Done."),
+    ]);
+    let mut console = fixture.spawn(&["--permission-mode", "full-access"], 100, 30);
+    expect_screen(&mut console, "/ commands");
+    submit(&mut console, "go");
+    expect_screen(&mut console, "Done.");
+    // Another name matches as well, so the list is not empty without the file.
+    console.write(b"@made_by").expect("type");
+    expect_screen(&mut console, "> notes/made_by_the_turn.md");
+    console.write(b"\x15").expect("clear");
+    // One made in another window is in no list yet.
+    std::fs::write(fixture.path("later.txt"), "x").expect("file");
+    console.write(b"@later").expect("type");
+    expect_screen(&mut console, "> later.txt");
+}

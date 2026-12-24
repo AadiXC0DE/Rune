@@ -81,6 +81,9 @@ impl SessionHost {
         elapsed: std::time::Duration,
     ) {
         self.touch_tool_paths(call);
+        if self.may_change_files(&call.name) {
+            self.files.note_change();
+        }
         if let Ok(mut running) = self.calls.running.lock() {
             running.retain(|running| running.id != call.id);
         }
@@ -94,6 +97,15 @@ impl SessionHost {
         } else {
             self.commit_finished(call, output, elapsed);
         }
+    }
+
+    /// Whether a call of this tool may have made or removed files. One that is
+    /// not in the registry says nothing about itself.
+    fn may_change_files(&self, name: &str) -> bool {
+        use rune_tools::Activity::{Delegate, Edit, Execute, Write};
+        self.registry
+            .activity(name)
+            .is_none_or(|activity| matches!(activity, Write | Edit | Execute | Delegate))
     }
 
     /// Draws a finished call's row: the status glyph in the success or error

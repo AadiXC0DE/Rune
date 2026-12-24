@@ -125,6 +125,9 @@ impl SessionHost {
         if let Some(update) = update {
             queue(&self.prefix.updates, PendingUpdate::files(update));
         }
+        if !dry_run {
+            self.index_files();
+        }
         Some(lines)
     }
 
@@ -171,6 +174,7 @@ impl SessionHost {
         if !dry_run && matches!(report, RestoreReport::Done(_)) {
             let line = format!("Files were restored to their state before turn {turn}.");
             queue(&self.prefix.updates, PendingUpdate::files(line));
+            self.index_files();
         }
         Ok(report)
     }
@@ -263,6 +267,7 @@ impl SessionHost {
         for path in done {
             undo.remove(&path);
         }
+        self.index_files();
         // Everything recorded was put back, so the saved pre-images are spent.
         if let Some(dir) = lock_value(&self.undo.preimage_dir).as_deref() {
             let _ = std::fs::remove_dir_all(dir);

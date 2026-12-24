@@ -1425,6 +1425,10 @@ policy as the model's commands and hands what it printed to the next prompt;
 `!!` runs it the same way and keeps the output on the screen only. Both print the last 40
 lines of what the command printed.
 
+The list under `@` holds up to 50,000 files of the workspace. It is read again in the
+background after a turn that may have changed files, and once more when nothing in it
+matches what you type, so a file made a moment ago is found too.
+
 At the idle prompt, Ctrl-R searches recorded prompts from the current workspace,
 newest first. Type any substring, ignoring case, and use Up/Down to choose a
 match. Enter or Tab restores its exact text into the composer with the caret at
