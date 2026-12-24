@@ -23,9 +23,10 @@ inside other programs.
 <!-- five numbers -->
 <!-- /five numbers -->
 
-What the same work costs with Rune and with three other agents on one model, and where Rune
-was behind, is in [bench/rounds](bench/rounds/haiku-four-agents-results.md), with the rules
-written before the first run and every row.
+What the same work costs with Rune and with three other agents, and where Rune was behind,
+is in `bench/rounds` for [a small model](bench/rounds/haiku-four-agents-results.md) and
+[a larger one](bench/rounds/sonnet-four-agents-results.md), with the rules written before the
+first run and every row.
 
 Try it without installing at [rune.heyaadi.com](https://rune.heyaadi.com): the
 page runs the harness as WebAssembly.
