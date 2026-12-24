@@ -44,7 +44,7 @@ fn an_endpoint_that_does_not_answer_leads_back_to_the_card() {
 }
 
 #[test]
-fn a_picker_without_a_list_offers_the_default_model() {
+fn a_session_without_a_list_starts_on_the_default_model() {
     scenario("unlisted");
 }
 

@@ -130,6 +130,7 @@ with tempfile.TemporaryDirectory(prefix="rune-terminal-menu-") as directory:
             # valid ID afterwards proves Enter did not silently dismiss it.
             capture("invalid-tag", b"\rqwen3:", "no match for `qwen3:`")
             capture("typed-tag", b"\rlatest", "> use qwen3:latest (not listed)")
+            capture("asked-tag", b"\r", "> no model qwen3:latest is listed")
             capture("chosen-tag", b"\r", "model set to qwen3:latest")
             capture("reply", b"respond using the selected model\r", "TAGGED-MODEL-REPLY")
             assert requests, "no provider request was sent"

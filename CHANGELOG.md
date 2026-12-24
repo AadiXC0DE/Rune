@@ -719,6 +719,10 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Connecting
 
+- With `RUNE_PROVIDER` and a key but no model, the first word you typed became the model when
+  the provider's list could not be read. Rune starts on the default model of that provider,
+  in `rune ask` and editors too, as it did with `--provider`. In the model list, a name
+  nobody listed is asked about once before it is used.
 - A key the provider refused was saved, and `rune connect` said "connected". For a service
   without a default model it asked for a model next, so the right key, typed then, became
   the name of the model and was written to `config.toml`. Rune now asks for the key again in

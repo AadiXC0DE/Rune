@@ -409,6 +409,8 @@ struct Chosen {
     row: Row,
     /// The level the user moved to, when they did.
     effort: Option<Effort>,
+    /// Why it was taken without anyone choosing it.
+    unasked: Option<String>,
 }
 
 /// The level a model would run at, and what the arrows chose.
@@ -509,6 +511,22 @@ pub(super) fn choose(
         *lock_value(&host.model_ids) = models.sources.first().map_or_else(Vec::new, |source| {
             source.models.iter().map(|model| model.id.clone()).collect()
         });
+        if let Some(why) = chosen.unasked {
+            set_here(host, config, &id, entry.as_ref());
+            let name = provider_key(&config.settings.provider);
+            let line = format!(
+                "could not list models from {name}: {why}\nstarting on {id}, its default; /model picks another"
+            );
+            let mut sink = LockedSink {
+                stream: Arc::clone(out),
+            };
+            flush_lines(
+                host,
+                &mut sink,
+                &host.entry_rows(&[transcript::Entry::notice(line)]),
+            )?;
+            return Ok(Picked::Here);
+        }
         use_here(host, out, config, &id, entry.as_ref())?;
         if let Some(effort) = chosen.effort {
             let line = set_effort(host, Some(effort.as_str()));
@@ -556,6 +574,9 @@ fn pick(
     let mut changed = true;
     let opened = std::time::Instant::now();
     let mut slow = false;
+    // An id nobody listed that Enter was pressed on: it may be a message meant
+    // for the model.
+    let mut asked: Option<String> = None;
     loop {
         if !slow && opened.elapsed() >= SLOW {
             slow = true;
@@ -577,6 +598,25 @@ fn pick(
                     }
                 }
             }
+        }
+        // A session without a model starts on the default of its provider when
+        // there is no list to choose from.
+        if models.current.is_empty()
+            && query.line().is_empty()
+            && let Some(source) = models.sources.first().filter(|source| source.defaulted)
+            && let Some(model) = source.models.first()
+        {
+            return Ok(Some(Chosen {
+                row: Row::Model {
+                    source: 0,
+                    id: model.id.clone(),
+                },
+                effort: None,
+                unasked: Some(match &source.state {
+                    State::Failed(why) => why.clone(),
+                    _ => "offline".to_owned(),
+                }),
+            }));
         }
         host.refresh_size();
         let now = usize::from(host.width()).saturating_sub(1);
@@ -616,7 +656,9 @@ fn pick(
                 models,
                 &mut picker,
                 highlighted,
-                typed.as_deref(),
+                typed
+                    .as_deref()
+                    .map(|id| (id, asked.as_deref() == Some(id))),
                 &level,
                 slow,
             );
@@ -639,6 +681,9 @@ fn pick(
         };
         match key {
             KeyAction::Suspend => suspend_session(host, out)?,
+            KeyAction::Submit | KeyAction::Complete if typed.is_some() && asked != typed => {
+                asked = typed;
+            }
             KeyAction::Submit | KeyAction::Complete => {
                 let row = highlighted
                     .cloned()
@@ -649,10 +694,12 @@ fn pick(
                         return Ok(Some(Chosen {
                             row,
                             effort: level.moved.then_some(level.wanted),
+                            unasked: None,
                         }));
                     }
                 }
             }
+            KeyAction::Escape if typed.is_some() && asked == typed => asked = None,
             KeyAction::Interrupt | KeyAction::Cancel | KeyAction::Escape => return Ok(None),
             KeyAction::Up => {
                 picker.up();
@@ -687,7 +734,7 @@ fn menu(
     models: &Models,
     picker: &mut Picker,
     highlighted: Option<&Row>,
-    typed: Option<&str>,
+    typed: Option<(&str, bool)>,
     level: &Level,
     slow: bool,
 ) -> Vec<String> {
@@ -716,10 +763,14 @@ fn menu(
     let spare = room.saturating_sub(5);
     notes.truncate(spare);
     let mut rows = picker_menu(picker, &theme, host.depth, room.saturating_sub(notes.len()));
-    if let Some(id) = typed
+    if let Some((id, asked)) = typed
         && let Some(row) = rows.get_mut(usize::from(room >= 4))
     {
-        *row = format!("> use {id} (not listed)");
+        *row = if asked {
+            format!("> no model {id} is listed; enter uses it anyway, esc goes back")
+        } else {
+            format!("> use {id} (not listed)")
+        };
     }
     let keys = if room >= 4 { rows.pop() } else { None };
     rows.extend(notes.iter().map(|note| styled(&dim, note)));
@@ -770,6 +821,17 @@ fn conversation_size(host: &SessionHost) -> String {
     format!("about {} tokens", footer::format_tokens(used))
 }
 
+/// Puts the session on a model of the provider in use.
+fn set_here(host: &SessionHost, config: &Standing, chosen: &str, entry: Option<&ModelMetadata>) {
+    // The catalog is where a model's capacity is declared, so the window that
+    // travels with the choice is the one the endpoint reported for it rather
+    // than a number invented for it.
+    *lock_value(&host.model_vision) = known_vision(entry);
+    let resolved = crate::model_limits::resolve(&config.settings, &config.paths, chosen, entry);
+    host.set_model(chosen, resolved.context_window, resolved.max_output);
+    host.chose_model();
+}
+
 /// Applies a model of the provider in use and saves it as its default.
 fn use_here(
     host: &SessionHost,
@@ -778,13 +840,7 @@ fn use_here(
     chosen: &str,
     entry: Option<&ModelMetadata>,
 ) -> Result<()> {
-    // The catalog is where a model's capacity is declared, so the window that
-    // travels with the choice is the one the endpoint reported for it rather
-    // than a number invented for it.
-    *lock_value(&host.model_vision) = known_vision(entry);
-    let resolved = crate::model_limits::resolve(&config.settings, &config.paths, chosen, entry);
-    host.set_model(chosen, resolved.context_window, resolved.max_output);
-    host.chose_model();
+    set_here(host, config, chosen, entry);
     // Written after the change takes effect, so a failed write cannot leave the
     // session on a model the file does not name.
     let selection = provider_setup::Selection {

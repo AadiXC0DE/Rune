@@ -456,7 +456,8 @@ all of them:
 - The model in use comes first, then the ones used last, then each provider's list,
   with the context window and the price per million input and output tokens. What is
   not known is called unknown. Type to narrow the list, by provider name too; an id
-  that is not listed is used as typed, on the provider in use.
+  that is not listed is used as typed, on the provider in use, after you press Enter
+  once more.
 - Left and right change the reasoning effort within what the highlighted model takes.
 - The list opens on what each provider listed before and is updated as they answer.
   One that is slow or does not answer is named under the list, and its earlier models
@@ -959,7 +960,9 @@ Changing `RUNE_PROVIDER` leaves the `base_url` and `api_key_env` of the provider
 names behind, and takes those the new one was connected with, or `RUNE_BASE_URL` and
 `RUNE_API_KEY_ENV`. It selects the new provider's entry in `models`, falling
 back to `models.default`, together with that entry's declared window. If neither
-entry exists, no model is selected and the previous model's window is discarded.
+entry exists, the previous model's window is discarded and the provider's default model is
+used, where Rune knows one. With `RUNE_BASE_URL` set, `rune` opens the model list instead
+and starts on that default only when the address does not list its models.
 Setting `RUNE_MODEL` to a different identifier discards the configured model's
 declared window. Until the new model's capacity is resolved, configuration
 reports the default 128000-token window.

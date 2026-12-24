@@ -4135,6 +4135,18 @@ fn a_provider_named_for_one_run_comes_with_its_own_model() {
     let preset = rune_net::providers::lookup("openai").and_then(|entry| entry.default_model);
     assert!(preset.is_some());
     assert_eq!(shown["model"].as_str(), preset, "{shown}");
+    // Named by a variable it is the same.
+    let output = Command::new(env!("CARGO_BIN_EXE_rune"))
+        .isolated_env()
+        .env("HOME", dir.path())
+        .env("RUNE_HOME", dir.path().join("state"))
+        .env("XDG_CONFIG_HOME", dir.path().join("config"))
+        .env("RUNE_PROVIDER", "openai")
+        .args(["auth", "--json"])
+        .output()
+        .expect("rune");
+    let shown: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    assert_eq!(shown["model"].as_str(), preset, "{shown}");
 }
 
 #[cfg(windows)]
