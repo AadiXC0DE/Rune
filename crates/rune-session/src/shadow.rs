@@ -536,7 +536,7 @@ impl Shadow {
         tree: &str,
         paths: &[String],
     ) -> Result<HashSet<String>> {
-        let listed = self.list(tree)?;
+        let listed = self.list(tree, &[])?;
         let rules = stored(&listed)
             .filter(|(path, stored)| {
                 stored.mode.starts_with("100")
@@ -718,7 +718,7 @@ impl Shadow {
         if paths.is_empty() {
             return Ok(());
         }
-        let listed = self.list(target)?;
+        let listed = self.list(target, paths)?;
         let held: HashMap<&str, Stored<'_>> = stored(&listed).collect();
         let mut wanted = Vec::with_capacity(paths.len());
         for path in paths {
@@ -748,12 +748,21 @@ impl Shadow {
         })
     }
 
-    /// Lists every file of a tree, for [`stored`] to read.
-    fn list(&self, tree: &str) -> Result<Vec<u8>> {
-        self.git(
-            &["ls-tree", "-r", "-l", "-z", "--full-tree", tree],
-            DEFAULT_DEADLINE,
-        )
+    /// Lists the files of a tree, for [`stored`] to read: at least `paths`, or
+    /// all of them when it is empty.
+    ///
+    /// Git looks up the size of each file it lists, which takes seconds in a large
+    /// repository, so a few are asked for by name. Names that together could be
+    /// too long for a command line, or one that git would read as a pattern, have
+    /// it list everything.
+    fn list(&self, tree: &str, paths: &[&str]) -> Result<Vec<u8>> {
+        const NAMES_BYTES: usize = 8 * 1024;
+        let mut args = vec!["ls-tree", "-r", "-l", "-z", "--full-tree", tree, "--"];
+        let length: usize = paths.iter().map(|path| path.len()).sum();
+        if length <= NAMES_BYTES && !paths.iter().any(|path| path.starts_with(':')) {
+            args.extend(paths);
+        }
+        self.git(&args, DEFAULT_DEADLINE)
     }
 
     /// Hands the content of these files to `each`, with as few gits as their size
@@ -1583,6 +1592,53 @@ mod tests {
         assert_eq!(first.parent, None);
         assert_eq!(second.parent.as_deref(), Some(first.commit.as_str()));
         eprintln!("shadow size: {} bytes", shadow.size());
+    }
+
+    #[test]
+    fn a_few_files_are_put_back_without_listing_the_rest() {
+        if !git_present() {
+            return;
+        }
+        let fixture = fixture();
+        let names = ["b*.txt", "bc.txt", "deep/er/d.txt"];
+        // Windows has no such name.
+        let names = &names[usize::from(cfg!(windows))..];
+        std::fs::create_dir_all(fixture.workspace.join("deep/er")).expect("folder");
+        for name in names {
+            std::fs::write(
+                fixture.workspace.join(name),
+                "before
+",
+            )
+            .expect("file");
+        }
+        let shadow = open(&fixture);
+        let first = shadow.snapshot("s1", "turn 1 start").expect("snapshot");
+        for name in names {
+            let listed = shadow.list(&first.tree, &[name]).expect("listed");
+            let found: Vec<&str> = stored(&listed).map(|(path, _)| path).collect();
+            assert_eq!(found, [*name]);
+            std::fs::write(
+                fixture.workspace.join(name),
+                "after
+",
+            )
+            .expect("file");
+        }
+        let second = shadow.snapshot("s1", "turn 1 end").expect("snapshot");
+        shadow.restore(&second.tree, &first.tree).expect("restored");
+        for name in names {
+            let text = std::fs::read_to_string(fixture.workspace.join(name)).expect("file");
+            assert_eq!(
+                text,
+                "before
+",
+                "{name}"
+            );
+        }
+        // No names: every file.
+        let all = shadow.list(&first.tree, &[]).expect("listed");
+        assert_eq!(stored(&all).count(), names.len() + 1);
     }
 
     #[test]

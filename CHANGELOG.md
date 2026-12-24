@@ -346,6 +346,8 @@ background, and secrets Rune recognizes are masked before a model sees them.
   which held up a fast model. It is still there when Rune is killed.
 - On Windows the checkpoint of a turn, and the look at what a command changed, no longer ask
   for every file of a repository one by one: 0.2 s in place of 2.8 with 100,000 files.
+- `/undo` in a repository of 100,000 files takes one second in place of four. It asks git for
+  the files it puts back instead of all of them.
 - A word that is not a command is answered with the nearest one, or with what does
   the job: `rune aks hi` suggests `rune ask`, and `rune undo` says how to go back.
   It is never sent to a model. A misspelled flag is answered the same way.
