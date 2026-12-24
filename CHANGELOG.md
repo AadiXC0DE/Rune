@@ -538,6 +538,9 @@ background, and secrets Rune recognizes are masked before a model sees them.
   `uv.lock`, and `node --test` for a package without a test script. It was
   `python -m pytest` for every folder with a `test_*.py`, and 96 of 105 benchmark runs on
   Python projects tried a pytest that was not there.
+- A model that changes files, runs the tests and takes a look of its own in one command is no
+  longer sent back to run the tests again. A script in the temporary folder, code handed to an
+  interpreter or the removal of either after the tests was taken for a change nobody checked.
 - A turn whose last check passed but ran a part of the suite is not sent back to run the
   rest. In 217 benchmark runs that never changed anything and was 5% of the cost. The line
   under the answer says that only a part ran, as before.

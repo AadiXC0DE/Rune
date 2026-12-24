@@ -237,34 +237,106 @@ pub fn check_follows_change(line: &str) -> bool {
         return false;
     };
     let (before, after) = commands.split_at(last);
+    // The code handed to a program after the check stands in the line only.
+    let rest = commands
+        .get(last)
+        .and_then(|check| line.rfind(&check.raw))
+        .and_then(|at| line.get(at..))
+        .unwrap_or(line);
     before
         .iter()
         .any(|command| !checks(command) && !only_reads(command))
         && after
             .iter()
             .all(|command| checks(command) || only_reads(command) || only_asks(command))
+        && !WRITES_IN_CODE.iter().any(|call| rest.contains(call))
 }
 
-/// Whether a command runs a line of code given to it, or looks for a program:
-/// what is done to look at a result, and seldom to change a file.
+/// How the code of a script writes, moves or removes a file.
+const WRITES_IN_CODE: &[&str] = &[
+    ".write(",
+    ".writelines(",
+    ".write_text(",
+    ".write_bytes(",
+    "writeFile",
+    "appendFile",
+    "shutil.",
+    "os.remove(",
+    "os.rename(",
+    "os.replace(",
+    ".unlink(",
+    "unlinkSync(",
+    "renameSync(",
+    "File.write",
+];
+
+/// Whether a command looks at a result or tidies up after itself, and seldom changes
+/// a file of the project: code given on the line, on standard input or in a script in
+/// the temporary folder, a module of the project, notes in that folder.
 fn only_asks(command: &Command) -> bool {
     let words = program_words(command);
     let Some((program, arguments)) = words.split_first() else {
         return true;
     };
-    let given = |options: &[&str]| {
-        arguments
-            .first()
-            .is_some_and(|first| options.contains(&first.as_str()))
+    if !command.writes.iter().all(|file| is_temporary(&file.text)) {
+        return false;
+    }
+    let first = arguments.first().map(String::as_str);
+    // The script a program runs, after the options that stand before it.
+    let script = arguments
+        .iter()
+        .map(String::as_str)
+        .find(|word| !word.starts_with('-') || *word == "-");
+    let given = |options: &[&str]| first.is_some_and(|first| options.contains(&first));
+    let handed = || match script {
+        Some("-") | None => command.unread,
+        Some(script) => is_temporary(script),
     };
-    let name = program_name(program);
-    command.writes.is_empty()
-        && match name {
-            "python" | "python3" | "py" => given(&["-c", "-V", "--version"]),
-            "node" | "ruby" | "perl" => given(&["-e", "-v", "--version"]),
-            "which" | "type" | "for" | "done" | "if" | "fi" | "echo" => true,
-            _ => false,
+    match program_name(program) {
+        "python" | "python3" | "py" => {
+            let module = first == Some("-m")
+                && arguments
+                    .get(1)
+                    .is_some_and(|module| !REWRITES.contains(&module.as_str()));
+            given(&["-c", "-V", "--version"]) || module || handed()
         }
+        "node" | "ruby" | "perl" => given(&["-e", "-v", "--version"]) || handed(),
+        "rm" => arguments
+            .iter()
+            .filter(|word| !word.starts_with('-'))
+            .all(|file| is_temporary(file) || is_lock_file(file)),
+        "cat" | "printf" | "tee" => !command.writes.is_empty(),
+        "which" | "type" | "for" | "done" | "if" | "fi" | "echo" | "true" | "sleep" => true,
+        _ => false,
+    }
+}
+
+/// Modules of Python that rewrite source files or install something.
+const REWRITES: &[&str] = &["autopep8", "black", "isort", "pip", "ruff", "yapf"];
+
+/// Whether a path is in a folder for temporary files, or nowhere at all.
+fn is_temporary(path: &str) -> bool {
+    path == "/dev/null"
+        || [
+            "/tmp/",
+            "/var/tmp/",
+            "/private/tmp/",
+            "$TMPDIR/",
+            "${TMPDIR",
+            "$TEMP/",
+        ]
+        .iter()
+        .any(|folder| path.starts_with(folder))
+            && !path.contains("..")
+}
+
+/// Whether a file is one a build writes by itself to note versions.
+fn is_lock_file(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name == "package-lock.json"
+        || std::path::Path::new(name)
+            .extension()
+            .is_some_and(|extension| extension == "lock")
 }
 
 /// True when every command the line runs is known only to read, so running it
@@ -701,6 +773,13 @@ mod tests {
              PYTHONPATH=src python -c \"import a; print(a.x)\"",
             "sed -i s/a/b/ src/a.rs && cargo test",
             "node build.js; npm test; node -e 'require(\"./x\")'",
+            // As models write it: the change, the tests and a look of their own.
+            "cat > src/a.py <<'EOF'\nx = 1\nEOF\npython3 -m unittest 2>&1\npython3 - <<'EOF'\nfrom a import x\nprint(x)\nEOF\ngit diff --stat",
+            "cat > /tmp/fix.py <<'E'\nopen('a.py','w').write('x')\nE\npython3 /tmp/fix.py; rm /tmp/fix.py\npython3 -m unittest 2>&1 | tail -20\ncat > /tmp/check.py <<'E'\nimport a\nprint(a.x)\nE\npython3 /tmp/check.py; git status --short",
+            "python3 /tmp/c.py && rm /tmp/c.py && npm test 2>&1 | tail -30\ncat > /tmp/f.mjs <<'EOF'\nconsole.log(1)\nEOF\nnode --experimental-strip-types /tmp/f.mjs; rm /tmp/f.mjs; which tsc; ls node_modules",
+            "python3 - <<'EOF'\nopen('a.py','w').write('x')\nEOF\npython3 -m unittest 2>&1 | tail; python3 -m logtool.cli --level Trace </dev/null; echo \"exit $?\"; git status --short",
+            "sed -i s/a/b/ src/a.rs; cargo test -q 2>&1 | grep -E '^test result'; rm Cargo.lock; git status --short",
+            "sed -i s/a/b/ a.ts; npm test > /tmp/t.log 2>&1; echo $?; grep -c ok /tmp/t.log; git diff --stat",
         ] {
             assert!(check_follows_change(line), "{line}");
         }
@@ -711,6 +790,13 @@ mod tests {
             "sed -i s/a/b/ a.py && pytest; python more.py",
             "sed -i s/a/b/ a.py && pytest; python -c 'print(1)' > b.py",
             "sed -i s/a/b/ a.py && pytest; git checkout -- a.py",
+            "sed -i s/a/b/ a.py && pytest; cat > b.py <<'E'\nx = 1\nE",
+            "sed -i s/a/b/ a.py && pytest; python3 - <<'E'\nopen('a.py','w').write('x')\nE",
+            "sed -i s/a/b/ a.py && pytest; python3 /tmp/../src/fix.py",
+            "sed -i s/a/b/ a.py && pytest; python3 -m black .",
+            "sed -i s/a/b/ a.py && pytest; rm a.py",
+            "sed -i s/a/b/ a.py && pytest; rm /tmp/x a.py",
+            "sed -i s/a/b/ a.py && pytest; node --experimental-strip-types migrate.ts",
             // Nothing before it can have changed anything.
             "cd src && cargo test; python -c 'import x'",
             "sed -i s/a/b/ a.py",
