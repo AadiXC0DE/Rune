@@ -1171,20 +1171,42 @@ pub fn invalid_history(err: &RuneError) -> RuneError {
 /// Shortest text that says something about a file: any output may hold a word.
 const TELLING: usize = 16;
 
-/// Whether `output` holds `wanted` as whole lines.
+/// Whether `output` holds `wanted` as whole lines, with or without the line
+/// numbers `cat -n` puts before them.
 fn holds_lines(output: &str, wanted: &str) -> bool {
     if wanted.len() < TELLING {
         return false;
     }
     let plain = output.contains('\r').then(|| output.replace("\r\n", "\n"));
     let output = plain.as_deref().unwrap_or(output);
-    output.match_indices(wanted).any(|(at, _)| {
-        let end = at.saturating_add(wanted.len());
-        let before = output.get(..at).unwrap_or_default();
-        let after = output.get(end..).unwrap_or_default();
-        (before.is_empty() || before.ends_with('\n'))
-            && (after.is_empty() || after.starts_with('\n'))
-    })
+    let holds = |output: &str| {
+        output.match_indices(wanted).any(|(at, _)| {
+            let end = at.saturating_add(wanted.len());
+            let before = output.get(..at).unwrap_or_default();
+            let after = output.get(end..).unwrap_or_default();
+            (before.is_empty() || before.ends_with('\n'))
+                && (after.is_empty() || after.starts_with('\n'))
+        })
+    };
+    if holds(output) {
+        return true;
+    }
+    let mut numbered = false;
+    let lines: Vec<&str> = output
+        .lines()
+        .map(|line| {
+            let text = line
+                .split_once('\t')
+                .filter(|(number, _)| {
+                    let number = number.trim_start();
+                    !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+                })
+                .map(|(_, text)| text);
+            numbered |= text.is_some();
+            text.unwrap_or(line)
+        })
+        .collect();
+    numbered && holds(&lines.join("\n"))
 }
 
 #[cfg(test)]
@@ -1205,9 +1227,11 @@ mod tests {
             ("the first line\nsecond line\nthird\n", false),
             ("second line\nthird\n", false),
             (
-                "     1\tfirst line\n     2\tsecond line\n     3\tthird\n",
-                false,
+                "$ cat -n a\n     1\tfirst line\n     2\tsecond line\n     3\tthird\n",
+                true,
             ),
+            ("     1\tfirst line\n     3\tthird\n", false),
+            ("a\tfirst line\nb\tsecond line\nc\tthird\n", false),
         ] {
             assert_eq!(holds_lines(output, file), shown, "{output:?}");
         }
