@@ -360,6 +360,22 @@ fn providers_page(reference: &Value) -> Result<Page, String> {
              The configuration shown is the smallest file that selects the preset."
                 .to_owned(),
         ),
+        Block::Heading(2, "Several accounts".to_owned()),
+        Block::Para(
+            "`--as <name>` keeps a second key at a provider under a name of its own, such as \
+             the one from work. It is used like the first: the same protocol, prices and models. \
+             `chatgpt` can be signed in to more than once in the same way. An exported key is \
+             that of the account without a name."
+                .to_owned(),
+        ),
+        Block::Code("rune connect anthropic --as work\nrune --provider anthropic@work".to_owned()),
+        Block::Para(
+            "`/model` lists the accounts beside each other, and `rune usage` says what each cost. \
+             A project can ask for one in its `.rune.toml`; you are asked once whether it may, \
+             and it can bring neither a key nor an address."
+                .to_owned(),
+        ),
+        Block::Code("account = \"anthropic@work\"".to_owned()),
     ];
     for preset in items(reference, "presets")? {
         let name = text(preset, "name")?;

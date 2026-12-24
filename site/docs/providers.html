@@ -33,6 +33,12 @@
 <p>This page describes the next version. For the one the installer gives you, read the <a href="https://github.com/AadiXC0DE/Rune/blob/v0.1.18/REFERENCE.md">reference of v0.1.18</a>.</p>
 <h1>Providers</h1>
 <p>Each preset names an endpoint and the variable its key is read from. <code>rune connect &lt;name&gt;</code> connects one; <code>rune connect</code> alone chooses from a list. The configuration shown is the smallest file that selects the preset.</p>
+<h2>Several accounts</h2>
+<p><code>--as &lt;name&gt;</code> keeps a second key at a provider under a name of its own, such as the one from work. It is used like the first: the same protocol, prices and models. <code>chatgpt</code> can be signed in to more than once in the same way. An exported key is that of the account without a name.</p>
+<pre>rune connect anthropic --as work
+rune --provider anthropic@work</pre>
+<p><code>/model</code> lists the accounts beside each other, and <code>rune usage</code> says what each cost. A project can ask for one in its <code>.rune.toml</code>; you are asked once whether it may, and it can bring neither a key nor an address.</p>
+<pre>account = &quot;anthropic@work&quot;</pre>
 <h2>anthropic</h2>
 <p>You need a Claude API key, from Anthropic. Dialect: <code>anthropic</code>. Direct from the model vendor; API key.</p>
 <pre>rune connect anthropic</pre>

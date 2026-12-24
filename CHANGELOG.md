@@ -15,6 +15,16 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Providers and models
 
+- Several accounts at one provider: `rune connect anthropic --as work` keeps a second key as
+  `anthropic@work`, with the protocol, prices, helper models and prompt caching of the
+  provider, which a second connection under a name of its own did not have. It works for a
+  second ChatGPT plan too. The name works wherever a provider is named, saved sessions go on
+  with their account, and `/cost` and `rune usage` keep the accounts apart. Rune never
+  changes the account by itself.
+- A project can ask to be worked on with one of your accounts, `account = "anthropic@work"`
+  in `.rune.toml`. You are asked once, and it cannot bring a key, an address or a provider
+  you did not connect.
+- `/model provider::model` names a model of a certain connected provider.
 - Running vLLM, SGLang and Jan servers are found and offered like Ollama and LM Studio, and
   Ollama is found where `OLLAMA_HOST` says. Another program on one of these ports is not
   taken for a model server any more.

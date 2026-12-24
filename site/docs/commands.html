@@ -175,7 +175,7 @@
 <tr><td><code>--json</code></td><td>Print one JSON object with every run and the summary.</td></tr>
 </tbody>
 </table></div>
-<h3><code>rune connect [&lt;name&gt; | brave | tavily] [--url &lt;url&gt;] [--key-env &lt;name&gt;] [--plain-http] [--new-account] [--json]</code></h3>
+<h3><code>rune connect [&lt;name&gt; | brave | tavily] [--as &lt;account&gt;] [--url &lt;url&gt;] [--key-env &lt;name&gt;] [--plain-http] [--new-account] [--json]</code></h3>
 <p>Connect a model provider, choosing from a list</p>
 <ul>
   <li><code>login</code>: Same as <code>rune connect</code>; connects a provider, choosing from a list when no name is given.</li>
@@ -185,6 +185,7 @@
 <div class="table"><table>
 <thead><tr><th>Flag</th><th>Description</th></tr></thead>
 <tbody>
+<tr><td><code>--as &lt;account&gt;</code></td><td>Your name for a second account at that provider, with a key of its own, as in work.</td></tr>
 <tr><td><code>--url &lt;url&gt;</code></td><td>Address of the server, with its version path, as in http://127.0.0.1:8000/v1.</td></tr>
 <tr><td><code>--key-env &lt;name&gt;</code></td><td>Variable the key is read from, now and later. Says that the key in it is for this address.</td></tr>
 <tr><td><code>--plain-http</code></td><td>Accept an http:// address on your own network. Your key and your code are then sent unencrypted.</td></tr>

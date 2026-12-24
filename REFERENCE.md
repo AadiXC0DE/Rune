@@ -17,7 +17,7 @@ Contents:
 
 - [What Rune is for](#what-rune-is-for) and [installing it](#install)
 - [Connecting a provider](#connecting-a-provider): [ChatGPT](#continue-with-chatgpt),
-  [models](#models), [local servers](#the-window-a-local-server-loaded),
+  [work and private accounts](#several-accounts-at-one-provider), [models](#models), [local servers](#the-window-a-local-server-loaded),
   [a server on your network](#a-server-elsewhere-on-your-network),
   [the providers](#providers)
 - [Using it](#use): [writing a prompt](#writing-a-prompt),
@@ -383,11 +383,64 @@ that on your own computer, leave it running and open the address there.
   shows the account. `rune auth logout chatgpt` ends the sign-in at OpenAI and removes it
   here. It says so when OpenAI could not be told; Rune can then be disconnected in
   ChatGPT's settings.
-- One account at a time. Signing in as somebody else is refused, so that a wrong click
-  in the browser changes nothing; `rune connect chatgpt --new-account` replaces the
-  account.
+- Signing in as somebody else is refused, so that a wrong click in the browser changes
+  nothing. `rune connect chatgpt --new-account` replaces the account, and
+  `rune connect chatgpt --as work` keeps [another one](#several-accounts-at-one-provider)
+  beside it.
 - `rune connect chatgpt --json`, `rune ask`, `rune doctor` and editors use the stored
   sign-in and never open a browser. An editor's login command does.
+
+### Several accounts at one provider
+
+A second key at the same provider, such as the one from work, gets a name of its own:
+
+```sh
+rune connect anthropic                  # your own key
+rune connect anthropic --as work        # the one from work
+rune connect chatgpt --as work          # a second ChatGPT plan, signed in to in the browser
+rune ask --provider anthropic@work "Hi" # one run on it
+```
+
+The account is called `anthropic@work` from then on, wherever a provider is named:
+`--provider`, `RUNE_PROVIDER`, `/connect`, `/model anthropic@work::<model>`, `child_model`,
+an editor's model list, `rune auth logout anthropic@work`, `rune doctor --provider`, the
+Node binding's `provider` and the `args` of the Python one. The C API and the Rust SDK
+are given a key by the program that uses them, so there two accounts are two agents.
+A name has up to 32 letters, digits, `-`, `_` and `.`. Providers with an API key and
+`chatgpt` can have accounts; for another server give the server a name instead.
+
+- It has its own key, address and last model. Everything else is that of the provider: the
+  protocol, prices, default and helper models, context windows and prompt caching.
+  `[providers.anthropic]` holds for all accounts there; `[providers."anthropic@work"]` comes
+  first for that one. Two things are never shared: an address allowed over plain HTTP, and
+  headers that say who is asking, such as `OpenAI-Organization`.
+- An exported key, such as `ANTHROPIC_API_KEY`, is that of the account without a name.
+  `rune connect anthropic --as work --key-env WORK_KEY` reads the other one from a variable.
+- `/model` lists the accounts beside each other, and the status row shows `@work` after the
+  model. Rune never changes the account by itself, not at a limit either: there the other
+  one is in the list like any provider. A model that only the other account lists is not a
+  reason to go there.
+- A saved session goes on with the account it was with, wherever new ones start. When that
+  is not connected any more, `rune ask --resume` stops before anything is sent and names
+  `--provider`; a session at the keyboard or in an editor says it and goes on with the one
+  in use. Reasoning that OpenAI or Google encrypted for one account is not sent with the
+  key of another.
+- `/cost` names the account beside the model, and `rune usage` has the requests, tokens and
+  cost of each under `By account`, in JSON `by_account`.
+
+A project can say which one it is worked on with, in its `.rune.toml`:
+
+```toml
+account = "anthropic@work"
+```
+
+It is a wish and no more: the name of a connection, never a key or an address. In a
+terminal Rune asks you once for each project and account, and remembers a no as well as a
+yes. Elsewhere it goes on with your usual provider and says so in one line, until you
+agreed with `rune projects approve`; `rune projects reset` forgets the answer. Where you
+have no connection of that name, it is one line too. `--provider` comes before the
+project's wish. A model you choose in such a session is saved for that account, and new
+sessions in other folders start where they did.
 
 ### Models
 
@@ -420,7 +473,7 @@ all of them:
 - The last row adds a provider.
 
 `/model ID` does the same without the list, and moves to another connected provider when
-only that one is known to serve the id. The addresses, last models and last listings are kept in
+only that one is known to serve the id. `/model provider::model` says which one. The addresses, last models and last listings are kept in
 `connections.json` in the state directory, without keys.
 
 `rune auth` shows the provider in use, its address and where its key comes from, and under
@@ -1917,7 +1970,8 @@ used. A record covers the requests of one turn to one model. An incomplete
 ledger tail is omitted with a warning
 on stderr; other ledger corruption fails before writing any records. Export
 does not rewrite or lock the ledger. `rune usage --json` remains a summary: `by_helper`,
-`by_model`, and `by_provider` with the models of each.
+`by_model`, and `by_provider` with the models of each. With
+[named accounts](#several-accounts-at-one-provider), `by_account` has the sum of each.
 
 `rune session fork <last|id> --at <seq>` creates an independent saved branch
 through the selected event, inclusive. Use sequence positions from `session
@@ -2463,7 +2517,7 @@ Set `RUNE_CONFIG` to use a different user configuration file. Workspace edits
 and provider selections read and write that file. An empty or unset value uses
 the default path.
 
-A project file may hold `context`, `limits`, `max_agent_steps`, `max_tool_result_bytes`,
+A project file may hold `account`, `context`, `limits`, `max_agent_steps`, `max_tool_result_bytes`,
 `permission`, `provider_order`, `provider_strict` and, for information only,
 `network_hosts`. A user setting placed
 there is ignored and reported rather than applied, because a repository can be
@@ -2977,6 +3031,7 @@ what is waiting, and `rune projects approve` approves:
 | hooks | `.rune/hooks.toml` | not run |
 | `allow` rules | `.rune.toml` | not applied; `deny` and `ask` rules hold at once |
 | agent profiles that ask for `full-access` | `.rune/agents/*.md` | refused |
+| `account`, [one of your connections](#several-accounts-at-one-provider) | `.rune.toml` | your usual one is used |
 
 Hooks and `allow` rules are listed and asked about one after the other; without a
 terminal, or with `--json`, they are approved only with `--yes`. An approval covers what
