@@ -495,6 +495,8 @@ mod tests {
                     .iter()
                     .any(|row| row.seq == quick.seq && row.state == AgentState::Done)
             });
+            // An answer nobody fetched would go to the parent, with its delay.
+            wait_until("the slow child asked", || provider.request_count() >= 3);
             assert!(board.stop(slow.seq));
             let stopped = std::time::Instant::now();
             let outcome = turn.join().expect("turn thread");

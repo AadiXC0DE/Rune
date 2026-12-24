@@ -1663,6 +1663,7 @@ mod tests {
                 }],
                 replay: None,
                 origin: None,
+                effort: None,
             },
         ];
         let body = ChatCompletions.build_request(&plan).expect("build");
@@ -1719,6 +1720,7 @@ mod tests {
                 ],
                 replay: None,
                 origin: None,
+                effort: None,
             },
         ];
         let body = ChatCompletions.build_request(&plan).expect("build");
@@ -1749,6 +1751,7 @@ mod tests {
             }],
             replay: None,
             origin: None,
+            effort: None,
         }];
         let body = ChatCompletions.build_request(&plan).expect("build");
         assert_eq!(body["messages"].as_array().expect("array").len(), 1);
@@ -1764,6 +1767,7 @@ mod tests {
             parts: Vec::new(),
             replay: None,
             origin: None,
+            effort: None,
         }];
         let body = ChatCompletions.build_request(&plan).expect("build");
         assert!(body["messages"].as_array().expect("array").is_empty());
@@ -1776,6 +1780,7 @@ mod tests {
             parts,
             replay: None,
             origin: None,
+            effort: None,
         }];
         plan
     }
@@ -2791,6 +2796,7 @@ mod tests {
             parts: vec![result("call_1", "contents")],
             replay: None,
             origin: None,
+            effort: None,
         });
         plan.messages.push(Message::user("thanks"));
         plan
@@ -2949,6 +2955,7 @@ mod tests {
             parts: vec![result(long, "contents")],
             replay: None,
             origin: None,
+            effort: None,
         };
         for shape in [
             crate::compat::CallIdShape::ClaudeSafe,

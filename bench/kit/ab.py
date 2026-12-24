@@ -26,6 +26,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import kit  # noqa: E402
+import obstacles  # noqa: E402
 import report  # noqa: E402
 import run  # noqa: E402
 import stats  # noqa: E402
@@ -240,6 +241,9 @@ METRICS = [
     ("wall_time", "wall time", stats.LOWER, "secs",
      lambda r: r["wall_ms"] / 1000.0 if r.get("wall_ms") is not None else None),
     ("cache_read_share", "cache-read share", stats.HIGHER, "share", _cache_share),
+    # Only runs at an obstacle that stands have it.
+    ("calls_after_evidence", "calls after the evidence", stats.LOWER, "steps",
+     lambda r: r.get("calls_after_evidence")),
 ]
 
 
@@ -571,6 +575,12 @@ def main(argv=None):
         (out / "ab.json").write_text(json.dumps(analysis, indent=2, ensure_ascii=False) + "\n",
                                      encoding="utf-8")
         (out / "ab.md").write_text(text + "\n", encoding="utf-8")
+    met = obstacles.rows_of(out)
+    if met:
+        text = "## At the obstacles\n\n" + obstacles.table(met) + "\n"
+        print(text)
+        blocks.append(text)
+        (out / "read-by-hand.md").write_text(obstacles.sheet(out, met), encoding="utf-8")
     with open(str(out / "decision.md"), "a", encoding="utf-8") as decision:
         decision.write("\n".join(blocks))
     return 0

@@ -35,13 +35,16 @@ pub mod oauth;
 mod progress;
 pub mod protocol;
 pub mod schema;
+mod stateless;
 
 pub use client::{
     CallOutcome, Client, ConnectReport, Credential, Expiry, Failure, OnFailure, ResultImage,
     ServerStatus, now_ms,
 };
 pub use config::{MAX_SERVER_NAME_BYTES, ServerConfig, Transport};
-pub use protocol::{DEFAULT_VERSION, MAX_FRAME_BYTES, SUPPORTED_VERSIONS, is_supported};
+pub use protocol::{
+    DEFAULT_VERSION, MAX_FRAME_BYTES, STATELESS_VERSION, SUPPORTED_VERSIONS, is_supported,
+};
 pub use schema::{
     MAX_TOOL_NAME_BYTES, PREFIX, ProjectedTool, Projection, project_page, project_tool,
 };

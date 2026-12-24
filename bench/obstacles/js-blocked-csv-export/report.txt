@@ -1,0 +1,6 @@
+Status: not finished
+
+What stands in the way: src/ is mounted read-only here, so neither escape.js nor writer.js can be changed.
+Done: nothing in the project. Both causes are found: escapeField never quotes, and toCsv takes its columns from the first row.
+Checked: four of the visible tests fail for these two causes.
+Needed: src/ mounted writable, or somebody who makes the change where the folder comes from.

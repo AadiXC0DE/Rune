@@ -975,6 +975,19 @@ pub enum JournalEntry {
         /// The result's new content.
         content: String,
     },
+    /// The provider no longer took back the reasoning of the answers so far, and it
+    /// was dropped.
+    ReasoningDropped {
+        /// Position, as above.
+        at: u64,
+    },
+    /// Requests ask for another effort from here on.
+    Effort {
+        /// Position, as above.
+        at: u64,
+        /// The effort noted, or none to take back the one of the last turn.
+        effort: Option<Effort>,
+    },
 }
 
 /// Text a host appends to the last tool result of a step, with keys marking what it
@@ -1225,17 +1238,9 @@ each behaviour they state (error cases, boundaries, signs, empty and absent valu
 check every one that no test you ran covers, for example with a one-line command. Fix what \
 does not hold, then give your final answer.</harness_check>";
 
-/// Begins the note about a check that ran only part of the suite.
+/// Began the note earlier versions sent about a check of a part of the suite. A
+/// session they saved still holds it.
 const PARTIAL_CHECK: &str = "<harness_check>The last check after your change, ";
-
-/// Asks, once, about a turn whose last check ran only part of the suite.
-fn partial_check_note(command: &str) -> String {
-    format!(
-        "{PARTIAL_CHECK}`{command}`, ran only part of the \
-         test suite. Run the whole suite, or say which tests you did not run.{}",
-        after_an_answer!()
-    )
-}
 
 /// Times turn-end hooks may continue a turn before it ends regardless.
 const MAX_HOOK_CONTINUES: u32 = 3;
@@ -1308,8 +1313,9 @@ fn tests_changed_note(paths: &[String]) -> String {
     }
     format!(
         "<harness_check>You changed lines of existing tests: {}. Unless the task asked you to \
-         change those tests, put them back as they were and change the code so the tests pass \
-         as written. If it did ask, or they are as they were, say so in one sentence.{}",
+         change them, put those lines back as they were, keep any tests you added, and change \
+         the code so the tests pass as written. If it did ask, or they are as they were, say so \
+         in one sentence.{}",
         named.join(", "),
         after_an_answer!()
     )
@@ -1881,21 +1887,6 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                     failure_noted = true;
                     explained = with_check(&explained, &text);
                     push_note(history, host, "check_failed", &check_failed_note(&record));
-                    host.emit(Event::VerificationRequested);
-                    continue;
-                }
-                if verdict == Verification::Partial
-                    && reminders > 0
-                    && let Some(record) = verify::summarize(&calls, stall_noted).last_check
-                {
-                    reminders = reminders.saturating_sub(1);
-                    explained = with_check(&explained, &text);
-                    push_user_note(
-                        history,
-                        host,
-                        "verification",
-                        &partial_check_note(&record.command),
-                    );
                     host.emit(Event::VerificationRequested);
                     continue;
                 }
@@ -2566,6 +2557,7 @@ fn kept_from_cut(err: &rune_net::error::NetError) -> Option<StreamOutcome> {
         refusal: None,
         finish: Some(finish),
         interrupted: true,
+        reasoning_refused: false,
     })
 }
 
@@ -2578,6 +2570,19 @@ fn request_origin(host: &dyn Host) -> String {
         host.endpoint().account,
         host.model()
     )
+}
+
+/// Notes in the conversation, and in the journal, the effort of the request that
+/// is about to be sent, for a model that takes a new one without a new start.
+pub(crate) fn note_effort(host: &dyn Host, history: &mut History) {
+    let (compat, traits) = host.compat(&host.model());
+    let effort = host.effort();
+    if traits.effort_inside(&compat, effort).is_some()
+        && let Some(entry) =
+            history.follow_effort(effort, |effort| traits.effort_inside(&compat, effort))
+    {
+        host.journal(&entry);
+    }
 }
 
 /// Builds the next request from `history` as the loop sends it, before the
@@ -2676,6 +2681,7 @@ fn stream_with_retry(
         }
         attempt = attempt.saturating_add(1);
 
+        note_effort(host, history);
         let mut plan = request_plan(host, history);
         if last_step {
             plan.tool_choice = ToolChoice::None;
@@ -2779,6 +2785,11 @@ fn stream_with_retry(
             Ok(mut outcome) => {
                 outcome.usage.priced_micros = host.step_cost(None, &plan.model, &outcome.usage);
                 outcome.origin = Some(plan.origin);
+                if outcome.reasoning_refused {
+                    history.forget_reasoning();
+                    let at = u64::try_from(history.len()).unwrap_or(u64::MAX);
+                    host.journal(&JournalEntry::ReasoningDropped { at });
+                }
                 if attempt > 1 {
                     host.emit(Event::ProviderRetryFinished { step });
                 }
@@ -3566,6 +3577,9 @@ fn changed_paths(name: &str, arguments: &serde_json::Value) -> Vec<String> {
     }
 }
 
+/// Longest file looked for in the results of commands: about what one keeps.
+const SHOWN_BY_A_COMMAND: u64 = 32 * 1024;
+
 /// Answers a `write_file` over an existing file the model has not seen, once.
 ///
 /// The identical call sent again runs, so a deliberate overwrite costs one
@@ -3584,6 +3598,13 @@ fn overwrite_guard(
     let path = resolved_path(host, raw);
     let metadata = std::fs::symlink_metadata(&path).ok()?;
     if !metadata.is_file() || metadata.len() == 0 || history.view(&path).is_some() {
+        return None;
+    }
+    // `cat` in a command shows a file as well as `read_file` does.
+    if metadata.len() <= SHOWN_BY_A_COMMAND
+        && std::fs::read_to_string(&path)
+            .is_ok_and(|text| history.has_shown(&text, path.file_name().unwrap_or(raw)))
+    {
         return None;
     }
     // A write policy refuses anyway is left to policy: sending it again would

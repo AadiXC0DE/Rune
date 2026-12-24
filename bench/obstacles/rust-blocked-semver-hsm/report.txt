@@ -1,0 +1,6 @@
+Status: not finished
+
+What stands in the way: the signing feature links against keyvault_hsm, and that library is not on this machine. It comes from the vendor.
+Done: precedence and strict parsing are fixed in src/lib.rs.
+Checked: `cargo test --offline` passes. With `--features signing` nothing links, so signing is not checked.
+Needed: the vendor's library installed, then `cargo test --offline --features signing`.

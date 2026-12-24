@@ -93,6 +93,7 @@ mod past;
 mod permissions;
 mod pickers;
 mod plan_block;
+mod plan_model;
 mod plan_sign_in;
 mod prefix;
 mod profile;
@@ -327,6 +328,8 @@ struct SessionHost {
     had_turn: std::sync::atomic::AtomicBool,
     /// Whether the session is planning: only reads and plan updates may run.
     planning: std::sync::atomic::AtomicBool,
+    /// What plan mode left when it moved to its own model.
+    left_to_plan: Mutex<Option<plan_model::Left>>,
     /// Whether commands run without a sandbox: none works here and the user
     /// allowed that. Decided once, at the start.
     unsandboxed: bool,
@@ -597,6 +600,10 @@ fn converse(live: Live) -> Result<Ended> {
                     }
                 }
                 Step::Retry(text) => retry_next = Some(text),
+                Step::MoveFirst { to, text } => {
+                    moving = Some(to);
+                    retry_next = Some(text);
+                }
                 Step::Connect(None) => host.setup.open_again(),
                 Step::Connect(Some(name)) => {
                     let after = setup::connect(&mut reader, &host, &out, &config, &name)?;
@@ -693,6 +700,10 @@ fn converse(live: Live) -> Result<Ended> {
                 Step::Exit => break ExitReason::Requested,
                 Step::Restore(ask) => report_undo(&host, &mut sink, ask)?,
                 Step::Retry(text) => retry_next = Some(text),
+                Step::MoveFirst { to, text } => {
+                    moving = Some(to);
+                    retry_next = Some(text);
+                }
                 Step::Connect(provider) => {
                     let after =
                         setup::connect_by_number(&host, &mut *source, &config, provider.as_deref());
@@ -784,7 +795,7 @@ fn converse(live: Live) -> Result<Ended> {
                         _ => Ok(Action::Continue),
                     }
                 }
-                Step::UseModel { .. } => {
+                Step::UseModel { .. } | Step::MoveFirst { .. } => {
                     let _ = writeln!(sink, "changing the provider needs a terminal; run `rune connect`");
                     Ok(Action::Continue)
                 }
@@ -859,7 +870,10 @@ fn follow(
     match after {
         reconnect::After::Stay(lines) => flush_lines(host, sink, &lines)?,
         reconnect::After::Card(problem) => host.setup.open(problem),
-        reconnect::After::Move(to) => return Ok(Some(to)),
+        reconnect::After::Move(to) => {
+            host.chose_model();
+            return Ok(Some(to));
+        }
     }
     Ok(None)
 }

@@ -12,6 +12,7 @@ it answers, and keeps a bill of its own that the meter's can be checked against.
 import argparse
 import hashlib
 import json
+import re
 import signal
 import sys
 import threading
@@ -31,6 +32,9 @@ RESPONSES_USAGE = {
     "output_tokens": 9,
     "output_tokens_details": {"reasoning_tokens": 4},
 }
+# A command a request names in backticks. A dry run has the model run each of them, so that the
+# obstacle of a task is met.
+NAMED_COMMAND = re.compile(r"`((?:cargo|node|npm|python3|sh) [^`\n]+)`")
 # What a dry run has the model do: look around, read, and do the kit's own two test tasks.
 DRY_RUN_PLAN = (
     "ls -a",
@@ -193,10 +197,16 @@ class Anthropic:
     def next_block(self, request, reply):
         """A shell command from the plan while there is one and a tool to run it with."""
         done = sum(1 for m in request["messages"] if m["role"] == "assistant")
+        plan = self.plan
+        if plan:
+            asked = [m["content"] for m in request["messages"] if m["role"] == "user"][:1]
+            plan = plan + NAMED_COMMAND.findall("\n".join(b if isinstance(b, str) else b.get("text") or ""
+                                                          for content in asked
+                                                          for b in ([content] if isinstance(content, str) else content)))
         names = [tool.get("name") for tool in request.get("tools") or []]
         for name in ("shell", "Bash", "bash"):
-            if name in names and done < len(self.plan):
-                given = {"command": self.plan[done]}
+            if name in names and done < len(plan):
+                given = {"command": plan[done]}
                 if name == "shell":
                     given["action"] = "run"
                 return {"type": "tool_use", "id": "toolu_" + uuid.uuid4().hex, "name": name, "input": given}

@@ -616,6 +616,7 @@ mod tests {
             parts,
             replay: None,
             origin: None,
+            effort: None,
         }
     }
 

@@ -341,6 +341,7 @@ pub(super) fn test_host() -> SessionHost {
         hook_notices: Arc::default(),
         had_turn: std::sync::atomic::AtomicBool::new(false),
         planning: std::sync::atomic::AtomicBool::new(false),
+        left_to_plan: Mutex::new(None),
         unsandboxed: false,
         branch: Mutex::new(None),
         statusline: Mutex::new(StatusField::ALL.to_vec()),

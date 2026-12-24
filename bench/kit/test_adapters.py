@@ -45,7 +45,8 @@ class AdapterCase(unittest.TestCase):
             for attr in ("NAME", "BIN", "VERSION_CMD", "HELP_FLAGS", "VERIFIED", "prepare"):
                 self.assertTrue(hasattr(module, attr), "%s lacks %s" % (stem, attr))
             if module.NAME in RIVALS:
-                self.assertIs(module.VERIFIED, False, module.NAME)
+                proven = module.NAME in ("claude-code", "opencode", "pi")
+                self.assertIs(module.VERIFIED, proven, module.NAME)
         self.assertEqual(sorted(load(n).NAME for n in RIVALS), sorted(RIVALS))
 
     def prepared(self, name):
@@ -81,16 +82,15 @@ class AdapterCase(unittest.TestCase):
 
         oc = self.prepared("opencode")
         self.assertEqual(oc["argv"], [
-            "/usr/bin/tool", "run", "--model", "bench/" + MODEL, "--format", "json", "--auto",
-            "fix the bug",
+            "/usr/bin/tool", "run", "--standalone", "--auto", "--format", "json", "--title", "task",
+            "--model", "bench/" + MODEL, "fix the bug",
         ])
         config = json.loads(oc["env"]["OPENCODE_CONFIG_CONTENT"])
-        bench = config["provider"]["bench"]
-        self.assertEqual(bench["options"], {"baseURL": PROXY + "/v1", "apiKey": "{env:BENCH_KEY}"})
+        bench = config["providers"]["bench"]
+        self.assertEqual(bench["settings"], {"baseURL": PROXY + "/v1", "apiKey": "{env:BENCH_KEY}"})
         self.assertEqual(bench["models"], {MODEL: {"name": MODEL}})
-        self.assertEqual(config["permission"], {"*": "allow"})
+        self.assertEqual(config["update"], "disable")
         self.assertEqual(oc["env"]["BENCH_KEY"], KEY)
-        self.assertEqual(oc["env"]["OPENCODE_DISABLE_AUTOUPDATE"], "1")
 
         pi = self.prepared("pi")
         self.assertEqual(pi["argv"], [
@@ -102,7 +102,7 @@ class AdapterCase(unittest.TestCase):
             "baseUrl": PROXY + "/v1", "api": "openai-completions", "apiKey": "$BENCH_KEY",
             "models": [{"id": MODEL, "reasoning": True}],
         })
-        self.assertEqual(pi["env"], {"BENCH_KEY": KEY})
+        self.assertEqual(pi["env"], {"BENCH_KEY": KEY, "PI_OFFLINE": "1"})
 
         cc = self.prepared("claude-code")
         self.assertEqual(cc["argv"], [
@@ -155,6 +155,19 @@ class AdapterCase(unittest.TestCase):
             text = json.dumps(module.prepare(ctx(effort="medium")))
             self.assertEqual("medium" in text, getattr(module, "SETS_EFFORT", False), name)
             self.assertNotEqual(module.prepare(ctx()), None)
+
+    def test_the_others_reach_a_claude_model_over_anthropics_own_api_too(self):
+        native = ctx(model="claude-haiku-5-5", served={"chat", "anthropic"}, effort="medium")
+        made = load("pi").prepare(native)
+        self.assertEqual(json.loads(made["files"][".pi/agent/models.json"]), {"providers": {
+            "anthropic": {"baseUrl": PROXY + "/anthropic", "apiKey": "$BENCH_KEY"}}})
+        self.assertEqual(made["argv"][5:-1], [
+            "--provider", "anthropic", "--model", "claude-haiku-5-5", "--thinking", "medium"])
+        made = load("opencode").prepare(native)
+        self.assertEqual(json.loads(made["env"]["OPENCODE_CONFIG_CONTENT"])["providers"], {
+            "anthropic": {"settings": {
+                "baseURL": PROXY + "/anthropic/v1", "apiKey": "{env:BENCH_KEY}"}}})
+        self.assertEqual(made["argv"][-3:-1], ["--model", "anthropic/claude-haiku-5-5#medium"])
 
     def test_rune_reaches_a_claude_model_over_anthropics_own_api(self):
         rune = load("rune")

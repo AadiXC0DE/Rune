@@ -35,6 +35,12 @@ background, and secrets Rune recognizes are masked before a model sees them.
   what is worth handing over, the list of subagents, `/cost`, `rune usage` and `--json` name
   the model and provider, and a spending limit counts both. A provider that is not connected
   or a model it does not list is said before anything is sent. Nothing changes until you set it.
+- `plan_model = "anthropic::claude-opus-5-5"` plans on one model and carries the plan out on
+  another, also of another connected provider: what you send in plan mode goes there, and the
+  first message after it goes back to the model you were on, in the same conversation. In
+  editors too. Nothing changes until you set it.
+- An editor that can run a sign-in in a terminal is offered it with a provider connected too,
+  to add another one or replace a key.
 - `data_policy = "no-retention"` or `"no-training"` under `[providers.openrouter]` or
   `[providers.vercel]` keeps every request, those of reviews, summaries and subagents too,
   with providers behind the gateway that do not keep it or do not train on it. Where nobody
@@ -204,6 +210,9 @@ background, and secrets Rune recognizes are masked before a model sees them.
   unexpanded before.
 - Each entry of `tool_calls` in `rune ask --json` also has the call's `id`, its `target`
   with secrets masked, `duration_ms`, and the `exit_code` of a command.
+- `RUNE_EXPERIMENT=blocked_note=on` sends `rune ask` another note on running unattended: decide what
+  is a choice, and end with what blocks the work and what is needed when something is missing that
+  the model cannot supply. Off by default, and the note sent today does not change.
 
 #### Subagents
 
@@ -242,6 +251,10 @@ background, and secrets Rune recognizes are masked before a model sees them.
   output, so a long build costs one call rather than one per burst of output. A command left
   running as a shell session that ends while nothing waits on it is announced to the model
   once, after its next tool result, with how much of its output is unread.
+- MCP servers that speak only the protocol revision 2026-07-28, which has no handshake, work,
+  over stdio and HTTP, with progress, jobs and logins. There is nothing to configure: servers of
+  the older kind start as before, with the same requests, and a server found to be of the new
+  kind is remembered and started with a single request from then on.
 - A long call to an MCP server shows what the server says of its progress, such as
   `3 of 10: Reading pages`, under its row in the terminal, as an update of the tool call in
   an editor, and as a `tool_progress` record of `rune ask --jsonl`. Such a call may take
@@ -511,6 +524,26 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Costs and limits
 
+- `/effort` in a conversation with a recent Claude model no longer pays for all of it again.
+  At Anthropic's own address the new level is said inside the conversation, from your next
+  message on, and what the provider has cached stays in use, after a resume too. Where a
+  change still costs that, `/effort` says so. `effort_in_messages` under
+  `[providers.<name>.compat]` turns it on for a gateway, or off.
+- A command is sent to the model once, in its call, and no longer a second time at the top of
+  what it printed.
+- A file that a command has just printed whole counts as read, so writing over it is not
+  refused and paid for twice. A list of edits that a model writes half as JSON
+  runs as what it says, and one replacement that changes nothing does not stop the others. In
+  200 benchmark runs on a small model these three were 14% of the cost.
+- A model that is reminded of an existing test it changed keeps the tests it added.
+- The model is told a test command that can work: `python3` where there is no `python`, the
+  project's own `.venv`, `unittest` where no test names pytest, `uv run pytest` with a
+  `uv.lock`, and `node --test` for a package without a test script. It was
+  `python -m pytest` for every folder with a `test_*.py`, and 96 of 105 benchmark runs on
+  Python projects tried a pytest that was not there.
+- A turn whose last check passed but ran a part of the suite is not sent back to run the
+  rest. In 217 benchmark runs that never changed anything and was 5% of the cost. The line
+  under the answer says that only a part ran, as before.
 - `/cost` counted a turn as one request, however many it made. It now shows turns and
   requests apart, also in a session opened again, and agrees with `rune usage`.
 - Some models charge more once a prompt passes a size, five times as much over 100,000
@@ -549,6 +582,10 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Sessions and undo
 
+- A session with a recent Claude model goes on after its instructions or tools changed, by
+  `/reload` or a server that connected late. These models take their own reasoning back only
+  behind the text it was written for, and every message after such a change ended with
+  HTTP 400. The request is now sent once more without the old reasoning.
 - `rune sessions --limit` gives up to 100 sessions and its pages lead to the oldest. Both
   ended at the 50 used last.
 - `/diff` shows what commands changed too, and still knows a session's changes after you
@@ -809,6 +846,9 @@ background, and secrets Rune recognizes are masked before a model sees them.
   the model in sessions started within a day, unless there is a key.
 - Hooks saw `max_tokens`, `input_tokens` and other counts as `[redacted]`.
 - Stopping two calls to an MCP server in a row no longer removes its tools from the session.
+- `rune mcp login` refuses an answer that comes from another authorization server than the one
+  that was asked, and registers Rune as a program on your machine, not as the website that a
+  server may assume otherwise.
 - A call to an MCP server that takes long no longer holds up calls to other servers, `/mcp`
   and the requests of subagents.
 - A local MCP server is told that a call was cancelled before it is ended, and every server

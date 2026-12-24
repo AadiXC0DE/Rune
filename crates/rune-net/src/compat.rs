@@ -289,6 +289,9 @@ pub struct EndpointCompat {
     pub data_policy: DataPolicy,
     /// How the endpoint is told so.
     pub data_switch: DataSwitch,
+    /// Whether a new effort can be said inside the conversation, to a model that
+    /// takes one there. It needs a beta header, which not every gateway passes on.
+    pub effort_in_messages: bool,
 }
 
 impl Default for EndpointCompat {
@@ -318,6 +321,7 @@ impl Default for EndpointCompat {
             output_schema: false,
             data_policy: DataPolicy::Any,
             data_switch: DataSwitch::None,
+            effort_in_messages: false,
         }
     }
 }
@@ -350,7 +354,7 @@ pub enum DataSwitch {
 }
 
 /// The names of the endpoint settings, in declaration order.
-const ENDPOINT_FIELDS: [&str; 22] = [
+const ENDPOINT_FIELDS: [&str; 23] = [
     "max_tokens_field",
     "system_role",
     "stream_usage",
@@ -373,12 +377,13 @@ const ENDPOINT_FIELDS: [&str; 22] = [
     "gateway_caching",
     "billed_cost",
     "output_schema",
+    "effort_in_messages",
 ];
 
 impl EndpointCompat {
     /// Returns each setting's name and value, in declaration order.
     #[must_use]
-    pub fn fields(&self) -> [(&'static str, String); 22] {
+    pub fn fields(&self) -> [(&'static str, String); 23] {
         let values = [
             self.max_tokens_field.as_str().to_owned(),
             self.system_role.as_str().to_owned(),
@@ -402,6 +407,7 @@ impl EndpointCompat {
             self.gateway_caching.as_str().to_owned(),
             self.billed_cost.to_string(),
             self.output_schema.to_string(),
+            self.effort_in_messages.to_string(),
         ];
         let mut values = values.into_iter();
         ENDPOINT_FIELDS.map(|name| (name, values.next().unwrap_or_default()))
@@ -441,6 +447,7 @@ impl EndpointCompat {
             "gateway_caching" => set_named(&mut self.gateway_caching, value),
             "billed_cost" => set_flag(&mut self.billed_cost, value),
             "output_schema" => set_flag(&mut self.output_schema, value),
+            "effort_in_messages" => set_flag(&mut self.effort_in_messages, value),
             _ => return None,
         })
     }
@@ -518,6 +525,9 @@ pub struct ModelTraits {
     pub claude_thinking: ClaudeThinking,
     /// Whether the model accepts a forced tool choice.
     pub forced_tool_choice: bool,
+    /// The level a request without one gets, of a model that takes a new effort
+    /// inside the conversation; `Auto` of every other.
+    pub implied_effort: Effort,
 }
 
 impl Default for ModelTraits {
@@ -532,11 +542,28 @@ impl Default for ModelTraits {
             images: Images::Unknown,
             claude_thinking: ClaudeThinking::NotClaude,
             forced_tool_choice: true,
+            implied_effort: Effort::Auto,
         }
     }
 }
 
 impl ModelTraits {
+    /// The level `effort` stands for in a conversation whose effort can change
+    /// without a new start: `None` when it cannot at this endpoint, or when
+    /// `effort` turns thinking off, which holds for the whole request.
+    #[must_use]
+    pub const fn effort_inside(&self, compat: &EndpointCompat, effort: Effort) -> Option<Effort> {
+        if !compat.effort_in_messages || matches!(self.implied_effort, Effort::Auto) {
+            return None;
+        }
+        match effort {
+            Effort::None => None,
+            Effort::Auto => Some(self.implied_effort),
+            Effort::Minimal => Some(Effort::Low),
+            level => Some(level),
+        }
+    }
+
     /// Returns each trait's name and value, in declaration order.
     #[must_use]
     pub fn fields(&self) -> Vec<(&'static str, String)> {
@@ -561,6 +588,7 @@ impl ModelTraits {
             ("images", self.images.as_str().to_owned()),
             ("claude_thinking", self.claude_thinking.as_str().to_owned()),
             ("forced_tool_choice", self.forced_tool_choice.to_string()),
+            ("implied_effort", self.implied_effort.as_str().to_owned()),
         ]
     }
 }
@@ -629,6 +657,10 @@ fn openai(compat: &mut EndpointCompat) {
     compat.prompt_cache_key = true;
     compat.thinking_tags = false;
     compat.output_schema = true;
+}
+
+fn anthropic(compat: &mut EndpointCompat) {
+    compat.effort_in_messages = true;
 }
 
 fn deepseek(compat: &mut EndpointCompat) {
@@ -754,6 +786,7 @@ const ENDPOINT_RULES: &[EndpointRule] = &[
     on(Key::Family(Family::MiniMax), replay_as_observed),
     on(Key::Host(OPENAI_HOST), openai),
     on(Key::Preset(crate::chatgpt::NAME), openai),
+    on(Key::Host("api.anthropic.com"), anthropic),
     on(Key::Preset("deepseek"), deepseek),
     on(Key::Host("api.deepseek.com"), deepseek),
     on(Key::Preset("openrouter"), openrouter),
@@ -1511,7 +1544,22 @@ fn claude_controls(id: &str, traits: &mut ModelTraits) -> String {
     traits.claude_thinking = thinking;
     traits.forced_tool_choice = forced;
     traits.efforts = efforts;
+    traits.implied_effort = implied_effort(tier, version);
     format!("model {} {major}.{minor}", tier.as_str())
+}
+
+/// [`ModelTraits::implied_effort`] of a Claude model, for the versions the vendor
+/// names, as any other refuses the request:
+/// <https://platform.claude.com/docs/en/build-with-claude/effort-per-message> and
+/// `/effort#default-effort-level`, read 2026-12-24.
+const fn implied_effort(tier: Tier, version: (u32, u32)) -> Effort {
+    match (tier, version) {
+        (Tier::Fable | Tier::Mythos, (5, 1 | 2))
+        | (Tier::Opus, (5, 0))
+        | (Tier::Sonnet, (5, 5)) => Effort::High,
+        (Tier::Opus, (5, 5 | 6)) | (Tier::Sonnet, (5, 6)) | (Tier::Haiku, (5, 5)) => Effort::Medium,
+        _ => Effort::Auto,
+    }
 }
 
 /// Returns the host of a base URL, lower-cased.
@@ -1831,6 +1879,7 @@ mod tests {
     const OPENAI: Option<&str> = Some("https://api.openai.com/v1");
     const ROUTER: Option<&str> = Some("https://openrouter.ai/api/v1");
     const GENERIC: Option<&str> = Some("https://example.test/v1");
+    const CLAUDE: Option<&str> = Some("https://api.anthropic.com");
 
     /// `(provider, base_url, model, field, expected value)`.
     #[rustfmt::skip]
@@ -1844,6 +1893,25 @@ mod tests {
         ("openai", Some("https://eu.api.openai.com/v1"), "gpt-6.2-sol", "system_role", "developer"),
         ("openai", Some("https://notapi.openai.com/v1"), "gpt-6.2-sol", "system_role", "system"),
         ("openai", Some("https://api.openai.com.example.test/v1"), "gpt-6.2-sol", "system_role", "system"),
+        ("anthropic", CLAUDE, "claude-opus-5-6", "effort_in_messages", "true"),
+        ("anthropic@work", CLAUDE, "claude-opus-5-6", "effort_in_messages", "true"),
+        ("anthropic", GENERIC, "claude-opus-5-6", "effort_in_messages", "false"),
+        ("openrouter", ROUTER, "anthropic/claude-opus-5.6", "effort_in_messages", "false"),
+        // Named by the vendor, with the level each has when none is sent.
+        ("anthropic", CLAUDE, "claude-fable-5-2", "implied_effort", "high"),
+        ("anthropic", CLAUDE, "claude-mythos-5-1", "implied_effort", "high"),
+        ("anthropic", CLAUDE, "claude-opus-5-6", "implied_effort", "medium"),
+        ("anthropic", CLAUDE, "claude-opus-5-5", "implied_effort", "medium"),
+        ("anthropic", CLAUDE, "claude-opus-5", "implied_effort", "high"),
+        ("anthropic", CLAUDE, "claude-opus-5-20260724", "implied_effort", "high"),
+        ("anthropic", CLAUDE, "claude-sonnet-5-6", "implied_effort", "medium"),
+        ("anthropic", CLAUDE, "claude-sonnet-5-5", "implied_effort", "high"),
+        ("anthropic", CLAUDE, "claude-haiku-5-5", "implied_effort", "medium"),
+        // They refuse a new effort inside the conversation, or nothing says.
+        ("anthropic", CLAUDE, "claude-fable-5", "implied_effort", "auto"),
+        ("anthropic", CLAUDE, "claude-sonnet-5", "implied_effort", "auto"),
+        ("anthropic", CLAUDE, "claude-opus-4-8", "implied_effort", "auto"),
+        ("anthropic", CLAUDE, "claude-opus-5-9", "implied_effort", "auto"),
         ("deepseek", None, "deepseek-flash", "thinking_format", "deepseek"),
         ("deepseek", None, "deepseek-flash", "reasoning_replay", "reasoning_content"),
         ("chat_completions", Some("https://api.deepseek.com"), "deepseek-flash", "reasoning_always", "true"),
@@ -2179,8 +2247,8 @@ mod tests {
             .collect();
         let named: Vec<&str> = resolution.applied.iter().map(|entry| entry.field).collect();
         assert_eq!(named, expected);
-        assert_eq!(resolution.compat_rows().len(), 22);
-        assert_eq!(resolution.trait_rows().len(), 9);
+        assert_eq!(resolution.compat_rows().len(), 23);
+        assert_eq!(resolution.trait_rows().len(), 10);
         assert!(
             resolution
                 .applied

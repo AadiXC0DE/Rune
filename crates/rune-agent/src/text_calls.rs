@@ -331,6 +331,7 @@ mod tests {
             finish: Some(FinishReason::Stop),
             refusal: None,
             interrupted: false,
+            reasoning_refused: false,
         }
     }
 

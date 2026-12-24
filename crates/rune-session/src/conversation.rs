@@ -48,6 +48,14 @@ pub fn journal_event(entry: &JournalEntry) -> SessionEvent {
             call_id,
             content,
         },
+        // Written as the replacement of no result, which versions that do not know
+        // of it read and pass over.
+        JournalEntry::ReasoningDropped { at } => SessionEvent::ResultReplaced {
+            at,
+            call_id: String::new(),
+            content: String::new(),
+        },
+        JournalEntry::Effort { at, effort } => SessionEvent::EffortSet { at, effort },
     }
 }
 
@@ -79,6 +87,9 @@ pub fn journal_entry(event: &SessionEvent) -> Option<JournalEntry> {
             through,
             message,
         }),
+        SessionEvent::ResultReplaced { at, call_id, .. } if call_id.is_empty() => {
+            Some(JournalEntry::ReasoningDropped { at })
+        }
         SessionEvent::ResultReplaced {
             at,
             call_id,
@@ -88,6 +99,7 @@ pub fn journal_entry(event: &SessionEvent) -> Option<JournalEntry> {
             call_id,
             content,
         }),
+        SessionEvent::EffortSet { at, effort } => Some(JournalEntry::Effort { at, effort }),
         _ => None,
     }
 }
@@ -126,6 +138,7 @@ pub fn message_events(
                 parts: message.parts.clone(),
                 replay: message.replay.clone(),
                 origin: message.origin.clone(),
+                effort: None,
             })?,
         });
         // The content above keeps the reply as the provider wrote it, for the
@@ -306,6 +319,7 @@ pub fn history_from_events(frames: &[EventFrame]) -> History {
             | SessionEvent::HarnessNote { .. }
             | SessionEvent::Checkpoint { .. }
             | SessionEvent::ResultReplaced { .. }
+            | SessionEvent::EffortSet { .. }
             | SessionEvent::ToolCallRepaired { .. } => {}
         }
     }

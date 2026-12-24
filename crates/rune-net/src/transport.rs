@@ -492,6 +492,9 @@ pub struct StreamOutcome {
     pub refusal: Option<String>,
     /// Whether this is what arrived before the stream was cut.
     pub interrupted: bool,
+    /// Whether the endpoint refused the reasoning of earlier answers, so that the
+    /// request was sent again without it.
+    pub reasoning_refused: bool,
 }
 
 impl StreamOutcome {
@@ -840,6 +843,10 @@ pub fn stream_completion_observed(
 /// serializes to. A caller that already serialized the request, to measure
 /// it, passes that text here so a long conversation is not serialized twice
 /// for every request.
+///
+/// Some models accept the reasoning they wrote only behind the very text they wrote
+/// it for. When the endpoint refuses it, because the instructions or the tools are
+/// others now, the request is sent once more without any.
 #[allow(clippy::too_many_arguments)]
 pub fn stream_completion_encoded(
     client: &dyn Fetch,
@@ -848,6 +855,38 @@ pub fn stream_completion_encoded(
     plan: &RequestPlan,
     encoded: Option<String>,
     timeouts: impl Into<RequestTimeouts>,
+    cancel: &dyn Fn() -> bool,
+    observe: &mut dyn FnMut(&ProviderEvent),
+) -> NetResult<StreamOutcome> {
+    let timeouts = timeouts.into();
+    let sent = stream_once(
+        client, endpoint, provider, plan, encoded, timeouts, cancel, observe,
+    );
+    let refused = sent.as_ref().is_err_and(NetError::refuses_reasoning);
+    let Some(bare) = refused
+        .then(|| crate::normalize::without_reasoning(plan))
+        .flatten()
+    else {
+        return sent;
+    };
+    let mut outcome = stream_once(
+        client, endpoint, provider, &bare, None, timeouts, cancel, observe,
+    )?;
+    outcome.reasoning_refused = true;
+    Ok(outcome)
+}
+
+/// Where Anthropic's API is told which betas a request uses.
+const BETA_HEADER: &str = "anthropic-beta";
+
+#[allow(clippy::too_many_arguments)]
+fn stream_once(
+    client: &dyn Fetch,
+    endpoint: &Endpoint,
+    provider: &dyn Provider,
+    plan: &RequestPlan,
+    encoded: Option<String>,
+    timeouts: RequestTimeouts,
     cancel: &dyn Fn() -> bool,
     observe: &mut dyn FnMut(&ProviderEvent),
 ) -> NetResult<StreamOutcome> {
@@ -880,7 +919,6 @@ pub fn stream_completion_encoded(
         .completion_path(plan)
         .map_err(|err| NetError::new(FailureKind::InvalidRequest, err.message().to_owned()))?;
     let url = endpoint.url_for(&path);
-    let timeouts = timeouts.into();
 
     let mut request = endpoint.authenticate(
         FetchRequest::post(url, encoded.into_bytes())
@@ -893,18 +931,30 @@ pub fn stream_completion_encoded(
 
     // The endpoint's own headers come after the dialect's, so an endpoint that
     // names a header the dialect also sets wins rather than being overwritten.
-    for (name, value) in provider
+    let mut beta = (provider.name() == crate::anthropic::NAME)
+        .then(|| crate::anthropic::beta(plan))
+        .flatten();
+    for (name, mut value) in provider
         .extra_headers()
         .into_iter()
         .map(|(name, value)| (name.to_owned(), value))
         .chain(endpoint.headers.iter().cloned())
     {
+        // One header lists them all, so the request's own joins the user's.
+        if name.eq_ignore_ascii_case(BETA_HEADER)
+            && let Some(beta) = beta.take()
+        {
+            value = format!("{value},{beta}");
+        }
         // A process can hold several conversations, and each goes by its own name.
         let value = match &plan.conversation {
             Some(name) if value == crate::providers::conversation_id() => name.clone(),
             _ => value,
         };
         request = request.with_header(name, value);
+    }
+    if let Some(beta) = beta {
+        request = request.with_header(BETA_HEADER, beta);
     }
 
     let mut trace = begin_trace(endpoint, &request);
@@ -1810,6 +1860,7 @@ impl<'a> StreamState<'a> {
             finish: None,
             refusal: None,
             interrupted: false,
+            reasoning_refused: false,
         };
         err.with_partial(partial)
     }
@@ -2215,6 +2266,66 @@ mod tests {
 
     const DELTA: &[u8] =
         b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"still streaming\"}}]}\n\n";
+
+    #[test]
+    fn the_beta_for_a_new_effort_joins_the_ones_the_user_set() {
+        use rune_core::config::Effort;
+
+        /// Keeps the beta headers of the request and answers nothing.
+        struct Headers(std::sync::Mutex<Vec<String>>);
+        impl Fetch for Headers {
+            fn send(&self, request: FetchRequest) -> NetResult<crate::fetch::FetchResponse> {
+                let betas = request
+                    .headers
+                    .iter()
+                    .filter(|(name, _)| name.eq_ignore_ascii_case(BETA_HEADER));
+                self.0
+                    .lock()
+                    .expect("headers")
+                    .extend(betas.map(|(_, value)| value.clone()));
+                Err(NetError::new(FailureKind::InvalidRequest, "no answer"))
+            }
+        }
+        let ours = "mid-conversation-output-config-2026-07-01";
+        for (users, changed, sent) in [
+            (None, false, vec![]),
+            (None, true, vec![ours.to_owned()]),
+            (Some("other-beta"), false, vec!["other-beta".to_owned()]),
+            (Some("other-beta"), true, vec![format!("other-beta,{ours}")]),
+        ] {
+            let mut plan = RequestPlan::new("claude-opus-5-6");
+            (plan.compat, plan.traits) = crate::compat::resolve(
+                "anthropic",
+                Some("https://api.anthropic.com"),
+                "claude-opus-5-6",
+            );
+            plan.effort = Effort::Low;
+            for (text, effort) in [("one", Effort::High), ("two", Effort::Low)] {
+                let mut message = Message::user(text);
+                message.effort = changed.then_some(effort);
+                plan.messages.push(message);
+            }
+            let mut endpoint = Endpoint::new("https://api.anthropic.com", "fixture-key");
+            endpoint
+                .headers
+                .extend(users.map(|value| ("Anthropic-Beta".to_owned(), value.to_owned())));
+            let client = Headers(std::sync::Mutex::default());
+            stream_completion(
+                &client,
+                &endpoint,
+                &crate::anthropic::Anthropic,
+                &plan,
+                Duration::from_secs(5),
+                &|| false,
+            )
+            .expect_err("nothing answered");
+            assert_eq!(
+                client.0.into_inner().expect("headers"),
+                sent,
+                "{users:?} {changed}"
+            );
+        }
+    }
 
     /// A client whose head and body each consume part of the request budget.
     struct PacedFetch {

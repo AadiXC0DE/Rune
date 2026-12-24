@@ -948,6 +948,9 @@ pub struct UserConfig {
     /// Reasoning effort of subagents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub child_effort: Option<Effort>,
+    /// Model a session plans on, as `model` or `provider::model`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_model: Option<String>,
     /// Keep Claude's prompt cache warm while idle (up to 27 minutes; costs a
     /// cache read each 4.5 minutes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1345,6 +1348,8 @@ pub struct Settings {
     pub child_model: Option<String>,
     /// Reasoning effort of subagents, when it is not the session's.
     pub child_effort: Option<Effort>,
+    /// Model a session plans on, as `model` or `provider::model`.
+    pub plan_model: Option<String>,
     /// Whether an idle Claude session keeps its prompt cache warm.
     pub cache_warming: bool,
     /// Whether the model catalog is refreshed in the background.
@@ -1463,6 +1468,7 @@ impl Default for Settings {
             compaction_model: None,
             child_model: None,
             child_effort: None,
+            plan_model: None,
             cache_warming: false,
             model_catalog: true,
             trace_dir: None,
@@ -1763,6 +1769,12 @@ impl Settings {
                 self.child_effort
                     .map_or_else(|| "default".to_owned(), |effort| effort.to_string()),
             ),
+            (
+                "plan_model",
+                self.plan_model
+                    .clone()
+                    .unwrap_or_else(|| "default".to_owned()),
+            ),
             ("auto_upgrade", self.auto_upgrade.as_str().to_owned()),
             ("collapse_tool_calls", self.collapse_tool_calls.to_string()),
             ("banner", self.banner.to_string()),
@@ -1880,6 +1892,8 @@ pub struct EnvironmentOverrides {
     pub child_model: Option<String>,
     /// `RUNE_CHILD_EFFORT`, as written.
     pub child_effort: Option<String>,
+    /// `RUNE_PLAN_MODEL`: model for plan mode.
+    pub plan_model: Option<String>,
     /// Offline mode.
     pub offline: Option<bool>,
     /// Whether the web tools may reach the network.
@@ -1970,6 +1984,7 @@ impl EnvironmentOverrides {
             compaction_model: lookup("RUNE_COMPACTION_MODEL"),
             child_model: lookup("RUNE_CHILD_MODEL"),
             child_effort: lookup("RUNE_CHILD_EFFORT"),
+            plan_model: lookup("RUNE_PLAN_MODEL"),
             offline: boolean(&mut lookup, "RUNE_OFFLINE"),
             web_tools: boolean(&mut lookup, "RUNE_WEB_TOOLS"),
             network: boolean(&mut lookup, "RUNE_NETWORK"),
@@ -2181,6 +2196,7 @@ pub const USER_KEYS: &[&str] = &[
     "compaction_model",
     "child_model",
     "child_effort",
+    "plan_model",
     "cache_warming",
     "model_catalog",
     "provider_order",
@@ -2229,6 +2245,7 @@ pub const SCALAR_KEYS: &[&str] = &[
     "compaction_model",
     "child_model",
     "child_effort",
+    "plan_model",
     "cache_warming",
     "model_catalog",
     "provider_strict",
@@ -2492,6 +2509,10 @@ pub const SETTING_HELP: &[(&str, &str)] = &[
         "Model subagents run on; provider::model for another provider.",
     ),
     ("child_effort", "Reasoning effort of subagents."),
+    (
+        "plan_model",
+        "Model plan mode uses; provider::model for another provider.",
+    ),
     ("auto_upgrade", "Check for a newer release automatically."),
     (
         "collapse_tool_calls",
@@ -3480,6 +3501,10 @@ fn apply_user(settings: &mut Settings, user: &UserConfig, layer: Layer) {
         settings.child_effort = Some(effort);
         settings.sources.record("child_effort", layer);
     }
+    if let Some(model) = &user.plan_model {
+        settings.plan_model = Some(model.clone());
+        settings.sources.record("plan_model", layer);
+    }
     if let Some(warming) = user.cache_warming {
         settings.cache_warming = warming;
         settings.sources.record("cache_warming", layer);
@@ -3895,6 +3920,10 @@ fn apply_environment(settings: &mut Settings, env: &EnvironmentOverrides) {
         settings.child_model = Some(model.clone());
         settings.sources.record("child_model", layer);
     }
+    if let Some(model) = &env.plan_model {
+        settings.plan_model = Some(model.clone());
+        settings.sources.record("plan_model", layer);
+    }
     if let Some(raw) = &env.child_effort {
         if let Some(effort) = Effort::from_name(raw) {
             settings.child_effort = Some(effort);
@@ -4199,6 +4228,7 @@ pub fn to_status_json(settings: &Settings, workspace: &Utf8Path) -> serde_json::
         "compaction_model": settings.compaction_model,
         "child_model": settings.child_model,
         "child_effort": settings.child_effort,
+        "plan_model": settings.plan_model,
         "cache_warming": settings.cache_warming,
         "model_catalog": settings.model_catalog,
         "vision_model": settings.vision_model,
@@ -5066,6 +5096,34 @@ command_output_bytes = 65536
         assert!(settings.diagnostics.is_empty());
         assert!(settings.cache_warming);
         assert_eq!(settings.source_of("cache_warming"), Layer::User);
+    }
+
+    #[test]
+    fn the_model_of_plan_mode_is_the_user_s_to_choose() {
+        let dir = tempfile::tempdir().expect("dir");
+        let project = write(&dir, ".rune.toml", "plan_model = \"far::away\"\n");
+        let settings = load(Some(&project), None, &empty_env());
+        assert_eq!(settings.plan_model, None);
+        assert!(
+            settings
+                .diagnostics
+                .iter()
+                .any(|found| found.key.as_deref() == Some("plan_model")),
+            "{:?}",
+            settings.diagnostics
+        );
+
+        let user = write(&dir, "config.toml", "plan_model = \"far::large\"\n");
+        let settings = load(Some(&project), Some(&user), &empty_env());
+        assert_eq!(settings.plan_model.as_deref(), Some("far::large"));
+        assert_eq!(settings.source_of("plan_model"), Layer::User);
+
+        let env = EnvironmentOverrides::from_lookup(|key| {
+            (key == "RUNE_PLAN_MODEL").then(|| "larger".to_owned())
+        });
+        let settings = load(None, Some(&user), &env);
+        assert_eq!(settings.plan_model.as_deref(), Some("larger"));
+        assert_eq!(settings.source_of("plan_model"), Layer::Environment);
     }
 
     #[test]

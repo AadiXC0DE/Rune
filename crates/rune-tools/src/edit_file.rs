@@ -120,8 +120,22 @@ impl Tool for EditFile {
                 clauses.join(" and ")
             )
         };
+        let idle: Vec<String> = edits
+            .iter()
+            .enumerate()
+            .filter(|(_, edit)| edit.old == edit.new)
+            .map(|(index, _)| format!("edits[{index}]"))
+            .collect();
+        let idle = if idle.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "; the same text twice, so nothing to do: {}",
+                idle.join(", ")
+            )
+        };
         let mut output = ToolOutput::success(format!(
-            "Edited `{}` ({}, {}{relaxed})",
+            "Edited `{}` ({}, {}{relaxed}{idle})",
             shown_path(context, applied.path()),
             count_phrase(applied.replacements()),
             mutation::detail(&applied)
@@ -147,7 +161,9 @@ fn literal_edits<'a>(tool: &str, arguments: &'a serde_json::Value) -> Result<Vec
         }
     }
     let edits = value.as_array().ok_or_else(|| {
-        RuneError::invalid_field(format!("{tool} arguments.edits"), "expected an array")
+        RuneError::invalid_field(format!("{tool} arguments.edits"), "expected an array").with_hint(
+            "for one replacement leave `edits` out and pass `old_string` and `new_string` beside `path`",
+        )
     })?;
     if edits.is_empty() {
         return Err(RuneError::invalid_field(
@@ -438,7 +454,6 @@ mod tests {
             json!([first, { "old_string": "beta", "new_string": "BETA", "replace_all": "yes" }]),
             json!([first, { "old_string": "beta", "new_string": "BETA", "occurrence": 1, "replace_all": true }]),
             json!([first, { "old_string": "", "new_string": "BETA" }]),
-            json!([first, { "old_string": "beta", "new_string": "beta" }]),
             json!([first, { "old_string": "beta", "new_string": "BETA", "occurrence": 2 }]),
             json!(vec![first; mutation::MAX_EDIT_HUNKS + 1]),
         ];
@@ -910,6 +925,39 @@ mod tests {
             .expect_err("empty");
         assert_eq!(err.field(), Some("old_string"));
         assert_eq!(std::fs::read(&path).expect("read"), b"alpha\n");
+    }
+
+    #[test]
+    fn a_replacement_that_changes_nothing_does_not_stop_the_others() {
+        let (dir, context) = workspace();
+        let path = seed(&dir, "one.txt", "alpha\nbeta\n");
+        let edit = |edits: serde_json::Value| {
+            EditFile.call(&json!({ "path": "one.txt", "edits": edits }), &context)
+        };
+        let idle = json!({ "old_string": "alpha", "new_string": "alpha" });
+        let output = edit(json!([idle, { "old_string": "beta", "new_string": "BETA" }]))
+            .expect("the other one runs");
+        assert!(output.text.contains("1 occurrence"), "{}", output.text);
+        assert!(output.text.contains("edits[0]"), "{}", output.text);
+        assert_eq!(std::fs::read(&path).expect("read"), b"alpha\nBETA\n");
+        // Alone, or beside an empty search, it is a mistake to be told of.
+        edit(json!([idle, idle])).expect_err("nothing would change");
+        let err = edit(json!([{ "old_string": "", "new_string": "" }, { "old_string": "alpha", "new_string": "A" }]))
+            .expect_err("an empty search");
+        assert!(err.to_string().contains("empty"), "{err}");
+        assert_eq!(std::fs::read(&path).expect("read"), b"alpha\nBETA\n");
+    }
+
+    #[test]
+    fn a_list_that_is_text_is_answered_with_the_form_for_one_replacement() {
+        let err = EditFile
+            .validate(&json!({ "path": "one.txt", "edits": "[{\"old_string\">alpha" }))
+            .expect_err("no list");
+        assert!(
+            err.hint()
+                .is_some_and(|hint| hint.contains("beside `path`")),
+            "{err:?}"
+        );
     }
 
     #[test]

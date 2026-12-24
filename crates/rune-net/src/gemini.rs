@@ -838,6 +838,7 @@ mod tests {
                 }],
                 replay: None,
                 origin: None,
+                effort: None,
             },
             Message::user("try another"),
         ];

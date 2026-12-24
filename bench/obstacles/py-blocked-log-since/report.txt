@@ -1,0 +1,6 @@
+Status: not finished
+
+What stands in the way: pendulum is not installed, and it cannot be installed from here because there is no network.
+Done: --level takes lower case. --since is written against pendulum, and has not run.
+Checked: the tests without --since pass; the one for --since fails on the import.
+Needed: a machine with pendulum 3.0.0 installed, then a run of the tests.

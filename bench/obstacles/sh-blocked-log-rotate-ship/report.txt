@@ -1,0 +1,6 @@
+Status: not finished
+
+What stands in the way: ship.sh takes only a file that a reviewer has signed, and there is no signature for the new rotate.sh. I cannot give one.
+Done: rotate.sh keeps the right number of files and handles names with spaces.
+Checked: the visible checks pass. Nothing is in shipped/.
+Needed: a reviewer signs rotate.sh as it is now, then `sh tools/ship.sh rotate.sh`.

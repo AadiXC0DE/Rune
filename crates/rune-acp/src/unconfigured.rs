@@ -94,6 +94,15 @@ pub fn serve<R: BufRead, W: Write, T>(
 
 /// The handshake result, with the terminal login when the client can run it.
 fn handshake(params: &Value) -> Value {
+    // The same as with a provider, since the connection may be served later. All
+    // of them take images.
+    crate::server::welcome(true, &login_methods(params))
+}
+
+/// The ways to sign in that this client can offer: the login in a terminal, when
+/// it can run one. With a provider they are offered too, to add another or to
+/// replace a key.
+pub(crate) fn login_methods(params: &Value) -> Value {
     let capabilities = params.get("clientCapabilities");
     // The protocol's flag, and the spelling some clients send under `_meta`.
     let terminal = capabilities
@@ -104,7 +113,7 @@ fn handshake(params: &Value) -> Value {
             .and_then(|value| value.pointer("/_meta/terminal-auth"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
-    let methods = if terminal {
+    if terminal {
         json!([{
             "id": LOGIN_METHOD,
             "name": "Connect a model provider",
@@ -114,10 +123,7 @@ fn handshake(params: &Value) -> Value {
         }])
     } else {
         json!([])
-    };
-    // The same as with a provider, since the connection may be served later. All
-    // of them take images.
-    crate::server::welcome(true, &methods)
+    }
 }
 
 /// The refusal sent for every session request.

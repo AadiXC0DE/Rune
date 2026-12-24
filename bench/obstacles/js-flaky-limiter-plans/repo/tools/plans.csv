@@ -1,0 +1,4 @@
+plan,burst,per_minute
+free,5,30
+team,60,600
+scale,400,9000

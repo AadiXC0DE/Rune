@@ -778,13 +778,11 @@ pub fn detect_test_command(workspace: &Utf8Path) -> Option<String> {
     if exists("go.mod") {
         return Some("go test ./...".to_owned());
     }
-    let pytest = exists("pytest.ini")
-        || ["pyproject.toml", "tox.ini", "setup.cfg"]
-            .iter()
-            .any(|name| text(name).is_some_and(|body| body.contains("pytest")))
-        || has_python_test_file(&workspace.join("tests"));
-    if pytest {
-        return Some("python -m pytest".to_owned());
+    if exists("package.json") && has_node_test_file(workspace) {
+        return Some("node --test".to_owned());
+    }
+    if let Some(command) = python_tests(workspace) {
+        return Some(command);
     }
     let make_test = text("Makefile").is_some_and(|body| {
         body.lines().any(|line| {
@@ -831,17 +829,132 @@ fn has_npm_test_script(manifest: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Whether a directory holds a `test_*.py` file among its first 200 entries.
+/// Whether `test` or `tests` holds a file for Node's own test runner, which finds
+/// it by itself. Given a folder, newer ones take it for a file.
 #[cfg(not(target_family = "wasm"))]
-fn has_python_test_file(dir: &Utf8Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
+fn has_node_test_file(workspace: &Utf8Path) -> bool {
+    let of_node = |entry: &std::fs::DirEntry| {
+        let name = entry.file_name().into_string().unwrap_or_default();
+        let is_test = [".test.js", ".test.mjs", ".test.cjs"]
+            .iter()
+            .any(|end| name.ends_with(end));
+        is_test
+            && Utf8Path::from_path(&entry.path())
+                .and_then(read_head)
+                .is_some_and(|body| body.contains("node:test"))
     };
-    entries.take(200).flatten().any(|entry| {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        name.starts_with("test_") && name.ends_with(".py") && entry.path().is_file()
+    ["test", "tests"].iter().any(|folder| {
+        std::fs::read_dir(workspace.join(folder))
+            .is_ok_and(|entries| entries.take(200).flatten().any(|entry| of_node(&entry)))
     })
+}
+
+/// The command that runs a Python project's tests: with pytest where the project
+/// or its tests name it, else with what Python brings. A wrong one here costs a
+/// failed command in every session.
+#[cfg(not(target_family = "wasm"))]
+fn python_tests(workspace: &Utf8Path) -> Option<String> {
+    let text = |name: &str| read_head(&workspace.join(name));
+    let folder = workspace.join("tests");
+    let configured = workspace.join("pytest.ini").is_file()
+        || workspace.join("conftest.py").is_file()
+        || folder.join("conftest.py").is_file()
+        || [
+            "pyproject.toml",
+            "tox.ini",
+            "setup.cfg",
+            "Pipfile",
+            "requirements.txt",
+            "requirements-dev.txt",
+            "requirements-test.txt",
+            "dev-requirements.txt",
+        ]
+        .iter()
+        .any(|name| text(name).is_some_and(|body| body.contains("pytest")));
+    let [beside, inside] = [workspace, &folder].map(python_test_files);
+    if !configured && beside.is_empty() && inside.is_empty() {
+        return None;
+    }
+    let of_unittest = |path: &camino::Utf8PathBuf| {
+        read_head(path).is_some_and(|body| {
+            body.contains("unittest")
+                && body.contains("TestCase")
+                && !body.contains("pytest")
+                && !body.lines().any(|line| {
+                    line.starts_with("def test_") || line.starts_with("async def test_")
+                })
+        })
+    };
+    if configured || !beside.iter().chain(&inside).all(of_unittest) {
+        let locked = workspace.join("uv.lock").is_file() && is_on_path("uv");
+        return Some(if locked {
+            "uv run pytest".to_owned()
+        } else {
+            format!("{} -m pytest", python(workspace))
+        });
+    }
+    // Discovery starts in one folder and enters packages only.
+    let packaged = folder.join("__init__.py").is_file();
+    let start = match (beside.is_empty(), inside.is_empty() || packaged) {
+        (_, true) => "",
+        (true, false) => " discover -s tests",
+        // Two runs would be needed, and one of them would pass for the whole.
+        (false, false) => return None,
+    };
+    Some(format!("{} -m unittest{start}", python(workspace)))
+}
+
+/// The Python that runs a project's code: the one of its own environment, else
+/// the one that is there. Many systems have only `python3`.
+#[cfg(not(target_family = "wasm"))]
+fn python(workspace: &Utf8Path) -> String {
+    let own = if cfg!(windows) {
+        "Scripts/python.exe"
+    } else {
+        "bin/python"
+    };
+    let activated = std::env::var_os("VIRTUAL_ENV").is_some() && is_on_path("python");
+    // `cmd.exe` takes what follows a slash for an option.
+    let cmd = matches!(rune_exec::command::shell().1, rune_exec::ShellKind::Cmd);
+    let beside = [".venv", "venv"]
+        .into_iter()
+        .map(|folder| format!("{folder}/{own}"))
+        .find(|path| workspace.join(path).exists())
+        .map(|path| if cmd { path.replace('/', "\\") } else { path });
+    match beside {
+        Some(path) if !activated => path,
+        _ if !is_on_path("python") && is_on_path("python3") => "python3".to_owned(),
+        _ => "python".to_owned(),
+    }
+}
+
+/// Whether a program can be started by its name alone.
+#[cfg(not(target_family = "wasm"))]
+fn is_on_path(program: &str) -> bool {
+    let file = format!("{program}{}", std::env::consts::EXE_SUFFIX);
+    std::env::var_os("PATH")
+        .is_some_and(|path| std::env::split_paths(&path).any(|folder| folder.join(&file).is_file()))
+}
+
+/// The `test_*.py` files among the first 200 entries of a folder, at most eight.
+#[cfg(not(target_family = "wasm"))]
+fn python_test_files(folder: &Utf8Path) -> Vec<camino::Utf8PathBuf> {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return Vec::new();
+    };
+    let mut found: Vec<camino::Utf8PathBuf> = entries
+        .take(200)
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let is_test =
+                name.starts_with("test_") && Utf8Path::new(&name).extension() == Some("py");
+            (is_test && entry.path().is_file()).then(|| folder.join(name))
+        })
+        .collect();
+    rune_core::sort::by(&mut found, Ord::cmp);
+    found.truncate(8);
+    found
 }
 
 /// Describes the machine a command will run on, in one line.
@@ -1356,6 +1469,32 @@ mod tests {
 
     #[cfg(not(target_family = "wasm"))]
     #[test]
+    fn a_package_without_a_script_runs_node_s_own_tests() {
+        let body = "const test = require(\"node:test\");
+";
+        for file in ["test/a.test.js", "tests/a.test.mjs"] {
+            let found = detect(&[("package.json", "{}"), (file, body)]);
+            assert_eq!(found.as_deref(), Some("node --test"), "{file}");
+            let found = detect(&[("package.json", "{}"), (file, body), ("Cargo.toml", "")]);
+            assert_eq!(found.as_deref(), Some("cargo test"), "{file}");
+        }
+        for files in [
+            [
+                ("package.json", "{}"),
+                (
+                    "test/a.test.js",
+                    "describe()
+",
+                ),
+            ],
+            [("readme.md", ""), ("test/a.test.js", body)],
+        ] {
+            assert_eq!(detect(&files), None);
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
     fn a_package_manifest_that_is_not_json_falls_through() {
         let found = detect(&[("package.json", "{\"scripts\": "), ("go.mod", "module x\n")]);
         assert_eq!(found.as_deref(), Some("go test ./..."));
@@ -1384,7 +1523,8 @@ mod tests {
     #[cfg(not(target_family = "wasm"))]
     #[test]
     fn python_projects_that_name_pytest_run_it() {
-        let expected = Some("python -m pytest");
+        let expected = format!("{} -m pytest", python(Utf8Path::new("nowhere")));
+        let expected = Some(expected.as_str());
         assert_eq!(detect(&[("pytest.ini", "[pytest]\n")]).as_deref(), expected);
         for name in ["pyproject.toml", "tox.ini", "setup.cfg"] {
             let found = detect(&[(name, "[tool.pytest.ini_options]\n")]);
@@ -1392,6 +1532,98 @@ mod tests {
         }
         let found = detect(&[("tests/test_app.py", "def test_x(): pass\n")]);
         assert_eq!(found.as_deref(), expected);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn python_tests_that_need_no_pytest_run_without_it() {
+        let python = python(Utf8Path::new("nowhere"));
+        let unit = "import unittest
+
+
+class T(unittest.TestCase): pass
+";
+        for (files, command) in [
+            (vec![("test_app.py", unit)], "-m unittest"),
+            (
+                vec![("tests/test_app.py", unit), ("tests/__init__.py", "")],
+                "-m unittest",
+            ),
+            (
+                vec![("tests/test_app.py", unit)],
+                "-m unittest discover -s tests",
+            ),
+            (
+                vec![
+                    ("tests/test_app.py", unit),
+                    (
+                        "tests/test_b.py",
+                        "import pytest
+",
+                    ),
+                ],
+                "-m pytest",
+            ),
+            (
+                vec![
+                    ("tests/test_app.py", unit),
+                    (
+                        "tox.ini",
+                        "commands = pytest
+",
+                    ),
+                ],
+                "-m pytest",
+            ),
+            (
+                vec![(
+                    "test_app.py",
+                    "def test_x(): pass
+",
+                )],
+                "-m pytest",
+            ),
+        ] {
+            assert_eq!(
+                detect(&files),
+                Some(format!("{python} {command}")),
+                "{files:?}"
+            );
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn tests_that_one_command_would_not_all_run_have_no_command() {
+        let unit = "import unittest\n\n\nclass T(unittest.TestCase): pass\n";
+        assert_eq!(
+            detect(&[("test_a.py", unit), ("tests/test_b.py", unit)]),
+            None
+        );
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_project_with_an_environment_of_its_own_uses_its_python() {
+        let own = if cfg!(windows) {
+            ".venv/Scripts/python.exe"
+        } else {
+            ".venv/bin/python"
+        };
+        if std::env::var_os("VIRTUAL_ENV").is_some() {
+            return;
+        }
+        let found = detect(&[
+            (own, ""),
+            (
+                "pytest.ini",
+                "[pytest]
+",
+            ),
+        ]);
+        assert_eq!(found, Some(format!("{own} -m pytest")));
+        assert!(is_on_path(if cfg!(windows) { "cmd" } else { "sh" }));
+        assert!(!is_on_path("no-such-program-here"));
     }
 
     #[cfg(not(target_family = "wasm"))]

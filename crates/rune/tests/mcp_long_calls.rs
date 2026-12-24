@@ -1,5 +1,6 @@
 //! What a person sees of a call to an MCP server that takes long, and what the
-//! model is not told: in `rune ask --jsonl` and in an editor.
+//! model is not told: in `rune ask --jsonl` and in an editor. And what a server
+//! that takes no handshake is sent, from one run to the next.
 
 #![allow(clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
@@ -249,4 +250,66 @@ fn an_editor_is_shown_the_progress_of_a_call_it_allowed_and_ends_a_job() {
         "one process all along"
     );
     assert_unsaid(&provider);
+}
+
+/// A server of the protocol revision without a handshake, which writes down what
+/// it receives. It answers a call with a job.
+const STATELESS_SERVER: &str = r#"
+import json, sys
+revision, prefix = "2026-07-28", "io.modelcontextprotocol/"
+for line in sys.stdin:
+    with open(sys.argv[1], "a") as log:
+        log.write(line)
+    request = json.loads(line)
+    method, params = request["method"], request.get("params", {})
+    reply = {"jsonrpc": "2.0", "id": request["id"]}
+    job = {"taskId": "a", "status": "working", "createdAt": "2026-07-28T10:30:00Z",
+           "lastUpdatedAt": "2026-07-28T10:30:00Z", "ttlMs": None, "pollIntervalMs": 500}
+    if params.get("_meta", {}).get(prefix + "protocolVersion") != revision:
+        reply["error"] = {"code": -32022, "message": "that revision is not spoken here",
+                          "data": {"supported": [revision]}}
+    elif method == "tools/list":
+        reply["result"] = {"resultType": "complete", "ttlMs": 0, "cacheScope": "public", "tools": [
+            {"name": "build", "description": "Build", "inputSchema": {"type": "object"}}]}
+    elif method == "tools/call":
+        reply["result"] = {**job, "resultType": "task"}
+    else:
+        reply["result"] = {**job, "resultType": "complete", "status": "completed", "result": {
+            "content": [{"type": "text", "text": "the build is green"}]}}
+    print(json.dumps(reply), flush=True)
+"#;
+
+#[test]
+fn a_server_without_a_handshake_is_offered_one_in_the_first_run_only() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let root = root.path();
+    std::fs::write(root.join("config.toml"), configured(root)).expect("configuration");
+    std::fs::write(root.join("server.py"), STATELESS_SERVER).expect("server");
+    let run = |args: &[&str]| {
+        let output = rune(root, "http://127.0.0.1:9").args(args).output();
+        let output = output.expect("run rune");
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).expect("text")
+    };
+    for expected in [
+        &["initialize", "tools/list", "tools/call", "tasks/get"][..],
+        &["tools/list", "tools/call", "tasks/get"],
+    ] {
+        let shown = run(&["mcp", "call", "local", "build"]);
+        assert_eq!(shown.trim_end(), "the build is green");
+        let log = std::fs::read_to_string(root.join("received")).expect("log");
+        let methods: Vec<String> = log
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).expect("a message"))
+            .map(|message| message["method"].as_str().expect("a method").to_owned())
+            .collect();
+        assert_eq!(methods, expected);
+        std::fs::remove_file(root.join("received")).expect("log");
+    }
+    let report = run(&["mcp", "check", "local", "--json"]);
+    let report: Value = serde_json::from_str(&report).expect("a report");
+    assert_eq!(
+        report["servers"][0]["check"]["protocol_version"], "2026-07-28",
+        "{report}"
+    );
 }

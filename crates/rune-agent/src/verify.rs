@@ -372,6 +372,9 @@ pub fn check_record(index: usize, call: &CallResult) -> Option<CheckRecord> {
             if !(checks::runs_check(&command) || checks::runs_check_script(&command)) {
                 return None;
             }
+            if found_no_test(&call.output.text) {
+                return None;
+            }
             let clean = check.failed_tests.unwrap_or(0) == 0 && check.failing.is_empty();
             let mut exit_code = check.exit_code;
             match checks::status_of(&command) {
@@ -412,6 +415,20 @@ pub fn check_record(index: usize, call: &CallResult) -> Option<CheckRecord> {
         }
         _ => None,
     }
+}
+
+/// Whether the runner of Python's own tests looked and found none. Before Python
+/// 3.12 it says so and ends well, and nothing was checked.
+fn found_no_test(output: &str) -> bool {
+    let ran = |line: &str| {
+        let rest = line.trim_start().strip_prefix("Ran ")?;
+        let (count, rest) = rest.split_once(' ')?;
+        rest.starts_with("test")
+            .then(|| count.parse::<u64>().ok())
+            .flatten()
+    };
+    let mut counts = output.lines().filter_map(ran).peekable();
+    counts.peek().is_some() && counts.all(|count| count == 0)
 }
 
 /// The exit status that an `echo` printed after `before`, the last one of them.
@@ -692,6 +709,19 @@ mod tests {
         (0..calls.len())
             .filter_map(|index| stall_at(calls, index))
             .collect()
+    }
+
+    #[test]
+    fn a_run_that_found_no_test_checked_nothing() {
+        for (output, none) in [
+            ("Ran 0 tests in 0.000s\n\nOK\n", true),
+            ("Ran 1 test in 0.001s\n\nOK\n", false),
+            ("Ran 0 tests in 0.0s\nOK\nRan 12 tests in 0.1s\nOK\n", false),
+            ("Ran out of ideas\n", false),
+            ("", false),
+        ] {
+            assert_eq!(found_no_test(output), none, "{output:?}");
+        }
     }
 
     #[test]

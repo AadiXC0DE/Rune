@@ -504,6 +504,7 @@ Settings are read from the user configuration file, the project's file, the envi
 | `compaction_model` | string | default | `RUNE_COMPACTION_MODEL` | Model that summarizes a conversation too large for its own. |
 | `child_model` | string | default | `RUNE_CHILD_MODEL` | Model subagents run on; provider::model for another provider. |
 | `child_effort` | one of auto, none, minimal, low, medium, high, xhigh, max | default | `RUNE_CHILD_EFFORT` | Reasoning effort of subagents. |
+| `plan_model` | string | default | `RUNE_PLAN_MODEL` | Model plan mode uses; provider::model for another provider. |
 | `auto_upgrade` | one of notify, off, install | notify | `RUNE_AUTO_UPGRADE` | Check for a newer release automatically. |
 | `collapse_tool_calls` | boolean | true | none | Collapse groups of tool calls in the transcript. |
 | `banner` | boolean | true | none | Open a session with the version line and a tip. |

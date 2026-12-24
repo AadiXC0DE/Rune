@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use rune_core::config::Effort;
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::id::ToolCallId;
 use rune_core::secrets;
@@ -35,6 +36,11 @@ pub struct Turn {
     /// turns and for sessions saved before it was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
+    /// The effort asked for from this turn on: what the conversation began with
+    /// on the first turn that has one, a change on each later one. See
+    /// [`Message::effort`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Effort>,
 }
 
 impl Turn {
@@ -47,6 +53,7 @@ impl Turn {
             parts,
             replay: None,
             origin: None,
+            effort: None,
         }
     }
 
@@ -362,6 +369,35 @@ impl History {
         self.file_views.get(path).copied()
     }
 
+    /// Whether a command in the conversation printed all of this text, line by line,
+    /// whatever the line endings. A text of a line or two counts only when the command
+    /// names the file, `name`: any output may hold a line that another file is.
+    pub(crate) fn has_shown(&self, text: &str, name: &str) -> bool {
+        let text = text.trim_end();
+        let long = text.lines().filter(|line| !line.trim().is_empty()).count() >= TELLING_LINES;
+        let plain = text.contains('\r').then(|| text.replace("\r\n", "\n"));
+        let wanted = plain.as_deref().unwrap_or(text);
+        let mut calls = std::collections::BTreeMap::new();
+        self.turns
+            .iter()
+            .flat_map(|turn| &turn.parts)
+            .any(|part| match part {
+                ContentPart::ToolCall { id, arguments, .. } => {
+                    calls.insert(id.as_str(), arguments.as_str());
+                    false
+                }
+                ContentPart::ToolResult { id, content, .. } => {
+                    let named = || {
+                        calls
+                            .get(id.as_str())
+                            .is_some_and(|call| call.contains(name))
+                    };
+                    (long || named()) && holds_lines(content, wanted)
+                }
+                _ => false,
+            })
+    }
+
     /// Drops the record of a file, returning it.
     pub(crate) fn forget_view(&mut self, path: &camino::Utf8Path) -> Option<[u8; 32]> {
         self.file_views.remove(path)
@@ -657,6 +693,65 @@ impl History {
         }
     }
 
+    /// Notes that what is sent next is asked at `effort`, where that is not the
+    /// level the conversation is at. `level` says which one an effort stands for.
+    ///
+    /// Everything up to the last answer was sent before, so a change stands with
+    /// the message after it. While the model works through tool results there is
+    /// none, and the change waits: a model takes up another level only with new
+    /// input. Returns what a resume has to repeat, for the journal.
+    pub(crate) fn follow_effort(
+        &mut self,
+        effort: Effort,
+        level: impl Fn(Effort) -> Option<Effort>,
+    ) -> Option<crate::turn::JournalEntry> {
+        let last = self.turns.last()?;
+        let mut marks = self.turns.iter().rev().filter_map(|turn| turn.effort);
+        let current = marks.next();
+        // One not answered yet is written anew rather than twice.
+        let before = if last.effort.is_some() {
+            marks.next()
+        } else {
+            current
+        };
+        let same = |held: Option<Effort>| held.is_some_and(|held| level(held) == level(effort));
+        if same(current) || (current.is_some() && last.role != Role::User) {
+            return None;
+        }
+        let mark = match before {
+            None => Some(effort),
+            Some(_) if same(before) => None,
+            Some(_) => level(effort),
+        };
+        self.mark_effort(mark);
+        Some(crate::turn::JournalEntry::Effort {
+            at: u64::try_from(self.turns.len()).unwrap_or(u64::MAX),
+            effort: mark,
+        })
+    }
+
+    /// Writes an effort on the last turn, or on the first when no turn has one:
+    /// it then says what the conversation began with, wherever it stands.
+    fn mark_effort(&mut self, effort: Option<Effort>) {
+        let turn = if self.turns.iter().any(|turn| turn.effort.is_some()) {
+            self.turns.last_mut()
+        } else {
+            self.turns.first_mut()
+        };
+        if let Some(turn) = turn {
+            turn.effort = effort;
+        }
+    }
+
+    /// Drops the reasoning of every answer, which its provider no longer accepts.
+    pub(crate) fn forget_reasoning(&mut self) {
+        for turn in &mut self.turns {
+            turn.replay = None;
+            turn.parts
+                .retain(|part| !matches!(part, ContentPart::Reasoning { .. }));
+        }
+    }
+
     /// Returns the replay state stored on the last turn, when there is one.
     #[must_use]
     pub fn last_replay(&self) -> Option<&str> {
@@ -690,7 +785,8 @@ impl History {
     ///
     /// The system lane is returned separately rather than as a message, because
     /// every dialect places instructions in its own field. Pinned constraints
-    /// precede the turns as user content and are never replaced by a summary.
+    /// precede the turns as user content and are never replaced by a summary. The
+    /// result of a command is sent without the command, which its call has.
     pub fn to_messages(&self) -> Vec<Message> {
         let front = &self.pinned_constraints[..self
             .pinned_frozen
@@ -714,15 +810,22 @@ impl History {
             .collect(),
             replay: None,
             origin: None,
+            effort: None,
         });
+        let mut commands = std::collections::BTreeMap::new();
         let mut messages: Vec<Message> = self
             .turns
             .iter()
             .map(|turn| Message {
                 role: turn.role,
-                parts: turn.parts.clone(),
+                parts: turn
+                    .parts
+                    .iter()
+                    .map(|part| without_echo(part, &mut commands))
+                    .collect(),
                 replay: turn.replay.clone(),
                 origin: turn.origin.clone(),
+                effort: turn.effort,
             })
             .collect();
         if let Some(pinned) = pinned {
@@ -1069,7 +1172,9 @@ impl JournalQueue {
                 } => at.saturating_add(1),
                 JournalEntry::Note { at, .. }
                 | JournalEntry::Checkpoint { at, .. }
-                | JournalEntry::ResultReplaced { at, .. } => *at,
+                | JournalEntry::ResultReplaced { at, .. }
+                | JournalEntry::ReasoningDropped { at }
+                | JournalEntry::Effort { at, .. } => *at,
             };
             if ready > len {
                 break;
@@ -1092,6 +1197,8 @@ impl JournalQueue {
                 } => {
                     history.replace_result(&call_id, content);
                 }
+                JournalEntry::ReasoningDropped { .. } => history.forget_reasoning(),
+                JournalEntry::Effort { effort, .. } => history.mark_effort(effort),
             }
         }
     }
@@ -1150,9 +1257,257 @@ pub fn invalid_history(err: &RuneError) -> RuneError {
     .with_hint("this is a defect; the session log records the exact sequence")
 }
 
+/// A part as it is sent: what a command printed, without the line that repeats the
+/// command when the call before it says the same. `commands` holds the calls seen.
+fn without_echo<'a>(
+    part: &'a ContentPart,
+    commands: &mut std::collections::BTreeMap<&'a str, &'a str>,
+) -> ContentPart {
+    match part {
+        ContentPart::ToolCall {
+            id,
+            name,
+            arguments,
+            ..
+        } if name == "shell" => {
+            commands.insert(id.as_str(), arguments);
+        }
+        ContentPart::ToolResult {
+            id,
+            name,
+            content,
+            is_error,
+        } if name == "shell" => {
+            let printed = commands
+                .get(id.as_str())
+                .and_then(|arguments| serde_json::from_str::<serde_json::Value>(arguments).ok())
+                .and_then(|arguments| {
+                    let command = arguments.get("command")?.as_str()?;
+                    content
+                        .strip_prefix("$ ")?
+                        .strip_prefix(command)?
+                        .strip_prefix('\n')
+                })
+                .filter(|printed| !printed.trim().is_empty());
+            if let Some(printed) = printed {
+                return ContentPart::ToolResult {
+                    id: id.clone(),
+                    name: name.clone(),
+                    content: printed.to_owned(),
+                    is_error: *is_error,
+                };
+            }
+        }
+        _ => {}
+    }
+    part.clone()
+}
+
+/// Shortest text that says something about a file: any output may hold a word.
+const TELLING: usize = 16;
+
+/// Lines from which on a text is taken for the file it is, whatever was asked for.
+const TELLING_LINES: usize = 3;
+
+/// Whether `output` holds `wanted` as whole lines, with or without the line
+/// numbers `cat -n` puts before them.
+fn holds_lines(output: &str, wanted: &str) -> bool {
+    if wanted.len() < TELLING {
+        return false;
+    }
+    let plain = output.contains('\r').then(|| output.replace("\r\n", "\n"));
+    let output = plain.as_deref().unwrap_or(output);
+    let holds = |output: &str| {
+        output.match_indices(wanted).any(|(at, _)| {
+            let end = at.saturating_add(wanted.len());
+            let before = output.get(..at).unwrap_or_default();
+            let after = output.get(end..).unwrap_or_default();
+            (before.is_empty() || before.ends_with('\n'))
+                && (after.is_empty() || after.starts_with('\n'))
+        })
+    };
+    if holds(output) {
+        return true;
+    }
+    let mut numbered = false;
+    let lines: Vec<&str> = output
+        .lines()
+        .map(|line| {
+            let text = line
+                .split_once('\t')
+                .filter(|(number, _)| {
+                    let number = number.trim_start();
+                    !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+                })
+                .map(|(_, text)| text);
+            numbered |= text.is_some();
+            text.unwrap_or(line)
+        })
+        .collect();
+    numbered && holds(&lines.join("\n"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_command_is_sent_once_and_what_it_printed_follows() {
+        let id = |raw: &str| ToolCallId::new(raw).expect("id");
+        let call = |raw: &str, arguments: serde_json::Value| ContentPart::ToolCall {
+            id: id(raw),
+            name: "shell".to_owned(),
+            arguments: arguments.to_string(),
+        };
+        let printed = |raw: &str, content: &str| ContentPart::ToolResult {
+            id: id(raw),
+            name: "shell".to_owned(),
+            content: content.to_owned(),
+            is_error: false,
+        };
+        let run = "cat <<E\nhi\nE";
+        let mut history = History::new();
+        history.push_user("go");
+        history.push_assistant(vec![
+            call("a", serde_json::json!({"action": "run", "command": run})),
+            call(
+                "b",
+                serde_json::json!({"action": "interact", "session_id": "s"}),
+            ),
+            call(
+                "c",
+                serde_json::json!({"action": "run", "command": "echo $KEY"}),
+            ),
+        ]);
+        let results = [
+            printed("a", "$ cat <<E\nhi\nE\nhi\n[exited with status 0]\n"),
+            printed("b", "$ npm run dev\nready\n[session s running]\n"),
+            // Not the command of the call: a secret in it was masked.
+            printed("c", "$ echo [masked]\nx\n[exited with status 0]\n"),
+        ];
+        history.push_tool_results(results.to_vec());
+        let sent = history.to_messages();
+        let last = sent.last().expect("results");
+        assert_eq!(last.parts[0], printed("a", "hi\n[exited with status 0]\n"));
+        assert_eq!(last.parts[1..], results[1..]);
+        // The conversation itself keeps the line: the record of checks reads it.
+        assert_eq!(history.turns.last().expect("turn").parts, results);
+    }
+
+    #[test]
+    fn a_file_is_shown_only_by_all_of_its_lines() {
+        let file = "first line\nsecond line\nthird";
+        for (output, shown) in [
+            (
+                "$ cat a b\nfirst line\nsecond line\nthird\n[exited with status 0]\n",
+                true,
+            ),
+            ("first line\r\nsecond line\r\nthird\r\n", true),
+            ("first line\nsecond line\nthird", true),
+            ("first line\nsecond line\nthird line\n", false),
+            ("the first line\nsecond line\nthird\n", false),
+            ("second line\nthird\n", false),
+            (
+                "$ cat -n a\n     1\tfirst line\n     2\tsecond line\n     3\tthird\n",
+                true,
+            ),
+            ("     1\tfirst line\n     3\tthird\n", false),
+            ("a\tfirst line\nb\tsecond line\nc\tthird\n", false),
+        ] {
+            assert_eq!(holds_lines(output, file), shown, "{output:?}");
+        }
+        assert!(!holds_lines("a\nok\nb\n", "ok"), "too short to tell");
+    }
+
+    /// The marks of a history, by turn, starting at one.
+    fn efforts(history: &History) -> Vec<(u64, Effort)> {
+        let turns = history.turns().iter();
+        turns
+            .filter_map(|turn| turn.effort.map(|effort| (turn.seq, effort)))
+            .collect()
+    }
+
+    /// Notes `effort` as a model does whose requests without one run at `high`.
+    fn follow(history: &mut History, effort: Effort) -> Option<crate::turn::JournalEntry> {
+        history.follow_effort(effort, |effort| {
+            Some(match effort {
+                Effort::Auto => Effort::High,
+                level => level,
+            })
+        })
+    }
+
+    fn exchange(history: &mut History, effort: Effort) {
+        history.push_user("question");
+        follow(history, effort);
+        history.push_assistant(vec![ContentPart::Text {
+            text: "answer".to_owned(),
+        }]);
+    }
+
+    #[test]
+    fn a_new_effort_is_noted_once_with_the_message_it_starts_at() {
+        use Effort::{Auto, High, Low, Max};
+        let mut history = History::new();
+        exchange(&mut history, Auto);
+        // `high` is what the model does without one.
+        exchange(&mut history, High);
+        assert_eq!(efforts(&history), [(1, Auto)]);
+        exchange(&mut history, Low);
+        exchange(&mut history, Low);
+        assert_eq!(efforts(&history), [(1, Auto), (5, Low)]);
+
+        // Everything there was sent before, so a change waits for a message.
+        assert_eq!(follow(&mut history, Max), None);
+        assert_eq!(efforts(&history), [(1, Auto), (5, Low)]);
+
+        // A message nobody answered yet can still be sent at another level.
+        history.push_user("question");
+        assert!(follow(&mut history, Max).is_some());
+        assert_eq!(efforts(&history), [(1, Auto), (5, Low), (9, Max)]);
+        assert!(follow(&mut history, Auto).is_some());
+        assert_eq!(efforts(&history), [(1, Auto), (5, Low), (9, High)]);
+        assert!(follow(&mut history, Low).is_some());
+        assert_eq!(efforts(&history), [(1, Auto), (5, Low)]);
+
+        // Going back to before a change takes it back.
+        history.truncate_to(4);
+        assert_eq!(efforts(&history), [(1, Auto)]);
+        exchange(&mut history, Low);
+        history.replace_with_summary("CHECKPOINT", history.next_seq());
+        assert_eq!(efforts(&history), []);
+        history.push_user("question");
+        follow(&mut history, Low);
+        assert_eq!(efforts(&history), [(1, Low)]);
+    }
+
+    #[test]
+    fn a_first_message_that_failed_is_asked_again_at_the_new_effort() {
+        let mut history = History::new();
+        history.push_user("question");
+        follow(&mut history, Effort::High);
+        follow(&mut history, Effort::Low);
+        assert_eq!(efforts(&history), [(1, Effort::Low)]);
+    }
+
+    #[test]
+    fn the_journal_repeats_every_effort_at_its_place() {
+        use Effort::{High, Low, Max};
+        let (mut live, mut queue) = (History::new(), JournalQueue::default());
+        let mut rebuilt = History::new();
+        for asked in [&[High][..], &[Low], &[Low], &[Max, Low], &[Max, High]] {
+            live.push_user("question");
+            for effort in asked {
+                queue.entries.extend(follow(&mut live, *effort));
+            }
+            live.push_assistant(Vec::new());
+            rebuilt.push_user("question");
+            queue.apply_ready(&mut rebuilt);
+            rebuilt.push_assistant(Vec::new());
+            assert_eq!(efforts(&rebuilt), efforts(&live), "{asked:?}");
+        }
+        assert_eq!(efforts(&live), [(1, High), (3, Low), (9, High)]);
+    }
 
     #[test]
     fn the_journal_queue_applies_entries_at_their_position() {

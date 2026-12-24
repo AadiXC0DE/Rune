@@ -5,7 +5,9 @@
 //! provider come from one [`Settings`] value that describes that provider, so
 //! none of them can be another's.
 
-use rune_core::config::{Settings, parse_provider, provider_key};
+use rune_core::config::{
+    Settings, account_of, is_account, parse_provider, provider_key, split_model,
+};
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::Paths;
 use rune_net::catalog::ModelMetadata;
@@ -206,6 +208,128 @@ pub fn served(settings: &Settings, paths: &Paths) -> Result<Option<ModelMetadata
         format!("{provider} does not list a model `{model}`"),
     )
     .with_hint(format!("it lists {}", either(&names))))
+}
+
+/// A model of another provider: the settings that reach it, its name there and
+/// what that provider said about it.
+pub type There = (Settings, String, Option<ModelMetadata>);
+
+/// The other provider a model belongs to: the one it is written with, as in
+/// `anthropic@work::claude`, or the one that is known to serve it when the one in
+/// use is not. An error is the name of a provider that is not connected. `in_use`
+/// is the model the session is on.
+///
+/// Another account at the provider in use is only ever named: a model that is
+/// missing here does not change who pays.
+pub fn serving(
+    settings: &Settings,
+    paths: &Paths,
+    in_use: &str,
+    model: &str,
+) -> Option<std::result::Result<There, String>> {
+    let connections = Connections::load(paths);
+    let current = provider_key(&settings.provider);
+    let listed = |provider: &str, id: &str| {
+        connections
+            .models(provider)
+            .iter()
+            .find(|listed| listed.id == id)
+            .cloned()
+    };
+    if model == in_use || listed(&current, model).is_some() {
+        return None;
+    }
+    let mut others = connections.others(settings, paths);
+    if let (Some(provider), id) = split_model(model) {
+        let named = key(provider);
+        if named == current {
+            return None;
+        }
+        if let Some(at) = others
+            .iter()
+            .position(|other| provider_key(&other.provider) == named)
+        {
+            let target = others.swap_remove(at);
+            return Some(Ok((target, id.to_owned(), listed(&named, id))));
+        }
+        if is_account(&named) || rune_net::providers::lookup(&named).is_some() {
+            return Some(Err(named));
+        }
+    }
+    // Of several accounts at the provider it is, the one used last.
+    let used = |name: &str| {
+        connections
+            .used()
+            .iter()
+            .position(|used| used.provider == name)
+    };
+    let mut found: Option<(usize, There)> = None;
+    for target in others {
+        let name = provider_key(&target.provider);
+        let Some(entry) =
+            listed(&name, model).filter(|_| account_of(&name) != account_of(&current))
+        else {
+            continue;
+        };
+        let at = used(&name).unwrap_or(usize::MAX);
+        let better = found.as_ref().is_none_or(|(best, (known, ..))| {
+            account_of(known.provider.as_str()) == account_of(&name) && at < *best
+        });
+        if better {
+            found = Some((at, (target, model.to_owned(), Some(entry))));
+        }
+    }
+    found.map(|(_, there)| Ok(there))
+}
+
+/// A model without the provider in use, when it is written with that.
+pub fn here<'a>(settings: &Settings, model: &'a str) -> &'a str {
+    match split_model(model) {
+        (Some(provider), id) if key(provider) == provider_key(&settings.provider) => id,
+        _ => model,
+    }
+}
+
+/// The model set for plan mode.
+pub fn plan_model(settings: &Settings) -> Option<&str> {
+    settings
+        .plan_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+}
+
+/// A model to plan on: the settings of its provider when that is another one, and
+/// its name there.
+pub type ToPlan = (Option<Settings>, String);
+
+/// Where a session on `in_use` plans, when the user set a model for it. An error
+/// says why it cannot: its provider is not connected, or does not list the model.
+pub fn to_plan(
+    settings: &Settings,
+    paths: &Paths,
+    in_use: &str,
+) -> Option<std::result::Result<ToPlan, String>> {
+    let wanted = plan_model(settings)?;
+    let (there, model) = match serving(settings, paths, in_use, wanted) {
+        Some(Ok((there, model, Some(_)))) => return Some(Ok((Some(there), model))),
+        Some(Ok((there, model, None))) => (Some(there), model),
+        Some(Err(named)) => {
+            return Some(Err(format!(
+                "{named} is not connected; run `rune connect {named}`"
+            )));
+        }
+        None => (None, here(settings, wanted).to_owned()),
+    };
+    if there.is_none() && model == in_use {
+        return Some(Ok((None, model)));
+    }
+    let mut asked = there.clone().unwrap_or_else(|| settings.clone());
+    asked.model.clone_from(&model);
+    Some(match served(&asked, paths) {
+        Ok(_) => Ok((there, model)),
+        Err(error) => Err(error.message().to_owned()),
+    })
 }
 
 /// The settings key of a provider as a person wrote its name.

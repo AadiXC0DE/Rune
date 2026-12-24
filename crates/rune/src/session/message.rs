@@ -50,6 +50,17 @@ impl Conversation<'_> {
         keys: &mut Keys<'_>,
     ) -> Result<Step> {
         let (host, config, recorder) = (self.host, self.config, self.recorder);
+        // A command's own model is for this message alone, and one of the provider
+        // the session is on.
+        let of_command = lock_value(&host.pending_model).clone();
+        if of_command.is_some() && host.planning.load(std::sync::atomic::Ordering::Relaxed) {
+            self.drop_model_of_command(sink)?;
+        } else if let Some(mut to) =
+            self.model_for_mode(keys.reader.is_active() || keys.lines.is_some(), sink)?
+        {
+            to.with_command_model(of_command);
+            return Ok(Step::MoveFirst { to, text });
+        }
         // Enter on an empty draft after a resume continues the turn
         // that stopped; any message sent instead withdraws the offer.
         let offered = lock_value(&host.continue_offer).take();

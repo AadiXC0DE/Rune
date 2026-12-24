@@ -240,6 +240,10 @@ pub(crate) fn objective_update(objective: &str) -> String {
 /// Appended to the prompt of a run nobody can answer.
 pub const RUN_CONTEXT: &str = "<run_context>This is a non-interactive run. Nobody can answer questions or approve actions. When a choice is yours to make, choose and continue. When it is truly the user's, pick the most reasonable option, say which and why, and continue. End with what changed, how it was checked, and what remains.</run_context>";
 
+/// The note under measurement (`blocked_note=on`): a choice is to be made, and an obstacle that
+/// stays one is to be reported.
+pub const BLOCKED_RUN_CONTEXT: &str = "<run_context>This is a non-interactive run. Nobody can answer questions or approve actions. A choice is no reason to stop: pick the most reasonable option, say which and why, and continue. An obstacle is something the work needs and you cannot supply, such as access, a credential, a program or a network. Try the usual ways, a second attempt included. If it stays, do what can be done without it and end there. Do not guess secrets, fake results or get around a check. End with what changed, how it was checked, and what remains; if the work is not finished, say so first, with what blocks it and what is needed.</run_context>";
+
 /// The same note for a read-only review, which changes nothing.
 pub const REVIEW_RUN_CONTEXT: &str = "<run_context>This is a non-interactive run. Nobody can answer questions or approve actions. When a choice is yours to make, choose and continue. When it is truly the user's, pick the most reasonable option, say which and why, and continue. End with what you found, how it was checked, and what remains.</run_context>";
 
@@ -247,9 +251,11 @@ pub const REVIEW_RUN_CONTEXT: &str = "<run_context>This is a non-interactive run
 ///
 /// The note is in the user turn rather than the system prompt so the system
 /// prompt stays the same as an interactive session's, cache prefix included.
-const fn run_note(read_only: bool) -> &'static str {
+const fn run_note(read_only: bool, blocked: bool) -> &'static str {
     if read_only {
         REVIEW_RUN_CONTEXT
+    } else if blocked {
+        BLOCKED_RUN_CONTEXT
     } else {
         RUN_CONTEXT
     }
@@ -2825,7 +2831,7 @@ pub fn run(
             settings
                 .experiments
                 .run_note
-                .then(|| run_note(options.read_only).to_owned()),
+                .then(|| run_note(options.read_only, settings.experiments.blocked_note).to_owned()),
         );
         notes.extend(options.output_schema.as_ref().map(schema_note));
     }

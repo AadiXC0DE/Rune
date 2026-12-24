@@ -179,6 +179,14 @@ pub enum SessionEvent {
         /// The result's new content.
         content: String,
     },
+    /// Requests ask for another effort from here on, noted at its place in the
+    /// conversation so that every later request can repeat it there.
+    EffortSet {
+        /// Turns the history held at the request.
+        at: u64,
+        /// The effort noted, or none to take back the one of the last turn.
+        effort: Option<Effort>,
+    },
     /// A provider reported token usage.
     UsageRecorded {
         /// Input tokens.
@@ -343,6 +351,7 @@ impl SessionEvent {
             Self::HarnessNote { .. } => "harness_note",
             Self::Checkpoint { .. } => "checkpoint",
             Self::ResultReplaced { .. } => "result_replaced",
+            Self::EffortSet { .. } => "effort_set",
             Self::UsageRecorded { .. } => "usage_recorded",
             Self::TitleSet { .. } => "title_set",
             Self::ObjectiveSet { .. } => "objective_set",
@@ -982,6 +991,10 @@ mod tests {
                 at: 6,
                 call_id: "call_1".to_owned(),
                 content: "receipt".to_owned(),
+            },
+            SessionEvent::EffortSet {
+                at: 6,
+                effort: Some(Effort::Low),
             },
             SessionEvent::UsageRecorded {
                 input_tokens: 10,

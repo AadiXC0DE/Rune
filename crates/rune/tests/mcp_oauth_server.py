@@ -76,6 +76,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if url.path == "/register":
             request = json.loads(data)
             assert request["token_endpoint_auth_method"] == "none", request
+            assert request["application_type"] == "native", request
             assert request["grant_types"] == ["authorization_code", "refresh_token"], request
             STATE["registrations"] += 1
             return self.json({"client_id": "registered-client"}, 201)

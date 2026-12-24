@@ -260,13 +260,14 @@ impl Conversation<'_> {
                 return Ok(Step::UseModel { model, keep: true });
             }
             Handled::SetModel(model) => {
-                let model = model_picker::without_provider(config, &model).to_owned();
+                let model = crate::other_provider::here(&config.settings, &model).to_owned();
                 // Named inline, so no listing describes it; a window no
                 // other source states leaves the one in force.
                 let resolved =
                     crate::model_limits::resolve(&config.settings, &config.paths, &model, None);
                 host.set_model(&model, resolved.context_window, resolved.max_output);
                 lock_value(&host.model_vision).take();
+                host.chose_model();
                 note(format!("model set to {}", host.model_name()));
             }
             Handled::Effort(requested) => note(set_effort(host, requested.as_deref())),
@@ -538,7 +539,12 @@ pub(super) fn turn_command(
                 let reply = set_effort(host, requested.as_deref());
                 Some(
                     if requested.is_some() && reply.starts_with("effort set to") {
-                        format!("{reply}; applies from the next request")
+                        let from = if host.effort_starts_with_a_message() {
+                            "your next message"
+                        } else {
+                            "the next request"
+                        };
+                        format!("{reply}; applies from {from}")
                     } else {
                         reply
                     },
@@ -752,6 +758,11 @@ pub(super) enum Step {
     /// Go on with this model, named without the list, and start the next session
     /// on it too when it is to be kept.
     UseModel { model: String, keep: bool },
+    /// Go on with another connection and send this message there.
+    MoveFirst {
+        to: Box<super::reconnect::Destination>,
+        text: String,
+    },
     /// Put back files: undo, undo despite outside changes, or redo.
     Restore(RestoreAsk),
 }

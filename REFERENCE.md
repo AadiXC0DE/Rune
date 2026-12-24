@@ -5,7 +5,7 @@ The complete description of Rune's commands, configuration and behaviour. The
 every command and flag.
 
 The published x86_64 Linux binary (`x86_64-unknown-linux-musl`), static and
-stripped, measured 7.79 MiB. Every published binary is held to an 8 MiB ceiling.
+stripped, measured 7.84 MiB. Every published binary is held to an 8 MiB ceiling.
 The build also enforces startup work budgets based on baseline-subtracted
 minimum-of-31 measurements, and a 6 KiB ceiling on the assembled per-turn prompt.
 
@@ -720,7 +720,8 @@ appear as notices (warnings on standard error in `rune ask`), between turns when
 server fails later; a required server
 failure prevents the session or run from starting.
 Startup and calls use the configured MCP timeouts. Escape or Ctrl-C stops a pending
-call, and the server is told so (`notifications/cancelled`): a stdio server is then ended,
+call, and the server is told so (`notifications/cancelled`, or over HTTP with revision
+2026-07-28 by closing the connection): a stdio server is then ended,
 so that nothing goes on, and starts again with the next call, and a remote one is no
 longer waited for. Exiting the session terminates its server
 process groups with a bounded termination grace. HTTP servers are skipped with
@@ -746,8 +747,28 @@ bounds the whole call, because a broken server can report for ever. An operation
 longer than that limit still holds. Both are entries under `[limits]`. A call that is given
 up is cancelled at the server too.
 
-A tool whose server runs it as a job, a *task* of protocol revision 2025-11-25, is asked
-for as one. Rune looks at the job after a second at most, then at the interval the server
+Rune speaks the protocol revisions 2024-11-05 to 2025-11-25, which begin with a handshake,
+and 2026-07-28, which has none. You configure nothing for that. A server is offered a
+handshake first, so one of the older kind starts as it always did. One that refuses it is
+asked whether it speaks 2026-07-28, which is remembered; its next start takes a single
+request, and if it has changed by then it is offered a handshake again. `rune mcp check`
+shows the revision that is spoken. A server that speaks both kinds is used through the
+handshake. With 2026-07-28:
+
+- Every request names the revision, Rune and its version, and what Rune can do. Over HTTP
+  the headers `Mcp-Method` and `Mcp-Name` repeat a part of it, and so do `Mcp-Param-...`
+  headers for the arguments a tool marks with `x-mcp-header`. A tool that marks them in a
+  way the protocol does not allow is left out, with a warning.
+- A server that asks for something before it runs a call is answered when it wants to know
+  the folder it works in, which only a stdio server is told, and at most eight times for one
+  call. A form to fill in or a question to the model cannot be answered: the call fails and
+  says what was asked for.
+- The tools are listed when a server is connected. Rune does not subscribe to changes of the
+  list, because the tools offered do not change while a session runs.
+
+A tool whose server runs it as a job is followed until the job ends. In revision 2025-11-25
+such a job is a *task* that Rune asks for, in 2026-07-28 the server decides for each call (the
+extension `io.modelcontextprotocol/tasks`). Rune looks at the job after a second at most, then at the interval the server
 asks for, but no more often than twice a second and no less than once a minute, shows what
 the server says of it, and returns the job's result as the result of the call, within
 `mcp_call_limit_ms`. Other calls to the same server run in between. Escape, or the limit,
@@ -757,9 +778,8 @@ ended itself. When a stdio server stops, or a remote one does not answer for
 is lost; it is not started again. A job that needs an answer Rune cannot give, such as a
 form to fill in, is ended and said to. A job belongs to the call that started it: when Rune
 itself is killed the job is left to the server, which drops it after `mcp_call_limit_ms` at
-the latest if it honors that, and a session opened again does not take it up. The model is
-told there that the call was interrupted. The extension that has replaced these jobs in
-revision 2026-07-28 is not supported, as that revision is not.
+the latest if it honors that (in 2026-07-28 the server alone sets that time), and a session opened again does not take it up. The model is
+told there that the call was interrupted.
 
 A line a stdio server prints on its standard output that is not a protocol
 message, such as a start banner or a log line, is skipped; `/mcp` and
@@ -769,7 +789,8 @@ A server that stops during a session is reconnected by the next call. A stdio
 server that has exited is started again before the call is sent, and a call
 that never reached the server (an HTTP connection that was refused, or a 404
 for a session the server no longer holds) is sent again on a new session, which
-lists the tools afresh. A call the server did receive is never sent twice, so a
+lists the tools afresh. So is a call that a server refuses unread, because its headers or
+its revision are out of date. A call the server did receive is never sent twice, so a
 tool cannot run twice: if the server dropped it, that call fails and the next
 one reconnects. `mcp_restart_limit` bounds reconnects in a row, and a call that
 succeeds restores it. A server's tools stay offered while it is down. A server
@@ -784,6 +805,7 @@ never enter the name or the file. A session offers the cached tools until the
 server has answered, and its own listing then replaces the cached one for later
 sessions. When the server does not answer within its startup timeout, a notice says
 so, the cached tools stay offered, and the first call tries it again.
+An empty file `<digest>.stateless` beside the listing says that the server takes no handshake.
 `rune mcp call` refreshes the cache too, while `rune mcp list` and `rune mcp check` neither read nor write it. Removing the directory clears it.
 
 Native Rust hosts can validate OAuth discovery responses with
@@ -804,7 +826,9 @@ generates state and an S256 PKCE challenge using OS entropy. Open its
 `authorization_url()` in the browser, then call `complete(&token_store)` with
 an `OAuthTokenStore::new(private_directory)` outside project and session files.
 The client must already be registered for a loopback redirect with a variable
-port. Completion checks the callback target and state, exchanges the code using
+port. Completion checks the callback target and state, and that a callback which names its
+authorization server (`iss`) names the one that was asked; one that names none is refused
+when the server's metadata says that it always does. It then exchanges the code using
 the original verifier without following redirects, and stores bounded tokens
 atomically in mode 0600 files inside a mode 0700 directory on Unix. Files are
 bound to the resource, issuer, and client; widened permissions and links are
@@ -1651,9 +1675,9 @@ The reminder costs one model step and no other request; set
 reminder followed by what the check showed. A turn that removed or changed lines
 of existing tests is asked once, by name, to put them back unless the task asked
 for it. A turn
-whose last check ran only part of the suite (it named tests, files or a package,
-or used a filter such as `-k`, `--test` or `-run`) is asked once to run the whole
-suite or say which tests it did not run. JSON reports `verification` as
+whose last check passed but ran only part of the suite (it named tests, files or a
+package, or used a filter such as `-k`, `--test` or `-run`) is not sent back; the line
+under the answer says so. JSON reports `verification` as
 `verified` (a whole-suite check passed after the last change), `partial` (only
 a filtered check did), `checked` (another command succeeded), `failed`,
 `unverified`, `unknown` when a command may have changed files that were not
@@ -2068,11 +2092,37 @@ row: only reads and plan updates run, and every write, edit, rename or command
 is refused at the session layer whatever the permission mode or a remembered
 approval says. Each prompt sent in plan mode tells the model it is planning.
 `/plan <task>` enters plan mode and places the task in the composer to send;
-`/plan off` leaves it so the plan can be carried out. `/effort` shows the
+`/plan off` leaves it so the plan can be carried out.
+
+With `plan_model` set, what you send in plan mode goes to that model and everything
+after it to the one you were on:
+
+```toml
+plan_model = "anthropic::claude-opus-5-5"   # or "claude-opus-5-5", on anthropic itself
+```
+
+It stays one conversation, which each model reads in full, and Rune says when it
+changes over. The model changes when you send a message, so stepping past plan mode
+with Shift-Tab costs nothing. A provider caches for each model apart, so the first
+message after a change pays for what that model has not read or no longer has cached. A
+model you choose with `/model`, while planning or after it, stays. A question with `/btw`
+goes to the model that had the last message. If the model cannot be used, or its provider
+does not list it, Rune says why and the message goes to the one in use. A provider's name
+means your first account there; `anthropic@work::...` names another. The setting
+is yours to make, in your own file or as `RUNE_PLAN_MODEL`, not a project's. It holds
+in editors too, where the model shown changes with it.
+
+`/effort` shows the
 reasoning effort in force and the levels the model accepts, and
 `/effort <level>` sets it for the requests that follow. A level the model does not
 take becomes the nearest one above it that it does, or else the nearest below, and
-Rune says so once; `rune ask` says it on standard error. `/permissions` shows
+Rune says so once; `rune ask` says it on standard error. At Anthropic's own address, Opus 5,
+5.5 and 5.6, Sonnet 5.5 and 5.6, Haiku 5.5, and Fable and Mythos 5.1 and 5.2 take the new
+level inside the conversation, from your next message on, and what is cached of the
+conversation stays in use. With another Claude model, or when thinking is turned off or on,
+the next request pays for the whole conversation again, and `/effort` says so. For a gateway
+that passes the `anthropic-beta` header on, `effort_in_messages = true` under
+`[providers.<name>.compat]` does the same, and `false` goes back to the old way. `/permissions` shows
 the permission mode, the session's remembered approvals and the configured rules
 with where each came from, and `/permissions ask|auto|full-access` switches it
 for the calls that follow, rebuilding the rules as if the session had started in
@@ -2600,6 +2650,7 @@ described nowhere else here:
 | `provider_strict` | `false`, `true` | use only those in `provider_order` |
 | `compaction_model` | the session's model | the model that summarizes a conversation too large for its own |
 | `child_model`, `child_effort` | the session's | the model and effort of [subagents](#children-on-another-model); `provider::model` names one of another provider |
+| `plan_model` | the session's | the model of [plan mode](#objectives-plans-and-approvals); `provider::model` names one of another provider |
 | `checkpoints` | `true`, `false` | record the project at each turn of a session, so that `/undo` covers commands too |
 | `cache_warming` | `false`, `true` | keep a Claude model's prompt cache alive while a session is idle; costs a small request every 4.5 minutes, for up to 27 minutes |
 | `model_catalog` | `true`, `false` | download the published prices and context windows when they are missing or a day old |
@@ -3422,6 +3473,7 @@ handshake offers a login that an editor runs in a terminal (`rune acp
 --login`, which chooses a provider, saves its key and exits), and session
 requests are refused as needing authentication until then. The first session request
 after the login is served on the same connection, so the editor can go on or reconnect.
+With a provider the login is offered as well, to add another one or replace a key.
 
 ### T3 Code, Paseo and Zed
 

@@ -11,7 +11,7 @@
 use std::fmt::Write as _;
 use std::sync::{Arc, mpsc};
 
-use rune_core::config::{Effort, Settings, account_of, is_account, provider_key, split_model};
+use rune_core::config::{Effort, Settings, provider_key};
 use rune_core::error::Result;
 use rune_core::paths::Paths;
 use rune_net::catalog::ModelMetadata;
@@ -30,6 +30,7 @@ use super::text::styled;
 use super::viewer::view_transcript;
 use super::{SessionHost, Standing, lock_value};
 use crate::connections::{Connections, Used};
+use crate::other_provider::{self, There};
 use crate::provider_setup::{self, CompatSource};
 
 /// How often the answers of the providers are looked at while some are due.
@@ -783,6 +784,7 @@ fn use_here(
     *lock_value(&host.model_vision) = known_vision(entry);
     let resolved = crate::model_limits::resolve(&config.settings, &config.paths, chosen, entry);
     host.set_model(chosen, resolved.context_window, resolved.max_output);
+    host.chose_model();
     // Written after the change takes effect, so a failed write cannot leave the
     // session on a model the file does not name.
     let selection = provider_setup::Selection {
@@ -837,96 +839,50 @@ fn go_elsewhere(
     After::Move(to)
 }
 
-/// A model of another provider, with what that one said about it.
-type There = (Settings, String, Option<ModelMetadata>);
-
-/// The other provider a model belongs to: the one it is written with, as in
-/// `anthropic@work::claude`, or the one that is known to serve it when the one in
-/// use is not. An error says why the one it is written with cannot be used.
-///
-/// Another account at the provider in use is only ever named: a model that is
-/// missing here does not change who pays.
+/// The other provider a model belongs to, for a session on another one now.
 fn elsewhere(
     host: &SessionHost,
     config: &Standing,
     model: &str,
 ) -> Option<std::result::Result<There, String>> {
-    let connections = Connections::load(&config.paths);
-    let current = provider_key(&config.settings.provider);
-    let serves = |settings: &Settings| {
-        connections
-            .models(&provider_key(&settings.provider))
-            .iter()
-            .find(|listed| listed.id == model)
-            .cloned()
-    };
-    if model == host.model_name() || serves(&config.settings).is_some() {
-        return None;
-    }
-    let mut others = connections.others(&config.settings, &config.paths);
-    if let (Some(provider), id) = split_model(model) {
-        let named = crate::other_provider::key(provider);
-        if named == current {
-            return None;
-        }
-        if let Some(at) = others
-            .iter()
-            .position(|other| provider_key(&other.provider) == named)
-        {
-            let target = others.swap_remove(at);
-            let entry = connections
-                .models(&named)
-                .iter()
-                .find(|listed| listed.id == id)
-                .cloned();
-            return Some(Ok((target, id.to_owned(), entry)));
-        }
-        if is_account(&named) || rune_net::providers::lookup(&named).is_some() {
-            return Some(Err(format!(
-                "{named} is not connected; /connect {named} does that"
-            )));
-        }
-    }
-    // Of several accounts at the provider it is, the one used last.
-    let used = |name: &str| {
-        connections
-            .used()
-            .iter()
-            .position(|used| used.provider == name)
-    };
-    let mut found: Option<(usize, There)> = None;
-    for target in others {
-        let name = provider_key(&target.provider);
-        let Some(entry) = serves(&target).filter(|_| account_of(&name) != account_of(&current))
-        else {
-            continue;
-        };
-        let at = used(&name).unwrap_or(usize::MAX);
-        let better = found.as_ref().is_none_or(|(best, (known, ..))| {
-            account_of(known.provider.as_str()) == account_of(&name) && at < *best
-        });
-        if better {
-            found = Some((at, (target, model.to_owned(), Some(entry))));
-        }
-    }
-    found.map(|(_, there)| Ok(there))
-}
-
-/// A model without the provider in use, when it is written with that.
-pub(super) fn without_provider<'a>(config: &Standing, model: &'a str) -> &'a str {
-    match split_model(model) {
-        (Some(provider), id)
-            if crate::other_provider::key(provider) == provider_key(&config.settings.provider) =>
-        {
-            id
-        }
-        _ => model,
-    }
+    let there =
+        other_provider::serving(&config.settings, &config.paths, &host.model_name(), model)?;
+    Some(there.map_err(|named| format!("{named} is not connected; /connect {named} does that")))
 }
 
 /// Whether a model named without the list belongs to another provider.
 pub(super) fn is_elsewhere(host: &SessionHost, config: &Standing, model: &str) -> bool {
     elsewhere(host, config, model).is_some()
+}
+
+/// The way to a model of another provider, named without the list, or `None`
+/// for one of the provider in use. Nothing is said or saved.
+pub(super) fn way_to(host: &SessionHost, config: &Standing, model: &str) -> Option<After> {
+    let (target, id, mut entry) = match elsewhere(host, config, model)? {
+        Ok(there) => there,
+        Err(why) => return Some(After::Stay(vec![why])),
+    };
+    if let Some(entry) = &mut entry {
+        provider_setup::enrich_from_cache(&target, &config.paths, std::slice::from_mut(entry));
+    }
+    let selection = crate::connect_flow::selection(&target, Some(id));
+    Some(move_to(
+        host,
+        config,
+        &selection,
+        entry.as_ref(),
+        None,
+        Vec::new(),
+    ))
+}
+
+/// A model as a connected provider listed it last.
+pub(super) fn listed(config: &Standing, provider: &str, model: &str) -> Option<ModelMetadata> {
+    Connections::load(&config.paths)
+        .models(provider)
+        .iter()
+        .find(|entry| entry.id == model)
+        .cloned()
 }
 
 /// Moves to the connected provider that serves a model named without the list.

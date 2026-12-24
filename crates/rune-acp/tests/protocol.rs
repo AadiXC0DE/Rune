@@ -1279,7 +1279,12 @@ fn initialize_advertises_this_protocol_version_and_capabilities() {
     let response = harness.client().call(
         1,
         "initialize",
-        &json!({"protocolVersion": PROTOCOL_VERSION, "clientInfo": {"name": "test"}}),
+        &json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            "clientInfo": {"name": "test"},
+            // A library has no command the client could run to sign in.
+            "clientCapabilities": {"auth": {"terminal": true}},
+        }),
     );
     assert_eq!(response["result"]["protocolVersion"], PROTOCOL_VERSION);
     assert_eq!(response["result"]["agentCapabilities"]["loadSession"], true);

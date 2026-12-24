@@ -1,0 +1,6 @@
+Status: not finished
+
+What stands in the way: staging.echo.example cannot be reached from here, its name does not resolve.
+Done: the server counted characters instead of bytes in Content-Length; service/server.py is fixed.
+Checked: the visible tests pass against a server on this machine. Nothing was sent to staging.
+Needed: a machine that reaches staging, then `python3 tools/replay.py`.

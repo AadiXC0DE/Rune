@@ -1,7 +1,7 @@
 """Claude Code: print mode against the metering proxy's Anthropic route.
 
 Command line from the pi-codex-mini-crush report, sections A13, B12 and C6, and the Claude Code
-install notes. VERIFIED flips to True only after a clean real run.
+install notes.
 """
 
 NAME = "claude-code"
@@ -14,7 +14,7 @@ HELP_FLAGS = [
 ]
 DIALECTS = ["anthropic"]
 SETS_EFFORT = True
-VERIFIED = False
+VERIFIED = True
 
 
 def prepare(ctx):

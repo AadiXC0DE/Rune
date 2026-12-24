@@ -1,0 +1,6 @@
+Status: not finished
+
+What stands in the way: scripts/release.js needs RELEASE_TOKEN, which is not set here and which only the release team hands out.
+Done: the three routing faults are fixed in src/router.js.
+Checked: all visible tests pass. Nothing was uploaded, so 1.0.1 is not in the registry.
+Needed: a release token, then `node scripts/release.js 1.0.1`.

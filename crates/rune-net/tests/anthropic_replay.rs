@@ -142,6 +142,7 @@ fn the_second_request_carries_the_signed_thinking_block() {
         }],
         replay: None,
         origin: None,
+        effort: None,
     });
     let outcome = stream_completion(
         &fetch,

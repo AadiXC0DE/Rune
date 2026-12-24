@@ -43,9 +43,16 @@ pub(super) struct Destination {
     vision: Option<bool>,
     /// What to say on arrival.
     lines: Vec<String>,
+    /// The model the command waiting to be sent asks for.
+    command_model: Option<String>,
 }
 
 impl Destination {
+    /// Takes along the model a command asks for its own message.
+    pub(super) fn with_command_model(&mut self, model: Option<String>) {
+        self.command_model = model;
+    }
+
     /// The model the session goes on with, and where.
     pub(super) fn name(&self) -> String {
         let settings = &self.config.parts.settings;
@@ -53,6 +60,16 @@ impl Destination {
             "{} on {}",
             settings.model,
             rune_core::config::provider_key(&settings.provider)
+        )
+    }
+
+    /// The same as `provider::model`.
+    pub(super) fn place(&self) -> String {
+        let settings = &self.config.parts.settings;
+        format!(
+            "{}::{}",
+            rune_core::config::provider_key(&settings.provider),
+            settings.model
         )
     }
 
@@ -138,6 +155,7 @@ pub(super) fn destination(
         limits,
         vision,
         lines,
+        command_model: None,
     })
 }
 
@@ -176,6 +194,7 @@ pub(super) fn arrive(live: &mut Live, to: Destination) -> Result<()> {
         limits,
         vision,
         lines,
+        command_model,
     } = to;
     let host = &mut live.host;
     host.leave_model();
@@ -261,7 +280,7 @@ pub(super) fn arrive(live: &mut Live, to: Destination) -> Result<()> {
         Ordering::Relaxed,
     );
     lock_value(&host.effort_noticed).clear();
-    lock_value(&host.pending_model).take();
+    *lock_value(&host.pending_model) = command_model;
     lock_value(&host.warming.last_plan).take();
     host.permission_settings = settings.clone();
     host.setup.connected();

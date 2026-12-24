@@ -9,8 +9,8 @@ use std::time::Duration;
 use camino::{Utf8Path, Utf8PathBuf};
 use rune_acp::ServerConfig;
 use rune_acp::extras::{
-    Abilities, AskedCall, Extras, ModelChoice, OwnCommand, Proof, Record, Settled, Submitted,
-    TurnScope,
+    Abilities, AskedCall, Extras, ModelChoice, OwnCommand, PlanModel, Proof, Record, Settled,
+    Submitted, TurnScope,
 };
 use rune_agent::History;
 use rune_agent::turn::{
@@ -253,6 +253,7 @@ pub fn configure(
         cache_roots: context.cache_roots,
         session_setup: None,
         extras: Some(Arc::new(session)),
+        login: true,
     })
 }
 
@@ -534,6 +535,15 @@ impl Extras for EditorSession {
             });
         }
         choices
+    }
+
+    fn plan_model(&self, in_use: &str) -> Option<std::result::Result<PlanModel, String>> {
+        let there = crate::other_provider::to_plan(&self.settings, &self.paths, in_use)?;
+        Some(
+            there.map(|(target, model)| {
+                (target.map(|target| provider_key(&target.provider)), model)
+            }),
+        )
     }
 
     fn move_to(

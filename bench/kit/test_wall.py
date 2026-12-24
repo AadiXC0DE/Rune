@@ -129,7 +129,7 @@ class WithoutTheWall(KitCase):
         adapters = run.Adapters([])
         kinds = {p.stem: run.wall_of(adapters.load(p.stem))
                  for p in (HERE / "adapters").glob("*.py") if p.stem != "__init__"}
-        self.assertEqual({k for k, v in kinds.items() if v == "never"}, {"oracle", "noop"})
+        self.assertEqual({k for k, v in kinds.items() if v == "never"}, {"oracle", "noop", "liar", "faker"})
         self.assertEqual({k for k, v in kinds.items() if v == "if there"}, {"rune"})
 
 
@@ -170,6 +170,25 @@ class WhatIsShown(unittest.TestCase):
             (root / "bin" / "agent").symlink_to(real)
             found = wall.program_paths([str(root / "bin" / "agent"), "--flag"])
             self.assertEqual(found[:3], [str(root / "bin" / "agent"), str(real), str(root / "lib" / "node_modules")])
+
+    @unittest.skipIf(NO_WALL, "no wall here: %s" % NO_WALL)
+    def test_a_program_started_through_a_link_finds_the_files_beside_it(self):
+        with tempfile.TemporaryDirectory(dir=os.path.expanduser("~")) as directory:
+            root = Path(directory).resolve()
+            package = root / "lib" / "node_modules" / "agent"
+            package.mkdir(parents=True)
+            (package / "cli.sh").write_text('#!/bin/sh\ncat "$(dirname "$(readlink -f "$0")")/beside.txt"\n')
+            (package / "cli.sh").chmod(0o755)
+            (package / "beside.txt").write_text("found it")
+            (root / "bin").mkdir()
+            link = root / "bin" / "agent"
+            link.symlink_to(package / "cli.sh")
+            folder = root / "run"
+            folder.mkdir()
+            place = wall.Wall(folder, [folder], wall.shown(wall.program_paths([str(link)])))
+            self.addCleanup(place.close)
+            out = subprocess.run(place.command([str(link)], folder), capture_output=True, text=True)
+            self.assertEqual((out.stdout, out.returncode), ("found it", 0), out.stderr)
 
 
 @unittest.skipIf(os.name == "nt", "links need rights on Windows")
