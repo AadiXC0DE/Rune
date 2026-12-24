@@ -878,7 +878,8 @@ mod tests {
             format!("rm '{}'", name("x/../others.py")),
             format!("rm {}", name("*.py")),
         ] {
-            assert!(outside(&line), "{line}: {}", standing(&line, &work, &rules));
+            let found = standing(&line, &work, &rules);
+            assert!(found.starts_with("open: "), "{line}: {found}");
         }
         // Older than the time we wrote it, so it is another file by now.
         let old = SystemTime::now() - Duration::from_secs(3_600);
