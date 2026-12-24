@@ -110,9 +110,11 @@ impl SessionHost {
             .then(|| rune_core::config::provider_key(provider));
         lock_value(&self.costs.totals).record(
             crate::helper_usage::label(kind),
-            elsewhere.as_deref(),
-            provider.as_str(),
-            model,
+            &Served {
+                provider: provider.as_str(),
+                elsewhere: elsewhere.as_deref(),
+                model,
+            },
             usage,
             cost,
             requests,
@@ -395,6 +397,15 @@ impl ModelTotals {
     }
 }
 
+/// What served a request.
+#[derive(Clone, Copy)]
+struct Served<'a> {
+    provider: &'a str,
+    /// Its name in the row of the model, when it is not the provider in use.
+    elsewhere: Option<&'a str>,
+    model: &'a str,
+}
+
 impl Totals {
     /// Restores persisted counts without dropping usage covered by compaction.
     pub(super) fn from_saved(state: &rune_session::store::SessionState) -> Self {
@@ -495,16 +506,17 @@ impl Totals {
     fn record(
         &mut self,
         label: Option<&'static str>,
-        elsewhere: Option<&str>,
-        provider: &str,
-        model: &str,
+        at: &Served<'_>,
         usage: &rune_net::stream::Usage,
         cost: Option<u64>,
         requests: u64,
     ) {
+        let Served {
+            provider, model, ..
+        } = *at;
         match label {
             Some(label) => self.helper_models.entry(format!("{model} ({label})")),
-            None => self.by_model.entry(match elsewhere {
+            None => self.by_model.entry(match at.elsewhere {
                 Some(provider) => format!("{model} on {provider}"),
                 None => model.to_owned(),
             }),
@@ -537,6 +549,14 @@ mod tests {
     use rune_core::paths::Paths;
 
     use super::*;
+
+    fn at<'a>(elsewhere: Option<&'a str>, provider: &'a str, model: &'a str) -> Served<'a> {
+        Served {
+            provider,
+            elsewhere,
+            model,
+        }
+    }
     use crate::session::test_support::{test_host, test_info_with};
     use crate::session_log;
 
@@ -555,7 +575,7 @@ mod tests {
                 output_tokens,
                 ..rune_net::stream::Usage::default()
             };
-            totals.record(None, None, "p", "m", &usage, None, 1);
+            totals.record(None, &at(None, "p", "m"), &usage, None, 1);
         }
         let rendered = render_cost(&test_info_with(totals));
         assert!(
@@ -621,23 +641,25 @@ mod tests {
         };
         totals.record(
             Some("image analysis"),
-            None,
-            "p",
-            "m",
+            &at(None, "p", "m"),
             &usage,
             Some(1_500_000),
             1,
         );
         totals.record(
             Some("image analysis"),
-            None,
-            "p",
-            "m",
+            &at(None, "p", "m"),
             &usage,
             Some(500_000),
             1,
         );
-        totals.record(Some("permission review"), None, "p", "m", &usage, None, 1);
+        totals.record(
+            Some("permission review"),
+            &at(None, "p", "m"),
+            &usage,
+            None,
+            1,
+        );
         let cost = totals.cost();
         assert_eq!((cost.known, cost.unpriced), (Some(2_000_000), 1));
         assert_eq!(totals.requests, 3);
@@ -671,8 +693,8 @@ mod tests {
             input_tokens: Some(100),
             ..rune_net::stream::Usage::default()
         };
-        totals.record(None, None, "p", "m", &usage, Some(1_500_000), 1);
-        totals.record(None, None, "p", "m", &usage, None, 9);
+        totals.record(None, &at(None, "p", "m"), &usage, Some(1_500_000), 1);
+        totals.record(None, &at(None, "p", "m"), &usage, None, 9);
         let mut info = test_info_with(totals);
         info.turns = 2;
         let rendered = render_cost(&info);
@@ -703,9 +725,7 @@ mod tests {
         let review = |cost| {
             lock_value(&host.costs.totals).record(
                 Some("permission review"),
-                None,
-                "p",
-                "m",
+                &at(None, "p", "m"),
                 &usage,
                 Some(cost),
                 1,
@@ -738,13 +758,11 @@ mod tests {
             (None, "p", "beta"),
             (Some("q"), "q", "alpha"),
         ] {
-            totals.record(None, elsewhere, provider, model, &usage, None, 1);
+            totals.record(None, &at(elsewhere, provider, model), &usage, None, 1);
         }
         totals.record(
             Some("permission review"),
-            None,
-            "p",
-            "small",
+            &at(None, "p", "small"),
             &usage,
             None,
             1,
@@ -768,7 +786,7 @@ mod tests {
             input_tokens: Some(10),
             ..rune_net::stream::Usage::default()
         };
-        totals.record(None, None, "p", "alpha", &usage, Some(250_000), 1);
+        totals.record(None, &at(None, "p", "alpha"), &usage, Some(250_000), 1);
         let mut info = test_info_with(totals);
         info.spend_limit = Some(1_000_000);
         let rendered = render_cost(&info);
