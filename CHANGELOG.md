@@ -937,6 +937,9 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Everything else
 
+- A check is no longer called failed because of what came after it on the same line, such as
+  a `grep` that finds nothing. The model was told to fix tests that had passed, and the turn
+  ended as `failed`.
 - A very long run no longer grows by 12 MiB for each 1,000 steps: a turn held every result
   it had read until it ended. With a model that has no known price, such as a local one,
   each step also looked the price up again for every step before it, and all the earlier

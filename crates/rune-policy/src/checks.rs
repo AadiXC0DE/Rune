@@ -147,6 +147,27 @@ pub fn ends_with_check(line: &str) -> bool {
         .is_some_and(|command| is_check(command) || is_check_script(command))
 }
 
+/// True when a line that failed did so because of its check: nothing after the
+/// check can fail by itself, as a `grep` without a match or a second program does.
+#[must_use]
+pub fn failure_is_of_check(line: &str) -> bool {
+    /// Programs that go well whatever the check printed.
+    const GO_WELL: [&str; 12] = [
+        "cat", "column", "cut", "echo", "head", "nl", "printf", "sort", "tail", "tee", "tr", "wc",
+    ];
+    split(line)
+        .iter()
+        .rev()
+        // A shell handed a script is listed beside the commands of the script.
+        .filter(|command| command.scripts().is_empty())
+        .find(|command| {
+            let words = program_words(command);
+            let program = words.first().map(String::as_str);
+            !program.is_some_and(|program| GO_WELL.contains(&program))
+        })
+        .is_some_and(|command| is_check(command) || is_check_script(command))
+}
+
 /// True when a check comes after a command that can have changed files, and what
 /// follows it is not one of the ways files are usually changed.
 ///
@@ -462,6 +483,30 @@ mod tests {
         assert!(script_patterns().contains(&"npm run test:*".to_owned()));
         assert!(!allow_patterns().contains(&"npx tsc *".to_owned()));
         assert!(allow_patterns().contains(&"tsc *".to_owned()));
+    }
+
+    #[test]
+    fn a_failure_after_the_check_is_not_the_checks() {
+        for line in [
+            "cargo test",
+            "cd app && npm test 2>&1 | tail -20",
+            "npm test; npm run lint",
+            "set -o pipefail; cargo test | tee out.txt | head -40",
+            "npm test && echo passed",
+            "bash -c 'cargo test'",
+        ] {
+            assert!(failure_is_of_check(line), "{line}");
+        }
+        for line in [
+            "npm test > out.txt; grep -c warning out.txt",
+            "npm test 2>&1 | grep -i error",
+            "npm test 2>&1 | tail -12; which tsc npx",
+            "cargo test && ./deploy.sh",
+            "bash -c 'cargo test; ls missing'",
+            "ls missing",
+        ] {
+            assert!(!failure_is_of_check(line), "{line}");
+        }
     }
 
     #[test]

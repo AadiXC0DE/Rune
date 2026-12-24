@@ -372,7 +372,17 @@ pub fn check_record(index: usize, call: &CallResult) -> Option<CheckRecord> {
             if !(checks::runs_check(&command) || checks::runs_check_script(&command)) {
                 return None;
             }
-            let passed = check.failed_tests.unwrap_or(0) == 0 && check.exit_code == Some(0);
+            let clean = check.failed_tests.unwrap_or(0) == 0 && check.failing.is_empty();
+            let mut passed = clean && check.exit_code == Some(0);
+            // What came after the check failed. A report of the tests still tells
+            // how they went; without one nobody knows.
+            if clean
+                && check.exit_code.is_some_and(|code| code != 0)
+                && !checks::failure_is_of_check(&command)
+            {
+                check.failed_tests?;
+                passed = true;
+            }
             let filtered = checks::runs_filtered_check(&command);
             Some(CheckRecord {
                 index,
@@ -960,6 +970,24 @@ mod tests {
     fn a_failing_report_with_exit_zero_fails() {
         let calls = [edit("src/a.rs"), run("cargo test", 0, Some(1))];
         assert_eq!(Verification::of(&calls), Verification::Failed);
+    }
+
+    /// The model was told that its check had failed when only a search for a
+    /// word after it had found nothing, and the turn ended as failed.
+    #[test]
+    fn a_failure_after_the_check_is_not_held_against_it() {
+        let after = "npm test > out.txt; cat out.txt; grep -c warning out.txt";
+        let verdict = |command: &str, failed: Option<u64>| {
+            Verification::of(&[edit("src/a.rs"), run(command, 1, failed)])
+        };
+        assert_eq!(verdict(after, Some(0)), Verification::Verified);
+        assert_eq!(verdict(after, Some(2)), Verification::Failed);
+        assert_eq!(verdict(after, None), Verification::Unverified);
+        assert_eq!(
+            verdict("npm test 2>&1 | tail -20", None),
+            Verification::Failed
+        );
+        assert_eq!(verdict("npm test", Some(0)), Verification::Failed);
     }
 
     #[test]
