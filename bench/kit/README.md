@@ -176,7 +176,6 @@ Experiment keys (`RUNE_EXPERIMENT`, comma-separated `key=value`, values `on` or 
 | Key | Default | Effect |
 | --- | --- | --- |
 | `run_note` | `on` | The note on non-interactive runs in the first message of `ask`. |
-| `blocked_note` | `off` | A second version of that note, which tells choices (decide and go on) from obstacles (try the usual ways, then end with what blocks the work and what is needed). |
 | `snapshot` | `off` | Branch, changed files and top-level names at the end of the first message of `ask`. |
 | `question_nudge` | `on` | One note to an `ask` run whose reply ends on a question: decide and continue. |
 | `map` | unset | Forces the repository map on or off. |
@@ -315,8 +314,8 @@ calls and `cleared` are read from Rune's event stream; for other harnesses these
 three questions no script can answer. It does not name the arm. The sheet of any round comes with
 `obstacles.py RESULTS_DIR --read FILE`.
 
-`sh bench/obstacles/round.sh haiku OUT` and `... sonnet OUT` start the comparison of the note Rune
-sends with unattended runs and its second version (`blocked_note`), with a spending limit.
+`sh bench/obstacles/round.sh haiku OUT` and `... sonnet OUT` start a round over them with a spending
+limit: Rune twice, or with `VARIANTS=NAMES` the control beside other variants.
 
 ## Adapters
 

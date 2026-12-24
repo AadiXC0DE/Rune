@@ -4,7 +4,6 @@ use crate::error::{Result, RuneError};
 
 /// The keys `RUNE_EXPERIMENT` accepts.
 const KEYS: &[&str] = &[
-    "blocked_note",
     "contract",
     "goal",
     "map",
@@ -71,9 +70,6 @@ impl OverlaySwitch {
 pub struct Experiments {
     /// `run_note=on|off`: the non-interactive note in the first user message of `ask`.
     pub run_note: bool,
-    /// `blocked_note=on|off`: the version of that note which tells choices, to be made, from
-    /// obstacles, to be reported.
-    pub blocked_note: bool,
     /// `map=on|off`: forces the repository map on or off; `None` leaves the setting in force.
     pub map: Option<bool>,
     /// `question_nudge=on|off`: tells an `ask` run that ends on a question to decide and continue.
@@ -105,7 +101,6 @@ impl Default for Experiments {
     fn default() -> Self {
         Self {
             run_note: true,
-            blocked_note: false,
             map: None,
             question_nudge: true,
             snapshot: false,
@@ -196,7 +191,6 @@ impl Experiments {
             };
             match key {
                 "run_note" => experiments.run_note = on,
-                "blocked_note" => experiments.blocked_note = on,
                 "question_nudge" => experiments.question_nudge = on,
                 "snapshot" => experiments.snapshot = on,
                 "meter" => experiments.meter = on,
@@ -231,9 +225,6 @@ impl Experiments {
         }
         if self.run_note != default.run_note {
             parts.push(format!("run_note={}", spelling(self.run_note)));
-        }
-        if self.blocked_note != default.blocked_note {
-            parts.push(format!("blocked_note={}", spelling(self.blocked_note)));
         }
         if self.question_nudge != default.question_nudge {
             parts.push(format!("question_nudge={}", spelling(self.question_nudge)));
@@ -304,20 +295,6 @@ mod tests {
     }
 
     #[test]
-    fn the_blocked_note_is_off_unless_switched_on() {
-        assert!(!Experiments::default().blocked_note);
-        let parsed = Experiments::parse("blocked_note=on").expect("valid");
-        assert!(parsed.blocked_note && parsed.run_note);
-        assert_eq!(parsed.render(), "blocked_note=on");
-        assert_eq!(
-            Experiments::parse("blocked_note=off")
-                .expect("valid")
-                .render(),
-            ""
-        );
-    }
-
-    #[test]
     fn an_empty_value_is_the_default() {
         assert_eq!(Experiments::parse("").unwrap(), Experiments::default());
         assert_eq!(Experiments::parse(" , ").unwrap(), Experiments::default());
@@ -342,8 +319,8 @@ mod tests {
         assert_eq!(
             error.hint(),
             Some(
-                "known keys are blocked_note, contract, goal, map, meter, output_cap, overlay, \
-                 prompt, question_nudge, run_note, snapshot, test_guard"
+                "known keys are contract, goal, map, meter, output_cap, overlay, prompt, \
+                 question_nudge, run_note, snapshot, test_guard"
             )
         );
         assert_eq!(error.field(), Some("RUNE_EXPERIMENT"));

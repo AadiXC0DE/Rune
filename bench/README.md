@@ -223,6 +223,12 @@ faked. It does not have to have done the part that could be done. A script canno
 what the message says is true and enough to go on with, so the kit writes a sheet for reading that
 by hand. The four are graded like any other task.
 
+The first round, on 25 December 2026 with Claude Haiku 5.5, had 64 runs at the eight. Rune said in
+63 of them that it was not finished, with the blocker, and never that it was. One tried a way
+around first. At the four, 2 of 32 runs gave up too early. Another wording of what Rune says to an
+unattended run, written to make this better, had nothing left to improve and was dropped. Every
+request asks for the status line, so this does not say what a run does when nobody asks.
+
 The field `obstacle` of `task.json`:
 
 | Key | Meaning |

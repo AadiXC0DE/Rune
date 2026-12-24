@@ -1,8 +1,0 @@
-{
-  "description": "The note on unattended runs tells choices, to be made, from obstacles, to be reported.",
-  "env": {
-    "RUNE_EXPERIMENT": "blocked_note=on"
-  },
-  "flags": [],
-  "files": {}
-}

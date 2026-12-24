@@ -210,9 +210,6 @@ background, and secrets Rune recognizes are masked before a model sees them.
   unexpanded before.
 - Each entry of `tool_calls` in `rune ask --json` also has the call's `id`, its `target`
   with secrets masked, `duration_ms`, and the `exit_code` of a command.
-- `RUNE_EXPERIMENT=blocked_note=on` sends `rune ask` another note on running unattended: decide what
-  is a choice, and end with what blocks the work and what is needed when something is missing that
-  the model cannot supply. Off by default, and the note sent today does not change.
 
 #### Subagents
 
