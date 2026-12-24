@@ -1081,8 +1081,9 @@ pub fn diffs(changes: &[rune_tools::preview::ProposedChange], workspace: &Utf8Pa
         .collect()
 }
 
-/// Builds the update that ends a tool call with its output. It replaces what the
-/// client shows of the call, so `content` is what stays beside the output.
+/// Builds the update that ends a tool call with its output, or says how one that
+/// runs is getting on. It replaces what the client shows of the call, so
+/// `content` is what stays beside the output.
 #[must_use]
 pub fn tool_call_update(
     session: &str,

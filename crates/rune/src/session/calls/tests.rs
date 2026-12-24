@@ -715,6 +715,38 @@ fn a_file_target_links_to_its_absolute_path_with_an_id() {
 }
 
 #[test]
+fn a_running_server_call_shows_what_the_server_says_under_its_row() {
+    let host = test_host();
+    let call = turn::PreparedCall {
+        id: "m".to_owned(),
+        name: "mcp_local_read".to_owned(),
+        arguments: "{}".to_owned(),
+    };
+    host.emit(Event::ToolStarted {
+        call: call.clone(),
+        activity: rune_tools::Activity::Execute,
+    });
+    let context =
+        ExecutionContext::new("/tmp".into()).with_live_tail(Arc::clone(&host.calls.live_tail));
+    for step in 1..=2 {
+        context.progress(&format!("{step} of 9: Reading"));
+    }
+    let rows: Vec<String> = host
+        .live_rows()
+        .iter()
+        .map(|row| transcript::sanitize(row))
+        .collect();
+    assert_eq!(rows.len(), 2, "{rows:#?}");
+    assert_eq!(rows[1], "    2 of 9: Reading");
+    host.emit(Event::ToolFinished {
+        call,
+        output: ToolOutput::success("read"),
+        elapsed: std::time::Duration::from_millis(5),
+    });
+    assert!(host.live_rows().iter().all(|row| !row.contains("Reading")));
+}
+
+#[test]
 fn a_running_command_shows_its_newest_output_under_its_row() {
     let host = test_host();
     let call = turn::PreparedCall {

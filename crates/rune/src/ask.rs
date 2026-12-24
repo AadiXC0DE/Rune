@@ -436,6 +436,12 @@ enum JsonlEvent<'a> {
         arguments: serde_json::Value,
         ts: String,
     },
+    ToolProgress {
+        step: u32,
+        id: &'a str,
+        text: &'a str,
+        ts: String,
+    },
     ToolResult {
         step: u32,
         id: &'a str,
@@ -1319,6 +1325,8 @@ struct AskHost<'a> {
     spend_limit: Option<u64>,
     /// Calls of the current step that have a `tool_call` record.
     announced: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// The call started last, for the records of its progress.
+    running: std::sync::Mutex<String>,
     /// The session, written as the run goes; absent with `--no-save`.
     log: Option<std::sync::Arc<LiveLog>>,
     /// Workspace snapshots: from before the turn with `--checkpoints`, else from
@@ -1661,6 +1669,33 @@ impl AskHost<'_> {
                 ts: jsonl_timestamp(),
             },
         )
+    }
+
+    /// Has what an MCP server says of a call written as records while it runs.
+    /// A child's call has no record of its own, so what is said of it has none.
+    fn recording_progress(
+        &self,
+        name: &str,
+        context: &ExecutionContext,
+    ) -> Option<ExecutionContext> {
+        if !self.jsonl || !name.starts_with("mcp_") || rune_agent::acting::name().is_some() {
+            return None;
+        }
+        // These calls run one at a time, so the one started last is running.
+        let id = lock(&self.running).clone();
+        let step = self.step.load(std::sync::atomic::Ordering::Relaxed);
+        Some(context.telling(move |text| {
+            // A failed write shows in the next record, which ends the run.
+            let _ = write_jsonl(
+                &mut std::io::stdout().lock(),
+                &JsonlEvent::ToolProgress {
+                    step,
+                    id: &id,
+                    text,
+                    ts: jsonl_timestamp(),
+                },
+            );
+        }))
     }
 
     /// Moves finished helper requests into the run's totals and the ledger.
@@ -2211,7 +2246,10 @@ impl Host for AskHost<'_> {
             }
             Event::PlanUpdated { update } => write_jsonl(out, &JsonlEvent::PlanUpdated { update }),
             Event::TextDelta { delta } => write_text_deltas(out, step, delta),
-            Event::ToolStarted { call, .. } => self.announce(out, call),
+            Event::ToolStarted { call, .. } => {
+                lock(&self.running).clone_from(&call.id);
+                self.announce(out, call)
+            }
             Event::ToolFinished {
                 call,
                 output,
@@ -2349,6 +2387,8 @@ impl Host for AskHost<'_> {
         context: &ExecutionContext,
     ) -> Result<ToolOutput> {
         self.note_change(name, arguments);
+        let watched = self.recording_progress(name, context);
+        let context = watched.as_ref().unwrap_or(context);
         if let Some(client) = &self.mcp
             && client.tools().iter().any(|tool| tool.name == name)
         {
@@ -2894,6 +2934,7 @@ pub fn run(
         spent: std::sync::Mutex::default(),
         spend_limit,
         announced: std::sync::Mutex::new(std::collections::BTreeSet::new()),
+        running: std::sync::Mutex::default(),
         checkpoints: match log.as_ref().filter(|_| options.checkpoints) {
             Some(log) => std::sync::OnceLock::from(start_checkpoints(paths, &workspace, log)),
             None => std::sync::OnceLock::new(),

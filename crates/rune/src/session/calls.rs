@@ -26,7 +26,8 @@ pub(super) struct Calls {
     pub(super) held: Mutex<Vec<HeldRow>>,
     /// Whether bursts of exploration calls fold into one row.
     collapse: bool,
-    /// The newest output lines of a running command, filled by the shell tool.
+    /// The newest output lines of a running command, or what an MCP server last
+    /// said of a running call.
     pub(super) live_tail: Arc<Mutex<Vec<String>>>,
     /// When the live region was last redrawn by the turn's idle tick.
     last_tick: Mutex<Option<std::time::Instant>>,
@@ -62,7 +63,7 @@ impl SessionHost {
                 id: call.id.clone(),
                 label: self.running_label(call, activity),
                 started: std::time::Instant::now(),
-                tail: call.name == "shell",
+                tail: call.name == "shell" || call.name.starts_with("mcp_"),
             });
         }
         if lines.is_empty() {

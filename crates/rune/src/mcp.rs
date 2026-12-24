@@ -874,9 +874,17 @@ pub fn call_tool(
 ) -> Result<ToolOutput> {
     cancellation.check()?;
     context.check_cancelled()?;
-    let result = client.call_cancellable(name, arguments, &|| {
-        cancellation.is_cancelled() || context.is_cancelled()
-    });
+    let result = client.call_followed(
+        name,
+        arguments,
+        &|| cancellation.is_cancelled() || context.is_cancelled(),
+        // The row that is shown running is not that of a child's call.
+        &|line| {
+            if rune_agent::acting::name().is_none() {
+                context.progress(line);
+            }
+        },
+    );
     cancellation.check()?;
     context.check_cancelled()?;
     match result {

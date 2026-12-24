@@ -242,6 +242,13 @@ background, and secrets Rune recognizes are masked before a model sees them.
   output, so a long build costs one call rather than one per burst of output. A command left
   running as a shell session that ends while nothing waits on it is announced to the model
   once, after its next tool result, with how much of its output is unread.
+- A long call to an MCP server shows what the server says of its progress, such as
+  `3 of 10: Reading pages`, under its row in the terminal, as an update of the tool call in
+  an editor, and as a `tool_progress` record of `rune ask --jsonl`. Such a call may take
+  longer than `mcp_operation_timeout_ms`, up to the new `mcp_call_limit_ms`, one hour.
+- A tool that an MCP server runs as a job is followed until the job ends, and its result is
+  the result of the call. Such tools could not be called at all where the server insists on
+  it. Escape ends the job at the server, and a job lost with its server is said to be lost.
 
 #### Editors and libraries
 
@@ -786,6 +793,10 @@ background, and secrets Rune recognizes are masked before a model sees them.
   the model in sessions started within a day, unless there is a key.
 - Hooks saw `max_tokens`, `input_tokens` and other counts as `[redacted]`.
 - Stopping two calls to an MCP server in a row no longer removes its tools from the session.
+- A call to an MCP server that takes long no longer holds up calls to other servers, `/mcp`
+  and the requests of subagents.
+- A local MCP server is told that a call was cancelled before it is ended, and every server
+  is told when a call is given up because it took too long.
 - Escape and Ctrl-C stop a call to an MCP server over HTTP. The turn waited for the answer,
   up to a minute.
 

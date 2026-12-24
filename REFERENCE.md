@@ -718,8 +718,9 @@ appear as notices (warnings on standard error in `rune ask`), between turns when
 server fails later; a required server
 failure prevents the session or run from starting.
 Startup and calls use the configured MCP timeouts. Escape or Ctrl-C stops a pending
-call: a stdio server is ended and starts again with the next call, and a remote one is
-told that the answer is no longer wanted. Exiting the session terminates its server
+call, and the server is told so (`notifications/cancelled`): a stdio server is then ended,
+so that nothing goes on, and starts again with the next call, and a remote one is no
+longer waited for. Exiting the session terminates its server
 process groups with a bounded termination grace. HTTP servers are skipped with
 `--offline`, including
 loopback endpoints, before resolving credentials or connecting. SSE servers are
@@ -730,6 +731,33 @@ image in a result (PNG, JPEG, GIF or WebP, up to 5 MiB) is attached when the mod
 accepts images, in terminal sessions and `rune ask`; other images, audio and binary
 resources are named as left out. Text resources, resource links and structured
 results reach the model as text.
+
+A server that reports progress has its last report shown under the row of the running
+call, such as `3 of 10: Reading pages`, in an editor as an update of the tool call and in
+`rune ask --jsonl` as a `tool_progress` record. What is shown is the server's own text: one
+line of at most 160 characters without control characters, a new one at most four times a
+second. The model is not given it.
+
+A call may stay silent for `mcp_operation_timeout_ms` (60 seconds). Each report of progress
+starts that wait anew, because the server is at work, and `mcp_call_limit_ms` (one hour)
+bounds the whole call, because a broken server can report for ever. An operation timeout
+longer than that limit still holds. Both are entries under `[limits]`. A call that is given
+up is cancelled at the server too.
+
+A tool whose server runs it as a job, a *task* of protocol revision 2025-11-25, is asked
+for as one. Rune looks at the job after a second at most, then at the interval the server
+asks for, but no more often than twice a second and no less than once a minute, shows what
+the server says of it, and returns the job's result as the result of the call, within
+`mcp_call_limit_ms`. Other calls to the same server run in between. Escape, or the limit,
+ends the job at the server, which stays connected; a stdio server that cannot end a job is
+ended itself. When a stdio server stops, or a remote one does not answer for
+`mcp_operation_timeout_ms` or no longer knows the job, the call fails and says that the job
+is lost; it is not started again. A job that needs an answer Rune cannot give, such as a
+form to fill in, is ended and said to. A job belongs to the call that started it: when Rune
+itself is killed the job is left to the server, which drops it after `mcp_call_limit_ms` at
+the latest if it honors that, and a session opened again does not take it up. The model is
+told there that the call was interrupted. The extension that has replaced these jobs in
+revision 2026-07-28 is not supported, as that revision is not.
 
 A line a stdio server prints on its standard output that is not a protocol
 message, such as a start banner or a log line, is skipped; `/mcp` and
@@ -1794,6 +1822,7 @@ not report is `null`.
 | `reasoning` | `step`, `text` (cut to 256 KiB), `truncated` |
 | `step_finish` | `step`, `finish`, `usage` (`input_tokens`, `cached_tokens`, `cache_write_tokens`, `output_tokens`, `reasoning_tokens`), `cost_usd` (when the cost is reported or prices are known), `ts` |
 | `tool_call` | `step`, `id`, `name`, `arguments` (parsed JSON, or the raw string), `ts` |
+| `tool_progress` | `step`, `id` of the call, `text`: what an MCP server says of a call while it runs, `ts` |
 | `tool_result` | `step`, `id`, `ok`, `executed` (false for a refused or repeated call), `elapsed_ms`, `bytes`, `preview` (first 2 KiB), `ts` |
 | `retry` | `step`, `attempt`, `wait_ms`, `retry_at` (when the next attempt is sent), `kind` (such as `rate_limited`), `ts` |
 | `limit_wait` | `step`, `wait_ms`, `until` (when the run goes on), `ts`: the run waits for a limit to reset, as `--wait-for-limit` allows |
@@ -1804,6 +1833,7 @@ not report is `null`.
 | `plan_updated` | `update` |
 | `final` | `result`, with the same fields as `--json`, including failures and saved session IDs |
 
+Skip a record whose `type` you do not know: new ones are added without a new `schema`.
 A step's `step_finish` comes after its text and before its tool calls. Each
 `tool_call` comes before its `tool_result`; independent reads in one reply run
 together, so several `tool_call` records can come before their results, which
@@ -3602,7 +3632,9 @@ an HTTP MCP server works this way. Their tools are advertised as
 `mcp_<server>_<tool>` and use the session's normal permission checks.
 Connections belong to that session; clients supply them again when loading or
 resuming. Startup failures fail the request, and startup and calls use the
-configured MCP timeouts.
+configured MCP timeouts. What a server says of a call while it runs comes as a
+`tool_call_update` with the status `in_progress` and the line as its content, which the
+result then replaces.
 
 The answer to `session/prompt` has a `usage` with the tokens of that turn:
 `totalTokens`, `inputTokens`, `outputTokens`, and where the provider counts them

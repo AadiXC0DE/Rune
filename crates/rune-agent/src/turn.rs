@@ -4045,7 +4045,7 @@ fn prepare_call(
             Ok(Authorized::Ready(arguments, context)) => Ok(Cleared {
                 call: effective,
                 arguments,
-                context,
+                context: *context,
                 note,
             }),
             Ok(Authorized::Rewrite(call)) => {
@@ -4083,7 +4083,7 @@ fn prepare_call(
         Ok(Authorized::Ready(arguments, context)) => Ok(Cleared {
             call: effective,
             arguments,
-            context,
+            context: *context,
             note,
         }),
         Ok(Authorized::Rewrite(call)) => {
@@ -4162,7 +4162,7 @@ fn with_note(mut result: CallResult, note: Option<&str>) -> CallResult {
 /// What `authorize` cleared a call for.
 enum Authorized {
     /// The call may run with these arguments and context.
-    Ready(serde_json::Value, ExecutionContext),
+    Ready(serde_json::Value, Box<ExecutionContext>),
     /// A hook replaced the arguments; the new call is prepared again.
     Rewrite(PreparedCall),
 }
@@ -4450,7 +4450,7 @@ fn authorize(
         call: call.clone(),
         activity,
     });
-    Ok(Authorized::Ready(arguments, context))
+    Ok(Authorized::Ready(arguments, Box::new(context)))
 }
 
 /// Every path a patch touches with the tool it is decided as, in patch order:

@@ -72,6 +72,12 @@ with (root / (label + ".jsonl")).open("a", buffering=1) as log:
             # A call asks for reports of its progress, and for nothing else.
             assert request["params"].pop("_meta") == {"progressToken": request["id"]}, request
             assert request["params"] == {"name": "echo", "arguments": {"text": "hello MCP"}}
+            # In all longer than the 300 ms an operation may stay silent.
+            for step in range(1, 21) if mode == "progress" else []:
+                print(json.dumps({"jsonrpc": "2.0", "method": "notifications/progress", "params": {
+                    "progressToken": request["id"], "progress": step, "total": 20,
+                    "message": "Reading[2J pages"}}), flush=True)
+                time.sleep(0.1)
             response = {"result": {"content": [{"type": "text", "text": "ECHO: hello MCP"}],
                                    "isError": mode == "call-error"}}
         print(json.dumps({"jsonrpc": "2.0", "id": request["id"], **response}), flush=True)
@@ -299,6 +305,8 @@ def run_fixture(scenario, terminal=False):
                     wait_for(b"[interrupted]")
                     assert time.monotonic() - cancelled < 2, transcript
                 else:
+                    if scenario == "progress":
+                        wait_for(b" of 20: Reading [2J pages")
                     wait_for(b"MCP_FIXTURE_PASSED")
                 # The answer streams before the turn closes; /quit typed then is
                 # refused and kept as a draft, so wait until the session is idle.
@@ -392,6 +400,8 @@ if SELECTED == "interactive":
     print("Raw terminal discovery, dispatch and bounded shutdown: passed")
     run_fixture("cancel", terminal=True)
     print("Raw terminal cancellation stops a call before its operation deadline: passed")
+    run_fixture("progress", terminal=True)
+    print("Raw terminal shows the progress of a call and outwaits its deadline: passed")
 elif SELECTED == "large":
     run_fixture("large")
     print("A large server is found by search and called through mcp_call: passed")

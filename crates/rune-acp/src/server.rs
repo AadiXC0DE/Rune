@@ -2587,6 +2587,30 @@ impl<W: Write + Send + 'static> TurnHost<W> {
         .call(arguments, context)
     }
 
+    /// Has the client shown what an MCP server says of a call while it runs, as
+    /// updates of that call. A child's call is one it has not been told of.
+    fn passing_on_progress(
+        &self,
+        name: &str,
+        context: &ExecutionContext,
+    ) -> Option<ExecutionContext> {
+        if !name.starts_with("mcp_") || rune_agent::acting::name().is_some() {
+            return None;
+        }
+        // These calls run one at a time, so the one decided last is running.
+        let call = self.deciding.lock().ok()?.clone()?;
+        let (server, session) = (Arc::clone(&self.server), self.session.clone());
+        Some(context.telling(move |line| {
+            server.send(&Message::Notification(tool_call_update(
+                &session,
+                &call,
+                "in_progress",
+                Vec::new(),
+                line,
+            )));
+        }))
+    }
+
     /// Runs a call that was decided.
     fn run_call(
         &self,
@@ -2627,9 +2651,12 @@ impl<W: Write + Send + 'static> TurnHost<W> {
             && client.tools().iter().any(|tool| tool.name == name)
         {
             self.context.check_cancelled()?;
-            let output = match client
-                .call_cancellable(name, arguments, &|| self.context.check_cancelled().is_err())
-            {
+            let output = match client.call_followed(
+                name,
+                arguments,
+                &|| self.context.check_cancelled().is_err(),
+                &|line| context.progress(line),
+            ) {
                 Ok(outcome) => rune_tools::mcp_tools::tool_output(&outcome, context.accepts_images),
                 Err(err) => ToolOutput::from_error(&err),
             };
@@ -3300,8 +3327,9 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
         arguments: &Value,
         context: &ExecutionContext,
     ) -> Result<ToolOutput> {
+        let watched = self.passing_on_progress(name, context);
         rune_tools::hosts::run_asking(
-            context,
+            watched.as_ref().unwrap_or(context),
             arguments,
             |context| self.run_call(name, arguments, context),
             |host| self.ask_about_host(host, arguments),
