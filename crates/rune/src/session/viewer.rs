@@ -16,6 +16,24 @@ use super::{SessionHost, lock_value};
 /// Restores the main terminal even when rendering fails or unwinds.
 pub(super) struct TranscriptScreen<'a>(pub(super) &'a SessionHost);
 
+impl<'a> TranscriptScreen<'a> {
+    /// Opens the alternate screen, over which nothing else draws meanwhile.
+    pub(super) fn open(host: &'a SessionHost) -> Self {
+        let _frame = host
+            .screen
+            .frame
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        host.screen
+            .transcript_open
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let screen = Self(host);
+        host.show(b"\x1b[?1049h\x1b[0m\x1b[2J\x1b[H\x1b[?25l");
+        rune_term::modes::mark(|modes| modes.alternate_screen = true);
+        screen
+    }
+}
+
 impl Drop for TranscriptScreen<'_> {
     fn drop(&mut self) {
         {
@@ -364,20 +382,7 @@ fn view_with(
     let mut new_rows = 0_usize;
     let mut notice: Option<String> = None;
     let mut surface = rune_term::frame::FrameSurface::new(size.0, size.1)?;
-    let _screen = {
-        let _frame = host
-            .screen
-            .frame
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        host.screen
-            .transcript_open
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        let screen = TranscriptScreen(host);
-        host.show(b"\x1b[?1049h\x1b[0m\x1b[2J\x1b[H\x1b[?25l");
-        rune_term::modes::mark(|modes| modes.alternate_screen = true);
-        screen
-    };
+    let _screen = TranscriptScreen::open(host);
     // Rebuilds the rows, keeping the top row and the search unless `top` says
     // where the view goes.
     let rebuild =

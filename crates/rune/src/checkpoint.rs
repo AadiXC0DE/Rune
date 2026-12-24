@@ -13,7 +13,7 @@ use std::time::Duration;
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_session::event::{Boundary, RestoreDirection, SessionEvent};
 pub use rune_session::shadow::{
-    ChangeKind, FileChange, NotHeld, Shadow, Snapshot, remove_session, store_size,
+    ChangeKind, FileChange, HeldFile, NotHeld, Shadow, Snapshot, remove_session, store_size,
 };
 
 /// Largest a workspace's checkpoint store may grow before old sessions are removed.
@@ -71,6 +71,8 @@ pub struct Timeline {
     starts: BTreeMap<u64, TurnStart>,
     /// Turns whose start and end trees differ, oldest first.
     changed: Vec<u64>,
+    /// The tree each of those turns ended with.
+    ends: BTreeMap<u64, String>,
     undone: BTreeSet<u64>,
     /// Each step back not yet redone, oldest first.
     redo: Vec<Undone>,
@@ -161,6 +163,7 @@ impl Timeline {
                             if !self.changed.contains(turn) {
                                 self.changed.push(*turn);
                             }
+                            self.ends.insert(*turn, tree.clone());
                             self.undone.remove(turn);
                             self.redo.clear();
                         }
@@ -254,6 +257,19 @@ impl Timeline {
                 tree: tree.clone(),
                 complete: true,
             })
+    }
+
+    /// The trees before and after each turn that changed files and is not
+    /// undone, oldest first. What changed between two turns is the user's.
+    pub fn spans(&self) -> Vec<(String, String)> {
+        self.changed
+            .iter()
+            .filter(|turn| !self.undone.contains(turn))
+            .filter_map(|turn| {
+                let start = self.starts.get(turn)?;
+                Some((start.tree.clone(), self.ends.get(turn)?.clone()))
+            })
+            .collect()
     }
 
     /// The tree or commit the workspace was last known to hold.
@@ -767,6 +783,53 @@ impl Checkpoints {
         Ok(Some((request, report)))
     }
 
+    /// The files the turns of this session changed, by whatever means, with what
+    /// each held before the first of them: absent for one that was not there, a
+    /// size for one of more than `largest` bytes. `running` says that a turn is
+    /// at work, whose changes are read from the files as they are now.
+    ///
+    /// Names are relative to the workspace, with `/` between their parts.
+    pub fn changed_files(
+        &self,
+        running: bool,
+        largest: usize,
+        wait: Duration,
+    ) -> Result<BTreeMap<String, Option<HeldFile>>> {
+        // The end of the last turn may still be written.
+        self.wait_idle(wait);
+        let shadow = self.shadow.lock().unwrap_or_else(PoisonError::into_inner);
+        let timeline = self.timeline();
+        let mut spans = timeline.spans();
+        if running {
+            let start = timeline
+                .starts
+                .get(&self.turn())
+                .map(|start| start.tree.as_str())
+                .or_else(|| timeline.current());
+            if let Some(start) = start {
+                spans.push((start.to_owned(), shadow.stage()?.0));
+            }
+        }
+        let mut first: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        let mut seen = BTreeSet::new();
+        let touched = shadow.touched(&spans)?;
+        for ((from, _), files) in spans.iter().zip(&touched) {
+            for file in files {
+                if seen.insert(file.as_str()) {
+                    first.entry(from).or_default().push(file);
+                }
+            }
+        }
+        let mut found = BTreeMap::new();
+        for (tree, files) in first {
+            let mut held = shadow.contents(tree, &files, largest)?;
+            for file in files {
+                found.insert(file.to_owned(), held.remove(file));
+            }
+        }
+        Ok(found)
+    }
+
     /// Starts storing the project in the background, before any turn needs it.
     /// The first time that reads every file git does not hold already.
     pub fn prepare(&self) {
@@ -1065,6 +1128,78 @@ mod tests {
             target: target.to_owned(),
             saved: saved.to_owned(),
         }
+    }
+
+    /// What a review shows: also what a command changed, in any turn, and
+    /// nothing the user did between two turns.
+    #[test]
+    fn the_files_the_turns_changed_are_known_with_what_they_held() {
+        if !git_present() {
+            return;
+        }
+        let fixture = fixture();
+        let (checkpoints, _) = worker(&fixture, Duration::ZERO);
+        let wait = Duration::from_secs(60);
+        let write = |name: &str, text: &str| {
+            std::fs::write(fixture.workspace.join(name), text).expect("file");
+        };
+        let changed = |running: bool| {
+            checkpoints
+                .changed_files(running, 10, wait)
+                .expect("changes")
+                .into_iter()
+                .map(|(name, held)| {
+                    let held =
+                        held.map(|held| held.map(|text| String::from_utf8(text).expect("text")));
+                    (name, held)
+                })
+                .collect::<Vec<_>>()
+        };
+        let turn = |number: u64, work: &dyn Fn()| {
+            checkpoints.turn_started(number);
+            assert!(checkpoints.wait_idle(wait));
+            work();
+            checkpoints.turn_finished(number);
+            assert!(checkpoints.wait_idle(wait));
+        };
+        assert!(changed(false).is_empty());
+        write("large.txt", "more than ten bytes\n");
+        turn(1, &|| write("a.txt", "one\n"));
+        write("own.txt", "typed by the user\n");
+        turn(2, &|| {
+            write("a.txt", "two\n");
+            write("new.txt", "x\n");
+            write("large.txt", "y\n");
+        });
+        let a = ("a.txt".to_owned(), Some(Ok("a\n".to_owned())));
+        let new = ("new.txt".to_owned(), None);
+        let large = ("large.txt".to_owned(), Some(Err(20)));
+        assert_eq!(changed(false), [a.clone(), large.clone(), new.clone()]);
+
+        // The turn at work is read from the files as they are.
+        checkpoints.turn_started(3);
+        assert!(checkpoints.wait_idle(wait));
+        write("own.txt", "changed\n");
+        assert_eq!(changed(false).len(), 3);
+        let own = ("own.txt".to_owned(), Some(Err(18)));
+        assert_eq!(changed(true), [a, large, new, own]);
+    }
+
+    #[test]
+    fn the_changes_of_an_undone_turn_are_not_among_the_spans() {
+        let mut timeline = Timeline::from_events(&[
+            checkpoint(1, Boundary::Start, "t0"),
+            checkpoint(1, Boundary::End, "t1"),
+            checkpoint(2, Boundary::Start, "t1b"),
+            checkpoint(2, Boundary::End, "t2"),
+        ]);
+        let span = |from: &str, to: &str| (from.to_owned(), to.to_owned());
+        let both = [span("t0", "t1"), span("t1b", "t2")];
+        assert_eq!(timeline.spans(), both);
+        timeline.apply(&restored(2, RestoreDirection::Undo, "t1b", "saved-2"));
+        assert_eq!(timeline.spans(), both[..1]);
+        timeline.apply(&restored(2, RestoreDirection::Redo, "saved-2", "saved-r"));
+        assert_eq!(timeline.spans(), both);
     }
 
     #[test]

@@ -50,6 +50,8 @@ pub enum UiState {
     Approval,
     /// The transcript viewer is open.
     Viewer,
+    /// A review of the session's changes is open.
+    Review,
 }
 
 /// Returns the key hints that work in an interface state.
@@ -61,6 +63,9 @@ pub const fn hints(ui: UiState) -> &'static str {
         UiState::Menu => "up/down select   tab complete   esc close",
         UiState::Approval => "up/down select   enter confirm   esc cancel",
         UiState::Viewer => "/ search   n/N next   e expand   v pager   G follow   q close",
+        UiState::Review => {
+            "c comment   enter close or open   tab next file   n next change   / search   q close"
+        }
     }
 }
 
@@ -388,7 +393,7 @@ fn hint_row(state: &FooterState, theme: &Theme, depth: ColorDepth, width: usize)
         _ if state.gesture_hint.is_some() => &[],
         UiState::Idle => &state.idle_hints,
         UiState::Running => &state.running_hints,
-        UiState::Menu | UiState::Approval | UiState::Viewer => &[],
+        UiState::Menu | UiState::Approval | UiState::Viewer | UiState::Review => &[],
     };
     for hint in extra {
         let wider = str_width(&text)

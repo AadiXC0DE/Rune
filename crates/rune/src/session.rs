@@ -99,6 +99,7 @@ mod profile;
 mod prompt_search;
 mod questions;
 mod reconnect;
+mod review;
 mod rewind;
 mod saved;
 mod screen;

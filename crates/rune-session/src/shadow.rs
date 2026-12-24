@@ -18,6 +18,9 @@ mod exact;
 mod first;
 #[cfg(unix)]
 mod modes;
+mod touched;
+
+pub use touched::HeldFile;
 
 /// Directory under the state root that holds one shadow per workspace.
 const CHECKPOINTS_DIR: &str = "checkpoints";
@@ -1473,6 +1476,52 @@ mod tests {
             .lines()
             .map(str::to_owned)
             .collect()
+    }
+
+    /// Read together, whatever the number of spans: a session of a hundred turns
+    /// would otherwise start git hundreds of times to be reviewed.
+    #[test]
+    fn the_files_of_many_spans_are_told_apart() {
+        if !git_present() {
+            return;
+        }
+        let fixture = fixture();
+        let shadow = open(&fixture);
+        let write = |name: &str, text: &str| {
+            std::fs::write(fixture.workspace.join(name), text).expect("write");
+        };
+        let taken = |message: &str| shadow.snapshot("s1", message).expect("snapshot");
+        let first = taken("one");
+        write("a.txt", "b\n");
+        write("with space \u{e9}.txt", "new\n");
+        let second = taken("two");
+        std::fs::remove_file(fixture.workspace.join("a.txt")).expect("remove");
+        let third = taken("three");
+        let span = |from: &str, to: &str| (from.to_owned(), to.to_owned());
+        let started = STARTED.with(std::cell::Cell::get);
+        let touched = shadow
+            .touched(&[
+                span(&first.tree, &second.tree),
+                span(&second.tree, &second.tree),
+                // A commit stands for its tree.
+                span(&second.commit, &third.tree),
+                span(&third.tree, &third.commit),
+            ])
+            .expect("touched");
+        assert_eq!(STARTED.with(std::cell::Cell::get) - started, 2);
+        let nothing: [&str; 0] = [];
+        assert_eq!(touched.len(), 4);
+        assert_eq!(touched[0], ["a.txt", "with space \u{e9}.txt"]);
+        assert_eq!(touched[1], nothing);
+        assert_eq!(touched[2], ["a.txt"]);
+        assert_eq!(touched[3], nothing);
+        assert!(shadow.touched(&[]).expect("no spans").is_empty());
+
+        let files = ["a.txt", "gone", "with space \u{e9}.txt"];
+        let held = shadow.contents(&second.tree, &files, 3).expect("contents");
+        assert_eq!(held.get("a.txt"), Some(&Ok(b"b\n".to_vec())));
+        assert_eq!(held.get("with space \u{e9}.txt"), Some(&Err(4)));
+        assert_eq!(held.len(), 2);
     }
 
     #[test]

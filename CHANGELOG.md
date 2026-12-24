@@ -125,6 +125,10 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Sessions
 
+- `/diff` is a review: the changed files in the order worth reading, each with why it comes
+  there, from scripts and dependencies to lock files, which stay closed. `c` comments on a
+  line or a file, and leaving puts the comments in your prompt, each with its place and the
+  line, to change and send. A file you closed stays closed until it changes again.
 - A terminal that shows what its programs are doing (OSC 7501: kitty, iTerm2, tmux 3.9)
   marks the session that works, waits for your approval or answer, is done, or failed.
   Rune tells only a terminal that says it understands. In a pane of Herdr the state is
@@ -517,6 +521,9 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Sessions and undo
 
+- `/diff` shows what commands changed too, and still knows a session's changes after you
+  come back to it. It listed only the files the file tools had changed in this run. Without
+  checkpoints that is still so, and it says it.
 - `rune -c` opened the newest session even when nothing was said in it, so looking in and
   leaving hid the work of the day before. Such a session is skipped there, by `last`, in
   the list of `/resume` and in `rune sessions`.

@@ -354,3 +354,57 @@ pub(super) fn test_host() -> SessionHost {
         setup: setup::Setup::new(true),
     }
 }
+
+/// A host whose workspace is a git repository with checkpoints on.
+/// None when git is not installed.
+pub(super) fn checkpointed_host() -> Option<(tempfile::TempDir, Utf8PathBuf, SessionHost)> {
+    let present = std::process::Command::new("git")
+        .args(["--version"])
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if !present {
+        eprintln!("skipped: git is not installed");
+        return None;
+    }
+    let root = tempfile::tempdir().expect("tempdir");
+    let base =
+        Utf8PathBuf::from_path_buf(root.path().canonicalize().expect("canonical")).expect("utf8");
+    let workspace = base.join("work");
+    std::fs::create_dir(&workspace).expect("workspace");
+    let init = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&workspace)
+        .status()
+        .expect("git init");
+    assert!(init.success());
+    std::fs::write(workspace.join("a.txt"), "first\n").expect("file");
+    let paths = Paths {
+        config_root: base.join("config"),
+        state_root: base.join("state"),
+        data_root: base.join("data"),
+    };
+    let shadow = crate::checkpoint::Shadow::open(&paths, &workspace)
+        .expect("open")
+        .expect("shadow");
+    let record: crate::checkpoint::Record = Arc::new(|_| Ok(()));
+    let notify: crate::checkpoint::Notify = Arc::new(|line| panic!("unexpected: {line}"));
+    let mut host = test_host();
+    host.context = ExecutionContext::new(workspace.clone());
+    host.undo.checkpoints = Some(crate::checkpoint::Checkpoints::start(
+        shadow,
+        "session".to_owned(),
+        record,
+        notify,
+    ));
+    Some((root, workspace, host))
+}
+
+/// Runs one turn whose work is `change`, with both boundary snapshots.
+pub(super) fn checkpointed_turn(host: &SessionHost, turn: u64, change: impl FnOnce()) {
+    let checkpoints = host.undo.checkpoints.as_ref().expect("checkpoints");
+    checkpoints.turn_started(turn);
+    assert!(checkpoints.wait_for_start(std::time::Duration::from_secs(30)));
+    change();
+    checkpoints.turn_finished(turn);
+    assert!(checkpoints.wait_idle(std::time::Duration::from_secs(30)));
+}

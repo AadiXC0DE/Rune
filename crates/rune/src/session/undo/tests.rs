@@ -5,49 +5,8 @@ use rune_tools::contract::ExecutionContext;
 use super::*;
 use crate::session::commands::{Handled, handle_command};
 use crate::session::test_support::{SharedBuffer, empty_commands, test_host, test_info};
-
-#[test]
-fn diff_lists_created_and_edited_files() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let root = Utf8PathBuf::from_path_buf(dir.path().to_owned()).expect("utf8");
-    let mut host = test_host();
-    host.context = ExecutionContext::new(root.clone());
-    std::fs::write(root.join("edited.txt"), "one\nTWO\n").expect("edited");
-    std::fs::write(root.join("created.txt"), "new\n").expect("created");
-    {
-        let mut undo = lock_value(&host.undo.before);
-        undo.insert(root.join("edited.txt"), Some(b"one\ntwo\n".to_vec()));
-        undo.insert(root.join("created.txt"), None);
-        // Made and removed in the session: no net change.
-        undo.insert(root.join("gone.txt"), None);
-        undo.insert(root.join("same.txt"), Some(b"same".to_vec()));
-    }
-    std::fs::write(root.join("same.txt"), "same").expect("same");
-    let entries = diff_entries(&host, None).expect("changes");
-    let texts: Vec<&str> = entries.iter().map(|entry| entry.text.as_str()).collect();
-    assert_eq!(texts.len(), 2, "{texts:?}");
-    assert!(
-        texts[0].starts_with("--- /dev/null\n+++ b/created.txt\n"),
-        "{}",
-        texts[0]
-    );
-    assert!(
-        texts[1].starts_with("--- a/edited.txt\n+++ b/edited.txt\n"),
-        "{}",
-        texts[1]
-    );
-    assert!(
-        texts[1].contains("- two") && texts[1].contains("+ TWO"),
-        "{}",
-        texts[1]
-    );
-    let only = diff_entries(&host, Some("edited.txt")).expect("one");
-    assert_eq!(only.len(), 1);
-    assert_eq!(
-        diff_entries(&host, Some("docs")).expect_err("none"),
-        "no changes under docs"
-    );
-}
+#[cfg(unix)]
+use crate::session::test_support::{checkpointed_host, checkpointed_turn};
 
 #[test]
 fn the_undo_command_is_recognized_rather_than_unknown() {
@@ -500,61 +459,6 @@ fn a_refused_file_rename_does_not_create_an_undo_record() {
     assert!(output.is_error);
     assert!(!host.can_undo());
     assert!(root.join("directory").is_dir());
-}
-
-/// A host whose workspace is a git repository with checkpoints on.
-/// None when git is not installed.
-#[cfg(unix)]
-fn checkpointed_host() -> Option<(tempfile::TempDir, Utf8PathBuf, SessionHost)> {
-    let present = std::process::Command::new("git")
-        .args(["--version"])
-        .output()
-        .is_ok_and(|output| output.status.success());
-    if !present {
-        eprintln!("skipped: git is not installed");
-        return None;
-    }
-    let root = tempfile::tempdir().expect("tempdir");
-    let base =
-        Utf8PathBuf::from_path_buf(root.path().canonicalize().expect("canonical")).expect("utf8");
-    let workspace = base.join("work");
-    std::fs::create_dir(&workspace).expect("workspace");
-    let init = std::process::Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(&workspace)
-        .status()
-        .expect("git init");
-    assert!(init.success());
-    std::fs::write(workspace.join("a.txt"), "first\n").expect("file");
-    let paths = Paths {
-        config_root: base.join("config"),
-        state_root: base.join("state"),
-        data_root: base.join("data"),
-    };
-    let shadow = crate::checkpoint::Shadow::open(&paths, &workspace)
-        .expect("open")
-        .expect("shadow");
-    let record: crate::checkpoint::Record = Arc::new(|_| Ok(()));
-    let notify: crate::checkpoint::Notify = Arc::new(|line| panic!("unexpected: {line}"));
-    let mut host = test_host();
-    host.undo.checkpoints = Some(crate::checkpoint::Checkpoints::start(
-        shadow,
-        "session".to_owned(),
-        record,
-        notify,
-    ));
-    Some((root, workspace, host))
-}
-
-/// Runs one turn whose work is `change`, with both boundary snapshots.
-#[cfg(unix)]
-fn checkpointed_turn(host: &SessionHost, turn: u64, change: impl FnOnce()) {
-    let checkpoints = host.undo.checkpoints.as_ref().expect("checkpoints");
-    checkpoints.turn_started(turn);
-    assert!(checkpoints.wait_for_start(std::time::Duration::from_secs(30)));
-    change();
-    checkpoints.turn_finished(turn);
-    assert!(checkpoints.wait_idle(std::time::Duration::from_secs(30)));
 }
 
 #[cfg(unix)]

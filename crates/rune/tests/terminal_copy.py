@@ -18,6 +18,7 @@ import time
 
 
 errors = []
+comments = []
 scenario = sys.argv[2]
 assert scenario in {"copy", "tmux", "export", "diff"}, scenario
 REPLY = "Two blocks:\n```sh\necho first\n```\nand\n```python\nprint('second')\n```\n"
@@ -45,7 +46,10 @@ class Provider(http.server.BaseHTTPRequestHandler):
         try:
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             last = request["messages"][-1]
-            if scenario == "diff" and last["role"] == "user":
+            if scenario == "diff" and "why capitals?" in json.dumps(last):
+                comments.append(json.dumps(last))
+                body = chunk({"content": "COMMENTS-READ"}) + chunk({}, "stop")
+            elif scenario == "diff" and last["role"] == "user":
                 body = chunk({"tool_calls": [{
                     "index": 0, "id": "edit-1", "type": "function",
                     "function": {"name": "edit_file", "arguments": json.dumps({
@@ -167,11 +171,28 @@ with tempfile.TemporaryDirectory(prefix="rune-copy-") as directory:
         else:
             os.write(master, b"/diff\r")
             wait_for("\x1b[?1049h", start)
-            wait_for("b/app.txt", start)
+            opened = len(transcript)
+            wait_for("app.txt", start)
+            wait_for("comment", opened)
+            # To the line that was added, with a word on it, and out again.
+            os.write(master, b"jjj")
+            commented = len(transcript)
+            os.write(master, b"c")
+            # Only cells that differ are drawn, and the first letter was there.
+            wait_for("omment:", commented)
+            os.write(master, b"why capitals?\r")
+            wait_for("message", commented)
             closed = len(transcript)
             os.write(master, b"q")
             wait_for("\x1b[?1049l", closed)
-            wait_for("/ commands", closed)
+            # It is in the draft, not sent.
+            wait_for("app.txt:2", closed)
+            assert not comments, comments
+            sent = len(transcript)
+            os.write(master, b"\r")
+            wait_for("COMMENTS-READ", sent)
+            assert "app.txt:2\\n> BETA\\nwhy capitals?" in comments[0], comments
+            wait_for("/ commands", sent)
         os.write(master, b"/quit\r")
         assert drain_wait(child, master, 15, transcript) == 0
         assert not errors, errors

@@ -1360,7 +1360,7 @@ with the keys.
 | `/retry` | send the last failed or interrupted message again |
 | `/undo [preview\|confirm]`, `/redo [confirm]` | take back the files of the last turn that changed some, or put them back; `confirm` goes ahead although files changed outside the session |
 | `/rewind [<n> [conversation\|files\|both]]` | go back to before a message |
-| `/diff [path]` | show what this session changed |
+| `/diff [path]` | read what this session changed and comment on it, see [below](#reading-what-changed) |
 | `/new`, `/fork`, `/resume [id]`, `/rename <title>` | start, branch, open or name a session |
 | `/tree`, `/history [here\|session-id\|clear]` | the turns of this session; recorded prompts |
 | `/compact [preview]`, `/context` | summarize older turns, which Escape stops as it stops a turn; show what fills the context window |
@@ -1390,6 +1390,29 @@ action each belongs to. Those used most:
 | Alt-T | change how much of the model's reasoning is shown |
 | Ctrl-V, Alt-V | attach the image on the clipboard; Windows Terminal keeps Ctrl-V for itself |
 | Ctrl-C | clear the prompt; when it is empty stop the turn, or leave on a second press |
+
+### Reading what changed
+
+`/diff` opens every file the session changed, commands included, in the order they are
+worth reading: what runs or sets up tools, dependencies, stored data and interfaces, files
+that lost tests or skip more of them, then the code, tests and text. What a program wrote,
+such as a lock file, comes last and closed. `/diff src` keeps to one folder. What you
+changed yourself between two turns is not in it, and what you undid is not either.
+
+| Key | What it does |
+| --- | --- |
+| `c` | comment on the line you are on, or on the file when you are on its name; an empty comment removes it |
+| Enter, `e` | close a file you have read and go to the next, or open it again; `E` for all of them |
+| Tab, Shift-Tab | next or previous file |
+| `n`, `N` | next or previous change, or match of a search |
+| `/` | search the names and lines on the screen |
+| `v` | everything in your pager |
+| `q` | leave; your comments are in the prompt, each with its file, line and the line itself, for you to change and send |
+
+A file you closed stays closed the next time, until it changes again, and then it says so.
+Without a git repository, or with `checkpoints = false`, only what the file tools changed is
+known, and the review says that. With `--accessible` or without keys the same changes are
+printed in the same order.
 
 To change a key, name its action in `keys.toml` in the configuration directory, with one
 key or a list. An action named there loses its usual keys:

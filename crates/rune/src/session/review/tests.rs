@@ -1,0 +1,311 @@
+use rune_tools::contract::ExecutionContext;
+
+use super::*;
+use crate::session::test_support::{checkpointed_host, checkpointed_turn, plain_rows, test_host};
+
+fn paint() -> Paint {
+    Paint {
+        accent: String::new(),
+        dim: String::new(),
+        reset: "",
+        diff: DiffStyle::plain(),
+        ascii: true,
+    }
+}
+
+fn change(path: &str, old: Option<&str>, new: Option<&str>) -> Change {
+    let held = |text: Option<&str>| text.map_or(Held::Absent, |text| Held::Text(text.to_owned()));
+    Change::between(
+        Utf8PathBuf::from("/w").join(path),
+        path.to_owned(),
+        &held(old),
+        &held(new),
+    )
+    .expect("a change")
+}
+
+fn shown(review: &mut Review, width: usize) -> Vec<String> {
+    let (rows, _) = review.rows(width, &paint());
+    let rows: Vec<String> = rows.into_iter().map(|row| row.text).collect();
+    plain_rows(&rows)
+        .iter()
+        .map(|row| row.trim_end().to_owned())
+        .collect()
+}
+
+fn numbered(changed: &[usize]) -> String {
+    let mut text = String::new();
+    for line in 1..=20 {
+        let mark = if changed.contains(&line) { "!" } else { "" };
+        let _ = writeln!(text, "line {line}{mark}");
+    }
+    text
+}
+
+fn two_files() -> Review {
+    Review::new(
+        vec![
+            change("src/a.rs", Some(&numbered(&[])), Some(&numbered(&[2, 15]))),
+            change("Cargo.lock", Some("one\n"), Some("two\n")),
+        ],
+        &Closed::new(),
+    )
+}
+
+#[test]
+fn created_and_edited_files_are_listed_with_why_they_come_there() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = Utf8PathBuf::from_path_buf(dir.path().to_owned()).expect("utf8");
+    let mut host = test_host();
+    host.context = ExecutionContext::new(root.clone());
+    std::fs::write(root.join("edited.rs"), "one\nTWO\n").expect("edited");
+    std::fs::write(root.join("setup.sh"), "new\n").expect("created");
+    std::fs::write(root.join("same.txt"), "same").expect("same");
+    std::fs::write(root.join("ends.txt"), "a\r\n").expect("ends");
+    std::fs::write(root.join("raw"), b"\0").expect("binary");
+    {
+        let mut undo = lock_value(&host.undo.before);
+        undo.insert("edited.rs".into(), Some(b"one\ntwo\n".to_vec()));
+        undo.insert(root.join("setup.sh"), None);
+        // Made and removed in the session: no net change.
+        undo.insert(root.join("gone.txt"), None);
+        undo.insert(root.join("same.txt"), Some(b"same".to_vec()));
+        undo.insert(root.join("ends.txt"), Some(b"a\n".to_vec()));
+        undo.insert(root.join("raw"), Some(b"text".to_vec()));
+    }
+    let entries = diff_entries(&host, None, false).expect("changes");
+    let texts: Vec<&str> = entries.iter().map(|entry| entry.text.as_str()).collect();
+    assert_eq!(texts.len(), 5, "{texts:?}");
+    assert!(
+        texts[0].starts_with("--- /dev/null\n+++ b/setup.sh  (runs or sets up tools)\n"),
+        "{}",
+        texts[0]
+    );
+    let edited = texts[1];
+    assert!(
+        edited.starts_with("--- a/edited.rs\n+++ b/edited.rs\n"),
+        "{edited}"
+    );
+    assert!(
+        edited.contains("- two") && edited.contains("+ TWO"),
+        "{edited}"
+    );
+    assert!(texts[2].contains("b/raw\n    binary"), "{}", texts[2]);
+    assert!(
+        texts[3].contains("only line endings changed"),
+        "{}",
+        texts[3]
+    );
+    // Nobody is told that this is everything when it is not known.
+    assert_eq!(texts[4], COMMANDS_NOT_LISTED);
+    let only = diff_entries(&host, Some("edited.rs"), false).expect("one");
+    assert_eq!(only.len(), 2);
+    assert_eq!(
+        diff_entries(&host, Some("docs"), false).expect_err("none"),
+        "no changes under docs"
+    );
+}
+
+/// What a command changed was not in `/diff`, and after coming back to a session
+/// nothing was, since only the file tools of this run were known.
+#[test]
+fn what_commands_changed_is_in_the_review() {
+    let Some((_root, workspace, host)) = checkpointed_host() else {
+        return;
+    };
+    let write = |name: &str, text: &str| {
+        std::fs::create_dir_all(workspace.join(name).parent().expect("folder")).expect("folder");
+        std::fs::write(workspace.join(name), text).expect("write");
+    };
+    checkpointed_turn(&host, 1, || {
+        write("a.txt", "by a command\n");
+        write("deep/made.rs", "fn made() {}\n");
+    });
+    write("own.txt", "by the user\n");
+    // The file tools name files from the workspace on: no second entry.
+    let named = Some(b"first\n".to_vec());
+    lock_value(&host.undo.before).insert("./a.txt".into(), named);
+    lock_value(&host.undo.before).insert("deep/made.rs".into(), None);
+    let names = |under: Option<&str>| -> Vec<String> {
+        let changes = changes(&host, under, false).unwrap_or_default();
+        changes.into_iter().map(|change| change.shown).collect()
+    };
+    assert_eq!(names(None), ["deep/made.rs", "a.txt"]);
+    assert_eq!(names(Some("deep")), ["deep/made.rs"]);
+    assert!(names(Some("own.txt")).is_empty());
+    let entries = diff_entries(&host, None, false).expect("changes");
+    assert!(entries[1].text.contains("- first"), "{}", entries[1].text);
+    assert!(
+        entries
+            .iter()
+            .all(|entry| entry.text != COMMANDS_NOT_LISTED)
+    );
+    // Undone, it is no change any more.
+    host.checkpoint_restore(crate::checkpoint::RestoreAsk::UndoConfirm, false)
+        .expect("undone");
+    assert!(names(None).is_empty());
+}
+
+#[test]
+fn generated_files_are_closed_and_the_rest_is_open() {
+    let mut review = two_files();
+    let rows = shown(&mut review, 60);
+    assert_eq!(rows[0], "> - src/a.rs  +2 -2");
+    assert_eq!(rows[1], "     1  1   line 1");
+    assert_eq!(rows[2], "     2    - line 2");
+    assert_eq!(rows[3], "        2 + line 2!");
+    assert!(rows.contains(&"    ...".to_owned()), "{rows:?}");
+    assert_eq!(
+        rows.last().map(String::as_str),
+        Some("  + Cargo.lock  +1 -1  generated")
+    );
+}
+
+#[test]
+fn every_row_with_a_place_is_the_line_it_stands_for() {
+    let mut review = two_files();
+    review.toggle_all();
+    review.toggle_all();
+    for spot in review.spots() {
+        review.at = spot;
+        let (rows, here) = review.rows(80, &paint());
+        assert_eq!(rows[here].spot, Some(spot));
+        let text = review.text_at(spot);
+        assert!(
+            rows[here].text.contains(text),
+            "{text}: {}",
+            rows[here].text
+        );
+        assert!(rows[here].text.starts_with("> "));
+    }
+}
+
+#[test]
+fn keys_go_by_lines_changes_and_files_and_stop_at_the_ends() {
+    let mut review = two_files();
+    let place = |file, line| Spot { file, line };
+    review.step(-1);
+    assert_eq!(review.at, place(0, None));
+    review.step(2);
+    assert_eq!(review.at, place(0, Some(1)));
+    // The second hunk, then around to the first.
+    assert!(review.next(false));
+    let second = review.at;
+    assert!(review.starts_hunk(second) && second.line > Some(1));
+    assert!(review.next(false));
+    assert_eq!(review.at, place(0, Some(0)));
+    review.step(isize::MAX);
+    assert_eq!(review.at, place(1, None));
+    review.step(isize::MIN);
+    assert_eq!(review.at, place(0, None));
+
+    review.query = "LINE 15!".to_owned();
+    assert!(review.next(false));
+    assert_eq!(review.text_at(review.at), "line 15!");
+    review.query = "nowhere".to_owned();
+    assert!(!review.next(false));
+
+    // A file that has been read is closed, and the next one is there.
+    review.toggle();
+    assert_eq!((review.at, review.open[0]), (place(1, None), false));
+}
+
+#[test]
+fn comments_name_the_file_the_line_and_what_it_says() {
+    let mut review = two_files();
+    assert_eq!(review.message(), None);
+    let at = |review: &Review, text: &str| {
+        let mut spots = review.spots().into_iter();
+        spots
+            .find(|spot| review.text_at(*spot) == text)
+            .expect("spot")
+    };
+    let (added, file) = (
+        at(&review, "line 15!"),
+        Spot {
+            file: 1,
+            line: None,
+        },
+    );
+    let removed = at(&review, "line 2");
+    for (spot, comment) in [
+        (file, "why did this change?"),
+        (added, "say what the mark means"),
+        (removed, "keep this"),
+    ] {
+        review.comments.insert(spot, comment.to_owned());
+    }
+    assert_eq!(
+        review.message().as_deref(),
+        Some(
+            "Comments on the changes:\n\
+             \n\
+             src/a.rs, line 2 before the change\n\
+             > line 2\n\
+             keep this\n\
+             \n\
+             src/a.rs:15\n\
+             > line 15!\n\
+             say what the mark means\n\
+             \n\
+             Cargo.lock\n\
+             why did this change?"
+        )
+    );
+    // They are where they were made, whatever the width.
+    for width in [80, 24] {
+        review.bodies.clear();
+        let rows = shown(&mut review, width);
+        let line = rows.iter().position(|row| row.contains("+ line 15!"));
+        let comment = rows.iter().position(|row| row.contains("| say what"));
+        assert_eq!(line.map(|line| line + 1), comment, "{rows:?}");
+        assert!(rows.iter().all(|row| str_width(row) <= width), "{rows:?}");
+    }
+}
+
+#[test]
+fn a_closed_file_stays_closed_until_it_changes_again() {
+    let mut closed = Closed::new();
+    let mut review = two_files();
+    review.toggle();
+    review.close(&mut closed);
+    assert_eq!(closed.len(), 1, "a generated file is closed by itself");
+
+    let same = change("src/a.rs", Some(&numbered(&[])), Some(&numbered(&[2, 15])));
+    let mut review = Review::new(vec![same], &closed);
+    assert_eq!(shown(&mut review, 60), ["> + src/a.rs  +2 -2"]);
+
+    let other = change("src/a.rs", Some(&numbered(&[])), Some(&numbered(&[2])));
+    let mut review = Review::new(vec![other], &closed);
+    let rows = shown(&mut review, 80);
+    assert_eq!(rows[0], "> - src/a.rs  +1 -1  changed since you closed it");
+    review.close(&mut closed);
+    assert!(closed.is_empty());
+}
+
+#[test]
+fn a_file_name_cannot_draw_on_the_screen() {
+    let mut review = Review::new(
+        vec![change("a\u{1b}[2J.rs", None, Some("x\u{1b}[2J\n"))],
+        &Closed::new(),
+    );
+    let (rows, _) = review.rows(80, &paint());
+    assert!(rows.iter().all(|row| !row.text.contains('\u{1b}')));
+    review.comments.insert(
+        Spot {
+            file: 0,
+            line: Some(0),
+        },
+        "x".to_owned(),
+    );
+    assert!(!review.message().expect("message").contains('\u{1b}'));
+    assert!(!review.plain_text().contains('\u{1b}'));
+}
+
+#[test]
+fn a_long_name_keeps_its_end_on_a_narrow_screen() {
+    let name = "src/cart/total_price_with_discount.py";
+    let mut review = Review::new(vec![change(name, None, Some("x"))], &Closed::new());
+    let rows = shown(&mut review, 44);
+    assert!(rows[0].contains(".py  new, 1 line"), "{rows:?}");
+}

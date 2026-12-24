@@ -24,10 +24,9 @@ use super::servers::{mcp_command, mcp_login};
 use super::status::{SessionInfo, render_settings, render_status, set_statusline};
 use super::text::{error_note, output_lines};
 use super::theme::{set_theme_named, theme_names};
-use super::undo::diff_entries;
 use super::viewer::view_text;
 use super::warming::ends_warming;
-use super::{SessionHost, aside, lock_value, model_picker};
+use super::{SessionHost, aside, lock_value, model_picker, review};
 use crate::checkpoint::RestoreAsk;
 use crate::session_log;
 
@@ -141,10 +140,12 @@ impl Conversation<'_> {
                 note("accessible mode: copy the reply from terminal scrollback".to_owned());
             }
             Handled::Copy(arguments) => note(self.copy(&arguments)),
-            Handled::Diff(path) => match diff_entries(host, path.as_deref()) {
-                Ok(entries) if keys.reader.is_active() && !host.accessible => {
-                    view_text(keys.reader, host, entries)?;
+            Handled::Diff(path) if keys.reader.is_active() && !host.accessible => {
+                if let Err(line) = review::review(keys.reader, host, path.as_deref(), false) {
+                    note(line);
                 }
+            }
+            Handled::Diff(path) => match review::diff_entries(host, path.as_deref(), false) {
                 Ok(entries) => {
                     for entry in entries {
                         note(format!("{}\n", entry.text));
@@ -568,7 +569,7 @@ pub(super) fn turn_command(
                 turn_reply(host),
                 no_conversation,
             )),
-            Handled::Diff(path) => match diff_entries(host, path.as_deref()) {
+            Handled::Diff(path) => match review::diff_entries(host, path.as_deref(), true) {
                 Ok(entries) => {
                     lines.extend(entries.into_iter().flat_map(|entry| {
                         entry.text.lines().map(str::to_owned).collect::<Vec<_>>()

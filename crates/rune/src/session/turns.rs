@@ -30,8 +30,7 @@ use super::composer::{edit_draft, prompt_marker, put_in_draft};
 use super::questions::{collect_accessible_questions, collect_questions, questions_line};
 use super::screen::{LockedSink, sync_layout};
 use super::text::styled;
-use super::undo::diff_entries;
-use super::viewer::{view_text, view_transcript};
+use super::viewer::view_transcript;
 use super::{SessionHost, lock_value};
 
 /// Messages typed while a turn runs, not yet part of it.
@@ -465,11 +464,8 @@ pub(super) fn run_steerable<T: Send>(
                         TurnCommandKind::Run if name == "diff" => {
                             reader.clear();
                             let path = (!arguments.trim().is_empty()).then(|| arguments.trim());
-                            match diff_entries(host, path) {
-                                Ok(entries) => {
-                                    let _ = view_text(reader, host, entries);
-                                    host.draw_stream_with("", 0);
-                                }
+                            match super::review::review(reader, host, path, true) {
+                                Ok(()) => host.draw_stream_with(reader.line(), reader.column()),
                                 Err(line) => host.draw_notice_with(&line, "", 0),
                             }
                             return;
