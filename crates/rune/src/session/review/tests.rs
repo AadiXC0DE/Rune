@@ -97,7 +97,7 @@ fn created_and_edited_files_are_listed_with_why_they_come_there() {
         texts[3]
     );
     // Nobody is told that this is everything when it is not known.
-    assert_eq!(texts[4], COMMANDS_NOT_LISTED);
+    assert!(texts[4].starts_with("without checkpoints"), "{}", texts[4]);
     let only = diff_entries(&host, Some("edited.rs"), false).expect("one");
     assert_eq!(only.len(), 2);
     assert_eq!(
@@ -125,10 +125,11 @@ fn what_commands_changed_is_in_the_review() {
     // The file tools name files from the workspace on: no second entry.
     let named = Some(b"first\n".to_vec());
     lock_value(&host.undo.before).insert("./a.txt".into(), named);
-    lock_value(&host.undo.before).insert("deep/made.rs".into(), None);
+    lock_value(&host.undo.before).insert("deep/../deep/made.rs".into(), None);
     let names = |under: Option<&str>| -> Vec<String> {
         let changes = changes(&host, under, false).unwrap_or_default();
-        changes.into_iter().map(|change| change.shown).collect()
+        let files = changes.files.into_iter();
+        files.map(|change| change.shown).collect()
     };
     assert_eq!(names(None), ["deep/made.rs", "a.txt"]);
     assert_eq!(names(Some("deep")), ["deep/made.rs"]);
@@ -138,7 +139,7 @@ fn what_commands_changed_is_in_the_review() {
     assert!(
         entries
             .iter()
-            .all(|entry| entry.text != COMMANDS_NOT_LISTED)
+            .all(|entry| !entry.text.starts_with("without checkpoints"))
     );
     // Undone, it is no change any more.
     host.checkpoint_restore(crate::checkpoint::RestoreAsk::UndoConfirm, false)
@@ -308,4 +309,113 @@ fn a_long_name_keeps_its_end_on_a_narrow_screen() {
     let mut review = Review::new(vec![change(name, None, Some("x"))], &Closed::new());
     let rows = shown(&mut review, 44);
     assert!(rows[0].contains(".py  new, 1 line"), "{rows:?}");
+}
+
+fn text(text: &str) -> Held {
+    Held::Text(text.to_owned())
+}
+
+fn facts(old: &Held, new: &Held) -> Option<String> {
+    let change = Change::between("/w/f".into(), "f".to_owned(), old, new)?;
+    let note = change.note.clone().unwrap_or_default();
+    Some(format!("{}|{note}", change.facts()))
+}
+
+/// Each of these was shown as something it was not.
+#[test]
+fn what_is_no_text_is_told_as_it_is() {
+    let binary = |bytes: &[u8]| Held::from_bytes(bytes.to_vec());
+    let link = || Held::was(Was::Link(Ok(b"a".to_vec())));
+    for (old, new, expected) in [
+        // A log no snapshot held was cut short: it is not new.
+        (
+            Held::was(Was::Large),
+            text("x\n"),
+            Some("|text now, was too large for a snapshot"),
+        ),
+        (link(), text("a\n"), Some("|text now, was a link to a")),
+        (link(), Held::link("a"), None),
+        (
+            link(),
+            Held::link("b"),
+            Some("|a link to b, was a link to a"),
+        ),
+        (binary(b"\0a"), binary(b"\0a"), None),
+        (binary(b"\0a"), binary(b"\0b"), Some("|binary")),
+        (binary(b"\0a"), Held::Absent, Some("deleted|binary")),
+        (Held::Absent, text(""), Some("new, 0 lines|empty file")),
+        (
+            text("a\r\nb\r\n"),
+            text("a\nB\n"),
+            Some("+1 -1  line endings changed too|"),
+        ),
+        (
+            text("a\r\n"),
+            text("a\n"),
+            Some("|only line endings changed"),
+        ),
+    ] {
+        assert_eq!(facts(&old, &new).as_deref(), expected);
+    }
+    // A closed binary file that changes again is open again.
+    let change = |bytes: &[u8]| {
+        Change::between("/w/f".into(), "f".to_owned(), &Held::Absent, &binary(bytes))
+            .expect("a change")
+    };
+    let mut review = Review::new(vec![change(b"\0a")], &Closed::new());
+    review.toggle();
+    let mut closed = Closed::new();
+    review.close(&mut closed);
+    assert_eq!(Review::new(vec![change(b"\0a")], &closed).open, [false]);
+    assert_eq!(Review::new(vec![change(b"\0b")], &closed).open, [true]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_that_can_be_run_now_is_in_the_review() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let Some((_root, workspace, host)) = checkpointed_host() else {
+        return;
+    };
+    let runs = |name: &str| {
+        let mode = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(workspace.join(name), mode).expect("mode");
+    };
+    std::fs::write(workspace.join("b.txt"), "b\n").expect("file");
+    checkpointed_turn(&host, 1, || {
+        runs("a.txt");
+        std::fs::write(workspace.join("b.txt"), "B\n").expect("file");
+        runs("b.txt");
+    });
+    let changes = changes(&host, None, false).expect("changes").files;
+    let told: Vec<String> = changes.iter().map(Change::facts).collect();
+    assert_eq!(
+        told,
+        ["can be run now  text", "+1 -1  can be run now  text"]
+    );
+    assert_eq!(changes[0].note.as_deref(), Some("the content is the same"));
+}
+
+#[test]
+fn what_is_missing_from_the_list_is_said_above_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = Utf8PathBuf::from_path_buf(dir.path().to_owned()).expect("utf8");
+    let mut host = test_host();
+    host.context = ExecutionContext::new(root.clone());
+    for file in 0..=MOST_FILES {
+        lock_value(&host.undo.before).insert(root.join(format!("gone{file}")), Some(vec![b'x']));
+    }
+    let changes = changes(&host, None, false).expect("changes");
+    assert_eq!(changes.files.len(), MOST_FILES);
+    assert!(
+        changes.notes[1].starts_with("1 more changed"),
+        "{:?}",
+        changes.notes
+    );
+    let mut review = two_files();
+    review.notes = changes.notes;
+    let rows = shown(&mut review, 80);
+    assert!(rows[1].starts_with("  1 more changed"), "{rows:?}");
+    assert!(rows[2].starts_with("> - src/a.rs"), "{rows:?}");
 }

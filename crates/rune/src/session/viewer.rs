@@ -481,6 +481,7 @@ fn view_with(
         if let ViewerMode::Search(query) = &mut mode {
             match action {
                 TranscriptAction::Char(c) => query.push(c),
+                TranscriptAction::Pasted => query.push_str(&reader.take_pasted()),
                 TranscriptAction::Backspace => {
                     query.pop();
                 }
@@ -573,6 +574,7 @@ fn view_with(
             TranscriptAction::Char(_)
             | TranscriptAction::Backspace
             | TranscriptAction::Enter
+            | TranscriptAction::Pasted
             | TranscriptAction::Ignored => {}
         }
     }

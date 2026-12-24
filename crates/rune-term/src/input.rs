@@ -407,6 +407,8 @@ pub enum TranscriptAction {
     Backspace,
     /// Enter.
     Enter,
+    /// Text pasted where text is typed; [`KeyReader::take_pasted`] has it.
+    Pasted,
     /// Ignore editing, paste, and non-input events.
     Ignored,
 }
@@ -465,7 +467,11 @@ pub fn transcript_event(keymap: &Keymap, event: &Event) -> TranscriptAction {
 #[must_use]
 pub fn search_event(keymap: &Keymap, event: &Event) -> TranscriptAction {
     let Event::Key(key) = event else {
-        return TranscriptAction::Ignored;
+        return if matches!(event, Event::Paste(_)) {
+            TranscriptAction::Pasted
+        } else {
+            TranscriptAction::Ignored
+        };
     };
     if key.kind == KeyEventKind::Release {
         return TranscriptAction::Ignored;
@@ -517,6 +523,10 @@ pub struct KeyReader {
     owed: Option<KeyAction>,
     /// The character behind the last key a one-key answer was read from.
     answered_with: Option<char>,
+    /// The last text pasted into a search or a comment, as one line.
+    pasted: String,
+    /// An event read to see what follows another one.
+    ahead: Option<Event>,
 }
 
 /// A plain left or right arrow, for a menu that gives them a meaning.
@@ -577,6 +587,8 @@ impl KeyReader {
             typed_at: None,
             owed: None,
             answered_with: None,
+            pasted: String::new(),
+            ahead: None,
         }
     }
 
@@ -602,6 +614,8 @@ impl KeyReader {
             typed_at: None,
             owed: None,
             answered_with: None,
+            pasted: String::new(),
+            ahead: None,
         }
     }
 
@@ -1118,16 +1132,38 @@ impl KeyReader {
     /// Polls viewer navigation, leaving the complete composer untouched.
     /// While `typing` a search, characters arrive as text.
     pub fn poll_transcript(&mut self, timeout: Duration, typing: bool) -> Option<TranscriptAction> {
-        if !self.active || !crossterm::event::poll(timeout).unwrap_or(false) {
-            return None;
-        }
-        let event = read_event().ok()?;
+        let event = match self.ahead.take() {
+            Some(event) => event,
+            None if !self.active || !crossterm::event::poll(timeout).unwrap_or(false) => {
+                return None;
+            }
+            None => read_event().ok()?,
+        };
         self.note_focus(&event);
-        Some(if typing {
-            search_event(&self.keymap, &event)
-        } else {
-            transcript_event(&self.keymap, &event)
-        })
+        if !typing {
+            return Some(transcript_event(&self.keymap, &event));
+        }
+        let action = search_event(&self.keymap, &event);
+        if let Event::Paste(text) = &event {
+            self.pasted = one_line(text);
+        }
+        // The Windows console hands a paste on key by key, and what is typed must
+        // not end in the middle of it: what followed would be read as commands.
+        if cfg!(windows)
+            && action == TranscriptAction::Enter
+            && crossterm::event::poll(Duration::ZERO).unwrap_or(false)
+        {
+            self.ahead = read_event().ok();
+            if self.ahead.as_ref().is_some_and(is_pressed) {
+                return Some(TranscriptAction::Char(' '));
+            }
+        }
+        Some(action)
+    }
+
+    /// Takes the text of the last [`TranscriptAction::Pasted`].
+    pub fn take_pasted(&mut self) -> String {
+        std::mem::take(&mut self.pasted)
     }
 
     /// Records a focus report.
@@ -1640,6 +1676,17 @@ pub enum SecretStep {
 }
 
 /// Reads the next terminal event, as the keyboard layout means it.
+/// Pasted text as one line that draws nothing but itself.
+fn one_line(text: &str) -> String {
+    let clean = crate::transcript::sanitize(text);
+    clean.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Whether an event is a key going down, and not one let go.
+const fn is_pressed(event: &Event) -> bool {
+    matches!(event, Event::Key(key) if !matches!(key.kind, KeyEventKind::Release))
+}
+
 fn read_event() -> std::io::Result<Event> {
     crossterm::event::read().map(|event| as_typed(event, cfg!(windows)))
 }
@@ -1818,6 +1865,24 @@ mod tests {
     }
 
     /// `AltGr` with a key, as the Windows console reports it.
+    /// A paste into a search or a comment was passed over without a word.
+    #[test]
+    fn a_paste_is_text_where_text_is_typed() {
+        let keymap = Keymap::default();
+        let paste = Event::Paste("see\n https://example.test/a\u{1b}[2J\r\n".to_owned());
+        assert_eq!(search_event(&keymap, &paste), TranscriptAction::Pasted);
+        assert_eq!(transcript_event(&keymap, &paste), TranscriptAction::Ignored);
+        assert_eq!(
+            one_line("see\n https://example.test/a\r\n"),
+            "see https://example.test/a"
+        );
+        assert!(!one_line("a\u{1b}[2Jb").contains('\u{1b}'));
+        let mut key = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(is_pressed(&Event::Key(key)));
+        key.kind = KeyEventKind::Release;
+        assert!(!is_pressed(&Event::Key(key)));
+    }
+
     #[test]
     fn what_a_layout_needs_altgr_for_is_typed() {
         let altgr = |c| {
@@ -2121,6 +2186,8 @@ mod tests {
             typed_at: None,
             owed: None,
             answered_with: None,
+            pasted: String::new(),
+            ahead: None,
         }
     }
 

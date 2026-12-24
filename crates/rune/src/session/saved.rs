@@ -27,6 +27,9 @@ impl SessionHost {
     pub(super) fn follow_session(&self, paths: &Paths, id: &SessionId, same_files: bool) {
         self.set_session_id(id.as_str());
         self.review.begin_conversation();
+        // What the session left behind changed is not this one's.
+        lock_value(&self.undo.before).clear();
+        lock_value(&self.undo.closed).clear();
         if let Some(checkpoints) = &self.undo.checkpoints {
             checkpoints.follow_log(paths, id, same_files);
             // Its turns are counted anew, so the next one is waited for again.
@@ -35,7 +38,6 @@ impl SessionHost {
                 .store(0, std::sync::atomic::Ordering::SeqCst);
             return;
         }
-        // What the session left behind changed is no longer this one's to undo.
         let loaded = lock_value(&self.undo.preimage_dir)
             .as_mut()
             .map(|dir| {

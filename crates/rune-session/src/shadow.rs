@@ -20,7 +20,7 @@ mod first;
 mod modes;
 mod touched;
 
-pub use touched::HeldFile;
+pub use touched::{Entry, HeldFile, Touched};
 
 /// Directory under the state root that holds one shadow per workspace.
 const CHECKPOINTS_DIR: &str = "checkpoints";
@@ -1509,19 +1509,51 @@ mod tests {
             ])
             .expect("touched");
         assert_eq!(STARTED.with(std::cell::Cell::get) - started, 2);
-        let nothing: [&str; 0] = [];
-        assert_eq!(touched.len(), 4);
-        assert_eq!(touched[0], ["a.txt", "with space \u{e9}.txt"]);
-        assert_eq!(touched[1], nothing);
-        assert_eq!(touched[2], ["a.txt"]);
-        assert_eq!(touched[3], nothing);
+        let names: Vec<Vec<&str>> = touched
+            .iter()
+            .map(|files| files.iter().map(|file| file.path.as_str()).collect())
+            .collect();
+        let nothing: Vec<&str> = Vec::new();
+        assert_eq!(names[0], ["a.txt", "with space \u{e9}.txt"]);
+        assert_eq!(names[1..], [nothing.clone(), vec!["a.txt"], nothing]);
         assert!(shadow.touched(&[]).expect("no spans").is_empty());
+        assert_eq!(touched[0][1].before, None);
+        assert_eq!(touched[2][0].after, None);
 
-        let files = ["a.txt", "gone", "with space \u{e9}.txt"];
-        let held = shadow.contents(&second.tree, &files, 3).expect("contents");
-        assert_eq!(held.get("a.txt"), Some(&Ok(b"b\n".to_vec())));
-        assert_eq!(held.get("with space \u{e9}.txt"), Some(&Err(4)));
+        let object = |file: &Option<Entry>| file.as_ref().expect("an entry").object.clone();
+        let (a, new) = (object(&touched[2][0].before), object(&touched[0][1].after));
+        let none = "0".repeat(a.len());
+        let held = shadow.contents(&[&a, &none, &new], 3).expect("contents");
+        assert_eq!(held.get(&a), Some(&Ok(b"b\n".to_vec())));
+        assert_eq!(held.get(&new), Some(&Err(4)));
         assert_eq!(held.len(), 2);
+    }
+
+    /// A log a snapshot left out for its size looked like a new file once it was
+    /// cut short, and one that a turn made was not told of at all.
+    #[test]
+    fn a_large_file_is_told_where_it_comes_and_where_it_shrinks() {
+        if !git_present() {
+            return;
+        }
+        let fixture = fixture();
+        let shadow = open(&fixture);
+        let write = |name: &str, bytes: usize| {
+            std::fs::write(fixture.workspace.join(name), vec![b'x'; bytes]).expect("write");
+        };
+        let taken = |message: &str| shadow.snapshot("s1", message).expect("snapshot").tree;
+        let large = usize::try_from(LARGE_FILE_BYTES).expect("size") + 1;
+        write("old.log", large);
+        let first = taken("one");
+        write("old.log", 2);
+        write("made.bin", large);
+        let second = taken("two");
+        let touched = shadow.touched(&[(first, second)]).expect("touched");
+        let told: Vec<(&str, bool, bool)> = touched[0]
+            .iter()
+            .map(|file| (file.path.as_str(), file.was_large, file.after.is_some()))
+            .collect();
+        assert_eq!(told, [("old.log", true, true), ("made.bin", false, false)]);
     }
 
     #[test]

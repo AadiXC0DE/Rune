@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::hash::{Hash as _, Hasher as _};
+use std::hash::Hasher as _;
 use std::time::Duration;
 
 use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
@@ -18,6 +18,7 @@ use rune_term::width::{str_width, truncate_to_width, wrap};
 use super::text::shorten_middle;
 use super::viewer::TranscriptScreen;
 use super::{SessionHost, lock_value};
+use crate::checkpoint::{HeldFile, Was};
 use crate::review_order::{Rank, rank};
 
 /// Largest file whose text is compared.
@@ -36,21 +37,57 @@ pub(super) type Closed = BTreeMap<Utf8PathBuf, u64>;
 enum Held {
     Absent,
     Text(String),
-    /// Why there is no text to compare.
-    Other(String),
+    /// Why there is no text to compare, and what tells one state from another.
+    Other(String, u64),
+}
+
+fn mark(value: impl std::hash::Hash) -> u64 {
+    let mut hasher = std::hash::DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
 }
 
 impl Held {
+    fn other(what: impl Into<String>) -> Self {
+        let what = what.into();
+        let mark = mark(&what);
+        Self::Other(what, mark)
+    }
+
     fn from_bytes(bytes: Vec<u8>) -> Self {
+        let mark = mark(&bytes);
         if bytes.contains(&0) {
-            return Self::Other("binary".to_owned());
+            return Self::Other("binary".to_owned(), mark);
         }
-        String::from_utf8(bytes)
-            .map_or_else(|_| Self::Other("not UTF-8 text".to_owned()), Self::Text)
+        String::from_utf8(bytes).map_or_else(
+            |_| Self::Other("not UTF-8 text".to_owned(), mark),
+            Self::Text,
+        )
+    }
+
+    fn from_store(held: HeldFile) -> Self {
+        match held {
+            Ok(bytes) => Self::from_bytes(bytes),
+            Err(bytes) => Self::too_large(bytes),
+        }
     }
 
     fn too_large(bytes: usize) -> Self {
-        Self::Other(format!("too large to show, {bytes} bytes"))
+        Self::other(format!("too large to show, {bytes} bytes"))
+    }
+
+    fn link(target: &str) -> Self {
+        Self::other(format!("a link to {}", target.replace('\\', "/")))
+    }
+
+    fn was(was: Was) -> Self {
+        match was {
+            Was::Absent => Self::Absent,
+            Was::File(held) => Self::from_store(held),
+            Was::Link(held) => Self::link(&String::from_utf8_lossy(&held.unwrap_or_default())),
+            Was::Large => Self::other("too large for a snapshot"),
+            Was::Repository => Self::other("another repository"),
+        }
     }
 
     /// The file as it is now.
@@ -59,8 +96,12 @@ impl Held {
         let Ok(meta) = std::fs::symlink_metadata(path) else {
             return Self::Absent;
         };
+        if meta.is_symlink() {
+            let target = std::fs::read_link(path).unwrap_or_default();
+            return Self::link(&target.to_string_lossy());
+        }
         if !meta.is_file() {
-            return Self::Other("not a regular file".to_owned());
+            return Self::other("not a regular file");
         }
         match usize::try_from(meta.len()) {
             Ok(bytes) if bytes <= LARGEST => {
@@ -82,12 +123,11 @@ impl Held {
     }
 
     fn mark(&self) -> u64 {
-        let mut hasher = std::hash::DefaultHasher::new();
         match self {
-            Self::Absent => {}
-            Self::Text(text) | Self::Other(text) => text.hash(&mut hasher),
+            Self::Absent => 0,
+            Self::Text(text) => mark(text),
+            Self::Other(_, mark) => *mark,
         }
-        hasher.finish()
     }
 }
 
@@ -114,6 +154,8 @@ struct Change {
     note: Option<String>,
     added: usize,
     removed: usize,
+    /// What the counts do not tell, such as that it can be run now.
+    also: Vec<&'static str>,
     /// Tells one state of the file from another.
     mark: u64,
 }
@@ -123,9 +165,16 @@ impl Change {
     fn between(path: Utf8PathBuf, shown: String, old: &Held, new: &Held) -> Option<Self> {
         let (created, deleted) = (old.is_absent(), new.is_absent());
         let (mut lines, mut starts) = (Vec::new(), Vec::new());
+        let mut also = Vec::new();
         let note = match (old, new) {
             (Held::Absent, Held::Absent) => return None,
-            (Held::Other(why), _) | (_, Held::Other(why)) => Some(why.clone()),
+            (Held::Other(_, was), Held::Other(_, is)) if was == is => return None,
+            (Held::Other(was, _), Held::Other(is, _)) if was != is => {
+                Some(format!("{is}, was {was}"))
+            }
+            (_, Held::Other(is, _)) => Some(is.clone()),
+            (Held::Other(was, _), Held::Absent) => Some(was.clone()),
+            (Held::Other(was, _), Held::Text(_)) => Some(format!("text now, was {was}")),
             _ => {
                 let (before, after) = (
                     old.text().unwrap_or_default(),
@@ -133,6 +182,9 @@ impl Change {
                 );
                 if !created && !deleted && before == after {
                     return None;
+                }
+                if !created && !deleted && before.contains("\r\n") != after.contains("\r\n") {
+                    also.push("line endings changed too");
                 }
                 for hunk in diff::hunks(before, after, 1) {
                     starts.push(lines.len());
@@ -147,6 +199,7 @@ impl Change {
                     if created || deleted {
                         "empty file".to_owned()
                     } else {
+                        also.clear();
                         "only line endings changed".to_owned()
                     }
                 })
@@ -161,6 +214,7 @@ impl Change {
             added: count(Op::Added),
             removed: count(Op::Removed),
             mark: new.mark(),
+            also,
             path,
             shown,
             lines,
@@ -209,27 +263,46 @@ impl Change {
             _ if self.note.is_some() => String::new(),
             _ => format!("+{} -{}", self.added, self.removed),
         };
-        let why = self.rank.why();
-        if !facts.is_empty() && !why.is_empty() {
-            facts.push_str("  ");
+        for more in self.also.iter().copied().chain([self.rank.why()]) {
+            if !facts.is_empty() && !more.is_empty() {
+                facts.push_str("  ");
+            }
+            facts.push_str(more);
         }
-        facts.push_str(why);
         facts
     }
 }
 
 /// A path of a tool call or a snapshot, starting from the workspace unless it is
-/// absolute. Part by part, since the long form of a path on Windows knows no `/`.
+/// absolute. Part by part, since the long form of a path on Windows knows neither
+/// `/` nor `..`.
 fn inside(workspace: &Utf8Path, path: &Utf8Path) -> Utf8PathBuf {
-    if path.is_absolute() {
-        return path.to_owned();
+    let mut found = if path.is_absolute() {
+        Utf8PathBuf::new()
+    } else {
+        workspace.to_owned()
+    };
+    for part in path.components() {
+        match part {
+            Utf8Component::CurDir => {}
+            Utf8Component::ParentDir => {
+                found.pop();
+            }
+            part => found.push(part),
+        }
     }
-    path.components()
-        .filter(|part| *part != Utf8Component::CurDir)
-        .fold(workspace.to_owned(), |path, part| path.join(part))
+    found
 }
 
-/// What the session changed at or under `under`, in the order worth reading.
+/// What the session changed, in the order worth reading, and what has to be said
+/// of the list itself.
+#[derive(Default)]
+struct Changes {
+    files: Vec<Change>,
+    notes: Vec<String>,
+}
+
+/// What the session changed at or under `under`.
 ///
 /// With checkpoints that is whatever its turns changed, commands included, also
 /// before the session was resumed. Without them only its file tools are known.
@@ -237,16 +310,9 @@ fn changes(
     host: &SessionHost,
     under: Option<&str>,
     running: bool,
-) -> std::result::Result<Vec<Change>, String> {
+) -> std::result::Result<Changes, String> {
     let workspace = host.context.workspace().to_owned();
-    let limit = under.map(|path| {
-        let path = Utf8Path::new(path.trim_end_matches('/'));
-        if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            workspace.join(path)
-        }
-    });
+    let limit = under.map(|path| inside(&workspace, Utf8Path::new(path)));
     let wanted = |path: &Utf8Path| limit.as_ref().is_none_or(|limit| path.starts_with(limit));
     let shown = |path: &Utf8Path| {
         path.strip_prefix(&workspace).map_or_else(
@@ -254,28 +320,62 @@ fn changes(
             |relative| relative.as_str().replace('\\', "/"),
         )
     };
-    let between = |path: &Utf8Path, old: &Held| {
-        Change::between(path.to_owned(), shown(path), old, &Held::now(path))
+    let between = |path: &Utf8Path, old: &Held, new: &Held| {
+        Change::between(path.to_owned(), shown(path), old, new)
     };
     let mut found: BTreeMap<Utf8PathBuf, Change> = BTreeMap::new();
+    let mut notes = Vec::new();
     if let Some(checkpoints) = &host.undo.checkpoints {
         let changed = checkpoints
             .changed_files(running, LARGEST, SNAPSHOT_WAIT)
             .map_err(|error| format!("could not read the checkpoints: {}", error.message()))?;
-        for (name, held) in changed {
-            let path = inside(&workspace, Utf8Path::new(&name));
+        if changed.unfinished {
+            notes.push(
+                "a snapshot is still being written: what commands changed is not listed yet"
+                    .to_owned(),
+            );
+        }
+        for turn in changed.late {
+            notes.push(format!(
+                "turn {turn} may have changed more: its first snapshot came late"
+            ));
+        }
+        for file in changed.files {
+            let path = inside(&workspace, Utf8Path::new(&file.path));
             if !wanted(&path) {
                 continue;
             }
-            let old = match held {
-                None => Held::Absent,
-                Some(Ok(bytes)) => Held::from_bytes(bytes),
-                Some(Err(bytes)) => Held::too_large(bytes),
-            };
-            if let Some(change) = between(&path, &old) {
+            let now = file.repository.map_or_else(
+                || Held::now(&path),
+                |commit| Held::other(format!("another repository, at {commit:.10}")),
+            );
+            let old = Held::was(file.was);
+            let runs = file.runs.map(|runs| {
+                if runs {
+                    "can be run now"
+                } else {
+                    "cannot be run any more"
+                }
+            });
+            let mut change = between(&path, &old, &now);
+            if change.is_none() && runs.is_some() && !now.is_absent() {
+                // Nothing but that changed.
+                change = between(&path, &Held::Absent, &now).map(|change| Change {
+                    created: false,
+                    note: Some("the content is the same".to_owned()),
+                    lines: Vec::new(),
+                    starts: Vec::new(),
+                    added: 0,
+                    ..change
+                });
+            }
+            if let Some(mut change) = change {
+                change.also.extend(runs);
                 found.insert(path, change);
             }
         }
+    } else {
+        notes.push("without checkpoints, what commands changed is not listed here".to_owned());
     }
     // What no checkpoint holds, such as a file git ignores or one elsewhere.
     for (path, original) in &*lock_value(&host.undo.before) {
@@ -289,24 +389,36 @@ fn changes(
             Some(bytes) if bytes.len() > LARGEST => Held::too_large(bytes.len()),
             Some(bytes) => Held::from_bytes(bytes.clone()),
         };
-        if let Some(change) = between(path, &old) {
+        if let Some(change) = between(path, &old, &Held::now(path)) {
             found.insert(path.clone(), change);
         }
     }
     if found.is_empty() {
-        return Err(under.map_or_else(
+        let none = under.map_or_else(
             || "no changes in this session".to_owned(),
             |path| format!("no changes under {path}"),
-        ));
+        );
+        // Without checkpoints that is said once at the start of a session.
+        let known = host.undo.checkpoints.is_none() || notes.is_empty();
+        return Err(if known {
+            none
+        } else {
+            format!("{none}; {}", notes.join("; "))
+        });
     }
-    let mut changes: Vec<Change> = found.into_values().collect();
-    changes.sort_by(|a, b| (a.rank, &a.shown).cmp(&(b.rank, &b.shown)));
-    changes.truncate(MOST_FILES);
-    Ok(changes)
+    let mut files: Vec<Change> = found.into_values().collect();
+    rune_core::sort::by(&mut files, |a, b| {
+        (a.rank, &a.shown).cmp(&(b.rank, &b.shown))
+    });
+    if files.len() > MOST_FILES {
+        let more = files.len().saturating_sub(MOST_FILES);
+        notes.push(format!(
+            "{more} more changed; `/diff <folder>` shows the files of one folder"
+        ));
+        files.truncate(MOST_FILES);
+    }
+    Ok(Changes { files, notes })
 }
-
-/// Said where only the file tools are known.
-const COMMANDS_NOT_LISTED: &str = "without checkpoints, what commands changed is not listed here";
 
 /// The changes as text, one entry for each file: `--- a/{path}` and
 /// `+++ b/{path}`, or `/dev/null`, then the hunks with line numbers.
@@ -317,6 +429,7 @@ pub(super) fn diff_entries(
 ) -> std::result::Result<Vec<Entry>, String> {
     let changes = changes(host, under, running)?;
     let mut entries: Vec<Entry> = changes
+        .files
         .iter()
         .map(|change| {
             let label = |absent: bool, side: &str| {
@@ -342,9 +455,7 @@ pub(super) fn diff_entries(
             ))
         })
         .collect();
-    if host.undo.checkpoints.is_none() {
-        entries.push(Entry::notice(COMMANDS_NOT_LISTED));
-    }
+    entries.extend(changes.notes.into_iter().map(Entry::notice));
     Ok(entries)
 }
 
@@ -381,8 +492,8 @@ struct Review {
     comments: BTreeMap<Spot, String>,
     at: Spot,
     query: String,
-    /// Whether commands may have changed more than is listed.
-    partial: bool,
+    /// What has to be said of the list itself, above it.
+    notes: Vec<String>,
     /// The rows of each file at one width, which never change.
     bodies: BTreeMap<usize, Vec<String>>,
 }
@@ -415,7 +526,7 @@ impl Review {
                 line: None,
             },
             query: String::new(),
-            partial: false,
+            notes: Vec::new(),
             bodies: BTreeMap::new(),
         }
     }
@@ -527,11 +638,13 @@ impl Review {
     /// The rows at `width` columns, and which of them the reader is on.
     fn rows(&mut self, width: usize, paint: &Paint) -> (Vec<Row>, usize) {
         let mut rows: Vec<Row> = Vec::new();
-        if self.partial {
-            rows.push(Row {
-                spot: None,
-                text: format!("  {}{COMMANDS_NOT_LISTED}{}", paint.dim, paint.reset),
-            });
+        for note in &self.notes {
+            for line in wrap(note, width.saturating_sub(2).max(8)) {
+                rows.push(Row {
+                    spot: None,
+                    text: format!("  {}{line}{}", paint.dim, paint.reset),
+                });
+            }
         }
         let mut here = 0;
         for (file, change) in self.changes.iter().enumerate() {
@@ -680,8 +793,8 @@ pub(super) fn review(
     running: bool,
 ) -> std::result::Result<(), String> {
     let changes = changes(host, under, running)?;
-    let mut review = Review::new(changes, &lock_value(&host.undo.closed));
-    review.partial = host.undo.checkpoints.is_none();
+    let mut review = Review::new(changes.files, &lock_value(&host.undo.closed));
+    review.notes = changes.notes;
     show(reader, host, review).map_err(|error| error.message().to_owned())
 }
 
@@ -791,6 +904,7 @@ fn show(reader: &mut KeyReader, host: &SessionHost, mut review: Review) -> Resul
         if let Mode::Search(text) | Mode::Comment(text) = &mut mode {
             match action {
                 TranscriptAction::Char(c) => text.push(c),
+                TranscriptAction::Pasted => text.push_str(&reader.take_pasted()),
                 TranscriptAction::Backspace => {
                     text.pop();
                 }
@@ -850,8 +964,10 @@ fn show(reader: &mut KeyReader, host: &SessionHost, mut review: Review) -> Resul
                 host.show(b"\x1b[0m\x1b[2J\x1b[H\x1b[?25l");
                 surface = rune_term::frame::FrameSurface::new(drawn.0, drawn.1)?;
             }
-            TranscriptAction::Char(_) | TranscriptAction::Backspace | TranscriptAction::Ignored => {
-            }
+            TranscriptAction::Char(_)
+            | TranscriptAction::Backspace
+            | TranscriptAction::Pasted
+            | TranscriptAction::Ignored => {}
         }
     }
     drop(screen);
