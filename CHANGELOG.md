@@ -1027,6 +1027,13 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 - Nothing is called verified any more that no test looked at: a script in a folder of tests
   counted as the test suite whatever it did, and so did a test runner asked for its version.
+- A model that had changed a file and tested it in one command was often asked to test again,
+  which cost two requests and never found anything. Whether something ran after the change is
+  now told by when files changed and when the command printed, not by its words. Tests that
+  passed after the last change count as such whatever the command does after them.
+- The reports of `pytest -q` and of Python's own `unittest` are read, so a run shows how many
+  tests passed and failed first.
+- `/cost`, `rune usage` and `--json` tell how many tokens Claude models spent on reasoning.
 - A certificate that is not accepted, as behind a company proxy or with a wrong clock, and a
   proxy that wants a password were taken for a broken connection and tried ten times. They
   are explained at once, with what to do.

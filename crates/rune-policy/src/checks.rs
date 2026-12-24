@@ -300,6 +300,42 @@ pub fn check_follows_change(line: &str, changed: &[String]) -> bool {
         && !code_writes(rest)
 }
 
+/// True when a line runs a check or some program after a command that can have changed
+/// files. Reading and writing files, tidying up and formatting do not count.
+#[must_use]
+pub fn tries_after_change(line: &str) -> bool {
+    /// Programs and words of the shell that try nothing.
+    const TRIES_NOTHING: &[&str] = &[
+        ":", "[", "apt", "apt-get", "awk", "black", "brew", "cat", "cd", "chmod", "chown", "cp",
+        "done", "echo", "export", "false", "fi", "for", "git", "gofmt", "if", "isort", "ln",
+        "mkdir", "mktemp", "mv", "patch", "pip", "pip3", "prettier", "printf", "rm", "rmdir",
+        "rustfmt", "sed", "set", "sleep", "tee", "test", "touch", "true", "type", "unset", "wait",
+        "which",
+    ];
+    let commands = split(line);
+    let changes = commands.iter().position(|command| !only_reads(command));
+    let after = changes.map_or(0, |at| at.saturating_add(1));
+    commands.iter().skip(after).any(|command| {
+        if is_check(command) || is_check_script(command) {
+            return true;
+        }
+        let words = program_words(command);
+        let Some((program, arguments)) = words.split_first() else {
+            return false;
+        };
+        let second = arguments.first().map(String::as_str);
+        let in_place = matches!(program.as_str(), "ruby" | "perl")
+            && arguments.iter().any(|word| edits_in_place(word));
+        let formats = arguments
+            .iter()
+            .take(3)
+            .any(|word| matches!(word.as_str(), "black" | "isort" | "pip" | "prettier"))
+            || matches!(second, Some("fmt" | "format" | "install" | "add" | "i"));
+        let nothing = TRIES_NOTHING.contains(&program_name(program));
+        !(nothing || in_place || formats || only_reads(command))
+    })
+}
+
 /// How the code of a script writes, moves or removes a file, or runs another program.
 const WRITES_IN_CODE: &[&str] = &[
     ".write(",
@@ -1071,6 +1107,29 @@ mod tests {
             "sed -i s/a/b/ a.py",
         ] {
             assert!(!check_follows_change(line, &changed), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_program_can_be_tried_after_a_change_in_the_same_line() {
+        for line in [
+            "python3 fix.py; python3 -m app.cli --level x",
+            "cat > /tmp/c.py <<'E'\nx\nE\npython3 /tmp/c.py",
+            "sed -i s/a/b/ a.sh; d=$(mktemp -d); printf x > $d/i; sh render.sh $d/i",
+            "sed -i s/a/b/ a.rs && cargo test",
+        ] {
+            assert!(tries_after_change(line), "{line}");
+        }
+        for line in [
+            "python3 fix.py; git diff --stat",
+            "sed -i s/a/b/ a.py; cat a.py; echo done",
+            "sed -i s/a/b/ a.py; perl -pi -e 's/a/b/' b.py; ls",
+            "python3 fix.py; npm install; npx prettier --write .",
+            "cat > a.py <<'E'\nx\nE\nchmod +x a.py; rm b.py",
+            "python3 -c 'print(1)'",
+            "",
+        ] {
+            assert!(!tries_after_change(line), "{line}");
         }
     }
 

@@ -20,7 +20,7 @@ use rune_core::budget::BudgetSet;
 use rune_core::error::{ErrorCode, Result, RuneError};
 
 use crate::contract::{
-    Activity, BackgroundTask, CheckRun, ExecutionContext, Tool, ToolOutput,
+    Activity, BackgroundTask, CheckRun, ExecutionContext, Printed, Tool, ToolOutput,
     validate_closed_arguments,
 };
 use crate::hosts::tell_refused;
@@ -1472,7 +1472,10 @@ fn observe(
     push_newest(&mut body, &unseen.newest, unseen.skipped);
     let mut body = crate::plain_output::plain(body);
     if let Some(exit) = exit {
-        check = Some(with_exit(check_run(&body), exit));
+        check = Some(CheckRun {
+            printed: printed(process),
+            ..with_exit(check_run(&body), exit)
+        });
         // A finished test run leads with its verdict, which the cut below
         // always keeps, because the start of the output survives it.
         if let Some(counts) = crate::test_report::parse(&body) {
@@ -1552,7 +1555,19 @@ fn check_run(body: &str) -> CheckRun {
         failed_tests,
         failing: names,
         signature,
+        printed: None,
     }
+}
+
+/// When a finished command printed, and when it reported that all its tests passed.
+fn printed(process: &Process) -> Option<Printed> {
+    Some(Printed {
+        first: process.stdout().first_arrival()?,
+        passed: process.stdout().latest_with(|text| {
+            crate::test_report::parse(&crate::plain_output::plain(text.to_owned()))
+                .is_some_and(|counts| counts.failed == 0 && counts.passed > 0)
+        }),
+    })
 }
 
 /// Sets a check run's exit status: the code of a command that exited, else none.

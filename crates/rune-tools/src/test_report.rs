@@ -45,6 +45,7 @@ pub fn parse(output: &str) -> Option<Counts> {
         .or_else(|| jest(output))
         .or_else(|| vitest(output))
         .or_else(|| pytest(output))
+        .or_else(|| unittest(output))
         .or_else(|| mocha(output))
         .or_else(|| go(output))
 }
@@ -137,13 +138,36 @@ fn vitest(output: &str) -> Option<Counts> {
     })
 }
 
-/// `=== 1 failed, 3 passed, 2 skipped in 0.12s ===`.
+/// `=== 1 failed, 3 passed, 2 skipped in 0.12s ===`, and with `-q` the same without the
+/// frame.
 fn pytest(output: &str) -> Option<Counts> {
+    /// Whether all that stands before the time are numbers of tests, which prose is not.
+    fn only_counts(line: &str) -> bool {
+        line.split_once(" in ").is_some_and(|(counts, time)| {
+            time.starts_with(|first: char| first.is_ascii_digit())
+                && counts.split(", ").all(|part| {
+                    part.split_once(' ').is_some_and(|(number, what)| {
+                        number.parse::<u64>().is_ok()
+                            && [
+                                "passed",
+                                "failed",
+                                "skipped",
+                                "error",
+                                "errors",
+                                "warning",
+                                "warnings",
+                                "xfailed",
+                                "xpassed",
+                                "deselected",
+                            ]
+                            .contains(&what)
+                    })
+                })
+        })
+    }
     let line = output.lines().rev().map(str::trim).find(|line| {
-        line.starts_with('=')
-            && line.ends_with('=')
-            && (line.contains(" passed") || line.contains(" failed"))
-            && line.contains(" in ")
+        let framed = line.starts_with('=') && line.ends_with('=') && line.contains(" in ");
+        (framed || only_counts(line)) && (line.contains(" passed") || line.contains(" failed"))
     })?;
     Some(Counts {
         passed: number_before(line, " passed").unwrap_or_default(),
@@ -152,6 +176,45 @@ fn pytest(output: &str) -> Option<Counts> {
             .saturating_add(number_before(line, " error").unwrap_or_default()),
         skipped: number_before(line, " skipped").unwrap_or_default(),
     })
+}
+
+/// `Ran 5 tests in 0.01s`, then `OK (skipped=1)` or `FAILED (failures=1, errors=2)`, once
+/// for each run.
+fn unittest(output: &str) -> Option<Counts> {
+    let mut ran = None;
+    let mut found: Option<Counts> = None;
+    for line in output.lines().map(str::trim) {
+        if let Some((count, _)) = line
+            .strip_prefix("Ran ")
+            .and_then(|rest| rest.split_once(" test"))
+        {
+            ran = count.parse::<u64>().ok();
+            continue;
+        }
+        let verdict = line.split(' ').next().unwrap_or_default();
+        if !matches!(verdict, "OK" | "FAILED") {
+            continue;
+        }
+        let Some(count) = ran.take().filter(|count| *count > 0) else {
+            continue;
+        };
+        let part = |name: &str| {
+            let (_, rest) = line.split_once(name)?;
+            let end = rest.find(|ch: char| !ch.is_ascii_digit());
+            rest[..end.unwrap_or(rest.len())].parse::<u64>().ok()
+        };
+        let failed = part("failures=")
+            .unwrap_or_default()
+            .saturating_add(part("errors=").unwrap_or_default())
+            .max(u64::from(verdict == "FAILED"));
+        let skipped = part("skipped=").unwrap_or_default();
+        found.get_or_insert_with(Counts::default).add(Counts {
+            passed: count.saturating_sub(failed).saturating_sub(skipped),
+            failed,
+            skipped,
+        });
+    }
+    found
 }
 
 /// `3 passing (12ms)`, `1 failing`, `2 pending`.
@@ -330,6 +393,43 @@ mod tests {
             failed,
             skipped,
         })
+    }
+
+    #[test]
+    fn python_reports_are_read_with_and_without_a_frame() {
+        let counts = |output: &str| parse(output).map(|counts| counts.to_string());
+        for (output, expected) in [
+            ("...F\n1 failed, 3 passed in 0.12s\n", "3 passed, 1 failed"),
+            ("5 passed, 2 warnings in 1.20s\n", "5 passed, 0 failed"),
+            (
+                "== 5 passed, 1 skipped in 0.1s ==\n",
+                "5 passed, 0 failed, 1 skipped",
+            ),
+            ("----\nRan 5 tests in 0.001s\n\nOK\n", "5 passed, 0 failed"),
+            (
+                "Ran 1 test in 0.001s\n\nOK (skipped=1)\n",
+                "0 passed, 0 failed, 1 skipped",
+            ),
+            (
+                "Ran 6 tests in 0.001s\n\nFAILED (failures=1, errors=2)\n",
+                "3 passed, 3 failed",
+            ),
+            (
+                "Ran 2 tests in 0.1s\n\nOK\nRan 3 tests in 0.1s\n\nFAILED (errors=1)\n",
+                "4 passed, 1 failed",
+            ),
+        ] {
+            assert_eq!(counts(output).as_deref(), Some(expected), "{output}");
+        }
+        for output in [
+            "Ran 0 tests in 0.000s\n\nOK\n",
+            "3 passed the exam in 2 hours",
+            "all passed in 3s",
+            "Ran 5 tests in 0.1s\n",
+            "OK\n",
+        ] {
+            assert_eq!(counts(output), None, "{output}");
+        }
     }
 
     #[test]

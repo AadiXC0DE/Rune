@@ -141,6 +141,17 @@ pub struct CheckRun {
     /// The sorted failing names joined by newlines, or, when none parse, the first 16 hex
     /// digits of the SHA-256 of the output's last 20 lines.
     pub signature: String,
+    /// When it printed something, where that is known.
+    pub printed: Option<Printed>,
+}
+
+/// When a finished command printed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Printed {
+    /// When its first output came.
+    pub first: std::time::SystemTime,
+    /// When a report of tests that all passed came, or the last of them.
+    pub passed: Option<std::time::SystemTime>,
 }
 
 /// Encodes bytes as standard base64 with padding.
