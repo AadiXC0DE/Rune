@@ -50,6 +50,12 @@ fn vendors() -> RouteServer {
                 json!({"data": [{"id": GPT}]})
             });
         }
+        if asked.body.contains("Reach the limit.") {
+            return Reply::error(
+                429,
+                &json!({"error": {"type": "usage_limit_reached", "message": "The usage limit has been reached", "resets_in_seconds": 7200}}),
+            );
+        }
         let first = !asked.body.contains(r#""type":"tool_result""#);
         // The reviewer reads the same words, and has no tools.
         let call = [
@@ -547,6 +553,23 @@ fn helpers_summaries_and_children_use_the_account_they_work_for() {
     assert!(
         shown.contains(&format!("{SONNET} on anthropic@work")),
         "{shown}"
+    );
+}
+
+#[test]
+fn at_a_limit_the_other_account_is_named_and_not_used() {
+    let home = Home::connected();
+    let output = home.run(&["ask", "Reach the limit."]);
+    let shown = text(&output);
+    assert!(!output.status.success(), "{shown}");
+    assert!(
+        shown.contains(&format!("--provider anthropic@work --model {SONNET}")),
+        "{shown}"
+    );
+    let used = keys(&home.server, 0);
+    assert!(
+        !used.is_empty() && used.iter().all(|key| key == OWN),
+        "{used:?}"
     );
 }
 
