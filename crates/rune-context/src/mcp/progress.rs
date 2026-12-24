@@ -1,4 +1,5 @@
-//! What a server says of a call while it runs: its progress reports.
+//! What a server says of a call while it runs: its progress reports, and the
+//! state of a call it answered with a job.
 //!
 //! The text is the server's, so it is reduced to one short printable line, and
 //! it is for the person watching. The model is given results only.
@@ -12,6 +13,12 @@ const EVERY: Duration = Duration::from_millis(250);
 
 /// Characters of a line that are passed on.
 const SHOWN: usize = 160;
+
+/// Longest and shortest time between two looks at a job, whatever its server
+/// asks for, and the time when it asks for none.
+const SLOWEST: u64 = 60_000;
+const FASTEST: u64 = 500;
+const UNSAID: u64 = 1_000;
 
 /// Passes on what a server says of one call, the newest line at most every
 /// [`EVERY`].
@@ -43,7 +50,7 @@ impl<'a> Reporter<'a> {
     }
 
     /// Takes a line to pass on as soon as it may be.
-    fn say(&mut self, line: String) {
+    pub(super) fn say(&mut self, line: String) {
         if !line.is_empty() {
             self.held = Some(line);
             self.tick();
@@ -95,13 +102,13 @@ fn line(report: &Value) -> String {
 }
 
 /// The text in a field of a server's object, or nothing.
-fn field<'v>(object: &'v Value, name: &str) -> &'v str {
+pub(super) fn field<'v>(object: &'v Value, name: &str) -> &'v str {
     object.get(name).and_then(Value::as_str).unwrap_or_default()
 }
 
 /// Untrusted text as one line of at most [`SHOWN`] characters, without control
 /// characters and those that hide text or turn its direction.
-fn clean(text: &str) -> String {
+pub(super) fn clean(text: &str) -> String {
     let mut out = String::new();
     let mut length = 0_usize;
     // No more is read than could be shown, however long the text is.
@@ -125,6 +132,18 @@ fn clean(text: &str) -> String {
         length = length.saturating_add(1);
     }
     out.trim_end().to_owned()
+}
+
+/// The job a server answered a tool call with, if that is what the answer is.
+pub(super) fn job(answer: &Value) -> Option<&Value> {
+    let job = answer.get("task")?;
+    (answer.get("content").is_none() && !field(job, "taskId").is_empty()).then_some(job)
+}
+
+/// Time until the next look at a job, as its server asks within our bounds.
+pub(super) fn interval(job: &Value) -> Duration {
+    let asked = job.get("pollInterval").and_then(Value::as_u64);
+    Duration::from_millis(asked.unwrap_or(UNSAID).clamp(FASTEST, SLOWEST))
 }
 
 #[cfg(test)]
@@ -194,6 +213,30 @@ mod tests {
             assert!(started.elapsed() < Duration::from_secs(60));
             std::thread::sleep(Duration::from_millis(5));
             reporter.tick();
+        }
+    }
+
+    #[test]
+    fn a_job_is_told_from_a_result_and_looked_at_within_bounds() {
+        let answer = json!({"task": {"taskId": "a", "status": "working"}});
+        assert!(job(&answer).is_some());
+        for result in [
+            json!({"content": []}),
+            json!({"content": [], "task": {"taskId": "a"}}),
+            json!({"task": {"taskId": ""}}),
+            json!({"task": "a"}),
+        ] {
+            assert!(job(&result).is_none(), "{result}");
+        }
+        for (asked, waited) in [
+            (json!(5_000), 5_000),
+            (json!(0), FASTEST),
+            (json!(u64::MAX), SLOWEST),
+            (json!(-1), UNSAID),
+            (json!(null), UNSAID),
+        ] {
+            let job = json!({ "pollInterval": asked });
+            assert_eq!(interval(&job), Duration::from_millis(waited), "{asked}");
         }
     }
 }

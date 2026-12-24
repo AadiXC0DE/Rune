@@ -56,6 +56,8 @@ pub struct Projection {
     pub tools: Vec<ProjectedTool>,
     /// One line per refused entry, naming what was wrong with it.
     pub warnings: Vec<String>,
+    /// The server's names of the tools it can run as a job.
+    pub jobs: Vec<String>,
 }
 
 /// Projects one tool.
@@ -115,6 +117,14 @@ pub fn project_page(server: &str, result: &Value) -> Result<Projection> {
                         tool.name
                     ));
                     continue;
+                }
+                if matches!(
+                    entry
+                        .pointer("/execution/taskSupport")
+                        .and_then(Value::as_str),
+                    Some("optional" | "required")
+                ) {
+                    page.jobs.push(tool.server_tool.clone());
                 }
                 page.tools.push(tool);
             }

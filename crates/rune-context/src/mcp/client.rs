@@ -23,7 +23,8 @@
 //!
 //! A call borrows its server: the entry leaves the shared state while the call
 //! runs, so a call that takes minutes holds up neither other servers nor what is
-//! asked about this one.
+//! asked about this one. A call answered with a job borrows it for each look at
+//! the job, and other calls to the same server run in between.
 //!
 //! Two rules keep a broken server from taking the session down with it. Every
 //! operation is bounded, so a hung server cannot hold a turn open: a report of
@@ -48,7 +49,7 @@ use rune_core::error::{ErrorCode, Result, RuneError};
 
 use crate::mcp::cache;
 use crate::mcp::config::{ServerConfig, Transport};
-use crate::mcp::progress::Reporter;
+use crate::mcp::progress::{self, Reporter};
 use crate::mcp::protocol::{self, Incoming, MAX_FRAME_BYTES};
 use crate::mcp::schema::{ProjectedTool, Projection, project_page};
 
@@ -58,6 +59,15 @@ const INITIALIZE: &str = "initialize";
 const INITIALIZED: &str = "notifications/initialized";
 const TOOLS_LIST: &str = "tools/list";
 const TOOLS_CALL: &str = "tools/call";
+
+/// Asks for the state of a job, for its result, and for its end.
+const TASKS_GET: &str = "tasks/get";
+const TASKS_RESULT: &str = "tasks/result";
+const TASKS_CANCEL: &str = "tasks/cancel";
+
+/// The only revision with jobs in it. The next one took them out again, for an
+/// extension that this revision does not know.
+const JOBS_VERSION: &str = "2025-11-25";
 
 /// Notification that a request is given up.
 const CANCELLED: &str = "notifications/cancelled";
@@ -93,6 +103,14 @@ const CANCEL_NOTICE: Duration = Duration::from_secs(5);
 /// Longest a local server is given to take note of a call that is given up,
 /// before it is ended.
 const LAST_WORD: Duration = Duration::from_millis(250);
+
+/// Longest a server is given to end a job, and to answer a look at one that is
+/// stopped meanwhile.
+const JOB_GRACE: Duration = Duration::from_secs(1);
+
+/// Longest until the first look at a job: many are done at once, and the
+/// interval a server asks for is meant for those that are not.
+const FIRST_LOOK: Duration = Duration::from_secs(1);
 
 /// How much longer a connection lasts than the wait for it, so that the wait
 /// ends first and says why.
@@ -176,6 +194,37 @@ impl Clock {
         } else {
             timeout_error(server, method, silence)
         }
+    }
+}
+
+/// A tool call the server answered with a job.
+struct Job {
+    server: String,
+    tool: String,
+    id: String,
+    /// Whether a process of ours runs it, which takes it along when it ends.
+    local: bool,
+    /// The session of the server that started it.
+    session: u64,
+    patience: Patience,
+    limit: Option<Instant>,
+}
+
+impl Job {
+    fn deadline_passed(&self) -> bool {
+        remaining(self.limit).is_zero()
+    }
+
+    /// The error for a job nobody can say anything about any more.
+    fn lost(&self, why: &str) -> RuneError {
+        RuneError::new(
+            ErrorCode::TransportFailure,
+            format!(
+                "server `{}` lost the job it was running for `{}`: {why}",
+                self.server, self.tool
+            ),
+        )
+        .with_hint("part of the work may be done; look before running it again")
     }
 }
 
@@ -375,7 +424,13 @@ struct ServerEntry {
     /// Where an HTTP server's bearer token comes from.
     authorizer: Option<Arc<dyn Authorizer>>,
     session: Option<Session>,
+    /// How many sessions were opened, which tells this one from the last.
+    sessions: u64,
     tools: Arc<Vec<ProjectedTool>>,
+    /// The server's names of the tools it runs as jobs, in this session.
+    jobs: Vec<String>,
+    /// Whether it takes a request to end a job.
+    ends_jobs: bool,
     warnings: Vec<String>,
     protocol_version: Option<String>,
     credential_expires_at_ms: Option<u64>,
@@ -542,7 +597,7 @@ impl Client {
             })?;
         let config = state.servers.get(index).map(|entry| entry.config.clone());
         let fresh = config.map(|config| state.entry(config));
-        let (Some(entry), Some(fresh)) = (state.servers.get_mut(index), fresh) else {
+        let (Some(entry), Some(mut fresh)) = (state.servers.get_mut(index), fresh) else {
             return Err(RuneError::new(
                 ErrorCode::NotFound,
                 format!("no MCP server named `{server}`"),
@@ -555,6 +610,8 @@ impl Client {
             ));
         }
         entry.close();
+        // A job of the session that ends here is not taken for one of the next.
+        fresh.sessions = entry.sessions;
         *entry = fresh;
         let result = Self::open_entry(&self.limits, &self.variables, entry);
         if let Err(error) = &result {
@@ -787,7 +844,9 @@ impl Client {
     ///
     /// The lines are the server's words, for a person to watch. A call that is
     /// reported on may take longer than the operation timeout, up to
-    /// `mcp_call_limit_ms`.
+    /// `mcp_call_limit_ms`. One that the server answers with a job is followed
+    /// until the job ends, and its result returned. A cancelled job is ended at
+    /// the server, which keeps running.
     pub fn call_followed(
         &self,
         name: &str,
@@ -817,14 +876,30 @@ impl Client {
             // server rejected rather than one rebuilt from the same arguments.
             let params = json!({ "name": tool, "arguments": arguments });
             let answer = self.call_entry(entry, &params, cancelled, &mut heard)?;
-            Ok(Some((server, tool, answer)))
+            let patience = entry.patience(&self.limits);
+            let job = progress::job(&answer)
+                .filter(|_| entry.protocol_version.as_deref() == Some(JOBS_VERSION))
+                .map(|job| Job {
+                    server: server.clone(),
+                    tool: tool.clone(),
+                    id: progress::field(job, "taskId").to_owned(),
+                    local: matches!(entry.config.transport, Transport::Stdio { .. }),
+                    session: entry.sessions,
+                    patience,
+                    limit: Instant::now().checked_add(patience.limit),
+                });
+            Ok(Some((server, tool, answer, job)))
         })?;
-        let Some((server, tool, answer)) = found.flatten() else {
+        let Some((server, tool, mut answer, job)) = found.flatten() else {
             return Err(
                 RuneError::new(ErrorCode::NotFound, format!("no mcp tool named `{name}`"))
                     .with_hint("list the tools again; a server may have restarted"),
             );
         };
+        if let Some(job) = job {
+            let state = answer.get("task").cloned().unwrap_or_default();
+            answer = self.follow(&job, state, cancelled, &mut heard)?;
+        }
         let limit = self.limits.get_usize(LimitName::MaxToolResultBytes);
         Ok(reduce_result(&server, &tool, &answer, limit))
     }
@@ -872,6 +947,150 @@ impl Client {
         match &mut loan.entry {
             Some(entry) => work(entry, &cancelled).map(Some),
             None => Ok(None),
+        }
+    }
+
+    /// Follows a job until it ends and returns its result.
+    fn follow(
+        &self,
+        job: &Job,
+        mut state: Value,
+        cancelled: &dyn Fn() -> bool,
+        heard: &mut Reporter<'_>,
+    ) -> Result<Value> {
+        let mut said = String::new();
+        let mut look = FIRST_LOOK;
+        let mut failed = false;
+        // When the server last answered.
+        let mut alive = Instant::now();
+        let ended = 'job: loop {
+            let status = progress::field(&state, "status");
+            if matches!(status, "" | "cancelled") {
+                return Err(job.lost(if status.is_empty() {
+                    "it does not say how the job is"
+                } else {
+                    "the job was cancelled there"
+                }));
+            }
+            let words = progress::clean(progress::field(&state, "statusMessage"));
+            if words != said {
+                heard.say(words.clone());
+                said = words;
+            }
+            // Asking for the result of a job that waits for input is how its
+            // server gets to ask for it.
+            let waits = status == "input_required";
+            let done = waits || matches!(status, "completed" | "failed");
+            if !done || failed {
+                let pause = progress::interval(&state).min(look);
+                let from = Instant::now();
+                while from.elapsed() < pause && !job.deadline_passed() {
+                    if let Err(error) = check_cancelled(Some(cancelled)) {
+                        break 'job error;
+                    }
+                    heard.tick();
+                    let left = pause.saturating_sub(from.elapsed());
+                    std::thread::sleep(left.min(CANCELLATION_POLL));
+                }
+                look = Duration::MAX;
+                if job.deadline_passed() {
+                    let what = format!(
+                        "the job server `{}` runs for `{}` was not done",
+                        job.server, job.tool
+                    );
+                    break too_long(&what, job.patience.limit);
+                }
+            }
+            let method = if done { TASKS_RESULT } else { TASKS_GET };
+            failed = false;
+            match self.ask_about(job, method, job.patience.silence, cancelled, heard) {
+                Ok(answer) if done => return Ok(answer),
+                Ok(answer) => {
+                    state = answer;
+                    alive = Instant::now();
+                }
+                Err(error) if error.code() == ErrorCode::Cancelled => break error,
+                // A remote server can be out of reach for a while, and its jobs go
+                // on meanwhile.
+                Err(error)
+                    if !job.local
+                        && is_passing(&error)
+                        && alive.elapsed() < job.patience.silence =>
+                {
+                    failed = true;
+                }
+                Err(_) if waits => {
+                    break RuneError::new(
+                        ErrorCode::Unsupported,
+                        format!(
+                            "the job server `{}` runs for `{}` waits for input Rune cannot give",
+                            job.server, job.tool
+                        ),
+                    );
+                }
+                // What the call itself failed with.
+                Err(error) if done && !is_passing(&error) => return Err(error),
+                Err(error) => return Err(job.lost(error.message())),
+            }
+        };
+        self.end_job(job);
+        Err(ended)
+    }
+
+    /// Sends one request about a job to the server that runs it.
+    fn ask_about(
+        &self,
+        job: &Job,
+        method: &str,
+        timeout: Duration,
+        cancelled: &dyn Fn() -> bool,
+        heard: &mut Reporter<'_>,
+    ) -> Result<Value> {
+        let wanted = |entry: &ServerEntry| entry.config.name == job.server;
+        self.borrow(&wanted, cancelled, |entry, cancelled| {
+            if job.local && (entry.sessions != job.session || entry.session.is_none()) {
+                return Err(RuneError::new(
+                    ErrorCode::TransportFailure,
+                    "it was ended meanwhile",
+                ));
+            }
+            if entry.session.is_none() {
+                entry.reconnect_for_call(&self.limits, &self.variables)?;
+            }
+            // Giving up on a local server ends it, so it is left the time a
+            // healthy one needs to answer.
+            let asked = Instant::now();
+            let cancelled = || asked.elapsed() > JOB_GRACE && cancelled();
+            let params = json!({ "taskId": job.id });
+            let Some(session) = entry.session.as_mut() else {
+                return Err(unavailable(&job.server));
+            };
+            session.exchange(method, &params, Patience::fixed(timeout), &cancelled, heard)
+        })?
+        .ok_or_else(|| unavailable(&job.server))
+    }
+
+    /// Has the server end a job nobody waits for any more. A local server that
+    /// cannot do so is ended itself.
+    fn end_job(&self, job: &Job) {
+        let from = Instant::now();
+        let late = || from.elapsed() > JOB_GRACE;
+        let wanted = |entry: &ServerEntry| entry.config.name == job.server;
+        let ends = self.borrow(&wanted, &late, |entry, _| {
+            if !entry.ends_jobs && entry.sessions == job.session {
+                entry.end_local();
+            }
+            Ok(entry.ends_jobs)
+        });
+        if matches!(ends, Ok(Some(true))) {
+            let quiet = |_: &str| {};
+            let _ = self.ask_about(
+                job,
+                TASKS_CANCEL,
+                JOB_GRACE,
+                &late,
+                &mut Reporter::new(&quiet),
+            );
         }
     }
 
@@ -1108,7 +1327,10 @@ impl ServerEntry {
             allow: None,
             authorizer: None,
             session: None,
+            sessions: 0,
             tools: Arc::default(),
+            jobs: Vec::new(),
+            ends_jobs: false,
             warnings: Vec::new(),
             protocol_version: None,
             credential_expires_at_ms: None,
@@ -1145,6 +1367,13 @@ impl ServerEntry {
         Patience {
             silence,
             limit: limit.max(silence),
+        }
+    }
+
+    /// Ends a local server; the next call starts it again.
+    fn end_local(&mut self) {
+        if matches!(self.session, Some(Session::Stdio(_))) {
+            self.disconnect();
         }
     }
 
@@ -1318,6 +1547,20 @@ impl ServerEntry {
             tools.retain(|tool| allow.contains(&tool.server_tool));
         }
         self.tools = Arc::new(tools);
+        // A tool may be asked for as a job only when its server says that it
+        // takes such calls at all.
+        let can = |what: &str| {
+            result
+                .pointer("/capabilities/tasks")
+                .is_some_and(|jobs| jobs.pointer(what).is_some())
+        };
+        let jobs = self.protocol_version.as_deref() == Some(JOBS_VERSION);
+        self.jobs = page.jobs;
+        if !jobs || !can("/requests/tools/call") {
+            self.jobs.clear();
+        }
+        self.ends_jobs = can("/cancel");
+        self.sessions = self.sessions.saturating_add(1);
         self.cached = false;
         self.warnings = warnings;
         self.session = Some(session);
@@ -1326,7 +1569,7 @@ impl ServerEntry {
         Ok(())
     }
 
-    /// Runs a tool and returns what the server answered.
+    /// Runs a tool and returns what the server answered: the result, or a job.
     fn call(
         &mut self,
         params: &Value,
@@ -1346,6 +1589,15 @@ impl ServerEntry {
         // An id is used once in a session, so it can name the reports too.
         heard.token = session.next_id();
         if let Some(params) = params.as_object_mut() {
+            let tool = params.get("name").and_then(Value::as_str);
+            if tool.is_some_and(|tool| self.jobs.iter().any(|job| job == tool)) {
+                // The job is kept for as long as it is followed.
+                let kept = u64::try_from(patience.limit.min(LONGEST).as_millis());
+                params.insert(
+                    "task".to_owned(),
+                    json!({ "ttl": kept.unwrap_or_default() }),
+                );
+            }
             params.insert("_meta".to_owned(), json!({ "progressToken": heard.token }));
         }
         let result = session.exchange(TOOLS_CALL, &params, patience, cancelled, heard);
@@ -1498,6 +1750,7 @@ fn list_tools(
         }
         let next = project_page(server, &result)?;
         page.tools.extend(next.tools);
+        page.jobs.extend(next.jobs);
         page.warnings.extend(next.warnings);
 
         let Some(next) = result
@@ -3306,6 +3559,17 @@ fn too_long(what: &str, limit: Duration) -> RuneError {
         ),
     )
     .with_hint("raise mcp_call_limit_ms for longer calls")
+}
+
+/// Whether a request failed in a way that may not last: no connection, no
+/// answer in time, or an error of the server or something in front of it.
+fn is_passing(error: &RuneError) -> bool {
+    let observed = error.detail().observed.as_deref();
+    match error.code() {
+        ErrorCode::TransportFailure | ErrorCode::Timeout => true,
+        ErrorCode::RequestRejected => observed.is_some_and(|status| status.starts_with('5')),
+        _ => false,
+    }
 }
 
 /// Returns the wall clock in milliseconds since the Unix epoch.

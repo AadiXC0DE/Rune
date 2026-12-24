@@ -1,4 +1,4 @@
-//! Calls to MCP servers that take long: progress, giving up, and servers
+//! Calls to MCP servers that take long: progress, jobs, giving up, and servers
 //! that do none of it well. Every case runs over standard input and output and
 //! over HTTP, against the same script.
 
@@ -354,6 +354,111 @@ fn a_server_that_dies_in_the_middle_of_a_call_fails_it_once() {
 }
 
 #[test]
+fn a_job_is_followed_until_it_is_done_and_its_result_is_the_calls() {
+    for server in Server::both(true) {
+        let client = server.client();
+        let (outcome, told) = run(&client, "job");
+        let outcome = outcome.expect("the result");
+        assert_eq!(outcome.text, "the job's result");
+        assert!(!outcome.is_error);
+        assert_eq!(
+            told,
+            ["queued", "part 1 of 3", "part 2 of 3", "part 3 of 3"]
+        );
+        let call = server.wait_for("tools/call");
+        assert_eq!(call["params"]["task"], json!({ "ttl": 3_600_000 }));
+        let looks = server.received("tasks/get");
+        assert_eq!(looks.len(), 3, "{looks:?}");
+        assert_eq!(looks[0]["params"], json!({ "taskId": "job#1" }));
+        assert_eq!(server.received("tasks/result").len(), 1);
+        assert!(server.received("tasks/cancel").is_empty());
+        // A tool that is no job is still called as one is not.
+        run(&client, "plain").0.expect("the result");
+        let plain = server.wait_for("tools/call");
+        assert!(plain["params"].get("task").is_none(), "{plain}");
+    }
+}
+
+#[test]
+fn a_job_that_fails_fails_the_call_with_what_the_tool_said() {
+    for server in Server::both(true) {
+        let client = server.client();
+        let outcome = run(&client, "job-fails").0.expect("a result");
+        assert!(outcome.is_error);
+        assert_eq!(outcome.text, "the build broke");
+        let error = run(&client, "job-breaks").0.expect_err("an error");
+        assert_eq!(error.message(), "the tool threw");
+    }
+}
+
+#[test]
+fn a_cancelled_job_is_ended_at_the_server_which_goes_on() {
+    for server in Server::both(true) {
+        let client = server.client();
+        let looked = || !server.received("tasks/get").is_empty();
+        let (outcome, _) = run_until(&client, "job-forever", &looked);
+        let error = outcome.expect_err("cancelled");
+        assert_eq!(error.code(), ErrorCode::Cancelled, "{error}");
+        assert_eq!(
+            server.wait_for("tasks/cancel")["params"],
+            json!({ "taskId": "job-forever#1" })
+        );
+        // Jobs have a cancellation of their own, and nothing else is ended.
+        assert!(server.received("notifications/cancelled").is_empty());
+        assert!(client.server("long").expect("status").connected);
+        run(&client, "plain").0.expect("the result");
+        assert_eq!(server.received("initialize").len(), 1);
+    }
+}
+
+#[test]
+fn a_job_that_never_ends_is_ended_at_the_limit_for_one_call() {
+    for server in Server::both(true) {
+        let error = run(&server.client_with(2_500), "job-forever")
+            .0
+            .expect_err("given up");
+        assert_eq!(error.code(), ErrorCode::Timeout, "{error}");
+        assert!(error.message().contains("was not done after 2500 ms"));
+        server.wait_for("tasks/cancel");
+    }
+}
+
+#[test]
+fn a_job_its_server_lost_is_reported_as_lost_and_not_run_again() {
+    for server in Server::both(true) {
+        let client = server.client();
+        for (tool, why) in [
+            // Gone with its process. Over HTTP it stays out of reach.
+            ("job-dies", None),
+            ("job-forgotten", Some("Task not found")),
+        ] {
+            let error = run(&client, tool).0.expect_err("lost");
+            let lost = format!("lost the job it was running for `{tool}`");
+            assert!(error.message().contains(&lost), "{error}");
+            assert!(
+                why.is_none_or(|why| error.message().contains(why)),
+                "{error}"
+            );
+            assert!(error.hint().is_some_and(|hint| hint.contains("look")));
+            let calls = server.received("tools/call");
+            let of = calls
+                .iter()
+                .filter(|call| call["params"]["name"] == tool)
+                .count();
+            assert_eq!(of, 1, "{calls:?}");
+        }
+        run(&client, "plain").0.expect("the next call is served");
+    }
+}
+
+#[test]
+fn a_job_can_ask_the_client_something_and_go_on() {
+    let server = Server::stdio(true);
+    let outcome = run(&server.client(), "job-asks").0.expect("a result");
+    assert_eq!(outcome.text, "went on after the answer");
+}
+
+#[test]
 fn a_running_call_holds_up_neither_other_calls_nor_the_state_of_the_servers() {
     for server in Server::both(true) {
         let other = Server::stdio(false);
@@ -365,6 +470,18 @@ fn a_running_call_holds_up_neither_other_calls_nor_the_state_of_the_servers() {
             .expect("connected");
         let stop = AtomicBool::new(false);
         std::thread::scope(|scope| {
+            let job = scope
+                .spawn(|| run_until(&client, "job-forever", &|| stop.load(Ordering::SeqCst)).0);
+            server.wait_for("tasks/get");
+            // The same server answers between two looks at the job.
+            assert_eq!(
+                run(&client, "plain").0.expect("served").text,
+                "a plain result"
+            );
+            stop.store(true, Ordering::SeqCst);
+            job.join().expect("ended").expect_err("cancelled");
+
+            stop.store(false, Ordering::SeqCst);
             let call =
                 scope.spawn(|| run_until(&client, "forever", &|| stop.load(Ordering::SeqCst)).0);
             let started = Instant::now();
