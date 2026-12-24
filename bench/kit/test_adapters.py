@@ -45,7 +45,8 @@ class AdapterCase(unittest.TestCase):
             for attr in ("NAME", "BIN", "VERSION_CMD", "HELP_FLAGS", "VERIFIED", "prepare"):
                 self.assertTrue(hasattr(module, attr), "%s lacks %s" % (stem, attr))
             if module.NAME in RIVALS:
-                self.assertIs(module.VERIFIED, False, module.NAME)
+                proven = module.NAME in ("claude-code", "opencode", "pi")
+                self.assertIs(module.VERIFIED, proven, module.NAME)
         self.assertEqual(sorted(load(n).NAME for n in RIVALS), sorted(RIVALS))
 
     def prepared(self, name):

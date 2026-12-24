@@ -2,7 +2,7 @@
 
 A Claude model is reached over Anthropic's own API, as the provider pi knows by that name with
 another address, so everything pi knows about the model holds. Other models go through a custom
-provider declared in the agent's models file. VERIFIED flips to True only after a clean real run.
+provider declared in the agent's models file.
 """
 
 import json
@@ -14,7 +14,7 @@ HELP_CMD = ["--help"]
 HELP_FLAGS = ["--print", "--mode", "--no-session", "--provider", "--model", "--thinking"]
 DIALECTS = ["chat", "anthropic"]
 SETS_EFFORT = True
-VERIFIED = False
+VERIFIED = True
 
 
 def prepare(ctx):

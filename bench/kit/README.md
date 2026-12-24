@@ -12,10 +12,11 @@ What the kit does and does not promise:
 - A run whose usage could not be read to the end is invalid, never free.
 - The rows of a round can be compared with the provider's bill, and a report says when that was
   not done.
-- No round over Anthropic's own API has been paid for with this version yet. Everything up to the
-  provider was tried against a fake one that keeps a cache and a bill by the published rules.
-- Of the adapters for other products only `claude-code` was seen to finish a task behind the wall,
-  against the fake provider. None has made a clean real run, so all are marked unverified.
+- The first round over Anthropic's own API, with four products, is in
+  [`bench/rounds`](../rounds/haiku-four-agents-results.md). Its total was not yet compared with the
+  provider's invoice.
+- Of the adapters for other products `claude-code`, `opencode` and `pi` have made clean real runs
+  behind the wall. The others are marked unverified.
 
 ## Scripts
 
@@ -340,7 +341,7 @@ Module-level names:
 - `WALL` (default `"always"`): `"if there"` for Rune, `"never"` for the kit's own oracle and noop.
 - `wall_paths()` (optional): more paths the wall has to show for the harness to start.
 
-Every adapter for another product is `VERIFIED = False` until a clean real run has been made with
+An adapter for another product is `VERIFIED = False` until a clean real run has been made with
 it. The unit tests check only the argv, environment and files each adapter produces.
 
 ## Installing other harnesses

@@ -2,7 +2,7 @@
 
 A Claude model is reached over Anthropic's own API, as the provider opencode knows by that name
 with another address. Other models go through a custom OpenAI-compatible provider. The effort is
-the variant of the model, written after a `#`. VERIFIED flips to True only after a clean real run.
+the variant of the model, written after a `#`.
 """
 
 import json
@@ -14,7 +14,7 @@ HELP_CMD = ["run", "--help"]
 HELP_FLAGS = ["--model", "--format", "--auto", "--standalone", "--title"]
 DIALECTS = ["chat", "anthropic"]
 SETS_EFFORT = True
-VERIFIED = False
+VERIFIED = True
 
 
 def prepare(ctx):

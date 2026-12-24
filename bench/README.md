@@ -242,6 +242,9 @@ missing on the machine, such as a compiler that is installed, fails and with it 
 
 ## Cross-harness runs
 
+[`bench/rounds`](rounds/haiku-four-agents-results.md) holds the rounds that were published: the rules
+written before each, the results and every row.
+
 `python3 bench/kit/run.py` runs any set of harnesses over these tasks behind a metering proxy and
 judges them with hidden tests. See `bench/kit/README.md` for the commands and the result format.
 
