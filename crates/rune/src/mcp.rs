@@ -93,30 +93,27 @@ pub struct Configured {
 /// The user servers of the settings as entries in the project file shape.
 #[must_use]
 pub fn user_entries(settings: &Settings) -> BTreeMap<String, Value> {
-    settings
-        .mcp_servers
-        .iter()
-        .map(|(name, server)| {
-            let mut entry = serde_json::Map::new();
-            if let Some(command) = &server.command {
-                entry.insert("command".to_owned(), json!(command));
-                entry.insert("args".to_owned(), json!(server.args));
-                entry.insert("env".to_owned(), json!(server.env));
-                entry.insert("type".to_owned(), json!("stdio"));
-            }
-            if let Some(url) = &server.url {
-                entry.insert("url".to_owned(), json!(url));
-                entry.insert("headers".to_owned(), json!(server.headers));
-                entry.insert("type".to_owned(), json!("http"));
-            }
-            entry.insert("enabled".to_owned(), json!(server.enabled));
-            entry.insert("required".to_owned(), json!(server.required));
-            if let Some(tools) = &server.tools {
-                entry.insert("tools".to_owned(), json!(tools));
-            }
-            (name.clone(), Value::Object(entry))
-        })
-        .collect()
+    let servers = settings.mcp_servers.iter();
+    rune_core::sort::map(servers.map(|(name, server)| {
+        let mut entry = serde_json::Map::new();
+        if let Some(command) = &server.command {
+            entry.insert("command".to_owned(), json!(command));
+            entry.insert("args".to_owned(), json!(server.args));
+            entry.insert("env".to_owned(), json!(server.env));
+            entry.insert("type".to_owned(), json!("stdio"));
+        }
+        if let Some(url) = &server.url {
+            entry.insert("url".to_owned(), json!(url));
+            entry.insert("headers".to_owned(), json!(server.headers));
+            entry.insert("type".to_owned(), json!("http"));
+        }
+        entry.insert("enabled".to_owned(), json!(server.enabled));
+        entry.insert("required".to_owned(), json!(server.required));
+        if let Some(tools) = &server.tools {
+            entry.insert("tools".to_owned(), json!(tools));
+        }
+        (name.clone(), Value::Object(entry))
+    }))
 }
 
 /// The tool allow list of an entry, when it has one.
@@ -1027,13 +1024,11 @@ pub fn project_server_digests(
     workspace: &Utf8Path,
     settings: &Settings,
 ) -> Result<BTreeMap<String, String>> {
-    Ok(project_entries(workspace, settings)?
-        .into_iter()
-        .map(|(name, entry)| {
-            let digest = crate::project_trust::definition_digest(&entry);
-            (name, digest)
-        })
-        .collect())
+    let entries = project_entries(workspace, settings)?.into_iter();
+    Ok(rune_core::sort::map(entries.map(|(name, entry)| {
+        let digest = crate::project_trust::definition_digest(&entry);
+        (name, digest)
+    })))
 }
 
 fn transport_kind(entry: &Value) -> &str {
@@ -1078,10 +1073,7 @@ pub fn project_entries(
             "servers",
         ));
     }
-    Ok(entries
-        .iter()
-        .map(|(name, entry)| (name.clone(), entry.clone()))
-        .collect())
+    Ok(rune_core::sort::map(entries.clone()))
 }
 
 /// Only diagnostic fields are serialized, never transport configuration.

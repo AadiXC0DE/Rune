@@ -173,12 +173,11 @@ impl Approvals {
     /// Records the tools and agent profiles of the workspace as approved,
     /// replacing any earlier set.
     pub fn approve_files(&mut self, workspace: &Utf8Path, brought: &[Brought]) {
-        self.workspaces.entry(key(workspace)).or_default().files = Some(
-            brought
-                .iter()
-                .map(|file| (file_key(file.kind, &file.name), file.digest.clone()))
-                .collect(),
-        );
+        let files = brought
+            .iter()
+            .map(|file| (file_key(file.kind, &file.name), file.digest.clone()));
+        self.workspaces.entry(key(workspace)).or_default().files =
+            Some(rune_core::sort::map(files));
     }
 
     /// What the user said when the project asked for a connection of theirs.

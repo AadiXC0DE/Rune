@@ -3,7 +3,7 @@
 //! The shadow directory lives under the state root and has its own index, so
 //! the workspace's repository, index, refs and hooks are never read or written.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
@@ -719,7 +719,7 @@ impl Shadow {
             return Ok(());
         }
         let listed = self.list(target)?;
-        let held: BTreeMap<&str, Stored<'_>> = stored(&listed).collect();
+        let held: HashMap<&str, Stored<'_>> = stored(&listed).collect();
         let mut wanted = Vec::with_capacity(paths.len());
         for path in paths {
             let stored = *held.get(path).ok_or_else(|| {

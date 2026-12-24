@@ -435,10 +435,8 @@ pub fn context_breakdown(
     let now = measure(dialect, plan)?;
     let (total, anchored) = estimate_input(now, anchor, dialect.name(), &plan.model);
 
-    let mut parts: BTreeMap<&'static str, Share> = CONTEXT_PARTS
-        .iter()
-        .map(|key| (*key, Share::default()))
-        .collect();
+    let mut parts: BTreeMap<&'static str, Share> =
+        rune_core::sort::map(CONTEXT_PARTS.map(|key| (key, Share::default())));
     let mut tools: BTreeMap<String, Share> = BTreeMap::new();
     let mut add = |key: &'static str, bytes: u64, images: u64| {
         let share = parts.entry(key).or_default();

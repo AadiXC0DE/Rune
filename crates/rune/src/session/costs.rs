@@ -410,25 +410,20 @@ struct Served<'a> {
 impl Totals {
     /// Restores persisted counts without dropping usage covered by compaction.
     pub(super) fn from_saved(state: &rune_session::store::SessionState) -> Self {
-        use std::collections::BTreeSet;
-
         use rune_session::event::SessionEvent;
 
         // A legacy final message has no finish marker. Explicit boundaries
         // and streaming journals prevent partial answers from counting as one.
-        let journalled: BTreeSet<_> = state
-            .events
-            .iter()
-            .filter_map(|frame| match frame.event {
-                SessionEvent::AssistantDelta { turn, .. }
-                | SessionEvent::AssistantReset { turn }
-                | SessionEvent::TurnFinished { turn }
-                | SessionEvent::TurnCancelled { turn }
-                | SessionEvent::TurnFailed { turn, .. }
-                | SessionEvent::TurnInterrupted { turn } => Some(turn),
-                _ => None,
-            })
-            .collect();
+        let events = state.events.iter();
+        let journalled = rune_core::sort::set(events.filter_map(|frame| match frame.event {
+            SessionEvent::AssistantDelta { turn, .. }
+            | SessionEvent::AssistantReset { turn }
+            | SessionEvent::TurnFinished { turn }
+            | SessionEvent::TurnCancelled { turn }
+            | SessionEvent::TurnFailed { turn, .. }
+            | SessionEvent::TurnInterrupted { turn } => Some(turn),
+            _ => None,
+        }));
         // For each turn, its responses and the counts written with them. A
         // request may have only one of the two: one that was cut off has no
         // response, and some providers count nothing. A log of an earlier

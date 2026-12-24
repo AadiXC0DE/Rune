@@ -199,11 +199,11 @@ pub fn summarize(records: &[UsageRecord], period: Period, now_ms: i64) -> Summar
         total_cost: None,
         unpriced: 0,
         covered: 0,
-        by_helper: HelperKind::all()
-            .iter()
-            .copied()
-            .map(|kind| (kind, Breakdown::default()))
-            .collect(),
+        by_helper: rune_core::sort::map(
+            HelperKind::all()
+                .iter()
+                .map(|kind| (*kind, Breakdown::default())),
+        ),
         by_model: BTreeMap::new(),
         by_provider: BTreeMap::new(),
         by_account: BTreeMap::new(),

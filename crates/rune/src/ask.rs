@@ -531,10 +531,8 @@ impl HelperSpend {
 
     /// Returns the per-helper object of the JSON result.
     fn report(&self) -> std::collections::BTreeMap<String, UsageReport> {
-        self.by_helper
-            .iter()
-            .map(|(name, usage)| (name.clone(), UsageReport::from(usage)))
-            .collect()
+        let helpers = self.by_helper.iter();
+        rune_core::sort::map(helpers.map(|(name, usage)| (name.clone(), UsageReport::from(usage))))
     }
 }
 
@@ -3275,12 +3273,9 @@ pub fn run(
             .flatten(),
         tests_modified: error.is_none().then_some(outcome.checks.tests_modified),
         changed_files: error.is_none().then(|| {
-            let changed: std::collections::BTreeSet<String> = outcome
-                .checks
-                .changed_files
-                .iter()
-                .map(|path| workspace_relative(&workspace, path))
-                .collect();
+            let changed = outcome.checks.changed_files.iter();
+            let changed =
+                rune_core::sort::set(changed.map(|path| workspace_relative(&workspace, path)));
             u32::try_from(changed.len()).unwrap_or(u32::MAX)
         }),
         stall_notes: outcome.checks.stall_notes,

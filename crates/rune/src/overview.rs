@@ -243,13 +243,12 @@ pub fn elsewhere_line(count: usize) -> Option<String> {
 /// thing in a log is the folder it belongs to.
 #[must_use]
 pub fn session_dirs(paths: &Paths) -> BTreeSet<Utf8PathBuf> {
-    std::fs::read_dir(paths.sessions_dir())
-        .into_iter()
+    let entries = std::fs::read_dir(paths.sessions_dir()).into_iter();
+    let dirs = entries
         .flatten()
         .flatten()
-        .filter_map(|entry| Utf8PathBuf::from_path_buf(entry.path()).ok())
-        .filter(|dir| log_size(dir) > 0)
-        .collect()
+        .filter_map(|entry| Utf8PathBuf::from_path_buf(entry.path()).ok());
+    rune_core::sort::set(dirs.filter(|dir| log_size(dir) > 0))
 }
 
 /// The size of a session's log, zero when it cannot be told.

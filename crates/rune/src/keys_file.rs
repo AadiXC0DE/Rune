@@ -34,23 +34,22 @@ fn parse(text: &str) -> std::result::Result<BTreeMap<String, Vec<String>>, Strin
         format!("the keys file is not valid TOML: {}", err.message())
     })?;
     let not_keys = |id: &str| format!("`{id}` needs a key name or a list of key names");
-    table
-        .into_iter()
-        .map(|(id, value)| {
-            let keys = match value {
-                toml::Value::String(name) => vec![name],
-                toml::Value::Array(items) => items
-                    .into_iter()
-                    .map(|item| match item {
-                        toml::Value::String(name) => Ok(name),
-                        _ => Err(not_keys(&id)),
-                    })
-                    .collect::<std::result::Result<Vec<_>, _>>()?,
-                _ => return Err(not_keys(&id)),
-            };
-            Ok((id, keys))
-        })
-        .collect()
+    let mut overrides = BTreeMap::new();
+    for (id, value) in table {
+        let keys = match value {
+            toml::Value::String(name) => vec![name],
+            toml::Value::Array(items) => items
+                .into_iter()
+                .map(|item| match item {
+                    toml::Value::String(name) => Ok(name),
+                    _ => Err(not_keys(&id)),
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()?,
+            _ => return Err(not_keys(&id)),
+        };
+        overrides.insert(id, keys);
+    }
+    Ok(overrides)
 }
 
 fn invalid(path: &Utf8Path, message: String) -> RuneError {

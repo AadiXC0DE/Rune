@@ -316,10 +316,8 @@ impl Store {
         }
         self.order = order;
         evicted.extend(std::mem::take(&mut self.evicted));
-        self.evicted = evicted
-            .into_iter()
-            .filter(|handle| !self.entries.contains_key(handle))
-            .collect();
+        evicted.retain(|handle| !self.entries.contains_key(handle));
+        self.evicted = evicted;
         // Text kept only in a different earlier directory is read back, so it
         // can be written to this one rather than claimed to be there.
         if let Some(earlier) = self
@@ -786,12 +784,11 @@ pub fn share_directory(from: &Utf8Path, to: &Utf8Path) -> Result<()> {
     };
     rune_core::paths::create_dir_private(to)?;
     rune_core::paths::write_private(&to.join(INDEX_FILE), &index)?;
-    let handles: BTreeSet<Handle> = index
+    let handles = index
         .lines()
         .filter_map(|line| serde_json::from_str::<IndexLine>(line).ok())
-        .filter_map(|line| Handle::parse(&line.handle).ok())
-        .collect();
-    for handle in handles {
+        .filter_map(|line| Handle::parse(&line.handle).ok());
+    for handle in rune_core::sort::set(handles) {
         let (kept, shared) = (content_path(from, &handle), content_path(to, &handle));
         // A link is not followed to a file that was never the session's.
         if std::fs::symlink_metadata(&kept).is_ok_and(|meta| meta.is_file())

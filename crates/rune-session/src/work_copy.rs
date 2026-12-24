@@ -1321,10 +1321,10 @@ fn user_environment() -> BTreeMap<String, String> {
         "GIT_CONFIG_SYSTEM",
         "GIT_CONFIG_NOSYSTEM",
     ];
-    let mut environment: BTreeMap<String, String> = INHERITED
+    let inherited = INHERITED
         .iter()
-        .filter_map(|name| Some(((*name).to_owned(), std::env::var(name).ok()?)))
-        .collect();
+        .filter_map(|name| Some(((*name).to_owned(), std::env::var(name).ok()?)));
+    let mut environment: BTreeMap<String, String> = rune_core::sort::map(inherited);
     for (name, value) in [
         ("GIT_OPTIONAL_LOCKS", "0"),
         ("GIT_TERMINAL_PROMPT", "0"),
