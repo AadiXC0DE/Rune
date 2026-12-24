@@ -61,10 +61,10 @@ use crate::jsonrpc::{FrameError, Id, Message, Notification, Request, Response, R
 use crate::models::{ModelProfile, Models, RequestSettings};
 use crate::prompt::{Prompt, SessionImages};
 use crate::session::{
-    Defaults, HostTool, SessionConfig, Sessions, available_commands_update, config_option_update,
-    config_options, content_chunk, current_mode_update, kind_for_name, message_chunk, modes,
-    notice, plan_update, split_model, text_block, title_update, tool_call, tool_call_update,
-    tool_title, usage_update,
+    At, Defaults, HostTool, LeftToPlan, SessionConfig, Sessions, available_commands_update,
+    config_option_update, config_options, content_chunk, current_mode_update, kind_for_name,
+    message_chunk, modes, notice, plan_update, split_model, text_block, title_update, tool_call,
+    tool_call_update, tool_title, usage_update,
 };
 
 /// Protocol version this server speaks.
@@ -235,6 +235,9 @@ pub struct ServerConfig {
     /// What the program that embeds the server adds to the session this
     /// configuration is for.
     pub extras: Option<Arc<dyn Extras>>,
+    /// Whether the command a client starts the server with signs in when
+    /// [`LOGIN_FLAG`](crate::unconfigured::LOGIN_FLAG) is added to it.
+    pub login: bool,
 }
 
 /// A configuration, with what was learned about its endpoint.
@@ -319,6 +322,7 @@ impl ServerConfig {
             cache_roots: Vec::new(),
             session_setup: None,
             extras: None,
+            login: false,
         })
     }
 
@@ -803,7 +807,12 @@ impl<W: Write + Send + 'static> Server<W> {
             .unwrap_or("unknown");
         self.note(format_args!("client `{client}` opened a connection"));
         let images = self.config.dialect.provider().capabilities().images;
-        Ok(welcome(images, &json!([])))
+        let methods = if self.config.login {
+            crate::unconfigured::login_methods(params)
+        } else {
+            json!([])
+        };
+        Ok(welcome(images, &methods))
     }
 
     /// Answers `session/new`.
@@ -1150,15 +1159,21 @@ impl<W: Write + Send + 'static> Server<W> {
         provider: &str,
         model: &str,
     ) -> std::result::Result<(), RpcError> {
-        let busy = || {
-            RpcError::invalid_request(format!(
-                "session `{id}` has a turn running; choose a model of another provider once it ends"
-            ))
-            .with_data(json!({"code": "turn_running"}))
-        };
         if self.is_busy(id) {
-            return Err(busy());
+            return Err(still_running(id));
         }
+        self.move_now(id, provider, model, true)
+    }
+
+    /// [`Self::move_session`] while nothing of the session runs. `chosen` says
+    /// that the user chose the model.
+    fn move_now(
+        &self,
+        id: &str,
+        provider: &str,
+        model: &str,
+        chosen: bool,
+    ) -> std::result::Result<(), RpcError> {
         {
             let mut setups = self
                 .setups
@@ -1168,7 +1183,7 @@ impl<W: Write + Send + 'static> Server<W> {
                 .get_mut(id)
                 .ok_or_else(|| RpcError::from_rune(&crate::session::unknown_session(id)))?;
             // Nothing else holds it between two turns.
-            let setup = Arc::get_mut(slot).ok_or_else(busy)?;
+            let setup = Arc::get_mut(slot).ok_or_else(|| still_running(id))?;
             let Some(extras) = setup.config.extras.clone() else {
                 return Err(RpcError::internal("the session has no other provider"));
             };
@@ -1178,8 +1193,108 @@ impl<W: Write + Send + 'static> Server<W> {
             *slot = Arc::new(Setup::new(next));
         }
         self.lock_sessions()?
-            .move_model(id, provider, model)
+            .move_model(id, provider, model, chosen)
             .map_err(|err| RpcError::from_rune(&err))
+    }
+
+    /// Puts a session on the model its mode asks for, before its next turn: the
+    /// one set for plan mode while it plans, the one it was on afterwards. Not
+    /// when the mode changes, so a client that steps through the modes costs
+    /// nothing. What cannot be done is told, and the turn goes on where it is.
+    fn follow_mode(&self, id: &str) {
+        let setup = self.setup(id);
+        let (planning, here, left) = {
+            let Ok(mut sessions) = self.sessions.lock() else {
+                return;
+            };
+            let Ok(session) = sessions.get(id) else {
+                return;
+            };
+            let planning = session.config().planning;
+            let here = (setup.provider.clone(), session.config().model.clone());
+            let Ok(slot) = sessions.left_to_plan(id) else {
+                return;
+            };
+            if planning == slot.is_some() {
+                return;
+            }
+            (planning, here, slot.take())
+        };
+        let refused = if planning {
+            let Some(wanted) = setup
+                .extras
+                .as_ref()
+                .and_then(|extras| extras.plan_model(&here.1))
+            else {
+                return;
+            };
+            // Nothing may hold it while the session moves.
+            drop(setup);
+            let went = wanted.and_then(|(provider, model)| {
+                let there = (provider.or_else(|| here.0.clone()), model);
+                self.lend(id, &here, &there).map(|()| there)
+            });
+            let (planned_on, refused) = match went {
+                Ok(there) => (Some(there), None),
+                Err(why) => (None, Some(why)),
+            };
+            let on = here.1.clone();
+            if let Ok(mut sessions) = self.sessions.lock()
+                && let Ok(slot) = sessions.left_to_plan(id)
+            {
+                *slot = Some(LeftToPlan {
+                    back: here,
+                    planned_on,
+                });
+            }
+            refused.map(|why| format!("plan_model cannot be used: {why}; planning on {on}"))
+        } else {
+            let Some(left) = left.filter(|left| left.planned_on.as_ref() == Some(&here)) else {
+                return;
+            };
+            drop(setup);
+            self.lend(id, &here, &left.back).err().map(|why| {
+                format!(
+                    "cannot go back to {}: {why}; staying on {}",
+                    left.back.1, here.1
+                )
+            })
+        };
+        if let Some(line) = refused {
+            self.tell(id, "agent_message_chunk", &line);
+        } else if let Ok(state) = self.session_state(id) {
+            self.send(&Message::Notification(config_option_update(
+                id,
+                &state["configOptions"],
+            )));
+        }
+    }
+
+    /// Moves a session from `here` to `there` without making it the model the
+    /// user chose.
+    fn lend(&self, id: &str, here: &At, there: &At) -> std::result::Result<(), String> {
+        if here == there {
+            return Ok(());
+        }
+        let unavailable = || "the session state is unavailable".to_owned();
+        {
+            let setup = self.setup(id);
+            self.sessions
+                .lock()
+                .map_err(|_| unavailable())?
+                .leave_model(id, |config, images| setup.earlier(config, images));
+        }
+        match &there.0 {
+            Some(provider) if here.0.as_ref() != Some(provider) => self
+                .move_now(id, provider, &there.1, false)
+                .map_err(|err| err.message),
+            _ => self
+                .sessions
+                .lock()
+                .map_err(|_| unavailable())?
+                .lend_model(id, &there.1)
+                .map_err(|err| err.message().to_owned()),
+        }
     }
 
     /// Answers `session/set_mode`. A client that shows the options is told that one
@@ -1591,10 +1706,19 @@ fn run_queued<W: Write + Send + 'static>(server: &Arc<Server<W>>, first: Queued)
     }
 }
 
+/// The refusal to change what a running turn stands on.
+fn still_running(id: &str) -> RpcError {
+    RpcError::invalid_request(format!(
+        "session `{id}` has a turn running; choose a model of another provider once it ends"
+    ))
+    .with_data(json!({"code": "turn_running"}))
+}
+
 /// Runs one accepted prompt as a turn and returns the answer to its request,
 /// for the caller to send once the turn's state is settled.
 fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, mut queued: Queued) -> Message {
     let session = queued.session.clone();
+    server.follow_mode(&session);
     let setup = server.setup(&session);
     let snapshot = match server.sessions.lock() {
         Ok(sessions) => sessions.snapshot(&session),

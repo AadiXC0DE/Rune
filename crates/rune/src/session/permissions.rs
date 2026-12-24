@@ -88,10 +88,10 @@ impl Conversation<'_> {
         if leave {
             note("plan mode is off; changes and commands may run again".to_owned());
         } else {
-            note(
-                "plan mode is on: only reads and plan updates run; /plan off to act on the plan"
-                    .to_owned(),
-            );
+            note(format!(
+                "plan mode is on: only reads and plan updates run{}; /plan off to act on the plan",
+                super::plan_model::note(host)
+            ));
             if let Some(task) = argument {
                 keys.reader.replace(&task);
             }

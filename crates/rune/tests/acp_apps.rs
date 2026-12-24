@@ -599,6 +599,27 @@ fn a_connection_from_before_the_sign_in_is_served_after_it() {
     assert_eq!(editor.text("agent_message_chunk"), "hello");
 }
 
+/// The sign-in is there with a provider too, to add another or replace a key.
+#[test]
+fn a_connected_server_offers_the_sign_in_to_a_client_with_a_terminal() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let provider = ScriptedProvider::start(vec![Turn::text("hello")]);
+    let start = |capabilities: Value| {
+        let mut command = rune(root.path(), &provider.base_url());
+        command.arg("acp");
+        let handshake = json!({"protocolVersion": 1, "clientCapabilities": capabilities});
+        Editor::introduced(command, &handshake)
+    };
+    assert_eq!(start(json!({})).welcome["authMethods"], json!([]));
+    let mut editor = start(json!({"auth": {"terminal": true}}));
+    let methods = &editor.welcome["authMethods"];
+    assert_eq!(methods[0]["type"], "terminal", "{methods}");
+    assert_eq!(methods[0]["args"], json!(["--login"]));
+    // Nothing has to be signed in to first.
+    let session = editor.open(root.path());
+    assert_eq!(editor.say(3, &session, "hi")["stopReason"], "end_turn");
+}
+
 /// Another application shows the history the server sends it, names the message it
 /// sends, and closes the session before it ends the process.
 #[test]

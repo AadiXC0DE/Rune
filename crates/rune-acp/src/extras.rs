@@ -148,6 +148,9 @@ pub struct Proof {
     pub facts: Value,
 }
 
+/// A model to plan on, with its provider when that is not the one in use.
+pub type PlanModel = (Option<String>, String);
+
 /// The parts of a session this crate knows nothing about.
 ///
 /// They come from the program that embeds the server, which has them for its
@@ -165,6 +168,14 @@ pub trait Extras: Send + Sync {
     /// The models the session can be put on, of every connected provider, the
     /// most likely first. Asks no provider.
     fn models(&self) -> Vec<ModelChoice>;
+
+    /// The model a session on `in_use` plans on, when the user set one: its
+    /// provider when that is another one, and its name there. An error says why it
+    /// cannot be used.
+    fn plan_model(&self, in_use: &str) -> Option<std::result::Result<PlanModel, String>> {
+        let _ = in_use;
+        None
+    }
 
     /// Builds what the session runs with on a model of another provider. What
     /// the session holds goes along: running commands, taken from the registry

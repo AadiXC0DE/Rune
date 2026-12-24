@@ -50,6 +50,13 @@ impl Conversation<'_> {
         keys: &mut Keys<'_>,
     ) -> Result<Step> {
         let (host, config, recorder) = (self.host, self.config, self.recorder);
+        // A command's own model is for this message alone and comes first.
+        if lock_value(&host.pending_model).is_none()
+            && let Some(to) =
+                self.model_for_mode(keys.reader.is_active() || keys.lines.is_some(), sink)?
+        {
+            return Ok(Step::MoveFirst { to, text });
+        }
         // Enter on an empty draft after a resume continues the turn
         // that stopped; any message sent instead withdraws the offer.
         let offered = lock_value(&host.continue_offer).take();

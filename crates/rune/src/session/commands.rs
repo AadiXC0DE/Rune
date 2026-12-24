@@ -260,7 +260,7 @@ impl Conversation<'_> {
                 return Ok(Step::UseModel { model, keep: true });
             }
             Handled::SetModel(model) => {
-                let model = model_picker::without_provider(config, &model).to_owned();
+                let model = crate::other_provider::here(&config.settings, &model).to_owned();
                 // Named inline, so no listing describes it; a window no
                 // other source states leaves the one in force.
                 let resolved =
@@ -752,6 +752,11 @@ pub(super) enum Step {
     /// Go on with this model, named without the list, and start the next session
     /// on it too when it is to be kept.
     UseModel { model: String, keep: bool },
+    /// Go on with another connection and send this message there.
+    MoveFirst {
+        to: Box<super::reconnect::Destination>,
+        text: String,
+    },
     /// Put back files: undo, undo despite outside changes, or redo.
     Restore(RestoreAsk),
 }

@@ -35,6 +35,12 @@ background, and secrets Rune recognizes are masked before a model sees them.
   what is worth handing over, the list of subagents, `/cost`, `rune usage` and `--json` name
   the model and provider, and a spending limit counts both. A provider that is not connected
   or a model it does not list is said before anything is sent. Nothing changes until you set it.
+- `plan_model = "anthropic::claude-opus-5-5"` plans on one model and carries the plan out on
+  another, also of another connected provider: what you send in plan mode goes there, and the
+  first message after it goes back to the model you were on, in the same conversation. In
+  editors too. Nothing changes until you set it.
+- An editor that can run a sign-in in a terminal is offered it with a provider connected too,
+  to add another one or replace a key.
 - `data_policy = "no-retention"` or `"no-training"` under `[providers.openrouter]` or
   `[providers.vercel]` keeps every request, those of reviews, summaries and subagents too,
   with providers behind the gateway that do not keep it or do not train on it. Where nobody

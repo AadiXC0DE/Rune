@@ -2068,7 +2068,25 @@ row: only reads and plan updates run, and every write, edit, rename or command
 is refused at the session layer whatever the permission mode or a remembered
 approval says. Each prompt sent in plan mode tells the model it is planning.
 `/plan <task>` enters plan mode and places the task in the composer to send;
-`/plan off` leaves it so the plan can be carried out. `/effort` shows the
+`/plan off` leaves it so the plan can be carried out.
+
+With `plan_model` set, what you send in plan mode goes to that model and everything
+after it to the one you were on:
+
+```toml
+plan_model = "anthropic::claude-opus-5-5"   # or "claude-opus-5-5", on anthropic itself
+```
+
+It stays one conversation, which each model reads in full, and Rune says when it
+changes over. The model changes when you send a message, so stepping past plan mode
+with Shift-Tab costs nothing. A provider caches for each model apart, so the first
+message after a change pays for what that model has not read or no longer has cached. A
+model you choose with `/model` while planning stays when you leave plan mode. If the
+model cannot be used, Rune says why and the message goes to the one in use. The setting
+is yours to make, in your own file or as `RUNE_PLAN_MODEL`, not a project's. It holds
+in editors too, where the model shown changes with it.
+
+`/effort` shows the
 reasoning effort in force and the levels the model accepts, and
 `/effort <level>` sets it for the requests that follow. A level the model does not
 take becomes the nearest one above it that it does, or else the nearest below, and
@@ -2600,6 +2618,7 @@ described nowhere else here:
 | `provider_strict` | `false`, `true` | use only those in `provider_order` |
 | `compaction_model` | the session's model | the model that summarizes a conversation too large for its own |
 | `child_model`, `child_effort` | the session's | the model and effort of [subagents](#children-on-another-model); `provider::model` names one of another provider |
+| `plan_model` | the session's | the model of [plan mode](#objectives-plans-and-approvals); `provider::model` names one of another provider |
 | `checkpoints` | `true`, `false` | record the project at each turn of a session, so that `/undo` covers commands too |
 | `cache_warming` | `false`, `true` | keep a Claude model's prompt cache alive while a session is idle; costs a small request every 4.5 minutes, for up to 27 minutes |
 | `model_catalog` | `true`, `false` | download the published prices and context windows when they are missing or a day old |
@@ -3422,6 +3441,7 @@ handshake offers a login that an editor runs in a terminal (`rune acp
 --login`, which chooses a provider, saves its key and exits), and session
 requests are refused as needing authentication until then. The first session request
 after the login is served on the same connection, so the editor can go on or reconnect.
+With a provider the login is offered as well, to add another one or replace a key.
 
 ### T3 Code, Paseo and Zed
 

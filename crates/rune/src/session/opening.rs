@@ -398,6 +398,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         setup: setup::Setup::new(config.connected),
         had_turn: std::sync::atomic::AtomicBool::new(false),
         planning: std::sync::atomic::AtomicBool::new(false),
+        left_to_plan: Mutex::new(None),
         unsandboxed: settings.allow_unsandboxed && !rune_exec::detect().support().is_full(),
         branch: Mutex::new(git_branch(&config.workspace)),
         statusline: Mutex::new(

@@ -150,7 +150,21 @@ pub struct Session {
     /// The model that held the conversation until another was chosen, until the
     /// next request.
     earlier: Arc<Mutex<Option<Earlier>>>,
+    /// What plan mode left when it moved the session to its own model.
+    left: Option<LeftToPlan>,
     store: SessionStore,
+}
+
+/// A model with the provider that serves it, when the server knows several.
+pub(crate) type At = (Option<String>, String);
+
+/// What a session left when it moved to the model of plan mode.
+#[derive(Debug)]
+pub(crate) struct LeftToPlan {
+    /// Where to go back to.
+    pub(crate) back: At,
+    /// Where it went. A model chosen by hand since is another one, and is kept.
+    pub(crate) planned_on: Option<At>,
 }
 
 impl Session {
@@ -382,6 +396,7 @@ impl Sessions {
                             reopened: false,
                             cache_key: Arc::default(),
                             earlier: Arc::default(),
+                            left: None,
                             store,
                         },
                     );
@@ -581,6 +596,7 @@ impl Sessions {
                 reopened: latest_turn(&state.events) > 0,
                 cache_key: Arc::default(),
                 earlier: Arc::default(),
+                left: None,
                 store,
             },
         );
@@ -705,8 +721,34 @@ impl Sessions {
         Ok(())
     }
 
-    /// Puts a session on a model of another provider.
-    pub(crate) fn move_model(&mut self, id: &str, provider: &str, model: &str) -> Result<()> {
+    /// What plan mode left, for the caller to keep or to go back to.
+    pub(crate) fn left_to_plan(&mut self, id: &str) -> Result<&mut Option<LeftToPlan>> {
+        self.entries
+            .get_mut(id)
+            .map(|session| &mut session.left)
+            .ok_or_else(|| unknown_session(id))
+    }
+
+    /// Puts a session on another model of its provider for the turns to come. The
+    /// log keeps the one the user chose, which a reopened session starts on.
+    pub(crate) fn lend_model(&mut self, id: &str, model: &str) -> Result<()> {
+        let session = self
+            .entries
+            .get_mut(id)
+            .ok_or_else(|| unknown_session(id))?;
+        model.clone_into(&mut session.config.model);
+        Ok(())
+    }
+
+    /// Puts a session on a model of another provider. `chosen` says that the user
+    /// chose it, and a reopened session goes on with it.
+    pub(crate) fn move_model(
+        &mut self,
+        id: &str,
+        provider: &str,
+        model: &str,
+        chosen: bool,
+    ) -> Result<()> {
         let session = self
             .entries
             .get_mut(id)
@@ -714,7 +756,9 @@ impl Sessions {
         let mut config = session.config.clone();
         model.clone_into(&mut config.model);
         config.provider = Some(provider.to_owned());
-        session.store.append(config.model_event())?;
+        if chosen {
+            session.store.append(config.model_event())?;
+        }
         session.config = config;
         // Nothing the last provider cached can be reached there.
         session.cache_key = Arc::default();

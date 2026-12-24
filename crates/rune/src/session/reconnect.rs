@@ -56,6 +56,16 @@ impl Destination {
         )
     }
 
+    /// The same as `provider::model`.
+    pub(super) fn place(&self) -> String {
+        let settings = &self.config.parts.settings;
+        format!(
+            "{}::{}",
+            rune_core::config::provider_key(&settings.provider),
+            settings.model
+        )
+    }
+
     /// Adds a line to what is said on arrival.
     pub(super) fn say(&mut self, line: String) {
         self.lines.push(line);
