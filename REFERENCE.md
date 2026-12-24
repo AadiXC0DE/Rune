@@ -901,7 +901,9 @@ a whole number of tokens from 1,000 to 100,000,000.
 `context_window` must be greater than zero. A zero value is ignored with an
 `invalid_field` diagnostic naming `models.<provider>.context_window`; the session
 uses the endpoint's reported capacity or the default 128000-token window.
-Changing `RUNE_PROVIDER` selects the new provider's entry in `models`, falling
+Changing `RUNE_PROVIDER` leaves the `base_url` and `api_key_env` of the provider the file
+names behind, and takes those the new one was connected with, or `RUNE_BASE_URL` and
+`RUNE_API_KEY_ENV`. It selects the new provider's entry in `models`, falling
 back to `models.default`, together with that entry's declared window. If neither
 entry exists, no model is selected and the previous model's window is discarded.
 Setting `RUNE_MODEL` to a different identifier discards the configured model's

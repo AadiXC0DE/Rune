@@ -403,6 +403,8 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Safety
 
+- `RUNE_PROVIDER=b` no longer sends the key of `b` to the address the settings file gives for
+  another provider. Address and key variable are those `b` was connected with.
 - Typing on while a command asked for approval could approve it: after a moment the next
   letter counted as the answer, and an `a` in a word allowed it for the session. A request
   now waits until you stop typing, what you type stays in your message, and a letter with

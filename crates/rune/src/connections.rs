@@ -281,7 +281,8 @@ pub fn reach(settings: &mut Settings, paths: &Paths) {
     };
     if settings.base_url.is_none() && known.base_url.is_some() && !known.for_one_run {
         settings.base_url = known.base_url;
-        settings.api_key_env = known.api_key_env;
+        // One named for this run is meant.
+        settings.api_key_env = settings.api_key_env.take().or(known.api_key_env);
         settings.anonymous = known.anonymous;
     }
 }

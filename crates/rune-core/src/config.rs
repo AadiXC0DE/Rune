@@ -1234,9 +1234,9 @@ pub struct Settings {
     pub project_network_hosts: Vec<String>,
     /// The connection the project asks to be worked on with, as it is written.
     pub project_account: Option<String>,
-    /// Whether the environment chose another account than the file, whose
-    /// address and key variable still have to be found.
-    pub other_account: bool,
+    /// Whether the environment chose another provider or account than the file,
+    /// whose address and key variable still have to be found.
+    pub other_provider: bool,
     /// What a session says of these settings when it starts.
     pub notices: Vec<String>,
     /// Which sandbox holds commands, as the `sandbox` setting names it.
@@ -1413,7 +1413,7 @@ impl Default for Settings {
             network_hosts: None,
             project_network_hosts: Vec::new(),
             project_account: None,
-            other_account: false,
+            other_provider: false,
             notices: Vec::new(),
             sandbox: "auto".to_owned(),
             sandbox_cache_roots: None,
@@ -3755,11 +3755,13 @@ fn apply_environment(settings: &mut Settings, env: &EnvironmentOverrides) {
 
     if let Some(provider) = &env.provider {
         let provider = parse_provider(provider);
-        // The file has the address and the key of the account it names, and
-        // another one of the same provider would be used with them unseen.
-        settings.other_account = settings.provider != provider
-            && (is_account(settings.provider.as_str()) || is_account(provider.as_str()));
-        let whole = settings.other_account;
+        // The file has the address and the key of the provider it names: the key
+        // of another one would be sent to that address. A file that names none
+        // may give the address for the one chosen here.
+        settings.other_provider = settings.provider != provider
+            && (settings.sources.source("provider") != Layer::Default
+                || is_account(provider.as_str()));
+        let whole = settings.other_provider;
         settings.go_to(provider, layer, whole);
     }
     if let Some(model) = &env.model {
@@ -6433,6 +6435,40 @@ max_agent_steps = 50
             assert_eq!(settings.context_window, window);
             assert_eq!(settings.source_of("context_window"), source);
         }
+    }
+
+    /// The key of the provider chosen in the environment was sent to the address
+    /// the file gives for another one.
+    #[test]
+    fn an_address_and_its_key_stay_with_the_provider_the_file_names() {
+        let dir = TempDir::new().expect("tempdir");
+        let place = "base_url = 'https://gateway.example.test/v1'\napi_key_env = 'GATEWAY_KEY'\n";
+        let resolve = |file: &str, set: &[(&str, &str)]| {
+            let user = write(&dir, "config.toml", file);
+            let env = EnvironmentOverrides::from_lookup(|key| {
+                let found = set.iter().find(|(name, _)| *name == key);
+                found.map(|(_, value)| (*value).to_owned())
+            });
+            let settings = load(None, Some(&user), &env);
+            (settings.base_url, settings.api_key_env)
+        };
+        let named = format!("provider = 'gateway'\n{place}");
+        let kept = (
+            Some("https://gateway.example.test/v1".to_owned()),
+            Some("GATEWAY_KEY".to_owned()),
+        );
+        let other = ("RUNE_PROVIDER", "deepseek");
+        assert_eq!(resolve(&named, &[other]), (None, None));
+        assert_eq!(resolve(&named, &[]), kept);
+        assert_eq!(resolve(&named, &[("RUNE_PROVIDER", "gateway")]), kept);
+        // An address of the environment is meant for the provider beside it.
+        let own = ("RUNE_BASE_URL", "http://127.0.0.1:9/v1");
+        assert_eq!(
+            resolve(&named, &[other, own]),
+            (Some("http://127.0.0.1:9/v1".to_owned()), None)
+        );
+        // Without a provider in the file its address belongs to nobody else.
+        assert_eq!(resolve(place, &[other]), kept);
     }
 
     #[test]

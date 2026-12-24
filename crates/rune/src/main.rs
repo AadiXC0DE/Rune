@@ -290,7 +290,7 @@ fn load_settings(
         rune_core::experiment::Experiments::from_lookup(|key| std::env::var(key).ok())?;
     settings.apply_experiment_limits();
     apply_project_rule_approval(paths, workspace, &mut settings)?;
-    if settings.other_account && settings.base_url.is_none() {
+    if settings.other_provider && settings.base_url.is_none() {
         connections::reach(&mut settings, paths);
     }
     Ok(settings)
