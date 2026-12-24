@@ -1511,7 +1511,7 @@ worth reading: what runs or sets up tools, dependencies, stored data and interfa
 that lost tests or skip more of them, then the code, tests and text. What a program wrote,
 such as a lock file, comes last and closed. `/diff src` keeps to one folder. A file only you
 changed is not in it, and what you undid is not either. A file the session changed is shown
-as it is now, with your own changes in it.
+as it is now, with your own changes in it. The last row names the keys, `q` to leave first.
 
 | Key | What it does |
 | --- | --- |
