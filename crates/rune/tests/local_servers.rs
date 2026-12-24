@@ -10,18 +10,24 @@ use std::process::{Command, Output};
 use rune_testkit::routes::{Asked, Reply, RouteServer};
 use serde_json::{Value, json};
 
+/// A folder nobody else can read, as Rune asks of one with its settings.
+fn private_folder() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("profile");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("private profile");
+    }
+    dir
+}
+
 struct Home(tempfile::TempDir);
 
 impl Home {
     /// A private profile using `provider` at the server, plus `more` settings.
     fn new(server: &RouteServer, provider: &str, more: &str) -> Self {
-        let dir = tempfile::tempdir().expect("profile");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
-                .expect("private profile");
-        }
+        let dir = private_folder();
         let config = format!(
             "provider = '{provider}'\nanonymous = true\nbase_url = '{}/v1'\npermission_mode = 'full-access'\n{more}\n",
             server.address()
@@ -99,7 +105,7 @@ fn ollama_is_found_where_its_own_variable_says() {
         .next()
         .expect("port")
         .to_owned();
-    let dir = tempfile::tempdir().expect("profile");
+    let dir = private_folder();
     let work = dir.path().join("work");
     std::fs::create_dir(&work).expect("workspace");
     let run = |args: &[&str]| {

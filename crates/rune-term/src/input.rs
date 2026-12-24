@@ -70,6 +70,19 @@ impl Burst {
     const fn active(&self) -> bool {
         self.run >= BURST_MIN
     }
+
+    /// Whether the current run, however short, goes on with the paste before it.
+    fn goes_on(&self) -> bool {
+        self.run > 0
+            && self
+                .ended
+                .is_some_and(|(start, _, _)| start == self.start_char)
+    }
+
+    /// Whether something is to be done once no more keys come.
+    fn is_open(&self) -> bool {
+        self.active() || self.goes_on()
+    }
 }
 
 /// The image files a paste names, with their sizes, when every word of it is
@@ -846,7 +859,7 @@ impl KeyReader {
                 if crate::modes::redraw_pending() {
                     return KeyAction::Ignored;
                 }
-                let wait = if self.burst.active() {
+                let wait = if self.burst.is_open() {
                     BURST_IDLE
                 } else {
                     REDRAW_POLL
@@ -856,7 +869,7 @@ impl KeyReader {
                     Ok(Polled::Event { two_bytes }) => break two_bytes,
                     Err(_) => break false,
                 }
-                if self.burst.active() {
+                if self.burst.is_open() {
                     self.end_burst();
                     return KeyAction::Ignored;
                 }
@@ -914,7 +927,7 @@ impl KeyReader {
             return Some(owed);
         }
         let queued = self.queued();
-        let wait = if self.burst.active() {
+        let wait = if self.burst.is_open() {
             timeout.min(BURST_IDLE)
         } else {
             timeout
@@ -924,7 +937,7 @@ impl KeyReader {
                 .burst
                 .last
                 .is_none_or(|last| last.elapsed() >= BURST_IDLE);
-            if self.burst.active() && idle {
+            if self.burst.is_open() && idle {
                 self.end_burst();
                 return Some(KeyAction::Ignored);
             }
@@ -1232,11 +1245,7 @@ impl KeyReader {
             self.burst.active_until = now.checked_add(BURST_ENTER_GRACE);
         }
         // After a pause as well, right behind another key of it.
-        let went_on = self.burst.run > 1
-            && self
-                .burst
-                .ended
-                .is_some_and(|(start, _, _)| start == self.burst.start_char);
+        let went_on = self.burst.run > 1 && self.burst.goes_on();
         let pasting = went_on || self.burst.active_until.is_some_and(|until| now <= until);
         match key.code {
             KeyCode::Enter if pasting => {
@@ -1260,14 +1269,9 @@ impl KeyReader {
         }
         let start = self.burst.start_char;
         let end = self.composer.cursor();
-        // A few keys after a pause may still be a part of it.
-        let went_on = self
-            .burst
-            .ended
-            .is_some_and(|(before, _, _)| before == start);
-        let pasted = (self.burst.active() || went_on) && end > start;
-        if pasted && self.burst.active() {
-            self.settle_paste(start, end);
+        let pasted = self.burst.is_open() && end > start;
+        if pasted {
+            self.settle_paste(start, end, self.burst.active());
         }
         // What became a chip is one still when the rest arrives.
         self.burst.ended = self
@@ -1278,16 +1282,18 @@ impl KeyReader {
         self.burst.run = 0;
     }
 
-    /// Makes of the pasted characters from `start` to `end` what they are.
-    fn settle_paste(&mut self, start: usize, end: usize) {
+    /// Makes of the pasted characters from `start` to `end` what they are. A few
+    /// keys after a pause may be the end of the paste or typed behind it: unless
+    /// `surely` they only complete the path of an image.
+    fn settle_paste(&mut self, start: usize, end: usize, surely: bool) {
         let text = self.composer.text();
         let byte = |chars| text.char_indices().nth(chars).map_or(text.len(), |at| at.0);
         let range = byte(start)..byte(end);
         let pasted = text.get(range.clone()).unwrap_or_default().to_owned();
         // Its first part may have become a chip before a pause.
-        if self.composer.extend_chip(start, end) {
+        if surely && self.composer.extend_chip(start, end) {
             // One paste again.
-        } else if crate::editor::exceeds_chip_thresholds(&pasted) {
+        } else if surely && crate::editor::exceeds_chip_thresholds(&pasted) {
             self.composer.collapse_into_chip(start, end);
         } else if image_paths(&pasted).is_some() {
             self.composer.replace_range(range, "");
@@ -3266,5 +3272,21 @@ mod tests {
         feed(&mut reader, one, 0);
         feed(&mut reader, two, 400);
         assert_eq!(reader.images().len(), 1, "{}", reader.line());
+        // Its last letters one by one.
+        let mut reader = self::reader();
+        reader.burst_enabled = true;
+        let (most, last) = path.split_at(path.len() - 3);
+        feed(&mut reader, most, 0);
+        for (letter, at) in last.chars().zip([400, 700, 1_000]) {
+            assert!(reader.images().is_empty());
+            feed(&mut reader, &letter.to_string(), at);
+        }
+        assert_eq!(reader.images().len(), 1, "{}", reader.line());
+        // What is typed right behind a paste stays outside of it.
+        let mut reader = self::reader();
+        reader.burst_enabled = true;
+        feed(&mut reader, "aaa\nb\nc\nd\n", 0);
+        feed(&mut reader, "x", 300);
+        assert_eq!(reader.line(), "[pasted #1: 4 lines]x");
     }
 }
