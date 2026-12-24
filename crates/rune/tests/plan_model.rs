@@ -174,6 +174,121 @@ fn a_model_that_cannot_be_reached_is_said_once_and_the_message_is_sent() {
 }
 
 #[test]
+fn the_model_of_plan_mode_can_be_chosen_to_carry_the_plan_out() {
+    let (first, second) = (server("first"), server("second"));
+    let home = Home::new(&first, &second, "plan_model = 'second::small'");
+    let shown =
+        home.session("/plan\none\n/plan off\n/model small\ntwo\n/model large\nthree\n/quit\n");
+    assert_eq!(
+        sent(&second),
+        pairs(&[("small", "one"), ("small", "two")]),
+        "{shown}"
+    );
+    assert_eq!(sent(&first), pairs(&[("large", "three")]), "{shown}");
+}
+
+#[test]
+fn a_command_with_a_model_of_its_own_is_asked_of_the_session_s_provider() {
+    let (first, second) = (server("first"), server("second"));
+    let home = Home::new(&first, &second, "plan_model = 'second::small'");
+    let folder = home.root.path().join("project/.rune/commands");
+    std::fs::create_dir_all(&folder).expect("commands");
+    std::fs::write(
+        folder.join("quick.md"),
+        "---\ndescription: d\nmodel: other\n---\nquick $ARGUMENTS\n",
+    )
+    .expect("command");
+    let shown = home.session(
+        "one\n/plan\ntwo\n/quick three\nquick three\n/plan off\n/quick four\nquick four\nfive\n/quit\n",
+    );
+    let elsewhere: Vec<String> = sent(&second).into_iter().map(|(model, _)| model).collect();
+    assert!(
+        !elsewhere.contains(&"other".to_owned()),
+        "{elsewhere:?} {shown}"
+    );
+    let here = sent(&first);
+    assert!(
+        here.contains(&("other".to_owned(), "four".to_owned())),
+        "{here:?} {shown}"
+    );
+    assert_eq!(here.last(), pairs(&[("large", "five")]).last(), "{shown}");
+}
+
+#[test]
+fn a_model_its_provider_does_not_list_is_said_before_anything_is_sent() {
+    let first = server("first");
+    let second = RouteServer::start(|asked| {
+        if asked.path.starts_with("/v1/models") {
+            return Reply::json(&json!({"data": [{"id": "small"}]}));
+        }
+        Reply::chat(&["Said by second"], &json!({}))
+    });
+    let home = Home::new(&first, &second, "plan_model = 'second::smal'");
+    let shown = home.session("/plan\none\n/quit\n");
+    assert_eq!(sent(&first), pairs(&[("large", "one")]), "{shown}");
+    assert_eq!(chats(&second).len(), 0, "{shown}");
+    assert!(shown.contains("does not list a model `smal`"), "{shown}");
+}
+
+#[test]
+fn an_editor_s_session_is_never_left_on_the_model_of_plan_mode() {
+    let project = |home: &Home| home.root.path().join("project");
+    let start = |home: &Home| {
+        let mut command = home.command();
+        command.arg("acp");
+        Editor::over(command)
+    };
+    let planned = |home: &Home| {
+        let mut editor = start(home);
+        let session = editor.open(&project(home));
+        editor.say(3, &session, "one");
+        let params = json!({"sessionId": session, "modeId": "plan"});
+        editor.call(4, "session/set_mode", &params);
+        editor.say(5, &session, "two");
+        (editor, session)
+    };
+    // The effort changed while planning, then the session was reopened.
+    let (first, second) = (server("first"), server("second"));
+    let home = Home::new(&first, &second, "plan_model = 'second::small'");
+    let (mut editor, session) = planned(&home);
+    let choice = json!({"sessionId": session, "configId": "effort", "value": "high"});
+    editor.call(6, "session/set_config_option", &choice);
+    drop(editor);
+    let mut editor = start(&home);
+    editor.load(&session, &project(&home));
+    editor.say(3, &session, "three");
+    assert_eq!(sent(&first), pairs(&[("large", "one"), ("large", "three")]));
+    drop(editor);
+
+    // A copy does not plan, and the session it was made of still does.
+    let (first, second) = (server("first"), server("second"));
+    let home = Home::new(&first, &second, "plan_model = 'second::small'");
+    let (mut editor, session) = planned(&home);
+    let copy =
+        editor.call(6, "_rune/session/fork", &json!({"sessionId": session}))["sessionId"].clone();
+    editor.say(7, &copy, "three");
+    editor.say(8, &session, "four");
+    assert_eq!(sent(&first), pairs(&[("large", "one"), ("large", "three")]));
+    assert_eq!(sent(&second), pairs(&[("small", "two"), ("small", "four")]));
+
+    // Loaded again while it is open.
+    editor.load(&session, &project(&home));
+    editor.say(9, &session, "five");
+    assert_eq!(sent(&first).last(), pairs(&[("large", "five")]).last());
+
+    // Chosen to carry the plan out.
+    let params = json!({"sessionId": session, "modeId": "plan"});
+    editor.call(10, "session/set_mode", &params);
+    editor.say(11, &session, "one");
+    let params = json!({"sessionId": session, "modeId": "ask"});
+    editor.call(12, "session/set_mode", &params);
+    let choice = json!({"sessionId": session, "configId": "model", "value": "second::small"});
+    editor.call(13, "session/set_config_option", &choice);
+    editor.say(14, &session, "two");
+    assert_eq!(sent(&second).last(), pairs(&[("small", "two")]).last());
+}
+
+#[test]
 fn an_editor_plans_on_its_model_and_reopens_on_the_other() {
     let (first, second) = (server("first"), server("second"));
     let home = Home::new(&first, &second, "plan_model = 'second::small'");

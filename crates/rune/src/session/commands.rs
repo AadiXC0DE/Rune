@@ -267,6 +267,7 @@ impl Conversation<'_> {
                     crate::model_limits::resolve(&config.settings, &config.paths, &model, None);
                 host.set_model(&model, resolved.context_window, resolved.max_output);
                 lock_value(&host.model_vision).take();
+                host.chose_model();
                 note(format!("model set to {}", host.model_name()));
             }
             Handled::Effort(requested) => note(set_effort(host, requested.as_deref())),

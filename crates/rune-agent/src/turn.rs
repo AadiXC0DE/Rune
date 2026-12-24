@@ -975,6 +975,12 @@ pub enum JournalEntry {
         /// The result's new content.
         content: String,
     },
+    /// The provider no longer took back the reasoning of the answers so far, and it
+    /// was dropped.
+    ReasoningDropped {
+        /// Position, as above.
+        at: u64,
+    },
 }
 
 /// Text a host appends to the last tool result of a step, with keys marking what it
@@ -2760,6 +2766,8 @@ fn stream_with_retry(
                 outcome.origin = Some(plan.origin);
                 if outcome.reasoning_refused {
                     history.forget_reasoning();
+                    let at = u64::try_from(history.len()).unwrap_or(u64::MAX);
+                    host.journal(&JournalEntry::ReasoningDropped { at });
                 }
                 if attempt > 1 {
                     host.emit(Event::ProviderRetryFinished { step });
@@ -3573,7 +3581,8 @@ fn overwrite_guard(
     }
     // `cat` in a command shows a file as well as `read_file` does.
     if metadata.len() <= SHOWN_BY_A_COMMAND
-        && std::fs::read_to_string(&path).is_ok_and(|text| history.has_shown(&text))
+        && std::fs::read_to_string(&path)
+            .is_ok_and(|text| history.has_shown(&text, path.file_name().unwrap_or(raw)))
     {
         return None;
     }

@@ -784,6 +784,7 @@ fn use_here(
     *lock_value(&host.model_vision) = known_vision(entry);
     let resolved = crate::model_limits::resolve(&config.settings, &config.paths, chosen, entry);
     host.set_model(chosen, resolved.context_window, resolved.max_output);
+    host.chose_model();
     // Written after the change takes effect, so a failed write cannot leave the
     // session on a model the file does not name.
     let selection = provider_setup::Selection {

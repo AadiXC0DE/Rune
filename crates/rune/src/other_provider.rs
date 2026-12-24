@@ -299,6 +299,39 @@ pub fn plan_model(settings: &Settings) -> Option<&str> {
         .filter(|model| !model.is_empty())
 }
 
+/// A model to plan on: the settings of its provider when that is another one, and
+/// its name there.
+pub type ToPlan = (Option<Settings>, String);
+
+/// Where a session on `in_use` plans, when the user set a model for it. An error
+/// says why it cannot: its provider is not connected, or does not list the model.
+pub fn to_plan(
+    settings: &Settings,
+    paths: &Paths,
+    in_use: &str,
+) -> Option<std::result::Result<ToPlan, String>> {
+    let wanted = plan_model(settings)?;
+    let (there, model) = match serving(settings, paths, in_use, wanted) {
+        Some(Ok((there, model, Some(_)))) => return Some(Ok((Some(there), model))),
+        Some(Ok((there, model, None))) => (Some(there), model),
+        Some(Err(named)) => {
+            return Some(Err(format!(
+                "{named} is not connected; run `rune connect {named}`"
+            )));
+        }
+        None => (None, here(settings, wanted).to_owned()),
+    };
+    if there.is_none() && model == in_use {
+        return Some(Ok((None, model)));
+    }
+    let mut asked = there.clone().unwrap_or_else(|| settings.clone());
+    asked.model.clone_from(&model);
+    Some(match served(&asked, paths) {
+        Ok(_) => Ok((there, model)),
+        Err(error) => Err(error.message().to_owned()),
+    })
+}
+
 /// The settings key of a provider as a person wrote its name.
 pub fn key(name: &str) -> String {
     provider_key(&parse_provider(name))

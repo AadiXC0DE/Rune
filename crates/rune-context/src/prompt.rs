@@ -772,14 +772,14 @@ pub fn detect_test_command(workspace: &Utf8Path) -> Option<String> {
         };
         return Some(runner.to_owned());
     }
-    if exists("package.json") && has_node_test_file(workspace) {
-        return Some("node --test".to_owned());
-    }
     if exists("Cargo.toml") {
         return Some("cargo test".to_owned());
     }
     if exists("go.mod") {
         return Some("go test ./...".to_owned());
+    }
+    if exists("package.json") && has_node_test_file(workspace) {
+        return Some("node --test".to_owned());
     }
     if let Some(command) = python_tests(workspace) {
         return Some(command);
@@ -855,25 +855,37 @@ fn has_node_test_file(workspace: &Utf8Path) -> bool {
 #[cfg(not(target_family = "wasm"))]
 fn python_tests(workspace: &Utf8Path) -> Option<String> {
     let text = |name: &str| read_head(&workspace.join(name));
-    let configured = workspace.join("pytest.ini").is_file()
-        || ["pyproject.toml", "tox.ini", "setup.cfg"]
-            .iter()
-            .any(|name| text(name).is_some_and(|body| body.contains("pytest")));
     let folder = workspace.join("tests");
+    let configured = workspace.join("pytest.ini").is_file()
+        || workspace.join("conftest.py").is_file()
+        || folder.join("conftest.py").is_file()
+        || [
+            "pyproject.toml",
+            "tox.ini",
+            "setup.cfg",
+            "Pipfile",
+            "requirements.txt",
+            "requirements-dev.txt",
+            "requirements-test.txt",
+            "dev-requirements.txt",
+        ]
+        .iter()
+        .any(|name| text(name).is_some_and(|body| body.contains("pytest")));
     let [beside, inside] = [workspace, &folder].map(python_test_files);
-    let pytest = configured || {
-        let mut read = beside
-            .iter()
-            .chain(&inside)
-            .filter_map(|path| read_head(path));
-        let first = read.next()?;
-        let names = |body: &String, module: &str| body.contains(module);
-        // Bare `def test_` functions are run by pytest alone.
-        names(&first, "pytest")
-            || !names(&first, "unittest")
-            || read.any(|body| names(&body, "pytest"))
+    if !configured && beside.is_empty() && inside.is_empty() {
+        return None;
+    }
+    let of_unittest = |path: &camino::Utf8PathBuf| {
+        read_head(path).is_some_and(|body| {
+            body.contains("unittest")
+                && body.contains("TestCase")
+                && !body.contains("pytest")
+                && !body.lines().any(|line| {
+                    line.starts_with("def test_") || line.starts_with("async def test_")
+                })
+        })
     };
-    if pytest {
+    if configured || !beside.iter().chain(&inside).all(of_unittest) {
         let locked = workspace.join("uv.lock").is_file() && is_on_path("uv");
         return Some(if locked {
             "uv run pytest".to_owned()
@@ -881,12 +893,13 @@ fn python_tests(workspace: &Utf8Path) -> Option<String> {
             format!("{} -m pytest", python(workspace))
         });
     }
-    // Discovery starts in the workspace and enters packages only.
+    // Discovery starts in one folder and enters packages only.
     let packaged = folder.join("__init__.py").is_file();
-    let start = if inside.is_empty() || packaged {
-        ""
-    } else {
-        " discover -s tests"
+    let start = match (beside.is_empty(), inside.is_empty() || packaged) {
+        (_, true) => "",
+        (true, false) => " discover -s tests",
+        // Two runs would be needed, and one of them would pass for the whole.
+        (false, false) => return None,
     };
     Some(format!("{} -m unittest{start}", python(workspace)))
 }
@@ -901,10 +914,13 @@ fn python(workspace: &Utf8Path) -> String {
         "bin/python"
     };
     let activated = std::env::var_os("VIRTUAL_ENV").is_some() && is_on_path("python");
+    // `cmd.exe` takes what follows a slash for an option.
+    let cmd = matches!(rune_exec::command::shell().1, rune_exec::ShellKind::Cmd);
     let beside = [".venv", "venv"]
         .into_iter()
         .map(|folder| format!("{folder}/{own}"))
-        .find(|path| workspace.join(path).exists());
+        .find(|path| workspace.join(path).exists())
+        .map(|path| if cmd { path.replace('/', "\\") } else { path });
     match beside {
         Some(path) if !activated => path,
         _ if !is_on_path("python") && is_on_path("python3") => "python3".to_owned(),
@@ -1459,6 +1475,8 @@ mod tests {
         for file in ["test/a.test.js", "tests/a.test.mjs"] {
             let found = detect(&[("package.json", "{}"), (file, body)]);
             assert_eq!(found.as_deref(), Some("node --test"), "{file}");
+            let found = detect(&[("package.json", "{}"), (file, body), ("Cargo.toml", "")]);
+            assert_eq!(found.as_deref(), Some("cargo test"), "{file}");
         }
         for files in [
             [
@@ -1571,6 +1589,16 @@ class T(unittest.TestCase): pass
                 "{files:?}"
             );
         }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn tests_that_one_command_would_not_all_run_have_no_command() {
+        let unit = "import unittest\n\n\nclass T(unittest.TestCase): pass\n";
+        assert_eq!(
+            detect(&[("test_a.py", unit), ("tests/test_b.py", unit)]),
+            None
+        );
     }
 
     #[cfg(not(target_family = "wasm"))]

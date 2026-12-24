@@ -362,20 +362,31 @@ impl History {
         self.file_views.get(path).copied()
     }
 
-    /// Whether a tool result in the conversation holds all of this text, line by
-    /// line, whatever the line endings.
-    pub(crate) fn has_shown(&self, text: &str) -> bool {
+    /// Whether a command in the conversation printed all of this text, line by line,
+    /// whatever the line endings. A text of a line or two counts only when the command
+    /// names the file, `name`: any output may hold a line that another file is.
+    pub(crate) fn has_shown(&self, text: &str, name: &str) -> bool {
         let text = text.trim_end();
-        if text.trim().is_empty() {
-            return false;
-        }
+        let long = text.lines().filter(|line| !line.trim().is_empty()).count() >= TELLING_LINES;
         let plain = text.contains('\r').then(|| text.replace("\r\n", "\n"));
         let wanted = plain.as_deref().unwrap_or(text);
+        let mut calls = std::collections::BTreeMap::new();
         self.turns
             .iter()
             .flat_map(|turn| &turn.parts)
             .any(|part| match part {
-                ContentPart::ToolResult { content, .. } => holds_lines(content, wanted),
+                ContentPart::ToolCall { id, arguments, .. } => {
+                    calls.insert(id.as_str(), arguments.as_str());
+                    false
+                }
+                ContentPart::ToolResult { id, content, .. } => {
+                    let named = || {
+                        calls
+                            .get(id.as_str())
+                            .is_some_and(|call| call.contains(name))
+                    };
+                    (long || named()) && holds_lines(content, wanted)
+                }
                 _ => false,
             })
     }
@@ -1102,7 +1113,8 @@ impl JournalQueue {
                 } => at.saturating_add(1),
                 JournalEntry::Note { at, .. }
                 | JournalEntry::Checkpoint { at, .. }
-                | JournalEntry::ResultReplaced { at, .. } => *at,
+                | JournalEntry::ResultReplaced { at, .. }
+                | JournalEntry::ReasoningDropped { at } => *at,
             };
             if ready > len {
                 break;
@@ -1125,6 +1137,7 @@ impl JournalQueue {
                 } => {
                     history.replace_result(&call_id, content);
                 }
+                JournalEntry::ReasoningDropped { .. } => history.forget_reasoning(),
             }
         }
     }
@@ -1231,6 +1244,9 @@ fn without_echo<'a>(
 
 /// Shortest text that says something about a file: any output may hold a word.
 const TELLING: usize = 16;
+
+/// Lines from which on a text is taken for the file it is, whatever was asked for.
+const TELLING_LINES: usize = 3;
 
 /// Whether `output` holds `wanted` as whole lines, with or without the line
 /// numbers `cat -n` puts before them.

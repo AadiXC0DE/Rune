@@ -870,7 +870,10 @@ fn follow(
     match after {
         reconnect::After::Stay(lines) => flush_lines(host, sink, &lines)?,
         reconnect::After::Card(problem) => host.setup.open(problem),
-        reconnect::After::Move(to) => return Ok(Some(to)),
+        reconnect::After::Move(to) => {
+            host.chose_model();
+            return Ok(Some(to));
+        }
     }
     Ok(None)
 }

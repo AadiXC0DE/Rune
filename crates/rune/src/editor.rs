@@ -538,18 +538,12 @@ impl Extras for EditorSession {
     }
 
     fn plan_model(&self, in_use: &str) -> Option<std::result::Result<PlanModel, String>> {
-        let wanted = crate::other_provider::plan_model(&self.settings)?;
-        let there = crate::other_provider::serving(&self.settings, &self.paths, in_use, wanted);
-        Some(match there {
-            Some(Ok((target, model, _))) => Ok((Some(provider_key(&target.provider)), model)),
-            Some(Err(named)) => Err(format!(
-                "{named} is not connected; run `rune connect {named}`"
-            )),
-            None => {
-                let here = crate::other_provider::here(&self.settings, wanted);
-                Ok((None, here.to_owned()))
-            }
-        })
+        let there = crate::other_provider::to_plan(&self.settings, &self.paths, in_use)?;
+        Some(
+            there.map(|(target, model)| {
+                (target.map(|target| provider_key(&target.provider)), model)
+            }),
+        )
     }
 
     fn move_to(

@@ -84,6 +84,7 @@ pub(super) fn set_agent(
         let resolved = crate::model_limits::resolve(settings, paths, model, None);
         host.set_model(model, resolved.context_window, resolved.max_output);
         lock_value(&host.model_vision).take();
+        host.chose_model();
         lines.push(format!("model set to {}", host.model_name()));
     }
     if let Some(effort) = profile.effort {

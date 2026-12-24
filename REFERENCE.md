@@ -2105,8 +2105,10 @@ It stays one conversation, which each model reads in full, and Rune says when it
 changes over. The model changes when you send a message, so stepping past plan mode
 with Shift-Tab costs nothing. A provider caches for each model apart, so the first
 message after a change pays for what that model has not read or no longer has cached. A
-model you choose with `/model` while planning stays when you leave plan mode. If the
-model cannot be used, Rune says why and the message goes to the one in use. The setting
+model you choose with `/model`, while planning or after it, stays. A question with `/btw`
+goes to the model that had the last message. If the model cannot be used, or its provider
+does not list it, Rune says why and the message goes to the one in use. A provider's name
+means your first account there; `anthropic@work::...` names another. The setting
 is yours to make, in your own file or as `RUNE_PLAN_MODEL`, not a project's. It holds
 in editors too, where the model shown changes with it.
 

@@ -13,19 +13,21 @@ use rune_core::error::Result;
 
 use super::line::Conversation;
 use super::model_picker::{listed, way_to};
+use super::models::no_images;
 use super::reconnect::{After, Destination, move_to};
 use super::screen::{LockedSink, flush_lines};
 use super::{SessionHost, lock_value};
-use crate::other_provider::{here, plan_model};
+use crate::other_provider::{here, known_vision, plan_model, serving, to_plan};
 use crate::provider_setup::Selection;
 
 /// What a session left when it moved to the model of plan mode.
 pub(super) struct Left {
     /// The connection and model to go back to.
     back: Selection,
-    /// The place it moved to. A model chosen by hand since is another one, and
-    /// is kept.
+    /// The place it moved to, until the user chose a model by hand, which is kept.
     planned_on: Option<String>,
+    /// Why the model it left takes no image, when it takes none.
+    no_images: Option<String>,
 }
 
 /// Where a change of model leads.
@@ -41,6 +43,76 @@ enum Change {
 /// A model with its provider, as `provider::model`.
 fn place(provider: &str, model: &str) -> String {
     format!("{provider}::{model}")
+}
+
+impl SessionHost {
+    /// The model in use, with its provider.
+    fn model_place(&self) -> String {
+        place(
+            &provider_key(&self.permission_settings.provider),
+            &self.model_name(),
+        )
+    }
+
+    /// Notes that the user chose the model in use, whichever it is: plan mode
+    /// neither replaces it nor is left for another one.
+    pub(super) fn chose_model(&self) {
+        let mut left = lock_value(&self.left_to_plan);
+        *left = self.planning.load(Ordering::Relaxed).then(|| Left {
+            back: Selection::default(),
+            planned_on: None,
+            no_images: None,
+        });
+    }
+
+    /// What becomes of an image in the next message.
+    pub(super) fn next_image(&self) -> NextImage {
+        let judged = |refusal: Option<String>| refusal.map_or(NextImage::Taken, NextImage::Refused);
+        let left = lock_value(&self.left_to_plan);
+        if !self.planning.load(Ordering::Relaxed) {
+            return left
+                .as_ref()
+                .filter(|left| left.planned_on.as_ref() == Some(&self.model_place()))
+                .map_or(NextImage::ForTheModelInUse, |left| {
+                    judged(left.no_images.clone())
+                });
+        }
+        let settings = &self.permission_settings;
+        let (None, Some(paths), Some(wanted)) = (
+            left.as_ref(),
+            self.usage_paths.as_ref(),
+            plan_model(settings),
+        ) else {
+            return NextImage::ForTheModelInUse;
+        };
+        let (provider, model) = match serving(settings, paths, &self.model_name(), wanted) {
+            Some(Ok((target, model, _))) => (provider_key(&target.provider), model),
+            Some(Err(_)) => return NextImage::ForTheModelInUse,
+            None => (
+                provider_key(&settings.provider),
+                here(settings, wanted).to_owned(),
+            ),
+        };
+        if place(&provider, &model) == self.model_place() {
+            return NextImage::ForTheModelInUse;
+        }
+        let connections = crate::connections::Connections::load(paths);
+        let entry = connections
+            .models(&provider)
+            .iter()
+            .find(|entry| entry.id == model);
+        judged((known_vision(entry) == Some(false)).then(|| no_images(&model)))
+    }
+}
+
+/// What becomes of an image in the next message.
+pub(super) enum NextImage {
+    /// The model in use gets it, and is asked.
+    ForTheModelInUse,
+    /// Another model gets it, and nothing speaks against that.
+    Taken,
+    /// Another model would get it and takes none, for this reason.
+    Refused(String),
 }
 
 /// What `/plan` adds about the model, when one is set.
@@ -67,7 +139,7 @@ impl Conversation<'_> {
             return Ok(None);
         }
         let planning = host.planning.load(Ordering::Relaxed);
-        let here = self.here();
+        let here = host.model_place();
         let (change, line) = if planning {
             let Some(wanted) = plan_model(&host.permission_settings) else {
                 return Ok(None);
@@ -77,14 +149,19 @@ impl Conversation<'_> {
             }
             let back =
                 crate::connect_flow::selection(&self.config.settings, Some(host.model_name()));
+            let no_images = host.image_refusal_here();
             let change = self.to_plan(wanted);
             let planned_on = match &change {
-                Change::Here => Some(self.here()),
+                Change::Here => Some(host.model_place()),
                 Change::There(to) => Some(to.place()),
                 Change::Refused(_) => None,
             };
             let moved = planned_on.as_ref() != Some(&here);
-            *lock_value(&host.left_to_plan) = Some(Left { back, planned_on });
+            *lock_value(&host.left_to_plan) = Some(Left {
+                back,
+                planned_on,
+                no_images,
+            });
             if !moved {
                 return Ok(None);
             }
@@ -136,15 +213,35 @@ impl Conversation<'_> {
         Ok(None)
     }
 
-    /// The model in use, with its provider.
-    fn here(&self) -> String {
-        place(
-            &provider_key(&self.config.settings.provider),
-            &self.host.model_name(),
-        )
+    /// Leaves out the model of a command that is one of the provider the session
+    /// left to plan, and says so. The message is part of the plan.
+    pub(super) fn drop_model_of_command(&self, sink: &mut LockedSink) -> Result<()> {
+        let host = self.host;
+        let provider = provider_key(&self.config.settings.provider);
+        let left = lock_value(&host.left_to_plan)
+            .as_ref()
+            .filter(|left| left.planned_on.is_some())
+            .map(|left| left.back.provider.clone())
+            .filter(|left| *left != provider);
+        let Some(left) = left else {
+            return Ok(());
+        };
+        let Some(model) = lock_value(&host.pending_model).take() else {
+            return Ok(());
+        };
+        let line = format!(
+            "{model} is a model of {left}; planning on {}",
+            host.model_name()
+        );
+        flush_lines(host, sink, &[line])
     }
 
     fn to_plan(&self, wanted: &str) -> Change {
+        let config = self.config;
+        let there = to_plan(&config.settings, &config.paths, &self.host.model_name());
+        if let Some(Err(why)) = there {
+            return Change::Refused(why);
+        }
         match way_to(self.host, self.config, wanted) {
             Some(after) => Change::from(after),
             None => self.switch(here(&self.config.settings, wanted)),

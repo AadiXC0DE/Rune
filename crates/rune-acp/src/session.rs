@@ -168,6 +168,28 @@ pub(crate) struct LeftToPlan {
 }
 
 impl Session {
+    /// The record of `config`. While plan mode has lent the session another model,
+    /// the one the user chose is recorded: a reopened session is on that.
+    fn model_event(&self, config: &SessionConfig) -> SessionEvent {
+        let mut recorded = config.clone();
+        if let Some(left) = &self.left
+            && let Some((provider, model)) = &left.planned_on
+            && (provider, model) == (&config.provider, &config.model)
+        {
+            (recorded.provider, recorded.model) = left.back.clone();
+        }
+        recorded.model_event()
+    }
+
+    /// Notes that the user chose the model in use, whichever it is: plan mode
+    /// neither replaces it nor is left for another one.
+    fn chose_model(&mut self) {
+        self.left = self.config.planning.then(|| LeftToPlan {
+            back: (self.config.provider.clone(), self.config.model.clone()),
+            planned_on: None,
+        });
+    }
+
     /// Returns the directory the session works in.
     #[must_use]
     pub fn workspace(&self) -> &Utf8Path {
@@ -716,8 +738,14 @@ impl Sessions {
                 .with_hint("this server offers `model`, `effort` and `mode`"));
             }
         }
-        session.store.append(config.model_event())?;
-        session.config = config;
+        if option == "model" {
+            session.store.append(config.model_event())?;
+            session.config = config;
+            session.chose_model();
+        } else {
+            session.store.append(session.model_event(&config))?;
+            session.config = config;
+        }
         Ok(())
     }
 
@@ -760,6 +788,9 @@ impl Sessions {
             session.store.append(config.model_event())?;
         }
         session.config = config;
+        if chosen {
+            session.chose_model();
+        }
         // Nothing the last provider cached can be reached there.
         session.cache_key = Arc::default();
         Ok(())

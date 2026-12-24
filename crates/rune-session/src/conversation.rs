@@ -48,6 +48,13 @@ pub fn journal_event(entry: &JournalEntry) -> SessionEvent {
             call_id,
             content,
         },
+        // Written as the replacement of no result, which versions that do not know
+        // of it read and pass over.
+        JournalEntry::ReasoningDropped { at } => SessionEvent::ResultReplaced {
+            at,
+            call_id: String::new(),
+            content: String::new(),
+        },
     }
 }
 
@@ -79,6 +86,9 @@ pub fn journal_entry(event: &SessionEvent) -> Option<JournalEntry> {
             through,
             message,
         }),
+        SessionEvent::ResultReplaced { at, call_id, .. } if call_id.is_empty() => {
+            Some(JournalEntry::ReasoningDropped { at })
+        }
         SessionEvent::ResultReplaced {
             at,
             call_id,

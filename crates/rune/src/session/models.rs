@@ -8,6 +8,7 @@ use rune_core::config::{Effort, Settings};
 use rune_core::error::{Result, RuneError};
 use rune_core::paths::Paths;
 
+use super::plan_model::NextImage;
 use super::screen::{LockedSink, flush_lines};
 use super::{SessionHost, lock_value, setup};
 pub(super) use crate::other_provider::known_vision;
@@ -197,15 +198,24 @@ impl SessionHost {
 
     /// Why an image cannot be attached now, when it cannot.
     pub(super) fn image_refusal(&self) -> Option<String> {
+        match self.next_image() {
+            NextImage::ForTheModelInUse => self.image_refusal_here(),
+            NextImage::Taken => None,
+            NextImage::Refused(why) => Some(why),
+        }
+    }
+
+    /// Why the model in use takes no image, when it takes none.
+    pub(super) fn image_refusal_here(&self) -> Option<String> {
         let refused =
             !self.dialect.capabilities().images || *lock_value(&self.model_vision) == Some(false);
-        refused.then(|| {
-            format!(
-                "{} does not accept images; /model switches to one that does",
-                self.model_name()
-            )
-        })
+        refused.then(|| no_images(&self.model_name()))
     }
+}
+
+/// Said when an image is attached for a model that takes none.
+pub(super) fn no_images(model: &str) -> String {
+    format!("{model} does not accept images; /model switches to one that does")
 }
 
 /// Reports a model choice through the renderer.
@@ -295,6 +305,7 @@ pub(super) fn cycle_model(host: &SessionHost) -> String {
         resolved.as_ref().and_then(|limits| limits.max_output),
     );
     lock_value(&host.model_vision).take();
+    host.chose_model();
     format!("model: {chosen}")
 }
 

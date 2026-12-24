@@ -916,6 +916,9 @@ impl<W: Write + Send + 'static> Server<W> {
     /// The setup of a stored session that is about to be opened: the one it
     /// has, when it is open already, so what it left running stays its own.
     fn stored_setup(&self, id: &str, params: &Value) -> std::result::Result<Arc<Setup>, RpcError> {
+        if !self.is_busy(id) {
+            self.come_back(id);
+        }
         let open = self
             .setups
             .lock()
@@ -1270,11 +1273,56 @@ impl<W: Write + Send + 'static> Server<W> {
         }
     }
 
+    /// Puts a session that plans back on the model it left, before it is opened anew
+    /// or copied: what comes of that does not plan. The next prompt of a session
+    /// that still does goes to the model of plan mode again.
+    fn come_back(&self, id: &str) {
+        let setup = self.setup(id);
+        let left = {
+            let Ok(mut sessions) = self.sessions.lock() else {
+                return;
+            };
+            let Ok(session) = sessions.get(id) else {
+                return;
+            };
+            let here = (setup.provider.clone(), session.config().model.clone());
+            let Ok(slot) = sessions.left_to_plan(id) else {
+                return;
+            };
+            if slot
+                .as_ref()
+                .is_none_or(|left| left.planned_on.as_ref() != Some(&here))
+            {
+                return;
+            }
+            slot.take().map(|left| (here, left))
+        };
+        drop(setup);
+        if let Some((here, left)) = left
+            && self.lend(id, &here, &left.back).is_err()
+            && let Ok(mut sessions) = self.sessions.lock()
+            && let Ok(slot) = sessions.left_to_plan(id)
+        {
+            *slot = Some(left);
+        }
+    }
+
     /// Moves a session from `here` to `there` without making it the model the
     /// user chose.
     fn lend(&self, id: &str, here: &At, there: &At) -> std::result::Result<(), String> {
         if here == there {
             return Ok(());
+        }
+        // A request that is being answered holds the setup for a moment.
+        for _ in 0..LEND_TRIES {
+            if self.setups.lock().is_ok_and(|setups| {
+                setups
+                    .get(id)
+                    .is_none_or(|held| Arc::strong_count(held) == 1)
+            }) {
+                break;
+            }
+            std::thread::sleep(LEND_PAUSE);
         }
         let unavailable = || "the session state is unavailable".to_owned();
         {
@@ -1461,6 +1509,7 @@ impl<W: Write + Send + 'static> Server<W> {
             ))
             .with_data(json!({"code": "turn_running"})));
         }
+        self.come_back(&id);
         let (workspace, provider) = {
             let sessions = self.lock_sessions()?;
             let session = sessions.get(&id).map_err(|err| RpcError::from_rune(&err))?;
@@ -1705,6 +1754,11 @@ fn run_queued<W: Write + Send + 'static>(server: &Arc<Server<W>>, first: Queued)
         }
     }
 }
+
+/// How often, and how long apart, a session's setup is looked at until nothing else
+/// holds it: half a second together.
+const LEND_TRIES: u32 = 50;
+const LEND_PAUSE: Duration = Duration::from_millis(10);
 
 /// The refusal to change what a running turn stands on.
 fn still_running(id: &str) -> RpcError {
