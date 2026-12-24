@@ -3632,6 +3632,17 @@ pub fn report(result: &JsonResult, options: &Options) -> Result<u8> {
         }
     }
 
+    if !options.jsonl
+        && !options.json
+        && result.error.is_none()
+        && result.final_output.trim().is_empty()
+    {
+        eprintln!(
+            "rune: {}; run it again, or use another model with --model",
+            crate::session::NO_ANSWER
+        );
+    }
+
     if let Some(error) = &result.error {
         let mut stderr = std::io::stderr().lock();
         let _ = writeln!(stderr, "rune: {error}");

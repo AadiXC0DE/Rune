@@ -315,6 +315,9 @@ fn test_counts(text: &str) -> Option<(usize, usize)> {
     Some((passed, failed))
 }
 
+/// Said where an answer without any text would otherwise show nothing.
+pub(crate) const NO_ANSWER: &str = "the model answered nothing";
+
 /// Renders what a turn produced, as the lines to print.
 ///
 /// Returns the lines rather than writing them, because the renderer is the only
@@ -343,6 +346,17 @@ pub(super) fn report_turn(
     }
 
     let mut notices = Vec::new();
+    if answer.is_none()
+        && outcome.text.trim().is_empty()
+        && matches!(
+            outcome.stop_reason,
+            StopReason::Completed | StopReason::OutputLimit
+        )
+    {
+        notices.push(Entry::notice(format!(
+            "{NO_ANSWER}; send the message again, or /model picks another model"
+        )));
+    }
     match outcome.stop_reason {
         StopReason::ObjectiveBudget => {
             notices.push(Entry::notice("exhausted the objective token budget"));

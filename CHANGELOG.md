@@ -719,6 +719,10 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Connecting
 
+- An answer without a word showed nothing but the token count. The terminal and `rune ask` say
+  `the model answered nothing` and what to do next.
+- After an HTTP error of 500 and above Rune said that the provider had rejected the request.
+  It says that the provider has a problem of its own.
 - With `RUNE_PROVIDER` and a key but no model, the first word you typed became the model when
   the provider's list could not be read. Rune starts on the default model of that provider,
   in `rune ask` and editors too, as it did with `--provider`. In the model list, a name

@@ -129,6 +129,7 @@ pub(crate) use saved::attach_results;
 pub(crate) use screen::supports_progress;
 pub use setup::{can_open_unconnected, prepare_unconnected};
 pub use theme::check_theme;
+pub(crate) use turn_report::NO_ANSWER;
 
 /// Loads the settings a session continues with on the connection it is given.
 pub type Reload = Box<dyn Fn(&crate::provider_setup::Selection) -> Result<Settings>>;

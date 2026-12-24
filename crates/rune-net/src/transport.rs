@@ -1004,10 +1004,13 @@ fn stream_once(
             crate::error::reset_in(&body, now)
         });
         if error.hint().is_none() {
-            error = error.with_hint(format!(
-                "provider `{}` rejected the request",
-                provider.name()
-            ));
+            // From 500 on the fault is the server's, whatever was asked.
+            error = error.with_hint(if response.status >= 500 {
+                "the provider has a problem of its own; try again later or use another model"
+                    .to_owned()
+            } else {
+                format!("provider `{}` rejected the request", provider.name())
+            });
         }
         // The endpoint's own delay is used when it named one. Otherwise none is
         // attached, and the caller's backoff decides.
