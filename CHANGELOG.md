@@ -435,6 +435,9 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Safety
 
+- `rune config set provider b` left the address of the provider before in the settings, and
+  the next message sent the key of `b` there. The address and the key variable now become
+  those `b` was connected with, or go, and the command says so.
 - `RUNE_PROVIDER=b` no longer sends the key of `b` to the address the settings file gives for
   another provider. Address and key variable are those `b` was connected with.
 - Typing on while a command asked for approval could approve it: after a moment the next

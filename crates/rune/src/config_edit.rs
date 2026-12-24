@@ -4,10 +4,11 @@
 //! other byte as it was, so comments, spacing and tables survive. [`change`]
 //! does the same for the commands that write several keys or a table.
 
+use std::cell::RefCell;
 use std::process::ExitCode;
 
 use camino::{Utf8Path, Utf8PathBuf};
-use rune_core::config::{self, Diagnostic, ModelEntry, Settings, USER_KEYS};
+use rune_core::config::{self, Diagnostic, ModelEntry, Provider, Settings, USER_KEYS};
 use rune_core::error::{ErrorCode, Result, RuneError};
 
 use crate::config_lines::{self, Edit};
@@ -71,24 +72,92 @@ pub fn get(settings: &Settings, key: &str, json: bool) -> std::result::Result<()
 }
 
 /// Writes one scalar setting into the user file and returns the line written.
-pub fn set(path: &Utf8Path, key: &str, raw: &str) -> Result<String> {
+///
+/// `place` tells how a provider is reached that the edit moves to, see [`moved`]. What
+/// that changed beside the setting is returned in words.
+pub fn set(
+    path: &Utf8Path,
+    key: &str,
+    raw: &str,
+    place: impl Fn(&Provider) -> Vec<Edit>,
+) -> Result<(String, Vec<String>)> {
     if !USER_KEYS.contains(&key) {
         return Err(unknown_setting(key, USER_KEYS.iter().copied()));
     }
     let literal = config::scalar_literal(key, raw)?;
     let line = format!("{key} = {literal}");
     create_parent(path)?;
+    let said = RefCell::new(Vec::new());
     rune_policy::settings::update(path, |previous| {
         let text = previous.unwrap_or("");
         let edited = set_line(text, key, &line, path)?;
+        let (edited, words) = moved(text, edited, key, &place)?;
+        said.replace(words);
         validate(path, &edited, key)?;
         Ok(edited)
     })?;
-    Ok(line)
+    Ok((line, said.into_inner()))
 }
 
-/// Removes one top-level setting from the user file.
-pub fn unset(path: &Utf8Path, key: &str) -> Result<()> {
+/// The settings that say how the provider in use is reached.
+const PLACE: [&str; 3] = ["base_url", "api_key_env", "anonymous"];
+
+/// Goes to the place of the new provider when an edit moved to another one, and tells
+/// what that changed.
+///
+/// The address and the key of the one before go. Left there, they would send the key of
+/// the new provider to the address of the old.
+fn moved(
+    before: &str,
+    edited: String,
+    key: &str,
+    place: &impl Fn(&Provider) -> Vec<Edit>,
+) -> Result<(String, Vec<String>)> {
+    if key != "provider" {
+        return Ok((edited, Vec::new()));
+    }
+    let provider = |table: &toml::Table| {
+        table
+            .get("provider")
+            .and_then(toml::Value::as_str)
+            .map(config::parse_provider)
+    };
+    let after = config_lines::parse(&edited)?;
+    let new = provider(&after).unwrap_or_else(|| Settings::default().provider);
+    match provider(&config_lines::parse(before)?) {
+        Some(old) if config::is_same(&old, &new) => return Ok((edited, Vec::new())),
+        // An address without a provider is meant for the one named now.
+        None if after.contains_key("base_url") => return Ok((edited, Vec::new())),
+        _ => {}
+    }
+    let mut edits: Vec<Edit> = PLACE
+        .iter()
+        .filter(|key| after.contains_key(**key))
+        .map(|key| Edit::remove(&[*key]))
+        .collect();
+    edits.extend(place(&new));
+    let edited = config_lines::apply(&edited, &edits)?;
+    let now = config_lines::parse(&edited)?;
+    let words = PLACE
+        .iter()
+        .filter(|key| now.get(**key) != after.get(**key))
+        .map(|key| {
+            now.get(*key).map_or_else(
+                || format!("unset {key}, which was for the provider before"),
+                |value| format!("set {key} = {value}, as {new} was connected"),
+            )
+        })
+        .collect();
+    Ok((edited, words))
+}
+
+/// Removes one top-level setting from the user file. `place` and what is returned are
+/// those of [`set`].
+pub fn unset(
+    path: &Utf8Path,
+    key: &str,
+    place: impl Fn(&Provider) -> Vec<Edit>,
+) -> Result<Vec<String>> {
     if !USER_KEYS.contains(&key) {
         return Err(unknown_setting(key, USER_KEYS.iter().copied()));
     }
@@ -96,6 +165,7 @@ pub fn unset(path: &Utf8Path, key: &str) -> Result<()> {
     if !path.exists() {
         return Err(not_set());
     }
+    let said = RefCell::new(Vec::new());
     rune_policy::settings::update(path, |previous| {
         let text = previous.unwrap_or("");
         let lines: Vec<&str> = text.split_inclusive('\n').collect();
@@ -108,10 +178,12 @@ pub fn unset(path: &Utf8Path, key: &str) -> Result<()> {
             .filter(|(position, _)| *position != index)
             .map(|(_, line)| *line)
             .collect();
+        let (edited, words) = moved(text, edited, key, &place)?;
+        said.replace(words);
         validate(path, &edited, key)?;
         Ok(edited)
     })?;
-    Ok(())
+    Ok(said.into_inner())
 }
 
 /// The provider of a key such as `models.ollama.context_window`, as the table of

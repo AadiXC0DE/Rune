@@ -7,10 +7,12 @@
 
 use std::collections::BTreeMap;
 
-use rune_core::config::{Layer, Settings, provider_key};
+use rune_core::config::{Layer, Provider, Settings, provider_key};
 use rune_core::paths::Paths;
 use rune_net::catalog::ModelMetadata;
 use serde::{Deserialize, Serialize};
+
+use crate::config_lines::Edit;
 
 /// The format written by this build.
 const VERSION: u32 = 1;
@@ -253,6 +255,28 @@ pub fn elsewhere(settings: &Settings, paths: &Paths) -> Vec<Other> {
         known.last_used(&other.provider).unwrap_or(usize::MAX)
     });
     others
+}
+
+/// The settings that lead to where a provider was connected, none when it was not.
+#[must_use]
+pub fn place(paths: &Paths, provider: &Provider) -> Vec<Edit> {
+    let known = Connections::load(paths)
+        .providers
+        .remove(&provider_key(provider))
+        .filter(|known| !known.for_one_run);
+    let Some(known) = known else {
+        return Vec::new();
+    };
+    let text = |key: &str, value| Edit::set(&[key], toml::Value::String(value));
+    let address = known.base_url.map(|url| text("base_url", url));
+    let variable = known.api_key_env.map(|name| text("api_key_env", name));
+    let anonymous = known
+        .anonymous
+        .then(|| Edit::set(&["anonymous"], true.into()));
+    [address, variable, anonymous]
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 /// Names one of several: `a`, `a or b`, `a, b or c`.

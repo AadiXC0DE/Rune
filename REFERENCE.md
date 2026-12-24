@@ -2630,7 +2630,9 @@ rune config edit            # open the file in your editor
 ```
 
 `rune config set` writes settings that hold one value; lists and tables are edited in the
-file. `rune prompt --tools` prints the tools the model is offered.
+file. `rune config set provider NAME` goes to another provider: `base_url` and `api_key_env`
+become those it was connected with, or go, so that no key is sent to the address of the
+provider before. `rune prompt --tools` prints the tools the model is offered.
 
 `rune workspace <list|add <path>|remove <path>|clear>` manages additional workspace
 directories, which the file keeps as `additional_directories`.

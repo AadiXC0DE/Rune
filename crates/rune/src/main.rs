@@ -3664,16 +3664,22 @@ fn run_config_action(
                     config::USER_KEYS.iter().copied(),
                 ));
             }
-            if action == "set" {
+            let place = |provider: &_| connections::place(paths, provider);
+            let beside = if action == "set" {
                 let value = argument(2, "value")?;
                 if key == "theme" {
                     session::check_theme(value, paths)?;
                 }
-                let line = config_edit::set(&user, key, value)?;
+                let (line, beside) = config_edit::set(&user, key, value, place)?;
                 println!("set {line} in {user}");
+                beside
             } else {
-                config_edit::unset(&user, key)?;
+                let beside = config_edit::unset(&user, key, place)?;
                 println!("unset {key} in {user}");
+                beside
+            };
+            for line in beside {
+                println!("{line}");
             }
             Ok(ExitCode::from(EXIT_OK))
         }

@@ -4113,7 +4113,8 @@ pub const PROVIDER_ALIASES: &[(&str, &[&str])] = &[
 ];
 
 /// Whether two names are of the same account of the same provider.
-fn is_same(one: &Provider, other: &Provider) -> bool {
+#[must_use]
+pub fn is_same(one: &Provider, other: &Provider) -> bool {
     fn parts(provider: &Provider) -> (&str, Option<&str>) {
         let name = provider.as_str();
         let preset = account_of(name);

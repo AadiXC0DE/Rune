@@ -370,8 +370,12 @@ fn selection_edits(document: &toml::Table, selection: &Selection) -> Vec<Edit> {
         return model_edit(document, selection).into_iter().collect();
     }
     let mut edits = vec![Edit::set(&["provider"], text(&selection.provider))];
+    // The address is that of the provider it was set for. Kept, it would be sent the
+    // key of the new one.
     if let Some(base_url) = &selection.base_url {
         edits.push(Edit::set(&["base_url"], text(base_url)));
+    } else if previous.is_some_and(|previous| previous != selection.provider) {
+        edits.push(Edit::remove(&["base_url"]));
     }
     if anonymous {
         edits.push(Edit::set(&["anonymous"], toml::Value::Boolean(true)));
@@ -2269,6 +2273,9 @@ api_key_env = 'OWN'
         };
         assert!(provider(&chosen("anthropic@work", Some("https://b.test"))));
         assert!(provider(&chosen("openai", None)));
+        let left = Edit::remove(&["base_url"]);
+        assert!(selection_edits(&file, &chosen("openai", None)).contains(&left));
+        assert!(!selection_edits(&file, &chosen("anthropic", None)).contains(&left));
         assert!(provider(&chosen("anthropic", None)));
     }
 

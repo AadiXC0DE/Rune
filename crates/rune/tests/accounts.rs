@@ -320,6 +320,50 @@ fn each_account_has_its_key_and_everything_else_of_its_provider() {
 }
 
 #[test]
+fn a_provider_named_in_the_settings_takes_its_key_to_its_own_address() {
+    let home = Home::empty();
+    home.connect(&["anthropic"], OWN);
+    // Another provider at another address, the one in use now.
+    let other = vendors();
+    let url = format!("{}/v1", other.address());
+    let connected = home.typed(&["connect", "openai", "--url", &url], &format!("{OTHER}\n"));
+    assert!(connected.status.success(), "{}", text(&connected));
+    let there = || {
+        let asked = other.asked();
+        asked.iter().filter(|one| key_of(one) == OWN).count()
+    };
+
+    let said = home.works(&["config", "set", "provider", "anthropic"]);
+    assert!(said.contains("set base_url"), "{said}");
+    home.ask(&["hello"]);
+    assert_eq!(keys(&home.server, 0), [OWN]);
+    assert_eq!(there(), 0, "a key at the address of another provider");
+
+    // Without a name it is the provider that is used then.
+    home.works(&["config", "set", "provider", "openai"]);
+    assert!(home.config().contains(&url), "{}", home.config());
+    home.works(&["config", "unset", "provider"]);
+    assert!(!home.config().contains(&url), "{}", home.config());
+
+    // One that was never connected has no address of another either.
+    home.works(&["config", "set", "provider", "openai"]);
+    let said = home.works(&["config", "set", "provider", "deepseek"]);
+    assert!(said.contains("unset base_url"), "{said}");
+    assert!(!home.config().contains(&url), "{}", home.config());
+
+    // An address set before any provider was is for the one named next.
+    std::fs::remove_file(home.root.path().join("config.toml")).expect("remove");
+    home.works(&["config", "set", "base_url", "http://127.0.0.1:9/v1"]);
+    let said = home.works(&["config", "set", "provider", "openai"]);
+    assert!(!said.contains("base_url"), "{said}");
+    assert!(
+        home.config().contains("127.0.0.1:9/v1"),
+        "{}",
+        home.config()
+    );
+}
+
+#[test]
 fn an_exported_key_is_that_of_the_account_without_a_name() {
     let home = Home::empty();
     let url = home.server.address();
