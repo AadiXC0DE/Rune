@@ -225,7 +225,7 @@ fn a_turn_that_fails_is_counted_for_what_it_used() {
     assert_eq!(after_session["requests"], 2, "{shown}");
     let input = |report: &Value| report["tokens"]["input_tokens"].as_u64();
     assert!(input(&after_session) > input(&after_ask), "{shown}");
-    assert!(shown.contains("(1 requests, "), "{shown}");
+    assert!(shown.contains("(1 turn, 1 request, "), "{shown}");
 }
 
 #[test]

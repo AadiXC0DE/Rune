@@ -233,6 +233,7 @@ pub(super) fn test_info_with(totals: Totals) -> SessionInfo<'static> {
         context_limit: rune_net::catalog::DEFAULT_CONTEXT_WINDOW,
         counted: totals.cost(),
         totals,
+        turns: 0,
         spend_limit: None,
     }
 }

@@ -115,10 +115,11 @@ impl SessionHost {
             model,
             usage,
             cost,
+            requests,
         );
         lock_value(&self.costs.spending)
             .tally(&self.session_id_name())
-            .add(provider.as_str(), model, usage, cost);
+            .add_all(provider.as_str(), model, usage, cost, requests);
         if let Some(paths) = &self.usage_paths
             && let Err(error) = crate::helper_usage::append_to_ledger(
                 paths, provider, kind, model, usage, requests, cost,
@@ -205,11 +206,17 @@ pub(super) fn render_cost(info: &SessionInfo<'_>) -> String {
     let cost = totals.cost();
     let words = |cost: Cost| cost.words(dollars).unwrap_or_default();
     let mut out = String::new();
+    // A turn makes a request for each step, so the two are told apart.
+    let count = |count: u64, what| format!("{count} {what}{}", if count == 1 { "" } else { "s" });
+    let turns = match info.turns {
+        0 => String::new(),
+        turns => count(turns, "turn") + ", ",
+    };
     let _ = writeln!(
         out,
-        "{} this session ({} requests, {} in, {} out)",
+        "{} this session ({turns}{}, {} in, {} out)",
         spent_words(cost),
-        totals.requests,
+        count(totals.requests, "request"),
         footer::format_tokens(totals.input_tokens),
         footer::format_tokens(totals.output_tokens)
     );
@@ -366,15 +373,16 @@ pub(super) struct ModelTotals {
 }
 
 impl ModelTotals {
-    /// Adds one request.
+    /// Adds requests whose usage and cost are one sum.
     fn add(
         &mut self,
         provider: &str,
         model: &str,
         usage: &rune_net::stream::Usage,
         cost: Option<u64>,
+        requests: u64,
     ) {
-        self.requests = self.requests.saturating_add(1);
+        self.requests = self.requests.saturating_add(requests);
         self.input = self.input.saturating_add(usage.input_tokens.unwrap_or(0));
         self.cached = self
             .cached
@@ -383,7 +391,7 @@ impl ModelTotals {
         self.reasoning = self
             .reasoning
             .saturating_add(usage.reasoning_tokens.unwrap_or(0));
-        self.tally.add(provider, model, usage, cost);
+        self.tally.add_all(provider, model, usage, cost, requests);
     }
 }
 
@@ -409,26 +417,41 @@ impl Totals {
                 _ => None,
             })
             .collect();
-        let mut requests = BTreeSet::new();
+        // For each turn, its responses and the counts written with them. A
+        // request may have only one of the two: one that was cut off has no
+        // response, and some providers count nothing. A log of an earlier
+        // version has one of each for the whole turn.
+        let mut made: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
         let mut current_turn = None;
         for frame in &state.events {
             match frame.event {
                 SessionEvent::TurnStarted { turn } => current_turn = Some(turn),
                 SessionEvent::TurnFinished { turn } => {
-                    requests.insert(turn);
+                    let made = made.entry(turn).or_default();
+                    made.0 = made.0.max(1);
                 }
                 SessionEvent::AssistantMessage { turn, .. } if !journalled.contains(&turn) => {
-                    requests.insert(turn);
+                    let made = made.entry(turn).or_default();
+                    made.0 = made.0.max(1);
+                }
+                SessionEvent::AssistantContent { .. } => {
+                    if let Some(turn) = current_turn {
+                        let made = made.entry(turn).or_default();
+                        made.0 = made.0.saturating_add(1);
+                    }
                 }
                 SessionEvent::UsageRecorded { .. } => {
                     if let Some(turn) = current_turn {
-                        requests.insert(turn);
+                        let made = made.entry(turn).or_default();
+                        made.1 = made.1.saturating_add(1);
                     }
                 }
                 _ => {}
             }
         }
-        let requests = u64::try_from(requests.len()).unwrap_or(u64::MAX);
+        let requests = made
+            .values()
+            .fold(0_u64, |sum, made| sum.saturating_add(made.0.max(made.1)));
         Self {
             requests,
             earlier: requests,
@@ -477,6 +500,7 @@ impl Totals {
         model: &str,
         usage: &rune_net::stream::Usage,
         cost: Option<u64>,
+        requests: u64,
     ) {
         match label {
             Some(label) => self.helper_models.entry(format!("{model} ({label})")),
@@ -486,8 +510,8 @@ impl Totals {
             }),
         }
         .or_default()
-        .add(provider, model, usage, cost);
-        self.requests = self.requests.saturating_add(1);
+        .add(provider, model, usage, cost, requests);
+        self.requests = self.requests.saturating_add(requests);
         if let Some(value) = usage.input_tokens {
             self.input_tokens = self.input_tokens.saturating_add(value);
         }
@@ -531,7 +555,7 @@ mod tests {
                 output_tokens,
                 ..rune_net::stream::Usage::default()
             };
-            totals.record(None, None, "p", "m", &usage, None);
+            totals.record(None, None, "p", "m", &usage, None, 1);
         }
         let rendered = render_cost(&test_info_with(totals));
         assert!(
@@ -602,6 +626,7 @@ mod tests {
             "m",
             &usage,
             Some(1_500_000),
+            1,
         );
         totals.record(
             Some("image analysis"),
@@ -610,8 +635,9 @@ mod tests {
             "m",
             &usage,
             Some(500_000),
+            1,
         );
-        totals.record(Some("permission review"), None, "p", "m", &usage, None);
+        totals.record(Some("permission review"), None, "p", "m", &usage, None, 1);
         let cost = totals.cost();
         assert_eq!((cost.known, cost.unpriced), (Some(2_000_000), 1));
         assert_eq!(totals.requests, 3);
@@ -639,6 +665,35 @@ mod tests {
     }
 
     #[test]
+    fn requests_counted_as_one_sum_are_still_each_a_request() {
+        let mut totals = Totals::default();
+        let usage = rune_net::stream::Usage {
+            input_tokens: Some(100),
+            ..rune_net::stream::Usage::default()
+        };
+        totals.record(None, "p", "m", &usage, Some(1_500_000), 1);
+        totals.record(None, "p", "m", &usage, None, 9);
+        let mut info = test_info_with(totals);
+        info.turns = 2;
+        let rendered = render_cost(&info);
+        assert!(
+            rendered.contains(
+                " this session (2 turns, 10 requests, 200 in, 0 out)
+"
+            ),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "no price is known for 9 of these requests
+"
+            ),
+            "{rendered}"
+        );
+        assert!(rendered.contains("  m   10 req   "), "{rendered}");
+    }
+
+    #[test]
     fn the_status_row_never_shows_an_unknown_or_tiny_cost_as_nothing() {
         let host = test_host();
         let usage = rune_net::stream::Usage {
@@ -653,6 +708,7 @@ mod tests {
                 "m",
                 &usage,
                 Some(cost),
+                1,
             );
         };
         review(40);
@@ -682,9 +738,9 @@ mod tests {
             (None, "p", "beta"),
             (Some("q"), "q", "alpha"),
         ] {
-            totals.record(None, elsewhere, provider, model, &usage, None);
+            totals.record(None, elsewhere, provider, model, &usage, None, 1);
         }
-        totals.record(Some("permission review"), None, "p", "small", &usage, None);
+        totals.record(Some("permission review"), None, "p", "small", &usage, None, 1);
         let rendered = render_cost(&test_info_with(totals));
         assert_eq!(
             rendered,
@@ -704,7 +760,7 @@ mod tests {
             input_tokens: Some(10),
             ..rune_net::stream::Usage::default()
         };
-        totals.record(None, None, "p", "alpha", &usage, Some(250_000));
+        totals.record(None, None, "p", "alpha", &usage, Some(250_000), 1);
         let mut info = test_info_with(totals);
         info.spend_limit = Some(1_000_000);
         let rendered = render_cost(&info);

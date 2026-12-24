@@ -42,6 +42,10 @@ impl SessionHost {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone(),
+            turns: self
+                .recorder
+                .as_ref()
+                .map_or(0, |recorder| lock_value(recorder).settled_turns()),
             spend_limit: self.costs.limit.lock().ok().and_then(|limit| *limit),
             counted,
         }
@@ -386,6 +390,8 @@ pub(super) struct SessionInfo<'a> {
     pub(super) context_limit: u64,
     /// What this session has spent so far.
     pub(super) totals: Totals,
+    /// Turns the session has had, zero when it is not recorded.
+    pub(super) turns: u64,
     /// The spend at which requests stop, in millionths of a dollar, when set.
     pub(super) spend_limit: Option<u64>,
     /// What counts against that limit.

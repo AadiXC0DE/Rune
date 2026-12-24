@@ -10,9 +10,10 @@ use jiff::Timestamp;
 use crate::chatgpt::{COVERED, is_plan};
 use crate::stream::Usage;
 
-/// A request waiting for a price.
+/// One request waiting for a price, or those of one turn counted together.
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct Request {
+    requests: u64,
     provider: String,
     model: String,
     usage: Usage,
@@ -38,14 +39,27 @@ impl Tally {
     /// another provider, so both are kept until it is.
     /// What a plan covers has no price to wait for, and is only counted.
     pub fn add(&mut self, provider: &str, model: &str, usage: &Usage, cost: Option<u64>) {
+        self.add_all(provider, model, usage, cost, 1);
+    }
+
+    /// [`Self::add`], for `requests` whose usage and cost are already one sum.
+    pub fn add_all(
+        &mut self,
+        provider: &str,
+        model: &str,
+        usage: &Usage,
+        cost: Option<u64>,
+        requests: u64,
+    ) {
         self.tokens = self.tokens.merge_sum(*usage);
         if usage.input_tokens.is_none() || usage.output_tokens.is_none() {
             self.uncounted = self.uncounted.saturating_add(1);
         }
         match cost {
-            _ if is_plan(provider) => self.covered = self.covered.saturating_add(1),
+            _ if is_plan(provider) => self.covered = self.covered.saturating_add(requests),
             Some(cost) => self.spent = Some(self.spent.unwrap_or(0).saturating_add(cost)),
             None => self.unpriced.push(Request {
+                requests,
                 provider: provider.to_owned(),
                 model: model.to_owned(),
                 usage: *usage,
@@ -100,7 +114,10 @@ impl Tally {
     pub fn cost(&self) -> Cost {
         Cost {
             known: self.spent,
-            unpriced: u64::try_from(self.unpriced.len()).unwrap_or(u64::MAX),
+            unpriced: self
+                .unpriced
+                .iter()
+                .fold(0, |sum, request| sum.saturating_add(request.requests)),
             covered: self.covered,
         }
     }

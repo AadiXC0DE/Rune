@@ -449,12 +449,17 @@ impl Recorder {
         self.append(event)
     }
 
-    /// Starts an exchange before the provider can produce visible text.
     /// The number of the current or last turn, zero before the first.
     pub const fn turn_number(&self) -> u64 {
         self.turn
     }
 
+    /// Turns that have ended.
+    pub fn settled_turns(&self) -> u64 {
+        self.turn.saturating_sub(u64::from(self.active_turn))
+    }
+
+    /// Starts an exchange before the provider can produce visible text.
     pub fn begin_turn(&mut self) -> Result<()> {
         if !self.active_turn {
             let turn = self.turn.saturating_add(1);

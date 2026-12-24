@@ -1985,7 +1985,8 @@ known is never counted as free: the status row and `/cost` say `cost unknown`, o
 `at least` when only a part of it is known, and the request is priced as soon as
 the catalog arrives. In JSON the amount is left out and `unpriced_requests` counts
 them. What a ChatGPT plan covers is said to be covered, and `plan_requests` counts it.
-`/budget <dollars>` sets a
+`/cost` counts turns and requests apart: a turn makes a request for each of its steps, and
+helpers make their own. `/budget <dollars>` sets a
 spend limit for the session, and `session_spend_cents` in `[limits]` sets one
 for every session: once the turns run so far reach it, the next request is
 refused with `limit_exceeded` until the limit is raised, removed with
