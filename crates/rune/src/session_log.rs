@@ -15,12 +15,12 @@ use rune_core::id::SessionId;
 use rune_core::paths::Paths;
 pub use rune_session::conversation::{INTERRUPTED_CALL, journal_event};
 use rune_session::conversation::{history_from_events, usage_event};
-use rune_session::event::SessionEvent;
+use rune_session::event::{SessionEvent, last_written};
 use rune_session::live::{Glance, Status, look};
 use rune_session::store::{SessionState, SessionStore, load_read_only};
 use rune_session::tree::{Node, Tree};
 
-/// Most sessions listed in one command.
+/// Most sessions listed in one command, not counting those under way.
 pub const LIST_LIMIT: usize = 50;
 
 /// Longest derived title, in characters.
@@ -820,7 +820,9 @@ pub fn page(
     limit: usize,
     cursor: Option<&str>,
 ) -> Result<Page> {
-    let mut rows = list_scoped(paths, scope);
+    // Rows after a cursor need the ones before it, to find it among them.
+    let most = cursor.map_or(limit.clamp(1, LIST_LIMIT), |_| LIST_LIMIT);
+    let mut rows = list_matching(paths, scope, None, Wanted::Newest(most));
     crate::overview::waiting_first(&mut rows);
     paginate(rows, limit, cursor)
 }
@@ -841,11 +843,8 @@ pub fn search_page(
             .with_hint("pass a title or user-message fragment"));
     }
     let query = query.to_lowercase();
-    paginate(
-        list_matching(paths, scope, Some(&query), false),
-        limit,
-        cursor,
-    )
+    let found = list_matching(paths, scope, Some(&query), Wanted::Newest(LIST_LIMIT));
+    paginate(found, limit, cursor)
 }
 
 fn paginate(all: Vec<Summary>, limit: usize, cursor: Option<&str>) -> Result<Page> {
@@ -883,31 +882,62 @@ fn paginate(all: Vec<Summary>, limit: usize, cursor: Option<&str>) -> Result<Pag
 /// A session that recorded no workspace is excluded from a scoped listing rather
 /// than assumed to belong to it, because guessing would attribute a session to a
 /// repository it may never have touched.
+///
+/// The [`LIST_LIMIT`] used last are listed, and every one that is under way.
 pub fn list_scoped(paths: &Paths, scope: Option<&Utf8Path>) -> Vec<Summary> {
-    list_matching(paths, scope, None, false)
+    list_matching(paths, scope, None, Wanted::Newest(LIST_LIMIT))
 }
 
 /// Every stored session, those nothing was said in too, for what removes them.
 pub fn list_all(paths: &Paths) -> Vec<Summary> {
-    list_matching(paths, None, None, true)
+    list_matching(paths, None, None, Wanted::Every)
 }
 
+/// Which sessions a listing is about.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wanted {
+    /// The ones used last, so many of them at rest, and all that are under way.
+    Newest(usize),
+    /// Every one, those nothing was said in too.
+    Every,
+}
+
+/// Lists sessions, newest first.
+///
+/// Logs are read in the order they were last written, which the end of each
+/// tells, and only until there are enough. A long history costs little then.
 fn list_matching(
     paths: &Paths,
     scope: Option<&Utf8Path>,
     query: Option<&str>,
-    unused: bool,
+    which: Wanted,
 ) -> Vec<Summary> {
     let wanted = scope.map(rune_policy::trust::canonical_workspace);
     let Ok(entries) = std::fs::read_dir(paths.sessions_dir()) else {
         return Vec::new();
     };
 
+    let mut dirs: Vec<(Option<u64>, Utf8PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| Utf8PathBuf::from_path_buf(entry.path()).ok())
+        .map(|dir| (None, dir))
+        .collect();
+    if which != Wanted::Every {
+        for (written, dir) in &mut dirs {
+            *written = last_written(&dir.join(rune_session::EVENTS_FILE));
+        }
+        rune_core::sort::by_key(&mut dirs, |(written, _)| std::cmp::Reverse(*written));
+    }
+
     let mut out = Vec::new();
-    for entry in entries.flatten() {
-        let Ok(dir) = Utf8PathBuf::from_path_buf(entry.path()) else {
+    let mut at_rest = 0_usize;
+    for (_, dir) in dirs {
+        // One that is under way is listed, however many were used after it. The
+        // small records tell whether a process has it open.
+        let enough = matches!(which, Wanted::Newest(most) if at_rest >= most);
+        if enough && !Glance::at(&dir).open {
             continue;
-        };
+        }
         let Ok((state, glance, status)) = look(&dir) else {
             continue;
         };
@@ -922,7 +952,7 @@ fn list_matching(
         if state.parent.is_some() {
             continue;
         }
-        if !unused && !state.has_message() && !status.state.is_live() {
+        if which != Wanted::Every && !state.has_message() && !status.state.is_live() {
             continue;
         }
         if let Some(query) = query
@@ -937,18 +967,17 @@ fn list_matching(
         {
             continue;
         }
+        let live = status.state.is_live();
+        if enough && !live {
+            continue;
+        }
+        at_rest = at_rest.saturating_add(usize::from(!live));
         out.push(summarize(&state, dir, glance, status));
     }
 
     // An unreadable or absent timestamp sorts last rather than first, so a
     // damaged session never displaces a usable one.
     rune_core::sort::by_key(&mut out, |row| std::cmp::Reverse(row.updated_at_ms));
-    // One that is under way stays, however many were used after it.
-    let mut at_rest = 0_usize;
-    out.retain(|row| {
-        at_rest = at_rest.saturating_add(usize::from(!row.status.state.is_live()));
-        row.status.state.is_live() || at_rest <= LIST_LIMIT
-    });
     out
 }
 
@@ -1192,9 +1221,16 @@ fn existing_dir(paths: &Paths, id: &SessionId) -> Result<Utf8PathBuf> {
 /// Returns the most recent session in a workspace that the user said something
 /// in, when there is one.
 pub fn latest_in(paths: &Paths, workspace: &Utf8Path) -> Option<Summary> {
-    list_scoped(paths, Some(workspace))
+    // Nearly always it is the first one, and the others need not be read.
+    let first = list_matching(paths, Some(workspace), None, Wanted::Newest(1));
+    first
         .into_iter()
-        .find(|row| row.first_prompt.is_some())
+        .next()
+        .filter(|row| row.first_prompt.is_some())
+        .or_else(|| {
+            let rows = list_scoped(paths, Some(workspace));
+            rows.into_iter().find(|row| row.first_prompt.is_some())
+        })
 }
 
 /// Opens a session that is to go on, with what its log holds. The log is read
@@ -2554,6 +2590,75 @@ mod tests {
         assert!(page(&paths, None, 0, None).is_ok());
         assert!(page(&paths, None, usize::MAX, None).is_ok());
         assert_eq!(MAX_PAGE, 100);
+    }
+
+    #[test]
+    fn a_long_history_is_read_only_as_far_as_it_is_shown() {
+        use rune_session::event::logs_read;
+
+        let dir = tempfile::tempdir().expect("temp");
+        let root = Utf8Path::from_path(dir.path()).expect("utf8");
+        let paths = paths(root);
+        // Written in an order of their own, so the folder's is not the right one.
+        let ids: Vec<String> = (0..LIST_LIMIT + 10)
+            .map(|at| format!("session{:05}", at * 37 % 100))
+            .collect();
+        for (at, name) in ids.iter().enumerate() {
+            let mut recorder = Recorder::create(&paths, &id(name)).expect("created");
+            recorder.set_workspace(root).expect("workspace");
+            recorder.user_message("hello").expect("wrote");
+            recorder.turn(&outcome("answer")).expect("wrote");
+            drop(recorder);
+            // The clock may not have moved between two of them.
+            let log = paths.session_dir(&id(name)).join(rune_session::EVENTS_FILE);
+            let text = std::fs::read_to_string(&log).expect("log");
+            let frames: Vec<String> = text
+                .lines()
+                .map(|line| {
+                    let mut frame: serde_json::Value = serde_json::from_str(line).expect("frame");
+                    frame["timestamp_ms"] = (1_000_000 + at).into();
+                    format!("{frame}\n")
+                })
+                .collect();
+            std::fs::write(&log, frames.concat()).expect("written");
+        }
+        let newest: Vec<String> = ids.iter().rev().cloned().collect();
+        let names = |rows: &[Summary]| rows.iter().map(|row| row.id.clone()).collect::<Vec<_>>();
+
+        let before = logs_read();
+        let few = list_matching(&paths, Some(root), None, Wanted::Newest(5));
+        assert_eq!(names(&few), newest[..5]);
+        assert_eq!(logs_read() - before, 5, "logs read to list five");
+
+        // The one a process works in is read as well, and nothing else is.
+        let oldest = id(&ids[0]);
+        let before = logs_read();
+        let (mut busy, _, _) = load(&paths, &oldest).expect("opened");
+        assert_eq!(logs_read() - before, 1, "logs read to go on with one");
+        busy.user_message("more").expect("wrote");
+        busy.begin_turn().expect("began");
+        let before = logs_read();
+        let few = list_matching(&paths, None, None, Wanted::Newest(5));
+        assert_eq!(few.len(), 6);
+        assert!(few.iter().any(|row| row.id == oldest.as_str()));
+        assert_eq!(logs_read() - before, 6);
+        drop(busy);
+
+        // What removes sessions sees all of them, not only those a list shows.
+        assert_eq!(list_all(&paths).len(), ids.len());
+        let mut seen = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = page(&paths, None, 20, cursor.as_deref()).expect("page");
+            seen.extend(names(&page.rows));
+            cursor = page.next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        // The one that was busy was written to last.
+        assert_eq!(seen[0], ids[0]);
+        assert_eq!(seen[1..], newest[..LIST_LIMIT - 1]);
     }
 
     #[test]

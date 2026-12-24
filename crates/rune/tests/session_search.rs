@@ -237,6 +237,11 @@ fn filtering_precedes_the_listing_cap_and_pages_matching_sessions_once_in_activi
     assert!(second["next"].is_null());
     let ordinary = fixture.json(&["--limit", "100"]);
     assert_eq!(ids(&ordinary).len(), 50, "ordinary listing cap changed");
+
+    // The cap is for reading. An older session can still be named, and what
+    // removes old ones finds them all.
+    let pruned = fixture.json(&["prune", "--older-than", "1", "--dry-run"]);
+    assert_eq!(pruned["removed"].as_array().map(Vec::len), Some(58));
 }
 
 #[test]
