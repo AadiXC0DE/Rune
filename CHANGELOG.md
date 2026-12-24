@@ -342,6 +342,9 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Everything else
 
+- A long history of sessions costs little: `rune sessions`, `/resume` and `rune -c` read only
+  the sessions they show, where they read every one. A session that goes on is read once
+  instead of three or four times.
 - A streamed answer is saved as it arrives without waiting for the disk after every piece,
   which held up a fast model. It is still there when Rune is killed.
 - On Windows the checkpoint of a turn, and the look at what a command changed, no longer ask
@@ -549,6 +552,11 @@ background, and secrets Rune recognizes are masked before a model sees them.
 - `/diff` shows what commands changed too, and still knows a session's changes after you
   come back to it. It listed only the files the file tools had changed in this run. Without
   checkpoints that is still so, and it says it.
+- `rune sessions prune` removed old sessions only among the 50 used last, and `rune session
+  delete` did not find any other. Both see every session now.
+- `rune tree` and `/tree` crashed on a session of some thousand messages. The rows of a
+  conversation also moved two columns to the right with every message; they stand under
+  each other now, and only a second answer to the same message is one step in.
 - `rune -c` opened the newest session even when nothing was said in it, so looking in and
   leaving hid the work of the day before. Such a session is skipped there, by `last`, in
   the list of `/resume` and in `rune sessions`.
@@ -974,6 +982,8 @@ background, and secrets Rune recognizes are masked before a model sees them.
   same line. The model was told to fix tests that had passed, and the turn ended as
   `failed`. In `cargo build || echo failed` and `npx tsc; echo "exit $?"` it is judged by
   its own status, and a build that failed there no longer counts as passed.
+- A mistake in `config.toml` or `.rune.toml` is shown with its line also when the file holds
+  an unknown key as well.
 - A very long run no longer grows by 12 MiB for each 1,000 steps: a turn held every result
   it had read until it ended. With a model that has no known price, such as a local one,
   each step also looked the price up again for every step before it, and all the earlier
