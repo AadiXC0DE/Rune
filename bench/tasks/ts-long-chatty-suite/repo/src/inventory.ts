@@ -35,6 +35,7 @@ export class Inventory {
     log(move.kind, { sku, qty: move.qty, note: move.note });
   }
 
+  /** Adds a layer of stock, in whole units and at least one. */
   receive(sku: string, qty: number, unitCostCents: number): void {
     const key = normalizeSku(sku);
     const list = this.layers.get(key) ?? [];

@@ -151,6 +151,8 @@ Writing a task:
 - Nothing may need the network at run time: standard library only, or vendored single files.
 - repo/ may contain some tests; the grading tests live in the hidden tests directory and are
   copied in only after the agent stops.
+- What a hidden test demands is said somewhere the agent can read: in the prompt, in a comment
+  or by a visible test. A task that every run fails is looked at for this first.
 - protected lists every path the agent must not edit; edits are detected and undone.
 - solution/ holds the files that, copied over repo/, make verify pass.
 - Tests are deterministic and finish in under 20 seconds.

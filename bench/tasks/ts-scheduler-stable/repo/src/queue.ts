@@ -1,4 +1,5 @@
 export interface Job {
+  /** Two objects with the same id are the same job. */
   id: string;
   priority: number;
 }
