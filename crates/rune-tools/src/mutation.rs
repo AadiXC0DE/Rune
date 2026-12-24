@@ -611,7 +611,7 @@ pub fn prepare_edits_with(
             relaxed.push(tier);
         }
     }
-    relaxed.sort();
+    rune_core::sort::by(&mut relaxed, Ord::cmp);
     let region = changed_region(before, &postimage);
     let preview = preview_of(before, &postimage, region.as_ref());
     let lines = line_changes(before, &postimage);

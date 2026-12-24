@@ -241,7 +241,7 @@ impl Models {
         }
         if self.elsewhere {
             // The sort keeps the order within both halves.
-            rows.sort_by_key(|row| matches!(row, Row::Model { source: 0, .. }));
+            rune_core::sort::by_key(&mut rows, |row| matches!(row, Row::Model { source: 0, .. }));
         }
         if nothing {
             rows.insert(0, Row::Empty);

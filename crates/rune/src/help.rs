@@ -130,7 +130,7 @@ pub fn unknown_command_hint(name: &str) -> String {
                 .map(|distance| (distance, known))
         })
         .collect();
-    near.sort_unstable();
+    rune_core::sort::by(&mut near, Ord::cmp);
     if let Some((best, _)) = near.first().copied() {
         let names: Vec<String> = near
             .iter()

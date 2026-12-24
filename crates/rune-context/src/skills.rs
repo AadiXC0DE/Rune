@@ -207,7 +207,7 @@ fn scan_root(root: &Utf8Path, out: &mut Discovery) {
         .filter_map(|entry| Utf8PathBuf::from_path_buf(entry.path()).ok())
         .filter(|path| std::fs::metadata(path).is_ok_and(|meta| meta.is_dir()))
         .collect();
-    candidates.sort();
+    candidates.sort_unstable();
     for directory in candidates.into_iter().take(cap) {
         let location = directory.join(SKILL_FILE);
         // A directory without a skill file is not a candidate at all, so it is

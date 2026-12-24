@@ -253,7 +253,7 @@ impl Experiments {
         if self.overlay != default.overlay {
             parts.push(format!("overlay={}", self.overlay.as_str()));
         }
-        parts.sort();
+        parts.sort_unstable();
         parts.join(",")
     }
 }

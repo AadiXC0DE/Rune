@@ -310,7 +310,7 @@ pub fn read_directory(
         .map(camino::Utf8DirEntry::into_path)
         .filter(|path| path.extension() == Some("toml") && path.is_file())
         .collect();
-    files.sort();
+    files.sort_unstable();
     if files.len() > MAX_DEFINITION_FILES {
         found.problems.push(format!(
             "{directory} holds {} tool definitions; only the first {MAX_DEFINITION_FILES} are read",

@@ -578,7 +578,7 @@ mod native {
                 if let Ok(metadata) = std::fs::symlink_metadata(path) {
                     let stamp = Stamp::of(&metadata);
                     listed.push((name.to_owned(), stamp));
-                    listed.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+                    rune_core::sort::by(listed, |left, right| left.0.cmp(&right.0));
                     let known = self.known_now(&relative, stamp, true);
                     self.known.insert(relative, known);
                 }
@@ -813,7 +813,7 @@ mod native {
                     }
                 }
             }
-            files.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+            rune_core::sort::by(&mut files, |left, right| left.0.cmp(&right.0));
             (files, below)
         }
     }

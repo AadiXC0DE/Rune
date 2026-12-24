@@ -92,7 +92,7 @@ pub fn definition_digest(value: &serde_json::Value) -> String {
         match value {
             serde_json::Value::Object(map) => {
                 let mut keys: Vec<&String> = map.keys().collect();
-                keys.sort();
+                keys.sort_unstable();
                 serde_json::Value::Object(
                     keys.into_iter()
                         .filter_map(|key| map.get(key).map(|item| (key.clone(), sorted(item))))

@@ -66,7 +66,7 @@ fn top_level(workspace: &Utf8Path) -> Vec<String> {
             Some(if directory { format!("{name}/") } else { name })
         })
         .collect();
-    names.sort();
+    names.sort_unstable();
     names
 }
 

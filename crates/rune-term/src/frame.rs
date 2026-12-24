@@ -539,7 +539,7 @@ fn rows_of(spans: &[DiffSpan]) -> usize {
 /// repeats another is dropped, so a repaint forced by an interrupted write does
 /// not double the bytes.
 fn coalesce(spans: &mut Vec<DiffSpan>) {
-    spans.sort_unstable_by_key(|span| (span.row, span.start, span.end));
+    rune_core::sort::by_key(spans, |span| (span.row, span.start, span.end));
     let mut merged: Vec<DiffSpan> = Vec::with_capacity(spans.len());
     for span in spans.drain(..) {
         match merged.last_mut() {

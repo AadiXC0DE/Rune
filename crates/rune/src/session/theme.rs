@@ -223,7 +223,7 @@ pub(super) fn theme_names(paths: &Paths) -> Vec<String> {
             name.strip_suffix(".toml").map(str::to_owned)
         })
         .collect();
-    own.sort();
+    own.sort_unstable();
     BUILTIN_THEME_NAMES
         .iter()
         .map(|name| (*name).to_owned())

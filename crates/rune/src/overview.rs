@@ -25,7 +25,7 @@ const TITLE_ROOM: usize = 16;
 /// Puts the sessions that wait for the user first and the working ones next,
 /// leaving the rest, and each group, in the order they came.
 pub fn waiting_first(rows: &mut [Summary]) {
-    rows.sort_by_key(|row| rank(row.status.state));
+    rune_core::sort::by_key(rows, |row| rank(row.status.state));
 }
 
 /// Where a state stands in a list: only what is under way is moved up.

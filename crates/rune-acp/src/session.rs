@@ -633,7 +633,9 @@ impl Sessions {
                     .and_then(|frame| format_timestamp(frame.timestamp_ms)),
             });
         }
-        out.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
+        rune_core::sort::by(&mut out, |left, right| {
+            right.updated_at.cmp(&left.updated_at)
+        });
         out.truncate(self.cap);
         out
     }

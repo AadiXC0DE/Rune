@@ -316,7 +316,7 @@ impl Copies {
             })
             .map(|folder| folder.join(FILES))
             .collect();
-        kept.sort();
+        kept.sort_unstable();
         kept
     }
 
@@ -1175,7 +1175,7 @@ fn in_parallel<T: Send>(
         return Err(error);
     }
     let mut all: Vec<(usize, T)> = parts.into_iter().flatten().collect();
-    all.sort_unstable_by_key(|(index, _)| *index);
+    rune_core::sort::by_key(&mut all, |(index, _)| *index);
     if all.len() < names.len() {
         return Err(RuneError::new(
             ErrorCode::Internal,

@@ -195,7 +195,7 @@ fn json_roles(workspace: &Utf8Path) -> Vec<(String, Utf8PathBuf)> {
             Some((name, path))
         })
         .collect();
-    roles.sort();
+    roles.sort_unstable();
     roles
 }
 

@@ -3149,7 +3149,9 @@ fn run_prune(paths: &Paths, launch: &Launch, output: &OutputFlags) -> Result<Exi
     let keep = usize::try_from(number("--keep")?.unwrap_or(0)).unwrap_or(usize::MAX);
     let dry_run = launch.has_flag("--dry-run");
     let mut sessions = session_log::list_all(paths);
-    sessions.sort_by_key(|summary| std::cmp::Reverse(summary.updated_at_ms()));
+    rune_core::sort::by_key(&mut sessions, |summary| {
+        std::cmp::Reverse(summary.updated_at_ms())
+    });
     let kept: std::collections::BTreeSet<String> = sessions
         .iter()
         .take(keep)

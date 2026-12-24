@@ -233,7 +233,7 @@ pub(super) fn summary_segments(
         10 => 12,
         other => other,
     };
-    segments.sort_by_key(|segment| rank(segment.priority));
+    rune_core::sort::by_key(&mut segments, |segment| rank(segment.priority));
     let room = width.saturating_sub(2);
     let separator = rune_term::width::str_width(summary_separator(ascii));
     let fits = |segments: &[SummarySegment]| {

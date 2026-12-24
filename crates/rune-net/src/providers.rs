@@ -554,7 +554,7 @@ pub fn similar(name: &str) -> Vec<&'static str> {
                 .map(|distance| (distance, entry.name))
         })
         .collect();
-    found.sort_by_key(|(distance, _)| *distance);
+    rune_core::sort::by_key(&mut found, |(distance, _)| *distance);
     found.into_iter().take(3).map(|(_, name)| name).collect()
 }
 

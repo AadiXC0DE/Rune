@@ -118,7 +118,7 @@ pub fn rank(word: &str, names: &[&str]) -> Vec<usize> {
             scored.push((points, index));
         }
     }
-    scored.sort_by(|(left, left_index), (right, right_index)| {
+    rune_core::sort::by(&mut scored, |(left, left_index), (right, right_index)| {
         right.cmp(left).then(left_index.cmp(right_index))
     });
     prefixed.extend(scored.into_iter().map(|(_, index)| index));

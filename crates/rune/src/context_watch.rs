@@ -314,7 +314,9 @@ pub fn scoped_rules(
         .collect();
     // Narrowest scope first, so the rules closest to the work are paid for first.
     let mut order: Vec<usize> = (0..chosen.len()).collect();
-    order.sort_by_key(|index| std::cmp::Reverse(chosen[*index].scope.components().count()));
+    rune_core::sort::by_key(&mut order, |index| {
+        std::cmp::Reverse(chosen[*index].scope.components().count())
+    });
     let mut kept = vec![false; chosen.len()];
     for index in order {
         if rendered[index].len() <= room {

@@ -200,7 +200,7 @@ pub fn discover(root: &Utf8Path) -> Result<Vec<Found>> {
         let id = dir.file_name().unwrap_or_default().to_owned();
         found.push(Found { id, dir, task });
     }
-    found.sort_by(|left, right| left.id.cmp(&right.id));
+    rune_core::sort::by(&mut found, |left, right| left.id.cmp(&right.id));
     Ok(found)
 }
 
@@ -408,7 +408,9 @@ pub fn run_all(
         return Err(err);
     }
     let mut runs = done.into_inner().unwrap_or_default();
-    runs.sort_by(|left, right| (left.trial, &left.task).cmp(&(right.trial, &right.task)));
+    rune_core::sort::by(&mut runs, |left, right| {
+        (left.trial, &left.task).cmp(&(right.trial, &right.task))
+    });
     Ok(runs)
 }
 

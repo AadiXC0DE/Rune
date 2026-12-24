@@ -377,10 +377,10 @@ impl Admission {
     pub fn capture(parent: &Authority) -> Self {
         let mut tool_names = parent.tools.clone();
         // Normalized, so a reordered tool list is not mistaken for a change.
-        tool_names.sort();
+        tool_names.sort_unstable();
         tool_names.dedup();
         let mut roots = parent.roots.clone();
-        roots.sort();
+        roots.sort_unstable();
         roots.dedup();
         Self {
             permission_mode: parent.mode,

@@ -310,7 +310,9 @@ fn render_context(
         .iter()
         .filter(|(_, tokens)| **tokens > 0)
         .collect();
-    parts.sort_by(|left, right| right.1.cmp(left.1).then(left.0.cmp(right.0)));
+    rune_core::sort::by(&mut parts, |left, right| {
+        right.1.cmp(left.1).then(left.0.cmp(right.0))
+    });
     let percent_of = |tokens: u64| {
         if total == 0 {
             0.0
@@ -338,7 +340,9 @@ fn render_context(
         ));
         if **part == *"tool_results" {
             let mut tools: Vec<(&String, &u64)> = breakdown.tool_results.iter().collect();
-            tools.sort_by(|left, right| right.1.cmp(left.1).then(left.0.cmp(right.0)));
+            rune_core::sort::by(&mut tools, |left, right| {
+                right.1.cmp(left.1).then(left.0.cmp(right.0))
+            });
             for (tool, tokens) in tools.into_iter().take(5) {
                 rows.push(format!(
                     "    {tool:<20} {tokens:>8} {:>5.1}%",

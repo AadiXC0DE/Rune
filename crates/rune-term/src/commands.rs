@@ -303,7 +303,7 @@ pub fn unknown<'a>(name: &str, custom: impl Iterator<Item = &'a str>) -> String 
             (distance.saturating_mul(3) <= known.len()).then_some((distance, known))
         })
         .collect();
-    near.sort_by_key(|(distance, _)| *distance);
+    rune_core::sort::by_key(&mut near, |(distance, _)| *distance);
     let nearest = near.first().map_or(0, |(distance, _)| *distance);
     let names: Vec<String> = near
         .iter()

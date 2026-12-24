@@ -328,7 +328,7 @@ impl Shadow {
                 unknown.push(path);
             }
         }
-        skipped.sort();
+        skipped.sort_unstable();
         if !skipped.is_empty() {
             self.write_excludes(&base, &[private, skipped.clone()].concat())?;
         }
@@ -909,7 +909,7 @@ impl Shadow {
             })
             .collect();
         // A stable sort keeps the age order within each group.
-        candidates.sort_by_key(|(exists, _)| *exists);
+        rune_core::sort::by_key(&mut candidates, |(exists, _)| *exists);
         for (_, reference) in candidates {
             self.git(&["update-ref", "-d", &reference], DEFAULT_DEADLINE)?;
             self.git(

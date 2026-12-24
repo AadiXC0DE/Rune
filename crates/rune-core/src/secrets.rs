@@ -855,7 +855,7 @@ fn replace(text: &str, mut found: Vec<Found>, typed: bool) -> Cow<'_, str> {
         return Cow::Borrowed(text);
     }
     // At one place the first finder wins, which knows the more telling name.
-    found.sort_by_key(|part| part.start);
+    crate::sort::by_key(&mut found, |part| part.start);
     let mut out = String::with_capacity(text.len());
     let mut copied = 0;
     for part in found {

@@ -1534,7 +1534,7 @@ fn resolve(
 }
 
 fn redact(message: &str, secrets: &mut [String]) -> String {
-    secrets.sort_by_key(|value| std::cmp::Reverse(value.len()));
+    rune_core::sort::by_key(secrets, |value| std::cmp::Reverse(value.len()));
     let mut message = message.to_owned();
     for secret in secrets.iter().filter(|value| !value.is_empty()) {
         message = message.replace(secret, "<redacted>");

@@ -73,7 +73,7 @@ pub fn image_size(bytes: u64) -> String {
 pub fn marker_spans(text: &str) -> Vec<std::ops::Range<usize>> {
     let mut spans = paste_marker_spans(text);
     spans.extend(image_marker_spans(text));
-    spans.sort_by_key(|span| span.start);
+    rune_core::sort::by_key(&mut spans, |span| span.start);
     spans
 }
 
@@ -910,7 +910,7 @@ impl Composer {
             .filter(|chip| matches!(chip.kind, ChipKind::Image { .. }))
             .filter_map(|chip| self.text.find(&chip.marker).map(|at| (at, chip)))
             .collect();
-        found.sort_by_key(|(at, _)| *at);
+        rune_core::sort::by_key(&mut found, |(at, _)| *at);
         found.into_iter().map(|(_, chip)| chip).collect()
     }
 
@@ -988,7 +988,7 @@ impl Composer {
             return self.text.clone();
         }
         let mut ranges = self.marker_bytes();
-        ranges.sort_by_key(|(range, _)| range.start);
+        rune_core::sort::by_key(&mut ranges, |(range, _)| range.start);
         let mut out = String::with_capacity(self.text.len());
         let mut at = 0usize;
         for (range, chip) in ranges {
@@ -1275,7 +1275,7 @@ impl Composer {
         let mut out = String::new();
         let mut at = start;
         let mut ranges = self.marker_ranges();
-        ranges.sort_by_key(|(start, _, _)| *start);
+        rune_core::sort::by_key(&mut ranges, |(start, _, _)| *start);
         for (from, to, index) in ranges {
             if from < at || to > end {
                 continue;

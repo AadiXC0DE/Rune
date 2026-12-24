@@ -895,7 +895,7 @@ impl Tool for Shell {
                     .unwrap_or_default(),
             })
             .collect();
-        tasks.sort_by_key(|task| task.started);
+        rune_core::sort::by_key(&mut tasks, |task| task.started);
         tasks
     }
 
@@ -1543,7 +1543,7 @@ fn check_run(body: &str) -> CheckRun {
         })
     } else {
         let mut sorted = names.clone();
-        sorted.sort();
+        sorted.sort_unstable();
         sorted.join("\n")
     };
     names.truncate(MAX_CHECK_FAILING);

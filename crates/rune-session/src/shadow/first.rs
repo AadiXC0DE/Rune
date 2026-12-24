@@ -69,7 +69,9 @@ impl Shadow {
                 self.copy(&entries, &objects).ok()?;
             }
             entries.extend(self.with_line_ends(converted, &objects).ok()?);
-            entries.sort_unstable_by(|one, other| one.path.as_bytes().cmp(other.path.as_bytes()));
+            rune_core::sort::by(&mut entries, |one, other| {
+                one.path.as_bytes().cmp(other.path.as_bytes())
+            });
             (!entries.is_empty()).then(|| self.write_index(&entries).ok())?
         });
         if seeded.is_none() {

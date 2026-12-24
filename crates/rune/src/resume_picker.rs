@@ -146,7 +146,7 @@ impl Listed {
 
 /// Puts what waits for the user first, then what works, each newest first.
 fn sort(rows: &mut [ResumeRow]) {
-    rows.sort_by_key(|row| {
+    rune_core::sort::by_key(rows, |row| {
         (
             overview::rank(row.summary.status.state),
             std::cmp::Reverse(row.summary.updated_at_ms()),

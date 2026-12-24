@@ -178,7 +178,7 @@ impl Connections {
         let current = provider_key(&settings.provider);
         let mut names: Vec<String> = self.providers.keys().cloned().collect();
         names.extend(rune_net::auth::stored_providers(paths).unwrap_or_default());
-        names.sort();
+        names.sort_unstable();
         names.dedup();
         names
             .into_iter()
@@ -241,7 +241,9 @@ pub fn elsewhere(settings: &Settings, paths: &Paths) -> Vec<Other> {
             Other { provider, model }
         })
         .collect();
-    others.sort_by_key(|other| known.last_used(&other.provider).unwrap_or(usize::MAX));
+    rune_core::sort::by_key(&mut others, |other| {
+        known.last_used(&other.provider).unwrap_or(usize::MAX)
+    });
     others
 }
 

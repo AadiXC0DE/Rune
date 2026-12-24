@@ -933,7 +933,7 @@ fn list_matching(
 
     // An unreadable or absent timestamp sorts last rather than first, so a
     // damaged session never displaces a usable one.
-    out.sort_by_key(|row| std::cmp::Reverse(row.updated_at_ms));
+    rune_core::sort::by_key(&mut out, |row| std::cmp::Reverse(row.updated_at_ms));
     // One that is under way stays, however many were used after it.
     let mut at_rest = 0_usize;
     out.retain(|row| {

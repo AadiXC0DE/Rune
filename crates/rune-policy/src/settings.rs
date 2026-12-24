@@ -286,7 +286,7 @@ pub fn backup_paths(path: &Utf8Path) -> Vec<camino::Utf8PathBuf> {
                 .is_some_and(|file| file.starts_with(&prefix))
         })
         .collect();
-    found.sort();
+    found.sort_unstable();
     found
 }
 
