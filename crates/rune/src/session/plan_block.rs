@@ -5,7 +5,7 @@ use std::sync::Mutex;
 
 use rune_agent::history::History;
 use rune_term::theme::Slot;
-use rune_term::transcript;
+use rune_term::transcript::{self, Entry};
 
 use super::screen::RowKind;
 use super::text::shorten;
@@ -32,19 +32,23 @@ impl SessionHost {
     /// Shows a plan the model reported, and pins it.
     pub(super) fn plan_changed(&self, update: &rune_tools::PlanUpdate) {
         *lock_value(&self.plan_block.update) = Some(update.clone());
+        self.commit_lines(&self.plan_lines(update));
+    }
+
+    /// The rows that show a plan as it was changed.
+    pub(super) fn plan_lines(&self, update: &rune_tools::PlanUpdate) -> Vec<String> {
         if self.accessible {
-            self.draw_notice(&accessible_plan(update));
-        } else {
-            let sgr = |slot| self.theme().sgr(slot, self.depth);
-            let rows = plan_rows(
-                update,
-                usize::from(self.width()),
-                &sgr(Slot::Dim),
-                &sgr(Slot::Accent),
-                self.ascii,
-            );
-            self.commit_as(RowKind::Tool, &rows);
+            return self.entry_rows(&[Entry::notice(accessible_plan(update))]);
         }
+        let sgr = |slot| self.theme().sgr(slot, self.depth);
+        let rows = plan_rows(
+            update,
+            usize::from(self.width()),
+            &sgr(Slot::Dim),
+            &sgr(Slot::Accent),
+            self.ascii,
+        );
+        self.spaced(RowKind::Tool, &rows)
     }
 
     /// Returns the rows of the plan pinned above the prompt, or none when it

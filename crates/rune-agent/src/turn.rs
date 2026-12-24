@@ -1225,10 +1225,13 @@ each behaviour they state (error cases, boundaries, signs, empty and absent valu
 check every one that no test you ran covers, for example with a one-line command. Fix what \
 does not hold, then give your final answer.</harness_check>";
 
+/// Begins the note about a check that ran only part of the suite.
+const PARTIAL_CHECK: &str = "<harness_check>The last check after your change, ";
+
 /// Asks, once, about a turn whose last check ran only part of the suite.
 fn partial_check_note(command: &str) -> String {
     format!(
-        "<harness_check>The last check after your change, `{command}`, ran only part of the \
+        "{PARTIAL_CHECK}`{command}`, ran only part of the \
          test suite. Run the whole suite, or say which tests you did not run.{}",
         after_an_answer!()
     )
@@ -1342,6 +1345,38 @@ fn check_failed_note(record: &verify::CheckRecord) -> String {
         .replace("{end}", after_an_answer!())
         .replace("{command}", &command)
         .replace("{detail}", &detail)
+}
+
+/// Whether a message is one of the loop's own notes to the model, and not
+/// something its user wrote.
+#[must_use]
+pub fn is_harness_note(text: &str) -> bool {
+    text.starts_with("<harness_check>") && text.ends_with("</harness_check>")
+}
+
+/// Said when a turn goes on because nothing checked its change.
+pub const CHECK_ASKED: &str = "files changed with no check since; asked for one before finishing";
+
+/// What a person was shown when the loop sent this note, for a session that is
+/// drawn again. `None` for a note that was sent without a word.
+#[must_use]
+pub fn note_shown(text: &str) -> Option<&'static str> {
+    let begins = |note: &str| {
+        // The words up to what is filled in.
+        let fixed = note.split(['`', '{']).next().unwrap_or(note);
+        text.starts_with(fixed)
+    };
+    if text == INTERRUPTED_CONTINUE {
+        Some(CUT_NOTICE)
+    } else if text == VERIFICATION_REMINDER
+        || text == CONTRACT_NOTE
+        || begins(CHECK_FAILED_NOTE)
+        || begins(PARTIAL_CHECK)
+    {
+        Some(CHECK_ASKED)
+    } else {
+        None
+    }
 }
 
 /// Why a host is asked to compact outside its own trigger.

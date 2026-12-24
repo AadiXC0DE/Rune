@@ -479,9 +479,12 @@ impl Sessions {
     ) -> Result<Vec<Notification>> {
         self.open(defaults, id, additional_roots)?;
         let session = self.get(id)?;
+        // As it was seen: what the loop, a hook or a file told the model beside
+        // the user's words is not shown as theirs.
+        let events = load_read_only(session.store.dir())?.events;
         Ok(replay_updates(
             &session.id,
-            &session.history,
+            &rune_session::conversation::history_as_written(events),
             &session.workspace,
         ))
     }
@@ -1745,6 +1748,42 @@ mod tests {
         sessions.resume(&id).expect("resume");
         let session = sessions.get(&id).expect("held");
         assert_eq!(session.history.turns().len(), 2);
+    }
+
+    #[test]
+    fn a_loaded_session_shows_only_the_users_own_words_as_theirs() {
+        use rune_session::NotePlacement::{PromptSuffix, UserTurn};
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut sessions = sessions(&root);
+        let id = sessions.create(Vec::new()).expect("create");
+        let note = |placement, text: &str, at| SessionEvent::HarnessNote {
+            at,
+            placement,
+            text: text.to_owned(),
+        };
+        for event in [
+            SessionEvent::UserMessage {
+                text: "hello".to_owned(),
+            },
+            note(PromptSuffix, "<context-update>\nnew\n</context-update>", 0),
+            SessionEvent::AssistantMessage {
+                turn: 1,
+                text: "hi".to_owned(),
+            },
+            note(UserTurn, "<harness_check>Check it.</harness_check>", 2),
+        ] {
+            sessions.record(&id, event).expect("record");
+        }
+        sessions.close(&id).expect("close");
+        let updates = sessions.load(&id).expect("load");
+        let texts: Vec<_> = updates
+            .iter()
+            .map(|update| update.params["update"]["content"]["text"].clone())
+            .collect();
+        assert_eq!(texts, ["hello", "hi"]);
+        // The model is still told all of it.
+        let history = &sessions.get(&id).expect("held").history;
+        assert_eq!(history.len(), 3);
     }
 
     #[test]

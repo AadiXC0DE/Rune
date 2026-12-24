@@ -130,6 +130,7 @@ fn title_and_later_prompt_fragments_preserve_workspace_and_child_exclusions() {
         Some(&fixture.root),
         vec![
             title("unrelated"),
+            prompt("Say something"),
             SessionEvent::AssistantMessage {
                 turn: 1,
                 text: "assistant-only Café [x].*".into(),
@@ -145,7 +146,11 @@ fn title_and_later_prompt_fragments_preserve_workspace_and_child_exclusions() {
     fixture.session(
         "searchrename",
         Some(&fixture.root),
-        vec![title("obsolete title"), title("current title")],
+        vec![
+            title("obsolete title"),
+            prompt("Name it"),
+            title("current title"),
+        ],
         6,
     );
 
@@ -200,7 +205,7 @@ fn filtering_precedes_the_listing_cap_and_pages_matching_sessions_once_in_activi
     fixture.session(
         "searchpage01",
         Some(&fixture.root),
-        vec![title("needle")],
+        vec![title("needle"), prompt("another word")],
         1,
     );
     fixture.session(
@@ -240,7 +245,7 @@ fn missing_or_empty_search_text_and_cursors_outside_the_results_fail() {
     fixture.session(
         "searchvalid1",
         Some(&fixture.root),
-        vec![title("needle")],
+        vec![title("needle"), prompt("another word")],
         1,
     );
     fixture.session("searchmiss01", Some(&fixture.root), vec![title("other")], 2);

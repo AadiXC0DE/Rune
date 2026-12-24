@@ -360,6 +360,13 @@ fn restore_record(history: &mut History, frames: &[EventFrame]) {
 #[must_use]
 pub fn history_as_written(mut frames: Vec<EventFrame>) -> History {
     frames.retain(|frame| journal_entry(&frame.event).is_none());
+    as_typed(&mut frames);
+    history_from_events(&frames)
+}
+
+/// Puts what the person typed in the place of each message that was sent as
+/// something else, such as the prompt a command stands for.
+pub fn as_typed(frames: &mut [EventFrame]) {
     let mut sent = None;
     for index in 0..frames.len() {
         match &frames[index].event {
@@ -373,7 +380,6 @@ pub fn history_as_written(mut frames: Vec<EventFrame>) -> History {
             _ => {}
         }
     }
-    history_from_events(&frames)
 }
 
 /// Reverses the attribute escaping of a rendered instruction file's path.

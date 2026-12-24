@@ -6,7 +6,7 @@
 //!
 //! This file says what a session is and holds its loop, [`converse`]. What it
 //! does is in the files of `session/`, each with the state it owns:
-//! - starting: `opening`, `setup`, `reconnect`, `saved`, `prefix`;
+//! - starting: `opening`, `setup`, `reconnect`, `saved`, `past`, `prefix`;
 //! - the prompt: `composer`, `completing`, `mentions`, `prompt_search`, `pickers`;
 //! - what a line does: `line`, `commands`, `message`, `typed`, `aside`;
 //! - a turn: `turns`, `host`, `approval`, `questions`, `hooks`, `turn_report`;
@@ -89,6 +89,7 @@ mod message;
 mod model_picker;
 mod models;
 mod opening;
+mod past;
 mod permissions;
 mod pickers;
 mod plan_block;
@@ -119,6 +120,7 @@ mod warming;
 
 pub(crate) use export::call_subject;
 pub use opening::run;
+pub(crate) use past::recorded_change;
 pub(crate) use rune_tools::contract::base64_encode;
 pub(crate) use saved::attach_results;
 pub(crate) use screen::supports_progress;
@@ -141,6 +143,8 @@ pub struct SessionConfig {
     pub paths: Paths,
     /// Session to resume, when the launch asked to resume one.
     pub resume: Option<SessionId>,
+    /// A line to say at the start, about what the launch asked for.
+    pub note: Option<String>,
     /// The prompt given on the command line, sent before anything is typed.
     pub first_prompt: Option<String>,
     /// Primary workspace.
@@ -317,6 +321,9 @@ struct SessionHost {
     undo: Undo,
     /// Failures of hooks run on their own thread, not yet in the transcript.
     hook_notices: Arc<Mutex<Vec<String>>>,
+    /// Whether the session on screen has had a turn here, which makes it the
+    /// one that `rune -c` opens.
+    had_turn: std::sync::atomic::AtomicBool,
     /// Whether the session is planning: only reads and plan updates may run.
     planning: std::sync::atomic::AtomicBool,
     /// Whether commands run without a sandbox: none works here and the user
@@ -352,6 +359,16 @@ impl SessionHost {
         output: &ToolOutput,
         elapsed: std::time::Duration,
     ) {
+        self.commit_as(RowKind::Tool, &self.finished_lines(call, output, elapsed));
+    }
+
+    /// A finished call's row, with what it changed under it.
+    fn finished_lines(
+        &self,
+        call: &turn::PreparedCall,
+        output: &ToolOutput,
+        elapsed: std::time::Duration,
+    ) -> Vec<String> {
         let row = self.finished_row(call, output, elapsed);
         if self.accessible {
             // Words for glyphs, and the plain separators with them.
@@ -359,14 +376,13 @@ impl SessionHost {
             if !output.is_error {
                 lines.extend(Self::accessible_changes(call, output));
             }
-            self.commit_lines(&lines);
-        } else {
-            let mut lines = self.styled_tool_rows(&row, output.is_error);
-            if !output.is_error {
-                lines.extend(self.change_preview(call, output));
-            }
-            self.commit_as(RowKind::Tool, &lines);
+            return lines;
         }
+        let mut lines = self.styled_tool_rows(&row, output.is_error);
+        if !output.is_error {
+            lines.extend(self.change_preview(call, output));
+        }
+        lines
     }
 }
 
@@ -808,7 +824,13 @@ fn converse(live: Live) -> Result<Ended> {
     write_sequence(&out, crate::program_resume::clear().filter(|_| keyed));
     // The region is removed before the session ends, so the shell that started
     // it continues on a screen that is not half a frame.
-    let cleared = host.clear_region()?;
+    let mut cleared = host.clear_region()?;
+    let kept = host.had_turn.load(std::sync::atomic::Ordering::Relaxed);
+    if kept && (keyed || config.accessible) {
+        let label = if config.accessible { "Notice: " } else { "" };
+        let end = if keyed { "\r\n" } else { "\n" };
+        cleared.extend_from_slice(format!("{label}{GOES_ON}{end}").as_bytes());
+    }
     if !cleared.is_empty()
         && let Ok(mut sink) = out.lock()
     {
@@ -819,6 +841,9 @@ fn converse(live: Live) -> Result<Ended> {
     session_end.reason = Some("exit");
     Ok(Ended::Left(reason.exit_code()))
 }
+
+/// Said when a session that had a turn is left.
+const GOES_ON: &str = "saved; rune -c goes on here";
 
 /// Said when a model is named while there is no provider to use it on.
 const CONNECT_FIRST: &str = "no provider is connected; /connect sets one up";
@@ -890,6 +915,7 @@ fn assemble(
     Ok(SessionConfig {
         parts: parts::ready(&place, settings, endpoint, start)?,
         accessible: false,
+        note: None,
         first_prompt: None,
         paths: paths.clone(),
         resume: None,

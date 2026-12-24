@@ -14,6 +14,7 @@ use rune_term::transcript::{self, Display, Entry};
 
 use super::costs::Totals;
 use super::line::{Conversation, Keys};
+use super::past::{self, Past};
 use super::screen::{LockedSink, flush_lines};
 use super::text::error_note;
 use super::turn_report::Recovery;
@@ -75,6 +76,8 @@ impl SessionHost {
 
     /// Points the status line at a new session.
     fn set_session_id(&self, id: &str) {
+        self.had_turn
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         // Children belong to the conversation that started them.
         if let Some(bridge) = &self.subagent {
             bridge.forget();
@@ -246,7 +249,7 @@ impl Conversation<'_> {
             Some(id) => match open_saved(&config.paths, &id) {
                 Err(err) => note(err),
                 Ok((key, loaded, resumed, state)) => {
-                    let (entries, results) = adopt_session(
+                    let (past, results) = adopt_session(
                         host,
                         recorder,
                         self.history,
@@ -262,7 +265,13 @@ impl Conversation<'_> {
                     // Replayed only where the opening of a resumed
                     // session would replay it.
                     if keys.reader.is_active() || host.accessible {
-                        flush_lines(host, sink, &render_entries(&entries, host))?;
+                        let rows = host.past_rows(&past);
+                        if host.accessible {
+                            // Each line names its speaker already.
+                            host.commit_lines(&rows);
+                        } else {
+                            flush_lines(host, sink, &rows)?;
+                        }
                     }
                     if let Some(notice) = results {
                         note(format!("{notice}\n"));
@@ -291,46 +300,19 @@ pub(crate) fn attach_results(
         .map(|err| format!("stored tool results will not survive a restart: {err}"))
 }
 
-/// Adds process interruption boundaries to the saved transcript without putting
-/// those display notices into the conversation sent to the provider.
-pub(super) fn resumed_entries(
-    history: &History,
-    state: &rune_session::store::SessionState,
-) -> Vec<Entry> {
-    use rune_session::event::SessionEvent;
-    use rune_term::transcript::Speaker;
-
-    let mut boundaries = std::collections::BTreeSet::new();
-    let mut messages = 0_usize;
-    for frame in rune_session::replay::replay_events(&state.events) {
-        match &frame.event {
-            SessionEvent::UserMessage { .. } => messages = messages.saturating_add(1),
-            SessionEvent::AssistantMessage { text, .. } if !text.is_empty() => {
-                messages = messages.saturating_add(1);
-            }
-            SessionEvent::TurnInterrupted { .. } => {
-                boundaries.insert(messages);
-            }
-            _ => {}
-        }
-    }
-    messages = 0;
-    let mut entries = Vec::new();
-    for entry in history_entries(history.turns()) {
-        if matches!(entry.speaker, Speaker::User | Speaker::Assistant) {
-            messages = messages.saturating_add(1);
-        }
-        entries.push(entry);
-        if boundaries.remove(&messages) {
-            entries.push(Entry::notice("interrupted"));
-        }
-    }
-    if let Some(stop) = unfinished_stop(state, history) {
-        entries.push(Entry::notice(crate::continue_turn::offer(stop)));
+/// What a resumed session is shown with: what happened in it, then what can be
+/// done about a last turn that never finished.
+pub(super) fn replayed(history: &History, state: &rune_session::store::SessionState) -> Vec<Past> {
+    let mut past = past::read(state);
+    let offer = if let Some(stop) = unfinished_stop(state, history) {
+        crate::continue_turn::offer(stop)
     } else if interrupted_prompt(state).is_some() {
-        entries.push(Entry::notice(INTERRUPTED_LAST_TURN));
-    }
-    entries
+        INTERRUPTED_LAST_TURN.to_owned()
+    } else {
+        return past;
+    };
+    past.push(Past::Said(Entry::notice(offer)));
+    past
 }
 
 /// Where the session's last turn stopped, when it can be continued.
@@ -370,6 +352,9 @@ pub(super) fn interrupted_prompt(state: &rune_session::store::SessionState) -> O
     prompt.filter(|_| interrupted)
 }
 
+/// Stands in the transcript for a note to the model that was sent in silence.
+const NOTED: &str = "Rune told the model how to go on";
+
 /// Projects recorded messages in order, keeping tool arguments and result bodies.
 pub(super) fn history_entries(turns: &[rune_agent::history::Turn]) -> Vec<Entry> {
     use rune_net::message::{ContentPart, Role};
@@ -378,6 +363,10 @@ pub(super) fn history_entries(turns: &[rune_agent::history::Turn]) -> Vec<Entry>
         .flat_map(|turn| {
             turn.parts.iter().map(|part| match part {
                 ContentPart::Text { text } => match turn.role {
+                    // Not the user's words, whatever the model takes them for.
+                    Role::User if rune_agent::turn::is_harness_note(text) => {
+                        Entry::notice(rune_agent::turn::note_shown(text).unwrap_or(NOTED))
+                    }
                     Role::User => Entry::user(text.clone()),
                     Role::Assistant => Entry::assistant(text.clone()),
                     Role::Tool => Entry::tool(text.clone()),
@@ -436,7 +425,7 @@ pub(super) fn open_saved(
 /// Makes a saved session the live one: the recorder, history, transcript,
 /// totals, id and context reading all come from it, and approvals given for
 /// the conversation left behind are dropped. `same_files` says that it goes on
-/// from the files as they are. Returns its transcript entries
+/// from the files as they are. Returns what happened in it
 /// and the notice about stored results that could not be attached.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn adopt_session(
@@ -449,7 +438,7 @@ pub(super) fn adopt_session(
     mut resumed: History,
     state: &rune_session::store::SessionState,
     same_files: bool,
-) -> Result<(Vec<Entry>, Option<String>)> {
+) -> Result<(Vec<Past>, Option<String>)> {
     host.settle_checkpoints();
     host.absorb_helper_usage();
     let next = (key.as_str(), loaded.turn_number());
@@ -463,13 +452,13 @@ pub(super) fn adopt_session(
     resumed.freeze_pins();
     let results = attach_results(&mut resumed, paths, key);
     *history = resumed;
-    let entries = resumed_entries(history, state);
+    let past = replayed(history, state);
     *lock_value(&host.last_failed) = interrupted_prompt(state).map(|text| (text, Recovery::None));
     *lock_value(&host.continue_offer) = unfinished_stop(state, history);
     *lock_value(&host.results) = Some(history.result_store().clone());
     host.transcript_history_len
         .store(history.len(), std::sync::atomic::Ordering::Relaxed);
-    lock_value(&host.transcript).clone_from(&entries);
+    *lock_value(&host.transcript) = past::entries(&past);
     *lock_value(&host.costs.totals) = known.unwrap_or_else(|| Totals::from_saved(state));
     host.follow_session(paths, key, same_files);
     host.leave_conversation(same_files);
@@ -487,7 +476,7 @@ pub(super) fn adopt_session(
     } else {
         host.estimate_context(history)?;
     }
-    Ok((entries, results))
+    Ok((past, results))
 }
 
 /// Returns the transcript entries for the events the running turn reported.

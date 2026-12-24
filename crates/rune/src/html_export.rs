@@ -65,7 +65,10 @@ footer{border-top:1px solid var(--line);padding-top:1.25rem}
 /// Renders a stored session as one HTML document.
 #[must_use]
 pub fn render(state: &SessionState) -> String {
-    let frames: Vec<_> = rune_session::replay::replay_events(&state.events).collect();
+    // A message is what the person typed, not what a command made of it.
+    let mut events = state.events.clone();
+    rune_session::conversation::as_typed(&mut events);
+    let frames: Vec<_> = rune_session::replay::replay_events(&events).collect();
     let mut results: HashMap<&str, (bool, &str)> = HashMap::new();
     let mut repairs: HashMap<&str, String> = HashMap::new();
     let mut model = None;
@@ -138,7 +141,15 @@ pub fn render(state: &SessionState) -> String {
     let mut open = false;
     let mut turn = 0_u64;
     for frame in &frames {
-        let start_turn = matches!(frame.event, SessionEvent::UserMessage { .. });
+        // A note of the loop is Rune's, also where an earlier version kept it
+        // among the messages.
+        let note = match &frame.event {
+            SessionEvent::UserMessage { text } | SessionEvent::HarnessNote { text, .. } => {
+                rune_agent::turn::is_harness_note(text)
+            }
+            _ => false,
+        };
+        let start_turn = matches!(frame.event, SessionEvent::UserMessage { .. }) && !note;
         let shown = matches!(
             frame.event,
             SessionEvent::UserMessage { .. }
@@ -149,7 +160,7 @@ pub fn render(state: &SessionState) -> String {
                 | SessionEvent::TurnInterrupted { .. }
                 | SessionEvent::Compaction { .. }
         );
-        if !shown {
+        if !shown && !note {
             continue;
         }
         if start_turn || !open {
@@ -161,6 +172,14 @@ pub fn render(state: &SessionState) -> String {
             open = true;
         }
         match &frame.event {
+            SessionEvent::UserMessage { text: message }
+            | SessionEvent::HarnessNote { text: message, .. }
+                if note =>
+            {
+                if let Some(shown) = rune_agent::turn::note_shown(message) {
+                    let _ = writeln!(out, "<p class=\"note\">{}</p>", text(shown));
+                }
+            }
             SessionEvent::UserMessage { text: message } => {
                 out.push_str("<div class=\"message user\">\n<div class=\"role\">You");
                 if let Some(at) = crate::session_log::timestamp(frame.timestamp_ms) {
@@ -237,7 +256,11 @@ fn meta_row(out: &mut String, label: &str, value: &str) {
     let _ = writeln!(out, "<dt>{label}</dt><dd>{}</dd>", text(value));
 }
 
-/// One tool call: its name and subject, the arguments, and the result.
+/// The arguments that a drawn change already tells.
+const CHANGE_FIELDS: &[&str] = &["old_string", "new_string", "edits", "content", "input"];
+
+/// One tool call: its name and subject, what it changed or was given besides,
+/// and the result.
 fn tool_call(
     out: &mut String,
     name: &str,
@@ -264,20 +287,31 @@ fn tool_call(
         let _ = writeln!(out, "<p class=\"note\">{}</p>", text(repair));
     }
 
-    let parsed: Option<serde_json::Value> = serde_json::from_str(arguments).ok();
-    let pretty = parsed
-        .as_ref()
-        .and_then(|value| serde_json::to_string_pretty(value).ok())
-        .unwrap_or_else(|| arguments.to_owned());
-    out.push_str("<h3>Arguments</h3>\n");
-    block(out, &pretty, false);
-    if let Some(serde_json::Value::Object(fields)) = &parsed {
-        for (key, value) in fields {
-            if let Some(body) = value.as_str().filter(|body| looks_like_diff(body)) {
-                let _ = writeln!(out, "<h3>{}</h3>", text(key));
-                block(out, body, true);
+    match serde_json::from_str(arguments) {
+        Ok(serde_json::Value::Object(fields)) => {
+            let worked = result
+                .filter(|(ok, _)| *ok)
+                .map_or("", |(_, output)| output);
+            let change = crate::session::recorded_change(name, arguments, worked);
+            if let Some(change) = &change {
+                out.push_str("<h3>Change</h3>\n");
+                block(out, change, true);
+            }
+            for (key, value) in &fields {
+                let told = change.is_some() && CHANGE_FIELDS.contains(&key.as_str());
+                if told || value.as_str() == Some(&subject) {
+                    continue;
+                }
+                let body = value.as_str().map_or_else(
+                    || serde_json::to_string_pretty(value).unwrap_or_default(),
+                    str::to_owned,
+                );
+                let _ = writeln!(out, "<h3>{}</h3>", text(&key.replace('_', " ")));
+                block(out, &body, looks_like_diff(&body));
             }
         }
+        // What a model wrote that is no object at all.
+        _ => block(out, arguments, false),
     }
     if let Some((_, output)) = result {
         out.push_str("<h3>Result</h3>\n");
@@ -651,6 +685,45 @@ mod tests {
         assert!(page.contains(r"<dd>C:\work\app</dd>"), "{page}");
         assert!(!page.contains(r"\\?\"), "{page}");
         assert!(page.contains("<dd>model-large</dd>"));
+    }
+
+    #[test]
+    fn a_change_is_drawn_and_a_note_of_the_loop_is_not_the_users() {
+        let note = |text: &str| SessionEvent::HarnessNote {
+            at: 1,
+            placement: rune_session::event::NotePlacement::UserTurn,
+            text: text.into(),
+        };
+        let page = render(&state(vec![
+            SessionEvent::UserMessage {
+                text: "Write an AGENTS.md file at the root".into(),
+            },
+            SessionEvent::Typed {
+                text: "/init".into(),
+            },
+            SessionEvent::ToolCall {
+                call_id: "c".into(),
+                name: "edit_file".into(),
+                arguments: r#"{"path":"a.py","old_string":"x = 1\ny","new_string":"x = 2\ny"}"#
+                    .into(),
+            },
+            SessionEvent::ToolResult {
+                call_id: "c".into(),
+                ok: true,
+                output: "Edited".into(),
+            },
+            note("<harness_check>The run stopped somewhere.</harness_check>"),
+        ]));
+        assert!(page.contains("<p>/init</p>"), "{page}");
+        assert!(!page.contains("AGENTS.md"), "{page}");
+        assert!(
+            page.contains("<span class=\"del\">- x = 1</span><span class=\"add\">+ x = 2</span>"),
+            "{page}"
+        );
+        for never in ["old_string", "old string", "{&quot;", "harness_check"] {
+            assert!(!page.contains(never), "{never} in {page}");
+        }
+        assert_eq!(page.matches("class=\"message user\"").count(), 1);
     }
 
     #[test]

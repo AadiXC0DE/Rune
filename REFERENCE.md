@@ -1162,7 +1162,10 @@ goes with the prompt.
 
 `rune -c` (or `rune --resume`) opens the latest session of this folder, `rune -c "..."`
 continues it with a prompt, `rune --resume <id>` opens one by its id, and `rune -r` lists
-the sessions to choose from.
+the sessions to choose from. A session you said nothing in is in none of these, nor in
+`rune sessions`; `rune sessions prune` still removes it. In a folder without a session
+`rune -c` says so and opens a new one. A session that had a turn ends with
+`saved; rune -c goes on here`.
 
 ### Reviews
 
@@ -2031,8 +2034,11 @@ the restarted command would run without it, nor in accessible mode. The token is
 sent, and commands, hooks, servers and your editor do not get it.
 
 Interactive resume replays the saved exchanges above the composer before you
-type. The footer and `/status` distinguish `provider-reported` counts from
-estimates. Fresh sessions and responses without complete token usage use a
+type, with the rows they had while they ran: each call with its outcome, the lines an
+edit, a patch or a new file changed, and the short notes of Rune. The status row shows how
+full the context window is, as `ctx 12%`, or the tokens used where the window is not
+known. `/context` and `/status` say how that is known: `/status` tells
+`provider-reported` counts from estimates. Fresh sessions and responses without complete token usage use a
 `request bytes` estimate that includes instructions and tool schemas. On resume,
 the initial estimate is labelled `saved usage` or `history bytes` until the next
 request. Prompts are remembered and recallable with

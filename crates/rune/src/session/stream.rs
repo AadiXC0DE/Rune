@@ -257,6 +257,11 @@ impl SessionHost {
         true
     }
 
+    /// Whether every line of reasoning is kept on screen.
+    pub(super) fn shows_reasoning(&self) -> bool {
+        *lock_value(&self.stream.reasoning_mode) == ReasoningMode::Full
+    }
+
     /// Draws reasoning as it lands.
     pub(super) fn reasoning_arrived(&self, delta: &str) {
         lock_value(&self.stream.reasoning_started).get_or_insert_with(std::time::Instant::now);

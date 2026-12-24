@@ -222,8 +222,12 @@ fn completed_tool_group_forks_and_both_sessions_resume_independently() {
     let text = String::from_utf8(resumed.stdout).expect("stdout");
     assert!(text.contains("prefix goal"), "{text}");
     assert!(!text.contains("original future"), "{text}");
-    assert!(text.contains("first file café"), "{text}");
-    assert!(text.contains("second file absent"), "{text}");
+    // Each call has the row it had while it ran.
+    assert!(text.contains("Tool: done read_file"), "{text}");
+    assert!(
+        text.contains("Tool: failed read_file - second file absent"),
+        "{text}"
+    );
     assert_eq!(fixture.files(&fixture.id), original_before_resume);
     let branch_before_resume = fixture.files(&branch);
     let original = fixture.run(

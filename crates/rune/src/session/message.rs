@@ -96,6 +96,8 @@ impl Conversation<'_> {
             recorder.begin_turn()?;
             recorder.current_turn()
         };
+        host.had_turn
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         let totals = lock_value(&host.costs.totals).clone();
         lock_value(&host.costs.spending).turn_begins(turn_number, totals);
         if let Some(checkpoints) = &host.undo.checkpoints {

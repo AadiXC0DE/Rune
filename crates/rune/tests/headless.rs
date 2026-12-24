@@ -976,7 +976,7 @@ fn what_a_resumed_run_cannot_do_is_a_usage_error() {
     for (arguments, says) in [
         (
             &["ask", "--resume", "last", "hi"][..],
-            "no session has been saved yet",
+            "no session in this folder yet",
         ),
         (&["ask", "-c", "--no-save", "hi"], "drop --no-save"),
         (

@@ -118,6 +118,12 @@ impl Tool for UpdatePlan {
     }
 }
 
+/// The plan the arguments of a call set, or `None` when they are not a plan.
+#[must_use]
+pub fn read(arguments: &serde_json::Value) -> Option<PlanUpdate> {
+    decode(arguments).ok()
+}
+
 fn decode(arguments: &serde_json::Value) -> Result<PlanUpdate> {
     let raw = arguments
         .get("plan")

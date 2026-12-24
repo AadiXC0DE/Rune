@@ -570,9 +570,7 @@ impl Host for SessionHost {
             // Said in scrollback, so the reader knows why the turn went on.
             Event::VerificationRequested => {
                 let mut lines = self.narration_rows();
-                lines.extend(self.entry_rows(&[Entry::notice(
-                    "files changed with no check since; asked for one before finishing",
-                )]));
+                lines.extend(self.entry_rows(&[Entry::notice(turn::CHECK_ASKED)]));
                 self.commit_lines(&lines);
             }
         }

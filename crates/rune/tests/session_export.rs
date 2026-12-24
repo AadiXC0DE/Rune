@@ -182,13 +182,22 @@ fn repeated_exports_preserve_every_saved_event_and_exclude_transport_and_credent
 #[test]
 fn last_is_workspace_scoped_and_id_flag_takes_precedence() {
     let fixture = Fixture::new();
-    let expected = [EventFrame::new(
-        EventSeq::FIRST,
-        1,
-        SessionEvent::WorkspaceSet {
-            workspace: fixture.root.to_string(),
-        },
-    )];
+    let expected = [
+        EventFrame::new(
+            EventSeq::FIRST,
+            1,
+            SessionEvent::WorkspaceSet {
+                workspace: fixture.root.to_string(),
+            },
+        ),
+        EventFrame::new(
+            EventSeq(2),
+            2,
+            SessionEvent::UserMessage {
+                text: "hello".into(),
+            },
+        ),
+    ];
     rune_session::write_log_atomic(&fixture.paths.session_dir(&fixture.id), &expected)
         .expect("fixture log");
     let other = "exporttest02".parse().expect("other id");

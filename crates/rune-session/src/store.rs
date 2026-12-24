@@ -124,6 +124,15 @@ pub struct SessionState {
 }
 
 impl SessionState {
+    /// Whether the user has said anything in it. One that was only opened holds
+    /// nothing to come back to.
+    #[must_use]
+    pub fn has_message(&self) -> bool {
+        self.events
+            .iter()
+            .any(|frame| matches!(frame.event, SessionEvent::UserMessage { .. }))
+    }
+
     /// Finds saved conversation records by a case-insensitive literal fragment.
     ///
     /// Searches the authoritative frames, including records removed from model

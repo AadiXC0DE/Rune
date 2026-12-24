@@ -504,6 +504,15 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Sessions and undo
 
+- `rune -c` opened the newest session even when nothing was said in it, so looking in and
+  leaving hid the work of the day before. Such a session is skipped there, by `last`, in
+  the list of `/resume` and in `rune sessions`.
+- A session opened again showed Rune's own notes as your words, and calls as raw
+  arguments. It is drawn with the rows of a running session now, with coloured changes
+  and the notes as short notices. `/export html`, the list of `/rewind` and an editor
+  that loads the session tell the notes from your words too.
+- Leaving a session that had a turn says `saved; rune -c goes on here`, and `rune -c` in a
+  folder without a session says so and opens a new one instead of failing.
 - A long request survives a compaction. Of a pasted specification only the first 2,000
   characters were kept word for word; the first and the newest message are now kept whole,
   in up to 16 KiB for all of your messages, and one that does not fit is stored where the

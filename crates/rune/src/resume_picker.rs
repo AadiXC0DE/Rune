@@ -536,9 +536,9 @@ mod tests {
             provider: None,
         });
         let (_dir, paths, _) = stored(events);
-        let mut listed = rows(&paths, None);
+        let mut listed = session_log::list_all(&paths);
         assert_eq!(listed.len(), 1);
-        listed.remove(0)
+        ResumeRow::new(listed.remove(0))
     }
 
     #[test]

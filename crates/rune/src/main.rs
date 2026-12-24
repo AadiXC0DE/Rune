@@ -1176,7 +1176,13 @@ fn run_interactive(
         println!("starting a session");
     }
 
+    let mut note = None;
     let resume = match &launch.resume {
+        // Going on where nothing was begun yet is to begin.
+        Some(ResumeTarget::Latest) if session_log::latest_in(paths, workspace).is_none() => {
+            note = Some(format!("{}; this is a new one", session_log::NONE_HERE));
+            None
+        }
         Some(ResumeTarget::Picker) if picker_terminal() && !launch.accessible => {
             match pick_session(paths, workspace)? {
                 Some(id) => Some(id.parse()?),
@@ -1197,6 +1203,7 @@ fn run_interactive(
         Err(err) => return Err(err),
     };
     config.accessible = launch.accessible;
+    config.note = note;
     program_resume::prepare(&launch.globals);
     config.reload = Some({
         let (launch, paths, workspace) = (launch.clone(), paths.clone(), workspace.to_owned());
@@ -3089,7 +3096,7 @@ fn run_session_delete(paths: &Paths, launch: &Launch, output: &OutputFlags) -> R
         );
     }
     let id: rune_core::id::SessionId = raw.parse()?;
-    let summary = session_log::list_scoped(paths, None)
+    let summary = session_log::list_all(paths)
         .into_iter()
         .find(|summary| summary.id == id.as_str())
         .ok_or_else(|| {
@@ -3141,7 +3148,7 @@ fn run_prune(paths: &Paths, launch: &Launch, output: &OutputFlags) -> Result<Exi
     };
     let keep = usize::try_from(number("--keep")?.unwrap_or(0)).unwrap_or(usize::MAX);
     let dry_run = launch.has_flag("--dry-run");
-    let mut sessions = session_log::list_scoped(paths, None);
+    let mut sessions = session_log::list_all(paths);
     sessions.sort_by_key(|summary| std::cmp::Reverse(summary.updated_at_ms()));
     let kept: std::collections::BTreeSet<String> = sessions
         .iter()

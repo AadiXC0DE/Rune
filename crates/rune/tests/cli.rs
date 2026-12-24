@@ -686,7 +686,7 @@ fn session_last_without_saved_sessions_reports_not_found() {
     assert!(out.stdout.is_empty(), "{}", out.stdout);
     assert!(out.stderr.contains("not_found"), "{}", out.stderr);
     assert!(
-        out.stderr.contains("no session has been saved yet"),
+        out.stderr.contains("no session in this folder yet"),
         "{}",
         out.stderr
     );
@@ -927,7 +927,7 @@ fn tree_last_without_saved_sessions_reports_not_found() {
         assert!(out.stdout.is_empty(), "{}", out.stdout);
         assert!(out.stderr.contains("not_found"), "{}", out.stderr);
         assert!(
-            out.stderr.contains("no session has been saved yet"),
+            out.stderr.contains("no session in this folder yet"),
             "{}",
             out.stderr
         );

@@ -26,9 +26,10 @@ use super::context_meter::Meter;
 use super::costs::{Costs, Totals};
 use super::doing::Doing;
 use super::models::resolve_context_window;
+use super::past;
 use super::plan_block::{PLAN_PIN_MIN_HEIGHT, PlanBlock};
 use super::prefix::Prefix;
-use super::saved::{attach_results, interrupted_prompt, resumed_entries, unfinished_stop};
+use super::saved::{attach_results, interrupted_prompt, replayed, unfinished_stop};
 use super::screen::{LiveSink, Screen, supports_progress, terminal_height, terminal_width};
 use super::status::git_branch;
 use super::stream::{ReasoningMode, Stream};
@@ -177,10 +178,10 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     let session_images = crate::attachments::SessionImages::default();
 
     let (initial_context, context_source) = recorder.resumed_context();
-    let (transcript, initial_totals, interrupted, unfinished) = if let Some(id) = &config.resume {
+    let (past, initial_totals, interrupted, unfinished) = if let Some(id) = &config.resume {
         let state = session_log::inspect(&config.paths, id)?;
         (
-            resumed_entries(&history, &state),
+            replayed(&history, &state),
             Totals::from_saved(&state),
             interrupted_prompt(&state),
             unfinished_stop(&state, &history),
@@ -359,7 +360,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         ),
         caps: probe.caps,
         depth,
-        transcript: Mutex::new(transcript),
+        transcript: Mutex::new(past::entries(&past)),
         results: Mutex::new(Some(history.result_store().clone())),
         transcript_history_len: std::sync::atomic::AtomicUsize::new(history.len()),
         viewer_cache: transcript::SharedBodies::default(),
@@ -395,6 +396,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         ignored_reported: Mutex::new(std::collections::BTreeSet::new()),
         agent: Mutex::new(settings.agent.clone()),
         setup: setup::Setup::new(config.connected),
+        had_turn: std::sync::atomic::AtomicBool::new(false),
         planning: std::sync::atomic::AtomicBool::new(false),
         unsandboxed: settings.allow_unsandboxed && !rune_exec::detect().support().is_full(),
         branch: Mutex::new(git_branch(&config.workspace)),
@@ -494,6 +496,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
             .chain(notices.iter())
             .map(Entry::warning)
             .chain(results_notice.iter().map(Entry::notice))
+            .chain(config.note.iter().map(Entry::notice))
             .chain(takeover_notice.iter().map(Entry::notice))
             .chain(restored_notice.iter().map(|text| Entry::notice(*text)))
             .chain(console_notice.iter().map(|text| Entry::notice(*text)))
@@ -502,11 +505,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         // Replay only for an interactive resume. These settled rows enter the
         // terminal's scrollback once, before the composer accepts any input.
         if (keyed || config.accessible) && config.resume.is_some() {
-            let entries = host
-                .transcript
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            opening.extend(host.entry_rows(&entries));
+            opening.extend(host.past_rows(&past));
         }
         // Text typed while the terminal was queried is the first draft.
         let (prompt_row, caret) = if reader.line().is_empty() {

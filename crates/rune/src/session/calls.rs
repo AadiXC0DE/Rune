@@ -86,12 +86,8 @@ impl SessionHost {
         // A plan change is reported by its own event.
         if call.name == "update_plan" && !output.is_error {
             self.request_frame();
-        } else if let Some(activity) = self.held_activity(call, output) {
-            lock_value(&self.calls.held).push(HeldRow {
-                activity,
-                row: self.finished_row(call, output, elapsed),
-                elapsed,
-            });
+        } else if let Some(row) = self.held_row(call, output, elapsed) {
+            lock_value(&self.calls.held).push(row);
             // Drawn at once, as a committed row would be.
             self.draw_stream();
         } else {
@@ -131,6 +127,20 @@ impl SessionHost {
             .filter(|activity| groupable(*activity))
     }
 
+    /// The row of a finished call that is held back, to be told with others.
+    pub(super) fn held_row(
+        &self,
+        call: &turn::PreparedCall,
+        output: &ToolOutput,
+        elapsed: std::time::Duration,
+    ) -> Option<HeldRow> {
+        Some(HeldRow {
+            activity: self.held_activity(call, output)?,
+            row: self.finished_row(call, output, elapsed),
+            elapsed,
+        })
+    }
+
     /// Returns true when an event leaves held exploration calls held: another
     /// exploration call starting, or one finishing that is held too.
     pub(super) fn keeps_hold(&self, event: &Event) -> bool {
@@ -148,13 +158,7 @@ impl SessionHost {
         if held.is_empty() {
             return;
         }
-        let lines: Vec<String> = if held.len() >= GROUP_MIN {
-            self.styled_tool_rows(&group_row(&held, self.glyphs()), false)
-        } else {
-            held.iter()
-                .flat_map(|held| self.styled_tool_rows(&held.row, false))
-                .collect()
-        };
+        let lines = held_lines(self, &held);
         self.commit_as(RowKind::Tool, &lines);
     }
 
@@ -451,6 +455,16 @@ impl SessionHost {
             *started = None;
         }
     }
+}
+
+/// The rows of held exploration calls: three or more as one, fewer as a row each.
+pub(super) fn held_lines(host: &SessionHost, held: &[HeldRow]) -> Vec<String> {
+    if held.len() >= GROUP_MIN {
+        return host.styled_tool_rows(&group_row(held, host.glyphs()), false);
+    }
+    held.iter()
+        .flat_map(|held| host.styled_tool_rows(&held.row, false))
+        .collect()
 }
 
 /// A call that is running, as the live region shows it.

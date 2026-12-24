@@ -308,6 +308,9 @@ mod tests {
                 SessionEvent::TitleSet {
                     title: title.to_owned(),
                 },
+                SessionEvent::UserMessage {
+                    text: title.to_owned(),
+                },
                 SessionEvent::TurnStarted { turn: 1 },
             ])
             .expect("append");

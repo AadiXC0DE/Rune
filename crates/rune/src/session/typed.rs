@@ -93,7 +93,7 @@ const TYPED_OUTPUT_LINES: usize = 40;
 
 /// What a typed command printed, as the user sees it under the command: the end
 /// of it, where the outcome is.
-fn typed_output(output: &ToolOutput) -> Vec<String> {
+pub(super) fn typed_output(output: &ToolOutput) -> Vec<String> {
     let printed = match output.full_text.as_deref().map(printed_lines) {
         Some(whole) if !whole.is_empty() => whole,
         _ => printed_lines(&output.text),
@@ -234,7 +234,7 @@ fn user_shell_block(command: &str, output: &ToolOutput) -> String {
         None => state.unwrap_or_else(|| String::from("[no exit status]")),
     };
     let body = lines.join("\n");
-    let mut block = format!("The user ran a command in the workspace:\n$ {command}\n");
+    let mut block = format!("{RAN_A_COMMAND}$ {command}\n");
     if body.len() > USER_SHELL_TAIL_BYTES {
         let mut start = body.len().saturating_sub(USER_SHELL_TAIL_BYTES);
         while !body.is_char_boundary(start) {
@@ -249,6 +249,27 @@ fn user_shell_block(command: &str, output: &ToolOutput) -> String {
     }
     block.push_str(&status);
     block
+}
+
+/// Begins the block of each command the user ran.
+const RAN_A_COMMAND: &str = "The user ran a command in the workspace:\n";
+
+/// The commands in a note made of [`user_shell_block`]s, with what each
+/// printed. Empty for any other note.
+pub(super) fn typed_commands(note: &str) -> Vec<(String, ToolOutput)> {
+    note.split(RAN_A_COMMAND)
+        .skip(usize::from(note.starts_with(RAN_A_COMMAND)))
+        .filter_map(|block| {
+            let block = block.trim_end();
+            let command = block.lines().next()?.strip_prefix("$ ")?;
+            let output = if block.ends_with("\n[exit 0]") {
+                ToolOutput::success(block)
+            } else {
+                ToolOutput::failure(block)
+            };
+            Some((command.to_owned(), output))
+        })
+        .collect()
 }
 
 /// Appends `- {note}` to the workspace `AGENTS.md`, creating it with a heading
