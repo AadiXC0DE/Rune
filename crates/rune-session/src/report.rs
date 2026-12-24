@@ -13,7 +13,6 @@ use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 use std::str::FromStr;
 
-use jiff::Timestamp;
 use rune_core::config::is_account;
 use rune_core::error::{ErrorCode, RuneError};
 use serde_json::{Map, Value, json};
@@ -537,10 +536,8 @@ fn render_cost(cost: Option<&str>, unpriced: u64, covered: u64) -> String {
 
 /// Renders an optional instant.
 fn render_instant(at: Option<i64>) -> String {
-    match at.and_then(|ms| Timestamp::from_millisecond(ms).ok()) {
-        Some(at) => at.strftime("%Y-%m-%dT%H:%M:%SZ").to_string(),
-        None => "unknown".to_owned(),
-    }
+    at.and_then(|ms| rune_core::time::second(u64::try_from(ms).ok()?))
+        .unwrap_or_else(|| "unknown".to_owned())
 }
 
 /// An exact non-negative decimal.

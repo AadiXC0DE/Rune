@@ -1179,10 +1179,7 @@ pub fn replay_updates(session: &str, history: &History, workspace: &Utf8Path) ->
 /// Formats milliseconds since the epoch as an ISO 8601 timestamp.
 #[must_use]
 pub fn format_timestamp(millis: u64) -> Option<String> {
-    let millis = i64::try_from(millis).ok()?;
-    jiff::Timestamp::from_millisecond(millis)
-        .ok()
-        .map(|at| at.strftime("%Y-%m-%dT%H:%M:%SZ").to_string())
+    rune_core::time::second(millis)
 }
 
 /// Adds a session approval for a tool and target.

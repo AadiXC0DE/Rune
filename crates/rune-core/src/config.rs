@@ -5702,9 +5702,13 @@ max_agent_steps = 50
     #[test]
     fn an_error_names_its_line_after_an_unknown_key_was_dropped() {
         let dir = TempDir::new().expect("tempdir");
-        let user = write(&dir, "config.toml", "bogus_key = 1
+        let user = write(
+            &dir,
+            "config.toml",
+            "bogus_key = 1
 theme = 3
-");
+",
+        );
         let settings = load(None, Some(&user), &empty_env());
         let [problem] = &settings.diagnostics[..] else {
             panic!("{:?}", settings.diagnostics);

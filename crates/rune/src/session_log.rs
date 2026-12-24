@@ -1332,7 +1332,7 @@ pub fn search_hits(rows: &[Summary], query: &str) -> (Vec<Hit>, bool) {
         let Ok(state) = load_read_only(&row.dir) else {
             continue;
         };
-        let date = date_of(row.updated_at_ms).unwrap_or_else(|| "unknown".to_owned());
+        let date = rune_core::time::day(row.updated_at_ms).unwrap_or_else(|| "unknown".to_owned());
         let before = hits.len();
         for frame in &state.events {
             let Some((role, text)) = message_text(&frame.event) else {
@@ -1395,14 +1395,6 @@ fn cut(text: &str, limit: usize) -> String {
     text.chars().take(limit).collect()
 }
 
-/// Formats milliseconds since the epoch as a `YYYY-MM-DD` date.
-fn date_of(millis: u64) -> Option<String> {
-    let millis = i64::try_from(millis).ok()?;
-    jiff::Timestamp::from_millisecond(millis)
-        .ok()
-        .map(|at| at.strftime("%Y-%m-%d").to_string())
-}
-
 /// Renders search hits for a terminal, one line each.
 #[must_use]
 pub fn render_hits(hits: &[Hit], more: bool) -> String {
@@ -1422,10 +1414,7 @@ pub fn render_hits(hits: &[Hit], more: bool) -> String {
 /// Formats milliseconds since the epoch as an ISO 8601 timestamp.
 #[must_use]
 pub fn timestamp(millis: u64) -> Option<String> {
-    let millis = i64::try_from(millis).ok()?;
-    jiff::Timestamp::from_millisecond(millis)
-        .ok()
-        .map(|at| at.strftime("%Y-%m-%dT%H:%M:%SZ").to_string())
+    rune_core::time::second(millis)
 }
 
 /// Returns the session identifier a resume target names.
