@@ -350,6 +350,8 @@ impl Shadow {
         // A clone that lacks some would fetch them, into the repository.
         let mut environment = environment(None);
         environment.insert("GIT_NO_LAZY_FETCH".to_owned(), "1".to_owned());
+        // An older git knows only this, which leaves it no way to reach another.
+        environment.insert("GIT_ALLOW_PROTOCOL".to_owned(), "none".to_owned());
         let listed = run_git_named(
             &args,
             "ls-tree",

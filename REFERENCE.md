@@ -1939,7 +1939,9 @@ for a limit ends), `open_in`
 What a list shows is kept in `session.json` in the session's folder, so a long history
 is listed without reading it. The log beside it, `events.jsonl`, is what counts: the file
 says how much of the log it describes, what was written since is added, and a file that is
-missing, damaged or does not fit its log is made again from the log.
+missing, damaged or does not fit its log is made again from the log. It keeps the first
+2,000 characters of the first message, which is where typing in `/resume` looks beside the
+title; `rune sessions --search` looks through every message.
 
 The list of `/resume` and `rune -r` shows the same and keeps itself current while
 it is open. Type a state, such as `waiting`, to see only those. A session that is open

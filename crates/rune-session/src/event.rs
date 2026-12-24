@@ -19,7 +19,7 @@ use rune_core::id::EventSeq;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Schema version written by this build.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -582,6 +582,20 @@ pub fn logs_read() -> usize {
 /// Most threads that look at sessions at once.
 const READERS: usize = 8;
 
+/// Bytes from which a log is large. Only one large log is in memory at a time,
+/// however many threads read, so looking at many costs no more than the largest one
+/// and a few small ones.
+const LARGE_LOG: u64 = 8 * 1024 * 1024;
+
+/// Held while a large log is in memory.
+static LARGE: Mutex<()> = Mutex::new(());
+
+/// Waits until no other large log is read, if this is one.
+fn in_turn(path: &Utf8Path) -> Option<MutexGuard<'static, ()>> {
+    let size = std::fs::metadata(path).map_or(0, |log| log.len());
+    (size >= LARGE_LOG).then(|| LARGE.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
 /// Does something with each of many sessions on a few threads, and returns what
 /// came of it in their order. Opening their files is what takes the time.
 pub fn for_each_session<T: Send>(
@@ -645,6 +659,7 @@ pub fn read_log(path: &Utf8Path) -> Result<LogRead> {
 /// Hands each frame of a log to `each`, and tells where the last whole one ends
 /// and whether something follows it. Fails as [`read_log`] does.
 pub(crate) fn follow_log(path: &Utf8Path, each: &mut dyn FnMut(EventFrame)) -> Result<(u64, bool)> {
+    let _turn = in_turn(path);
     let bytes = read_log_bytes(path, MAX_LOG_BYTES)?.unwrap_or_default();
     let torn = salvage_from(&bytes, EventSeq::FIRST, each)
         .into_read()?
@@ -678,6 +693,7 @@ pub(crate) fn follow_on(
 /// The results of tools are most of a log. Their lines are told by how they begin
 /// and not decoded, which is where the time of reading a log goes.
 pub fn read_messages(path: &Utf8Path, mut each: impl FnMut(EventFrame) -> bool) -> Result<()> {
+    let _turn = in_turn(path);
     let bytes = read_log_bytes(path, MAX_LOG_BYTES)?.unwrap_or_default();
     for line in bytes.split_inclusive(|byte| *byte == b'\n') {
         // What does not end was cut short.
@@ -1330,6 +1346,33 @@ mod tests {
 
         let err = read_log(&path).expect_err("rejected");
         assert!(err.message().contains("missing event 1"));
+    }
+
+    #[test]
+    fn large_logs_are_in_memory_one_at_a_time() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let root = Utf8Path::from_path(root.path()).expect("utf8");
+        let text = "x".repeat(usize::try_from(LARGE_LOG).expect("size"));
+        let event = SessionEvent::UserMessage { text };
+        let line = EventFrame::new(EventSeq(1), 1, event)
+            .encode()
+            .expect("line");
+        let logs: Vec<_> = (0..4).map(|n| root.join(format!("{n}.jsonl"))).collect();
+        for log in &logs {
+            write_private(log, &format!("{line}\n")).expect("log");
+        }
+        let (now, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let read = for_each_session(&logs, |log| {
+            read_messages(log, |_| {
+                most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                now.fetch_sub(1, Ordering::SeqCst);
+                true
+            })
+            .is_ok()
+        });
+        assert_eq!(read, [true; 4]);
+        assert_eq!(most.into_inner(), 1);
     }
 
     #[test]

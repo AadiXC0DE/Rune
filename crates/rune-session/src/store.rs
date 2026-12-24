@@ -18,7 +18,7 @@
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{Read as _, Write};
 use std::str::FromStr;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use rune_core::error::{ErrorCode, Result, RuneError};
@@ -48,8 +48,11 @@ pub const HOLDER_FILE: &str = "session.holder";
 pub const METADATA_VERSION: u32 = 1;
 
 /// Most characters of the first message kept in the projection, which is
-/// written again after every event.
-const FIRST_PROMPT_CHARS: usize = 400;
+/// written again after every event. The list of `/resume` finds a session by them.
+const FIRST_PROMPT_CHARS: usize = 2_000;
+
+/// Milliseconds a removal waits for the lock, which a list can hold for a moment.
+const REMOVE_WAIT_MS: u64 = 200;
 
 /// Bytes a log may be ahead of `session.json` before a reader writes that anew. A
 /// run that was killed leaves it far behind.
@@ -167,11 +170,16 @@ impl Metadata {
                 input_tokens,
                 output_tokens,
             } => self.usage.record(*input_tokens, *output_tokens),
-            SessionEvent::TitleSet { title } => self.title = Some(title.clone()),
+            SessionEvent::TitleSet { title } => {
+                self.title = Some(rune_core::secrets::mask_typed(title).into_owned());
+            }
             SessionEvent::WorkspaceSet { workspace } => self.workspace = Some(workspace.clone()),
             SessionEvent::ChildOf { parent } => self.parent = Some(parent.clone()),
             SessionEvent::ModelSet { model, .. } => self.model = Some(model.clone()),
             SessionEvent::UserMessage { text } if self.first_prompt.is_none() => {
+                // Masked whole, as half a secret is not known for one. A log of an
+                // earlier version can hold what is masked today.
+                let text = rune_core::secrets::mask_typed(text);
                 self.first_prompt = Some(text.chars().take(FIRST_PROMPT_CHARS).collect());
             }
             _ => {}
@@ -693,28 +701,43 @@ pub fn read_metadata(dir: &Utf8Path) -> Result<Metadata> {
 
 /// Reads the whole log and writes `session.json` from it if nobody else does.
 fn make_metadata(dir: &Utf8Path) -> Result<Metadata> {
+    let dated = log_date(dir);
     let metadata = follow_whole(dir, &mut drop)?.0;
-    keep(&metadata, dir);
+    keep(&metadata, dated, dir);
     Ok(metadata)
 }
 
+/// When the log of a session was last written, by the clock of that time.
+fn log_date(dir: &Utf8Path) -> Option<SystemTime> {
+    std::fs::metadata(dir.join(EVENTS_FILE))
+        .and_then(|log| log.modified())
+        .ok()
+}
+
 /// Writes what a reader found out for the next one, unless a process has the
-/// session open and writes it itself. Failing costs the next one time.
+/// session open and writes it itself. Failing costs the next one time. `dated` is
+/// the date of the log before it was read.
 ///
 /// Two that replace a file at once can fail on Windows, and a writer must not. It
-/// waits for the lock this holds a moment. If one came and went since the log was
-/// read, this describes the beginning of what is there now, which is as good. It is
-/// not worth waiting for the disk: a file that is not whole is not relied on.
-fn keep(metadata: &Metadata, dir: &Utf8Path) {
+/// waits for the lock this holds a moment, which is a shared one: nobody who looks
+/// for a writer then takes a reader for one. If a writer came and went since the log
+/// was read, this describes the beginning of what is there now, which is as good. It
+/// is not worth waiting for the disk: a file that is not whole is not relied on.
+fn keep(metadata: &Metadata, dated: Option<SystemTime>, dir: &Utf8Path) {
     // A session without a log is new or being removed.
     let there = || dir.join(EVENTS_FILE).exists();
     if there()
         && ensure_lock_file(dir).is_ok()
         && let Ok(lock) = OpenOptions::new().write(true).open(dir.join(LOCK_FILE))
-        && lock.try_lock().is_ok()
+        && lock.try_lock_shared().is_ok()
         && there()
+        && metadata.save(dir, false).is_ok()
+        // With the clock set back the log is dated later than anything written now,
+        // and would be read again each time.
+        && let Some(dated) = dated.filter(|dated| *dated > SystemTime::now())
+        && let Ok(file) = OpenOptions::new().write(true).open(dir.join(METADATA_FILE))
     {
-        let _ = metadata.save(dir, false);
+        let _ = file.set_modified(dated);
     }
 }
 
@@ -745,11 +768,12 @@ pub fn saved_metadata(dir: &Utf8Path) -> Option<Metadata> {
     if log.len() < saved.log_bytes || saved.log_bytes == 0 {
         return None;
     }
+    let dated = log.modified().ok();
     let next = EventSeq(saved.last_seq).next();
     let from = saved.log_bytes;
     saved.log_bytes = event::follow_on(&path, from, next, &mut |frame| saved.add(&frame))?;
     if saved.log_bytes.saturating_sub(from) > LONG_TAIL {
-        keep(&saved, dir);
+        keep(&saved, dated, dir);
     }
     Some(saved)
 }
@@ -907,7 +931,7 @@ pub fn delete(paths: &Paths, id: &SessionId) -> Result<()> {
 
 /// Removes a session directory nobody writes to.
 fn remove(dir: &Utf8Path, id: &SessionId) -> Result<()> {
-    let (lock, _, activity) = acquire_lock(dir, id, 0)?;
+    let (lock, _, activity) = acquire_lock(dir, id, REMOVE_WAIT_MS)?;
     // The log first, while the lock is held: without it there is no session.
     std::fs::remove_file(dir.join(EVENTS_FILE)).or_else(|err| match err.kind() {
         std::io::ErrorKind::NotFound => Ok(()),
@@ -1351,7 +1375,8 @@ mod tests {
         let told = truth(store.dir());
         assert_eq!(told.ending, Ending::Failed("no answer".to_owned()));
         assert_eq!(told.workspace.as_deref(), Some("/work/rune"));
-        assert!(told.first_prompt.expect("prompt").len() < 1_000);
+        let kept = told.first_prompt.expect("prompt");
+        assert_eq!(kept.chars().count(), FIRST_PROMPT_CHARS);
 
         // A crash in the middle of a line that metadata does not tell of.
         store.append_unsynced([user("whole")]).expect("append");
@@ -1439,16 +1464,63 @@ mod tests {
             assert_eq!((read, told.title.as_deref()), (0, Some("two")), "{name}");
         }
 
-        // Another log of the same size, written later than the metadata.
+        // Another log of the same size, written later than the metadata, and later
+        // than it is by the clock now.
         let events = dir.join(EVENTS_FILE);
         std::fs::write(&events, log.replace("two", "six")).expect("rewrite");
-        let later = std::time::SystemTime::now() + Duration::from_secs(5);
+        let later = SystemTime::now() + Duration::from_secs(5);
         let file = File::options().write(true).open(&events).expect("log");
         file.set_modified(later).expect("time");
         assert_eq!(
             read_metadata(&dir).expect("metadata").title.as_deref(),
             Some("six")
         );
+        let (read, told) = counted(|| read_metadata(&dir).expect("metadata"));
+        assert_eq!((read, told.title.as_deref()), (0, Some("six")));
+    }
+
+    #[test]
+    fn a_key_in_an_old_log_is_not_copied_beside_it() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let (_paths, store) = store_in(&root);
+        let dir = store.dir().to_path_buf();
+        drop(store);
+        // As a version wrote it that did not mask what is typed. Cut where the text
+        // is, half of the key would be left.
+        let key = format!("ghp_{}", "a1B2c3D4e5F6".repeat(3));
+        let text = format!("{}{key}", "x ".repeat((FIRST_PROMPT_CHARS - 20) / 2));
+        let title = format!("use {key}");
+        let frames: Vec<EventFrame> = [user(&text), SessionEvent::TitleSet { title }]
+            .into_iter()
+            .zip(1..)
+            .map(|(event, seq)| EventFrame::new(EventSeq(seq), 1, event))
+            .collect();
+        write_log_atomic(&dir, &frames).expect("log");
+        let told = read_metadata(&dir).expect("metadata");
+        assert!(told.first_prompt.expect("prompt").starts_with("x x"));
+        let kept = std::fs::read_to_string(dir.join(METADATA_FILE)).expect("metadata");
+        assert!(!kept.contains("ghp_a1B2"), "{kept}");
+        assert!(kept.contains("\"title\": \"use "), "{kept}");
+    }
+
+    #[test]
+    fn a_reader_that_writes_metadata_is_not_taken_for_a_writer() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let (_paths, store) = store_in(&root);
+        store.append(user("hello")).expect("append");
+        let dir = store.dir().to_path_buf();
+        drop(store);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    make_metadata(&dir).expect("metadata");
+                }
+            });
+            let open = (0..2_000).filter(|_| crate::live::is_open(&dir)).count();
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(open, 0, "times called open");
+        });
     }
 
     #[test]
@@ -1462,13 +1534,18 @@ mod tests {
             for _ in 0..3 {
                 scope.spawn(|| {
                     let mut seen = 0;
+                    let mut read: fn(&Utf8Path) -> Result<Metadata> = make_metadata;
                     while !done.load(std::sync::atomic::Ordering::Relaxed) {
-                        // The first as if an earlier version had written it.
-                        for read in [make_metadata, read_metadata] {
-                            let told = read(&dir).expect("metadata").events;
-                            assert!(told >= seen, "{told} events after {seen}");
-                            seen = told;
-                        }
+                        let told = read(&dir).expect("metadata").events;
+                        assert!(told >= seen, "{told} events after {seen}");
+                        // After each step of the writer as if an earlier version had
+                        // written the file. Once, as that is when a list writes it.
+                        read = if told > seen {
+                            make_metadata
+                        } else {
+                            read_metadata
+                        };
+                        seen = told;
                     }
                 });
             }

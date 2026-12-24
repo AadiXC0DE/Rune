@@ -498,6 +498,18 @@ mod tests {
     use rune_core::id::{EventSeq, SessionId};
     use rune_session::event::EventFrame;
 
+    #[test]
+    fn a_word_late_in_a_long_first_message_finds_the_session() {
+        let text = format!("{} zanzibar", "word ".repeat(300));
+        let (_dir, paths, _) = stored(vec![SessionEvent::UserMessage { text }]);
+        let listed = Listed::read(&paths, None);
+        let mut picker = picker_for(&listed, true, 100);
+        for (typed, found) in [("zanzibar", true), ("madagascar", false)] {
+            picker.set_query(typed);
+            assert_eq!(picker.selected().is_some(), found, "{typed}");
+        }
+    }
+
     /// Writes one session holding `events` and returns its directory's owner.
     fn stored(events: Vec<SessionEvent>) -> (tempfile::TempDir, Paths, SessionId) {
         let dir = tempfile::tempdir().expect("temp");

@@ -183,7 +183,7 @@ fn read_record(dir: &Utf8Path) -> Option<Record> {
 ///
 /// Tried rather than looked up, so the answer is the system's. A lock that
 /// cannot be tried reads as not held: a session is never called busy on a guess.
-fn is_open(dir: &Utf8Path) -> bool {
+pub(crate) fn is_open(dir: &Utf8Path) -> bool {
     File::open(dir.join(LOCK_FILE))
         .is_ok_and(|lock| matches!(lock.try_lock_shared(), Err(TryLockError::WouldBlock)))
 }
