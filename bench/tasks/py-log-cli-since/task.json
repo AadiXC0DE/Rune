@@ -1,7 +1,7 @@
 {
   "title": "Add a --since option and case-insensitive --level to the log tool",
   "kind": "feature",
-  "prompt": "Add a --since option to the log tool that keeps only entries at or after a given ISO timestamp, and make --level accept lower case.",
+  "prompt": "Add a --since option to the log tool that keeps only entries at or after a given ISO timestamp, and make --level accept lower case. A level that does not exist is still refused with exit status 2, and the message repeats it as it was typed.",
   "verify": "python3 -m unittest discover -q -s tests -t .",
   "protected": [
     "tests",
