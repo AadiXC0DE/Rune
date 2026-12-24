@@ -8,6 +8,7 @@
 //! reads only their small records; a log is read again when its session
 //! changed state.
 
+use std::cell::OnceCell;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
@@ -59,23 +60,28 @@ pub type Draw<'a> = dyn FnMut(&[String], (u16, u16)) -> Result<()> + 'a;
 pub struct ResumeRow {
     /// The listing row.
     pub summary: Summary,
-    /// The last exchange: the user's line, then two lines of the reply.
-    pub preview: [String; 3],
-    /// Size of the log the preview was read from.
+    /// Read from the whole log when the row is first highlighted.
+    preview: OnceCell<[String; 3]>,
+    /// Size of the log when the row was made.
     logged: u64,
 }
 
 impl ResumeRow {
     fn new(summary: Summary) -> Self {
-        let logged = log_size(&summary.dir);
-        let preview = load_read_only(&summary.dir)
-            .map(|state| preview(&state))
-            .unwrap_or_default();
         Self {
+            logged: log_size(&summary.dir),
+            preview: OnceCell::new(),
             summary,
-            preview,
-            logged,
         }
+    }
+
+    /// The last exchange: the user's line, then two lines of the reply.
+    fn preview(&self) -> &[String; 3] {
+        self.preview.get_or_init(|| {
+            load_read_only(&self.summary.dir)
+                .map(|state| preview(&state))
+                .unwrap_or_default()
+        })
     }
 
     /// Looks at the session again.
@@ -207,7 +213,7 @@ pub fn value_label(summary: &Summary) -> String {
 /// The rows under the list for the highlighted session: what it asks or why
 /// it ended, then its last exchange.
 fn details(row: &ResumeRow) -> [String; 3] {
-    let [user, reply, more] = row.preview.clone();
+    let [user, reply, more] = row.preview().clone();
     let stops =
         crate::background::can_stop(&row.summary.glance).then(|| "ctrl-x stops it".to_owned());
     match note_of(&row.summary).or(stops) {
@@ -590,7 +596,7 @@ mod tests {
             ["> second prompt", "reply line one", "reply line two"]
         );
         let listed = rows(&paths, None);
-        assert_eq!(listed[0].preview, preview(&state));
+        assert_eq!(*listed[0].preview(), preview(&state));
 
         let (_dir, paths, id) = stored(vec![SessionEvent::TitleSet {
             title: "nothing yet".to_owned(),

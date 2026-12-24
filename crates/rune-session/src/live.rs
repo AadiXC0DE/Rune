@@ -21,8 +21,8 @@ use camino::Utf8Path;
 use rune_core::error::{ErrorCode, Result, RuneError};
 use serde::{Deserialize, Serialize};
 
-use crate::event::{EventFrame, SessionEvent, now_millis};
-use crate::store::{HOLDER_FILE, LOCK_FILE, LockHolder, SessionState, load_read_only};
+use crate::event::{SessionEvent, now_millis};
+use crate::store::{HOLDER_FILE, LOCK_FILE, LockHolder, Metadata, read_metadata};
 
 /// Size every record is padded to, so one write replaces the whole of the last.
 const RECORD_BYTES: usize = 1024;
@@ -441,13 +441,13 @@ impl Glance {
         })
     }
 
-    /// Where the session stands, given its log.
+    /// Where the session stands, given what its log adds up to.
     #[must_use]
-    pub fn status(&self, events: &[EventFrame]) -> Status {
+    pub fn status(&self, log: &Metadata) -> Status {
         if let Some(live) = self.live() {
             return live;
         }
-        let ending = ending(events);
+        let ending = log.ending.status((log.events > 0).then_some(log.last_ms));
         let cut_off = ending.state == State::Stopped && ending.note.is_some();
         match &self.record {
             // An earlier version holds it and does not say what it does.
@@ -474,11 +474,11 @@ impl Glance {
 /// that ends meanwhile is at worst still called working. A turn that begins, or
 /// a holder that comes or goes, would make it look cut off: that is only
 /// believed when the record has not changed since.
-pub fn look(dir: &Utf8Path) -> Result<(SessionState, Glance, Status)> {
+pub fn look(dir: &Utf8Path) -> Result<(Metadata, Glance, Status)> {
     let mut glance = Glance::at(dir);
     loop {
-        let state = load_read_only(dir)?;
-        let status = glance.status(&state.events);
+        let log = read_metadata(dir)?;
+        let status = glance.status(&log);
         if status.state == State::Stopped {
             let again = Glance::at(dir);
             if again != glance {
@@ -486,7 +486,7 @@ pub fn look(dir: &Utf8Path) -> Result<(SessionState, Glance, Status)> {
                 continue;
             }
         }
-        return Ok((state, glance, status));
+        return Ok((log, glance, status));
     }
 }
 
@@ -503,49 +503,69 @@ pub struct Status {
     pub until_ms: Option<u64>,
 }
 
-/// How the last turn in a log ended.
-fn ending(events: &[EventFrame]) -> Status {
-    // Whether the last thing said was an answer. Older runs wrote no ending
-    // when they succeeded, so an answer with nothing after it is one.
-    let mut answered = None;
-    for frame in events.iter().rev() {
-        let (state, note) = match &frame.event {
-            SessionEvent::TurnFinished { .. } => (State::Done, None),
-            SessionEvent::TurnCancelled { .. } => (State::Stopped, None),
-            SessionEvent::TurnFailed {
+/// How the last turn in a log ended, as far as the log has been followed.
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Ending {
+    /// There was no turn.
+    #[default]
+    None,
+    /// It has begun and the log has no ending of it.
+    Open,
+    /// The same, and the last thing said in it is an answer. Older runs wrote no
+    /// ending when they succeeded, so it is one if nothing follows.
+    Answered,
+    /// It finished.
+    Done,
+    /// It was cancelled.
+    Cancelled,
+    /// It is known to have been cut off.
+    CutOff,
+    /// It failed, for this reason.
+    Failed(String),
+}
+
+impl Ending {
+    /// Takes the next event of the log into account.
+    pub(crate) fn follow(&mut self, event: &SessionEvent) {
+        *self = match event {
+            SessionEvent::TurnStarted { .. } => Self::Open,
+            SessionEvent::TurnFinished { .. } => Self::Done,
+            SessionEvent::TurnCancelled { .. }
+            | SessionEvent::TurnFailed {
                 code: ErrorCode::Cancelled,
                 ..
-            } => (State::Stopped, None),
-            SessionEvent::TurnFailed { message, .. } => (State::Failed, Some(note(message, &[]))),
-            SessionEvent::TurnStarted { .. } if answered == Some(true) => (State::Done, None),
-            SessionEvent::TurnStarted { .. } | SessionEvent::TurnInterrupted { .. } => {
-                (State::Stopped, Some(CUT_OFF.to_owned()))
-            }
-            SessionEvent::AssistantMessage { .. } => {
-                answered.get_or_insert(true);
-                continue;
-            }
+            } => Self::Cancelled,
+            SessionEvent::TurnFailed { message, .. } => Self::Failed(note(message, &[])),
+            SessionEvent::TurnInterrupted { .. } => Self::CutOff,
+            SessionEvent::AssistantMessage { .. } if *self == Self::Open => Self::Answered,
             SessionEvent::UserMessage { .. }
             | SessionEvent::AssistantDelta { .. }
             | SessionEvent::ToolCall { .. }
-            | SessionEvent::ToolResult { .. } => {
-                answered.get_or_insert(false);
-                continue;
+            | SessionEvent::ToolResult { .. }
+                if *self == Self::Answered =>
+            {
+                Self::Open
             }
-            _ => continue,
-        };
-        return Status {
-            state,
-            note,
-            since_ms: events.last().map(|last| last.timestamp_ms),
-            until_ms: None,
+            _ => return,
         };
     }
-    Status {
-        state: State::New,
-        note: None,
-        since_ms: events.last().map(|last| last.timestamp_ms),
-        until_ms: None,
+
+    /// What it says of a session last written to at `since_ms`.
+    fn status(&self, since_ms: Option<u64>) -> Status {
+        let (state, note) = match self {
+            Self::None => (State::New, None),
+            Self::Open | Self::CutOff => (State::Stopped, Some(CUT_OFF.to_owned())),
+            Self::Answered | Self::Done => (State::Done, None),
+            Self::Cancelled => (State::Stopped, None),
+            Self::Failed(reason) => (State::Failed, Some(reason.clone())),
+        };
+        Status {
+            state,
+            note,
+            since_ms,
+            until_ms: None,
+        }
     }
 }
 
@@ -759,7 +779,7 @@ mod tests {
             store.append(event).expect("append");
         }
         assert_eq!(
-            ending(&store.read().expect("log").events).state,
+            Glance::default().status(&store.metadata()).state,
             State::Done
         );
     }

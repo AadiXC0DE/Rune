@@ -1936,6 +1936,11 @@ for a limit ends), `open_in`
 (`terminal`, `ask`, `review` or `editor`, null when nothing has it open), `pid`,
 `folder`, `turns`, `events`, `updated_at` and `title`.
 
+What a list shows is kept in `session.json` in the session's folder, so a long history
+is listed without reading it. The log beside it, `events.jsonl`, is what counts: the file
+says how much of the log it describes, what was written since is added, and a file that is
+missing, damaged or does not fit its log is made again from the log.
+
 The list of `/resume` and `rune -r` shows the same and keeps itself current while
 it is open. Type a state, such as `waiting`, to see only those. A session that is open
 elsewhere is not opened a second time; the list says where it is. With `--accessible`,

@@ -732,12 +732,20 @@ fn open_lock(path: &Utf8Path) -> Result<std::fs::File> {
 /// Staging files are created exclusively with mode 0600 and removed on errors.
 /// A killed process may leave a private staging file, but never publishes it.
 pub fn write_private_atomic(path: &Utf8Path, contents: &str) -> Result<()> {
-    write_private_atomic_before_replace(path, contents, |_| Ok(()))
+    write_private_atomic_before_replace(path, contents, true, |_| Ok(()))
+}
+
+/// [`write_private_atomic`] without waiting for the disk. The end of the process
+/// leaves the old file or the new one, but after a power loss it may be neither:
+/// only for what is checked when it is read, and can be made again.
+pub fn replace_private(path: &Utf8Path, contents: &str) -> Result<()> {
+    write_private_atomic_before_replace(path, contents, false, |_| Ok(()))
 }
 
 fn write_private_atomic_before_replace(
     path: &Utf8Path,
     contents: &str,
+    durable: bool,
     before_replace: impl FnOnce(&Utf8Path) -> Result<()>,
 ) -> Result<()> {
     use std::io::Write;
@@ -770,13 +778,17 @@ fn write_private_atomic_before_replace(
     // error path, including on platforms that cannot unlink an open file.
     (|| {
         file.write_all(contents.as_bytes())?;
-        file.sync_all()?;
+        if durable {
+            file.sync_all()?;
+        }
         drop(file);
         before_replace(&staging.0)?;
         verify_replacement_target(path)?;
         std::fs::rename(&staging.0, path)?;
         #[cfg(unix)]
-        std::fs::File::open(parent)?.sync_all()?;
+        if durable {
+            std::fs::File::open(parent)?.sync_all()?;
+        }
         Ok(())
     })()
 }
@@ -1407,19 +1419,20 @@ mod tests {
         let dir = tempfile::TempDir::new().expect("tempdir");
         let target = Utf8PathBuf::from_path_buf(dir.path().join("credentials.json")).expect("utf8");
         write_private(&target, OLD_CREDENTIALS).expect("old file");
-        let result = write_private_atomic_before_replace(&target, NEW_CREDENTIALS, |staging| {
-            assert_eq!(
-                read_private(staging, 1024)
-                    .expect("private staging")
-                    .expect("present"),
-                NEW_CREDENTIALS
-            );
-            assert_eq!(
-                std::fs::read_to_string(&target).expect("old file"),
-                OLD_CREDENTIALS
-            );
-            Err(std::io::Error::other("injected failure before replacement").into())
-        });
+        let result =
+            write_private_atomic_before_replace(&target, NEW_CREDENTIALS, true, |staging| {
+                assert_eq!(
+                    read_private(staging, 1024)
+                        .expect("private staging")
+                        .expect("present"),
+                    NEW_CREDENTIALS
+                );
+                assert_eq!(
+                    std::fs::read_to_string(&target).expect("old file"),
+                    OLD_CREDENTIALS
+                );
+                Err(std::io::Error::other("injected failure before replacement").into())
+            });
         assert!(result.is_err());
         assert_eq!(
             std::fs::read_to_string(&target).expect("old file"),
@@ -1496,6 +1509,7 @@ mod tests {
         write_private_atomic_before_replace(
             &root.join("credentials.json"),
             NEW_CREDENTIALS,
+            true,
             |staging| {
                 std::fs::write(root.join("ready.tmp"), staging.as_str())?;
                 std::fs::rename(root.join("ready.tmp"), root.join("ready"))?;

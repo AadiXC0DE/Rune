@@ -352,9 +352,13 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Everything else
 
-- A long history of sessions costs little: `rune sessions`, `/resume` and `rune -c` read only
-  the sessions they show, where they read every one. A session that goes on is read once
-  instead of three or four times.
+- A long history of sessions costs little: `rune sessions`, `/resume` and `rune -c` read a
+  small file beside each session, where they read every session whole. With 1,000 sessions
+  of 140 KB a list takes under 0.1 s in place of 0.8. The first one after an update still
+  reads the older sessions and takes about a second. An editor that lists sessions gains
+  as much. A session that goes on is read once instead of three or four times.
+- `rune sessions --search` stops when a page is full, reads several sessions at once and
+  skips what tools returned: a search through 1,000 sessions takes 0.2 s in place of 0.7.
 - A streamed answer is saved as it arrives without waiting for the disk after every piece,
   which held up a fast model. It is still there when Rune is killed.
 - On Windows the checkpoint of a turn, and the look at what a command changed, no longer ask

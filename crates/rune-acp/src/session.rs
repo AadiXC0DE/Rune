@@ -27,8 +27,8 @@ use rune_net::message::{ContentPart, Role};
 use rune_policy::decision::Layer;
 use rune_policy::rules::{Rule, RuleSet};
 use rune_session::conversation::history_from_events;
-use rune_session::event::SessionEvent;
-use rune_session::store::{SessionStore, load_read_only};
+use rune_session::event::{SessionEvent, for_each_session};
+use rune_session::store::{SessionStore, load_read_only, read_metadata};
 use rune_tools::contract::ExecutionContext;
 use serde_json::{Value, json};
 
@@ -636,7 +636,7 @@ impl Sessions {
     /// Sessions without a recorded workspace are omitted because their scope
     /// cannot be determined from storage.
     ///
-    /// Reads all stored sessions to determine recency, then limits the returned
+    /// Looks at all stored sessions to determine recency, then limits the returned
     /// summaries to the configured listing bound.
     #[must_use]
     pub fn list_in(&self, workspace: &Utf8Path) -> Vec<SessionSummary> {
@@ -644,31 +644,29 @@ impl Sessions {
         let Ok(entries) = std::fs::read_dir(self.paths.sessions_dir()) else {
             return Vec::new();
         };
+        let dirs: Vec<Utf8PathBuf> = entries
+            .flatten()
+            .filter_map(|entry| Utf8PathBuf::from_path_buf(entry.path()).ok())
+            .collect();
+        let logs = for_each_session(&dirs, |dir| read_metadata(dir).ok());
         let mut out: Vec<SessionSummary> = Vec::new();
-        for entry in entries.flatten() {
-            let Ok(path) = Utf8PathBuf::from_path_buf(entry.path()) else {
-                continue;
-            };
-            let Ok(state) = load_read_only(&path) else {
-                continue;
-            };
+        for log in logs.into_iter().flatten() {
             // Older editor sessions hold the folder as the client wrote it. A
             // child belongs to its parent's turn and is no conversation.
-            if state.parent.is_some()
-                || state
+            if log.parent.is_some()
+                || log
                     .workspace
                     .is_none_or(|stored| stored != wanted.as_str() && stored != workspace.as_str())
             {
                 continue;
             }
             out.push(SessionSummary {
-                id: state.id.to_string(),
+                id: log.id.to_string(),
                 cwd: workspace.to_string(),
-                title: state.title,
-                updated_at: state
-                    .events
-                    .last()
-                    .and_then(|frame| format_timestamp(frame.timestamp_ms)),
+                title: log.title,
+                updated_at: (log.events > 0)
+                    .then(|| format_timestamp(log.last_ms))
+                    .flatten(),
             });
         }
         rune_core::sort::by(&mut out, |left, right| {

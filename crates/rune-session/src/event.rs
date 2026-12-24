@@ -18,6 +18,8 @@ use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::id::EventSeq;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Seek, SeekFrom};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 /// Schema version written by this build.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -577,6 +579,60 @@ pub fn logs_read() -> usize {
     LOGS_READ.with(std::cell::Cell::get)
 }
 
+/// Most threads that look at sessions at once.
+const READERS: usize = 8;
+
+/// Does something with each of many sessions on a few threads, and returns what
+/// came of it in their order. Opening their files is what takes the time.
+pub fn for_each_session<T: Send>(
+    dirs: &[camino::Utf8PathBuf],
+    each: impl Fn(&Utf8Path) -> T + Sync,
+) -> Vec<T> {
+    let done: Vec<Mutex<Option<T>>> = dirs.iter().map(|_| Mutex::new(None)).collect();
+    on_threads(dirs.len(), &|at| {
+        if let (Some(dir), Some(slot)) = (dirs.get(at), done.get(at)) {
+            let out = each(dir);
+            *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(out);
+        }
+    });
+    done.into_iter()
+        .filter_map(|slot| slot.into_inner().unwrap_or_else(PoisonError::into_inner))
+        .collect()
+}
+
+/// Calls `each` with every number below `count`, on a few threads.
+fn on_threads(count: usize, each: &(dyn Fn(usize) + Sync)) {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(READERS)
+        .min(count);
+    if threads <= 1 {
+        (0..count).for_each(each);
+        return;
+    }
+    let next = AtomicUsize::new(0);
+    #[cfg(debug_assertions)]
+    let read = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                loop {
+                    let at = next.fetch_add(1, Ordering::Relaxed);
+                    if at >= count {
+                        break;
+                    }
+                    each(at);
+                }
+                #[cfg(debug_assertions)]
+                read.fetch_add(logs_read(), Ordering::Relaxed);
+            });
+        }
+    });
+    // What these threads read counts for the one that asked.
+    #[cfg(debug_assertions)]
+    LOGS_READ.with(|count| count.set(count.get().saturating_add(read.into_inner())));
+}
+
 /// Reads a log, rejecting a defect that is not a torn tail.
 ///
 /// A missing file reads as an empty log. A file with a gap, a rejected frame,
@@ -584,6 +640,69 @@ pub fn logs_read() -> usize {
 /// invariant.
 pub fn read_log(path: &Utf8Path) -> Result<LogRead> {
     read_log_limited(path, MAX_LOG_BYTES)
+}
+
+/// Hands each frame of a log to `each`, and tells where the last whole one ends
+/// and whether something follows it. Fails as [`read_log`] does.
+pub(crate) fn follow_log(path: &Utf8Path, each: &mut dyn FnMut(EventFrame)) -> Result<(u64, bool)> {
+    let bytes = read_log_bytes(path, MAX_LOG_BYTES)?.unwrap_or_default();
+    let torn = salvage_from(&bytes, EventSeq::FIRST, each)
+        .into_read()?
+        .truncated_at;
+    Ok((torn.unwrap_or(bytes.len() as u64), torn.is_some()))
+}
+
+/// Hands the frames that begin `from` bytes into a log to `each`, of which `first`
+/// is the next in order, and tells where the last whole one ends. `None` when no
+/// frame ends at `from`, or what follows does not go on from there.
+pub(crate) fn follow_on(
+    path: &Utf8Path,
+    from: u64,
+    first: EventSeq,
+    each: &mut dyn FnMut(EventFrame),
+) -> Option<u64> {
+    let mut file = std::fs::File::open(path).ok()?;
+    file.seek(SeekFrom::Start(from.checked_sub(1)?)).ok()?;
+    let bytes = read_log_bytes_capped(file, MAX_LOG_BYTES).ok()?;
+    let salvage = salvage_from(bytes.strip_prefix(b"\n")?, first, each);
+    if salvage.defect().is_some() {
+        return None;
+    }
+    let whole = (bytes.len() as u64).saturating_sub(1);
+    Some(from.saturating_add(salvage.stop_offset.unwrap_or(whole)))
+}
+
+/// Hands every message of the user and the model to `each`, in log order, until it
+/// returns false.
+///
+/// The results of tools are most of a log. Their lines are told by how they begin
+/// and not decoded, which is where the time of reading a log goes.
+pub fn read_messages(path: &Utf8Path, mut each: impl FnMut(EventFrame) -> bool) -> Result<()> {
+    let bytes = read_log_bytes(path, MAX_LOG_BYTES)?.unwrap_or_default();
+    for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+        // What does not end was cut short.
+        let Some(line) = line.strip_suffix(b"\n") else {
+            break;
+        };
+        if is_message(line) && !each(decode_line(line)?) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Whether a line of a log can be a message. One that does not begin as frames
+/// are written here is taken for one.
+fn is_message(line: &[u8]) -> bool {
+    const KIND: &[u8] = b"\"event\":{\"kind\":\"";
+    /// Longest beginning: the version and two numbers of twenty digits.
+    const BEFORE: usize = 96;
+    let head = line.get(..BEFORE.min(line.len())).unwrap_or(line);
+    let kind = head.windows(KIND.len()).position(|part| part == KIND);
+    let Some(kind) = kind.and_then(|at| line.get(at.saturating_add(KIND.len())..)) else {
+        return true;
+    };
+    kind.starts_with(b"user_message\"") || kind.starts_with(b"assistant_message\"")
 }
 
 /// Tells when the last whole frame of a log was written, in milliseconds since
@@ -658,6 +777,17 @@ pub fn check_log_capacity(current: u64, additional: usize) -> Result<()> {
 /// because a tear can land inside a multi-byte character, and a lossy decode of
 /// the torn tail keeps the frames before it reachable.
 fn read_log_bytes(path: &Utf8Path, limit: u64) -> Result<Option<Vec<u8>>> {
+    if log_file(path, limit)?.is_none() {
+        return Ok(None);
+    }
+    let file = std::fs::File::open(path)?;
+    #[cfg(debug_assertions)]
+    LOGS_READ.with(|count| count.set(count.get().saturating_add(1)));
+    Ok(Some(read_log_bytes_capped(file, limit)?))
+}
+
+/// Looks at a log file and verifies that it may be read. None when there is none.
+pub(crate) fn log_file(path: &Utf8Path, limit: u64) -> Result<Option<std::fs::Metadata>> {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -667,10 +797,7 @@ fn read_log_bytes(path: &Utf8Path, limit: u64) -> Result<Option<Vec<u8>>> {
     if meta.len() > limit {
         return Err(size_error("event_log", meta.len(), limit).with_invariant("log_size"));
     }
-    let file = std::fs::File::open(path)?;
-    #[cfg(debug_assertions)]
-    LOGS_READ.with(|count| count.set(count.get().saturating_add(1)));
-    Ok(Some(read_log_bytes_capped(file, limit)?))
+    Ok(Some(meta))
 }
 
 /// Reads at most the limit plus one byte, so growth cannot bypass the size bound.
@@ -737,8 +864,18 @@ fn check_private(path: &Utf8Path, meta: &std::fs::Metadata) -> Result<()> {
 
 /// Parses a whole log body, keeping the longest valid prefix.
 fn salvage_bytes(bytes: &[u8]) -> LogSalvage {
-    let mut events: Vec<EventFrame> = Vec::new();
-    let mut expected = EventSeq::FIRST;
+    let mut events = Vec::new();
+    let salvage = salvage_from(bytes, EventSeq::FIRST, &mut |frame| events.push(frame));
+    LogSalvage { events, ..salvage }
+}
+
+/// Parses a part of a log that begins with the frame `expected`, as
+/// [`salvage_bytes`] does, but hands the frames to `each`.
+fn salvage_from(
+    bytes: &[u8],
+    mut expected: EventSeq,
+    each: &mut dyn FnMut(EventFrame),
+) -> LogSalvage {
     let mut cursor = 0_usize;
     let mut stop: Option<(LogStop, usize)> = None;
 
@@ -775,7 +912,7 @@ fn salvage_bytes(bytes: &[u8]) -> LogSalvage {
         match decode_line(line) {
             Ok(frame) if frame.seq == expected => {
                 expected = frame.seq.next();
-                events.push(frame);
+                each(frame);
             }
             Ok(frame) => {
                 stop = Some((LogStop::Rejected(sequence_gap(expected, frame.seq)), start));
@@ -805,7 +942,7 @@ fn salvage_bytes(bytes: &[u8]) -> LogSalvage {
     };
 
     LogSalvage {
-        events,
+        events: Vec::new(),
         stop_offset,
         stop: stop_kind,
         dropped_bytes,
@@ -1193,6 +1330,46 @@ mod tests {
 
         let err = read_log(&path).expect_err("rejected");
         assert!(err.message().contains("missing event 1"));
+    }
+
+    #[test]
+    fn messages_are_found_whatever_a_line_looks_like() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = log_path(&dir);
+        let tool = frame(
+            2,
+            SessionEvent::ToolResult {
+                call_id: "c".to_owned(),
+                ok: true,
+                output: "\"event\":{\"kind\":\"user_message\"".to_owned(),
+            },
+        );
+        // Written by hand: other spaces, another order.
+        let own = "{\"event\": {\"text\": \"by hand\", \"kind\": \"user_message\"}, \"timestamp_ms\": 5, \"seq\": 3, \"schema\": 1}\n";
+        let mut far = message(4);
+        far.seq = EventSeq(u64::MAX);
+        far.timestamp_ms = u64::MAX;
+        let torn = body(&[message(5)]);
+        let log = [
+            body(&[message(1), tool]).as_str(),
+            own,
+            body(&[far]).as_str(),
+            torn.trim_end(),
+        ]
+        .concat();
+        write_log(&path, &log);
+        let mut found = Vec::new();
+        read_messages(&path, |frame| {
+            if let SessionEvent::UserMessage { text } = frame.event {
+                found.push(text);
+            }
+            true
+        })
+        .expect("read");
+        assert_eq!(found, ["message 1", "by hand", "message 4"]);
+        assert!(!is_message(
+            body(&[message(1)]).replace("user", "tool").as_bytes()
+        ));
     }
 
     #[test]
