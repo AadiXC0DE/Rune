@@ -98,6 +98,11 @@ pub fn resolve(name: &str, arguments: &str, offered: &[ToolSpec]) -> Result<Reso
     });
     if let Some(spec) = direct {
         let (value, mut repairs) = parse(arguments).map_err(Unresolved::InvalidJson)?;
+        let value = if spec.input_schema.pointer("/properties/edits").is_some() {
+            mend_edits(value, &mut repairs)
+        } else {
+            value
+        };
         let value = coerce(&spec.input_schema, value, &mut repairs);
         // Only a shell whose schema has the field: another host's shell may
         // take a bare command.
@@ -274,6 +279,35 @@ fn map_alias(alias: &str, value: Value) -> Value {
             }
         }
         _ => {}
+    }
+    Value::Object(object)
+}
+
+/// How a list of edits begins when its first piece of JSON was cut short.
+const BROKEN_EDITS: &str = "[{\"old_string\">";
+
+/// Puts together an edit whose list broke off after its first key.
+///
+/// Some models write a list of one as the text `[{"old_string">` with the text to
+/// replace after it as it is, and the new text beside the list. Nothing is guessed:
+/// both texts are there whole, and the old one still has to be found in the file.
+fn mend_edits(value: Value, repairs: &mut Vec<String>) -> Value {
+    let Value::Object(mut object) = value else {
+        return value;
+    };
+    let Some(rest) = object
+        .get("edits")
+        .and_then(Value::as_str)
+        .and_then(|text| text.trim_start().strip_prefix(BROKEN_EDITS))
+        .map(str::to_owned)
+    else {
+        return Value::Object(object);
+    };
+    let whole = object.get("new_string").is_some_and(Value::is_string);
+    if whole && !rest.is_empty() && !object.contains_key("old_string") {
+        object.remove("edits");
+        object.insert("old_string".to_owned(), Value::from(rest));
+        repairs.push("`edits` broke off; it ran as one `old_string` and `new_string`".to_owned());
     }
     Value::Object(object)
 }
@@ -506,6 +540,39 @@ mod tests {
             name: name.to_owned(),
             description: "A tool.".to_owned(),
             input_schema: schema,
+        }
+    }
+
+    #[test]
+    fn an_edit_whose_list_broke_off_runs_as_the_one_it_is() {
+        let offered = [ToolSpec {
+            name: "edit_file".to_owned(),
+            description: String::new(),
+            input_schema: rune_tools::Tool::input_schema(&rune_tools::edit_file::EditFile),
+        }];
+        let ask = |arguments: &Value| {
+            resolve("edit_file", &arguments.to_string(), &offered).expect("resolved")
+        };
+        let old = "  if (a > 1) {\n    \"quoted\";\n  }";
+        let mended = ask(&json!({
+            "path": "a.ts", "edits": format!("[{{\"old_string\">{old}"), "new_string": "  b;",
+        }));
+        assert_eq!(
+            mended.arguments,
+            json!({"path": "a.ts", "old_string": old, "new_string": "  b;"})
+        );
+        let note = note(&mended).expect("a note");
+        assert!(note.contains("`edits` broke off"), "{note}");
+        // Without both texts, or with two that could be the old one, nothing is made up.
+        for left in [
+            json!({"path": "a.ts", "edits": "[{\"old_string\">x"}),
+            json!({"path": "a.ts", "edits": "[{\"old_string\">", "new_string": "y"}),
+            json!({"path": "a.ts", "edits": "[{\"old_string\">x", "old_string": "z", "new_string": "y"}),
+            json!({"path": "a.ts", "edits": [{"old_string": "x", "new_string": "y"}]}),
+        ] {
+            let kept = ask(&left);
+            assert_eq!(kept.arguments, left);
+            assert!(kept.repairs.is_empty(), "{:?}", kept.repairs);
         }
     }
 

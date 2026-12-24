@@ -3567,6 +3567,9 @@ fn changed_paths(name: &str, arguments: &serde_json::Value) -> Vec<String> {
     }
 }
 
+/// Longest file looked for in the results of commands: about what one keeps.
+const SHOWN_BY_A_COMMAND: u64 = 32 * 1024;
+
 /// Answers a `write_file` over an existing file the model has not seen, once.
 ///
 /// The identical call sent again runs, so a deliberate overwrite costs one
@@ -3585,6 +3588,12 @@ fn overwrite_guard(
     let path = resolved_path(host, raw);
     let metadata = std::fs::symlink_metadata(&path).ok()?;
     if !metadata.is_file() || metadata.len() == 0 || history.view(&path).is_some() {
+        return None;
+    }
+    // `cat` in a command shows a file as well as `read_file` does.
+    if metadata.len() <= SHOWN_BY_A_COMMAND
+        && std::fs::read_to_string(&path).is_ok_and(|text| history.has_shown(&text))
+    {
         return None;
     }
     // A write policy refuses anyway is left to policy: sending it again would

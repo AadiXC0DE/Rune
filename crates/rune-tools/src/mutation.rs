@@ -580,8 +580,13 @@ pub fn prepare_edits_with(
             "edits",
         ));
     }
+    // One that leaves its text as it is does not stop the others.
+    let idle = |edit: &LiteralEdit<'_>| edit.old == edit.new && !edit.old.is_empty();
+    let changes = edits.iter().any(|edit| !idle(edit));
     for (index, edit) in edits.iter().enumerate() {
-        validate_edit(edit.old, edit.new).map_err(|err| hunk_error(err, index, edits.len()))?;
+        if !(changes && idle(edit)) {
+            validate_edit(edit.old, edit.new).map_err(|err| hunk_error(err, index, edits.len()))?;
+        }
     }
     let Some(snapshot) = read_preimage(path)? else {
         return Err(
@@ -595,6 +600,9 @@ pub fn prepare_edits_with(
     let mut replacements = 0usize;
     let mut relaxed = Vec::new();
     for (index, edit) in edits.iter().enumerate() {
+        if idle(edit) {
+            continue;
+        }
         let replaced = secrets::restore(path, before, edit.old).and_then(|old| {
             let new = secrets::restore(path, before, edit.new)?;
             let edit = LiteralEdit {

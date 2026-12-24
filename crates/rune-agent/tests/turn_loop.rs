@@ -26,7 +26,7 @@ use rune_agent::turn::{Event, Host, StopReason, run_turn};
 use rune_core::budget::BudgetSet;
 use rune_core::config::{Effort, PermissionMode};
 use rune_core::error::{Result, RuneError};
-use rune_net::message::ToolSpec;
+use rune_net::message::{ContentPart, ToolSpec};
 use rune_net::provider::Provider;
 use rune_net::transport::Endpoint;
 use rune_policy::decision::{Layer, Outcome};
@@ -432,17 +432,14 @@ impl Host for TestHost {
         self.accepts_images
     }
 
-    fn tool_attachments(
-        &self,
-        result: &rune_agent::turn::CallResult,
-    ) -> Vec<rune_net::message::ContentPart> {
+    fn tool_attachments(&self, result: &rune_agent::turn::CallResult) -> Vec<ContentPart> {
         let Some(image) = result.output.image.as_ref().filter(|_| result.executed) else {
             return Vec::new();
         };
         let mut images = self.tool_images.lock().expect("images");
         let id = (1_u64 << 32).saturating_add(images.len() as u64);
         images.insert(id, Arc::from(base64(&image.bytes)));
-        vec![rune_net::message::ContentPart::Image {
+        vec![ContentPart::Image {
             image: rune_net::message::ImageRef {
                 id,
                 media_type: image.media_type.to_owned(),
@@ -1380,10 +1377,7 @@ fn a_call_in_the_text_is_asked_about_where_an_earlier_one_was_parsed() {
     assert_eq!(paths, ["b.rs", "a.rs"]);
     assert_eq!(outcome.answer, "done");
     let asked = |turn: &rune_agent::history::Turn| {
-        let text = turn
-            .parts
-            .first()
-            .and_then(rune_net::message::ContentPart::as_text);
+        let text = turn.parts.first().and_then(ContentPart::as_text);
         text.is_some_and(|text| text.contains("and it was not run"))
     };
     assert_eq!(history.turns().iter().filter(|turn| asked(turn)).count(), 1);
@@ -2147,7 +2141,7 @@ fn cancelling_concurrent_reads_answers_the_remaining_calls_without_running_them(
         .parts
         .iter()
         .filter_map(|part| match part {
-            rune_net::message::ContentPart::ToolResult { content, .. } => Some(content),
+            ContentPart::ToolResult { content, .. } => Some(content),
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -3260,7 +3254,7 @@ fn a_call_cut_mid_arguments_is_dropped() {
         .parts
         .iter()
         .filter_map(|part| match part {
-            rune_net::message::ContentPart::ToolCall { id, .. } => Some(id.to_string()),
+            ContentPart::ToolCall { id, .. } => Some(id.to_string()),
             _ => None,
         })
         .collect();
@@ -3476,7 +3470,7 @@ fn compactable(endpoint: MockEndpoint) -> (TestHost, rune_agent::History) {
     let mut history = rune_agent::History::new();
     for index in 0..3 {
         history.push_user(format!("question {index}"));
-        history.push_assistant(vec![rune_net::message::ContentPart::Text {
+        history.push_assistant(vec![ContentPart::Text {
             text: format!("answer {index}"),
         }]);
     }
@@ -3594,12 +3588,12 @@ fn a_kept_tail_of_small_results_encodes_near_its_token_budget() {
     history.push_user("keep reading");
     for step in 0..500 {
         let id = rune_core::id::ToolCallId::new(format!("call_{step}")).expect("id");
-        history.push_assistant(vec![rune_net::message::ContentPart::ToolCall {
+        history.push_assistant(vec![ContentPart::ToolCall {
             id: id.clone(),
             name: "read_file".to_owned(),
             arguments: format!("{{\"path\":\"src/file_{step}.rs\"}}"),
         }]);
-        history.push_tool_results(vec![rune_net::message::ContentPart::ToolResult {
+        history.push_tool_results(vec![ContentPart::ToolResult {
             id,
             name: "read_file".to_owned(),
             content: String::new(),
@@ -4006,7 +4000,7 @@ fn a_call_left_unrun_by_a_cancellation_is_still_answered() {
         .parts
         .iter()
         .filter_map(|part| match part {
-            rune_net::message::ContentPart::ToolResult { content, .. } => Some(content.clone()),
+            ContentPart::ToolResult { content, .. } => Some(content.clone()),
             _ => None,
         })
         .collect();
@@ -6058,9 +6052,9 @@ fn the_turn_loop_records_changes_in_the_ledger() {
         .turns()
         .iter()
         .find(|turn| {
-            turn.parts.iter().any(|part| {
-                matches!(part, rune_net::message::ContentPart::ToolResult { id, .. } if id.as_str() == "check")
-            })
+            turn.parts.iter().any(
+                |part| matches!(part, ContentPart::ToolResult { id, .. } if id.as_str() == "check"),
+            )
         })
         .map(|turn| turn.seq);
     assert!(check_turn.is_some());
@@ -6611,6 +6605,45 @@ fn writing_over_an_unread_file_is_refused_once_then_allowed() {
 }
 
 #[test]
+fn a_file_a_command_has_shown_whole_can_be_written_over_at_once() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let original = "first of the notes\nsecond of the notes\nthird of the notes\n";
+    let file = workspace.path().join("notes.txt");
+    // What a command showed, then what the file holds when the write comes.
+    let written = |shown: &str, now: &str| {
+        std::fs::write(&file, now).expect("fixture");
+        let host = file_host(
+            &workspace,
+            vec![
+                write_call("write", "notes.txt", "new"),
+                Script::text("done"),
+            ],
+        );
+        let mut history = rune_agent::History::new();
+        history.push_user("replace the notes");
+        history.push_assistant(vec![ContentPart::ToolCall {
+            id: rune_core::id::ToolCallId::new("shown").expect("id"),
+            name: "shell".to_owned(),
+            arguments: "{}".to_owned(),
+        }]);
+        history.push_tool_results(vec![ContentPart::ToolResult {
+            id: rune_core::id::ToolCallId::new("shown").expect("id"),
+            name: "shell".to_owned(),
+            content: format!("$ cat notes.txt\n{shown}[exited with status 0]"),
+            is_error: false,
+        }]);
+        run_turn(&mut history, &host).expect("turn").calls[0].executed
+    };
+    let (part, _) = original.split_at(original.len().saturating_sub(19));
+    assert!(written(original, original));
+    assert!(!written(part, original), "a part of it");
+    assert!(!written(
+        original,
+        "somebody else wrote this in the meantime"
+    ));
+}
+
+#[test]
 fn an_unread_test_file_is_refused_every_time_until_it_is_read() {
     // Dogfood runs rewrote protected tests by sending the refused write again.
     let workspace = tempfile::tempdir().expect("workspace");
@@ -6806,12 +6839,12 @@ fn recorded_tool_parts(
         .iter()
         .flat_map(|turn| turn.parts.iter())
         .filter_map(|part| match part {
-            rune_net::message::ContentPart::ToolCall {
+            ContentPart::ToolCall {
                 id,
                 name,
                 arguments,
             } => Some(("call", id.to_string(), name.clone(), arguments.clone())),
-            rune_net::message::ContentPart::ToolResult {
+            ContentPart::ToolResult {
                 id, name, content, ..
             } => Some(("result", id.to_string(), name.clone(), content.clone())),
             _ => None,

@@ -362,6 +362,24 @@ impl History {
         self.file_views.get(path).copied()
     }
 
+    /// Whether a tool result in the conversation holds all of this text, line by
+    /// line, whatever the line endings.
+    pub(crate) fn has_shown(&self, text: &str) -> bool {
+        let text = text.trim_end();
+        if text.trim().is_empty() {
+            return false;
+        }
+        let plain = text.contains('\r').then(|| text.replace("\r\n", "\n"));
+        let wanted = plain.as_deref().unwrap_or(text);
+        self.turns
+            .iter()
+            .flat_map(|turn| &turn.parts)
+            .any(|part| match part {
+                ContentPart::ToolResult { content, .. } => holds_lines(content, wanted),
+                _ => false,
+            })
+    }
+
     /// Drops the record of a file, returning it.
     pub(crate) fn forget_view(&mut self, path: &camino::Utf8Path) -> Option<[u8; 32]> {
         self.file_views.remove(path)
@@ -1150,9 +1168,51 @@ pub fn invalid_history(err: &RuneError) -> RuneError {
     .with_hint("this is a defect; the session log records the exact sequence")
 }
 
+/// Shortest text that says something about a file: any output may hold a word.
+const TELLING: usize = 16;
+
+/// Whether `output` holds `wanted` as whole lines.
+fn holds_lines(output: &str, wanted: &str) -> bool {
+    if wanted.len() < TELLING {
+        return false;
+    }
+    let plain = output.contains('\r').then(|| output.replace("\r\n", "\n"));
+    let output = plain.as_deref().unwrap_or(output);
+    output.match_indices(wanted).any(|(at, _)| {
+        let end = at.saturating_add(wanted.len());
+        let before = output.get(..at).unwrap_or_default();
+        let after = output.get(end..).unwrap_or_default();
+        (before.is_empty() || before.ends_with('\n'))
+            && (after.is_empty() || after.starts_with('\n'))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_is_shown_only_by_all_of_its_lines() {
+        let file = "first line\nsecond line\nthird";
+        for (output, shown) in [
+            (
+                "$ cat a b\nfirst line\nsecond line\nthird\n[exited with status 0]\n",
+                true,
+            ),
+            ("first line\r\nsecond line\r\nthird\r\n", true),
+            ("first line\nsecond line\nthird", true),
+            ("first line\nsecond line\nthird line\n", false),
+            ("the first line\nsecond line\nthird\n", false),
+            ("second line\nthird\n", false),
+            (
+                "     1\tfirst line\n     2\tsecond line\n     3\tthird\n",
+                false,
+            ),
+        ] {
+            assert_eq!(holds_lines(output, file), shown, "{output:?}");
+        }
+        assert!(!holds_lines("a\nok\nb\n", "ok"), "too short to tell");
+    }
 
     #[test]
     fn the_journal_queue_applies_entries_at_their_position() {

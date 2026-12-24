@@ -412,6 +412,11 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Installing
 
+- A file that a command has just printed whole counts as read, so writing over it is not
+  refused and paid for twice. An edit that a model sends with its list broken off runs as the
+  one replacement it is, and one replacement that changes nothing does not stop the others. In
+  200 benchmark runs on a small model these three were 14% of the cost.
+- A model that is reminded of an existing test it changed keeps the tests it added.
 - The install scripts no longer replace another program called `rune`. They stop, change
   nothing and say how to go on: another folder with `--dir` or `RUNE_INSTALL_DIR`, or
   `--force` (`RUNE_INSTALL_FORCE=1` in PowerShell). One elsewhere on `PATH` is named.
