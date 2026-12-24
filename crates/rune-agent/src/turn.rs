@@ -1308,8 +1308,9 @@ fn tests_changed_note(paths: &[String]) -> String {
     }
     format!(
         "<harness_check>You changed lines of existing tests: {}. Unless the task asked you to \
-         change those tests, put them back as they were and change the code so the tests pass \
-         as written. If it did ask, or they are as they were, say so in one sentence.{}",
+         change them, put those lines back as they were, keep any tests you added, and change \
+         the code so the tests pass as written. If it did ask, or they are as they were, say so \
+         in one sentence.{}",
         named.join(", "),
         after_an_answer!()
     )
