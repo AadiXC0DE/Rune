@@ -463,13 +463,19 @@ fn rejected_authorization_consumes_callback_without_contacting_token_endpoint() 
 fn a_callback_of_another_authorization_server_never_exchanges_its_code() {
     let issuer = encode("https://auth.example.com");
     for (announced, named, accepted) in [
-        (false, Some("https://other.example.com".to_owned()), false),
+        (json!(null), None, true),
+        (json!("true"), None, true),
+        (
+            json!(false),
+            Some("https://other.example.com".to_owned()),
+            false,
+        ),
         // Compared as it is written, not as an address.
-        (false, Some(format!("{issuer}%2F")), false),
-        (true, None, false),
-        (true, Some(issuer.clone()), true),
-        (false, Some(issuer), true),
-        (false, None, true),
+        (json!(false), Some(format!("{issuer}%2F")), false),
+        (json!(true), None, false),
+        (json!(true), Some(issuer.clone()), true),
+        (json!(false), Some(issuer), true),
+        (json!(false), None, true),
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").expect("token listener");
         let metadata = metadata_with(

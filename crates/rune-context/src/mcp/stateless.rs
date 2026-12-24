@@ -96,6 +96,14 @@ pub(super) fn sign(refusal: &RpcError) -> Sign {
     }
 }
 
+/// Whether the refusal of a handshake is about the server and not about the
+/// request: every error but those for a request that cannot be read or served.
+pub(super) fn is_about_itself(refusal: &RpcError) -> bool {
+    const REQUEST: std::ops::RangeInclusive<i64> = -32602..=-32600;
+    !REQUEST.contains(&refusal.code)
+        && !(UNSUPPORTED_REVISION..=HEADER_MISMATCH).contains(&refusal.code)
+}
+
 /// Whether what a server says of itself includes this revision.
 pub(super) fn is_spoken(discovered: &Value) -> bool {
     discovered

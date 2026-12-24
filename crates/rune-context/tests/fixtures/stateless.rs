@@ -180,6 +180,10 @@ impl Script {
         let method = request["method"].as_str().unwrap_or_default();
         if method == "initialize" {
             let asked = request["params"]["protocolVersion"].as_str();
+            if kind == "old-unset" {
+                refuse(-32000, "GITHUB_TOKEN is not set");
+                return true;
+            }
             if kind == "old-picky" && asked != Some("2025-03-26") {
                 refuse(-32602, "unsupported protocol version");
                 return true;
@@ -204,6 +208,7 @@ impl Script {
             "tools/list" => answer(json!({ "tools": [
                 { "name": "plain", "inputSchema": { "type": "object" } }
             ] })),
+            "tools/call" if kind == "old-numbers" => refuse(-32022, "charged, then failed"),
             "tools/call" => answer(json!({
                 "content": [{ "type": "text", "text": "an old result" }]
             })),

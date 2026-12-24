@@ -272,7 +272,7 @@ impl ProtectedResourceMetadata {
             authorization_endpoint: raw.authorization_endpoint,
             token_endpoint: raw.token_endpoint,
             registration_endpoint: raw.registration_endpoint,
-            names_itself: raw.authorization_response_iss_parameter_supported,
+            names_itself: raw.authorization_response_iss_parameter_supported == Value::Bool(true),
         })
     }
 }
@@ -284,7 +284,8 @@ struct RawAuthorizationMetadata {
     token_endpoint: String,
     registration_endpoint: Option<String>,
     #[serde(default)]
-    authorization_response_iss_parameter_supported: bool,
+    // Read as it comes: a login is not refused for a field left empty.
+    authorization_response_iss_parameter_supported: Value,
 }
 
 /// Authorization endpoints exposed only after the entire response passes preflight.

@@ -513,6 +513,33 @@ fn a_server_out_of_reach_stays_remembered() {
 }
 
 #[test]
+fn an_error_of_an_older_server_s_own_never_runs_a_tool_twice() {
+    for server in Server::both("old-numbers") {
+        let client = server.client();
+        let (outcome, _) = run_until(&client, "plain", &json!({}), &|| false);
+        let said = match outcome {
+            Ok(output) => output.text,
+            Err(error) => error.to_string(),
+        };
+        assert!(said.contains("charged, then failed"), "{said}");
+        assert_eq!(server.received("tools/call").len(), 1);
+    }
+}
+
+#[test]
+fn a_server_that_says_why_it_cannot_start_is_asked_nothing_more() {
+    for server in Server::both("old-unset") {
+        let (_, report) = server.connect();
+        assert_eq!(report.failed.len(), 1, "{report:?}");
+        assert!(server.received("server/discover").is_empty());
+        if server.is_local() {
+            let error = &report.failed[0].error;
+            assert!(error.message().contains("GITHUB_TOKEN"), "{error}");
+        }
+    }
+}
+
+#[test]
 fn a_server_that_answers_wrongly_or_not_at_all_ends_with_its_own_refusal() {
     for (kind, message) in [
         // It refuses the handshake, and is silent on the one question more.

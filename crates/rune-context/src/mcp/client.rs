@@ -1834,7 +1834,7 @@ impl ServerEntry {
             patience.limit = remaining(deadline);
         };
         if let Err(error) = &result {
-            self.unsent = session.unsent();
+            self.unsent = session.unsent() || was_replaced(session);
             if self.unsent
                 || matches!(
                     error.code(),
@@ -1914,7 +1914,11 @@ fn agree(session: &mut Session, startup: Duration) -> Result<(String, Value)> {
             return Ok(without());
         }
         let last = !refuses_revision(&error);
-        if last && !session.refused(&error) {
+        // A refusal with a reason of its own, such as a missing setting, says
+        // nothing about the handshake.
+        let own_reason =
+            sign == Sign::None && session.refusal().is_some_and(stateless::is_about_itself);
+        if last && (own_reason || !session.refused(&error)) {
             return Err(error);
         }
         if last || sign == Sign::Likely {
@@ -1966,6 +1970,16 @@ fn discover(
         Err(_) if session.is_local() && session.refusal().is_none() => Err(refusal),
         _ => Ok(Some(refusal)),
     }
+}
+
+/// Whether a server that agreed on a revision with a handshake has given way to one
+/// that takes none, and so refused a call unread. After a handshake the numbers of
+/// such a refusal are the server's own, for whatever went wrong while it ran the
+/// tool, so it is asked and not guessed.
+fn was_replaced(session: &mut Session) -> bool {
+    !session.is_stateless()
+        && session.refusal().is_some_and(stateless::turned_away)
+        && discover(session, DISCOVERY, unsupported_revisions()).is_ok_and(|left| left.is_none())
 }
 
 /// The error used when no revision on the ladder was accepted.
@@ -3278,7 +3292,7 @@ impl HttpSession {
 
     /// Notes what the server refused a request with, and returns it as an error.
     fn note_refusal(&mut self, refusal: RpcError) -> RuneError {
-        self.unsent |= stateless::turned_away(&refusal);
+        self.unsent |= self.stateless && stateless::turned_away(&refusal);
         let error = refusal.to_rune();
         self.refusal = Some(refusal);
         error
