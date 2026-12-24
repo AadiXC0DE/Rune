@@ -122,7 +122,12 @@ impl SessionHost {
             running_hints: {
                 let mut hints = Vec::new();
                 if retry_waiting {
-                    hints.push("esc cancels");
+                    let limit = provider_retry.is_some_and(|retry| retry.kind == footer::LIMIT);
+                    hints.push(if limit {
+                        "esc stops waiting"
+                    } else {
+                        "esc cancels"
+                    });
                 }
                 hints.push("tab queue");
                 if agents > 0 {

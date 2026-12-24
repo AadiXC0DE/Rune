@@ -298,6 +298,7 @@ impl Host for TestHost {
         check_spending,
         step_cost,
         other_providers,
+        limit_wait,
         provider_head_timeout_ms,
         conversation
     );

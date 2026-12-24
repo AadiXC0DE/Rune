@@ -36,6 +36,7 @@ use crate::auto_review::{AutoReview, OpenCall, Verdict, held_reason};
 use crate::output_schema::OutputSchema;
 use crate::parts::{self, Parts, Place};
 use crate::proof::{VerificationFacts, workspace_relative};
+use crate::when;
 
 /// Exit code for a successful run.
 pub const EXIT_OK: u8 = 0;
@@ -138,6 +139,8 @@ pub struct Options {
     pub max_steps: Option<u64>,
     /// Wall-clock limit for the whole run.
     pub timeout: Option<std::time::Duration>,
+    /// How long the run may wait in all for limits to reset.
+    pub wait_for_limit: Option<std::time::Duration>,
     /// Spending limit from `--max-cost`, in cents.
     pub max_cost_cents: Option<u64>,
     /// Id to save the run under, chosen before the run so the JSONL `start`
@@ -460,6 +463,12 @@ enum JsonlEvent<'a> {
         elapsed_ms: u64,
         bytes: usize,
         preview: &'a str,
+        ts: String,
+    },
+    LimitWait {
+        step: u32,
+        wait_ms: u64,
+        until: String,
         ts: String,
     },
     Retry {
@@ -813,6 +822,9 @@ pub struct JsonResult {
     pub session_id: String,
     /// Model steps taken.
     pub steps: u32,
+    /// How long the run waited for limits to reset. Absent when it did not.
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub limit_wait_ms: u64,
     /// Token counts. A count the provider did not report is absent.
     pub usage: UsageReport,
     /// The part of `usage` each helper accounts for, by name. Absent when none ran.
@@ -1084,6 +1096,7 @@ impl JsonResult {
             resolved_provider: None,
             session_id: String::new(),
             steps: 0,
+            limit_wait_ms: 0,
             usage: UsageReport::default(),
             helper_usage: std::collections::BTreeMap::new(),
             subagent_usage: Vec::new(),
@@ -1336,6 +1349,10 @@ struct AskHost<'a> {
     checkpoint_waited: std::sync::atomic::AtomicBool,
     /// The first failure to write the session, which stops the run.
     log_error: std::sync::Mutex<Option<RuneError>>,
+    /// How long the run waits for a limit to reset.
+    limit: rune_agent::limit::LimitWait,
+    /// Whether the run was stopped while it waited for one.
+    limit_cut: std::sync::atomic::AtomicBool,
     /// When `--timeout` ends the run, so a retry never waits past it.
     deadline: Option<std::time::Instant>,
     /// The objective in the instructions.
@@ -2010,6 +2027,10 @@ impl Host for AskHost<'_> {
         *count = count.saturating_add(1);
     }
 
+    fn limit_wait(&self) -> Option<&rune_agent::limit::LimitWait> {
+        Some(&self.limit)
+    }
+
     fn other_providers(&self) -> Vec<String> {
         let others = crate::connections::elsewhere(self.settings, self.paths);
         others.into_iter().map(|other| other.provider).collect()
@@ -2170,6 +2191,7 @@ impl Host for AskHost<'_> {
                 )
             );
         }
+        self.follow_limit(&event);
         if let Event::ToolFinished { call, elapsed, .. } = &event {
             lock(&self.durations)
                 .entry(call.id.clone())
@@ -2245,6 +2267,17 @@ impl Host for AskHost<'_> {
                     },
                 )
             }
+            Event::LimitWait { until, .. } => write_jsonl(
+                out,
+                &JsonlEvent::LimitWait {
+                    step,
+                    wait_ms: until.duration_since(when::now()).map_or(0, |wait| {
+                        u64::try_from(wait.as_millis()).unwrap_or(u64::MAX)
+                    }),
+                    until: rfc3339(*until),
+                    ts: jsonl_timestamp(),
+                },
+            ),
             Event::ProviderRetry {
                 step,
                 next_attempt,
@@ -2448,6 +2481,38 @@ impl Host for AskHost<'_> {
             .deadline
             .map(|deadline| deadline.saturating_duration_since(std::time::Instant::now()));
         RetryPolicy::headless(max_attempts, remaining)
+    }
+}
+
+impl AskHost<'_> {
+    /// Says that the run waits for a limit, and that it goes on. A run that says
+    /// nothing for hours looks hung.
+    fn follow_limit(&self, event: &Event) {
+        let begins = match event {
+            Event::LimitWait { until, .. } => Some(*until),
+            Event::LimitWaitEnded { .. } => None,
+            _ => return,
+        };
+        // Several subagents can wait at the same time.
+        let others = self.limit.until();
+        let until = begins.max(others);
+        if let Some(log) = &self.log {
+            lock(&log.store)
+                .activity()
+                .waits_until(until.map(when::millis));
+        }
+        if let Some(until) = begins {
+            if !self.jsonl && others.is_none() {
+                eprintln!(
+                    "rune: the limit of the provider is reached; waiting until {} ({}), then the run goes on",
+                    when::clock(until),
+                    when::left_until(until)
+                );
+            }
+        } else if self.cancellation.is_cancelled() {
+            self.limit_cut
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 }
 
@@ -2780,6 +2845,9 @@ pub fn run(
         };
         Some(std::sync::Arc::new(log))
     };
+    let deadline = options
+        .timeout
+        .and_then(|limit| std::time::Instant::now().checked_add(limit));
     let host = AskHost {
         enforced_schema: options
             .output_schema
@@ -2853,9 +2921,13 @@ pub fn run(
         checkpoint_waited: std::sync::atomic::AtomicBool::new(false),
         log,
         log_error: std::sync::Mutex::new(None),
-        deadline: options
-            .timeout
-            .and_then(|limit| std::time::Instant::now().checked_add(limit)),
+        limit: rune_agent::limit::LimitWait::new(
+            options.wait_for_limit.unwrap_or_default(),
+            deadline,
+            when::now,
+        ),
+        limit_cut: std::sync::atomic::AtomicBool::new(false),
+        deadline,
     };
     if let Some(log) = &host.log
         && let Some(notice) = crate::session::attach_results(&mut history, paths, &log.id)
@@ -2991,7 +3063,11 @@ pub fn run(
         (_, outcome) => outcome,
     };
     let saved = host.log.as_ref().map(|log| &log.id);
-    let outcome = crate::limit_reached::explain(outcome, settings, paths, saved);
+    let waits = crate::limit_reached::Waits {
+        limit: &host.limit,
+        allowed: options.wait_for_limit,
+    };
+    let outcome = crate::limit_reached::explain(outcome, settings, paths, saved, &waits);
     host.absorb_helper_usage();
     // Before anything below can return: a run that fails has spent all the same.
     host.record_main_usage();
@@ -3077,8 +3153,14 @@ pub fn run(
         .collect();
     let session_id = match &host.log {
         Some(log) => {
-            log.finish(error.as_ref().or(missed.as_ref()))
-                .map_err(failed)?;
+            // A signal that came while the run waited stopped nothing that was
+            // under way, so the turn stays one that can be continued.
+            if signal.is_some() && host.limit_cut.load(std::sync::atomic::Ordering::Relaxed) {
+                lock(&log.store).sync().map_err(failed)?;
+            } else {
+                log.finish(error.as_ref().or(missed.as_ref()))
+                    .map_err(failed)?;
+            }
             if let Some(checkpoints) = host.checkpoints() {
                 checkpoints.turn_finished(turn_number);
             }
@@ -3111,6 +3193,7 @@ pub fn run(
         resolved_provider: None,
         session_id,
         steps: outcome.steps,
+        limit_wait_ms: u64::try_from(host.limit.waited().as_millis()).unwrap_or(u64::MAX),
         usage: UsageReport::from(&usage),
         helper_usage: helpers.report(),
         subagent_usage: lock(&host.children)
@@ -3922,6 +4005,7 @@ mod tests {
             resolved_provider: None,
             session_id: String::new(),
             steps: 1,
+            limit_wait_ms: 0,
             usage: UsageReport::default(),
             helper_usage: std::collections::BTreeMap::new(),
             subagent_usage: Vec::new(),

@@ -721,6 +721,7 @@ fn send_over(
         header("content-type").unwrap_or_else(|| "application/octet-stream".to_owned());
     let retry_after = header("retry-after");
     let retry_after_ms = header("retry-after-ms");
+    let date = header("date");
     let should_retry = header("x-should-retry");
     let location = header("location");
     Ok(FetchResponse {
@@ -728,6 +729,7 @@ fn send_over(
         content_type,
         retry_after,
         retry_after_ms,
+        date,
         should_retry,
         location,
         body: Box::new(response.into_body().into_reader()),
@@ -909,6 +911,11 @@ pub fn stream_completion_encoded(
     refuse_redirect(response.status)?;
 
     if response.status >= 400 {
+        let now = response
+            .date
+            .as_deref()
+            .and_then(crate::error::parse_date)
+            .unwrap_or_else(now_timestamp);
         // The finer `retry-after-ms` wins when both are sent.
         let retry_after = response
             .retry_after_ms
@@ -918,7 +925,7 @@ pub fn stream_completion_encoded(
                 response
                     .retry_after
                     .as_deref()
-                    .and_then(|raw| crate::error::parse_retry_after(raw, now_timestamp()))
+                    .and_then(|raw| crate::error::parse_retry_after(raw, now))
             });
         let should_retry = response
             .should_retry
@@ -938,7 +945,7 @@ pub fn stream_completion_encoded(
                 FailureKind::RateLimited | FailureKind::QuotaExceeded | FailureKind::PlanInactive
             );
             let body = limited.then(|| serde_json::from_str(&text).ok())??;
-            crate::error::reset_in(&body, now_timestamp())
+            crate::error::reset_in(&body, now)
         });
         if error.hint().is_none() {
             error = error.with_hint(format!(
@@ -2218,6 +2225,7 @@ mod tests {
                 content_type: "text/event-stream".to_owned(),
                 retry_after: None,
                 retry_after_ms: None,
+                date: None,
                 should_retry: None,
                 location: None,
                 body: PacedBody::body(vec![
@@ -2886,6 +2894,7 @@ mod tests {
                 content_type: "application/json".to_owned(),
                 retry_after: self.retry_after.map(str::to_owned),
                 retry_after_ms: None,
+                date: None,
                 should_retry: None,
                 location: None,
                 body: Box::new(std::io::Cursor::new(b"{}".to_vec())),

@@ -710,7 +710,11 @@ pub(super) enum Step {
     Retry(String),
     /// The provider refused: offer to send the same request to another model,
     /// one of another provider first when `elsewhere`.
-    AnotherModel { elsewhere: bool },
+    AnotherModel {
+        elsewhere: bool,
+        /// When the limit that was reached resets, if that is known.
+        resets: Option<std::time::SystemTime>,
+    },
     /// Connect a provider, then maybe send the failed message again.
     Connect(Option<String>),
     /// Go on with this model, named without the list.

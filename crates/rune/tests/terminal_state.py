@@ -24,6 +24,7 @@ LAST_QUERY = b"\x1b[c"
 ANSWER = b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\"
 ATTRIBUTES = b"\x1b[?62;22c"
 held = threading.Event()
+reset = threading.Event()
 
 
 def chunk(delta, finish=None):
@@ -58,6 +59,11 @@ class Provider(http.server.BaseHTTPRequestHandler):
         last = request["messages"][-1]
         text = last["content"] if last["role"] == "user" else ""
         body = chunk({"content": "ANSWERED"}) + chunk({}, "stop") + b"data: [DONE]\n\n"
+        if text.startswith("limit") and not reset.is_set():
+            self.answer(429, "application/json", json.dumps({"error": {
+                "type": "usage_limit_reached", "message": "USED UP", "resets_in_seconds": 7200,
+            }}).encode())
+            return
         if text.startswith("fail"):
             self.answer(400, "application/json", b'{"error": {"message": "NOT LIKE THIS"}}')
             return
@@ -245,6 +251,36 @@ with tempfile.TemporaryDirectory(prefix="rune-state-") as directory:
         assert session.ends() == 0
         session.says("state=clear")
         assert not log.exists(), "Herdr is told only where it announces itself"
+    elif SCENARIO == "limit":
+        clock = root / "clock"
+        environment["RUNE_DEBUG_CLOCK"] = str(clock)
+        environment["TZ"] = "UTC"
+        session = Session({**environment, **announced}, workspace)
+        session.open()
+        session.says("state=idle")
+        session.send("limit me")
+        session.says("state=working", "state=error")
+        session.wait_for(b"when the limit of chat_completions resets?")
+        os.write(session.master, b"y")
+        session.until(lambda: b":msg=" in session.seen, "the wait")
+        # Nobody has to do anything, so it is not blocked; the words say why it stands still.
+        _, waits = session.states()[session.looked:]
+        found = re.fullmatch(r"state=working:msg=([A-Za-z0-9+/=]+):app=rune", waits)
+        said = base64.b64decode(found[1]).decode()
+        time_of_day = re.fullmatch(r"waiting for a limit until ((?:\w+ \d+ \w+ )?\d\d:\d\d)", said)
+        assert time_of_day, said
+        title = f"waiting until {time_of_day[1]}\x1b\\".encode()
+        assert title in session.seen, bytes(session.seen[-2000:])
+        session.until(lambda: said in json.dumps(herdr_calls(log)), "Herdr is told")
+        session.looked = len(session.states())
+        # The computer slept past the time: only the wall clock moved.
+        reset.set()
+        clock.write_text("7300")
+        session.says("state=working", "state=done")
+        assert b"ANSWERED" in session.seen
+        os.write(session.master, b"\x04")
+        assert session.ends() == 0
+        session.says("state=clear")
     elif SCENARIO in ("signal", "crash"):
         if SCENARIO == "crash":
             environment["RUNE_DEBUG_PANIC_AFTER_FIRST_FRAME"] = "1"

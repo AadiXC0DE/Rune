@@ -122,6 +122,8 @@ impl Conversation<'_> {
             )
         };
         host.absorb_helper_usage();
+        // What was agreed held for this turn.
+        host.limit.withdraw();
         recorder
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -176,7 +178,9 @@ impl Conversation<'_> {
         sink: &mut LockedSink,
     ) -> Result<()> {
         let (host, recorder) = (self.host, self.recorder);
-        let notice = if stop == crate::continue_turn::StopPoint::Refused {
+        let notice = if let Some(until) = host.limit.agreed() {
+            Entry::notice(format!("going on at {}", crate::when::clock(until)))
+        } else if stop == crate::continue_turn::StopPoint::Refused {
             let model = host.model_name();
             Entry::notice(format!("sending the same message to {model}"))
         } else {
@@ -382,7 +386,12 @@ impl Conversation<'_> {
             .load(std::sync::atomic::Ordering::Relaxed)
             .min(self.history.len());
         let limited = rune_net::error::is_limit(&err);
-        let refused = limited || rune_net::error::is_refusal(&err);
+        let resets = host.limit.resets_at(&err);
+        // Stopping the wait for a limit leaves the request where it was too.
+        let stopped_waiting = host
+            .limit_wait_stopped
+            .swap(false, std::sync::atomic::Ordering::Relaxed);
+        let refused = limited || stopped_waiting || rune_net::error::is_refusal(&err);
         if refused {
             // What a refused request began to answer is no part of
             // the conversation, so the same request can go out again.
@@ -421,7 +430,15 @@ impl Conversation<'_> {
         };
         host.set_doing(doing);
         host.notify_turn_end(keys.reader.focus(), host.turn_elapsed(), how);
-        let lines = report_failed_turn(&err, host, ran.diagnostic.as_deref(), &self.provider_name);
+        let mut lines =
+            report_failed_turn(&err, host, ran.diagnostic.as_deref(), &self.provider_name);
+        if stopped_waiting {
+            let others = host.other_providers();
+            lines.extend(host.entry_rows(&[Entry::notice(go_on::limit_row(
+                &self.provider_name,
+                &others,
+            ))]));
+        }
         let recovery = if err.code() == ErrorCode::Cancelled {
             Recovery::None
         } else {
@@ -441,8 +458,8 @@ impl Conversation<'_> {
         close_turn(host, sink, keys.reader, &lines, None, &ran.unsent, true)?;
         if refused {
             *lock_value(&host.continue_offer) = Some(crate::continue_turn::StopPoint::Refused);
-            if elsewhere || !limited {
-                return Ok(Step::AnotherModel { elsewhere });
+            if elsewhere || resets.is_some() || !(limited || stopped_waiting) {
+                return Ok(Step::AnotherModel { elsewhere, resets });
             }
         }
         Ok(Step::Continue)

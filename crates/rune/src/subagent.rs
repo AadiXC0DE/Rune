@@ -1194,6 +1194,9 @@ impl Host for ChildHost<'_> {
             _ => self.parent.other_providers(),
         }
     }
+    fn limit_wait(&self) -> Option<&rune_agent::limit::LimitWait> {
+        self.parent.limit_wait()
+    }
     fn model(&self) -> String {
         self.model.clone()
     }
@@ -1388,6 +1391,13 @@ impl Host for ChildHost<'_> {
     // and the parent displays and records the returned tool result.
     fn emit(&self, event: Event) {
         self.record(&event);
+        // While a child waits for a limit, the run it belongs to does.
+        if matches!(
+            event,
+            Event::LimitWait { .. } | Event::LimitWaitEnded { .. }
+        ) {
+            self.parent.emit(event);
+        }
     }
     fn tool_activity(&self, name: &str) -> Option<Activity> {
         self.parent.tool_activity(name)
@@ -1571,6 +1581,7 @@ mod tests {
             check_spending,
             step_cost,
             other_providers,
+            limit_wait,
             pre_tool_outcome,
             post_tool_effect,
             retry_policy,

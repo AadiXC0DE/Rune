@@ -167,6 +167,11 @@ macro_rules! host_without {
             Vec::new()
         }
     };
+    (@ limit_wait) => {
+        fn limit_wait(&self) -> Option<&$crate::limit::LimitWait> {
+            None
+        }
+    };
     (@ pre_tool_outcome) => {
         fn pre_tool_outcome(&self, _call: &$crate::turn::PreparedCall) -> $crate::without::Result<$crate::turn::PreToolOutcome> {
             Ok($crate::turn::PreToolOutcome::Allow)

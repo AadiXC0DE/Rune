@@ -322,6 +322,7 @@ impl Host for Session {
         conversation,
         accepts_images,
         other_providers,
+        limit_wait,
         // Nothing outlives the page: no log, no usage record, no prices.
         journal,
         step_results,
@@ -541,6 +542,11 @@ fn encode(event: &Event) -> serde_json::Value {
         }),
         Event::ProviderRetryFinished { step } => {
             json!({ "kind": "provider_retry_finished", "step": step })
+        }
+        // Only for a host that waits for limits, which this one does not.
+        Event::LimitWait { step, .. } => json!({ "kind": "limit_wait", "step": step }),
+        Event::LimitWaitEnded { step, .. } => {
+            json!({ "kind": "limit_wait_ended", "step": step })
         }
         Event::Notice { text } => json!({ "kind": "notice", "text": text }),
         Event::PlanUpdated { update } => json!({ "kind": "plan_updated", "update": update }),

@@ -2797,7 +2797,7 @@ impl<W: Write + Send + 'static> turn::LateWork for TurnHost<W> {
 }
 
 impl<W: Write + Send + 'static> Host for TurnHost<W> {
-    rune_agent::host_without!(answer_note);
+    rune_agent::host_without!(answer_note, limit_wait);
 
     fn host_refused(&self, host: &str, arguments: &Value) -> HostAnswer {
         self.ask_about_host(host, arguments)
@@ -3257,6 +3257,8 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
             | Event::ToolRewritten { .. }
             | Event::ContextPruned { .. }
             | Event::ContextCompacted { .. }
+            | Event::LimitWait { .. }
+            | Event::LimitWaitEnded { .. }
             | Event::ProviderRetryFinished { .. } => {}
             Event::Notice { text } => self.tell(&text),
             // The answer goes on after a question the client does not see.

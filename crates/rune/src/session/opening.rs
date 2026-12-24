@@ -308,6 +308,8 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         events: Arc::new(Mutex::new(Vec::new())),
         goal_judge: std::sync::atomic::AtomicBool::new(false),
         provider_retry: Mutex::new(None),
+        limit: rune_agent::limit::LimitWait::new(std::time::Duration::ZERO, None, crate::when::now),
+        limit_wait_stopped: std::sync::atomic::AtomicBool::new(false),
         meter: Meter::new(
             initial_context,
             context_source,

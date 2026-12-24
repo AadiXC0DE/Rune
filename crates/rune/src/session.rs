@@ -238,6 +238,10 @@ struct SessionHost {
     events: Arc<Mutex<Vec<Event>>>,
     /// The pending or active retry, drawn only through the live footer.
     provider_retry: Mutex<Option<ProviderRetry>>,
+    /// The wait for a limit to reset, which only the user agrees to.
+    limit: rune_agent::limit::LimitWait,
+    /// Whether the user stopped such a wait, so that nothing came of the turn.
+    limit_wait_stopped: std::sync::atomic::AtomicBool,
     meter: Meter,
     /// Largest answer the current model produces, or zero when unknown.
     output_limit: std::sync::atomic::AtomicU64,
@@ -550,18 +554,18 @@ fn converse(live: Live) -> Result<Ended> {
                     host.setup.open(None);
                 }
                 Step::PickModel => {
-                    match model_picker::choose(&mut reader, &host, &out, &config, false)? {
+                    match model_picker::choose(&mut reader, &host, &out, &config, false, None)? {
                         // A message that waited for the model is a draft again.
                         model_picker::Picked::Nothing => host.setup.release(),
-                        model_picker::Picked::Here => {}
+                        model_picker::Picked::Here | model_picker::Picked::Wait => {}
                         model_picker::Picked::Add => host.setup.open_again(),
                         model_picker::Picked::Elsewhere(after) => {
                             moving = follow(&host, &mut sink, after)?;
                         }
                     }
                 }
-                Step::AnotherModel { elsewhere } => {
-                    let next = go_on::offer(&mut reader, &host, &out, &config, elsewhere)?;
+                Step::AnotherModel { elsewhere, resets } => {
+                    let next = go_on::offer(&mut reader, &host, &out, &config, elsewhere, resets)?;
                     if let Some(after) = next.after {
                         moving = follow(&host, &mut sink, after)?;
                     }
@@ -693,6 +697,14 @@ fn converse(live: Live) -> Result<Ended> {
                 }
                 Step::Tasks => {
                     flush_lines(&host, &mut sink, &task_list(&host))?;
+                }
+                Step::AnotherModel {
+                    resets: Some(until),
+                    ..
+                } => {
+                    if go_on::offer_by_line(&host, &mut *source, until) {
+                        retry_next = Some(String::new());
+                    }
                 }
                 // What helps was said with the failure.
                 Step::AnotherModel { .. } | Step::Continue => {}

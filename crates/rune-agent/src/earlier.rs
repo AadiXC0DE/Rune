@@ -122,6 +122,7 @@ impl Host for Reader<'_> {
         host_refused,
         check_spending,
         other_providers,
+        limit_wait,
         pre_tool_outcome,
         post_tool_effect,
         retry_policy,

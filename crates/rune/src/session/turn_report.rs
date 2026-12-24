@@ -12,6 +12,7 @@ use super::saved::event_entries;
 use super::screen::RowKind;
 use super::text::{format_elapsed, plural, styled};
 use super::{SessionHost, go_on};
+use crate::when;
 
 impl SessionHost {
     /// The row under a turn's summary that says what its result rests on.
@@ -523,6 +524,14 @@ pub(super) fn retry_row(
         .map_or(0, |left| left.as_millis().div_ceil(1000));
     let (attempt, max) = (retry.attempt, retry.max_attempts);
     match retry.kind {
+        footer::LIMIT => {
+            let until = retry.retry_at.unwrap_or(now);
+            format!(
+                "limit reached, going on at {} (in {})",
+                when::clock(until),
+                when::left_until(until)
+            )
+        }
         "rate_limited" | "quota_exceeded" => {
             format!("rate limited, retrying in {seconds}s (attempt {attempt} of {max})")
         }

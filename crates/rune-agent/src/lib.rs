@@ -8,6 +8,7 @@ pub mod compaction;
 pub mod earlier;
 pub mod history;
 pub mod ledger;
+pub mod limit;
 pub mod prune;
 pub mod repair;
 pub mod retry;

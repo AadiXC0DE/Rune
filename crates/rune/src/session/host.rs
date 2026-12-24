@@ -187,6 +187,10 @@ impl Host for SessionHost {
         self.permission_settings.experiments.test_guard
     }
 
+    fn limit_wait(&self) -> Option<&rune_agent::limit::LimitWait> {
+        Some(&self.limit)
+    }
+
     fn other_providers(&self) -> Vec<String> {
         let others = self
             .usage_paths
@@ -498,6 +502,8 @@ impl Host for SessionHost {
                 drop(slot);
                 self.request_frame();
             }
+            Event::LimitWait { until, .. } => self.limit_wait_begins(*until),
+            Event::LimitWaitEnded { waited, .. } => self.limit_wait_ended(*waited),
             Event::ProviderRetryFinished { .. }
             | Event::TurnStarted { .. }
             | Event::Finished { .. } => {

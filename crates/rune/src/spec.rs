@@ -230,6 +230,12 @@ const TIMEOUT: FlagSpec = option(
     "Stop the run after this many seconds and report what it did.",
 );
 
+const WAIT_FOR_LIMIT: FlagSpec = option(
+    "--wait-for-limit",
+    "duration",
+    "When a plan or usage limit is reached and the provider says when it resets, wait and go on then, for at most this long in all, such as 90m or 8h. Off by default.",
+);
+
 const MAX_COST: FlagSpec = option(
     "--max-cost",
     "usd",
@@ -272,6 +278,7 @@ const ANSWER_FLAGS: &[FlagSpec] = &[
     ),
     MAX_STEPS,
     TIMEOUT,
+    WAIT_FOR_LIMIT,
     MAX_COST,
     option(
         "--goal",
@@ -372,6 +379,7 @@ pub const RUN: &[CommandSpec] = &[
             OUTPUT_FILE,
             MAX_STEPS,
             TIMEOUT,
+            WAIT_FOR_LIMIT,
             MAX_COST,
         ],
         requirements: Requirements::FULL,

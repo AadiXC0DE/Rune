@@ -5,8 +5,10 @@
 //! its words, and so is Herdr when the session runs in one of its panes. None of
 //! them is given anything the user or the model wrote.
 
+use std::time::SystemTime;
+
 use super::{SessionHost, lock_value};
-use crate::herdr;
+use crate::{herdr, when};
 
 /// What a session is doing.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -19,6 +21,8 @@ pub(super) enum Doing {
     Approval,
     /// The model asked the user something.
     Question,
+    /// It waits until then for a limit to reset, and goes on by itself.
+    Limit(SystemTime),
     /// A turn finished.
     Done,
     /// A turn ended on an error.
@@ -27,30 +31,45 @@ pub(super) enum Doing {
 
 impl Doing {
     /// The keys of the report to the terminal.
-    const fn keys(self) -> &'static str {
+    fn keys(self) -> String {
         match self {
             Self::Idle => "state=idle",
             Self::Working => "state=working",
             Self::Approval => "state=blocked:kind=permission",
             Self::Question => "state=blocked:kind=question",
+            // Nobody has to do anything, which `blocked` would say.
+            Self::Limit(until) => {
+                let message = super::base64_encode(limit_message(until).as_bytes());
+                return format!("state=working:msg={message}");
+            }
             Self::Done => "state=done",
             Self::Failed => "state=error",
         }
+        .to_owned()
     }
+}
+
+fn limit_message(until: SystemTime) -> String {
+    format!("waiting for a limit until {}", when::clock(until))
 }
 
 impl SessionHost {
     /// Tells everyone who shows it that the session does this now.
     pub(super) fn set_doing(&self, doing: Doing) {
+        let waits;
         self.set_title_state(match doing {
             Doing::Idle | Doing::Done | Doing::Failed => "idle",
             Doing::Working => "working",
             Doing::Approval | Doing::Question => "waiting for you",
+            Doing::Limit(until) => {
+                waits = format!("waiting until {}", when::clock(until));
+                &waits
+            }
         });
         match doing {
             Doing::Idle => {}
             Doing::Working => self.set_progress(3),
-            Doing::Approval | Doing::Question => self.set_progress(4),
+            Doing::Approval | Doing::Question | Doing::Limit(_) => self.set_progress(4),
             Doing::Done => self.set_progress(0),
             Doing::Failed => self.set_progress(2),
         }
@@ -58,10 +77,17 @@ impl SessionHost {
         let (state, message) = match doing {
             Doing::Idle | Doing::Done | Doing::Failed => (herdr::State::Idle, None),
             Doing::Working => (herdr::State::Working, None),
-            Doing::Approval => (herdr::State::Blocked, Some("waiting for your approval")),
-            Doing::Question => (herdr::State::Blocked, Some("waiting for your answer")),
+            Doing::Limit(until) => (herdr::State::Working, Some(limit_message(until))),
+            Doing::Approval => (
+                herdr::State::Blocked,
+                Some("waiting for your approval".to_owned()),
+            ),
+            Doing::Question => (
+                herdr::State::Blocked,
+                Some("waiting for your answer".to_owned()),
+            ),
         };
-        herdr::report(state, message.map(str::to_owned), &self.session_id_name());
+        herdr::report(state, message, &self.session_id_name());
     }
 
     /// Sends a report with the next frame, when the terminal understands it and

@@ -55,6 +55,8 @@ pub enum State {
     Waiting,
     /// A turn is running.
     Working,
+    /// A turn waits until a limit of its provider resets and goes on by itself.
+    WaitingForLimit,
     /// The last turn ended on an error.
     Failed,
     /// The last turn was stopped, or its process ended in the middle of it.
@@ -70,7 +72,7 @@ impl State {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Waiting => "waiting",
+            Self::Waiting | Self::WaitingForLimit => "waiting",
             Self::Working => "working",
             Self::Failed => "failed",
             Self::Stopped => "stopped",
@@ -82,7 +84,7 @@ impl State {
     /// Whether a turn is under way.
     #[must_use]
     pub const fn is_live(self) -> bool {
-        matches!(self, Self::Waiting | Self::Working)
+        matches!(self, Self::Waiting | Self::Working | Self::WaitingForLimit)
     }
 }
 
@@ -109,6 +111,10 @@ pub(crate) struct Record {
     /// What it asks the user, or why it failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     note: Option<String>,
+    /// While it works: until when it waits for a limit to reset, in milliseconds
+    /// since the epoch. A version that does not know this calls it working.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    until_ms: Option<u64>,
     /// The way of running Rune it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     place: Option<String>,
@@ -127,6 +133,7 @@ impl Record {
             holder,
             doing: Some(Doing::Idle),
             note: None,
+            until_ms: None,
             place: PLACE.get().map(|place| (*place).to_owned()),
             changes: 0,
         }
@@ -234,11 +241,17 @@ struct Inner {
 impl Inner {
     /// Writes what is going on now, when it changed.
     fn publish(&mut self, doing: Doing, note: Option<String>) {
-        if self.record.doing == Some(doing) && self.record.note == note {
+        self.publish_until(doing, note, None);
+    }
+
+    fn publish_until(&mut self, doing: Doing, note: Option<String>, until_ms: Option<u64>) {
+        let record = &self.record;
+        if record.doing == Some(doing) && record.note == note && record.until_ms == until_ms {
             return;
         }
         self.record.doing = Some(doing);
         self.record.note = note;
+        self.record.until_ms = until_ms;
         self.record.changed_ms = now_millis();
         self.record.changes = self.record.changes.wrapping_add(1);
         if let (Some(file), Some(text)) = (&mut self.file, self.record.encode()) {
@@ -296,6 +309,12 @@ impl Activity {
             activity: self.clone(),
             number,
         }
+    }
+
+    /// Shows the turn as waiting for a limit to reset until this moment, in
+    /// milliseconds since the epoch, or as working again.
+    pub fn waits_until(&self, until_ms: Option<u64>) {
+        self.lock().publish_until(Doing::Working, None, until_ms);
     }
 
     /// Leaves word of a failure that ends the process, for when the log could
@@ -410,6 +429,7 @@ impl Glance {
         let record = self.record.as_ref().filter(|_| self.open)?;
         let state = match record.doing? {
             Doing::Waiting => State::Waiting,
+            Doing::Working if record.until_ms.is_some() => State::WaitingForLimit,
             Doing::Working => State::Working,
             Doing::Idle | Doing::Failed => return None,
         };
@@ -417,6 +437,7 @@ impl Glance {
             state,
             note: record.note.clone(),
             since_ms: Some(record.changed_ms),
+            until_ms: record.until_ms,
         })
     }
 
@@ -434,11 +455,13 @@ impl Glance {
                 state: State::Working,
                 note: None,
                 since_ms: ending.since_ms,
+                until_ms: None,
             },
             Some(record) if cut_off && record.is_last_word() => Status {
                 state: State::Failed,
                 note: record.note.clone(),
                 since_ms: Some(record.changed_ms),
+                until_ms: None,
             },
             _ => ending,
         }
@@ -476,6 +499,8 @@ pub struct Status {
     pub note: Option<String>,
     /// When it came to this, in milliseconds since the epoch.
     pub since_ms: Option<u64>,
+    /// When it goes on, when it waits for a limit.
+    pub until_ms: Option<u64>,
 }
 
 /// How the last turn in a log ended.
@@ -513,12 +538,14 @@ fn ending(events: &[EventFrame]) -> Status {
             state,
             note,
             since_ms: events.last().map(|last| last.timestamp_ms),
+            until_ms: None,
         };
     }
     Status {
         state: State::New,
         note: None,
         since_ms: events.last().map(|last| last.timestamp_ms),
+        until_ms: None,
     }
 }
 

@@ -223,6 +223,10 @@ pub struct FooterState {
     pub agents: usize,
 }
 
+/// The kind of a [`ProviderRetry`] that waits for a limit to reset. It counts no
+/// attempts.
+pub const LIMIT: &str = "limit";
+
 /// The provider attempt shown in the renderer-owned status row.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ProviderRetry {
@@ -537,6 +541,11 @@ fn field_text(
 /// Puts the attempt and pending delay first so they survive width clipping.
 fn retry_field(retry: ProviderRetry, theme: &Theme, depth: ColorDepth) -> String {
     let mut field = paint(theme, Slot::Accent, depth, flag::BOLD);
+    if retry.kind == LIMIT {
+        field.push_str("waiting for the limit");
+        field.push_str(&reset(theme));
+        return field;
+    }
     let _ = write!(
         field,
         "provider retry {}/{}",

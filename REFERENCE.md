@@ -874,13 +874,13 @@ a size, and then for all of it. Where the catalog lists such prices, each reques
 priced by its own size: a turn of several short requests is never charged as a long
 one. A price you declare holds for prompts of every size.
 
-`rune ask --timeout SECONDS` and `rune ask --max-cost USD` bound a run. Reaching
-either stops it with the steps, usage and answer so far, and an error naming the
-limit; `--max-cost` checks the spend before each request, so the request that
-crosses the limit is the last. It needs prices, or a gateway that reports what it
-charged: when no price is known on this machine it downloads the catalog first, and
-fails before the first request if that does not have the model either. It is refused
-for `chatgpt`, whose requests have no price.
+`rune ask --timeout SECONDS` and `rune ask --max-cost USD` bound a run. Reaching either
+stops it with the steps, usage and answer so far, and an error naming the limit; what
+`--wait-for-limit` waits counts towards `--timeout`. `--max-cost` checks the spend
+before each request, so the request that crosses the limit is the last. It needs prices,
+or a gateway that reports what it charged: when no price is known on this machine it
+downloads the catalog first, and fails before the first request if that does not have
+the model either. It is refused for `chatgpt`, whose requests have no price.
 
 ### Providers
 
@@ -1675,6 +1675,7 @@ the table says otherwise:
 | `notes`, `counters`, `stall_notes` | what the harness did |
 | `context` | with `--context-report`: the last request's estimated tokens by part |
 | `goal` | with `--judge`: `met`, `not_met`, `blocked` when it cannot be reached, or `unknown` when it could not be checked |
+| `limit_wait_ms` | how long the run waited for limits to reset, with `--wait-for-limit` |
 | `judge` | with `--judge`: its requests, last verdict, reason and tokens |
 | `error`, `error_code`, `error_detail` | what went wrong |
 
@@ -1711,6 +1712,7 @@ not report is `null`.
 | `tool_call` | `step`, `id`, `name`, `arguments` (parsed JSON, or the raw string), `ts` |
 | `tool_result` | `step`, `id`, `ok`, `executed` (false for a refused or repeated call), `elapsed_ms`, `bytes`, `preview` (first 2 KiB), `ts` |
 | `retry` | `step`, `attempt`, `wait_ms`, `retry_at` (when the next attempt is sent), `kind` (such as `rate_limited`), `ts` |
+| `limit_wait` | `step`, `wait_ms`, `until` (when the run goes on), `ts`: the run waits for a limit to reset, as `--wait-for-limit` allows |
 | `notice` | `text`: a line about the run, such as a feature the provider refused |
 | `context_pruned` | `results` (old tool results replaced by receipts), `tokens_freed` (estimated) |
 | `compaction` | `before_tokens`, `after_tokens`, `ts` |
@@ -1745,6 +1747,7 @@ of every folder with the folder named:
 |---|---|
 | `waiting` | it asked you something; the line below says what |
 | `working` | a turn is running |
+| `waiting` | a turn waits for a limit to reset and goes on by itself; the line below says until when, and `--json` calls it `waiting_for_limit` |
 | `failed` | the last turn ended on an error; the line below says which |
 | `stopped` | the last turn was cancelled, or Rune was closed in the middle of it |
 | `done` | the last turn finished |
@@ -1765,10 +1768,11 @@ list of panes can name the one that waits for you:
   that off;
 - a terminal that knows the Program Status Protocol, OSC 7501 (kitty from 0.50, iTerm2,
   tmux from 3.9 and Rex when this was written), is told idle, working, waiting for an
-  approval or for an answer, done, or failed. Rune asks when a session starts and tells
-  only a terminal that answers, which works over SSH as well. tmux answers for itself and
-  passes the state of the active pane on. No terminal on Windows is known to take part,
-  so none is asked there;
+  approval or for an answer, done, or failed. While a turn waits for a limit it is told
+  working, with the time it goes on, since nobody has to do anything. Rune asks when a
+  session starts and tells only a terminal that answers, which works over SSH as well.
+  tmux answers for itself and passes the state of the active pane on. No terminal on
+  Windows is known to take part, so none is asked there;
 - Windows Terminal, ConEmu, Ghostty, VS Code and iTerm2 get their progress sign, OSC 9;4:
   running, paused while you are needed, and red after a failure;
 - in a pane of Herdr, which names itself with `HERDR_ENV`, Rune calls the program in
@@ -1782,7 +1786,8 @@ or the shell has the terminal. Nothing is sent into a pipe, by `rune ask`, or wi
 `--accessible`. `terminal_status = false` turns all but the title off, and `rune doctor`
 says what is used here and why.
 
-`--json` gives each session `state`, `asks` or `reason`, `since`, `open_in`
+`--json` gives each session `state`, `asks` or `reason`, `since`, `until` (when a wait
+for a limit ends), `open_in`
 (`terminal`, `ask`, `review` or `editor`, null when nothing has it open), `pid`,
 `folder`, `turns`, `events`, `updated_at` and `title`.
 
@@ -2143,8 +2148,29 @@ does not help. The session says so, with the time the limit resets if the provid
 one. With another provider connected it opens the model list on that one's models, and
 after you pick one it asks whether to send the same request there; the conversation goes
 along. Enter on an empty prompt tries the provider in use again. A rate limit that
-passes soon is waited out as before; one of more than 15 minutes counts as such a limit
-when there is another provider to go to. `rune ask` has nobody to ask, so it fails and
+passes soon is waited out as before; one of more than 15 minutes counts as such a limit,
+in an editor only when there is another provider to go to.
+
+When the provider said when the limit resets, waiting for it is a choice as well: the row
+`go on at 06:34` above the models, or a question when no other provider is connected, with
+the day when that is not today. Rune then waits, with the time left above the prompt, and
+sends the same request again; nothing that ran before is run again. You can go on typing,
+Enter sends a correction along when the turn goes on, and Escape stops waiting. The time
+is rounded up to the minute. A computer that sleeps past it goes on when it wakes. If the
+limit is still in force then, Rune asks again after 1, 2, 4, 8 and 15 minutes and then
+gives up; another limit later is asked about anew. If Rune ends while it waits, resuming
+the session offers to continue the turn. Without a time from the provider nothing is
+offered: a ChatGPT plan, for one, does not give one that may be relied on.
+
+`rune ask --wait-for-limit <duration>`, such as `90m` or `8h`, does the same with nobody
+there, also with `--background`, and so does `rune review`. It is off by default. The
+duration is for all limits of the run together, and a wait that would not fit in what is
+left of it, or of `--timeout`, is not begun: the run fails at once and says until when it
+would have been. `rune sessions` shows such a run as `waiting until 06:34`,
+`limit_wait_ms` in the `--json` result says how long it waited, and `--continue-turn`
+goes on with one that was ended meanwhile.
+
+Without that flag `rune ask` has nobody to ask, so it fails and
 its hint has the command that goes on elsewhere, such as
 `rune ask --resume <id> --provider <name> --model <id> "go on"`. An editor session says
 the same in the conversation; choose the model in the editor's list. In JSON the

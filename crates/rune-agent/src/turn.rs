@@ -36,6 +36,7 @@ use rune_tools::hosts::HostAnswer;
 use rune_tools::{Registry, Tool};
 
 use crate::history::History;
+use crate::limit::LimitWait;
 use crate::repair::{self, Resolved};
 use crate::retry::{self, Decision, RetryPolicy, RetryState};
 use crate::steering::{Boundary, Cancellation, SteeringQueue};
@@ -231,6 +232,21 @@ pub enum Event {
     ProviderRetryFinished {
         /// Step index, starting at one.
         step: u32,
+    },
+    /// A plan or usage limit is reached, and the request waits until it resets
+    /// before it is sent again.
+    LimitWait {
+        /// Step index, starting at one.
+        step: u32,
+        /// When it goes on.
+        until: std::time::SystemTime,
+    },
+    /// That wait is over, because the time came or the turn was stopped.
+    LimitWaitEnded {
+        /// Step index, starting at one.
+        step: u32,
+        /// How long it was.
+        waited: Duration,
     },
     /// A step's request failed and is being sent again.
     ///
@@ -615,6 +631,11 @@ pub trait Host {
     /// limit of the one in use lasts longer than a turn waits at once and there
     /// is another, the turn ends and says so instead of waiting it out.
     fn other_providers(&self) -> Vec<String>;
+
+    /// How long this host waits for a limit to reset. A host that can wait for one
+    /// is told of a rate limit that lasts, as of one of the plan. None waits for
+    /// no such limit.
+    fn limit_wait(&self) -> Option<&LimitWait>;
 
     /// Work that calls leave running after they were answered, for a host whose
     /// tools do so.
@@ -2595,12 +2616,18 @@ fn stream_with_retry(
     // Resends after compacting for an overflow, which do not use up the
     // provider attempts: the request changed, it did not fail transiently.
     let mut overflow_compactions = 0_usize;
+    // Waits for a limit to reset, which do not use up the attempts either.
+    let mut limit_waits = 0_usize;
+    if let Some(until) = host.limit_wait().and_then(LimitWait::take_agreed) {
+        wait_for_limit(host, step, until, cancellation)?;
+        limit_waits = 1;
+    }
 
     loop {
         cancellation.check()?;
 
         check_objective_budget(host)?;
-        if attempt > 0 && !quiet {
+        if (attempt > 0 || limit_waits > 0) && !quiet {
             host.emit(Event::StepRestarted { step });
             // Include corrections from the failed stream or retry delay before
             // constructing the plan and preparing its context.
@@ -2612,7 +2639,15 @@ fn stream_with_retry(
         if last_step {
             plan.tool_choice = ToolChoice::None;
         }
-        host.prepare_request(history, &mut plan, client)?;
+        // A summary made for the request can reach the limit as well.
+        if let Err(err) = host.prepare_request(history, &mut plan, client) {
+            let Some(until) = until_reset(host, &err, limit_waits) else {
+                return Err(err);
+            };
+            wait_for_limit(host, step, until, cancellation)?;
+            limit_waits = limit_waits.saturating_add(1);
+            continue;
+        }
         let encoded = host.take_encoded_request();
         cancellation.check()?;
         // Added after preparation, which can rebuild the messages.
@@ -2755,42 +2790,79 @@ fn stream_with_retry(
                     }
                     return Err(err.to_rune_error().with_hint(OVERFLOW_HINT));
                 }
-                let delay = match retry_policy.decide(&mut retry_state, &err) {
+                let ended = match retry_policy.decide(&mut retry_state, &err) {
                     Decision::Wait(delay)
-                        if retry::outlasts(&err, delay) && !host.other_providers().is_empty() =>
+                        if retry::outlasts(&err, delay)
+                            && (host.limit_wait().is_some()
+                                || !host.other_providers().is_empty()) =>
                     {
-                        return Err(rune_net::error::as_limit(err.to_rune_error()));
+                        rune_net::error::as_limit(err.to_rune_error())
                     }
-                    Decision::Wait(delay) => delay,
-                    Decision::Stop => return Err(err.to_rune_error()),
+                    Decision::Wait(delay) => {
+                        check_objective_budget(host)?;
+                        let now = std::time::SystemTime::now();
+                        host.emit(Event::ProviderRetry {
+                            step,
+                            next_attempt: attempt.saturating_add(1),
+                            max_attempts,
+                            delay,
+                            retry_at: now.checked_add(delay).unwrap_or(now),
+                            kind: err.retry_name(),
+                        });
+                        retry::wait(delay, cancellation)?;
+                        continue;
+                    }
+                    Decision::Stop => err.to_rune_error(),
                     Decision::TooLong(requested) => {
                         let seconds = requested.as_millis().div_ceil(1000);
                         let hint = format!(
                             "the provider asked to wait {seconds} s, longer than this run allows"
                         );
                         let failed = err.to_rune_error();
-                        return Err(if retry::outlasts(&err, retry::LASTING) {
+                        if retry::outlasts(&err, retry::LASTING) {
                             rune_net::error::as_limit(failed)
                         } else {
                             failed
                         }
-                        .with_hint(hint));
+                        .with_hint(hint)
                     }
                 };
-                check_objective_budget(host)?;
-                let now = std::time::SystemTime::now();
-                host.emit(Event::ProviderRetry {
-                    step,
-                    next_attempt: attempt.saturating_add(1),
-                    max_attempts,
-                    delay,
-                    retry_at: now.checked_add(delay).unwrap_or(now),
-                    kind: err.retry_name(),
-                });
-                retry::wait(delay, cancellation)?;
+                let Some(until) = until_reset(host, &ended, limit_waits) else {
+                    return Err(ended);
+                };
+                wait_for_limit(host, step, until, cancellation)?;
+                limit_waits = limit_waits.saturating_add(1);
+                retry_state = RetryState::default();
             }
         }
     }
+}
+
+/// Until when the host waits after `error`, when it is a limit it waits for.
+/// `waits` counts the waits the request already had.
+fn until_reset(host: &dyn Host, error: &RuneError, waits: usize) -> Option<std::time::SystemTime> {
+    host.limit_wait()?.plan(error, waits)
+}
+
+/// Waits for a limit to reset, telling the host before and after.
+fn wait_for_limit(
+    host: &dyn Host,
+    step: u32,
+    until: std::time::SystemTime,
+    cancellation: &Cancellation,
+) -> Result<()> {
+    let Some(limit) = host.limit_wait() else {
+        return Ok(());
+    };
+    check_objective_budget(host)?;
+    let before = limit.waited();
+    host.emit(Event::LimitWait { step, until });
+    let ended = limit.wait(until, cancellation);
+    host.emit(Event::LimitWaitEnded {
+        step,
+        waited: limit.waited().saturating_sub(before),
+    });
+    ended
 }
 
 /// One decoded verdict of the goal judge.

@@ -59,6 +59,7 @@ Run one bounded turn without an interactive session
 | `--image <path>` | Attach a PNG, JPEG, GIF, or WebP file. Repeatable; 8 MiB total, at most 16 images. |
 | `--max-steps <n>` | Stop after this many model steps; the last one answers without tools. 0 means no limit. |
 | `--timeout <seconds>` | Stop the run after this many seconds and report what it did. |
+| `--wait-for-limit <duration>` | When a plan or usage limit is reached and the provider says when it resets, wait and go on then, for at most this long in all, such as 90m or 8h. Off by default. |
 | `--max-cost <usd>` | Stop the run once its estimated cost reaches this many dollars. |
 | `--goal <objective>` | Work toward this objective; it is added to the instructions. |
 | `--judge` | With --goal, check the result against the objective before finishing, and keep working until it is met, at most 20 times. |
@@ -94,6 +95,7 @@ Run a custom command without an interactive session
 | `--image <path>` | Attach a PNG, JPEG, GIF, or WebP file. Repeatable; 8 MiB total, at most 16 images. |
 | `--max-steps <n>` | Stop after this many model steps; the last one answers without tools. 0 means no limit. |
 | `--timeout <seconds>` | Stop the run after this many seconds and report what it did. |
+| `--wait-for-limit <duration>` | When a plan or usage limit is reached and the provider says when it resets, wait and go on then, for at most this long in all, such as 90m or 8h. Off by default. |
 | `--max-cost <usd>` | Stop the run once its estimated cost reaches this many dollars. |
 | `--goal <objective>` | Work toward this objective; it is added to the instructions. |
 | `--judge` | With --goal, check the result against the objective before finishing, and keep working until it is met, at most 20 times. |
@@ -131,6 +133,7 @@ Aliases:
 | `--output-file <path>` | Also write the final answer to this file. |
 | `--max-steps <n>` | Stop after this many model steps; the last one answers without tools. 0 means no limit. |
 | `--timeout <seconds>` | Stop the run after this many seconds and report what it did. |
+| `--wait-for-limit <duration>` | When a plan or usage limit is reached and the provider says when it resets, wait and go on then, for at most this long in all, such as 90m or 8h. Off by default. |
 | `--max-cost <usd>` | Stop the run once its estimated cost reaches this many dollars. |
 ### `rune bench <tasks-dir> [--only <ids>] [--trials <n>] [--split <name>] [--jobs <n>] [--logs <dir>] [--json]`
 

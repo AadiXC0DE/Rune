@@ -84,6 +84,7 @@ mod upgrade;
 mod version;
 mod vision_client;
 mod web_client;
+mod when;
 mod workspace_snapshot;
 
 use std::io::Write;
@@ -920,6 +921,16 @@ fn bounded(launch: &Launch) -> Result<ask::Options> {
         )),
         None => None,
     };
+    let wait_for_limit = match launch.flag("--wait-for-limit") {
+        Some(raw) => Some(when::length(raw).ok_or_else(|| {
+            RuneError::invalid_field(
+                "--wait-for-limit",
+                format!("`{raw}` is not a length of time"),
+            )
+            .with_hint("pass one such as 90m, 8h or 1d12h")
+        })?),
+        None => None,
+    };
     let max_cost_cents = match launch.flag("--max-cost") {
         Some(raw) => Some(ask::parse_cents(raw).ok_or_else(|| {
             RuneError::invalid_field(
@@ -933,6 +944,7 @@ fn bounded(launch: &Launch) -> Result<ask::Options> {
     Ok(ask::Options {
         max_steps,
         timeout,
+        wait_for_limit,
         max_cost_cents,
         output_schema: launch
             .flag("--output-schema")

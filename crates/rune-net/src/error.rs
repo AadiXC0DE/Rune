@@ -715,13 +715,7 @@ pub fn is_limit(error: &RuneError) -> bool {
 #[must_use]
 pub fn as_limit(error: RuneError) -> RuneError {
     let error = error.with_invariant(LIMIT);
-    let detail = error.detail();
-    // The vendor asks not to take any delay for the time this one resets.
-    let unsaid = detail.provider_code.as_deref() == Some(crate::chatgpt::LIMIT_REACHED);
-    let Some(wait) = detail
-        .retry_after_ms
-        .filter(|wait| *wait >= NAMED_RESET_MS && !unsaid)
-    else {
+    let Some(wait) = resets_in(&error).filter(|wait| *wait >= NAMED_RESET_MS) else {
         return error;
     };
     let resets = format!("the limit resets in {}", in_words(wait));
@@ -732,8 +726,19 @@ pub fn as_limit(error: RuneError) -> RuneError {
     error.with_hint(hint)
 }
 
+/// In how many milliseconds the limit `error` reports resets. `None` when it is
+/// no such limit, or the provider did not say.
+#[must_use]
+pub fn resets_in(error: &RuneError) -> Option<u64> {
+    let detail = error.detail();
+    // The vendor asks not to take any delay for the time this one resets.
+    let unsaid = detail.provider_code.as_deref() == Some(crate::chatgpt::LIMIT_REACHED);
+    detail.retry_after_ms.filter(|_| is_limit(error) && !unsaid)
+}
+
 /// Says how long a wait is, to the minute: `3 h 20 min`.
-fn in_words(millis: u64) -> String {
+#[must_use]
+pub fn in_words(millis: u64) -> String {
     let minutes = millis.div_ceil(60_000);
     let (days, hours) = (minutes / 1_440, minutes % 1_440 / 60);
     let rest = minutes % 60;
@@ -761,7 +766,14 @@ pub fn reset_in(body: &serde_json::Value, now: jiff::Timestamp) -> Option<u64> {
         "/metadata/headers/X-RateLimit-Reset",
     ]
     .iter()
-    .find_map(|path| error.pointer(path))?;
+    .find_map(|path| error.pointer(path));
+    let Some(at) = at else {
+        return regained(error.get("message")?.as_str()?)?
+            .duration_since(now)
+            .as_millis()
+            .try_into()
+            .ok();
+    };
     let at = match as_number(at) {
         // A moment in seconds has ten digits until the year 2286.
         Some(moment) if moment < 100_000_000_000 => moment.saturating_mul(1_000),
@@ -775,6 +787,16 @@ pub fn reset_in(body: &serde_json::Value, now: jiff::Timestamp) -> Option<u64> {
             .ok()?,
     };
     at.checked_sub(u64::try_from(now.as_millisecond()).ok()?)
+}
+
+/// Reads the moment out of "You will regain access on 2026-09-01 at 00:00 UTC.",
+/// the only place where Anthropic names the end of a spending limit
+/// (<https://platform.claude.com/docs/en/api/rate-limits>).
+fn regained(message: &str) -> Option<jiff::Timestamp> {
+    let (_, moment) = message.split_once("regain access on ")?;
+    let (moment, _) = moment.split_once(" UTC")?;
+    let (day, time) = moment.split_once(" at ")?;
+    format!("{day}T{time}:00Z").parse().ok()
 }
 
 /// A whole number, also one written as text.
@@ -1026,6 +1048,14 @@ impl From<RuneError> for NetError {
     }
 }
 
+/// Parses a date as HTTP headers write it.
+#[must_use]
+pub fn parse_date(raw: &str) -> Option<jiff::Timestamp> {
+    jiff::fmt::rfc2822::DateTimeParser::new()
+        .parse_timestamp(raw.trim())
+        .ok()
+}
+
 /// Parses a `Retry-After` header value into milliseconds.
 ///
 /// The header is a number of seconds, whole or decimal, or an HTTP date. A
@@ -1036,10 +1066,9 @@ pub fn parse_retry_after(raw: &str, now: jiff::Timestamp) -> Option<u64> {
     if let Some(millis) = parse_decimal(trimmed, 1000) {
         return Some(millis);
     }
-    let date = jiff::fmt::rfc2822::DateTimeParser::new()
-        .parse_timestamp(trimmed)
-        .ok()?;
-    let ahead = date.as_millisecond().saturating_sub(now.as_millisecond());
+    let ahead = parse_date(trimmed)?
+        .as_millisecond()
+        .saturating_sub(now.as_millisecond());
     Some(u64::try_from(ahead).unwrap_or(0))
 }
 
@@ -1168,6 +1197,9 @@ mod tests {
             serde_json::json!({"error": {"resets_in_seconds": 9_000}}),
             serde_json::json!({"error": {"resets_at": at}}),
             serde_json::json!({"error": {"reset_at": "2026-12-23T12:30:00Z"}}),
+            serde_json::json!({"type": "error", "error": {"message":
+                "You have reached your API usage limits: your organization has crossed its \
+                 monthly API usage threshold. You will regain access on 2026-12-23 at 12:30 UTC."}}),
             serde_json::json!({"error": {"metadata": {"headers":
                 {"X-RateLimit-Reset": (at * 1_000).to_string()}}}}),
         ] {

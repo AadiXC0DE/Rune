@@ -476,6 +476,7 @@ mod tests {
                 content_type: "application/json".to_owned(),
                 retry_after: None,
                 retry_after_ms: None,
+                date: None,
                 should_retry: None,
                 location: None,
                 body: Box::new(std::io::Cursor::new(

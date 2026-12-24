@@ -149,6 +149,7 @@ impl rune_net::fetch::Fetch for SummaryFixture {
             content_type: "text/event-stream".to_owned(),
             retry_after: None,
             retry_after_ms: None,
+            date: None,
             should_retry: None,
             location: None,
             body: Box::new(std::io::Cursor::new(body.into_bytes())),
@@ -293,6 +294,8 @@ pub(super) fn test_host() -> SessionHost {
         events: Arc::new(Mutex::new(Vec::new())),
         goal_judge: std::sync::atomic::AtomicBool::new(false),
         provider_retry: Mutex::new(None),
+        limit: rune_agent::limit::LimitWait::new(std::time::Duration::ZERO, None, crate::when::now),
+        limit_wait_stopped: std::sync::atomic::AtomicBool::new(false),
         meter: Meter::new(0, None, rune_net::catalog::DEFAULT_CONTEXT_WINDOW),
         prices: crate::spend::PriceBook::new(
             &Settings::default(),

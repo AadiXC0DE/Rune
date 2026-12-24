@@ -33,6 +33,11 @@ mod pty {
     }
 
     #[test]
+    fn a_wait_for_a_limit_is_told_with_its_end() {
+        run("limit");
+    }
+
+    #[test]
     fn a_signal_takes_the_state_back() {
         run("signal");
     }

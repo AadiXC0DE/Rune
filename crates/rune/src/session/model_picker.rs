@@ -119,6 +119,8 @@ impl Source {
 /// One row of the list.
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum Row {
+    /// Stay with the provider in use and wait until its limit resets.
+    Wait,
     /// A model, by the position of its provider.
     Model {
         source: usize,
@@ -137,6 +139,8 @@ struct Models {
     current: String,
     /// Whether the models of the other providers are shown first.
     elsewhere: bool,
+    /// What the row that waits says, when waiting is a choice.
+    wait: Option<String>,
     /// Its window and prices as the session has them.
     current_window: Option<u64>,
     current_prices: Option<rune_net::models_dev::Prices>,
@@ -173,6 +177,7 @@ impl Models {
             used: connections.used().to_vec(),
             current: host.model_name(),
             elsewhere: false,
+            wait: None,
             current_window: (window > 0).then_some(window),
             current_prices: host.prices.prices(host.provider_name(), &host.model_name()),
         }
@@ -241,6 +246,9 @@ impl Models {
         if nothing {
             rows.insert(0, Row::Empty);
         }
+        if self.wait.is_some() {
+            rows.insert(0, Row::Wait);
+        }
         rows.push(Row::Add);
         rows
     }
@@ -250,6 +258,7 @@ impl Models {
     /// fit whole.
     fn text(&self, row: &Row, id_width: usize, name_width: usize, width: usize) -> String {
         let (source, id) = match row {
+            Row::Wait => return self.wait.clone().unwrap_or_default(),
             Row::Empty => return "type a model id".to_owned(),
             Row::Add => return ADD.to_owned(),
             Row::Model { source, id } => (*source, id),
@@ -359,11 +368,15 @@ impl Models {
                     // Found by its own words and never by a few letters of
                     // them, which could be the start of an id.
                     Row::Add if ADD.contains(&sought) => ADD.to_owned(),
-                    Row::Add | Row::Empty => String::new(),
+                    Row::Add | Row::Empty | Row::Wait => String::new(),
                 })
                 .collect(),
         );
         picker.set_query(query);
+        // Waiting is above the highlight: it is the other thing to do.
+        if self.wait.is_some() && query.is_empty() {
+            picker.to(1);
+        }
         picker
     }
 }
@@ -435,21 +448,26 @@ pub(super) enum Picked {
     Add,
     /// A model of another provider.
     Elsewhere(After),
+    /// The provider in use, once its limit has reset.
+    Wait,
 }
 
 /// Lets the user pick a model from every connected provider.
 ///
 /// A choice is applied to this session and written to the configuration, so the
-/// next one starts on it. With `elsewhere` the other providers come first.
+/// next one starts on it. With `elsewhere` the other providers come first, and
+/// `wait` is the text of a row that waits instead.
 pub(super) fn choose(
     reader: &mut rune_term::input::KeyReader,
     host: &SessionHost,
     out: &LiveSink,
     config: &Standing,
     elsewhere: bool,
+    wait: Option<String>,
 ) -> Result<Picked> {
     let mut models = Models::known(host, config);
     models.elsewhere = elsewhere;
+    models.wait = wait;
     let (send, answers) = mpsc::channel();
     for (at, source) in models.sources.iter_mut().enumerate() {
         if source.state != State::Asked {
@@ -480,6 +498,7 @@ pub(super) fn choose(
         return Ok(Picked::Nothing);
     };
     let (source, id) = match chosen.row {
+        Row::Wait => return Ok(Picked::Wait),
         Row::Add => return Ok(Picked::Add),
         Row::Empty => return Ok(Picked::Nothing),
         Row::Model { source, id } => (source, id),
@@ -921,6 +940,7 @@ mod tests {
             current_window: None,
             current_prices: None,
             elsewhere: false,
+            wait: None,
         }
     }
 
@@ -932,6 +952,7 @@ mod tests {
                 Row::Model { source, id } => format!("{}/{id}", models.sources[*source].name),
                 Row::Empty => "empty".to_owned(),
                 Row::Add => "add".to_owned(),
+                Row::Wait => "wait".to_owned(),
             })
             .collect()
     }
