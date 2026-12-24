@@ -10,6 +10,9 @@
 // failure of the test rather than of the code under test.
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
+#[path = "long_calls.rs"]
+mod long_calls;
+
 use std::io::{BufRead, BufReader, Write};
 use std::time::Duration;
 
@@ -72,6 +75,15 @@ fn main() {
         && let Some(marker) = marker.as_deref()
     {
         spawn_descendant(marker);
+    }
+
+    if let Some(jobs) = match scenario.as_str() {
+        "long-calls" => Some(true),
+        "long-calls-only" => Some(false),
+        _ => None,
+    } {
+        serve_long_calls(marker.expect("a log").into(), jobs);
+        return;
     }
 
     let mut input = BufReader::new(std::io::stdin().lock());
@@ -157,6 +169,36 @@ fn main() {
             Reply::Silence => {}
             Reply::Exit => return,
         }
+    }
+}
+
+/// Serves the script of long calls: each request on a thread of its own, so a
+/// message that comes while a call runs is seen.
+fn serve_long_calls(log: std::path::PathBuf, jobs: bool) {
+    let script = long_calls::Script::new(log, jobs);
+    let mut input = BufReader::new(std::io::stdin().lock());
+    while let Some(frame) = read_frame(&mut input) {
+        let message = script.received(&frame);
+        if message.get("id").is_none() || message.get("method").is_none() {
+            continue;
+        }
+        let script = std::sync::Arc::clone(&script);
+        std::thread::spawn(move || {
+            let after = script.answer(&message, &|message| {
+                let mut output = std::io::stdout().lock();
+                let written = output.write_all(
+                    format!(
+                        "{message}
+"
+                    )
+                    .as_bytes(),
+                );
+                written.and_then(|()| output.flush()).is_ok()
+            });
+            if after == long_calls::After::Die {
+                std::process::exit(1);
+            }
+        });
     }
 }
 

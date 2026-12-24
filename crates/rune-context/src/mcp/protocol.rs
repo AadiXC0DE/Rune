@@ -116,9 +116,14 @@ pub enum Incoming {
         /// What the server asked for.
         method: String,
     },
+    /// A report on a request that is still running, which needs no reply.
+    Progress(Value),
     /// A frame that needs no reply from this client: a notification.
     Ignored,
 }
+
+/// Notification that a request is getting on.
+const PROGRESS: &str = "notifications/progress";
 
 /// JSON-RPC code for a method the receiver does not offer.
 pub const METHOD_NOT_FOUND: i64 = -32601;
@@ -232,6 +237,9 @@ pub fn parse_incoming(text: &str) -> Result<Incoming> {
                 id: id.clone(),
                 method: method.to_owned(),
             },
+            _ if method == PROGRESS => {
+                Incoming::Progress(object.get("params").cloned().unwrap_or_default())
+            }
             _ => Incoming::Ignored,
         });
     }
@@ -371,7 +379,7 @@ pub fn response_from_body(body: &str, id: u64) -> Result<Value> {
 }
 
 /// Returns the payload of an event stream data line.
-fn data_line(line: &str) -> Option<&str> {
+pub(super) fn data_line(line: &str) -> Option<&str> {
     let line = line.trim_end_matches('\r');
     let payload = line
         .strip_prefix("data:")
@@ -381,7 +389,7 @@ fn data_line(line: &str) -> Option<&str> {
 }
 
 /// The error used when a reply carries no response to the request sent.
-fn unmatched(id: u64) -> RuneError {
+pub(super) fn unmatched(id: u64) -> RuneError {
     RuneError::new(
         ErrorCode::ProtocolViolation,
         format!("the reply carries no response to request {id}"),
@@ -588,6 +596,11 @@ mod tests {
     fn a_notification_is_ignored() {
         let text = r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#;
         assert_eq!(parse_incoming(text).expect("parsed"), Incoming::Ignored);
+        let text = r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":1}}"#;
+        assert_eq!(
+            parse_incoming(text).expect("parsed"),
+            Incoming::Progress(json!({ "progress": 1 }))
+        );
     }
 
     #[test]

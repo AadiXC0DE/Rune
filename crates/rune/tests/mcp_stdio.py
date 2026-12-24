@@ -69,6 +69,8 @@ with (root / (label + ".jsonl")).open("a", buffering=1) as log:
             response = {"result": {"tools": [echo, *extra]}}
         else:
             assert method == "tools/call", request
+            # A call asks for reports of its progress, and for nothing else.
+            assert request["params"].pop("_meta") == {"progressToken": request["id"]}, request
             assert request["params"] == {"name": "echo", "arguments": {"text": "hello MCP"}}
             response = {"result": {"content": [{"type": "text", "text": "ECHO: hello MCP"}],
                                    "isError": mode == "call-error"}}
