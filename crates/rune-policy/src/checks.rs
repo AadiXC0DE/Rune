@@ -511,9 +511,28 @@ fn program_words(command: &Command) -> Vec<String> {
         .map(str::to_owned)
         .collect();
     if let Some(program) = words.first_mut() {
-        *program = program_name(program).to_owned();
+        *program = if is_project_python(program) {
+            "python".to_owned()
+        } else {
+            program_name(program).to_owned()
+        };
     }
     words
+}
+
+/// Whether a program is the Python of an environment in the project. What it runs
+/// counts as a check like any Python's; it is allowed nothing for that.
+fn is_project_python(program: &str) -> bool {
+    let path = program.replace('\\', "/");
+    let parts: Vec<&str> = path.trim_start_matches("./").split('/').collect();
+    matches!(
+        parts.as_slice(),
+        [
+            ".venv" | "venv",
+            "bin" | "Scripts",
+            "python" | "python3" | "python.exe"
+        ]
+    )
 }
 
 #[cfg(test)]
@@ -608,6 +627,11 @@ mod tests {
             "pytest -p no:cacheprovider",
             "pytest --cov src",
             "python -m unittest",
+            ".venv/bin/python -m pytest",
+            "./venv/Scripts/python.exe -m unittest",
+            "uv run pytest",
+            "node --test",
+            "python3 -m unittest discover -s tests",
             "python -m unittest discover",
             "python -m unittest discover -p \"*.py\"",
             "python3 -m unittest discover -s tests -t . -p 'test_*.py' -v",
@@ -639,6 +663,9 @@ mod tests {
             assert!(runs_filtered_check(line), "{line} runs part of the suite");
         }
         assert!(!runs_filtered_check("ls -la"));
+        assert!(!runs_check("/tmp/.venv/bin/python -m pytest"));
+        let allowed = allow_patterns();
+        assert!(!allowed.iter().any(|pattern| pattern.contains("venv")));
     }
 
     #[test]

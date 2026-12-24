@@ -412,11 +412,6 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Installing
 
-- A file that a command has just printed whole counts as read, so writing over it is not
-  refused and paid for twice. An edit that a model sends with its list broken off runs as the
-  one replacement it is, and one replacement that changes nothing does not stop the others. In
-  200 benchmark runs on a small model these three were 14% of the cost.
-- A model that is reminded of an existing test it changed keeps the tests it added.
 - The install scripts no longer replace another program called `rune`. They stop, change
   nothing and say how to go on: another folder with `--dir` or `RUNE_INSTALL_DIR`, or
   `--force` (`RUNE_INSTALL_FORCE=1` in PowerShell). One elsewhere on `PATH` is named.
@@ -522,6 +517,19 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Costs and limits
 
+- A file that a command has just printed whole counts as read, so writing over it is not
+  refused and paid for twice. An edit that a model sends with its list broken off runs as the
+  one replacement it is, and one replacement that changes nothing does not stop the others. In
+  200 benchmark runs on a small model these three were 14% of the cost.
+- A model that is reminded of an existing test it changed keeps the tests it added.
+- The model is told a test command that can work: `python3` where there is no `python`, the
+  project's own `.venv`, `unittest` where no test names pytest, `uv run pytest` with a
+  `uv.lock`, and `node --test` for a package without a test script. It was
+  `python -m pytest` for every folder with a `test_*.py`, and 96 of 105 benchmark runs on
+  Python projects tried a pytest that was not there.
+- A turn whose last check passed but ran a part of the suite is not sent back to run the
+  rest. In 217 benchmark runs that never changed anything and was 5% of the cost. The line
+  under the answer says that only a part ran, as before.
 - `/cost` counted a turn as one request, however many it made. It now shows turns and
   requests apart, also in a session opened again, and agrees with `rune usage`.
 - Some models charge more once a prompt passes a size, five times as much over 100,000

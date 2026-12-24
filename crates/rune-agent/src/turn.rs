@@ -1225,17 +1225,9 @@ each behaviour they state (error cases, boundaries, signs, empty and absent valu
 check every one that no test you ran covers, for example with a one-line command. Fix what \
 does not hold, then give your final answer.</harness_check>";
 
-/// Begins the note about a check that ran only part of the suite.
+/// Began the note earlier versions sent about a check of a part of the suite. A
+/// session they saved still holds it.
 const PARTIAL_CHECK: &str = "<harness_check>The last check after your change, ";
-
-/// Asks, once, about a turn whose last check ran only part of the suite.
-fn partial_check_note(command: &str) -> String {
-    format!(
-        "{PARTIAL_CHECK}`{command}`, ran only part of the \
-         test suite. Run the whole suite, or say which tests you did not run.{}",
-        after_an_answer!()
-    )
-}
 
 /// Times turn-end hooks may continue a turn before it ends regardless.
 const MAX_HOOK_CONTINUES: u32 = 3;
@@ -1882,21 +1874,6 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                     failure_noted = true;
                     explained = with_check(&explained, &text);
                     push_note(history, host, "check_failed", &check_failed_note(&record));
-                    host.emit(Event::VerificationRequested);
-                    continue;
-                }
-                if verdict == Verification::Partial
-                    && reminders > 0
-                    && let Some(record) = verify::summarize(&calls, stall_noted).last_check
-                {
-                    reminders = reminders.saturating_sub(1);
-                    explained = with_check(&explained, &text);
-                    push_user_note(
-                        history,
-                        host,
-                        "verification",
-                        &partial_check_note(&record.command),
-                    );
                     host.emit(Event::VerificationRequested);
                     continue;
                 }

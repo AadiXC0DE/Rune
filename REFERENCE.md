@@ -1651,9 +1651,9 @@ The reminder costs one model step and no other request; set
 reminder followed by what the check showed. A turn that removed or changed lines
 of existing tests is asked once, by name, to put them back unless the task asked
 for it. A turn
-whose last check ran only part of the suite (it named tests, files or a package,
-or used a filter such as `-k`, `--test` or `-run`) is asked once to run the whole
-suite or say which tests it did not run. JSON reports `verification` as
+whose last check passed but ran only part of the suite (it named tests, files or a
+package, or used a filter such as `-k`, `--test` or `-run`) is not sent back; the line
+under the answer says so. JSON reports `verification` as
 `verified` (a whole-suite check passed after the last change), `partial` (only
 a filtered check did), `checked` (another command succeeded), `failed`,
 `unverified`, `unknown` when a command may have changed files that were not

@@ -286,11 +286,12 @@ fn map_alias(alias: &str, value: Value) -> Value {
 /// How a list of edits begins when its first piece of JSON was cut short.
 const BROKEN_EDITS: &str = "[{\"old_string\">";
 
-/// Puts together an edit whose list broke off after its first key.
+/// Puts together edits whose list was written half as JSON.
 ///
 /// Some models write a list of one as the text `[{"old_string">` with the text to
-/// replace after it as it is, and the new text beside the list. Nothing is guessed:
-/// both texts are there whole, and the old one still has to be found in the file.
+/// replace after it as it is, and the new text beside the list; or the whole list
+/// that way, with `">` where a value begins. Nothing is guessed: the texts are there
+/// whole, and the old ones still have to be found in the file.
 fn mend_edits(value: Value, repairs: &mut Vec<String>) -> Value {
     let Value::Object(mut object) = value else {
         return value;
@@ -308,8 +309,32 @@ fn mend_edits(value: Value, repairs: &mut Vec<String>) -> Value {
         object.remove("edits");
         object.insert("old_string".to_owned(), Value::from(rest));
         repairs.push("`edits` broke off; it ran as one `old_string` and `new_string`".to_owned());
+    } else if !whole && let Some(edits) = unquoted_edits(&rest) {
+        object.insert("edits".to_owned(), edits);
+        repairs.push("`edits` was no valid JSON".to_owned());
     }
     Value::Object(object)
+}
+
+/// Reads the rest of a list of edits in which every value begins with `">` and
+/// ends with a quote, as it is. One with an escape is left alone: whether a
+/// backslash belongs to the text cannot be told.
+fn unquoted_edits(rest: &str) -> Option<Value> {
+    const NEXT: &str = "\"},{\"old_string\">";
+    const NEW: &str = "\",\"new_string\">";
+
+    let body = rest.trim_end().strip_suffix("\"}]")?;
+    if body.contains('\\') {
+        return None;
+    }
+    body.split(NEXT)
+        .map(|hunk| {
+            let (old, new) = hunk.split_once(NEW)?;
+            let one = !old.is_empty() && !new.contains(NEW) && !hunk.contains("_string\":");
+            one.then(|| serde_json::json!({"old_string": old, "new_string": new}))
+        })
+        .collect::<Option<Vec<_>>>()
+        .map(Value::Array)
 }
 
 /// Supplies the `shell` action a call left out when its other arguments name it.
@@ -563,9 +588,21 @@ mod tests {
         );
         let note = note(&mended).expect("a note");
         assert!(note.contains("`edits` broke off"), "{note}");
+        let listed = ask(
+            &json!({"path": "a.ts", "edits": "[{\"old_string\">x\",\"new_string\">y(\"z\")\"},{\"old_string\">2\",\"new_string\">3\"}]"}),
+        );
+        assert_eq!(
+            listed.arguments["edits"],
+            json!([
+                {"old_string": "x", "new_string": "y(\"z\")"},
+                {"old_string": "2", "new_string": "3"},
+            ])
+        );
+        assert_eq!(listed.repairs, ["`edits` was no valid JSON"]);
         // Without both texts, or with two that could be the old one, nothing is made up.
         for left in [
             json!({"path": "a.ts", "edits": "[{\"old_string\">x"}),
+            json!({"path": "a.ts", "edits": "[{\"old_string\">x\",\"new_string\">y(\"z\")\"},{\"old_string\">2\\n\",\"new_string\">3\"}]"}),
             json!({"path": "a.ts", "edits": "[{\"old_string\">", "new_string": "y"}),
             json!({"path": "a.ts", "edits": "[{\"old_string\">x", "old_string": "z", "new_string": "y"}),
             json!({"path": "a.ts", "edits": [{"old_string": "x", "new_string": "y"}]}),

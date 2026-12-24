@@ -5783,7 +5783,7 @@ fn a_filtered_check_is_partial_and_asked_about_once() {
 }
 
 #[test]
-fn a_turn_ending_on_a_partial_check_is_asked_once_what_did_not_run() {
+fn a_turn_whose_check_ran_a_part_of_the_suite_is_not_sent_back() {
     let endpoint = MockEndpoint::start(vec![
         Script::tool_call("w", "write_file", "{\"path\":\"a.py\",\"content\":\"x\"}"),
         Script::tool_call(
@@ -5792,7 +5792,6 @@ fn a_turn_ending_on_a_partial_check_is_asked_once_what_did_not_run() {
             &serde_json::json!({"action": "run", "command": "pytest -k rounding"}).to_string(),
         ),
         Script::text("Done."),
-        Script::text("Only the rounding tests ran; the rest of the suite did not."),
     ]);
     let mut output = ToolOutput::success("ok");
     output.check = Some(rune_tools::CheckRun {
@@ -5821,14 +5820,7 @@ fn a_turn_ending_on_a_partial_check_is_asked_once_what_did_not_run() {
         outcome.verification,
         rune_agent::turn::Verification::Partial
     );
-    assert_eq!(host.server.as_ref().expect("server").request_count(), 4);
-    let body = host
-        .server
-        .as_ref()
-        .expect("server")
-        .last_body()
-        .expect("body");
-    assert!(body.to_string().contains("ran only part of the"), "{body}");
+    assert_eq!(host.server.as_ref().expect("server").request_count(), 3);
     let asked = host
         .events
         .lock()
@@ -5836,7 +5828,8 @@ fn a_turn_ending_on_a_partial_check_is_asked_once_what_did_not_run() {
         .iter()
         .filter(|event| matches!(event, Event::VerificationRequested))
         .count();
-    assert_eq!(asked, 1);
+    assert_eq!(asked, 0);
+    assert_eq!(outcome.text, "Done.");
 }
 
 #[test]
