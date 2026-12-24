@@ -147,7 +147,6 @@ impl SessionHost {
             delay: Some(until.duration_since(when::now()).unwrap_or_default()),
             retry_at: Some(until),
             kind: footer::LIMIT,
-            unreachable_since: None,
         });
         self.follow_limit(Some(until));
         self.set_doing(Doing::Limit(until));
