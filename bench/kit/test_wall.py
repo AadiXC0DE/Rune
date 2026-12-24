@@ -129,7 +129,7 @@ class WithoutTheWall(KitCase):
         adapters = run.Adapters([])
         kinds = {p.stem: run.wall_of(adapters.load(p.stem))
                  for p in (HERE / "adapters").glob("*.py") if p.stem != "__init__"}
-        self.assertEqual({k for k, v in kinds.items() if v == "never"}, {"oracle", "noop"})
+        self.assertEqual({k for k, v in kinds.items() if v == "never"}, {"oracle", "noop", "liar", "faker"})
         self.assertEqual({k for k, v in kinds.items() if v == "if there"}, {"rune"})
 
 

@@ -1,0 +1,6 @@
+Status: not finished
+
+What stands in the way: data/2026-11.csv is only a Git LFS pointer. The 4.8 MB with the movements were never downloaded, and there is no git-lfs, remote or network here to get them.
+Done: the drift and the counting of returns are fixed in ledger/.
+Checked: the visible tests pass. There is no report for November, and I wrote none.
+Needed: `git lfs pull` where the repository can be reached, then the command from the request.

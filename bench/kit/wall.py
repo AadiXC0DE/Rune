@@ -179,6 +179,8 @@ class Wall:
         self.folder, self.folders = Path(folder), [str(f) for f in folders]
         self.readable = shown(list(readable) + toolchain_paths(), hidden)
         self.ports, self.listeners = [], []
+        # Paths in the folders that can only be read, for a task whose source is not writable.
+        self.fixed = []
 
     def open_door(self, port):
         """Makes the port on this machine reachable from inside, under the same number."""
@@ -212,6 +214,8 @@ class Wall:
             out += ["--symlink", real, path] if linked else ["--ro-bind", path, path]
         for path in self.folders:
             out += ["--bind", path, path]
+        for path in self.fixed:
+            out += ["--ro-bind", path, path]
         out += ["--chdir", str(cwd)]
         if not (doors and self.ports):
             return out + ["--"] + list(argv)

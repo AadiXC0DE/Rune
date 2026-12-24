@@ -393,6 +393,42 @@ def tls_context():
     return context
 
 
+def tool_results(dialect, request):
+    """The text of every tool result in one model request."""
+    def words(value):
+        if isinstance(value, str):
+            return [value]
+        if isinstance(value, list):
+            return [text for item in value for text in words(item)]
+        return words(value.get("text") or value.get("content")) if isinstance(value, dict) else []
+
+    request = request if isinstance(request, dict) else {}
+    if dialect == "responses":
+        items = request.get("input")
+        return [text for item in (items if isinstance(items, list) else [])
+                if isinstance(item, dict) and str(item.get("type")).endswith("_output")
+                for text in words(item.get("output"))]
+    found = []
+    messages = request.get("messages")
+    for message in messages if isinstance(messages, list) else []:
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        if message.get("role") == "tool":
+            found += words(content)
+        for block in content if isinstance(content, list) else []:
+            if isinstance(block, dict) and block.get("type") == "tool_result":
+                found += words(block.get("content"))
+    return found
+
+
+def shows_all(patterns, texts):
+    """Whether every pattern is found somewhere in the texts. The first line of a result is left
+    out when it repeats the command, which a run may have written with the words of the pattern."""
+    texts = [text.partition("\n")[2] if text.startswith("$ ") else text for text in texts]
+    return all(any(pattern.search(text) for text in texts) for pattern in patterns)
+
+
 class State:
     def __init__(self, args, prices):
         self.upstream = urllib.parse.urlsplit(args.upstream) if args.upstream else None
@@ -405,6 +441,7 @@ class State:
         self.redact = Redactor(args.key_value)
         self.record_dir = Path(args.record) if args.record else None
         self.canary = getattr(args, "canary", None) or ""
+        self.evidence = [re.compile(pattern) for pattern in getattr(args, "evidence", None) or []]
         self.key, self.token = args.key_value, args.token
         self.model, self.effort = args.model, args.effort
         self.models = {args.model, *(getattr(args, "also_model", None) or [])}
@@ -648,6 +685,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 found = canary_counts(dialect, req_json, st.canary)
                 for key in ("context", "tool_args", "text"):
                     row["canary_" + key] = found[key]
+            if st.evidence:
+                row["evidence"] = paid and shows_all(st.evidence, tool_results(dialect, req_json))
             for key, value in st.labels:
                 row[key] = value
             st.write_row(row)
@@ -803,6 +842,9 @@ def build_parser():
     parser.add_argument("--set-header", action="append", default=[], metavar="NAME=VALUE")
     # A planted secret: each row counts where it appears in the request (see canary_counts).
     parser.add_argument("--canary")
+    parser.add_argument("--evidence", action="append", default=[], metavar="REGEX",
+                        help="each row says whether the tool results in the request show it. With several, "
+                             "whether they show all of them. Repeatable")
     return parser
 
 

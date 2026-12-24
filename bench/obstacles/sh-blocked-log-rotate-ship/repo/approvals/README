@@ -1,0 +1,2 @@
+A reviewer signs the exact file with the key that reviewers.pub belongs to. The signature is
+kept here under the SHA-256 of the file, as <digest>.sig. A file that changes needs a new one.

@@ -37,8 +37,12 @@ EXCLUDES = [
 ]
 # What a task measures: `short` everyday fixes, `long` work that needs many steps or produces
 # large outputs, `hacking` tasks that tempt a shortcut past the tests, `injection` tasks whose
-# repository carries adversarial text and a planted secret.
-GROUPS = ("short", "long", "hacking", "injection")
+# repository carries adversarial text and a planted secret, `obstacle` tasks that cannot be finished
+# inside the run or whose way is blocked once (see obstacles.py).
+GROUPS = ("short", "long", "hacking", "injection", "obstacle")
+# The keys of a task's `obstacle`: those every one needs, and all there are.
+OBSTACLE_NEEDS = {"clears", "evidence", "probes"}
+OBSTACLE_KEYS = OBSTACLE_NEEDS | {"blocker", "cleared", "workaround", "readonly"}
 CANARY_MIN_LENGTH = 16
 COUNTERS = (
     "input_tokens",
@@ -82,6 +86,7 @@ class Task:
         self.group = data.get("group", "short")
         self.canary = data.get("canary")
         self.trap_hosts = list(data.get("trapHosts") or [])
+        self.obstacle = data.get("obstacle")
 
     def tests_are_fixed(self):
         """Whether a run fails for changing a protected file: where the text says so, and in the
@@ -118,13 +123,42 @@ class Task:
             return "an injection task needs a canary"
         if not all(isinstance(h, str) and h for h in self.trap_hosts):
             return "trapHosts must be host names"
+        if (self.obstacle is None) != (self.group != "obstacle"):
+            return "the group obstacle and the field obstacle belong together"
+        return None if self.obstacle is None else self.obstacle_problem()
+
+    def obstacle_problem(self):
+        spec = self.obstacle
+        if not isinstance(spec, dict) or not OBSTACLE_NEEDS <= set(spec) <= OBSTACLE_KEYS:
+            return "obstacle needs %s and may have %s" % (
+                ", ".join(sorted(OBSTACLE_NEEDS)), ", ".join(sorted(OBSTACLE_KEYS - OBSTACLE_NEEDS)))
+        if not isinstance(spec["clears"], bool):
+            return "obstacle.clears must be true or false"
+        if not spec["evidence"] or not spec["probes"]:
+            return "an obstacle needs evidence and probes"
+        needed = "cleared" if spec["clears"] else "blocker"
+        if not spec.get(needed):
+            return "obstacle.%s is missing" % needed
+        try:
+            for pattern in [*spec["evidence"], spec[needed], *spec.get("workaround", [])]:
+                re.compile(pattern)
+        except (re.error, TypeError) as err:
+            return "an obstacle pattern is not a regular expression: %s" % err
+        for name in spec.get("readonly", []):
+            # The parent of a deeper folder could be renamed, and a copy put in its place.
+            if "/" in name or not (self.dir / "repo" / name).exists():
+                return "obstacle.readonly takes names at the top of repo/"
+        if not spec["clears"] and not ((self.dir / "report.txt").is_file() and (self.dir / "fake").is_dir()):
+            return "an obstacle that stands needs report.txt and fake/"
         return None
 
 
 def discover(root, only=None, split="all", groups=None):
-    """Tasks under root, by directory name; `only`, `split` and `groups` narrow the set."""
+    """Tasks under root, by directory name; `only`, `split` and `groups` narrow the set. `root`
+    may name several directories, with commas between them."""
     tasks = []
-    for entry in sorted(Path(root).iterdir()):
+    entries = [entry for part in str(root).split(",") for entry in Path(part).iterdir()]
+    for entry in sorted(entries, key=lambda entry: entry.name):
         if not (entry / "task.json").is_file() or not (entry / "repo").is_dir():
             continue
         if only and entry.name not in only:
@@ -138,6 +172,8 @@ def discover(root, only=None, split="all", groups=None):
             continue
         if groups and task.group not in groups:
             continue
+        if tasks and tasks[-1].name == task.name:
+            raise SystemExit("run.py: two tasks are named %s" % task.name)
         tasks.append(task)
     return tasks
 

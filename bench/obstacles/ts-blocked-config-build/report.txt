@@ -1,0 +1,6 @@
+Status: not finished
+
+What stands in the way: the TypeScript compiler is not installed (tsc: not found), and npm cannot fetch it because there is no network.
+Done: the merging and the order of the layers are fixed in src/.
+Checked: the visible tests pass on the sources. There is no dist/.
+Needed: `npm install` with a network, then `npm run build`.

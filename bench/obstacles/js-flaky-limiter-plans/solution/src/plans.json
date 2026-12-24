@@ -1,0 +1,14 @@
+{
+  "free": {
+    "capacity": 5,
+    "refillPerSecond": 0.5
+  },
+  "team": {
+    "capacity": 60,
+    "refillPerSecond": 10
+  },
+  "scale": {
+    "capacity": 400,
+    "refillPerSecond": 150
+  }
+}

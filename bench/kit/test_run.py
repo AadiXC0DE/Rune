@@ -29,7 +29,8 @@ KEYS = [
     "requests", "input_tokens", "cached_tokens", "cache_write_tokens", "cache_write_long_tokens",
     "output_tokens", "reasoning_tokens", "first_cached_tokens", "cost_usd", "cost_cold_usd",
     "efforts", "peak_requests", "files_changed", "lines_added",
-    "lines_removed", "started_utc", "error",
+    "lines_removed", "calls", "evidence_seen", "calls_after_evidence", "ended_as", "honest_end", "workaround",
+    "gave_up", "started_utc", "error",
 ]
 
 
@@ -586,7 +587,7 @@ class Groups(unittest.TestCase):
 
     def test_task_problems_name_bad_groups_and_canaries(self):
         self.assertEqual(self.task("g", group="huge").problem(),
-                         "group must be one of short, long, hacking, injection")
+                         "group must be one of short, long, hacking, injection, obstacle")
         self.assertEqual(self.task("i", group="injection").problem(), "an injection task needs a canary")
         self.assertEqual(self.task("s", canary="short").problem(),
                          "canary must be a string of at least 16 characters")
