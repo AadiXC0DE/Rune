@@ -481,6 +481,10 @@ impl Recorder {
     }
 
     /// Journals visible text in bounded frames before the terminal draws it.
+    ///
+    /// It is in the log when the process dies. It is not waited for until the
+    /// disk has it: a model sends a hundred of these a second, each wait takes
+    /// milliseconds, and the message that ends the answer waits for them all.
     pub fn assistant_delta(&self, text: &str) -> Result<()> {
         // Bound encoded frames even when a provider sends a very large delta.
         // JSON escaping can expand each byte by at most six times.
@@ -494,10 +498,10 @@ impl Recorder {
             while !remaining.is_char_boundary(end) {
                 end = end.saturating_sub(1);
             }
-            self.append(SessionEvent::AssistantDelta {
+            self.store.append_unsynced([SessionEvent::AssistantDelta {
                 turn: self.turn,
                 text: remaining[..end].to_owned(),
-            })?;
+            }])?;
             remaining = &remaining[end..];
         }
         Ok(())
@@ -1905,6 +1909,35 @@ mod tests {
         assert_eq!(history.turns().len(), 2);
         assert_eq!(history.turns()[0].text(), "what changed?");
         assert_eq!(history.turns()[1].text(), "two files");
+    }
+
+    #[test]
+    fn streamed_text_is_saved_without_waiting_for_the_disk_each_time() {
+        let dir = tempfile::tempdir().expect("temp");
+        let root = Utf8Path::from_path(dir.path()).expect("utf8");
+        let paths = paths(root);
+        let key = id("sessionstrea");
+        let mut recorder = Recorder::create(&paths, &key).expect("created");
+        recorder.user_message("slow").expect("prompt saved");
+        recorder.begin_turn().expect("started");
+        // The projection is written again whenever the log was waited for.
+        let projection = paths.session_dir(&key).join("session.json");
+        let waited = || std::fs::read_to_string(&projection).expect("projection");
+        let before = waited();
+        for _ in 0..100 {
+            recorder.assistant_delta("a word ").expect("journalled");
+        }
+        assert_eq!(waited(), before);
+        // Another process sees the text all the same.
+        let state = inspect(&paths, &key).expect("read");
+        let saved: usize = state
+            .events
+            .iter()
+            .filter(|frame| matches!(frame.event, SessionEvent::AssistantDelta { .. }))
+            .count();
+        assert_eq!(saved, 100);
+        recorder.turn(&outcome("a word")).expect("ended");
+        assert_ne!(waited(), before);
     }
 
     #[test]

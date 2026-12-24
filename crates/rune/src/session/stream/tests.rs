@@ -55,6 +55,16 @@ fn a_metadata_write_failure_keeps_showing_durable_text_and_reports_repair() {
         rune_session::SessionEvent::AssistantDelta { text, .. } if text == " text"
     ));
     assert!(recorder.lock().expect("lock").check_journal().is_ok());
+    // Streamed text leaves the metadata alone; what follows it refreshes it.
+    let usage = rune_net::stream::Usage {
+        input_tokens: Some(3),
+        ..Default::default()
+    };
+    recorder
+        .lock()
+        .expect("lock")
+        .child_usage(&usage)
+        .expect("the event itself is written");
 
     let sink = Arc::new(Mutex::new(Vec::new()));
     let mut locked = LockedSink {
