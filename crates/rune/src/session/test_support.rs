@@ -314,6 +314,7 @@ pub(super) fn test_host() -> SessionHost {
         session_id: Mutex::new("sessiontest1".to_owned()),
         workspace: "/tmp".to_owned(),
         caps: rune_term::probe::TerminalCaps::default(),
+        late_background: Mutex::new(None),
         calls: Calls::new(true, Arc::default(), false),
         screen: Screen::pinned(80, 24),
         depth: ColorDepth::Ansi256,

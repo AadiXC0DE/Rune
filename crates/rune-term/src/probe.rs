@@ -4,7 +4,6 @@
 //! reader starts, so anything typed while the replies arrive is kept and handed
 //! to the draft instead of being lost.
 
-#[cfg(any(unix, test))]
 use std::time::Duration;
 
 /// Asks for the kitty keyboard flags in force.
@@ -42,11 +41,9 @@ pub const FOCUS_ON: &str = "\u{1b}[?1004h";
 pub const FOCUS_OFF: &str = "\u{1b}[?1004l";
 
 /// How long a terminal that has said nothing is waited for.
-#[cfg(any(unix, test))]
-const FIRST_REPLY: Duration = Duration::from_millis(100);
+pub const FIRST_REPLY: Duration = Duration::from_millis(100);
 /// How long a terminal that has started answering is waited for.
-#[cfg(any(unix, test))]
-const LAST_REPLY: Duration = Duration::from_millis(1_000);
+pub const LAST_REPLY: Duration = Duration::from_millis(1_000);
 /// Longest unfinished reply kept between reads.
 const MAX_REPLY: usize = 512;
 /// Longest terminal name kept.
@@ -412,9 +409,13 @@ fn scan_string(bytes: &[u8], prefix: &[u8], read: fn(&[u8]) -> Option<Reply>) ->
     }
 }
 
-/// `rgb:<h>/<h>/<h>` or `rgba:<h>/<h>/<h>/<h>`, each channel scaled to 8 bits.
+/// The colour in an answer to [`BACKGROUND_QUERY`].
 fn background(body: &[u8]) -> Option<Reply> {
-    let text = std::str::from_utf8(body).ok()?;
+    rgb(std::str::from_utf8(body).ok()?).map(Reply::Background)
+}
+
+/// `rgb:<h>/<h>/<h>` or `rgba:<h>/<h>/<h>/<h>`, each channel scaled to 8 bits.
+pub fn rgb(text: &str) -> Option<(u8, u8, u8)> {
     let (channels, count) = if let Some(rest) = text.strip_prefix("rgba:") {
         (rest, 4)
     } else {
@@ -429,7 +430,7 @@ fn background(body: &[u8]) -> Option<Reply> {
         *slot = scale(part)?;
     }
     let [r, g, b] = scaled;
-    Some(Reply::Background((r, g, b)))
+    Some((r, g, b))
 }
 
 /// Scales one to four hex digits to 8 bits as `value * 255 / (16^len - 1)`.
@@ -515,14 +516,14 @@ fn type_ahead(bytes: &[u8]) -> String {
 
 /// Queries the terminal once and waits briefly for the replies.
 ///
-/// Nothing is written when `enabled` is false, on Windows, when stdin or
-/// stdout is not a terminal, or when `TERM` is `dumb`. Raw mode must already
-/// be on.
+/// Nothing is written when `enabled` is false, when stdin or stdout is not a
+/// terminal, or when `TERM` is `dumb`. Raw mode must already be on. On Windows
+/// only the background is asked for, and what is typed meanwhile stays with the
+/// events the key reader reads.
 #[must_use]
 pub fn run(env: TerminalEnv, enabled: bool) -> Probe {
     use std::io::IsTerminal;
     let skip = !enabled
-        || cfg!(windows)
         || !std::io::stdin().is_terminal()
         || !std::io::stdout().is_terminal()
         || env.term.as_deref() == Some("dumb");
@@ -603,8 +604,14 @@ fn exchange(caps: &mut TerminalCaps) -> Vec<u8> {
     )
 }
 
-#[cfg(not(unix))]
-fn exchange(_caps: &mut TerminalCaps) -> Vec<u8> {
+#[cfg(windows)]
+fn exchange(caps: &mut TerminalCaps) -> Vec<u8> {
+    crate::events::exchange(caps);
+    Vec::new()
+}
+
+#[cfg(not(any(unix, windows)))]
+const fn exchange(_caps: &mut TerminalCaps) -> Vec<u8> {
     Vec::new()
 }
 

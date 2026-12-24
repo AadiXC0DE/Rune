@@ -600,7 +600,8 @@ fn paint(theme: &Theme, slot: Slot, depth: ColorDepth, bits: u16) -> String {
     }
     let mut style = theme.style(slot, depth);
     style.set_flag(bits);
-    if theme.base() == Base::HighContrast {
+    // Fainter than the terminal's own text may be too faint to read.
+    if matches!(theme.base(), Base::HighContrast | Base::Neutral) {
         style.clear_flag(flag::DIM);
     }
     style.sgr()

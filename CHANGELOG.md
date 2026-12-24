@@ -978,6 +978,10 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Windows
 
+- A light terminal gets the light colours. Rune did not ask for the background on Windows
+  and took every terminal for a dark one, so the changed lines of an edit could not be read
+  on white. Windows Terminal answers since version 1.22. Where a console does not answer,
+  text keeps the terminal's own colour, and `/theme dark` brings the dark colours back.
 - A paste of 200 lines took 22 seconds and more, during which the lines ran over the screen,
   and could end up in several pieces. It takes about two now and is one. The path of an
   image that is pasted or dropped becomes an attachment, as on other systems.

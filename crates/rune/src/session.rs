@@ -276,6 +276,8 @@ struct SessionHost {
     workspace: String,
     /// What the terminal reported at startup.
     caps: rune_term::probe::TerminalCaps,
+    /// The background, when the terminal named it only after the start.
+    late_background: Mutex<Option<(u8, u8, u8)>>,
     calls: Calls,
     screen: Screen,
     /// How many colors the terminal renders.

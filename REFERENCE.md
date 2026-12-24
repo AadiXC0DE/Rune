@@ -1388,7 +1388,11 @@ follows the terminal's background and `-dark` or `-light` pins one, as in
 `theme = "fjord-light"`. Every text colour in them reads at 4.5:1 or better on
 the palette's own background, secondary text at 3:1, and a test keeps it so.
 `dark`, `light`, `colorblind` (changes in blue and orange) and `ansi` (your terminal's
-own 16 colours) are the others, and `auto` picks dark or light. A TOML file in the
+own 16 colours) are the others. `auto` asks the terminal for its background and picks
+dark or light. Windows Terminal answers since version 1.22. Another console on Windows may
+not, and `/status` then says `background unknown`: text keeps the terminal's own colour
+there, which reads on any background, and changed lines get a background of their own.
+`/theme dark` or `/theme light` brings the other colours. A TOML file in the
 `themes` folder of the configuration directory adds one of your own, under the name of
 the file: `base = "dark"`, then a colour for any slot of the table above.
 `/theme` with no name opens a picker that previews each theme as it moves, and
@@ -2706,7 +2710,7 @@ others:
 | `RUNE_MODEL`, `RUNE_CONTEXT_WINDOW`, `RUNE_MAX_OUTPUT_TOKENS` | the model, its window and its longest answer |
 | `RUNE_TRACE` | as `--trace` |
 | `RUNE_MCP_LOGIN_NO_BROWSER=1` | `rune mcp login` prints the address instead of opening a browser |
-| `RUNE_NO_PROBE=1` | do not ask the terminal what it can do when a session starts |
+| `RUNE_NO_PROBE=1` | do not ask the terminal what it can do, or its background, when a session starts |
 
 ### MCP server declarations
 

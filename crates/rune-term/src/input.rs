@@ -913,7 +913,7 @@ impl KeyReader {
         while self.burst.active()
             && self.owed.is_none()
             && begun.elapsed() < BURST_DRAWN
-            && crossterm::event::poll(BURST_GAP).unwrap_or(false)
+            && crate::events::poll(BURST_GAP).unwrap_or(false)
         {
             let Ok(event) = read_event() else {
                 return;
@@ -984,7 +984,7 @@ impl KeyReader {
     /// while the last one was being handled: as part of a paste, when the
     /// burst check is on.
     fn queued(&self) -> bool {
-        self.burst_enabled && crossterm::event::poll(Duration::ZERO).unwrap_or(false)
+        self.burst_enabled && crate::events::poll(Duration::ZERO).unwrap_or(false)
     }
 
     /// Polls a choice without changing the draft, caret, or editing history.
@@ -1002,7 +1002,7 @@ impl KeyReader {
     /// is reported as itself, anything else as the action it maps to. Pastes
     /// are ignored, so pasted text never answers.
     pub fn poll_choice_key(&mut self, timeout: Duration) -> Option<ChoiceKey> {
-        if !self.active || !crossterm::event::poll(timeout).unwrap_or(false) {
+        if !self.active || !crate::events::poll(timeout).unwrap_or(false) {
             return None;
         }
         let event = read_event().ok()?;
@@ -1073,7 +1073,7 @@ impl KeyReader {
             let left = until.map_or(Duration::ZERO, |until| {
                 until.saturating_duration_since(Instant::now())
             });
-            if !crossterm::event::poll(left).unwrap_or(false) {
+            if !crate::events::poll(left).unwrap_or(false) {
                 return false;
             }
             let Ok(event) = read_event() else {
@@ -1121,7 +1121,7 @@ impl KeyReader {
             return;
         }
         self.escape_owed = false;
-        while crossterm::event::poll(Duration::ZERO).unwrap_or(false) {
+        while crate::events::poll(Duration::ZERO).unwrap_or(false) {
             match read_event() {
                 Ok(event) => self.note_focus(&event),
                 Err(_) => break,
@@ -1134,7 +1134,7 @@ impl KeyReader {
     pub fn poll_transcript(&mut self, timeout: Duration, typing: bool) -> Option<TranscriptAction> {
         let event = match self.ahead.take() {
             Some(event) => event,
-            None if !self.active || !crossterm::event::poll(timeout).unwrap_or(false) => {
+            None if !self.active || !crate::events::poll(timeout).unwrap_or(false) => {
                 return None;
             }
             None => read_event().ok()?,
@@ -1151,7 +1151,7 @@ impl KeyReader {
         // not end in the middle of it: what followed would be read as commands.
         if cfg!(windows)
             && action == TranscriptAction::Enter
-            && crossterm::event::poll(Duration::ZERO).unwrap_or(false)
+            && crate::events::poll(Duration::ZERO).unwrap_or(false)
         {
             self.ahead = read_event().ok();
             if self.ahead.as_ref().is_some_and(is_pressed) {
@@ -1595,7 +1595,7 @@ fn poll_event(timeout: Duration) -> std::io::Result<Polled> {
         let before = waiting();
         let left = timeout.saturating_sub(started.elapsed());
         let wait = if handed_over { left } else { Duration::ZERO };
-        if crossterm::event::poll(wait)? {
+        if crate::events::poll(wait)? {
             return Ok(Polled::Event {
                 two_bytes: before == 2 && waiting() == 0,
             });
@@ -1616,7 +1616,7 @@ fn poll_event(timeout: Duration) -> std::io::Result<Polled> {
 /// Waits up to `timeout` for a terminal event. The console reports each press.
 #[cfg(not(unix))]
 fn poll_event(timeout: Duration) -> std::io::Result<Polled> {
-    Ok(if crossterm::event::poll(timeout)? {
+    Ok(if crate::events::poll(timeout)? {
         Polled::Event { two_bytes: false }
     } else {
         Polled::Nothing
@@ -1688,7 +1688,7 @@ const fn is_pressed(event: &Event) -> bool {
 }
 
 fn read_event() -> std::io::Result<Event> {
-    crossterm::event::read().map(|event| as_typed(event, cfg!(windows)))
+    crate::events::read().map(|event| as_typed(event, cfg!(windows)))
 }
 
 /// A character typed with `AltGr`, without the modifiers that made it.

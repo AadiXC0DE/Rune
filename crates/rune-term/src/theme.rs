@@ -402,6 +402,13 @@ pub enum Base {
         /// Built for a light terminal.
         light: bool,
     },
+    /// For a terminal whose background is not known: text in the terminal's own
+    /// colour, and changed lines on a background Rune sets with their text.
+    ///
+    /// No colour of text would do. The brightness that reads best on both white
+    /// and the `#0c0c0c` of a Windows console has a contrast of 4.4:1 to each,
+    /// and any other is worse on one of them.
+    Neutral,
     /// No color at all, every slot left to the terminal.
     Mono,
 }
@@ -487,6 +494,12 @@ impl Theme {
         Self::builtin(Base::HighContrast)
     }
 
+    /// Returns the built-in theme that reads on any background.
+    #[must_use]
+    pub const fn neutral() -> Self {
+        Self::builtin(Base::Neutral)
+    }
+
     /// Returns a theme that emits no color, for a terminal without it.
     ///
     /// A colorless theme reports the terminal default for every slot, including
@@ -562,6 +575,11 @@ impl Theme {
         let color = self.indexed(slot, depth);
         if slot.is_background() {
             Style {
+                // The terminal's own text may be as dark as this background.
+                fg: match (self.base, color) {
+                    (Base::Neutral, Color::Rgb(..) | Color::Indexed(_)) => on_changed_line(depth),
+                    _ => Color::Default,
+                },
                 bg: color,
                 ..Style::new()
             }
@@ -745,23 +763,55 @@ impl Theme {
     }
 }
 
-/// Returns true when the terminal's background is light: from the probe's
-/// answer when there is one, else from `COLORFGBG`, whose last field `7` or
-/// `15` names a light background; dark otherwise.
-#[must_use]
-pub fn terminal_is_light(caps: &crate::probe::TerminalCaps) -> bool {
-    light_from(caps.background, std::env::var("COLORFGBG").ok().as_deref())
+/// What is known about the terminal's background.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Ground {
+    /// Dark, or nothing said otherwise where terminals answer.
+    Dark,
+    /// Light.
+    Light,
+    /// Not known, on Windows: its own console passes the question to no
+    /// terminal, so no answer does not make a dark one likely.
+    Unknown,
 }
 
-/// The polarity rule of [`terminal_is_light`], with its inputs stated.
-#[must_use]
-pub fn light_from(background: Option<(u8, u8, u8)>, colorfgbg: Option<&str>) -> bool {
-    if let Some(background) = background {
-        return crate::probe::is_light(background);
+impl Ground {
+    /// Whether the background is known to be light.
+    #[must_use]
+    pub fn is_light(self) -> bool {
+        self == Self::Light
     }
-    colorfgbg
+}
+
+/// Returns what is known about the terminal's background: from the probe's
+/// answer when there is one, else from `COLORFGBG`, whose last field `7` or
+/// `15` names a light background.
+#[must_use]
+pub fn ground(caps: &crate::probe::TerminalCaps) -> Ground {
+    ground_from(
+        caps.background,
+        std::env::var("COLORFGBG").ok().as_deref(),
+        cfg!(windows),
+    )
+}
+
+/// The rule of [`ground`], with its inputs stated.
+#[must_use]
+pub fn ground_from(
+    background: Option<(u8, u8, u8)>,
+    colorfgbg: Option<&str>,
+    windows: bool,
+) -> Ground {
+    let named = colorfgbg
         .and_then(|value| value.rsplit(';').next())
-        .is_some_and(|last| matches!(last.trim(), "7" | "15"))
+        .and_then(|last| last.trim().parse::<u8>().ok())
+        .map(|last| matches!(last, 7 | 15));
+    match background.map(crate::probe::is_light).or(named) {
+        Some(true) => Ground::Light,
+        Some(false) => Ground::Dark,
+        None if windows => Ground::Unknown,
+        None => Ground::Dark,
+    }
 }
 
 /// The WCAG contrast ratio of two colours, from 1 to 21.
@@ -1054,6 +1104,13 @@ fn distance(r: u8, g: u8, b: u8, pr: u8, pg: u8, pb: u8) -> u32 {
 const fn base_color(base: Base, slot: Slot) -> Color {
     match base {
         Base::Mono => Color::Default,
+        Base::Neutral => match slot {
+            Slot::DiffAddedBg
+            | Slot::DiffRemovedBg
+            | Slot::DiffAddedWord
+            | Slot::DiffRemovedWord => dark_color(slot).0,
+            _ => Color::Default,
+        },
         Base::Dark => dark_color(slot).0,
         Base::Light => light_color(slot).0,
         Base::HighContrast => high_contrast_color(slot).0,
@@ -1090,7 +1147,7 @@ const fn colorblind_color(slot: Slot, light: bool) -> Option<Color> {
 /// Returns the 16 color choice of a slot under a base.
 const fn base_ansi16(base: Base, slot: Slot) -> Ansi16 {
     match base {
-        Base::Mono => Ansi16::Default,
+        Base::Mono | Base::Neutral => Ansi16::Default,
         Base::Dark | Base::Ansi { light: false } => dark_color(slot).1,
         Base::Light | Base::Ansi { light: true } => light_color(slot).1,
         Base::HighContrast => high_contrast_color(slot).1,
@@ -1101,6 +1158,16 @@ const fn base_ansi16(base: Base, slot: Slot) -> Ansi16 {
             (_, true) => light_color(slot).1,
             (_, false) => dark_color(slot).1,
         },
+    }
+}
+
+/// The text of a changed line whose background Rune sets.
+const fn on_changed_line(depth: ColorDepth) -> Color {
+    if matches!(depth, ColorDepth::TrueColor) {
+        dark_color(Slot::Fg).0
+    } else {
+        // The grey of the 256 color palette nearest to it.
+        Color::Indexed(254)
     }
 }
 
@@ -1757,8 +1824,16 @@ mod tests {
 
     #[test]
     fn auto_follows_the_terminal_background() {
-        assert!(light_from(Some((0xff, 0xff, 0xff)), None));
-        assert!(!light_from(Some((0x1e, 0x1e, 0x1e)), Some("0;15")));
+        for windows in [false, true] {
+            assert_eq!(
+                ground_from(Some((0xff, 0xff, 0xff)), None, windows),
+                Ground::Light
+            );
+            assert_eq!(
+                ground_from(Some((0x1e, 0x1e, 0x1e)), Some("0;15"), windows),
+                Ground::Dark
+            );
+        }
         let dir = Utf8Path::new("/nonexistent-themes");
         assert_eq!(
             Theme::try_resolve(Some("auto"), true, dir, dir).expect("theme"),
@@ -1777,10 +1852,42 @@ mod tests {
 
     #[test]
     fn colorfgbg_last_field_decides_without_a_reply() {
-        assert!(light_from(None, Some("0;15")));
-        assert!(light_from(None, Some("0;default;7")));
-        assert!(!light_from(None, Some("15;0")));
-        assert!(!light_from(None, None));
+        for windows in [false, true] {
+            for (value, expected) in [
+                ("0;15", Ground::Light),
+                ("0;default;7", Ground::Light),
+                ("15;0", Ground::Dark),
+            ] {
+                assert_eq!(ground_from(None, Some(value), windows), expected);
+            }
+        }
+        // No answer means a dark terminal only where terminals are asked and
+        // answer.
+        for value in [None, Some("15;default")] {
+            assert_eq!(ground_from(None, value, false), Ground::Dark);
+            assert_eq!(ground_from(None, value, true), Ground::Unknown);
+        }
+    }
+
+    #[test]
+    fn no_colour_of_text_reads_on_white_and_on_a_console_alike() {
+        // Which is why the neutral theme sets none.
+        let best = (0..=255)
+            .map(|grey| {
+                let on = |ground| contrast((grey, grey, grey), ground);
+                on((0xff, 0xff, 0xff)).min(on((0x0c, 0x0c, 0x0c)))
+            })
+            .fold(0.0, f64::max);
+        assert!((4.3..4.5).contains(&best), "{best}");
+        for slot in SLOTS.into_iter().filter(|slot| !slot.is_background()) {
+            for depth in ColorDepth::ALL {
+                assert_eq!(
+                    Theme::neutral().style(slot, depth),
+                    Style::new(),
+                    "{slot:?}"
+                );
+            }
+        }
     }
 
     fn toml_dir(text: &str) -> (tempfile::TempDir, camino::Utf8PathBuf) {
