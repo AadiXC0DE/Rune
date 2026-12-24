@@ -48,6 +48,14 @@ fn the_opening_says_what_runs_where_before_the_session_id() {
     }
 }
 
+#[test]
+fn a_home_folder_is_said_to_be_the_whole_project() {
+    let place = Place::new(Vec::new());
+    let home = place.root.path().to_path_buf();
+    let mut session = place.start_in(&home, &[], 120, 30);
+    session.see("[this is your home folder: everything in it counts as the project;");
+}
+
 /// Asks about `command` at 100 columns and returns the screen with the question.
 fn asked(command: &str) -> (Place, support::terminal::Terminal, String) {
     let arguments = serde_json::json!({ "action": "run", "command": command });

@@ -491,10 +491,19 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
             let about = about.map(|about| shorten(&about, width, host.ascii));
             intro_rows(&banner, about, tip, &dim)
         };
+        let place = (keyed || config.accessible)
+            .then(|| {
+                whole_place(
+                    &config.workspace,
+                    rune_core::paths::home_directory().as_deref(),
+                )
+            })
+            .flatten();
         let notices: Vec<Entry> = theme_warning
             .iter()
             .chain(notices.iter())
             .map(Entry::warning)
+            .chain(place.iter().map(Entry::notice))
             .chain(results_notice.iter().map(Entry::notice))
             .chain(config.note.iter().map(Entry::notice))
             .chain(takeover_notice.iter().map(Entry::notice))
@@ -619,8 +628,29 @@ const TIPS: &[&str] = &[
     "? on an empty prompt shows every key",
 ];
 
-/// The opening line under `session {id}`: version, model, mode and the
-/// workspace with the home directory as `~`.
+/// Says what a session in the home folder or at the root of a drive takes for
+/// its project, or `None` anywhere else.
+fn whole_place(workspace: &Utf8Path, home: Option<&Utf8Path>) -> Option<String> {
+    let real = |path: &Utf8Path| rune_policy::trust::canonical_workspace(path);
+    let here = real(workspace);
+    let what = if home.is_some_and(|home| real(home) == here) {
+        "your home folder"
+    } else if here.parent().is_none() {
+        if cfg!(windows) {
+            "a whole drive"
+        } else {
+            "the root of the file system"
+        }
+    } else {
+        return None;
+    };
+    Some(format!(
+        "this is {what}: everything in it counts as the project; start rune in a project folder, or go on"
+    ))
+}
+
+/// The opening line: version, model, mode and the workspace with the home
+/// directory as `~`.
 fn version_row(
     version: &str,
     model: &str,
@@ -786,6 +816,25 @@ mod tests {
     #[test]
     fn banner_false_keeps_only_the_session_row() {
         assert_eq!(intro_rows("session abc", None, None, ""), ["session abc"]);
+    }
+
+    #[test]
+    fn only_a_home_folder_or_a_root_is_said_to_be_the_whole_project() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = Utf8Path::from_path(dir.path()).expect("utf8");
+        let project = home.join("src");
+        std::fs::create_dir(&project).expect("project");
+        assert_eq!(whole_place(&project, Some(home)), None);
+        assert_eq!(whole_place(home, None), None);
+        let said = whole_place(home, Some(home)).expect("a line");
+        assert!(
+            said.starts_with("this is your home folder: everything in it counts as the project;"),
+            "{said}"
+        );
+        let root = home.ancestors().last().expect("root");
+        let said = whole_place(root, Some(home)).expect("a line");
+        assert!(!said.contains("home"), "{said}");
+        assert!(said.contains(" counts as the project;"), "{said}");
     }
 
     #[test]
