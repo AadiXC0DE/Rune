@@ -5,9 +5,51 @@ standard input and output, and the application shows the conversation, the appro
 changes. T3 Code and Paseo run on your computer and have apps for the phone, so a session that
 works at your desk can be answered from the sofa. Zed shows it beside the code.
 
+## On your phone
+
+Rune works on the computer that holds your code, and the phone shows it. There are three ways,
+from the most comfortable to the one that needs the least.
+
+### An app
+
+Set up T3 Code or Paseo as described below, then pair the phone as its documentation says. You
+read answers and changes there, approve, and write the next message.
+
+### A terminal over SSH
+
+Any terminal app that speaks SSH will do. On the computer, install `tmux`. From the phone, run
+this in your project's folder:
+
+```sh
+tmux new -A -s rune rune
+```
+
+It opens the session, or goes back to the one that is open. When the phone loses its connection
+the work goes on, and the same line brings you back to it, with the message you had begun. The
+first `rune` is only a name: give each project one of its own.
+
+We tried this with a screen of 44 columns: approvals, tables and `/diff` fit. To reach a computer
+at home, use a private network between your devices rather than an open port.
+
+### Only a notice
+
+A hook sends a push message when Rune needs you or has finished, and you answer at the computer.
+Add it to `config.toml`:
+
+```toml
+[[hooks]]
+event = "notification"
+name = "phone"
+argv = ["python3", "/path/to/rune/examples/hooks/notify.py", "--ntfy", "a-long-random-topic"]
+```
+
+Install the ntfy app and subscribe to the same topic. Whoever knows the topic can read the
+notices, which may name the command that waits, so choose a name nobody guesses. With a server of
+your own, add `"--ntfy-server"` and its address.
+
 ## What has been tried
 
-Nobody has run Rune in any of the three yet. The parts of T3 Code, Paseo and Zed that talk to an
+Nobody has run Rune in any of the three applications yet. The parts of T3 Code, Paseo and Zed that talk to an
 agent were read in their public source on 24 December 2026, and Rune's tests send the messages
 found there: a whole T3 Code conversation, with a question, an approval, a stop and a restart, and
 what Paseo and Zed do differently. The steps inside each application come from its own
