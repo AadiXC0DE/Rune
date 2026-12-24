@@ -1523,7 +1523,8 @@ mod tests {
     #[cfg(not(target_family = "wasm"))]
     #[test]
     fn python_projects_that_name_pytest_run_it() {
-        let expected = Some("python -m pytest");
+        let expected = format!("{} -m pytest", python(Utf8Path::new("nowhere")));
+        let expected = Some(expected.as_str());
         assert_eq!(detect(&[("pytest.ini", "[pytest]\n")]).as_deref(), expected);
         for name in ["pyproject.toml", "tox.ini", "setup.cfg"] {
             let found = detect(&[(name, "[tool.pytest.ini_options]\n")]);

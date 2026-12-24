@@ -1831,6 +1831,20 @@ mod tests {
         copy.discard().expect("discard");
     }
 
+    /// Asks until `held` says yes, for at most five seconds. A program another test
+    /// starts shares the locks of this process from its fork to its start, so a copy
+    /// nobody holds can look held for a moment.
+    fn settled<T>(ask: impl Fn() -> T, held: impl Fn(&T) -> bool) -> T {
+        for _ in 0..500 {
+            let answer = ask();
+            if held(&answer) {
+                return answer;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        ask()
+    }
+
     #[test]
     fn copies_left_by_a_crash_go_unless_they_hold_work() {
         let fixture = busy();
@@ -1842,12 +1856,15 @@ mod tests {
         drop(worked);
         assert_eq!(fixture.folders(), 3);
         // A look at them finds the one with work before anything is marked.
-        let kept = fixture.copies.kept();
+        let kept = settled(|| fixture.copies.kept(), |kept| !kept.is_empty());
         assert_eq!(kept.len(), 1, "{kept:?}");
         assert!(kept[0].join("kept.txt").exists());
-        fixture.copies.clean_up().expect("clean up");
+        let clean_up = || {
+            fixture.copies.clean_up().expect("clean up");
+            fixture.folders()
+        };
+        assert_eq!(settled(clean_up, |left| *left == 2), 2);
         assert_eq!(fixture.copies.kept(), kept);
-        assert_eq!(fixture.folders(), 2);
         assert!(living.workspace().join("kept.txt").exists());
         // Also after it was looked at once, and when its own `.git` is gone.
         std::fs::remove_dir_all(folder.join(".git")).expect("remove");
@@ -1858,8 +1875,7 @@ mod tests {
         );
         // One that was never finished has no work in it.
         std::fs::create_dir_all(fixture.copies.folder.join("half/files")).expect("folder");
-        fixture.copies.clean_up().expect("clean up");
-        assert_eq!(fixture.folders(), 2);
+        assert_eq!(settled(clean_up, |left| *left == 2), 2);
         living.discard().expect("discard");
     }
 
