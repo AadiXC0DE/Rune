@@ -1033,6 +1033,13 @@ background, and secrets Rune recognizes are masked before a model sees them.
   passed after the last change count as such whatever the command does after them.
 - The reports of `pytest -q` and of Python's own `unittest` are read, so a run shows how many
   tests passed and failed first.
+- On Windows with Git's shell, a command of more than about 8,000 characters ran only up to
+  there and was reported as done, so a file written that way was cut off.
+- A script of many lines was held up before it ran: 1,600 lines for a minute. It is judged
+  at once.
+- Reading a named pipe or a device hung a session until it was killed.
+- A rule for `Bash` or `Shell` did nothing without a word. It is one for the shell tool.
+- With `cmd` as the shell, `git status` started a `git.exe` that lay in the project.
 - In the Linux sandbox every command had an empty `/tmp` of its own, so what one command put
   there, such as the output of a test run, was gone for the next. The commands of a
   conversation share one, which others cannot open and which goes with the conversation. A

@@ -3552,9 +3552,24 @@ fn resolved_path(host: &dyn Host, raw: &str) -> Utf8PathBuf {
     )
 }
 
-/// SHA-256 of a file's bytes, `None` when it cannot be read.
+/// Largest file that is read to tell whether it is still the same. A larger one is told
+/// by its size and time.
+const MAX_DIGESTED: u64 = 16 * 1024 * 1024;
+
+/// A digest of what a file holds, `None` when it cannot be read or is no file.
+///
+/// Opening a pipe waits for somebody who writes to it, and a device never ends.
 fn digest_of(path: &Utf8Path) -> Option<[u8; 32]> {
     use sha2::{Digest as _, Sha256};
+    let metadata = std::fs::metadata(path)
+        .ok()
+        .filter(std::fs::Metadata::is_file)?;
+    if metadata.len() > MAX_DIGESTED {
+        let since = std::time::UNIX_EPOCH;
+        let age = metadata.modified().ok()?.duration_since(since).ok()?;
+        let told = format!("{} {}", metadata.len(), age.as_nanos());
+        return Some(Sha256::digest(told).into());
+    }
     let bytes = std::fs::read(path).ok()?;
     Some(Sha256::digest(&bytes).into())
 }

@@ -1649,7 +1649,15 @@ fn render(
     if cap == 0 {
         return String::new();
     }
-    let head = format!("$ {command}\n");
+    // Whoever sent a command of thousands of lines has it. Repeated whole it would take
+    // the room of what it printed and how it ended.
+    let head = if command.len() > cap / LONG_COMMAND_SHARE {
+        let start = truncate_to_bytes(command, LONG_COMMAND_START);
+        let rest = command.len().saturating_sub(start.len());
+        format!("$ {start}\n[{rest} more bytes of the command]\n")
+    } else {
+        format!("$ {command}\n")
+    };
     let state = format!("[{state}]\n");
     if !body.is_empty() && !body.ends_with('\n') {
         body.push('\n');
@@ -1710,6 +1718,12 @@ fn render(
     out.push_str(&state);
     truncate_to_bytes(&out, cap).to_owned()
 }
+
+/// The part of the cap a command may take to be repeated whole, as a divisor.
+const LONG_COMMAND_SHARE: usize = 4;
+
+/// Bytes repeated of a longer one.
+const LONG_COMMAND_START: usize = 400;
 
 /// Bytes of output below which a supplementary note gives up its room.
 const MIN_NOTE_BODY_BYTES: usize = 256;
@@ -4562,6 +4576,36 @@ mod tests {
                 restricted,
                 "external_access={external_access}, offline={offline}"
             );
+        }
+    }
+
+    /// Bash on Windows reads about 8,000 bytes of its command line and runs what it got.
+    #[test]
+    fn a_long_command_runs_to_its_end() {
+        if !matches!(
+            rune_exec::command::shell().1,
+            rune_exec::ShellKind::Bash | rune_exec::ShellKind::Posix
+        ) {
+            return;
+        }
+        let (dir, context) = workspace();
+        let tool = Shell::default();
+        for lines in [100, 600, 3_000, 20_000] {
+            // A letter of two bytes, so that parts end inside one.
+            let text = (0..lines)
+                .map(|n| format!("l\u{e4} '$x' {n}\n"))
+                .collect::<Vec<_>>()
+                .concat();
+            let command = format!(
+                "cat > out.txt <<'EOF'\n{text}EOF\necho \"end $# ${{RUNE_COMMAND+left}}\"; \
+                 env | grep -c RUNE_COMMAND; exit 3"
+            );
+            let arguments = serde_json::json!({"action": "run", "command": command});
+            let output = tool.call(&arguments, &context).expect("runs");
+            let written = std::fs::read_to_string(dir.path().join("out.txt")).expect("written");
+            assert_eq!(written, text, "{lines} lines");
+            assert!(output.text.contains("\nend 0 \n0\n"), "{}", output.text);
+            assert!(output.is_error, "{lines} lines: the status of the command");
         }
     }
 
