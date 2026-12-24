@@ -21,6 +21,8 @@ use std::fmt;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
+use toml::Spanned;
+use toml::de::{DeArray, DeTable, DeValue};
 
 use crate::budget::{Budget, BudgetSet, LimitName};
 use crate::error::{ErrorCode, Result, RuneError};
@@ -2341,18 +2343,7 @@ pub fn check_user_text(
     path: &Utf8Path,
     text: &str,
 ) -> std::result::Result<Vec<Diagnostic>, Diagnostic> {
-    let parse_error = |err: toml::de::Error| {
-        Diagnostic::new(
-            Layer::User,
-            ErrorCode::InvalidConfiguration,
-            format!("could not parse: {err}"),
-        )
-        .with_path(path)
-    };
-    let value: toml::Value = toml::from_str(text).map_err(parse_error)?;
-    let (user, mut diagnostics) =
-        deserialize_lenient::<UserConfig>(text, value, Layer::User, path, USER_KEYS)
-            .map_err(parse_error)?;
+    let (user, mut diagnostics) = parse_user(text, path)?;
     let mut settings = Settings::default();
     apply_user(&mut settings, &user, Layer::User);
     diagnostics.append(&mut settings.diagnostics);
@@ -2618,63 +2609,69 @@ fn read_user(
     let Some(text) = read_bounded(path, Layer::User)? else {
         return Ok(None);
     };
-    let parse_error = |err: toml::de::Error| {
-        Diagnostic::new(
-            Layer::User,
-            ErrorCode::InvalidConfiguration,
-            format!("could not parse: {err}"),
-        )
-        .with_path(path)
-        .with_hint("run `rune doctor` for the resolved configuration")
-    };
-    let value: toml::Value = toml::from_str(&text).map_err(parse_error)?;
-    let (config, diagnostics) =
-        deserialize_lenient::<UserConfig>(&text, value, Layer::User, path, USER_KEYS)
-            .map_err(parse_error)?;
-    Ok(Some((config, diagnostics)))
+    parse_user(&text, path)
+        .map(Some)
+        .map_err(|problem| problem.with_hint("run `rune doctor` for the resolved configuration"))
 }
 
-/// Deserializes a configuration value, dropping each unknown key in turn.
+/// Reads the text of a user configuration file.
+fn parse_user(
+    text: &str,
+    path: &Utf8Path,
+) -> std::result::Result<(UserConfig, Vec<Diagnostic>), Diagnostic> {
+    DeTable::parse(text)
+        .and_then(|table| deserialize_lenient(text, table, Layer::User, path, USER_KEYS))
+        .map_err(|err| unparsable(&err, Layer::User, path))
+}
+
+/// The diagnostic for text that makes a load skip the whole file.
+fn unparsable(err: &toml::de::Error, layer: Layer, path: &Utf8Path) -> Diagnostic {
+    Diagnostic::new(
+        layer,
+        ErrorCode::InvalidConfiguration,
+        format!("could not parse: {err}"),
+    )
+    .with_path(path)
+}
+
+/// Deserializes parsed configuration text, dropping each unknown key in turn.
 ///
 /// One misspelled key costs only itself: it is removed, reported with its
 /// path and the nearest known name, and the rest is read again. Any other
 /// error is returned, and the caller skips the layer. Permission rules are read
 /// one at a time first, so a mistake in one never takes the others with it.
+///
+/// The table remembers where in `text` each part of it stands. That is how an
+/// error names its line, and how the unknown key is found again.
 fn deserialize_lenient<T: serde::de::DeserializeOwned>(
     text: &str,
-    mut value: toml::Value,
+    mut table: Spanned<DeTable<'_>>,
     layer: Layer,
     path: &Utf8Path,
     known: &[&str],
 ) -> std::result::Result<(T, Vec<Diagnostic>), toml::de::Error> {
     const MAX_REMOVALS: usize = 64;
-    let mut diagnostics = repair_rules(&mut value, layer, path);
+    let mut diagnostics = repair_rules(table.get_mut(), layer, path);
     let mut removals = 0;
     loop {
-        let err = match value.clone().try_into::<T>() {
+        let mut err = match T::deserialize(toml::Deserializer::from(table.clone())) {
             Ok(config) => return Ok((config, diagnostics)),
             Err(err) => err,
         };
-        if removals == MAX_REMOVALS {
-            return Err(err);
-        }
-        let message = err.message().to_owned();
-        let Some(name) = unknown_field(&message) else {
-            // Parsed from the text unchanged, the error names its line.
-            if removals == 0 {
-                toml::from_str::<T>(text)?;
-            }
-            return Err(err);
-        };
-        let Some(key_path) = remove_first_key(&mut value, name) else {
+        err.set_input(Some(text));
+        let removed = unknown_field(err.message())
+            .filter(|_| removals < MAX_REMOVALS)
+            .zip(err.span())
+            .and_then(|(name, at)| Some((name, remove_key(table.get_mut(), &at)?)));
+        let Some((name, key_path)) = removed else {
             return Err(err);
         };
         removals = removals.saturating_add(1);
-        let expected = expected_fields(&message);
-        let candidates: Vec<&str> = if expected.is_empty() {
-            known.to_vec()
+        let expected = expected_fields(err.message());
+        let candidates = if expected.is_empty() {
+            known
         } else {
-            expected
+            &expected
         };
         let hint = suggest(name, candidates.iter().copied()).map_or_else(
             || "remove it".to_owned(),
@@ -2697,28 +2694,32 @@ fn deserialize_lenient<T: serde::de::DeserializeOwned>(
 /// do not parse, with a diagnostic for each.
 ///
 /// A mistake never loosens anything: see [`repair_rule`].
-fn repair_rules(value: &mut toml::Value, layer: Layer, path: &Utf8Path) -> Vec<Diagnostic> {
+fn repair_rules(table: &mut DeTable<'_>, layer: Layer, path: &Utf8Path) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
-    let Some(rules) = value
-        .get_mut("permission")
-        .and_then(|permission| permission.get_mut("rules"))
+    let Some(rules) =
+        table
+            .get_mut("permission")
+            .and_then(|permission| match permission.get_mut() {
+                DeValue::Table(permission) => permission.get_mut("rules"),
+                _ => None,
+            })
     else {
         return diagnostics;
     };
-    // `[permission.rules]` written for `[[permission.rules]]` is one rule.
-    if rules.is_table() {
-        *rules = toml::Value::Array(vec![rules.clone()]);
-    }
-    let Some(list) = rules.as_array_mut() else {
-        return diagnostics;
+    let written: Vec<_> = match rules.get_ref() {
+        // `[permission.rules]` written for `[[permission.rules]]` is one rule.
+        DeValue::Table(_) => vec![rules.clone()],
+        DeValue::Array(list) => list.to_vec(),
+        _ => return diagnostics,
     };
-    let mut number = 0_usize;
-    list.retain_mut(|rule| {
-        number = number.saturating_add(1);
-        let Err(err) = rule.clone().try_into::<ConfiguredRule>() else {
-            return true;
+    let mut usable = DeArray::new();
+    for (index, rule) in written.into_iter().enumerate() {
+        let read = ConfiguredRule::deserialize(toml::de::ValueDeserializer::from(rule.clone()));
+        let Err(err) = read else {
+            usable.push(rule);
+            continue;
         };
-        let repaired = repair_rule(rule);
+        let repaired = repair_rule(&rule);
         let effect = match &repaired {
             Some(repaired) => format!(
                 "it now decides `{}` for `{}` calls matching `{}`",
@@ -2733,7 +2734,8 @@ fn repair_rules(value: &mut toml::Value, layer: Layer, path: &Utf8Path) -> Vec<D
                 layer,
                 ErrorCode::InvalidField,
                 format!(
-                    "permission rule {number} could not be read ({}); {effect}",
+                    "permission rule {} could not be read ({}); {effect}",
+                    index.saturating_add(1),
                     err.message().trim_end()
                 ),
             )
@@ -2741,12 +2743,14 @@ fn repair_rules(value: &mut toml::Value, layer: Layer, path: &Utf8Path) -> Vec<D
             .with_path(path)
             .with_hint("fix the `[[permission.rules]]` entry or remove it"),
         );
-        let Some(written) = repaired.and_then(|rule| toml::Value::try_from(rule).ok()) else {
-            return false;
-        };
-        *rule = written;
-        true
-    });
+        if let Some(repaired) = repaired {
+            usable.push(Spanned::new(
+                rule.span(),
+                rule_value(repaired, &rule.span()),
+            ));
+        }
+    }
+    *rules.get_mut() = DeValue::Array(usable);
     diagnostics
 }
 
@@ -2756,8 +2760,8 @@ fn repair_rules(value: &mut toml::Value, layer: Layer, path: &Utf8Path) -> Vec<D
 /// what limited it. Anything else still protects what it named: an unreadable
 /// decision asks, and a missing `match` covers every call to the tool. A rule
 /// that names no tool says nothing that could be kept.
-fn repair_rule(rule: &toml::Value) -> Option<ConfiguredRule> {
-    let text = |key: &str| rule.get(key).and_then(toml::Value::as_str);
+fn repair_rule(rule: &Spanned<DeValue<'_>>) -> Option<ConfiguredRule> {
+    let text = |key: &str| rule.get_ref().get(key)?.get_ref().as_str();
     let tool = text("tool").filter(|tool| !tool.trim().is_empty())?;
     let decision = match text("decision") {
         Some("allow") => return None,
@@ -2771,6 +2775,26 @@ fn repair_rule(rule: &toml::Value) -> Option<ConfiguredRule> {
         workspace: text("workspace").map(Utf8PathBuf::from),
         saved: text("saved").map(str::to_owned),
     })
+}
+
+/// The rule as a file would hold it at `at`.
+fn rule_value(rule: ConfiguredRule, at: &std::ops::Range<usize>) -> DeValue<'static> {
+    let mut table = DeTable::new();
+    for (key, text) in [
+        ("tool", Some(rule.tool)),
+        ("match", Some(rule.pattern)),
+        ("decision", Some(rule.decision.as_str().to_owned())),
+        ("workspace", rule.workspace.map(Utf8PathBuf::into_string)),
+        ("saved", rule.saved),
+    ] {
+        if let Some(text) = text {
+            table.insert(
+                Spanned::new(at.clone(), key.into()),
+                Spanned::new(at.clone(), DeValue::String(text.into())),
+            );
+        }
+    }
+    DeValue::Table(table)
 }
 
 /// Returns the field named by a serde ``unknown field `name` `` message.
@@ -2787,70 +2811,23 @@ fn expected_fields(message: &str) -> Vec<&str> {
     rest.split('`').skip(1).step_by(2).collect()
 }
 
-/// Removes the first key called `name`, breadth first, and returns its dotted path.
-fn remove_first_key(value: &mut toml::Value, name: &str) -> Option<String> {
-    use std::collections::VecDeque;
-
-    // Each entry is the route to a table: keys and array positions.
-    let mut queue: VecDeque<Vec<Step>> = VecDeque::from([Vec::new()]);
-    let mut found = None;
-    while let Some(route) = queue.pop_front() {
-        let node = walk(value, &route)?;
-        if let Some(table) = node.as_table() {
-            if table.contains_key(name) {
-                found = Some(route);
-                break;
-            }
-            for (key, child) in table {
-                let mut next = route.clone();
-                next.push(Step::Key(key.clone()));
-                match child {
-                    toml::Value::Table(_) => queue.push_back(next),
-                    toml::Value::Array(items) => {
-                        for (index, item) in items.iter().enumerate() {
-                            if item.is_table() {
-                                let mut item_route = next.clone();
-                                item_route.push(Step::Index(index));
-                                queue.push_back(item_route);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
+/// Removes the key that stands at `at` in the text and returns its dotted path.
+fn remove_key(table: &mut DeTable<'_>, at: &std::ops::Range<usize>) -> Option<String> {
+    let found = table.keys().find(|key| key.span() == *at).cloned();
+    if let Some(key) = found {
+        table.remove(key.get_ref().as_ref())?;
+        return Some(key.into_inner().into_owned());
     }
-    let route = found?;
-    let mut node = &mut *value;
-    for step in &route {
-        node = match step {
-            Step::Key(key) => node.as_table_mut()?.get_mut(key)?,
-            Step::Index(index) => node.as_array_mut()?.get_mut(*index)?,
-        };
-    }
-    node.as_table_mut()?.remove(name)?;
-    let mut parts: Vec<&str> = route
-        .iter()
-        .filter_map(|step| match step {
-            Step::Key(key) => Some(key.as_str()),
-            Step::Index(_) => None,
-        })
-        .collect();
-    parts.push(name);
-    Some(parts.join("."))
-}
-
-/// One step on the way to a nested table.
-#[derive(Clone)]
-enum Step {
-    Key(String),
-    Index(usize),
-}
-
-fn walk<'a>(value: &'a toml::Value, route: &[Step]) -> Option<&'a toml::Value> {
-    route.iter().try_fold(value, |node, step| match step {
-        Step::Key(key) => node.get(key.as_str()),
-        Step::Index(index) => node.get(*index),
+    table.iter_mut().find_map(|(key, value)| {
+        let below = match value.get_mut() {
+            DeValue::Table(table) => remove_key(table, at),
+            DeValue::Array(items) => items.iter_mut().find_map(|item| match item.get_mut() {
+                DeValue::Table(table) => remove_key(table, at),
+                _ => None,
+            }),
+            _ => None,
+        }?;
+        Some(format!("{}.{below}", key.get_ref()))
     })
 }
 
@@ -2962,44 +2939,27 @@ fn read_project(
     let Some(text) = read_bounded(path, Layer::Project)? else {
         return Ok(None);
     };
-    let mut value: toml::Value = toml::from_str(&text).map_err(|err| {
-        Diagnostic::new(
-            Layer::Project,
-            ErrorCode::InvalidConfiguration,
-            format!("could not parse: {err}"),
-        )
-        .with_path(path)
-    })?;
+    let invalid = |err| unparsable(&err, Layer::Project, path);
+    let mut table = DeTable::parse(&text).map_err(invalid)?;
 
     let mut diagnostics = Vec::new();
-    if let Some(table) = value.as_table_mut() {
-        for key in table.keys().cloned().collect::<Vec<_>>() {
-            if is_user_only(&key) {
-                table.remove(&key);
-                diagnostics.push(
-                    Diagnostic::new(
-                        Layer::Project,
-                        ErrorCode::KeyNotAllowedInScope,
-                        format!("key `{key}` is a user setting and was ignored"),
-                    )
-                    .with_key(key)
-                    .with_path(path)
-                    .with_hint("set this in the user config instead"),
-                );
-            }
-        }
+    let keys: Vec<String> = table.get_ref().keys().map(ToString::to_string).collect();
+    for key in keys.into_iter().filter(|key| is_user_only(key)) {
+        table.get_mut().remove(key.as_str());
+        diagnostics.push(
+            Diagnostic::new(
+                Layer::Project,
+                ErrorCode::KeyNotAllowedInScope,
+                format!("key `{key}` is a user setting and was ignored"),
+            )
+            .with_key(key)
+            .with_path(path)
+            .with_hint("set this in the user config instead"),
+        );
     }
 
     let (config, unknown) =
-        deserialize_lenient::<ProjectConfig>(&text, value, Layer::Project, path, PROJECT_KEYS)
-            .map_err(|err| {
-                Diagnostic::new(
-                    Layer::Project,
-                    ErrorCode::InvalidConfiguration,
-                    format!("could not parse: {err}"),
-                )
-                .with_path(path)
-            })?;
+        deserialize_lenient(&text, table, Layer::Project, path, PROJECT_KEYS).map_err(invalid)?;
     diagnostics.extend(unknown);
     Ok(Some((config, diagnostics)))
 }
@@ -5737,6 +5697,19 @@ max_agent_steps = 50
             settings.diagnostics[0].hint.as_deref(),
             Some("did you mean timeout_ms?")
         );
+    }
+
+    #[test]
+    fn an_error_names_its_line_after_an_unknown_key_was_dropped() {
+        let dir = TempDir::new().expect("tempdir");
+        let user = write(&dir, "config.toml", "bogus_key = 1
+theme = 3
+");
+        let settings = load(None, Some(&user), &empty_env());
+        let [problem] = &settings.diagnostics[..] else {
+            panic!("{:?}", settings.diagnostics);
+        };
+        assert!(problem.message.contains("line 2, column 9"), "{problem:?}");
     }
 
     #[test]
