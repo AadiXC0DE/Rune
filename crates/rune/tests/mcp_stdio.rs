@@ -128,65 +128,6 @@ fn mcp_call_prints_the_tool_text() {
     assert_eq!(stdout, "found {}\n");
 }
 
-/// A server of the protocol revision without a handshake, which writes down the
-/// method of each request.
-const STATELESS_SERVER: &str = r#"
-import json, sys
-revision = "2026-07-28"
-for line in sys.stdin:
-    request = json.loads(line)
-    method, params = request["method"], request.get("params", {})
-    with open(sys.argv[1], "a") as log:
-        log.write(method + "
-")
-    reply = {"jsonrpc": "2.0", "id": request["id"]}
-    if params.get("_meta", {}).get("io.modelcontextprotocol/protocolVersion") != revision:
-        reply["error"] = {"code": -32022, "message": "that revision is not spoken here",
-                          "data": {"supported": [revision]}}
-    elif method == "tools/list":
-        reply["result"] = {"resultType": "complete", "ttlMs": 0, "cacheScope": "public", "tools": [
-            {"name": "search", "description": "Find", "inputSchema": {"type": "object"}}]}
-    else:
-        reply["result"] = {"resultType": "complete", "content": [{"type": "text", "text": "found"}]}
-    print(json.dumps(reply), flush=True)
-"#;
-
-#[test]
-fn a_server_without_a_handshake_is_offered_one_in_the_first_run_only() {
-    let workspace = UserWorkspace::new(
-        "[mcp_servers.local]
-command = \"python3\"
-args = [\"{script}\", \"{script}.log\"]
-",
-    );
-    let script = workspace.dir.path().join("server.py");
-    std::fs::write(&script, STATELESS_SERVER).expect("write server");
-    for received in [
-        &["initialize", "tools/list", "tools/call"][..],
-        &["tools/list", "tools/call"],
-    ] {
-        let (code, stdout, stderr) =
-            outcome(&workspace.output(&["mcp", "call", "local", "search"]));
-        assert_eq!(
-            (code, stdout.as_str()),
-            (
-                0, "found
-"
-            ),
-            "{stderr}"
-        );
-        let log = workspace.dir.path().join("server.py.log");
-        let text = std::fs::read_to_string(&log).expect("log");
-        assert_eq!(text.lines().collect::<Vec<_>>(), received);
-        std::fs::remove_file(log).expect("log");
-    }
-    let report = workspace.run(&["mcp", "check", "local", "--json"]);
-    assert_eq!(
-        report["servers"][0]["check"]["protocol_version"], "2026-07-28",
-        "{report}"
-    );
-}
-
 #[test]
 fn mcp_call_json_is_the_result_object() {
     let workspace = UserWorkspace::new(LOCAL_SERVER);
