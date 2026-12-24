@@ -13,19 +13,29 @@ const fn is_invisible_format(ch: char) -> bool {
     )
 }
 
-/// Shows control characters, invisible format characters and backslashes
-/// escaped, so a line cannot hide what follows it or pass for another.
-pub(super) fn escape_controls(text: &str) -> String {
-    text.chars()
-        .map(|ch| {
-            let hidden = ch == '\\' || ch.is_control() || is_invisible_format(ch);
-            if hidden {
-                ch.escape_debug().to_string()
-            } else {
-                ch.to_string()
-            }
-        })
-        .collect()
+/// Shows control characters and invisible format characters by their number, as
+/// in `<1b>`, so a line cannot hide what follows it.
+///
+/// Text that already reads like such a number has its bracket shown the same
+/// way, `<3c>1b>`, so what is written out can never pass for a hidden character.
+/// Everything else, a backslash too, stands as it is.
+pub(super) fn show_hidden(text: &str) -> String {
+    let number = |ch: char| format!("<{:02x}>", u32::from(ch));
+    let mut out = String::with_capacity(text.len());
+    for (at, ch) in text.char_indices() {
+        let reads_as_number = || {
+            let rest = text.get(at.saturating_add(1)..).unwrap_or_default();
+            rest.split_once('>').is_some_and(|(digits, _)| {
+                digits.len() >= 2 && digits.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+        };
+        if ch.is_control() || is_invisible_format(ch) || ch == '<' && reads_as_number() {
+            out.push_str(&number(ch));
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// Closes a styled row.
@@ -170,4 +180,29 @@ pub(super) fn shorten_middle(text: &str, width: usize, ascii: bool) -> String {
     }
     tail.reverse();
     format!("{head}{marker}{}", tail.concat())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hidden_characters_are_shown_and_cannot_be_written_out() {
+        for (text, shown) in [
+            (r"C:\Users\me\app", r"C:\Users\me\app"),
+            ("a\u{1b}[2J\nb", "a<1b>[2J<0a>b"),
+            ("x\u{202e}y\u{200b}", "x<202e>y<200b>"),
+            // The same letters typed out are not the character.
+            ("echo <1b>[2J", "echo <3c>1b>[2J"),
+            (r"echo \x1b[2J", r"echo \x1b[2J"),
+            ("<\u{1b}>", "<<1b>>"),
+            // An ordinary redirection stays readable.
+            (
+                "sort <in >out; cat <a>b <<EOF",
+                "sort <in >out; cat <a>b <<EOF",
+            ),
+        ] {
+            assert_eq!(show_hidden(text), shown, "{text:?}");
+        }
+    }
 }

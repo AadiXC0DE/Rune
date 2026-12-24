@@ -223,6 +223,7 @@ pub(super) fn test_info_with(totals: Totals) -> SessionInfo<'static> {
         provider: "chat_completions",
         endpoint: "https://example.invalid/v1",
         mode: PermissionMode::Auto,
+        unsandboxed: false,
         effort: Effort::Auto,
         session_id: "sessiontest1".to_owned(),
         workspace: "/w",

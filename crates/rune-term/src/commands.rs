@@ -327,35 +327,54 @@ pub fn find(name: &str) -> Option<&'static Builtin> {
     BUILTINS.iter().find(|entry| entry.name == name)
 }
 
-/// Renders the table as the help text.
-///
-/// The name column is padded to the longest name so the descriptions line up,
-/// and the two commands that take no argument are still shown with their
-/// argument column empty rather than misaligned.
+/// The column the descriptions start at in the help text.
+const HELP_COLUMN: usize = 24;
+
+/// One row of the help text: what to type, then what it does. A long left part
+/// has its description on the next row, at the same column.
+fn help_row(left: &str, summary: &str) -> String {
+    if left.len().saturating_add(2) > HELP_COLUMN {
+        format!("{left}\n{:HELP_COLUMN$}{summary}", "")
+    } else {
+        format!("{left:<HELP_COLUMN$}{summary}")
+    }
+}
+
+/// Renders what somebody new needs, in six rows. `keys` says that keys are read
+/// one at a time, and `mode_key` how the key that changes the mode is written.
+#[must_use]
+pub fn render_first_steps(keys: bool, mode_key: &str) -> String {
+    let (stop, mode) = if keys {
+        ("esc", mode_key)
+    } else {
+        ("/cancel", "/permissions")
+    };
+    [
+        ("any text", "ask a question, or say what to change"),
+        (stop, "stop what is running now"),
+        ("/undo", "take back what the last turn did to your files"),
+        ("/model", "use another model, or another provider"),
+        (mode, "ask you before each change, work alone, or only plan"),
+        (
+            "/quit",
+            "leave; the conversation is kept, and `rune -c` goes on",
+        ),
+    ]
+    .map(|(left, summary)| help_row(left, summary))
+    .join("\n")
+}
+
+/// Renders the table as the help text, every description at the same column.
 #[must_use]
 pub fn render_help() -> String {
-    use std::fmt::Write as _;
-
-    let width = BUILTINS
+    BUILTINS
         .iter()
-        .map(|entry| entry.name.len().saturating_add(entry.arguments.len()))
-        .max()
-        .unwrap_or(0);
-    let mut out = String::new();
-    for entry in BUILTINS {
-        let left = if entry.arguments.is_empty() {
-            format!("/{}", entry.name)
-        } else {
-            format!("/{} {}", entry.name, entry.arguments)
-        };
-        let _ = writeln!(
-            out,
-            "{left:<width$}  {}",
-            entry.summary,
-            width = width.saturating_add(3)
-        );
-    }
-    out.trim_end().to_owned()
+        .map(|entry| {
+            let left = format!("/{} {}", entry.name, entry.arguments);
+            help_row(left.trim_end(), entry.summary)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Returns the indexes of `names` that match `word`, best first.
@@ -534,42 +553,31 @@ mod tests {
     #[test]
     fn the_help_text_lines_up_its_columns() {
         // Every description starts at the same column, so the list reads as a
-        // table rather than a ragged block. The column is found from the first
-        // line and checked against every other.
+        // table rather than a ragged block.
         let help = render_help();
-        let lines: Vec<&str> = help.lines().collect();
-        assert!(lines.len() > 1, "{help}");
-        // The name column is at most this wide, so the description starts after
-        // the padded name field.
-        let expected = BUILTINS
-            .iter()
-            .map(|e| {
-                if e.arguments.is_empty() {
-                    e.name.len().saturating_add(1)
-                } else {
-                    e.name
-                        .len()
-                        .saturating_add(1)
-                        .saturating_add(e.arguments.len())
-                        .saturating_add(1)
-                }
-            })
-            .max()
-            .unwrap_or(0)
-            .saturating_add(3);
         for entry in BUILTINS {
-            let line = lines
-                .iter()
-                .find(|line| {
-                    line.strip_prefix('/')
-                        .and_then(|rest| rest.strip_prefix(entry.name))
-                        .is_some_and(|rest| rest.starts_with(' '))
-                })
-                .unwrap_or_else(|| panic!("{} is missing", entry.name));
-            let at = line
-                .find(entry.summary)
-                .unwrap_or_else(|| panic!("no summary on {line:?}"));
-            assert_eq!(at, expected, "ragged on {line:?}");
+            let line = help
+                .lines()
+                .find(|line| line.ends_with(entry.summary))
+                .unwrap_or_else(|| panic!("{} has no line", entry.name));
+            assert_eq!(line.find(entry.summary), Some(HELP_COLUMN), "{line:?}");
+        }
+        let widest = help.lines().map(str::len).max().unwrap_or_default();
+        assert!(widest <= 100, "a row of {widest}");
+    }
+
+    #[test]
+    fn the_first_steps_are_six_rows_that_name_real_commands() {
+        for keys in [true, false] {
+            let steps = render_first_steps(keys, "shift-tab");
+            assert_eq!(steps.lines().count(), 6, "{steps}");
+            for line in steps.lines() {
+                let typed = line.split("  ").next().unwrap_or_default();
+                if let Some(name) = typed.strip_prefix('/') {
+                    // `/cancel` is read by a session of lines while a turn runs.
+                    assert!(name == "cancel" || find(name).is_some(), "{line}");
+                }
+            }
         }
     }
 }

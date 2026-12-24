@@ -96,7 +96,7 @@ fn a_held_action_is_put_to_the_user_with_the_reviewers_reason() {
         assert_eq!(outcome, expected, "{reason}");
         assert_eq!(asked.len(), 1);
         assert!(
-            asked[0].contains("why: held by the safety reviewer: it writes outside the project"),
+            asked[0].contains("why: a second model looked at it: it writes outside the project"),
             "{asked:?}"
         );
     }
@@ -114,10 +114,13 @@ fn a_command_that_destroys_or_publishes_is_put_to_the_user_whatever_a_review_say
     *host.approvals.requests.lock().expect("slot") = None;
     let asked = user.join().expect("answered");
     assert_eq!(asked.len(), 3, "each was asked about");
-    assert!(
-        asked[0].contains("why: `rm a.txt` needs a person's approval"),
-        "{asked:?}"
-    );
+    for (asked, why) in asked.iter().zip([
+        "why: `rm a.txt` deletes data or changes this machine",
+        "why: publishes your commits",
+        "why: deletes data or changes this machine",
+    ]) {
+        assert!(asked.ends_with(why), "{asked}");
+    }
 }
 
 #[test]
@@ -763,6 +766,7 @@ fn the_approval_menu_offers_a_project_rule_only_where_one_is_safe() {
         ]
     );
     let rows = ApprovalMenu::for_request(&shell_request("git push")).lines(
+        false,
         &Theme::no_color(),
         ColorDepth::Ansi256,
         &rune_term::keys::Keymap::defaults(),
@@ -770,7 +774,7 @@ fn the_approval_menu_offers_a_project_rule_only_where_one_is_safe() {
     assert_eq!(
         rows,
         [
-            "  y  run once",
+            "  y  run once (then enter)",
             "  n  deny",
             "  tab  deny and say what to do instead"
         ]
@@ -958,6 +962,7 @@ fn enter_needs_an_arrow_first() {
     );
     assert_eq!(menu.highlight, Some(menu.deny_row()));
     let rows = menu.lines(
+        false,
         &Theme::no_color(),
         ColorDepth::Ansi256,
         &rune_term::keys::Keymap::defaults(),
@@ -1057,7 +1062,7 @@ fn an_unextendable_file_is_left_alone() {
 }
 
 #[test]
-fn approval_lines_escape_control_characters() {
+fn approval_lines_show_hidden_characters_and_leave_a_backslash_alone() {
     let (answer, _response) = mpsc::sync_channel(1);
     let request = ApprovalRequest {
         tool: "shell".to_owned(),
@@ -1071,11 +1076,11 @@ fn approval_lines_escape_control_characters() {
         answer,
     };
     let lines = approval_lines(&request, 80).join("\n");
+    // A line of the command ends where its line break is shown.
     assert!(
-        lines.contains("\\n\\t\\u{1b}[2J\\u{202e}TAIL-END"),
+        lines.contains("  printf 'a\\b'<0a>\n    <09><1b>[2J<202e>TAIL-END\n"),
         "{lines}"
     );
-    assert!(lines.contains("a\\\\b"), "{lines}");
     assert!(!lines.contains('\u{1b}'));
     assert!(!lines.contains('"'), "{lines}");
     let narrow = approval_lines(&request, 12);
@@ -1379,4 +1384,69 @@ fn a_remembered_approval_covers_the_same_action_and_nothing_else() {
     );
     let (other, _) = host.request_approval("shell", "npm run e2e -- --all", "asked".to_owned());
     assert_eq!(other, Outcome::Ask);
+}
+
+#[test]
+fn a_reason_is_put_to_the_user_in_ordinary_words() {
+    let host = test_host();
+    let turned_off = "cannot be undone here: checkpoints are turned off";
+    for (target, reason, shown) in [
+        (
+            "make deploy",
+            "ask: no rule matched `make deploy`, so the mode's default applies",
+            PLAIN_APPROVAL_REASON,
+        ),
+        (
+            "ls; make deploy",
+            "ask: no rule matched `make deploy`, so the mode's default applies",
+            "no rule covers `make deploy`",
+        ),
+        (
+            "a.txt",
+            "ask: matched `write_file *` at the user layer",
+            "your rule `write_file *` asks about it",
+        ),
+        (
+            "rm a.txt",
+            "`rm a.txt` needs a person's approval: this session has no checkpoints",
+            turned_off,
+        ),
+        (
+            "git -C sub clean -fd",
+            "`git -C sub clean -fd` needs a person's approval: the subcommand destroys state or \
+             publishes an artifact",
+            "deletes files that git does not keep",
+        ),
+        ("x", "outside the workspace", "outside the workspace"),
+    ] {
+        assert_eq!(host.reason_for_a_person(target, reason), shown, "{reason}");
+    }
+    *lock_value(&host.undo.preimage_dir) = Some(Utf8PathBuf::from("/kept"));
+    assert_eq!(
+        host.reason_for_a_person(
+            "ls && rm a.txt",
+            "`rm a.txt` needs a person's approval: this session has no checkpoints"
+        ),
+        "`rm a.txt` cannot be undone here: this folder is not a git repository"
+    );
+}
+
+#[test]
+fn what_the_user_did_themselves_is_told_from_a_refusal() {
+    for (reason, own, row) in [
+        ("r; the user denied this command", true, Some("denied")),
+        (
+            "r; the user denied this change and said: no; not here",
+            true,
+            Some("denied: no; not here"),
+        ),
+        ("r; approval was cancelled", true, None),
+        ("held by the safety reviewer: r", false, None),
+        ("r; the user denied this once before", false, None),
+    ] {
+        assert_eq!(is_users_own(reason), own, "{reason}");
+        if own {
+            assert_eq!(denial_of(reason).as_deref(), row, "{reason}");
+        }
+    }
 }

@@ -77,7 +77,7 @@ with tempfile.TemporaryDirectory(prefix="rune-terminal-menu-") as directory:
         }
     })
     environment.update({
-        "HOME": directory,
+        "HOME": str(root / "home"),
         "XDG_CONFIG_HOME": str(root / "config"),
         "XDG_DATA_HOME": str(root / "data"),
         "XDG_STATE_HOME": str(root / "xdg-state"),

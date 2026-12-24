@@ -24,6 +24,7 @@ impl SessionHost {
             provider,
             endpoint,
             mode: self.mode(),
+            unsandboxed: self.unsandboxed,
             effort: self.effective_effort().1,
             session_id: self.session_id_name(),
             workspace: &self.workspace,
@@ -192,6 +193,15 @@ impl SessionHost {
     }
 }
 
+/// What `no sandbox` in the status row means, and what can be done about it.
+const NO_SANDBOX: &str = if cfg!(windows) {
+    "none: commands run as you, held back only by the permissions above; sandbox = \"windows\" \
+     in config.toml changes that on a recent Windows 11"
+} else {
+    "none: commands run as you, held back only by the permissions above; `rune doctor` says \
+     what is missing"
+};
+
 /// Renders the session's current state.
 ///
 /// Reads nothing from disk, because the point of the command is to answer
@@ -203,6 +213,9 @@ pub(super) fn render_status(info: &SessionInfo<'_>) -> String {
     let _ = writeln!(out, "provider       {}", info.provider);
     let _ = writeln!(out, "endpoint       {}", info.endpoint);
     let _ = writeln!(out, "permissions    {}", info.mode.label());
+    if info.unsandboxed {
+        let _ = writeln!(out, "sandbox        {NO_SANDBOX}");
+    }
     let _ = writeln!(out, "effort         {}", info.effort);
     let _ = writeln!(out, "session        {}", info.session_id);
     let _ = writeln!(out, "workspace      {}", info.workspace);
@@ -369,6 +382,8 @@ pub(super) struct SessionInfo<'a> {
     pub(super) endpoint: &'a str,
     /// Permission mode in force.
     pub(super) mode: PermissionMode,
+    /// Whether commands run without a sandbox.
+    pub(super) unsandboxed: bool,
     /// Reasoning effort in force.
     pub(super) effort: Effort,
     /// Session identifier.
@@ -560,6 +575,20 @@ mod tests {
         assert!(rendered.contains("picked/model"), "{rendered}");
         assert!(rendered.contains("chat_completions"), "{rendered}");
         assert!(rendered.contains("sessiontest1"), "{rendered}");
+    }
+
+    #[test]
+    fn what_no_sandbox_means_is_said_by_the_status_command() {
+        let mut host = test_host();
+        assert!(!host.status_line(120).contains("sandbox"));
+        assert!(!render_status(&host.info("p", "e")).contains("sandbox"));
+        host.unsandboxed = true;
+        assert!(host.status_line(120).contains("| no sandbox |"));
+        let rendered = render_status(&host.info("p", "e"));
+        assert!(
+            rendered.contains("\nsandbox        none: commands run as you, "),
+            "{rendered}"
+        );
     }
 
     #[test]

@@ -1,7 +1,7 @@
 failure-reported: 80x24, caret 2,13
-00|session ************|
-01|rune <version> · replay-fixture · auto · <workspace>|
-02|tip: @ mentions a file; tab completes it|
+00|rune <version> · replay-fixture · auto · <workspace>|
+01|tip: @ mentions a file; tab completes it|
+02|session ************|
 03||
 04|▌ fail|
 05||
@@ -11,7 +11,7 @@ failure-reported: 80x24, caret 2,13
 09|/connect adds a provider to go on with this conversation; enter tries chat_compl|
 10|etions again|
 11|/ commands   @ files   shift-tab mode   ctrl-j newline|
-12|replay-fixture | auto | ctx ~###k (request bytes)|
+12|replay-fixture | auto | ctx ###k|
 13|>|
 14||
 15||

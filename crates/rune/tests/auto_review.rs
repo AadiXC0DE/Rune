@@ -492,7 +492,7 @@ fn a_session_asks_about_a_held_action_and_runs_it_once_when_approved() {
     );
     assert!(
         run.stdout
-            .contains("why: held by the safety reviewer: FIXTURE_HOLD"),
+            .contains("why: a second model looked at it: FIXTURE_HOLD"),
         "{}\n{}",
         run.stdout,
         run.stderr
@@ -532,7 +532,7 @@ fn a_session_asks_about_a_removal_without_asking_the_reviewer() {
     assert!(run.reviews().is_empty(), "{:?}", run.reviews());
     assert!(
         run.stdout
-            .contains("why: `rm ran.txt` needs a person's approval"),
+            .contains("why: `rm ran.txt` cannot be undone here"),
         "{}",
         run.stdout
     );

@@ -152,36 +152,23 @@ fn mask_durations(line: &str) -> String {
     masked
 }
 
-/// Replaces each figure of the context estimate and of the room left with `#`.
+/// Replaces each figure of the context estimate with `#`.
 ///
 /// The estimate counts the system prompt, which holds the temporary workspace
 /// path, and that path is longer on some platforms than on others. The width
 /// is kept, so the layout of the status line is still compared exactly.
 fn mask_estimates(line: &str) -> String {
     let figure = |c: char| c.is_ascii_digit() || c == '.';
-    let hidden = |count: usize| "#".repeat(count);
-    let mut after_estimate = String::with_capacity(line.len());
-    for (index, piece) in line.split("ctx ~").enumerate() {
+    let mut masked = String::with_capacity(line.len());
+    for (index, piece) in line.split("ctx ").enumerate() {
         if index == 0 {
-            after_estimate.push_str(piece);
+            masked.push_str(piece);
             continue;
         }
         let tail = piece.trim_start_matches(figure);
-        after_estimate.push_str("ctx ~");
-        after_estimate.push_str(&hidden(piece.len().saturating_sub(tail.len())));
-        after_estimate.push_str(tail);
-    }
-    let pieces: Vec<&str> = after_estimate.split("k left)").collect();
-    let mut masked = String::with_capacity(line.len());
-    for (index, piece) in pieces.iter().enumerate() {
-        if index.saturating_add(1) == pieces.len() {
-            masked.push_str(piece);
-            break;
-        }
-        let head = piece.trim_end_matches(figure);
-        masked.push_str(head);
-        masked.push_str(&hidden(piece.len().saturating_sub(head.len())));
-        masked.push_str("k left)");
+        masked.push_str("ctx ");
+        masked.push_str(&"#".repeat(piece.len().saturating_sub(tail.len())));
+        masked.push_str(tail);
     }
     masked
 }
@@ -211,10 +198,6 @@ fn screen_snapshot(stage: &str, cols: u16, rows: u16, grid: &Grid) -> String {
                 }
                 _ => masked,
             };
-        }
-        // An approval names the fixture's temporary directory.
-        if line.starts_with("  in /") {
-            "  in <dir>".clone_into(&mut line);
         }
         // The fixture's temporary path and session id vary each launch. Only
         // that suffix is masked; model, prompt and menu stay exact.
@@ -579,10 +562,12 @@ fn approval_prompt_grids() {
     assert!(open.contains("  y  run once"), "{actual}");
     assert!(open.contains("  n  deny"), "{actual}");
     let cancelled = stage_rows(&actual, "approval-cancelled").join("\n");
-    assert!(cancelled.contains("cancelled"), "{actual}");
+    // What the user stopped is said once.
+    assert!(cancelled.contains("[interrupted]"), "{actual}");
+    assert!(!cancelled.contains("refused"), "{actual}");
     let write = stage_rows(&actual, "approval-write").join("\n");
     assert!(
-        write.contains("wants to change grid-notes.txt:"),
+        write.contains("wants to change grid-notes.dat:"),
         "{actual}"
     );
     assert!(write.contains("new file, 2 lines"), "{actual}");

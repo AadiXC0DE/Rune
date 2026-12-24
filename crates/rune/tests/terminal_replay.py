@@ -113,7 +113,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
                 return
             if scenario == "edit":
                 self.answer_choices(tool_step(tool_call(0, "edit_file", {
-                    "path": "app.txt", "old_string": "beta",
+                    "path": "app.dat", "old_string": "beta",
                     "new_string": "BETA\nbeta two",
                 })) if len(prompts) == 1 else text_step(
                     "EDIT-DONE" if len(prompts) == 2 else "EDIT-CHECKED"
@@ -122,7 +122,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
             if scenario == "approval":
                 if prompts[-1] == "write":
                     self.answer_choices(tool_step(tool_call(0, "write_file", {
-                        "path": "grid-notes.txt",
+                        "path": "grid-notes.dat",
                         "content": "first note\nsecond note\n",
                     })))
                 else:
@@ -284,7 +284,7 @@ with tempfile.TemporaryDirectory(prefix="rune-r034-") as directory:
         for index in range(4):
             (root / f"part-{index}.txt").write_text(f"part {index}\n")
     if scenario == "edit":
-        (root / "app.txt").write_text("alpha\nbeta\ngamma\n")
+        (root / "app.dat").write_text("alpha\nbeta\ngamma\n")
     if scenario.startswith("help-"):
         commands = root / ".rune" / "commands"
         commands.mkdir(parents=True)
@@ -306,7 +306,7 @@ with tempfile.TemporaryDirectory(prefix="rune-r034-") as directory:
         }
     })
     environment.update({
-        "HOME": directory,
+        "HOME": str(root / "home"),
         "XDG_CONFIG_HOME": str(root / "config"),
         "XDG_DATA_HOME": str(root / "data"),
         "XDG_STATE_HOME": str(root / "xdg-state"),
@@ -526,7 +526,7 @@ with tempfile.TemporaryDirectory(prefix="rune-r034-") as directory:
             capture("edit-finished", b"edit\r", "EDIT-CHECKED\r\n")
             assert len(prompts) == 3, prompts
             assert prompts[2].startswith("<harness_check>"), prompts
-            assert (root / "app.txt").read_text() == "alpha\nBETA\nbeta two\ngamma\n"
+            assert (root / "app.dat").read_text() == "alpha\nBETA\nbeta two\ngamma\n"
         elif scenario == "failure":
             os.write(master, b"fail\r")
             wait_for("error: ", offset)
@@ -543,7 +543,7 @@ with tempfile.TemporaryDirectory(prefix="rune-r034-") as directory:
                     repaint=b"\x1b[?25l\r\x1b[1G\x1b[?25h")
             time.sleep(0.4)
             cancelled_at = len(transcript)
-            capture("approval-cancelled", b"\x03", "cancelled")
+            capture("approval-cancelled", b"\x03", "[interrupted]")
             # The interrupted turn ends before the next prompt is typed.
             wait_for("/ commands", cancelled_at)
             capture("approval-write", b"write\r", "+ second note",

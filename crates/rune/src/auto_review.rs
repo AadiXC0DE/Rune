@@ -359,9 +359,12 @@ pub fn foresee_tool(tool: &str) -> Option<Foreseen> {
     })
 }
 
-/// The reason shown for a held call, to the user it is put to or in a refusal.
+/// Begins the reason for a call the reviewer held.
+pub const HELD: &str = "held by the safety reviewer: ";
+
+/// The reason for a held call, as a refusal gives it.
 pub fn held_reason(why: &str) -> String {
-    format!("held by the safety reviewer: {why}")
+    format!("{HELD}{why}")
 }
 
 /// Returns true when `message` contains exactly the address `url`.

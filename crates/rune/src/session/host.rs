@@ -17,7 +17,7 @@ use rune_term::transcript::Entry;
 use rune_tools::contract::{ExecutionContext, ToolOutput};
 use rune_tools::registry::Registry;
 
-use super::approval::approval_preview;
+use super::approval::{NO_CHECKPOINTS, approval_preview, denial_row, is_users_own};
 use super::compaction::request_estimate;
 use super::doing::Doing;
 use super::models::lock_model;
@@ -538,10 +538,12 @@ impl Host for SessionHost {
             } => self.call_finished(call, output, *elapsed),
             Event::ToolDenied { call, reason } => {
                 let mut lines = self.narration_rows();
-                lines.extend(
-                    self.entry_rows(&[Entry::notice(format!("refused {}: {reason}", call.name))]),
-                );
-                self.commit_lines(&lines);
+                lines.extend(self.refusal_rows(&call.name, reason));
+                if lines.is_empty() {
+                    self.draw_stream();
+                } else {
+                    self.commit_lines(&lines);
+                }
             }
             Event::PlanUpdated { update } => self.plan_changed(update),
             Event::Notice { text } => self.draw_notice(text),
@@ -715,12 +717,7 @@ impl Host for SessionHost {
         arguments: &serde_json::Value,
     ) -> (Outcome, String) {
         let _one = self.subagent.as_ref().map(|bridge| bridge.one_decision());
-        *lock_value(&self.approvals.cwd) = Some(
-            arguments
-                .get("cwd")
-                .and_then(serde_json::Value::as_str)
-                .map_or_else(|| self.shown_workspace(), str::to_owned),
-        );
+        *lock_value(&self.approvals.cwd) = self.shown_cwd(arguments);
         let decision = self.request_approval_with(
             rune_tools::shell::OUTSIDE_SANDBOX,
             command.unwrap_or_default(),
@@ -768,12 +765,9 @@ impl Host for SessionHost {
         if let Ok(mut slot) = self.approvals.preview.lock() {
             *slot = preview;
         }
-        *lock_value(&self.approvals.cwd) = (name == "shell").then(|| {
-            arguments
-                .get("cwd")
-                .and_then(serde_json::Value::as_str)
-                .map_or_else(|| self.shown_workspace(), str::to_owned)
-        });
+        *lock_value(&self.approvals.cwd) = (name == "shell")
+            .then(|| self.shown_cwd(arguments))
+            .flatten();
         let decision = self.settle(name, target, arguments);
         if let Ok(mut slot) = self.approvals.preview.lock() {
             slot.clear();
@@ -810,13 +804,22 @@ impl Host for SessionHost {
     }
 }
 
+impl SessionHost {
+    /// The rows for a call that was not allowed. What the user decided was
+    /// already said where they decided it, except in a session of lines.
+    fn refusal_rows(&self, name: &str, reason: &str) -> Vec<String> {
+        let row = match is_users_own(reason) {
+            true if self.accessible => denial_row(None),
+            true => return Vec::new(),
+            false => format!("refused {name}: {reason}"),
+        };
+        self.entry_rows(&[Entry::notice(row)])
+    }
+}
+
 impl crate::auto_review::Keeper for SessionHost {
     fn keep(&self, files: &[String], command: &str) -> std::result::Result<(), String> {
-        let checkpoints = self
-            .undo
-            .checkpoints
-            .as_ref()
-            .ok_or("this session has no checkpoints")?;
+        let checkpoints = self.undo.checkpoints.as_ref().ok_or(NO_CHECKPOINTS)?;
         let held = checkpoints.hold(checkpoints.turn(), files, command, false, HOLD_WAIT)?;
         self.show_checkpoint_notices();
         if let crate::checkpoint::Held::Now(commit) = held {

@@ -89,13 +89,26 @@ impl Conversation<'_> {
             &mut captured,
         )?;
         if name == "help" {
+            let (keyed, keymap) = (keys.reader.is_active(), keys.reader.keymap());
+            let mode_key = keymap
+                .keys("mode_cycle")
+                .first()
+                .map(|key| key.replace('+', "-"));
+            // What somebody new needs comes before the whole list.
+            let mut page = format!(
+                "{}\n\nEvery command:\n",
+                rune_term::commands::render_first_steps(
+                    keyed,
+                    &mode_key.unwrap_or_else(|| "/permissions".to_owned())
+                )
+            )
+            .into_bytes();
+            page.append(&mut captured);
+            captured = page;
             let _ = writeln!(
                 captured,
                 "\n{}",
-                rune_term::input::render_bindings_help(
-                    keys.reader.is_active(),
-                    keys.reader.keymap()
-                )
+                rune_term::input::render_bindings_help(keyed, keymap)
             );
             // A terminal reads it in the viewer instead of scrollback.
             if keys.reader.is_active() && !host.accessible {
@@ -103,7 +116,7 @@ impl Conversation<'_> {
                 view_text(
                     keys.reader,
                     host,
-                    vec![Entry::notice("commands and keys"), Entry::notice(&text)],
+                    vec![Entry::page(format!("commands and keys\n\n{text}"))],
                 )?;
                 return Ok(Step::Continue);
             }

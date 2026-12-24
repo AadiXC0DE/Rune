@@ -257,10 +257,10 @@ fn render_context(
     let reset = rune_term::engine::Style::RESET;
     let letters = depth == ColorDepth::Ansi16 || depth == ColorDepth::None;
     let total = breakdown.total_tokens;
-    let estimated = if breakdown.anchored {
-        ""
+    let known = if breakdown.anchored {
+        ", as the provider counted them"
     } else {
-        " (estimated)"
+        ", estimated from the size of the request"
     };
     let mut rows = Vec::new();
     match breakdown.ceiling_tokens {
@@ -293,7 +293,7 @@ fn render_context(
             rows.push(bar);
             let percent = total.saturating_mul(100).checked_div(ceiling).unwrap_or(0);
             rows.push(format!(
-                "{} of {} tokens ({percent}%){estimated} \u{b7} compaction at {} \u{b7} {} free",
+                "{} of {} tokens ({percent}%){known} \u{b7} compaction at {} \u{b7} {} free",
                 footer::format_tokens(total),
                 footer::format_tokens(ceiling),
                 footer::format_tokens(ceiling),
@@ -301,7 +301,7 @@ fn render_context(
             ));
         }
         None => rows.push(format!(
-            "{} tokens{estimated}, window size unknown",
+            "{} tokens{known}; window size unknown",
             footer::format_tokens(total)
         )),
     }
@@ -363,15 +363,14 @@ mod tests {
             .used
             .store(1234, std::sync::atomic::Ordering::Relaxed);
         *host.meter.source.lock().expect("source") = Some("saved usage");
-        assert!(host.status_line(120).contains("ctx ~1.2k (saved usage)"));
+        assert!(host.status_line(120).contains("| ctx <1% |"));
         assert!(render_status(&host.info("p", "e")).contains("saved usage (estimate)"));
         host.record_context_size(0);
-        assert!(host.status_line(120).contains("saved usage"));
+        assert_eq!(host.info("p", "e").context_source, Some("saved usage"));
         host.record_context_size(1000);
         let info = host.info("p", "e");
         assert_eq!(info.context_used, 1000);
         assert_eq!(info.context_source, None);
-        assert!(!host.status_line(120).contains("saved usage"));
         *host.meter.source.lock().expect("source") = Some("history bytes");
         host.forget_context();
         let info = host.info("p", "e");
@@ -390,7 +389,6 @@ mod tests {
         assert!(initial.context_used > 0);
         assert_eq!(initial.context_source, Some("request bytes"));
         assert!(render_status(&initial).contains("request bytes (estimate)"));
-        assert!(host.status_line(120).contains("(request bytes)"));
 
         history.push_user("fixture question");
         history.push_assistant(vec![rune_net::message::ContentPart::Text {
@@ -405,7 +403,6 @@ mod tests {
             .expect("usage");
         assert_eq!(host.info("p", "e").context_used, 1300);
         assert!(render_status(&host.info("p", "e")).contains("context source provider-reported"));
-        assert!(host.status_line(120).contains("(provider-reported)"));
 
         for usage in [
             Usage::default(),
@@ -423,7 +420,6 @@ mod tests {
             let info = host.info("p", "e");
             assert!(info.context_used > initial.context_used);
             assert_eq!(info.context_source, Some("request bytes"));
-            assert!(!host.status_line(120).contains("provider-reported"));
         }
         host.record_context_usage(
             &history,
@@ -436,7 +432,6 @@ mod tests {
         .expect("zero report");
         assert_eq!(host.info("p", "e").context_used, 0);
         assert_eq!(host.info("p", "e").context_source, None);
-        assert!(host.status_line(120).contains("(provider-reported)"));
     }
 
     #[test]
@@ -542,7 +537,7 @@ mod tests {
         assert!(!plain.contains('\u{2588}'), "{plain}");
         assert_eq!(plain.chars().count(), 38, "{plain}");
         assert!(
-            view[1].starts_with("6.0k of 10.0k tokens (60%)"),
+            view[1].starts_with("6.0k of 10.0k tokens (60%), "),
             "{}",
             view[1]
         );
@@ -561,6 +556,9 @@ mod tests {
             ColorDepth::Ansi16,
             false,
         );
-        assert_eq!(unknown[0], "10 tokens, window size unknown");
+        assert_eq!(
+            unknown[0],
+            "10 tokens, as the provider counted them; window size unknown"
+        );
     }
 }

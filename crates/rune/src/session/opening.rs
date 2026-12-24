@@ -452,10 +452,10 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         None
     };
 
-    // The session identifier is announced up front so a resumed-or-new session
-    // can be named later without consulting the listing. It goes through the
-    // renderer like everything else, so the rows it occupies are known to the
-    // component that later redraws over them.
+    // What runs where comes first. The session identifier closes the opening, so
+    // a script or a report can name the session without consulting the listing.
+    // It goes through the renderer like everything else, so the rows it occupies
+    // are known to the component that later redraws over them.
     {
         let banner = format!(
             "session {}",
@@ -475,8 +475,8 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
             )
         });
         let mut opening = if config.accessible {
-            let mut entries = vec![Entry::notice(banner)];
-            entries.extend(about.map(Entry::notice));
+            let mut entries: Vec<Entry> = about.map(Entry::notice).into_iter().collect();
+            entries.push(Entry::notice(banner));
             entries.push(Entry::notice(
                 "accessible mode: enter one line per prompt; /cancel stops a running turn; /exit quits",
             ));
@@ -487,7 +487,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
             // One row: the line is a summary, cut rather than wrapped.
             let width = usize::from(host.width());
             let about = about.map(|about| shorten(&about, width, host.ascii));
-            intro_rows(banner, about, tip, &dim)
+            intro_rows(&banner, about, tip, &dim)
         };
         let notices: Vec<Entry> = theme_warning
             .iter()
@@ -653,13 +653,15 @@ fn version_row(
     format!("rune {version} {dot} {model} {dot} {mode} {dot} {place}")
 }
 
-/// The opening rows: `session {id}`, then, with the banner on, the version
-/// line and a tip, both in `dim`.
-fn intro_rows(session: String, about: Option<String>, tip: Option<&str>, dim: &str) -> Vec<String> {
-    let mut rows = vec![session];
-    rows.extend(about.map(|about| styled(dim, &about)));
-    rows.extend(tip.map(|tip| styled(dim, &format!("tip: {tip}"))));
-    rows
+/// The opening rows in `dim`: with the banner on the version line and a tip, then
+/// `session {id}`, which nobody needs first.
+fn intro_rows(session: &str, about: Option<String>, tip: Option<&str>, dim: &str) -> Vec<String> {
+    about
+        .into_iter()
+        .chain(tip.map(|tip| format!("tip: {tip}")))
+        .chain([session.to_owned()])
+        .map(|row| styled(dim, &row))
+        .collect()
 }
 
 /// The tip at `index`, rotating through the list.
@@ -763,10 +765,9 @@ mod tests {
             true,
         );
         assert_eq!(elsewhere, "rune 1 - m - ask - /srv/x");
-        let rows = intro_rows("session abc".to_owned(), Some(row), Some("a tip"), "");
-        assert_eq!(rows[0], "session abc");
-        assert!(rows[1].starts_with("rune 1.2.3"));
-        assert_eq!(rows[2], "tip: a tip");
+        let rows = intro_rows("session abc", Some(row), Some("a tip"), "");
+        assert!(rows[0].starts_with("rune 1.2.3"));
+        assert_eq!(rows[1..], ["tip: a tip", "session abc"]);
     }
 
     #[cfg(windows)]
@@ -785,10 +786,7 @@ mod tests {
 
     #[test]
     fn banner_false_keeps_only_the_session_row() {
-        assert_eq!(
-            intro_rows("session abc".to_owned(), None, None, ""),
-            ["session abc"]
-        );
+        assert_eq!(intro_rows("session abc", None, None, ""), ["session abc"]);
     }
 
     #[test]

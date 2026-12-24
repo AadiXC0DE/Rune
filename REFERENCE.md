@@ -1973,7 +1973,9 @@ When Rune asks before an action, it shows the whole of it and these keys:
 
 `a` and `p` are there only when the answer can be remembered. A command that
 changes things beyond undoing, such as a deletion or a push, cannot be
-and runs only after `y` and then Enter, so a held key never runs it. Up and Down select an
+and runs only after `y` and then Enter, so a held key never runs it. The folder is shown
+when it is not the project. A character that would be invisible is shown by its number, as
+in `<1b>`, and text that only looks like one as `<3c>1b>`. Up and Down select an
 answer and Enter gives it; Enter alone does nothing. Keys typed before the question
 appears and in its first 300 ms are ignored.
 
@@ -2480,7 +2482,7 @@ described nowhere else here:
 | `model_catalog` | `true`, `false` | download the published prices and context windows when they are missing or a day old |
 | `session_titles` | `true`, `false` | name a session after its first prompt |
 | `banner` | `true`, `false` | open a session with the version and a tip |
-| `statusline` | every field | the fields of the status row, the most important first: `model`, `mode`, `unsandboxed`, `context`, `queued`, `agents`, `effort`, `net`, `branch`, `mcp`, `cost`, `tasks`, `workspace`, `session` |
+| `statusline` | every field | the fields of the status row, the most important first: `model`, `mode`, `unsandboxed` (shown as `no sandbox`), `context`, `queued`, `agents`, `effort`, `net`, `branch`, `mcp`, `cost`, `tasks`, `workspace`, `session` |
 | `terminal_title` | `true`, `false` | show the session and its state in the title of the window |
 | `terminal_status` | `true`, `false` | tell a terminal that shows it, and Herdr, what the session is doing; see [Saved sessions](#saved-sessions) |
 | `notify` | `auto`, `bell`, `off` | tell you that a turn ended or waits for you while the terminal is in the background |

@@ -485,7 +485,7 @@ fn a_session_removes_a_file_without_a_prompt_and_undo_brings_it_back() {
     );
     let shown = String::from_utf8_lossy(&run.output.stdout).into_owned();
     assert_eq!(run.reviews(), 0, "{shown}");
-    assert!(!shown.contains("needs a person"), "{shown}");
+    assert!(!shown.contains("type y to run once"), "{shown}");
     assert!(
         !run.result("remove").contains("was not"),
         "{}",
@@ -509,14 +509,8 @@ fn a_session_still_asks_about_an_ignored_file_and_a_typed_removal() {
         "Remove it.\nn\n!rm tracked.bin\nn\n/quit\n",
     );
     let shown = String::from_utf8_lossy(&run.output.stdout).into_owned();
-    assert!(
-        shown.contains("why: `rm secret.env` needs a person's approval: git ignores `secret.env`"),
-        "{shown}"
-    );
-    assert!(
-        shown.contains("why: `rm tracked.bin` needs a person's approval: undo covers"),
-        "{shown}"
-    );
+    assert!(shown.contains("why: git ignores `secret.env`"), "{shown}");
+    assert!(shown.contains("why: undo covers"), "{shown}");
     assert!(project.read("secret.env").is_some());
     assert!(project.read("tracked.bin").is_some());
 }

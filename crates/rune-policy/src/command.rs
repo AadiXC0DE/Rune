@@ -82,8 +82,10 @@ const REASON_READ_ONLY_PROGRAM: &str = "the program only reads";
 const REASON_READ_ONLY_GIT: &str = "the git subcommand only reads";
 const REASON_WRITING_FLAG: &str = "a flag makes the program write";
 const REASON_OUTPUT_OPERAND: &str = "a second operand names a file the program writes";
-const REASON_DESTRUCTIVE_PROGRAM: &str = "the program destroys data or the machine";
-const REASON_DESTRUCTIVE_SUBCOMMAND: &str =
+/// The reason for a program that destroys data or changes the machine.
+pub const REASON_DESTRUCTIVE_PROGRAM: &str = "the program destroys data or the machine";
+/// The reason for a subcommand that destroys something or publishes it.
+pub const REASON_DESTRUCTIVE_SUBCOMMAND: &str =
     "the subcommand destroys state or publishes an artifact";
 const REASON_FILESYSTEM_ROOT: &str = "an argument names a filesystem root";
 const REASON_SHELL_SCRIPT: &str = "the shell script names a destructive program";

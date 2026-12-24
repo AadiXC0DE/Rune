@@ -1,35 +1,35 @@
 completion-last: 32x8, caret 3,4
-00|tip: @ mentions a file; tab comp|
-01|letes it|
+00|letes it|
+01|session ************|
 02|up/down select   tab complete|
-03|menu-model-01 | auto|
+03|menu-model-01 | auto | ctx ###k|
 04|> /|
 05|  /terminal-setup|
 06|> /quit|
 07|  38-39 of 39|
 completion-closed: 32x8, caret 2,4
-00|tip: @ mentions a file; tab comp|
-01|letes it|
+00|letes it|
+01|session ************|
 02|/ commands   @ files|
-03|menu-model-01 | auto|
+03|menu-model-01 | auto | ctx ###k|
 04|>|
 05||
 06||
 07||
 model-last: 32x8, caret 2,4
-00|tip: @ mentions a file; tab comp|
-01|letes it|
+00|letes it|
+01|session ************|
 02|up/down select   tab complete|
-03|menu-model-01 | auto|
+03|menu-model-01 | auto | ctx ###k|
 04|>|
 05|  menu-model-14|
 06|> menu-model-15|
 07|  14-15 of 16|
 model-closed: 32x8, caret 2,4
-00|tip: @ mentions a file; tab comp|
-01|letes it|
+00|letes it|
+01|session ************|
 02|/ commands   @ files|
-03|menu-model-01 | auto|
+03|menu-model-01 | auto | ctx ###k|
 04|>|
 05||
 06||

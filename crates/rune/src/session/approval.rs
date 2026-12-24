@@ -25,7 +25,7 @@ use super::doing::Doing;
 use super::permissions::lock_rules;
 use super::pickers::draw_field;
 use super::screen::{LockedSink, RowKind};
-use super::text::{escape_controls, styled};
+use super::text::{show_hidden, styled};
 use super::{SessionHost, hosts, lock_value};
 use crate::auto_review::{Left, OpenCall};
 
@@ -110,11 +110,104 @@ impl From<ApprovalOutcome> for ApprovalAnswer {
     }
 }
 
+/// Why undo cannot take back a call, as the policy says it.
+pub(super) const NO_CHECKPOINTS: &str = "this session has no checkpoints";
+
+/// What a command does whose subcommand destroys something or publishes it.
+fn what_a_subcommand_does(command: &str) -> &'static str {
+    let mut words = command.split_whitespace();
+    let program = words.next().unwrap_or_default();
+    let program = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let has = |wanted: &str| words.clone().any(|word| word == wanted);
+    match program.trim_end_matches(".exe") {
+        "git" if has("push") => "publishes your commits",
+        "git" if has("clean") => "deletes files that git does not keep",
+        "git" if has("reset") => "throws away changes that are not committed",
+        "git" => "rewrites the history",
+        "docker" | "podman" => "publishes an image",
+        "kubectl" => "deletes what runs in your cluster",
+        _ => "publishes a package",
+    }
+}
+
+/// Why the rules left a request to the user, in words for them. That no rule
+/// covers it is what the mode is for, so it needs no reason, unless it is only
+/// a part of the line.
+fn rule_for_a_person(target: &str, why: &str) -> String {
+    if let Some((part, _)) = why
+        .strip_prefix("no rule matched `")
+        .and_then(|rest| rest.rsplit_once("`, so "))
+    {
+        return if part.trim() == target.trim() {
+            PLAIN_APPROVAL_REASON.to_owned()
+        } else {
+            format!("no rule covers `{part}`")
+        };
+    }
+    let rule = why
+        .strip_prefix("matched ")
+        .and_then(|rest| rest.strip_suffix(" layer")?.rsplit_once(" at the "));
+    match rule {
+        Some((rule, "user")) => format!("your rule {rule} asks about it"),
+        Some((rule, "project")) => format!("this project's rule {rule} asks about it"),
+        Some((rule, "default")) => format!("Rune's own rule {rule} asks about it"),
+        _ => why.to_owned(),
+    }
+}
+
 /// How a user who is asked too often about reviewed actions decides them all.
 const ASK_MODE_HINT: &str = "`/permissions ask` asks you about each one instead";
 
 impl SessionHost {
-    /// Where the call being decided works, as an approval shows it.
+    /// Where the command being decided would run, or `None` when that is the
+    /// folder of the project.
+    pub(super) fn shown_cwd(&self, arguments: &serde_json::Value) -> Option<String> {
+        let base = self.shown_workspace();
+        let cwd = arguments
+            .get("cwd")
+            .and_then(serde_json::Value::as_str)
+            .map_or_else(|| base.clone(), str::to_owned);
+        let project = Utf8Path::new(&base).join(&cwd) == Utf8Path::new(&self.workspace);
+        (!project).then_some(cwd)
+    }
+
+    /// The reason for a request in words for the person who decides it. What the
+    /// model is told stays as the policy wrote it.
+    fn reason_for_a_person(&self, target: &str, reason: &str) -> String {
+        if let Some(why) = reason.strip_prefix(crate::auto_review::HELD) {
+            return format!("a second model looked at it: {why}");
+        }
+        if let Some(why) = reason.strip_prefix("ask: ") {
+            return rule_for_a_person(target, why);
+        }
+        let Some((part, why)) = reason
+            .split_once(rune_policy::review::NEEDS_A_PERSON)
+            .and_then(|(part, why)| {
+                let part = part.strip_prefix('`')?.strip_suffix('`')?;
+                Some((part, why.strip_prefix(": ")?))
+            })
+        else {
+            return reason.to_owned();
+        };
+        let why = match why {
+            NO_CHECKPOINTS if lock_value(&self.undo.preimage_dir).is_some() => {
+                "cannot be undone here: this folder is not a git repository"
+            }
+            NO_CHECKPOINTS => "cannot be undone here: checkpoints are turned off",
+            rune_policy::command::REASON_DESTRUCTIVE_PROGRAM => {
+                "deletes data or changes this machine"
+            }
+            rune_policy::command::REASON_DESTRUCTIVE_SUBCOMMAND => what_a_subcommand_does(part),
+            other => other,
+        };
+        if part == target.trim() {
+            why.to_owned()
+        } else {
+            format!("`{part}` {why}")
+        }
+    }
+
+    /// Where the call being decided works.
     pub(super) fn shown_workspace(&self) -> String {
         rune_agent::acting::workspace(Utf8Path::new(&self.workspace)).into_string()
     }
@@ -274,7 +367,7 @@ impl SessionHost {
         let request = ApprovalRequest {
             tool: tool.to_owned(),
             target: target.to_owned(),
-            reason: reason.clone(),
+            reason: self.reason_for_a_person(target, &reason),
             rememberable,
             project_pattern: rememberable
                 .then(|| rune_policy::approval::project_pattern(tool, target))
@@ -299,7 +392,7 @@ impl SessionHost {
         }
         loop {
             if self.cancellation.is_cancelled() || rune_agent::acting::stopped() {
-                return (Outcome::Deny, format!("{reason}; approval was cancelled"));
+                return (Outcome::Deny, format!("{reason}{CANCELLED}"));
             }
             let received = response.recv_timeout(rune_term::shell::POLL_INTERVAL);
             let message = received
@@ -342,7 +435,7 @@ impl SessionHost {
                 // Escape cancels the turn before it answers, so a refusal that
                 // arrives after a cancel is the cancel, whichever was seen first.
                 Ok(_) if self.cancellation.is_cancelled() => {
-                    return (Outcome::Deny, format!("{reason}; approval was cancelled"));
+                    return (Outcome::Deny, format!("{reason}{CANCELLED}"));
                 }
                 Ok(_) => {
                     return (
@@ -552,7 +645,13 @@ struct ApprovalMenu {
 impl ApprovalMenu {
     /// The rows a request offers.
     fn for_request(request: &ApprovalRequest) -> Self {
-        let mut rows = vec![("approve_once", "run once", ApprovalOutcome::RunOnce)];
+        let confirm = !request.rememberable && names_command(&request.tool);
+        let once = if confirm {
+            "run once (then enter)"
+        } else {
+            "run once"
+        };
+        let mut rows = vec![("approve_once", once, ApprovalOutcome::RunOnce)];
         if request.rememberable {
             rows.push((
                 "approve_session",
@@ -576,7 +675,7 @@ impl ApprovalMenu {
         Self {
             rows,
             highlight: None,
-            confirm: !request.rememberable && names_command(&request.tool),
+            confirm,
         }
     }
 
@@ -608,20 +707,22 @@ impl ApprovalMenu {
     }
 
     /// The menu rows, each led by the first key bound to it, the highlighted
-    /// one marked.
+    /// one marked, or while `armed` the one that Enter now runs.
     fn lines(
         &self,
+        armed: bool,
         theme: &Theme,
         depth: ColorDepth,
         keymap: &rune_term::keys::Keymap,
     ) -> Vec<String> {
         let accent = theme.sgr(Slot::Accent, depth);
+        let marked = if armed { Some(0) } else { self.highlight };
         self.rows
             .iter()
             .enumerate()
             .map(|(index, (id, text, _))| {
                 let key = keymap.keys(id).into_iter().next().unwrap_or_default();
-                if self.highlight == Some(index) {
+                if marked == Some(index) {
                     styled(&accent, &format!("> {key}  {text}"))
                 } else {
                     format!("  {key}  {text}")
@@ -790,6 +891,32 @@ fn denial_reason(reason: &str, tool: &str, message: Option<&str>) -> String {
     }
 }
 
+/// Whether a refusal is the user's own, whether they denied the call or stopped
+/// the turn: they know it, and need no second line about it.
+pub(super) fn is_users_own(reason: &str) -> bool {
+    reason.ends_with(CANCELLED)
+        || reason
+            .split_once("; the user denied this ")
+            .is_some_and(|(_, rest)| {
+                matches!(rest, "command" | "change" | "call")
+                    || rest
+                        .split_once(' ')
+                        .is_some_and(|(_, said)| said.starts_with("and said: "))
+            })
+}
+
+/// The row that was shown for a denial the user gave, or `None` when they
+/// stopped the turn, which says so itself.
+pub(super) fn denial_of(reason: &str) -> Option<String> {
+    let (_, rest) = reason.split_once("; the user denied this ")?;
+    Some(denial_row(
+        rest.split_once(" and said: ").map(|(_, said)| said),
+    ))
+}
+
+/// Ends the reason of a call that was waiting when the turn was stopped.
+const CANCELLED: &str = "; approval was cancelled";
+
 /// The row committed after a denial: what the user said, or that it was denied.
 pub(super) fn denial_row(message: Option<&str>) -> String {
     message.map_or_else(
@@ -876,7 +1003,7 @@ fn collect_approval_inner(
         }
     }
     let lines = host.spaced(RowKind::Notice, &lines);
-    let rows = menu.lines(&host.theme(), host.depth, reader.keymap());
+    let rows = menu.lines(false, &host.theme(), host.depth, reader.keymap());
     if draw_choice(host, "permission required", &rows, &lines, false).is_err() {
         return ApprovalOutcome::Deny.into();
     }
@@ -889,7 +1016,7 @@ fn collect_approval_inner(
             return ApprovalOutcome::Deny.into();
         }
         if !settled {
-            let rows = menu.lines(&host.theme(), host.depth, reader.keymap());
+            let rows = menu.lines(false, &host.theme(), host.depth, reader.keymap());
             let quiet = wait_for_quiet(host, reader, typed.take(), &mut |idle| {
                 draw_choice(host, "permission required", &rows, &[], idle)
             });
@@ -932,7 +1059,7 @@ fn collect_approval_inner(
                             return ApprovalOutcome::AlwaysForProject.into();
                         }
                         *lock_value(&host.approvals.hint) = Some(menu.hint());
-                        let rows = menu.lines(&host.theme(), host.depth, reader.keymap());
+                        let rows = menu.lines(false, &host.theme(), host.depth, reader.keymap());
                         if draw_choice(host, "permission required", &rows, &[], false).is_err() {
                             return ApprovalOutcome::Deny.into();
                         }
@@ -965,7 +1092,7 @@ fn collect_approval_inner(
                 }
             }
         }
-        let rows = menu.lines(&host.theme(), host.depth, reader.keymap());
+        let rows = menu.lines(armed, &host.theme(), host.depth, reader.keymap());
         // Also refreshes dimensions when no input arrives.
         if draw_choice(host, "permission required", &rows, &[], idle).is_err() {
             return ApprovalOutcome::Deny.into();
@@ -1039,12 +1166,12 @@ fn names_command(tool: &str) -> bool {
     matches!(tool, "shell" | rune_tools::shell::OUTSIDE_SANDBOX)
 }
 
-/// The request as committed above the menu. Control characters are shown
-/// escaped, so what is on screen is what would run; the approved scope is the
+/// The request as committed above the menu. Hidden characters are shown by
+/// their number, so what is on screen is what would run; the approved scope is the
 /// original text.
 pub(super) fn approval_lines(request: &ApprovalRequest, width: usize) -> Vec<String> {
     let width = width.max(1);
-    let escape = |text: &str| escape_controls(text);
+    let escape = show_hidden;
     let label = if request.rememberable {
         ""
     } else {
@@ -1060,8 +1187,12 @@ pub(super) fn approval_lines(request: &ApprovalRequest, width: usize) -> Vec<Str
             &format!("{label}shell wants to run:"),
             width,
         ));
-        let rows = rune_term::width::wrap(&escape(&request.target), width.saturating_sub(4).max(1));
-        for (index, row) in rows.into_iter().enumerate() {
+        let target = escape(&request.target);
+        // A command of several lines keeps them, each ending in its shown break.
+        let rows = target
+            .split_inclusive("<0a>")
+            .flat_map(|line| rune_term::width::wrap(line, width.saturating_sub(4).max(1)));
+        for (index, row) in rows.enumerate() {
             let indent = if index == 0 { "  " } else { "    " };
             lines.push(format!("{indent}{row}"));
         }
