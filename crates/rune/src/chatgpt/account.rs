@@ -166,30 +166,22 @@ pub fn load(paths: &Paths, name: &str) -> Result<Option<Account>> {
     Ok(Some(account))
 }
 
-/// How the account signed in under a name is named to its user, with another
-/// name it is signed in under too: a browser that remembers one account signs
-/// that one in, whichever was meant.
+/// How the account signed in under a name is named to its user. A browser that
+/// remembers one account signs that one in, whichever was meant, so it is said
+/// when a named one is the same as the one without a name.
 #[must_use]
 pub fn described(paths: &Paths, name: &str) -> Option<String> {
-    let account = load(paths, name).ok()??;
-    account.tokens.as_ref()?;
-    let accounts = std::fs::read_dir(paths.plan_accounts_dir()).ok();
-    let others = accounts.into_iter().flatten().filter_map(|entry| {
-        let file = entry.ok()?.file_name().into_string().ok()?;
-        file.strip_suffix(".json").map(str::to_owned)
-    });
-    let same = std::iter::once(super::NAME.to_owned())
-        .chain(others)
-        .filter(|other| other != name)
-        .find(|other| {
-            load(paths, other)
-                .ok()
-                .flatten()
-                .is_some_and(|other| other.tokens.is_some() && other.subject == account.subject)
-        });
-    Some(match same {
-        Some(other) => format!("{}, as {other} is", account.name()),
-        None => account.name().to_owned(),
+    let signed_in = |name: &str| {
+        let account = load(paths, name).ok()??;
+        account.tokens.is_some().then_some(account)
+    };
+    let account = signed_in(name)?;
+    let same = name != super::NAME
+        && signed_in(super::NAME).is_some_and(|usual| usual.subject == account.subject);
+    Some(if same {
+        format!("{}, as {} is", account.name(), super::NAME)
+    } else {
+        account.name().to_owned()
     })
 }
 

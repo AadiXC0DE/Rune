@@ -1477,6 +1477,41 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// Selects a provider with the model and window declared for it. What was
+    /// said of the one before goes, and with `whole` its address and key too.
+    pub fn go_to(&mut self, provider: Provider, layer: Layer, whole: bool) {
+        if self.provider != provider {
+            self.model.clear();
+            self.context_window = None;
+            let mut gone = &["model", "context_window"][..];
+            if whole {
+                self.base_url = None;
+                self.api_key_env = None;
+                self.anonymous = false;
+                gone = &[
+                    "model",
+                    "context_window",
+                    "base_url",
+                    "api_key_env",
+                    "anonymous",
+                ];
+            }
+            for key in gone {
+                self.sources.sources.remove(*key);
+            }
+            if let Some(model) = configured_model(&self.configured_models, &provider) {
+                model.id().clone_into(&mut self.model);
+                self.sources.record("model", Layer::User);
+                self.context_window = model.context_window();
+                if self.context_window.is_some() {
+                    self.sources.record("context_window", Layer::User);
+                }
+            }
+        }
+        self.provider = provider;
+        self.sources.record("provider", layer);
+    }
+
     /// Returns the largest answer declared for the active model, if any.
     #[must_use]
     pub fn model_output_limit(&self) -> Option<u64> {
@@ -3720,36 +3755,12 @@ fn apply_environment(settings: &mut Settings, env: &EnvironmentOverrides) {
 
     if let Some(provider) = &env.provider {
         let provider = parse_provider(provider);
-        if settings.provider != provider {
-            // Resolve the model and its capacity for the new provider before
-            // applying an explicit environment model override.
-            settings.model.clear();
-            settings.context_window = None;
-            for key in ["model", "context_window"] {
-                settings.sources.sources.remove(key);
-            }
-            if let Some(model) = configured_model(&settings.configured_models, &provider) {
-                model.id().clone_into(&mut settings.model);
-                settings.sources.record("model", Layer::User);
-                settings.context_window = model.context_window();
-                if settings.context_window.is_some() {
-                    settings.sources.record("context_window", Layer::User);
-                }
-            }
-            // The file has the address and the key of the account it names, and
-            // another one of the same provider would be used with them unseen.
-            if is_account(settings.provider.as_str()) || is_account(provider.as_str()) {
-                settings.base_url = None;
-                settings.api_key_env = None;
-                settings.anonymous = false;
-                for key in ["base_url", "api_key_env", "anonymous"] {
-                    settings.sources.sources.remove(key);
-                }
-                settings.other_account = true;
-            }
-        }
-        settings.provider = provider;
-        settings.sources.record("provider", layer);
+        // The file has the address and the key of the account it names, and
+        // another one of the same provider would be used with them unseen.
+        settings.other_account = settings.provider != provider
+            && (is_account(settings.provider.as_str()) || is_account(provider.as_str()));
+        let whole = settings.other_account;
+        settings.go_to(provider, layer, whole);
     }
     if let Some(model) = &env.model {
         if settings.model != *model {

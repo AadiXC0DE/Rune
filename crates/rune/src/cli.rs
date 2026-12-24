@@ -827,36 +827,8 @@ pub fn apply_to_settings(launch: &Launch, settings: &mut rune_core::config::Sett
 
     if let Some(provider) = &launch.provider {
         let provider = rune_core::config::parse_provider(provider);
-        if settings.provider != provider {
-            // These values describe the previous provider. Keep the model
-            // declarations so the newly selected provider can resolve its own.
-            settings.model.clear();
-            settings.context_window = None;
-            settings.base_url = None;
-            settings.api_key_env = None;
-            settings.anonymous = false;
-            for key in [
-                "model",
-                "context_window",
-                "base_url",
-                "api_key_env",
-                "anonymous",
-            ] {
-                settings.sources.sources.remove(key);
-            }
-            if let Some(model) =
-                rune_core::config::configured_model(&settings.configured_models, &provider)
-            {
-                model.id().clone_into(&mut settings.model);
-                settings.sources.record("model", Layer::User);
-                settings.context_window = model.context_window();
-                if settings.context_window.is_some() {
-                    settings.sources.record("context_window", Layer::User);
-                }
-            }
-        }
-        settings.provider = provider;
-        settings.sources.record("provider", layer);
+        // The model declarations stay, so the new provider finds its own.
+        settings.go_to(provider, layer, true);
     }
     if let Some(model) = &launch.model {
         if settings.model != *model {

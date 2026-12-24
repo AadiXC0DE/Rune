@@ -887,30 +887,29 @@ fn elsewhere(
             )));
         }
     }
-    let mut found: Vec<There> = others
-        .into_iter()
-        .filter(|target| {
-            let name = provider_key(&target.provider);
-            account_of(&name) != account_of(&current)
-        })
-        .filter_map(|target| {
-            let entry = serves(&target)?;
-            Some((target, model.to_owned(), Some(entry)))
-        })
-        .collect();
     // Of several accounts at the provider it is, the one used last.
-    let whose = |there: &There| account_of(there.0.provider.as_str()).to_owned();
-    if let Some(first) = found.first().map(whose) {
-        found.retain(|there| whose(there) == first);
-        let used = connections.used();
-        found.sort_by_key(|(target, ..)| {
-            let name = provider_key(&target.provider);
-            used.iter()
-                .position(|used| used.provider == name)
-                .unwrap_or(usize::MAX)
+    let used = |name: &str| {
+        connections
+            .used()
+            .iter()
+            .position(|used| used.provider == name)
+    };
+    let mut found: Option<(usize, There)> = None;
+    for target in others {
+        let name = provider_key(&target.provider);
+        let Some(entry) = serves(&target).filter(|_| account_of(&name) != account_of(&current))
+        else {
+            continue;
+        };
+        let at = used(&name).unwrap_or(usize::MAX);
+        let better = found.as_ref().is_none_or(|(best, (known, ..))| {
+            account_of(known.provider.as_str()) == account_of(&name) && at < *best
         });
+        if better {
+            found = Some((at, (target, model.to_owned(), Some(entry))));
+        }
     }
-    found.into_iter().next().map(Ok)
+    found.map(|(_, there)| Ok(there))
 }
 
 /// A model without the provider in use, when it is written with that.
