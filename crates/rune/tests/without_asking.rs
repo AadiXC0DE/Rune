@@ -179,7 +179,7 @@ const POINTS: &[(&str, &[(&str, &str)])] = &[
     (
         "The second model is paid for like any other request.",
         &[(
-            "crates/rune/src/session.rs",
+            "crates/rune/src/session/costs.rs",
             "helper_usage_appears_under_its_label_in_cost",
         )],
     ),
