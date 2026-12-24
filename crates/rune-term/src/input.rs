@@ -1286,7 +1286,7 @@ impl KeyReader {
     /// keys after a pause may be the end of the paste or typed behind it: unless
     /// `surely` they only complete the path of an image.
     fn settle_paste(&mut self, start: usize, end: usize, surely: bool) {
-        let text = self.composer.text();
+        let text = self.composer.text().to_owned();
         let byte = |chars| text.char_indices().nth(chars).map_or(text.len(), |at| at.0);
         let range = byte(start)..byte(end);
         let pasted = text.get(range.clone()).unwrap_or_default().to_owned();
@@ -1295,9 +1295,23 @@ impl KeyReader {
             // One paste again.
         } else if surely && crate::editor::exceeds_chip_thresholds(&pasted) {
             self.composer.collapse_into_chip(start, end);
-        } else if image_paths(&pasted).is_some() {
-            self.composer.replace_range(range, "");
-            self.paste(&pasted);
+        } else {
+            // Its first letters may have come one by one, as typed ones do: the
+            // path then begins where its word or its line does.
+            let before = text.get(..range.start).unwrap_or_default();
+            let line = before.rfind('\n').map_or(0, |at| at.saturating_add(1));
+            let word = before
+                .rfind(char::is_whitespace)
+                .map_or(0, |at| before.len().min(at.saturating_add(1)));
+            let path = [word, line, range.start].into_iter().find_map(|from| {
+                let path = text.get(from..range.end)?;
+                image_paths(path)?;
+                Some((from, path.to_owned()))
+            });
+            if let Some((from, path)) = path {
+                self.composer.replace_range(from..range.end, "");
+                self.paste(&path);
+            }
         }
     }
 
@@ -3282,6 +3296,24 @@ mod tests {
             feed(&mut reader, &letter.to_string(), at);
         }
         assert_eq!(reader.images().len(), 1, "{}", reader.line());
+        // Its first letters one by one, behind a word of the message.
+        let mut reader = self::reader();
+        reader.burst_enabled = true;
+        typed(&mut reader, "see ");
+        let (first, most) = path.split_at(2);
+        for (letter, at) in first.chars().zip([0, 100]) {
+            reader.apply_at(
+                key(KeyCode::Char(letter)),
+                begun + Duration::from_millis(at),
+            );
+        }
+        feed(&mut reader, most, 200);
+        assert_eq!(reader.images().len(), 1, "{}", reader.line());
+        assert!(
+            reader.line().starts_with("see [image #1"),
+            "{}",
+            reader.line()
+        );
         // What is typed right behind a paste stays outside of it.
         let mut reader = self::reader();
         reader.burst_enabled = true;
