@@ -862,7 +862,6 @@ mod tests {
         };
         let (own, others) = (name("own.py"), name("others.py"));
         std::fs::write(&others, "x").expect("file");
-        let outside = |line: &str| standing(line, &work, &rules).contains("outside the project");
         assert_eq!(standing(&format!("rm '{own}'"), &work, &rules), "creates");
         let write = format!("cat > '{own}' <<'EOF'\nx\nEOF");
         assert_eq!(standing(&write, &work, &rules), "creates");
@@ -885,7 +884,8 @@ mod tests {
         let old = SystemTime::now() - Duration::from_secs(3_600);
         let file = std::fs::File::options().write(true).open(&own);
         file.expect("open").set_modified(old).expect("time");
-        assert!(outside(&format!("rm '{own}'")));
+        let found = standing(&format!("rm '{own}'"), &work, &rules);
+        assert!(found.starts_with("open: "), "{found}");
         #[cfg(unix)]
         {
             let link = name("link");
