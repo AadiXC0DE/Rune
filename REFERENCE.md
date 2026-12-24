@@ -473,8 +473,9 @@ all of them:
 - The last row adds a provider.
 
 `/model ID` does the same without the list, and moves to another connected provider when
-only that one is known to serve the id. `/model provider::model` says which one. The addresses, last models and last listings are kept in
-`connections.json` in the state directory, without keys.
+only that one is known to serve the id. `/model provider::model` says which one. The
+addresses, last models and last listings are kept in `connections.json` in the state
+directory, without keys.
 
 `rune auth` shows the provider in use, its address and where its key comes from, and under
 it every other connection. `rune auth logout` removes the stored key of the provider in
